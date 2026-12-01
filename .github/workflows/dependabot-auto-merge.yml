@@ -11,7 +11,7 @@ name: Dependabot auto-merge
 #   and skips any PR that changes a fetch-metadata pin (that PR's metadata
 #   came from the very action version it proposes).
 # Fork PRs only ever get a read-only token, both jobs skip runs Dependabot did
-# not trigger, and PR code is never checked out or executed.
+# not trigger, and the PR's files are never checked out.
 
 on: pull_request
 
