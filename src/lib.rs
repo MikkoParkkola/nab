@@ -78,6 +78,9 @@ pub mod task;
 #[doc(hidden)]
 pub mod telemetry;
 /// TLS trust policy shared by every rustls connection.
+// Warnings in the trust policy are errors on every platform, including the
+// Windows CI job that does not set -Dwarnings crate-wide.
+#[deny(warnings)]
 pub mod tls;
 pub mod url_class;
 /// Internal implementation modules — not stable public API.
