@@ -126,6 +126,9 @@ pub fn extract_spa_candidate(html: &str) -> Option<SpaCandidate> {
 }
 
 #[cfg(test)]
+mod silent_wrong_output_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
