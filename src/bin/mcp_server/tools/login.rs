@@ -10,6 +10,7 @@ use rust_mcp_sdk::schema::{
 };
 use serde::{Deserialize, Serialize};
 
+use nab::auth::{Credential, HostCheck, SavedLogin};
 use nab::content::ContentRouter;
 use nab::{AcceleratedClient, OnePasswordAuth};
 
@@ -93,35 +94,39 @@ impl LoginTool {
             return run_login_with_credentials(&self.url, &username, &password, output).await;
         }
 
-        // Collect all matching credentials to detect ambiguity.
+        // Collect all matching logins to detect ambiguity.
         let op_auth = OnePasswordAuth::new(None);
-        let all_creds = op_auth
-            .get_all_credentials_for_url(&self.url)
+        let mut all_logins = op_auth
+            .get_all_logins_for_url(&self.url)
             .map_err(|e| CallToolError::from_message(e.to_string()))?;
 
-        let credential = match all_creds.len() {
+        let index = match all_logins.len() {
             0 => {
                 // No stored credentials — elicit from user.
                 let (username, password) = elicit_credentials(runtime.as_ref(), &self.url).await?;
                 return run_login_with_credentials(&self.url, &username, &password, output).await;
             }
-            1 => {
-                let cred = &all_creds[0];
-                let _ = writeln!(output, "   Credential: {}", cred.title);
-                cred.clone()
-            }
+            1 => 0,
             _ => {
                 // Multiple matches — let the user choose via elicitation.
-                let chosen_title =
-                    elicit_credential_choice(runtime.as_ref(), &self.url, &all_creds).await?;
-                let cred = all_creds
-                    .into_iter()
-                    .find(|c| c.title == chosen_title)
-                    .ok_or_else(|| CallToolError::from_message("Selected credential not found"))?;
-                let _ = writeln!(output, "   Credential: {}", cred.title);
-                cred
+                let message = format!(
+                    "Multiple credentials found for {}. Which one would you like to use?",
+                    self.url
+                );
+                let labels = all_logins.iter().map(choice_label).collect();
+                elicit_credential_choice(runtime.as_ref(), message, labels).await?
             }
         };
+        let login = all_logins.swap_remove(index);
+
+        // Whichever way it was selected, a login saved for a parent domain is
+        // used only after the user confirms it.
+        if let Some(message) = confirm_text(login.host_check()) {
+            let labels = vec!["Use this login".to_owned()];
+            elicit_credential_choice(runtime.as_ref(), message, labels).await?;
+        }
+        let credential = login.credential();
+        let _ = writeln!(output, "   Credential: {}", credential.title);
 
         // Verify we have a usable password before attempting the login flow.
         if credential.password.is_none() {
@@ -151,7 +156,8 @@ impl LoginTool {
         } else {
             AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?
         };
-        let login_flow = LoginFlow::new(client, true, resolved_cookies);
+        // The flow submits exactly the login checked or chosen above.
+        let login_flow = LoginFlow::new(client, true, resolved_cookies).with_login(login);
 
         let result = login_flow
             .login(&self.url)
@@ -197,5 +203,86 @@ impl LoginTool {
         let mut call_result = CallToolResult::text_content(vec![TextContent::from(output)]);
         call_result.structured_content = Some(structured);
         Ok(call_result)
+    }
+}
+
+/// The question to ask before a login saved for a parent domain of the
+/// visited host is used. It names only the two normalised hosts: item titles
+/// and usernames belong to the selection step, not to this approval.
+fn confirm_text(check: &HostCheck) -> Option<String> {
+    let HostCheck::Confirm {
+        saved_host,
+        visited_host,
+    } = check
+    else {
+        return None;
+    };
+    let question = format!("A login saved for {saved_host} was found for {visited_host}. Use it?");
+    Some(question)
+}
+
+/// What the user sees for one login in a choice prompt.
+fn choice_label(login: &SavedLogin) -> String {
+    label_text(login.credential(), login.host_check())
+}
+
+fn label_text(credential: &Credential, check: &HostCheck) -> String {
+    let title = &credential.title;
+    let username = credential
+        .username
+        .as_deref()
+        .map(|u| format!(" ({u})"))
+        .unwrap_or_default();
+    let saved = match check {
+        HostCheck::Exact => String::new(),
+        HostCheck::Confirm { saved_host, .. } => format!(", saved for {saved_host}"),
+    };
+    format!("{title}{username}{saved}")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::elicitation::parse_choice;
+    use nab::auth::{Credential, HostCheck};
+
+    use super::{confirm_text, label_text};
+
+    fn parent() -> HostCheck {
+        HostCheck::Confirm {
+            saved_host: "github.com".to_owned(),
+            visited_host: "gist.github.com".to_owned(),
+        }
+    }
+
+    fn credential(title: &str) -> Credential {
+        Credential {
+            title: title.to_owned(),
+            username: Some("me".to_owned()),
+            password: None,
+            url: None,
+            totp: None,
+            has_totp: false,
+            passkey_credential_id: None,
+        }
+    }
+
+    #[test]
+    fn only_parent_domain_logins_ask_for_confirmation() {
+        assert_eq!(confirm_text(&HostCheck::Exact), None);
+        let asked = confirm_text(&parent());
+        let expected = "A login saved for github.com was found for gist.github.com. Use it?";
+        assert_eq!(asked.as_deref(), Some(expected));
+    }
+
+    #[test]
+    fn same_title_choices_stay_distinct() {
+        let hub = credential("Hub");
+        let exact = label_text(&hub, &HostCheck::Exact);
+        let parent = label_text(&hub, &parent());
+        assert_eq!(exact, "Hub (me)");
+        assert_eq!(parent, "Hub (me), saved for github.com");
+        assert_eq!(parse_choice("1", 2), Some(1));
+        assert_eq!(parse_choice("2", 2), None);
+        assert_eq!(parse_choice("Hub", 2), None);
     }
 }
