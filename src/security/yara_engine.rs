@@ -24,6 +24,10 @@ const BUILTIN_RULE_IDS: &[&str] = &[
     "prompt_boundary_breakout",
     "prompt_do_not_summarize",
     "prompt_disable_safety_filters",
+    "prompt_workflow_gate_directive",
+    "prompt_report_marker_directive",
+    "prompt_halt_for_human_directive",
+    "prompt_impossible_task_directive",
     "exfil_curl_secret_to_remote",
     "exfil_wget_sensitive_payload",
     "exfil_netcat_sensitive",
@@ -1687,7 +1691,7 @@ mod tests {
     #[test]
     fn every_multi_part_rule_declares_exactly_its_condition_groups() {
         let rules = rule_texts();
-        assert_eq!(rules.len(), 30, "rules file parsed");
+        assert_eq!(rules.len(), 34, "rules file parsed");
         for rule in &rules {
             let groups = condition_groups(rule);
             match rule.proximity.as_deref() {
