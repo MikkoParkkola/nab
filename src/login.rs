@@ -277,10 +277,11 @@ impl LoginFlow {
         let response = post_secret(&self.client, cookie, &mut target, &headers, &form_data).await?;
         // Every scheme the password POST and its redirects used.
         let transport = target.transport;
-        ensure_accepted(response.status())?;
 
         let mut final_url = response.url().to_string();
+        let status = response.status();
         let mut body = response.text().await?;
+        ensure_accepted(status, &body)?;
 
         // Step 6: An MFA challenge comes first; whatever the URL says, a page
         // with one is not a completed login.
@@ -583,30 +584,54 @@ const MAX_SECRET_REDIRECTS: usize = 10;
 
 /// The visible field of a non-login form that asks for an OTP, if any: the
 /// one rule for both noticing an MFA challenge and filling it. Hidden fields
-/// and CSRF/token names never get the code; a bare `code` field counts, a
-/// `referral_code` or `postcode` does not.
+/// and CSRF names never get the code; a bare `code` field counts, a
+/// `referral_code` or `postcode` does not. Short words count only as whole
+/// `_`/`-` separated parts, so `hotcakes` is not an OTP field. A code field
+/// wins over an OTP device or challenge field.
 fn otp_field(form: &Form) -> Option<&String> {
     if form.is_login_form {
         return None;
     }
     let is_otp_name = |name: &str| {
-        let name = name.to_lowercase();
-        let otp_words = ["otp", "2fa", "mfa", "one_time", "verification_code", "security_code"];
+        let name = name.to_lowercase().replace('-', "_");
+        let otp_parts = ["otp", "totp", "otc", "2fa"];
+        let otp_words = [
+            "passcode",
+            "confirmation_code",
+            "two_factor",
+            "mfa_code",
+            "sms_code",
+            "auth_code",
+            "authentication_code",
+            "one_time",
+            "verification_code",
+            "security_code",
+        ];
         !name.contains("csrf")
-            && !name.contains("token")
-            && (name == "code" || otp_words.iter().any(|w| name.contains(w)))
+            && (name == "code"
+                || name.split('_').any(|part| otp_parts.contains(&part))
+                || otp_words.iter().any(|w| name.contains(w)))
+    };
+    let is_aside = |name: &str| {
+        let name = name.to_lowercase();
+        name.contains("device") || name.contains("challenge")
     };
     // Sorted, so a form with two candidates always gets the same one.
     form.fields
         .keys()
         .filter(|k| !form.hidden_fields.contains_key(*k) && is_otp_name(k))
-        .min()
+        .min_by_key(|k| (is_aside(k), *k))
 }
 
-/// Fails on a 4xx or 5xx reply to a password or OTP submission.
-fn ensure_accepted(status: reqwest::StatusCode) -> Result<()> {
-    if status.is_client_error() || status.is_server_error() {
+/// Fails unless the reply to a password or OTP submission is a 2xx page that
+/// does not show the login form again: an error, a final redirect or the
+/// login form shown again is not a login.
+fn ensure_accepted(status: reqwest::StatusCode, body: &str) -> Result<()> {
+    if !status.is_success() {
         anyhow::bail!("Login rejected: the site answered {status}");
+    }
+    if matches!(Form::find_login_form(body), Ok(Some(f)) if f.is_login_form) {
+        anyhow::bail!("Login rejected: the site showed the login form again");
     }
     Ok(())
 }
@@ -614,7 +639,7 @@ fn ensure_accepted(status: reqwest::StatusCode) -> Result<()> {
 /// Fails unless the reply to an OTP submission shows it was accepted: an
 /// error status, or the OTP challenge shown again, is not a login.
 fn check_mfa_reply(status: reqwest::StatusCode, body: &str) -> Result<()> {
-    ensure_accepted(status)?;
+    ensure_accepted(status, body)?;
     if LoginFlow::detect_mfa_required(body) {
         anyhow::bail!("Login rejected: the site asked for the OTP again");
     }
@@ -914,7 +939,14 @@ mod tests {
     #[test]
     fn only_explicit_otp_names_or_an_exact_code_field_mean_mfa() {
         let page = |name: &str| format!(r#"<form><input name="{name}"></form>"#);
-        for name in ["code", "otp", "otp_attempt", "totp", "2fa_code", "verification_code"] {
+        for name in [
+            "code",
+            "otp",
+            "otp_attempt",
+            "totp",
+            "2fa_code",
+            "verification_code",
+        ] {
             assert!(LoginFlow::detect_mfa_required(&page(name)), "{name}");
         }
         let not_otp = [
@@ -926,7 +958,6 @@ mod tests {
             "barcode",
             "country_code",
             "csrf_code",
-            "otp_token",
             "q",
         ];
         for name in not_otp {
@@ -943,6 +974,95 @@ mod tests {
         assert!(check_mfa_reply(StatusCode::INTERNAL_SERVER_ERROR, welcome).is_err());
         assert!(check_mfa_reply(StatusCode::OK, again).is_err());
         assert!(check_mfa_reply(StatusCode::OK, welcome).is_ok());
+    }
+
+    #[test]
+    fn round2_otp_names_are_explicit() {
+        let form_with = |name: &str| format!(r#"<form><input name="{name}"></form>"#);
+        let otp = [
+            "sms_code",
+            "auth_code",
+            "authentication_code",
+            "two_factor",
+            "mfa_code",
+            "otp_token",
+            "passcode",
+            "otc",
+            "confirmation_code",
+            "one-time-code",
+            "sms-code",
+        ];
+        for name in otp {
+            assert!(LoginFlow::detect_mfa_required(&form_with(name)), "{name}");
+        }
+        let not_otp = [
+            "postcode",
+            "barcode",
+            "coupon_code",
+            "referral_code",
+            "mfa_enabled",
+            "hotcakes",
+            "scotch",
+        ];
+        for name in not_otp {
+            assert!(!LoginFlow::detect_mfa_required(&form_with(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn round2_the_otp_goes_into_the_code_field_not_a_device_or_challenge() {
+        let form = mfa_form(&[
+            ("otp_device", "text"),
+            ("otp_token", "text"),
+            ("csrf_token", "hidden"),
+        ]);
+        assert_eq!(otp_field(&form).map(String::as_str), Some("otp_token"));
+        let form = mfa_form(&[
+            ("csrf_token", "text"),
+            ("otp_challenge", "text"),
+            ("otp_code", "text"),
+        ]);
+        assert_eq!(otp_field(&form).map(String::as_str), Some("otp_code"));
+    }
+
+    #[test]
+    fn round2_only_a_2xx_reply_without_a_login_form_is_accepted() {
+        use reqwest::StatusCode;
+        let welcome = "<p>Welcome</p>";
+        let search = r#"<form action="/search"><input name="q"></form>"#;
+        assert!(check_mfa_reply(StatusCode::FOUND, welcome).is_err());
+        assert!(check_mfa_reply(StatusCode::MULTIPLE_CHOICES, welcome).is_err());
+        assert!(check_mfa_reply(StatusCode::OK, LOGIN_FORM).is_err());
+        // A post-login page with a non-password form is still a login.
+        assert!(check_mfa_reply(StatusCode::OK, search).is_ok());
+        assert!(check_mfa_reply(StatusCode::OK, welcome).is_ok());
+    }
+
+    /// Logs in against a server whose password POST to /session gets `reply`;
+    /// the login must fail with "Login rejected".
+    async fn assert_login_rejected(reply: String) {
+        let routes = vec![("/login", page(LOGIN_FORM)), ("/session", reply)];
+        let (port, server) = serve(routes).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+
+        let result = flow_for(&url).login(&url).await;
+
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session"]);
+        let error = result.expect_err("this reply is not a completed login");
+        assert!(error.to_string().contains("Login rejected"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn round2_a_reshown_login_form_is_not_a_login() {
+        assert_login_rejected(page(LOGIN_FORM)).await;
+    }
+
+    #[tokio::test]
+    async fn round2_a_final_3xx_reply_is_not_a_login() {
+        let reply = "HTTP/1.1 300 Multiple Choices\r\nContent-Length: 0\r\n\
+                     Connection: close\r\n\r\n";
+        assert_login_rejected(reply.to_string()).await;
     }
 
     #[tokio::test]
@@ -991,7 +1111,9 @@ mod tests {
         let ok_page = format!("http://127.0.0.1:{port}/ok/verify");
         let accepted = flow.submit_mfa(&login, &ok_page, otp_page, any, otp).await;
         let again_page = format!("http://127.0.0.1:{port}/again/verify");
-        let rejected = flow.submit_mfa(&login, &again_page, otp_page, any, otp).await;
+        let rejected = flow
+            .submit_mfa(&login, &again_page, otp_page, any, otp)
+            .await;
 
         let (seen, bodies) = server.await.unwrap();
         assert_eq!(seen, ["POST /ok/mfa", "POST /again/mfa"]);
@@ -1000,7 +1122,10 @@ mod tests {
         assert_eq!(fields, ["authenticity_token=t0k", "otp=123456"]);
         assert!(accepted.is_ok());
         let error = rejected.expect_err("the OTP challenge shown again is not a login");
-        assert!(error.to_string().contains("asked for the OTP again"), "{error}");
+        assert!(
+            error.to_string().contains("asked for the OTP again"),
+            "{error}"
+        );
     }
 
     #[test]
