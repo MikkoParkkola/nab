@@ -33,7 +33,10 @@ fn fluid_present() -> bool {
 
 /// The two cases that need no `op` run their servers with a `PATH` that holds none.
 fn require_no_op() -> Check {
-    crate::harness::hide_op();
+    // Hosts without op keep their own PATH, exactly as before.
+    if on_path("op") {
+        crate::harness::hide_op();
+    }
     Ok(())
 }
 

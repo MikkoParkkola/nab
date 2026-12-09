@@ -126,6 +126,17 @@ fn serve_h1(socket: &mut TcpStream, body: &[u8]) {
     );
     let _ = socket.write_all(header.as_bytes());
     let _ = socket.write_all(body);
+    close_gracefully(socket);
+}
+
+/// Closing a socket with unread bytes sends RST, which can discard a response the
+/// client has not read yet ("error sending request" after 1 ms). Send FIN, then
+/// read until the client closes.
+fn close_gracefully(socket: &mut TcpStream) {
+    let _ = socket.shutdown(std::net::Shutdown::Write);
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut sink = [0u8; 4096];
+    while matches!(socket.read(&mut sink), Ok(count) if count > 0) {}
 }
 
 fn serve_h2(mut socket: TcpStream, body: &[u8]) {
@@ -159,6 +170,7 @@ fn serve_h2(mut socket: TcpStream, body: &[u8]) {
         if headers_done && end_stream && stream_id != 0 {
             let _ = socket.write_all(&frame(1, 0x4, stream_id, &[0x88]));
             let _ = socket.write_all(&frame(0, 0x1, stream_id, body));
+            close_gracefully(&mut socket);
             return;
         }
     }
@@ -207,4 +219,24 @@ fn read_exact(socket: &mut TcpStream, buf: &mut [u8]) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The request carries more bytes than `serve_h1` reads, so unread bytes remain
+/// when the server closes. An abrupt close then sends RST and the client loses
+/// the response; a graceful close delivers it every time.
+#[test]
+fn response_survives_unread_request_bytes() {
+    let listener = DualListener::bind_loopback("batch-body").expect("listener");
+    let mut stream = TcpStream::connect(listener.addr).expect("connect");
+    let mut request = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n".to_vec();
+    request.resize(request.len() + 32 * 1024, b'x');
+    stream.write_all(&request).expect("write");
+    // Let the server answer, close and reset before the first read.
+    thread::sleep(Duration::from_millis(300));
+    let mut reply = Vec::new();
+    let read = stream.read_to_end(&mut reply);
+    let got = reply.len();
+    assert!(read.is_ok(), "read after close: {read:?}, got {got} bytes");
+    let text = String::from_utf8_lossy(&reply);
+    assert!(text.ends_with("batch-body"), "reply was {text:?}");
 }

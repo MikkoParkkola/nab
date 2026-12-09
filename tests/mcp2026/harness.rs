@@ -293,7 +293,10 @@ fn spawn_inner(lock: Option<MutexGuard<'static, ()>>, allowlist: Option<&str>) -
     if let Some(allowlist) = allowlist {
         command.env("NAB_SSRF_ALLOWLIST", allowlist);
     }
-    apply_path(&mut command);
+    // The readiness probe has no lock and must time the unchanged environment.
+    if lock.is_some() {
+        apply_path(&mut command);
+    }
     let mut child = command.spawn().unwrap_or_else(|error| {
         panic!("harness: failed to spawn nab-mcp: {error}");
     });
