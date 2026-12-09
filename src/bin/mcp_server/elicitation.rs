@@ -152,8 +152,15 @@ pub(crate) async fn run_login_with_credentials(
 ) -> Result<CallToolResult, CallToolError> {
     let client = get_client().await;
 
-    let page_html = client
-        .fetch_text(url)
+    let page = client
+        .fetch(url)
+        .await
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+    // The final URL after redirects: the form is resolved against it, and an
+    // HTTPS page forbids posting the password over HTTP.
+    let page_url = page.url().to_string();
+    let page_html = page
+        .text()
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
 
@@ -178,7 +185,7 @@ pub(crate) async fn run_login_with_credentials(
 
     // Same protections as the 1Password login flow: only to this page's host,
     // never downgraded to HTTP, never resent by a redirect.
-    let response = nab::login::submit_secret_form(client, url, &form)
+    let response = nab::login::submit_secret_form(client, url, &page_url, &form)
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
 

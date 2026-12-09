@@ -658,7 +658,10 @@ struct SecretTarget<'a> {
 
 /// Submit a filled login form that carries a user-supplied password, with the
 /// same protections as [`LoginFlow`]: only to the host `login_url` is on,
-/// never from HTTPS to HTTP, and never resent by a redirect.
+/// never over plain HTTP once the login reached HTTPS, and never resent by a
+/// redirect. `page_url` is the final URL the form was served from (after any
+/// redirects); the form action is resolved against it, and an HTTPS page
+/// forbids an HTTP submission even when `login_url` was plain HTTP.
 ///
 /// # Errors
 ///
@@ -667,13 +670,15 @@ struct SecretTarget<'a> {
 pub async fn submit_secret_form(
     client: &AcceleratedClient,
     login_url: &str,
+    page_url: &str,
     form: &Form,
 ) -> Result<reqwest::Response> {
+    ensure_same_host(login_url, page_url, SecretTransport::of(login_url))?;
     let target = SecretTarget {
         login_url,
-        action_url: form.resolve_action(login_url)?,
+        action_url: form.resolve_action(page_url)?,
         content_type: form.content_type(),
-        transport: SecretTransport::of(login_url),
+        transport: SecretTransport::of(login_url).after(page_url),
     };
     post_secret(client, None, target, &[], &form.encode_urlencoded()).await
 }
@@ -907,19 +912,38 @@ mod tests {
         use std::collections::HashMap;
 
         let client = AcceleratedClient::new_http1_only().unwrap();
+        let form_to = |action: &str| Form {
+            action: action.to_string(),
+            method: "POST".to_string(),
+            enctype: "application/x-www-form-urlencoded".to_string(),
+            fields: HashMap::from([("password".to_string(), "hunter2".to_string())]),
+            hidden_fields: HashMap::new(),
+            is_login_form: true,
+        };
         let login = "https://github.com/login";
         for action in ["https://evil.example/collect", "http://github.com/session"] {
-            let form = Form {
-                action: action.to_string(),
-                method: "POST".to_string(),
-                enctype: "application/x-www-form-urlencoded".to_string(),
-                fields: HashMap::from([("password".to_string(), "hunter2".to_string())]),
-                hidden_fields: HashMap::new(),
-                is_login_form: true,
-            };
-            let result = submit_secret_form(&client, login, &form).await;
+            let result = submit_secret_form(&client, login, login, &form_to(action)).await;
             assert!(result.is_err(), "{action}");
         }
+
+        // Entered over HTTP, but the page was served over HTTPS: no HTTP post.
+        let plain = "http://github.com/login";
+        let page = "https://github.com/login";
+        let form = form_to("http://github.com/session");
+        assert!(
+            submit_secret_form(&client, plain, page, &form)
+                .await
+                .is_err()
+        );
+
+        // A page served from another host is refused outright.
+        let moved = "https://evil.example/login";
+        let form = form_to("https://evil.example/session");
+        assert!(
+            submit_secret_form(&client, login, moved, &form)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
