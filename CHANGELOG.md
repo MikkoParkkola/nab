@@ -9,10 +9,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Saved logins are now matched to a site by host, not by substring. A
+  1Password, Keychain or Brave/Chrome login is used only when the site's host
+  equals the saved URL's host or is a subdomain of it, so a lookalike such as
+  `ithub.com`, `evilgithub.com` or `github.com.evil.io` no longer receives the
+  `github.com` password or TOTP. A parent-domain login covers a subdomain only
+  inside the same registrable domain, so a login saved for a public suffix
+  (`github.io`) or a hosting provider never covers tenant sites under it, and
+  exact-host logins are preferred over parent-domain ones. Item titles no
+  longer select a credential: a 1Password item without a website URL is not
+  used, so add the URL to such items (a URL without a scheme must be a bare
+  `host` or `host:port`). A URL with no host gets no credential. The login flow
+  submits the password and OTP only to the host the login started on, never
+  over plain HTTP once any page, redirect or submission of the login was
+  HTTPS, and never lets a redirect resend them to another host. It generates
+  the TOTP only for the chosen item, when the MFA form is submitted, and
+  recognises an OTP field by its type whatever its label; SMS and email
+  codes are the only fallback. A URI with a scheme but no host (`tel:`, `mailto:`) is never read
+  as a host. `Credential` debug output no longer shows the password or TOTP.
+  The MCP `login` tool asks before using a login saved for a different host
+  than the one being visited, naming only the two hosts, whether the login
+  was the only match or picked from several, and logs in with exactly the
+  login it checked. A password typed into the MCP `login` tool gets the same
+  host, HTTPS and redirect protections.
+- The headless-browser path (`BrowserLogin::login`, `render_markdown`,
+  `render_with_cookies`) now applies the HTTP client's SSRF redirect check to
+  the initial URL, every redirect hop and any later page navigation, so a
+  public page can no longer steer Chrome to loopback, private or cloud
+  metadata addresses. Requests to denied addresses are failed inside Chrome;
+  a denied page navigation fails the call with the same SSRF error. The
+  `NAB_SSRF_ALLOW_PRIVATE` and `NAB_SSRF_ALLOWLIST` opt-outs apply here too.
+  Every DNS answer for a host must pass, since Chrome picks its own address.
+  Render pages load no frames or workers and cannot open popups (a
+  popup-free CSP sandbox on the top document, plus refusal of subframe
+  requests), since each of those can run as a separate browser target that
+  the page's guard cannot pause: the CDP client resumes such targets before
+  they can be armed. Render targets must be http or https. Known limits: DNS
+  rebinding between the check and Chrome's own lookup; frames, popups and
+  workers during the interactive login; WebSocket traffic.
 - `cargo audit` no longer ignores the three `zip` extraction advisories
   (RUSTSEC-2026-0367, -0368, -0369): `zip` 9.3.0, the only version in the lock
   file, already carries the fix, so the ignores muted nothing and would have
   hidden a regression (#425, #432; thanks @zyl71).
+- `wasmtime` is updated to 48.0.11, fixing 14 RustSec advisories that affect
+  guest WebAssembly execution: RUSTSEC-2026-0633 to RUSTSEC-2026-0643 and
+  RUSTSEC-2026-0646 to RUSTSEC-2026-0648.
+- `serde_json` is updated to 1.0.157, fixing RUSTSEC-2026-0649 (a `RawValue`
+  read from a map skipped JSON validation), RUSTSEC-2026-0650 (parsing
+  untrusted input could overflow the stack) and RUSTSEC-2026-0659.
+
+### Fixed
+
+- Light PDF extraction counts page objects stored in compressed object
+  streams and page names inside dictionaries, recognises a stream by the
+  dictionary in front of it, and keeps a word space where a text-array
+  positioning gap is wide enough to be one. A count that cannot be read is
+  omitted instead of being reported as a single page.
+
+### Changed
+
+- The bundled fallback browser versions are refreshed to Chrome 159 and
+  Firefox 162. The weekly `bump-fingerprint` workflow now opens a tracking
+  issue for its pushed branch instead of a pull request.
 
 ## [0.13.3] - 2026-11-22
 
