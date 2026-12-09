@@ -234,9 +234,35 @@ fn response_survives_unread_request_bytes() {
     // Let the server answer, close and reset before the first read.
     thread::sleep(Duration::from_millis(300));
     let mut reply = Vec::new();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let read = stream.read_to_end(&mut reply);
     let got = reply.len();
     assert!(read.is_ok(), "read after close: {read:?}, got {got} bytes");
     let text = String::from_utf8_lossy(&reply);
     assert!(text.ends_with("batch-body"), "reply was {text:?}");
+}
+
+/// Same as above for h2c, the path `fetch_batch` uses: PING frames queued after
+/// the request's `END_STREAM` stay unread when the server closes.
+#[test]
+fn h2_response_survives_unread_frames() {
+    let listener = DualListener::bind_loopback("batch-body").expect("listener");
+    let mut stream = TcpStream::connect(listener.addr).expect("connect");
+    let mut request = PREFACE.to_vec();
+    request.extend(frame(4, 0, 0, &[]));
+    request.extend(frame(1, 0x5, 1, &[0x82]));
+    for _ in 0..2000 {
+        request.extend(frame(6, 0, 0, &[0; 8]));
+    }
+    stream.write_all(&request).expect("write");
+    thread::sleep(Duration::from_millis(300));
+    let mut reply = Vec::new();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let read = stream.read_to_end(&mut reply);
+    let got = reply.len();
+    assert!(
+        read.is_ok(),
+        "h2 read after close: {read:?}, got {got} bytes"
+    );
+    assert!(reply.ends_with(b"batch-body"), "reply was {got} bytes");
 }
