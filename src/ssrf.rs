@@ -754,6 +754,7 @@ pub fn validate_redirect_target_with_policy(
 /// No `allow-popups`, so the page cannot open a window (a separate target a
 /// request guard cannot see); frames of any scheme and workers are refused for
 /// the same reason. Scripts still run, since SPAs need them.
+#[doc(hidden)]
 pub const RENDER_CSP_SANDBOX: &str =
     "sandbox allow-scripts allow-same-origin allow-forms; frame-src 'none'; worker-src 'none'";
 
@@ -815,6 +816,7 @@ fn check_every_answer(
 /// not followed). `None` for any other status, a missing `Location` or an
 /// unparseable request URL. A `Location` that does not resolve is returned
 /// as-is so [`validate_browser_request`] refuses it.
+#[doc(hidden)]
 #[must_use]
 pub fn redirect_location(request_url: &str, status: u16, location: Option<&str>) -> Option<String> {
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {
