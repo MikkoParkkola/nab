@@ -64,12 +64,16 @@ fn accelerated_builder(
     headers: &reqwest::header::HeaderMap,
     transport: TransportMode,
 ) -> reqwest::ClientBuilder {
-    let mut builder = Client::builder()
+    let alpn = match transport {
+        TransportMode::Http2PriorKnowledge => crate::tls::Alpn::Http2,
+        TransportMode::Http2Adaptive => crate::tls::Alpn::Http1And2,
+        TransportMode::Http1Only => crate::tls::Alpn::Http1,
+    };
+    let mut builder = crate::tls::reqwest_builder(alpn)
         .pool_max_idle_per_host(10)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_mins(1))
         .tcp_nodelay(true)
-        .use_rustls_tls()
         .brotli(true)
         .zstd(true)
         .gzip(true)
@@ -846,7 +850,7 @@ mod tests {
         .await;
 
         let client = AcceleratedClient::from_client(
-            reqwest::Client::builder()
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
                 .http1_only()
                 .brotli(true)
                 .zstd(true)
@@ -900,7 +904,7 @@ mod tests {
         .await;
 
         let client = AcceleratedClient::from_client(
-            reqwest::Client::builder()
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
                 .http1_only()
                 .brotli(true)
                 .zstd(true)
@@ -1067,7 +1071,7 @@ mod tests {
         .await;
 
         let client = AcceleratedClient::from_client_with_profile(
-            reqwest::Client::builder()
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
                 .http1_only()
                 .brotli(true)
                 .zstd(true)
