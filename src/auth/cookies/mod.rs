@@ -902,11 +902,10 @@ impl CredentialRetriever {
             let server = stdout
                 .lines()
                 .find(|l| l.contains("\"srvr\""))
-                .and_then(|l| l.split('"').nth(3))
-                .filter(|s| super::saved_url_matches_host(s, host));
-            let Some(server) = server else {
+                .and_then(|l| l.split('"').nth(3));
+            if !server.is_some_and(|s| super::saved_url_matches_host(s, host)) {
                 return Ok(None);
-            };
+            }
 
             let username = stdout
                 .lines()
@@ -934,7 +933,6 @@ impl CredentialRetriever {
                     totp: None,
                     has_totp: false,
                     passkey_credential_id: None,
-                    matched_host: super::host_of(server).map(|h| h.to_string()),
                 }));
             }
         }
@@ -995,7 +993,6 @@ impl CredentialRetriever {
                 title: format!("{browser} password: {host}"),
                 username: Some(username),
                 password: None,
-                matched_host: super::host_of(&origin).map(|h| h.to_string()),
                 url: Some(origin),
                 totp: None,
                 has_totp: false,

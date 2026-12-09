@@ -74,10 +74,18 @@ pub struct Credential {
     pub has_totp: bool,
     /// For passkeys — the credential ID.
     pub passkey_credential_id: Option<String>,
-    /// Normalised saved host that selected this credential for the lookup
-    /// URL; differs from the visited host when a parent-domain login matched.
-    #[serde(default)]
-    pub matched_host: Option<String>,
+}
+
+/// How the saved host that selected a login relates to the visited host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostCheck {
+    /// Saved for exactly the visited host.
+    Exact,
+    /// Saved for a parent domain of the visited host; ask before using it.
+    Confirm {
+        saved_host: String,
+        visited_host: String,
+    },
 }
 
 /// 1Password item structure (from `op item get --format=json`).
@@ -159,7 +167,7 @@ impl OnePasswordAuth {
             serde_json::from_slice(&output.stdout).context("Failed to parse 1Password items")?;
 
         match rank_items(items, &host).into_iter().next() {
-            Some((item, saved)) => Self::get_item_details(&item.id, Some(saved)),
+            Some((item, _)) => Self::get_item_details(&item.id),
             None => Ok(None),
         }
     }
@@ -170,6 +178,14 @@ impl OnePasswordAuth {
     /// this method collects every matching item so callers can present a choice
     /// when multiple credentials exist for the same domain.
     pub fn get_all_credentials_for_url(&self, url: &str) -> Result<Vec<Credential>> {
+        let logins = self.get_all_logins_for_url(url)?;
+        Ok(logins.into_iter().map(|(cred, _)| cred).collect())
+    }
+
+    /// Every matching login, exact-host matches first, each with how its
+    /// saved host relates to the visited host, so a caller can ask before
+    /// using a login saved for a parent domain.
+    pub fn get_all_logins_for_url(&self, url: &str) -> Result<Vec<(Credential, HostCheck)>> {
         let Some(host) = host_of(url) else {
             return Ok(Vec::new());
         };
@@ -192,18 +208,18 @@ impl OnePasswordAuth {
         let items: Vec<OpListItem> =
             serde_json::from_slice(&output.stdout).context("Failed to parse 1Password items")?;
 
-        let mut credentials = Vec::new();
-        for (item, saved) in rank_items(items, &host) {
-            if let Ok(Some(cred)) = Self::get_item_details(&item.id, Some(saved)) {
-                credentials.push(cred);
+        let mut logins = Vec::new();
+        for (item, check) in rank_items(items, &host) {
+            if let Ok(Some(cred)) = Self::get_item_details(&item.id) {
+                logins.push((cred, check));
             }
         }
 
-        Ok(credentials)
+        Ok(logins)
     }
 
     /// Get full item details by ID.
-    fn get_item_details(item_id: &str, matched: Option<String>) -> Result<Option<Credential>> {
+    fn get_item_details(item_id: &str) -> Result<Option<Credential>> {
         debug!("Getting 1Password item details: {}", item_id);
 
         let output = Command::new(op_command())
@@ -271,7 +287,6 @@ impl OnePasswordAuth {
             totp,
             has_totp,
             passkey_credential_id,
-            matched_host: matched,
         }))
     }
 
@@ -344,7 +359,7 @@ impl OnePasswordAuth {
 
         let mut passkeys = Vec::new();
         for item in items {
-            if let Ok(Some(cred)) = Self::get_item_details(&item.id, None) {
+            if let Ok(Some(cred)) = Self::get_item_details(&item.id) {
                 passkeys.push(cred);
             }
         }
@@ -355,7 +370,7 @@ impl OnePasswordAuth {
 
 /// Host of a URL, or of a bare `host[:port]` as 1Password items and CLI users
 /// often write it. `None` means there is no host to match against.
-pub fn host_of(s: &str) -> Option<url::Host<String>> {
+pub(crate) fn host_of(s: &str) -> Option<url::Host<String>> {
     let parse = |s: &str| url::Url::parse(s).ok()?.host().map(|h| h.to_owned());
     if let Some(host) = parse(s) {
         return Some(host);
@@ -421,8 +436,8 @@ fn item_match(item: &OpListItem, host: &url::Host<String>) -> Option<(HostMatch,
 }
 
 /// Matching items, exact-host matches before parent-domain ones, each group
-/// in 1Password's order, paired with the saved host that matched.
-fn rank_items(items: Vec<OpListItem>, host: &url::Host<String>) -> Vec<(OpListItem, String)> {
+/// in 1Password's order, each with its [`HostCheck`].
+fn rank_items(items: Vec<OpListItem>, host: &url::Host<String>) -> Vec<(OpListItem, HostCheck)> {
     let mut ranked: Vec<_> = items
         .into_iter()
         .filter_map(|item| {
@@ -431,9 +446,16 @@ fn rank_items(items: Vec<OpListItem>, host: &url::Host<String>) -> Vec<(OpListIt
         })
         .collect();
     ranked.sort_by_key(|(m, _, _)| *m);
+    let check = |m: HostMatch, saved_host: String| match m {
+        HostMatch::Exact => HostCheck::Exact,
+        HostMatch::Parent => HostCheck::Confirm {
+            saved_host,
+            visited_host: host.to_string(),
+        },
+    };
     ranked
         .into_iter()
-        .map(|(_, item, saved)| (item, saved))
+        .map(|(m, item, saved)| (item, check(m, saved)))
         .collect()
 }
 
@@ -693,18 +715,26 @@ mod tests {
         ];
         let ranked: Vec<_> = rank_items(items, &host)
             .into_iter()
-            .map(|(item, saved)| (item.title, saved))
+            .map(|(item, check)| (item.title, check))
             .collect();
-        let expected = [
-            ("exact", "gist.github.com"),
-            ("parent", "github.com"),
-            ("parent2", "github.com"),
+        let parent = HostCheck::Confirm {
+            saved_host: "github.com".to_owned(),
+            visited_host: "gist.github.com".to_owned(),
+        };
+        let expected = vec![
+            ("exact".to_owned(), HostCheck::Exact),
+            ("parent".to_owned(), parent.clone()),
+            ("parent2".to_owned(), parent),
         ];
-        let expected: Vec<_> = expected
-            .iter()
-            .map(|(t, s)| ((*t).to_owned(), (*s).to_owned()))
-            .collect();
         assert_eq!(ranked, expected);
+    }
+
+    #[test]
+    fn bare_visited_host_is_an_exact_match() {
+        let host = host_of("github.com").expect("host");
+        let items = vec![item("hub", &["https://github.com/login"])];
+        let checks: Vec<_> = rank_items(items, &host).into_iter().map(|r| r.1).collect();
+        assert_eq!(checks, vec![HostCheck::Exact]);
     }
 
     #[test]

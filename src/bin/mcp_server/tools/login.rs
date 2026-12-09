@@ -10,6 +10,7 @@ use rust_mcp_sdk::schema::{
 };
 use serde::{Deserialize, Serialize};
 
+use nab::auth::HostCheck;
 use nab::content::ContentRouter;
 use nab::{AcceleratedClient, OnePasswordAuth};
 
@@ -95,9 +96,10 @@ impl LoginTool {
 
         // Collect all matching credentials to detect ambiguity.
         let op_auth = OnePasswordAuth::new(None);
-        let all_creds = op_auth
-            .get_all_credentials_for_url(&self.url)
+        let all_logins = op_auth
+            .get_all_logins_for_url(&self.url)
             .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let all_creds: Vec<_> = all_logins.iter().map(|(c, _)| c.clone()).collect();
 
         let credential = match all_creds.len() {
             0 => {
@@ -106,9 +108,13 @@ impl LoginTool {
                 return run_login_with_credentials(&self.url, &username, &password, output).await;
             }
             1 => {
-                let cred = &all_creds[0];
-                let matched = cred.matched_host.as_deref();
-                if let Some(message) = host_confirmation(&self.url, &cred.title, matched) {
+                let (cred, check) = &all_logins[0];
+                if let HostCheck::Confirm {
+                    saved_host,
+                    visited_host,
+                } = check
+                {
+                    let message = confirm_message(&cred.title, saved_host, visited_host);
                     elicit_credential_choice(runtime.as_ref(), message, &all_creds).await?;
                 }
                 let _ = writeln!(output, "   Credential: {}", cred.title);
@@ -210,37 +216,19 @@ impl LoginTool {
     }
 }
 
-/// The question to ask before a lone match is used, or `None` when the saved
-/// host that matched is exactly the visited host. Both hosts are normalised
-/// the way the lookup normalises them, and only hosts are shown.
-fn host_confirmation(url: &str, title: &str, matched_host: Option<&str>) -> Option<String> {
-    let visited = nab::auth::host_of(url).map(|h| h.to_string());
-    if visited.is_some() && visited.as_deref() == matched_host {
-        return None;
-    }
-    let visited = visited.unwrap_or_else(|| "an unknown host".to_owned());
-    let saved = matched_host.unwrap_or("an unknown host");
-    let question = format!("'{title}' is saved for {saved}, not {visited}. Use it?");
-    Some(question)
+/// The question asked before a login saved for a parent domain is used.
+fn confirm_message(title: &str, saved_host: &str, visited_host: &str) -> String {
+    format!("'{title}' is saved for {saved_host}, not {visited_host}. Use it?")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::host_confirmation;
+    use super::confirm_message;
 
     #[test]
-    fn exact_host_needs_no_confirmation() {
-        let saved = Some("github.com");
-        assert_eq!(host_confirmation("https://github.com", "Hub", saved), None);
-        assert_eq!(host_confirmation("github.com", "Hub", saved), None);
-    }
-
-    #[test]
-    fn parent_or_unknown_saved_host_asks_naming_both_hosts() {
-        let asked = host_confirmation("https://gist.github.com/x", "Hub", Some("github.com"));
+    fn confirmation_names_both_hosts() {
+        let asked = confirm_message("Hub", "github.com", "gist.github.com");
         let expected = "'Hub' is saved for github.com, not gist.github.com. Use it?";
-        assert_eq!(asked.as_deref(), Some(expected));
-        let unknown = host_confirmation("https://github.com", "Hub", None);
-        assert!(unknown.is_some());
+        assert_eq!(asked, expected);
     }
 }

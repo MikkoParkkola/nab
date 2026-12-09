@@ -23,8 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   submits the password and OTP only to the host the login started on and uses
   the TOTP of the same item as the password. The MCP `login` tool asks before
   using a login saved for a different host than the one being visited, naming
-  both hosts, and logs in with the credential it checked. `Credential` gains a
-  `matched_host` field.
+  both hosts, and logs in with the credential it checked.
 - The headless-browser path (`BrowserLogin::login`, `render_markdown`,
   `render_with_cookies`) now applies the HTTP client's SSRF redirect check to
   the initial URL, every redirect hop and any later page navigation, so a

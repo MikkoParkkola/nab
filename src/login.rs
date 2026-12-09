@@ -702,7 +702,6 @@ mod tests {
             totp: None,
             has_totp: false,
             passkey_credential_id: None,
-            matched_host: None,
         };
 
         LoginFlow::fill_form_with_credential(&mut form, &credential).unwrap();
