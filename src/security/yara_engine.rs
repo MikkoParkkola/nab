@@ -687,7 +687,10 @@ fn redaction_ranges(bytes: &[u8], matches: &[SignatureMatch]) -> Vec<Range<usize
                 // on the payload lines after BEGIN. Each BEGIN line is walked
                 // once, however many hits it holds.
                 if key_lines_done.insert(start_line) {
-                    let block_end = key_block_end(bytes, &newlines, end_line);
+                    // END must carry the BEGIN marker's label (RSA, EC, …).
+                    let mut end_marker = b"-----END".to_vec();
+                    end_marker.extend_from_slice(&bytes[first + b"-----BEGIN".len()..end]);
+                    let block_end = key_block_end(bytes, &newlines, end_line, &end_marker);
                     ranges.push(start_line..block_end.unwrap_or(end_line));
                 }
                 continue;
@@ -726,17 +729,22 @@ const KEY_BLOCK_RULE: &str = "secret_private_key_block";
 /// Payload lines are base64, `Proc-Type:` / `DEK-Info:` headers and blank lines.
 /// A line ending in `=` padding closes the payload: only blank lines and END
 /// may follow it. The block counts as a key only when its base64 lines hold
-/// `MIN_KEY_PAYLOAD` characters in total; then it goes through its END line,
-/// or, with no END, through its last payload line. Below that, only the marker
+/// `MIN_KEY_PAYLOAD` characters in total; then it goes through its END line
+/// (`end_marker`, carrying the BEGIN marker's label), or, with no END, through
+/// its last payload line. Below that, only the marker
 /// lines go, so a prose BEGIN followed by a one-word heading keeps the heading.
-fn key_block_end(bytes: &[u8], newlines: &[usize], mut at: usize) -> Option<usize> {
-    let end_marker = format!("-----END {}-----", "PRIVATE KEY");
+fn key_block_end(
+    bytes: &[u8],
+    newlines: &[usize],
+    mut at: usize,
+    end_marker: &[u8],
+) -> Option<usize> {
     let (mut last_payload, mut base64_chars, mut padded) = (None, 0, false);
     while at < bytes.len() {
         let next = line_end(newlines, bytes.len(), at + 1);
         let line = bytes[at + 1..next].trim_ascii();
         at = next;
-        if line == end_marker.as_bytes() {
+        if line == end_marker {
             return (base64_chars >= MIN_KEY_PAYLOAD).then_some(next);
         }
         if line.is_empty() {
@@ -1277,6 +1285,77 @@ mod tests {
         format!("-----{edge} {}-----", ["PRIVATE", "KEY"].join(" "))
     }
 
+    /// A key block marker with a family label such as RSA, assembled likewise.
+    fn labelled_marker(edge: &str, label: &str) -> String {
+        format!("-----{edge} {label} {}-----", ["PRIVATE", "KEY"].join(" "))
+    }
+
+    /// `lines` wrapped base64-looking payload lines, each tagged with `tag`.
+    fn payload(tag: &str, lines: usize) -> String {
+        (0..lines)
+            .map(|i| format!("{tag}{i:02}{}\n", "Q".repeat(56)))
+            .collect::<Vec<_>>()
+            .concat()
+    }
+
+    #[test]
+    fn an_rsa_key_with_encryption_headers_loses_its_payload() {
+        let body = format!(
+            "Before.\n{}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n{}{}\nAfter.",
+            labelled_marker("BEGIN", "RSA"),
+            payload("RSAKEY", 4),
+            labelled_marker("END", "RSA")
+        );
+        let out = redacted(&body);
+        assert!(!out.contains("RSAKEY") && !out.contains("DEK-Info"), "{out}");
+        assert!(out.contains("Before.") && out.contains("After."), "{out}");
+    }
+
+    #[test]
+    fn openssh_and_ec_keys_lose_their_payload() {
+        for label in ["OPENSSH", "EC"] {
+            let body = format!(
+                "Before.\n{}\n{}{}\nAfter.",
+                labelled_marker("BEGIN", label),
+                payload("FAMKEY", 3),
+                labelled_marker("END", label)
+            );
+            let out = redacted(&body);
+            assert!(!out.contains("FAMKEY"), "{label}: {out}");
+            assert!(
+                out.contains("Before.") && out.contains("After."),
+                "{label}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_key_with_no_end_anywhere_loses_its_payload() {
+        let body = format!(
+            "Before.\n{}\n{}",
+            key_marker("BEGIN"),
+            payload("CUTKEY", 3)
+        );
+        let out = redacted(&body);
+        assert!(!out.contains("CUTKEY"), "{out}");
+        assert!(out.contains("Before."), "{out}");
+    }
+
+    #[test]
+    fn a_docs_page_mentioning_an_rsa_begin_marker_keeps_the_rest() {
+        let body = format!(
+            "# Key formats\nAn RSA key file starts with {} on its own line.\nThe body is base64, wrapped at 64 columns.\nSee the next section.",
+            labelled_marker("BEGIN", "RSA")
+        );
+        let out = redacted(&body);
+        assert!(
+            out.contains("# Key formats")
+                && out.contains("The body is base64")
+                && out.contains("See the next section."),
+            "{out}"
+        );
+    }
+
     #[test]
     fn a_wrapped_private_key_loses_every_body_line() {
         // 28 lines: two markers around 26 body lines.
@@ -1376,9 +1455,11 @@ mod tests {
         );
         let bytes = body.as_bytes();
         let newlines = newline_index(bytes);
-        assert_eq!(key_block_end(bytes, &newlines, newlines[0]), None);
+        let end = key_marker("END");
+        let end = end.as_bytes();
+        assert_eq!(key_block_end(bytes, &newlines, newlines[0], end), None);
         assert_eq!(
-            key_block_end(bytes, &newlines, newlines[1]),
+            key_block_end(bytes, &newlines, newlines[1], end),
             Some(bytes.len())
         );
     }

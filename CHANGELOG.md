@@ -13,13 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a matching secret or injection rule reaches the scanner's per-pattern match
   limit (100,000 hits). Before, only proximity rules did this, so on a page
   padded with decoy keys, a secret on a line after the limit reached the agent.
-- A private key block is now removed whole, from its BEGIN marker through its
-  END marker, when the lines between are key payload (base64, `Proc-Type:` /
-  `DEK-Info:` headers, blank lines; indentation, inner spaces and CRLF
-  allowed) holding at least one full PEM line (64 base64 characters) in
-  total. A block with no END loses its payload lines up to the first padded
-  (`=`) line. A key block mentioned in prose still removes only the marker
-  lines.
+- Private keys of every PEM family (plain PKCS#8, RSA, EC, DSA, OPENSSH,
+  ENCRYPTED and other single-word labels) are now detected, and a BEGIN
+  marker alone triggers redaction, so a key cut off before its END is caught.
+  Before, only the plain unlabelled marker pair was detected, and only when
+  both markers were present.
+- A private key block is now removed whole, from its BEGIN marker through the
+  END marker with the same label, when the lines between are key payload
+  (base64, `Proc-Type:` / `DEK-Info:` headers, blank lines; indentation, inner
+  spaces and CRLF allowed) holding at least one full PEM line (64 base64
+  characters) in total. A block with no END loses its payload lines up to the
+  first padded (`=`) line. A key block mentioned in prose still removes only
+  the marker lines.
 
 - The headless-browser path (`BrowserLogin::login`, `render_markdown`,
   `render_with_cookies`) now applies the HTTP client's SSRF redirect check to
