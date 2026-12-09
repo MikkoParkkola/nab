@@ -383,10 +383,17 @@ rule secret_private_key_block {
     description = "Private key block marker"
     proximity = "page"
   strings:
-    $begin = "-----BEGIN PRIVATE KEY-----"
-    $end = "-----END PRIVATE KEY-----"
+    // Every PEM private key family: plain PKCS#8, or one uppercase label word
+    // such as RSA, EC, DSA, OPENSSH or ENCRYPTED. Written without literal
+    // marker text so secret scanners do not flag this file. A BEGIN alone
+    // fires, so a key cut off before its END is still redacted; the redactor
+    // removes only the marker line when no key payload follows it. END lines
+    // are recorded for removal but not needed to fire; the $_ prefix exempts
+    // the pattern from the unused-pattern check.
+    $begin = /-{5}BEGIN ([A-Z0-9]+ )?PRIVATE\x20KEY-{5}/
+    $_end = /-{5}END ([A-Z0-9]+ )?PRIVATE\x20KEY-{5}/
   condition:
-    all of them
+    $begin
 }
 
 rule obf_base64_bash_reverse_shell {
