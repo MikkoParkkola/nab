@@ -68,9 +68,16 @@ fn matcher_catches_each_pattern_and_respects_boundaries() {
         violations_in("reqwest::blocking::get(url)"),
         ["reqwest::blocking::get("]
     );
-    assert!(violations_in("let c = AcceleratedClient::default();").is_empty());
-    assert!(violations_in("//! reqwest::blocking::get(url).text()").is_empty());
-    assert!(violations_in("Client::default() // tls-guard: allow (test)").is_empty());
+    let none: Vec<&str> = Vec::new();
+    assert_eq!(violations_in("let c = AcceleratedClient::default();"), none);
+    assert_eq!(
+        violations_in("//! reqwest::blocking::get(url).text()"),
+        none
+    );
+    assert_eq!(
+        violations_in("Client::default() // tls-guard: allow (test)"),
+        none
+    );
 }
 
 #[test]
@@ -100,9 +107,9 @@ fn no_reqwest_client_bypasses_the_shared_tls_config() {
             }
         }
     }
-    assert!(
-        problems.is_empty(),
-        "reqwest clients must use nab::tls builders:\n{}",
-        problems.join("\n")
+    assert_eq!(
+        problems,
+        Vec::<String>::new(),
+        "reqwest clients must use nab::tls builders"
     );
 }
