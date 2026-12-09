@@ -9,13 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- The YARA-X fetch screen now withholds the whole response when any secret
-  or injection pattern reaches the scanner's per-pattern match limit
-  (100,000 hits). Before, only proximity rules did this, so on a page padded
-  with decoy keys, a secret on a line after the limit reached the agent.
-- A wrapped private key block is now removed with its base64 body lines
-  (and `Proc-Type:` / `DEK-Info:` headers), not only its BEGIN and END marker
-  lines. A key block mentioned in prose still removes only the marker lines.
+- The YARA-X fetch screen now withholds the whole response when a pattern of
+  a matching secret or injection rule reaches the scanner's per-pattern match
+  limit (100,000 hits). Before, only proximity rules did this, so on a page
+  padded with decoy keys, a secret on a line after the limit reached the agent.
+- A private key block is now removed whole, from its BEGIN marker through its
+  END marker, when the lines between are key payload (base64, `Proc-Type:` /
+  `DEK-Info:` headers, blank lines; indentation and CRLF allowed). A block with
+  no END loses its wrapped base64 lines. A key block mentioned in prose still
+  removes only the marker lines.
 
 - The headless-browser path (`BrowserLogin::login`, `render_markdown`,
   `render_with_cookies`) now applies the HTTP client's SSRF redirect check to
