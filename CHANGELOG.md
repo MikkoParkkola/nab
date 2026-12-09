@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of sending the password there.
 - Headless-browser render pages no longer load frames or workers and cannot
   open popups.
+- On macOS and Windows, a server that sends an incomplete certificate chain
+  (missing intermediate) now fails, as it already did on Linux.
 
 ### Security
 
