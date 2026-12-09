@@ -1237,7 +1237,10 @@ mod tests {
             .map(|i| format!("line{i} {}\n", fake_key()))
             .collect();
         let out = redacted(&format!("intro\n{lines}outro"));
-        assert!(!out.contains(&fake_key()) && !out.contains("line8"), "{out}");
+        assert!(
+            !out.contains(&fake_key()) && !out.contains("line8"),
+            "{out}"
+        );
         assert!(out.contains("intro") && out.contains("outro"), "{out}");
     }
 
@@ -1276,7 +1279,10 @@ mod tests {
             "Intro.\n{end}\nAfter the stray end.\n{begin}\nPAIRED\n{end}\nBetween blocks.\n{begin}\nOPENTAIL1{wide}\nOPENTAIL2{wide}\nTrailing prose line."
         );
         let out = redacted(&body);
-        assert!(!out.contains("PAIRED") && !out.contains("OPENTAIL"), "{out}");
+        assert!(
+            !out.contains("PAIRED") && !out.contains("OPENTAIL"),
+            "{out}"
+        );
         assert!(
             out.contains("Intro.")
                 && out.contains("After the stray end.")
