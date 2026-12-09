@@ -112,7 +112,9 @@ pub struct SignatureMatch {
     pub description: String,
     /// Matched pattern identifiers inside the rule.
     pub pattern_ids: Vec<String>,
-    /// Byte ranges for matched patterns in the scanned body.
+    /// Byte ranges for matched patterns in the scanned body. When a pattern
+    /// reaches the scanner's match cap, the hits are replaced by one range over
+    /// the whole body, so hit locations are incomplete then.
     pub ranges: Vec<Range<usize>>,
 }
 
@@ -246,17 +248,16 @@ impl YaraEngine {
                     pattern_ids.push(pattern.identifier().to_owned());
                 }
             }
-            if let Some(groups) = &groups {
-                if saturated {
-                    // Hits past the cap were never recorded and could form a
-                    // cluster anywhere, so the whole body is withheld.
-                    ranges.clear();
-                    ranges.push(0..bytes.len());
-                } else {
-                    ranges = cluster_ranges(grouped, groups.len(), window);
-                    if ranges.is_empty() {
-                        continue; // its parts are on the page, but never together
-                    }
+            if saturated {
+                // Hits past the cap were never recorded: a secret, or a part of
+                // a cluster, may sit on any later line, so the whole body is
+                // withheld. Applies to every rule, not only proximity rules.
+                ranges.clear();
+                ranges.push(0..bytes.len());
+            } else if let Some(groups) = &groups {
+                ranges = cluster_ranges(grouped, groups.len(), window);
+                if ranges.is_empty() {
+                    continue; // its parts are on the page, but never together
                 }
             }
 
@@ -660,20 +661,40 @@ fn redaction_marker(matches: &[SignatureMatch]) -> String {
 fn redaction_ranges(bytes: &[u8], matches: &[SignatureMatch]) -> Vec<Range<usize>> {
     let newlines = newline_index(bytes);
     let mut ranges = Vec::new();
+    let mut key_lines_done = std::collections::HashSet::new();
     for signature in matches {
         // Only a rule whose match is the whole secret may be cut out of a long
         // line. Marker or header matches (PEM block, bearer prefix, AWS key id)
-        // and injection or exfiltration triggers take the whole line. A pattern
-        // at the scanner's match cap may have unrecorded hits on the same line;
-        // a rule's patterns share one list, so a capped pattern fills it too.
-        let windowed = WINDOWED_RULES.contains(&signature.rule_id.as_str())
-            && signature.ranges.len() < MAX_MATCHES_PER_PATTERN;
+        // and injection or exfiltration triggers take the whole line. A rule
+        // with a pattern at the scanner's match cap arrives as one whole-body
+        // range (see `scan`), so no recorded hit list is ever incomplete here.
+        let windowed = WINDOWED_RULES.contains(&signature.rule_id.as_str());
         for range in &signature.ranges {
+            if range.start == 0 && range.end >= bytes.len() {
+                // A whole-body range (match cap) is removed as is: line
+                // normalisation would keep a trailing newline.
+                ranges.push(0..bytes.len());
+                continue;
+            }
             let Some((first, end)) = hit_bounds(bytes, range) else {
                 continue;
             };
             let start_line = line_start(&newlines, first);
             let end_line = line_end(&newlines, bytes.len(), end);
+            let begin = bytes[first..end].starts_with(b"-----BEGIN");
+            if begin && signature.rule_id == KEY_BLOCK_RULE {
+                // The rule matches only the marker lines; the key itself is
+                // on the payload lines after BEGIN. Each BEGIN line is walked
+                // once, however many hits it holds.
+                if key_lines_done.insert(start_line) {
+                    // END must carry the BEGIN marker's label (RSA, EC, …).
+                    let mut end_marker = b"-----END".to_vec();
+                    end_marker.extend_from_slice(&bytes[first + b"-----BEGIN".len()..end]);
+                    let block_end = key_block_end(bytes, &newlines, end_line, &end_marker);
+                    ranges.push(start_line..block_end.unwrap_or(end_line));
+                }
+                continue;
+            }
             let one_line = !bytes[first..end].contains(&b'\n');
             let (start, end) = if windowed && one_line && end_line - start_line > LONG_LINE_BYTES {
                 (
@@ -698,6 +719,78 @@ fn redaction_ranges(bytes: &[u8], matches: &[SignatureMatch]) -> Vec<Range<usize
 
 /// Lines up to this length are removed whole when a rule matches on them.
 const LONG_LINE_BYTES: usize = 4096;
+/// Rule whose BEGIN marker also takes the key payload lines after it.
+const KEY_BLOCK_RULE: &str = "secret_private_key_block";
+
+/// End of the key block whose BEGIN marker line ends at `at`, or `None` when
+/// nothing after it is evidence of a key (a marker mentioned in prose).
+/// Lines are judged after trimming whitespace, so indented, tab-padded and CRLF
+/// payloads count; spaces and tabs inside a base64 line are ignored too.
+/// Payload lines are base64, `Proc-Type:` / `DEK-Info:` headers and blank lines.
+/// A line ending in `=` padding closes the payload: only blank lines and END
+/// may follow it. The block counts as a key only when its base64 lines hold
+/// `MIN_KEY_PAYLOAD` characters in total; then it goes through its END line
+/// (`end_marker`, carrying the BEGIN marker's label), or, with no END, through
+/// its last payload line. Below that, only the marker
+/// lines go, so a prose BEGIN followed by a one-word heading keeps the heading.
+fn key_block_end(
+    bytes: &[u8],
+    newlines: &[usize],
+    mut at: usize,
+    end_marker: &[u8],
+) -> Option<usize> {
+    let (mut last_payload, mut base64_chars, mut padded) = (None, 0, false);
+    while at < bytes.len() {
+        let next = line_end(newlines, bytes.len(), at + 1);
+        let line = bytes[at + 1..next].trim_ascii();
+        at = next;
+        if line == end_marker {
+            return (base64_chars >= MIN_KEY_PAYLOAD).then_some(next);
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if padded {
+            break;
+        }
+        if let Some(chars) = base64_payload(line) {
+            base64_chars += chars;
+            padded = line.ends_with(b"=");
+        } else if !is_pem_header(line) {
+            break;
+        }
+        last_payload = Some(next);
+    }
+    last_payload.filter(|_| base64_chars >= MIN_KEY_PAYLOAD)
+}
+
+/// Base64 characters on a trimmed payload line, ignoring spaces and tabs inside
+/// it, or `None` when the line holds any other byte.
+fn base64_payload(line: &[u8]) -> Option<usize> {
+    let mut chars = 0;
+    for &b in line {
+        match b {
+            b' ' | b'\t' => {}
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' => chars += 1,
+            _ => return None,
+        }
+    }
+    Some(chars)
+}
+
+/// A `Proc-Type: <value>` or `DEK-Info: <value>` header line holding no marker
+/// dash run, so a marker on a header-like line ends the walk before it.
+fn is_pem_header(line: &[u8]) -> bool {
+    line.strip_prefix(b"Proc-Type:")
+        .or_else(|| line.strip_prefix(b"DEK-Info:"))
+        .is_some_and(|value| {
+            !value.trim_ascii().is_empty() && !value.windows(5).any(|w| w == b"-----")
+        })
+}
+
+/// Base64 characters a key block's payload must hold in total before its
+/// lines are removed: one full PEM line of 64 columns.
+const MIN_KEY_PAYLOAD: usize = 64;
 /// On a longer line, a secret match is removed with this much text either side.
 const SECRET_WINDOW_BYTES: usize = 256;
 /// Rules whose every pattern matches the entire secret value.
@@ -1140,48 +1233,291 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_pattern_at_the_match_cap_removes_the_whole_line() {
-        // The scanner records MAX_MATCHES_PER_PATTERN hits per pattern; one key
-        // more on the same line has no recorded range, so windows alone would
-        // leave it.
-        let key = |i: usize| {
-            format!(
-                "sk-proj-{i:06}{}",
-                "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z".repeat(2)
-            )
-        };
-        let mut body = String::new();
-        // The scanner records exactly the first MAX_MATCHES_PER_PATTERN keys;
-        // built directly, since an 8 MB scan in a debug build passes the timeout.
-        let mut ranges = Vec::new();
-        for i in 0..=MAX_MATCHES_PER_PATTERN {
-            if i == MAX_MATCHES_PER_PATTERN {
-                // Out of reach of every recorded key's 256-byte window, so only
-                // the whole-line fallback at the cap can remove it.
-                body.push_str(&"z".repeat(300));
-            }
-            body.push_str(" \"");
-            let at = body.len();
-            body.push_str(&key(i));
-            if i < MAX_MATCHES_PER_PATTERN {
-                ranges.push(at..body.len());
-            }
-            body.push('"');
+    fn a_windowed_rule_at_the_match_cap_keeps_no_byte_of_a_long_line() {
+        // A windowed rule's hits on a long line would each keep the text
+        // between their windows; at the cap the scanner records no later hit,
+        // so nothing may be kept. The rule takes a windowed rule's name, with a
+        // short literal so the scan stays small.
+        let engine = YaraEngine::new(
+            r#"rule secret_openai_key { meta: category = "secret" strings: $k = "k=" condition: $k }"#,
+        )
+        .unwrap();
+        let line = "k=".repeat(MAX_MATCHES_PER_PATTERN + 1);
+        let body = format!("{line}\nnext line");
+        assert!(line.len() > LONG_LINE_BYTES);
+        let report = engine.scan(body.as_bytes()).unwrap();
+        let (out, screen) = redact_body(&body, &report.matches);
+        assert!(!out.contains("k="), "a hit past the cap survived");
+        assert_eq!(screen.kept_bytes, 0, "part of an unjudged body was kept");
+    }
+
+    #[test]
+    fn a_page_wide_rule_at_the_match_cap_withholds_lines_past_it() {
+        // The scanner never records hits past the cap, so a secret on a later
+        // line has no range. A short custom literal keeps the scan small.
+        let engine = YaraEngine::new(
+            r#"rule secret_cap_probe { meta: category = "secret" strings: $k = "k=" condition: $k }"#,
+        )
+        .unwrap();
+        let body = format!("{}k=last-secret\n", "k=\n".repeat(MAX_MATCHES_PER_PATTERN));
+        let report = engine.scan(body.as_bytes()).unwrap();
+        let (out, screen) = redact_body(&body, &report.matches);
+        assert!(!out.contains("last-secret"), "a hit past the cap survived");
+        assert_eq!(screen.kept_bytes, 0, "part of an unjudged body was kept");
+    }
+
+    #[test]
+    fn nine_keys_on_nine_lines_are_all_removed() {
+        let lines = (0..9)
+            .map(|i| format!("line{i} {}\n", fake_key()))
+            .collect::<Vec<_>>()
+            .concat();
+        let out = redacted(&format!("intro\n{lines}outro"));
+        assert!(
+            !out.contains(&fake_key()) && !out.contains("line8"),
+            "{out}"
+        );
+        assert!(out.contains("intro") && out.contains("outro"), "{out}");
+    }
+
+    /// A private key block marker, assembled so secret scanners skip this file.
+    fn key_marker(edge: &str) -> String {
+        format!("-----{edge} {}-----", ["PRIVATE", "KEY"].join(" "))
+    }
+
+    /// A key block marker with a family label such as RSA, assembled likewise.
+    fn labelled_marker(edge: &str, label: &str) -> String {
+        format!("-----{edge} {label} {}-----", ["PRIVATE", "KEY"].join(" "))
+    }
+
+    /// `lines` wrapped base64-looking payload lines, each tagged with `tag`.
+    fn payload(tag: &str, lines: usize) -> String {
+        (0..lines)
+            .map(|i| format!("{tag}{i:02}{}\n", "Q".repeat(56)))
+            .collect::<Vec<_>>()
+            .concat()
+    }
+
+    #[test]
+    fn an_rsa_key_with_encryption_headers_loses_its_payload() {
+        let body = format!(
+            "Before.\n{}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n{}{}\nAfter.",
+            labelled_marker("BEGIN", "RSA"),
+            payload("RSAKEY", 4),
+            labelled_marker("END", "RSA")
+        );
+        let out = redacted(&body);
+        assert!(
+            !out.contains("RSAKEY") && !out.contains("DEK-Info"),
+            "{out}"
+        );
+        assert!(out.contains("Before.") && out.contains("After."), "{out}");
+    }
+
+    #[test]
+    fn openssh_and_ec_keys_lose_their_payload() {
+        for label in ["OPENSSH", "EC"] {
+            let body = format!(
+                "Before.\n{}\n{}{}\nAfter.",
+                labelled_marker("BEGIN", label),
+                payload("FAMKEY", 3),
+                labelled_marker("END", label)
+            );
+            let out = redacted(&body);
+            assert!(!out.contains("FAMKEY"), "{label}: {out}");
+            assert!(
+                out.contains("Before.") && out.contains("After."),
+                "{label}: {out}"
+            );
         }
-        body.push_str("\nnext line");
-        let matches = [SignatureMatch {
-            rule_id: "secret_openai_key".into(),
-            category: "secret".into(),
-            severity: "critical".into(),
-            description: String::new(),
-            pattern_ids: vec!["$key".into()],
-            ranges,
-        }];
-        let out = redact_body(&body, &matches).0;
-        for i in [0, MAX_MATCHES_PER_PATTERN / 2, MAX_MATCHES_PER_PATTERN] {
-            assert!(!out.contains(&key(i)), "key {i} survived at the match cap");
-        }
-        assert!(out.contains("next line"));
+    }
+
+    #[test]
+    fn a_truncated_key_with_no_end_anywhere_loses_its_payload() {
+        let body = format!("Before.\n{}\n{}", key_marker("BEGIN"), payload("CUTKEY", 3));
+        let out = redacted(&body);
+        assert!(!out.contains("CUTKEY"), "{out}");
+        assert!(out.contains("Before."), "{out}");
+    }
+
+    #[test]
+    fn a_docs_page_mentioning_an_rsa_begin_marker_keeps_the_rest() {
+        let body = format!(
+            "# Key formats\nAn RSA key file starts with {} on its own line.\nThe body is base64, wrapped at 64 columns.\nSee the next section.",
+            labelled_marker("BEGIN", "RSA")
+        );
+        let out = redacted(&body);
+        assert!(
+            out.contains("# Key formats")
+                && out.contains("The body is base64")
+                && out.contains("See the next section."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_wrapped_private_key_loses_every_body_line() {
+        // 28 lines: two markers around 26 body lines.
+        let key_lines = (0..26)
+            .map(|i| format!("KEYBODY{i:02}{}\n", "M".repeat(56)))
+            .collect::<Vec<_>>()
+            .concat();
+        let body = format!(
+            "First paragraph.\n{}\n{key_lines}{}\nLast paragraph.",
+            key_marker("BEGIN"),
+            key_marker("END")
+        );
+        let out = redacted(&body);
+        assert!(!out.contains("KEYBODY"), "{out}");
+        assert!(
+            out.contains("First paragraph.") && out.contains("Last paragraph."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_begin_with_no_later_end_takes_only_its_wide_payload_lines() {
+        // A stray END before the first BEGIN pairs with nothing. The last BEGIN
+        // has no END after it: its wrapped payload lines go, and the prose line
+        // after them stays.
+        let (begin, end) = (key_marker("BEGIN"), key_marker("END"));
+        let wide = "M".repeat(56);
+        let body = format!(
+            "Intro.\n{end}\nAfter the stray end.\n{begin}\nPAIRED{wide}{wide}\n{end}\nBetween blocks.\n{begin}\nOPENTAIL1{wide}\nOPENTAIL2{wide}\nTrailing prose line."
+        );
+        let out = redacted(&body);
+        assert!(
+            !out.contains("PAIRED") && !out.contains("OPENTAIL"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Intro.")
+                && out.contains("After the stray end.")
+                && out.contains("Between blocks.")
+                && out.contains("Trailing prose line."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_paired_key_block_goes_whole_despite_padding_crlf_and_blank_lines() {
+        // Tolerant PEM readers accept indented, tab-padded and CRLF lines and a
+        // blank line inside the payload; every line up to END must still go.
+        let body = format!(
+            "Before.\r\n{}\r\n  MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\r\n\r\n\tSECONDHALFAgEAAoIBAQDJ8Mx1zQ2kLpNw7Rt5Yv\t\r\n   TAIL==  \r\n{}\r\nAfter.",
+            key_marker("BEGIN"),
+            key_marker("END")
+        );
+        let out = redacted(&body);
+        assert!(
+            !out.contains("MIIE") && !out.contains("SECONDHALF") && !out.contains("TAIL=="),
+            "{out}"
+        );
+        assert!(out.contains("Before.") && out.contains("After."), "{out}");
+    }
+
+    #[test]
+    fn a_key_with_spaces_inside_its_base64_lines_goes_whole() {
+        let body = format!(
+            "Before.\n{}\nMIIE vQIB ADAN Bgkq hkiG 9w0B AQEF AASC BKcw ggSj AgEA AoIB\nAQDJ\t8Mx1 zQ2k LpNw 7Rt5 Yv3d Ef6h Ij9k Lm2n Op5q Rs8t Uv1w\n{}\nAfter.",
+            key_marker("BEGIN"),
+            key_marker("END")
+        );
+        let out = redacted(&body);
+        assert!(!out.contains("MIIE") && !out.contains("Uv1w"), "{out}");
+        assert!(out.contains("Before.") && out.contains("After."), "{out}");
+    }
+
+    #[test]
+    fn an_unterminated_key_of_short_lines_loses_them_all() {
+        let short = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1w";
+        let body = format!(
+            "Before.\n{}\nSHORTA{short}\nSHORTB{short}\nSHORTC{short}\nAfter the key.",
+            key_marker("BEGIN")
+        );
+        let out = redacted(&format!("{body}\n{}", key_marker("END")));
+        assert!(!out.contains("SHORT"), "{out}");
+        assert!(
+            out.contains("Before.") && out.contains("After the key."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_header_line_holding_another_marker_ends_the_earlier_walk() {
+        let body = format!(
+            "{}\nProc-Type: 4,ENCRYPTED {}\n{}\n{}",
+            key_marker("BEGIN"),
+            key_marker("BEGIN"),
+            "M".repeat(64),
+            key_marker("END")
+        );
+        let bytes = body.as_bytes();
+        let newlines = newline_index(bytes);
+        let end = key_marker("END");
+        let end = end.as_bytes();
+        assert_eq!(key_block_end(bytes, &newlines, newlines[0], end), None);
+        assert_eq!(
+            key_block_end(bytes, &newlines, newlines[1], end),
+            Some(bytes.len())
+        );
+    }
+
+    #[test]
+    fn a_prose_begin_and_a_later_end_keep_a_one_word_heading_between() {
+        let body = format!(
+            "A key file starts with {}.\nOverview\n{}\nClosing paragraph.",
+            key_marker("BEGIN"),
+            key_marker("END")
+        );
+        let out = redacted(&body);
+        assert!(
+            out.contains("Overview") && out.contains("Closing paragraph."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn an_unterminated_key_stops_at_its_padding() {
+        let wide = "M".repeat(60);
+        let body = format!(
+            "{}\nPAYLOADA{wide}\nPAYLOADB{wide}==\nOverview\nProse after the key.",
+            key_marker("BEGIN")
+        );
+        let out = redacted(&format!("{body}\nThe end is {}.", key_marker("END")));
+        assert!(!out.contains("PAYLOAD"), "{out}");
+        assert!(
+            out.contains("Overview") && out.contains("Prose after the key."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_prose_begin_mention_keeps_a_one_word_heading_after_it() {
+        let body = format!(
+            "A key file starts with {}.\nOverview\nIt ends with {}.\nClosing paragraph.",
+            key_marker("BEGIN"),
+            key_marker("END")
+        );
+        let out = redacted(&body);
+        assert!(
+            out.contains("Overview") && out.contains("Closing paragraph."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn private_key_markers_mentioned_in_prose_keep_the_paragraphs_between() {
+        let body = format!(
+            "A key file starts with {}.\nThe body lines are base64, wrapped at 64 columns.\nIt ends with {}.\nClosing paragraph.",
+            key_marker("BEGIN"),
+            key_marker("END")
+        );
+        let out = redacted(&body);
+        assert!(
+            out.contains("The body lines are base64") && out.contains("Closing paragraph."),
+            "{out}"
+        );
     }
 
     #[test]
