@@ -246,7 +246,10 @@ impl OnePasswordAuth {
     /// when multiple credentials exist for the same domain.
     pub fn get_all_credentials_for_url(&self, url: &str) -> Result<Vec<Credential>> {
         let logins = self.get_all_logins_for_url(url)?;
-        Ok(logins.into_iter().map(SavedLogin::into_credential).collect())
+        Ok(logins
+            .into_iter()
+            .map(SavedLogin::into_credential)
+            .collect())
     }
 
     /// Every matching login, exact-host matches first, each with how its
