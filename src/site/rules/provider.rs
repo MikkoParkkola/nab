@@ -537,8 +537,7 @@ impl ApiRuleProvider {
 
     /// Fetch using a fresh standard `reqwest::Client` (ALPN negotiation).
     async fn fetch_body_standard(&self, api_url: &str, cookies: Option<&str>) -> Result<String> {
-        let standard_client = reqwest::Client::builder()
-            .use_rustls_tls()
+        let standard_client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .gzip(true)
             .brotli(true)
             .connect_timeout(std::time::Duration::from_secs(10))

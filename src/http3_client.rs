@@ -40,7 +40,7 @@ impl Http3Client {
     ///
     /// Performs a HEAD request and inspects the `alt-svc` response header.
     pub async fn supports_h3(url: &str) -> bool {
-        let Ok(client) = reqwest::Client::builder().build() else {
+        let Ok(client) = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2).build() else {
             return false;
         };
         let Ok(resp) = client.head(url).send().await else {
@@ -85,19 +85,7 @@ pub struct Http3Client {
 impl Http3Client {
     /// Create a new HTTP/3 client
     pub fn new(profile: BrowserProfile) -> Result<Self> {
-        // Install crypto provider
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
-        // Build TLS config
-        let mut roots = rustls::RootCertStore::empty();
-        let certs = rustls_native_certs::load_native_certs();
-        for cert in certs.certs {
-            let _ = roots.add(cert);
-        }
-
-        let tls_config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let tls_config = crate::tls::client_config(crate::tls::Alpn::H3);
 
         // Configure QUIC
         let mut transport = quinn::TransportConfig::default();
@@ -218,7 +206,7 @@ impl Http3Client {
     ///
     /// Performs a HEAD request and inspects the `alt-svc` response header.
     pub async fn supports_h3(url: &str) -> bool {
-        let Ok(client) = reqwest::Client::builder().build() else {
+        let Ok(client) = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2).build() else {
             return false;
         };
         let Ok(resp) = client.head(url).send().await else {

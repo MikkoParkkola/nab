@@ -586,7 +586,7 @@ fn fetch_jina_reader(url: &str) -> Option<String> {
 
     tracing::debug!("Fetching Jina reader fallback: {}", jina_url);
 
-    let client = reqwest::blocking::Client::builder()
+    let client = crate::tls::blocking_builder(crate::tls::Alpn::Http1And2)
         .timeout(std::time::Duration::from_secs(JINA_TIMEOUT_SECS))
         .build()
         .ok()?;
