@@ -669,6 +669,7 @@ impl<'a> SecretTarget<'a> {
         })
     }
 }
+
 /// Submit a filled login form that carries a user-supplied password, with the
 /// same protections as [`LoginFlow`]: only to the host `login_url` is on,
 /// never over plain HTTP once the login reached HTTPS, and never resent by a
