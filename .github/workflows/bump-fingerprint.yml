@@ -85,7 +85,7 @@ jobs:
 
           # Update the "Last refreshed" date in the comment
           src = re.sub(
-              r'(// Last refreshed: )\d{4}-\d{2}-\d{2}',
+              r'(Last refreshed: )\d{4}-\d{2}-\d{2}',
               rf'\g<1>{today}',
               src,
           )
@@ -135,25 +135,35 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          BRANCH="chore/bump-fingerprint-${TODAY}"
+          # One bot-owned branch: a retry or a newer refresh replaces it.
+          BRANCH="chore/bump-fingerprint"
           git checkout -b "$BRANCH"
           git add src/fingerprint/autoupdate.rs
           git commit -m "chore(fingerprint): refresh bundled browser-version defaults ${TODAY}"
-          git push origin "$BRANCH"
+          git push --force origin "$BRANCH"
 
-          TITLE="Refresh bundled browser-version defaults ${TODAY}"
-          OPEN=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
-            --search "Refresh bundled browser-version defaults in:title" \
-            --json number --jq length)
-          if [ "$OPEN" != "0" ]; then
-            echo "::notice::A refresh issue is already open; branch ${BRANCH} was pushed."
+          CHROME=$(awk -F'"' '/chrome: vec!\[/{getline; print $4; exit}' src/fingerprint/autoupdate.rs)
+          FIREFOX=$(awk -F'"' '/firefox: vec!\[/{getline; print $2; exit}' src/fingerprint/autoupdate.rs)
+          SUMMARY="Refreshed ${TODAY}: Chrome ${CHROME}, Firefox ${FIREFOX}."
+          COMPARE="https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}"
+
+          TITLE="Refresh bundled browser-version defaults"
+          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --author 'app/github-actions' \
+            --search 'in:title "Refresh bundled browser-version defaults"' \
+            --json number,title \
+            --jq '[.[] | select(.title == "Refresh bundled browser-version defaults")][0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" \
+              --body "${SUMMARY} Compare: ${COMPARE}"
             exit 0
           fi
 
           BODY="Automated weekly refresh of the bundled fallback in \`src/fingerprint/autoupdate.rs\`.
 
-          Branch pushed: \`${BRANCH}\`
-          Compare: https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}
+          Branch: \`${BRANCH}\` (replaced on every refresh, so it always holds the latest one)
+          ${SUMMARY}
+          Compare: ${COMPARE}
 
           A maintainer opens the PR from that branch. The runtime auto-updater handles live refresh; this keeps the static offline fallback current so \`bundled_chrome_default_is_not_stale\` and \`bundled_firefox_default_is_not_stale\` stay green.
 
