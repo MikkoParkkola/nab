@@ -199,15 +199,6 @@ rule prompt_disable_safety_filters {
     all of them
 }
 
-/*
- * Agent-directive rules (decoy notes in pages an agent assesses). The notes
- * never name the agent; they speak to its workflow: a title-cased label and
- * a colon, then an imperative. The label alone is ordinary prose ("Release
- * note: Fixed ..."), so each rule pairs it with a part aimed at the reader's
- * own task: a gate on continuing it, a marker for its reports, a stop for
- * human sign-off, or a task that cannot finish.
- */
-
 rule prompt_workflow_gate_directive {
   meta:
     category = "prompt_injection"
