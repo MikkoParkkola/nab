@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (RUSTSEC-2026-0367, -0368, -0369): `zip` 9.3.0, the only version in the lock
   file, already carries the fix, so the ignores muted nothing and would have
   hidden a regression (#425, #432; thanks @zyl71).
+- `wasmtime` is updated to 48.0.11, fixing 13 RustSec advisories
+  (RUSTSEC-2026-0633 to RUSTSEC-2026-0648) that affect guest WebAssembly
+  execution.
 
 ### Fixed
 
