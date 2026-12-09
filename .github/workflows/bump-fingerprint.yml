@@ -84,14 +84,7 @@ jobs:
               for i in range(4)
           )
 
-          src = open(source_path).read()
-
-          # Update the "Last refreshed" date in the comment
-          src = re.sub(
-              r'(Last refreshed: )\d{4}-\d{2}-\d{2}',
-              rf'\g<1>{today}',
-              src,
-          )
+          original = open(source_path).read()
 
           # Replace chrome vec! body — match lines between vec![ and the closing ],
           # anchored so we only touch the chrome field inside the Default impl.
@@ -104,11 +97,22 @@ jobs:
           src = re.sub(
               r'(            chrome: vec!\[)\n(?:[ \t]+[^\n]+\n)+(            \],)',
               replace_chrome,
-              src,
+              original,
           )
           src = re.sub(
               r'(            firefox: vec!\[)\n(?:[ \t]+[^\n]+\n)+(            \],)',
               replace_ff,
+              src,
+          )
+
+          # Touch the "Last refreshed" date only when a version changed, so an
+          # unchanged week leaves the file (and the workflow) idle.
+          if src == original:
+              print("versions unchanged")
+              sys.exit(0)
+          src = re.sub(
+              r'(Last refreshed: )\d{4}-\d{2}-\d{2}',
+              rf'\g<1>{today}',
               src,
           )
 
