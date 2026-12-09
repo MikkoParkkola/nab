@@ -140,7 +140,7 @@ jobs:
       # it; a crate-wide -Dwarnings would trip the dormant session helpers.
       - name: TLS unit tests (Windows)
         if: matrix.name == 'windows-cli-hermetic'
-        run: cargo test --locked --lib tls::
+        run: "cargo test --locked --lib tls::"
         env:
           NAB_NET_TESTS: "0"
           RUSTFLAGS: ${{ matrix.rustflags }}
