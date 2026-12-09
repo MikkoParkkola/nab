@@ -166,8 +166,7 @@ impl LoginTool {
             AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?
         };
         // The flow submits exactly the credential checked or chosen above.
-        let login_flow = LoginFlow::new(client, true, resolved_cookies)
-            .with_credential(credential);
+        let login_flow = LoginFlow::new(client, true, resolved_cookies).with_credential(credential);
 
         let result = login_flow
             .login(&self.url)

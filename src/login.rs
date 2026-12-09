@@ -719,9 +719,12 @@ mod tests {
     #[test]
     fn credentials_are_only_submitted_to_the_login_host() {
         let login = "https://github.com/login";
-        assert!(ensure_same_host(login, "https://github.com/session").is_ok());
-        assert!(ensure_same_host(login, "https://evil.example/collect").is_err());
-        assert!(ensure_same_host(login, "https://api.github.com/session").is_err());
+        let same = ensure_same_host(login, "https://github.com/session");
+        assert!(same.is_ok());
+        let other = ensure_same_host(login, "https://evil.example/collect");
+        assert!(other.is_err());
+        let subdomain = ensure_same_host(login, "https://api.github.com/session");
+        assert!(subdomain.is_err());
     }
 
     #[test]

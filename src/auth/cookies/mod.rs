@@ -979,9 +979,7 @@ impl CredentialRetriever {
         let temp_db_str = temp_db
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("Invalid temp database path"))?;
-        let output = Command::new("sqlite3")
-            .args(["-json", temp_db_str, query])
-            .output();
+        let output = Command::new("sqlite3").args(["-json", temp_db_str, query]).output();
 
         let _ = std::fs::remove_dir_all(&temp_dir);
 

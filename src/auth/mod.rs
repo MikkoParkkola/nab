@@ -117,7 +117,6 @@ struct OpField {
 #[derive(Debug, Deserialize)]
 struct OpListItem {
     id: String,
-    title: String,
     urls: Option<Vec<OpUrl>>,
 }
 
@@ -429,7 +428,8 @@ fn saved_url_match(href: &str, visited: &url::Host<String>) -> Option<HostMatch>
 /// free text and never select a credential; only saved URLs do.
 fn item_match(item: &OpListItem, host: &url::Host<String>) -> Option<(HostMatch, String)> {
     let urls = item.urls.as_deref().unwrap_or_default();
-    let (m, href) = urls.iter()
+    let (m, href) = urls
+        .iter()
         .filter_map(|u| Some((saved_url_match(&u.href, host)?, &u.href)))
         .min_by_key(|(m, _)| *m)?;
     Some((m, host_of(href)?.to_string()))
@@ -611,10 +611,9 @@ mod tests {
         );
     }
 
-    fn item(title: &str, hrefs: &[&str]) -> OpListItem {
+    fn item(id: &str, hrefs: &[&str]) -> OpListItem {
         OpListItem {
-            id: "id".to_owned(),
-            title: title.to_owned(),
+            id: id.to_owned(),
             urls: Some(
                 hrefs
                     .iter()
@@ -676,11 +675,8 @@ mod tests {
     fn title_never_selects_a_credential() {
         let host = host_of("https://github.com").expect("host");
         assert!(item_match(&item("github.com", &[]), &host).is_none());
-        let no_urls = OpListItem {
-            id: "id".to_owned(),
-            title: "github.com".to_owned(),
-            urls: None,
-        };
+        let listed = br#"{"id": "1", "title": "github.com", "urls": null}"#;
+        let no_urls: OpListItem = serde_json::from_slice(listed).expect("item");
         assert!(item_match(&no_urls, &host).is_none());
     }
 
@@ -715,7 +711,7 @@ mod tests {
         ];
         let ranked: Vec<_> = rank_items(items, &host)
             .into_iter()
-            .map(|(item, check)| (item.title, check))
+            .map(|(item, check)| (item.id, check))
             .collect();
         let parent = HostCheck::Confirm {
             saved_host: "github.com".to_owned(),
