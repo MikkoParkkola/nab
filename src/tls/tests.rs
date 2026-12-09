@@ -227,6 +227,60 @@ fn deny_list_holds_eight_distinct_advisory_hashes() {
     assert_eq!(unique.len(), 8);
 }
 
+/// Common name of an X.509 name, parsed by `BoringSSL` (nab itself has no
+/// X.509 parser).
+fn common_name(name: &btls::x509::X509NameRef) -> String {
+    name.entries_by_nid(btls::nid::Nid::COMMONNAME)
+        .next()
+        .and_then(|entry| entry.data().as_utf8().ok())
+        .map(|cn| cn.to_string())
+        .unwrap_or_default()
+}
+
+/// Guards the hand-typed hash constants: the six TLS entries must equal the
+/// SPKI hashes computed from the published intermediates, so a typo fails.
+/// The two code-signing entries (the last two) cannot affect TLS and have no
+/// fixture; they are covered only by the distinctness test above.
+#[test]
+fn tls_deny_list_entries_match_the_published_intermediates() {
+    use std::collections::BTreeSet;
+
+    let mut computed = BTreeSet::new();
+    for (_, chain) in published_chains() {
+        for der in &chain[1..] {
+            let cert = btls::x509::X509::from_der(der).unwrap();
+            let subject = common_name(cert.subject_name());
+            let issuer = common_name(cert.issuer_name());
+            // The intermediates proper: skips the self-issued key-rollover
+            // certificates (subject == issuer) and anything that is not one.
+            if subject.starts_with("EM ") && subject.contains(" TLS CA - G3") && subject != issuer {
+                computed.insert(spki_sha256(der).unwrap());
+            }
+        }
+    }
+    assert_eq!(computed.len(), 6, "expected the six TLS intermediates");
+    let pinned: BTreeSet<[u8; 32]> = DISTRUSTED_SPKI_SHA256[..6].iter().copied().collect();
+    assert!(
+        computed == pinned,
+        "TLS entries of DISTRUSTED_SPKI_SHA256 do not match the published intermediates"
+    );
+}
+
+/// The issuer list must equal the whole-certificate SHA-256 of the four
+/// issuing roots in the fixtures.
+#[test]
+fn issuer_list_matches_the_issuing_root_fixtures() {
+    use std::collections::BTreeSet;
+
+    let computed: BTreeSet<[u8; 32]> = all_issuer_roots().iter().map(|c| sha256(c)).collect();
+    assert_eq!(computed.len(), 4);
+    let pinned: BTreeSet<[u8; 32]> = EMUDHRA_ISSUER_SHA256.iter().copied().collect();
+    assert!(
+        computed == pinned,
+        "EMUDHRA_ISSUER_SHA256 does not match the issuing-root fixtures"
+    );
+}
+
 #[test]
 fn spki_hash_matches_the_advisory_for_a_root() {
     assert_eq!(ECC_G3_ROOT_SPKI_HEX.len(), 64, "placeholder not filled");
