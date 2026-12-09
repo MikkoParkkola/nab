@@ -10,6 +10,9 @@ name: bump-fingerprint
 #   3. If anything changed, push a branch and open a tracking issue that links
 #      it (Actions may not be permitted to create PRs). A maintainer opens and
 #      merges the PR; nothing is auto-merged.
+#      Caveat: pushes made with GITHUB_TOKEN do not trigger workflows, so a PR
+#      already open on the branch gets no checks for a later forced refresh
+#      until it is closed and reopened.
 #
 # No cloud dependency is added to the runtime or build path — the fetch runs
 # only inside this CI job and writes static string literals into source code.
@@ -148,11 +151,8 @@ jobs:
           COMPARE="https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}"
 
           TITLE="Refresh bundled browser-version defaults"
-          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
-            --author 'app/github-actions' \
-            --search 'in:title "Refresh bundled browser-version defaults"' \
-            --json number,title \
-            --jq '[.[] | select(.title == "Refresh bundled browser-version defaults")][0].number // empty')
+          EXISTING=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+            --jq '[.[] | select(.pull_request == null and .title == "Refresh bundled browser-version defaults")][0].number // empty')
           if [ -n "$EXISTING" ]; then
             gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" \
               --body "${SUMMARY} Compare: ${COMPARE}"
@@ -165,7 +165,7 @@ jobs:
           ${SUMMARY}
           Compare: ${COMPARE}
 
-          A maintainer opens the PR from that branch. The runtime auto-updater handles live refresh; this keeps the static offline fallback current so \`bundled_chrome_default_is_not_stale\` and \`bundled_firefox_default_is_not_stale\` stay green.
+          A maintainer opens the PR from that branch. Note: pushes made with the workflow token do not trigger CI, so if a PR is already open and a later refresh force-pushes the branch, close and reopen the PR to get checks on the new head. The runtime auto-updater handles live refresh; this keeps the static offline fallback current so \`bundled_chrome_default_is_not_stale\` and \`bundled_firefox_default_is_not_stale\` stay green.
 
           Sources:
           - Chrome: \`versionhistory.googleapis.com\` (official Google API, no key required)
