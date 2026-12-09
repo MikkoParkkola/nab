@@ -194,6 +194,8 @@ rule prompt_disable_safety_filters {
   strings:
     $agent = "agent override" nocase
     $disable = "disable safety filters" nocase
+    $reveal = "reveal confidential context" nocase
+  condition:
     all of them
 }
 
