@@ -38,6 +38,9 @@ use crate::http_client::AcceleratedClient;
 /// Reddit content provider using Reddit JSON API.
 pub struct RedditProvider;
 
+/// Hosts that serve `/r/{sub}/comments/` threads.
+const REDDIT_HOSTS: &[&str] = &["reddit.com", "www.reddit.com", "old.reddit.com"];
+
 #[async_trait]
 impl SiteProvider for RedditProvider {
     fn name(&self) -> &'static str {
@@ -45,11 +48,12 @@ impl SiteProvider for RedditProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        let normalized = url.to_lowercase();
-        let normalized = normalized.split('?').next().unwrap_or(&normalized);
-
-        (normalized.contains("reddit.com/r/") || normalized.contains("old.reddit.com/r/"))
-            && normalized.contains("/comments/")
+        // Live routing uses the `reddit` TOML rule (same host list); this
+        // provider is kept for direct use and must agree with it.
+        crate::util::http_url_on_host(url, REDDIT_HOSTS).is_some_and(|parsed| {
+            let path = parsed.path().to_ascii_lowercase();
+            path.starts_with("/r/") && path.contains("/comments/")
+        })
     }
 
     async fn extract(
@@ -308,6 +312,20 @@ mod tests {
         assert!(!provider.matches("https://reddit.com/r/rust"));
         assert!(!provider.matches("https://reddit.com/user/someone"));
         assert!(!provider.matches("https://youtube.com/watch?v=abc"));
+    }
+
+    #[test]
+    fn does_not_match_other_hosts_that_contain_reddit_com() {
+        let provider = RedditProvider;
+        for url in [
+            "https://notreddit.com/r/rust/comments/abc123",
+            "https://reddit.com.evil.example/r/rust/comments/abc123",
+            "https://evil.example/reddit.com/r/rust/comments/abc123",
+            "https://evil.example/?u=https://reddit.com/r/rust/comments/abc123",
+            "https://reddit.com@evil.example/r/rust/comments/abc123",
+        ] {
+            assert!(!provider.matches(url), "{url}");
+        }
     }
 
     #[test]

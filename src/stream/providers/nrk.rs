@@ -155,7 +155,10 @@ impl StreamProvider for NrkProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        url.contains("tv.nrk.no") || url.contains("nrk.no/tv") || url.contains("radio.nrk.no")
+        use crate::util::http_url_on_host;
+        http_url_on_host(url, &["tv.nrk.no", "radio.nrk.no"]).is_some()
+            || http_url_on_host(url, &["nrk.no", "www.nrk.no"])
+                .is_some_and(|u| u.path() == "/tv" || u.path().starts_with("/tv/"))
     }
 
     async fn get_stream_info(&self, id: &str) -> Result<StreamInfo> {
@@ -427,5 +430,9 @@ mod tests {
         assert!(provider.matches("https://nrk.no/tv/program/KMTE50001219"));
         assert!(provider.matches("https://radio.nrk.no/program/ABC123"));
         assert!(!provider.matches("https://example.com"));
+        assert!(!provider.matches("https://evil.example/tv.nrk.no/program/X"));
+        assert!(!provider.matches("https://evil.example/nrk.no/tv/program/X"));
+        assert!(!provider.matches("https://notnrk.no/tv/program/X"));
+        assert!(!provider.matches("https://nrk.no/nyheter/tv"));
     }
 }

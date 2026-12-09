@@ -11,6 +11,18 @@ pub fn extract_domain(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Parse `url` and return it only when it is `http(s)` and its host is exactly
+/// one of `hosts` (lower-case, no port or userinfo tricks: the parser owns the
+/// host). Site routing decides on this, never on a substring of the URL text,
+/// so `blog.github.com`, `github.com.evil.example` and
+/// `evil.example/github.com/` are all rejected for `["github.com"]`.
+pub(crate) fn http_url_on_host(url: &str, hosts: &[&str]) -> Option<url::Url> {
+    let parsed = url::Url::parse(url).ok()?;
+    let on_host = matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|host| hosts.contains(&host));
+    on_host.then_some(parsed)
+}
+
 /// Build a `Referer` header value from a URL (scheme + host + `/`).
 ///
 /// Returns `None` if the URL cannot be parsed.
@@ -211,6 +223,27 @@ mod tests {
     fn extract_domain_returns_host_or_empty_string() {
         assert_eq!(extract_domain("https://example.com/path"), "example.com");
         assert_eq!(extract_domain("not a url"), "");
+    }
+
+    #[test]
+    fn http_url_on_host_matches_only_the_listed_hosts() {
+        use super::http_url_on_host;
+        let hosts = ["github.com", "www.github.com"];
+        assert!(http_url_on_host("https://github.com/a/b", &hosts).is_some());
+        assert!(http_url_on_host("http://WWW.GITHUB.COM/a/b", &hosts).is_some());
+        for url in [
+            "https://blog.github.com/a/b",
+            "https://gist.github.com/a/b",
+            "https://notgithub.com/a/b",
+            "https://github.com.evil.example/a/b",
+            "https://evil.example/github.com/a/b",
+            "https://evil.example/?u=https://github.com/a/b",
+            "https://github.com@evil.example/a/b",
+            "ftp://github.com/a/b",
+            "github.com/a/b",
+        ] {
+            assert_eq!(http_url_on_host(url, &hosts), None, "{url}");
+        }
     }
 
     #[test]

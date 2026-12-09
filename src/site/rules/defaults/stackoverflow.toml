@@ -15,7 +15,7 @@
 
 [site]
 name = "stackoverflow"
-patterns = ["(?i)stackoverflow\\.com/questions/\\d+"]
+patterns = ["(?i)^https?://stackoverflow\\.com/questions/\\d+"]
 
 [rewrite]
 from = "(?i)https?://stackoverflow\\.com/questions/(\\d+).*"

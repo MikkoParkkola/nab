@@ -15,8 +15,8 @@
 [site]
 name = "github-issues"
 patterns = [
-    "(?i)github\\.com/[^/]+/[^/]+/issues/\\d+",
-    "(?i)github\\.com/[^/]+/[^/]+/pull/\\d+",
+    "(?i)^https?://github\\.com/[^/]+/[^/]+/issues/\\d+",
+    "(?i)^https?://github\\.com/[^/]+/[^/]+/pull/\\d+",
 ]
 
 [rewrite]

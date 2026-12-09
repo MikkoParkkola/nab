@@ -228,27 +228,43 @@ pub(crate) fn extract_string_field(
 
 // ─── OAuth URL elicitation ────────────────────────────────────────────────────
 
-/// Known OAuth/SSO redirect hostname patterns.
-const OAUTH_HOSTS: &[&str] = &[
-    "accounts.google.com",
-    "github.com/login/oauth",
-    "login.microsoftonline.com",
-    "appleid.apple.com",
-    "facebook.com/login",
-    "twitter.com/i/oauth",
-    "x.com/i/oauth",
-    "linkedin.com/oauth",
-    "auth0.com",
-    "okta.com",
-    "pingidentity.com",
-    "onelogin.com",
-    "login.live.com",
+/// Known OAuth/SSO endpoints as `(domain, path prefix)`. The domain matches
+/// itself or any subdomain (tenant identity providers such as
+/// `acme.okta.com`); an empty prefix means any path.
+const OAUTH_ENDPOINTS: &[(&str, &str)] = &[
+    ("accounts.google.com", ""),
+    ("github.com", "/login/oauth"),
+    ("login.microsoftonline.com", ""),
+    ("appleid.apple.com", ""),
+    ("facebook.com", "/login"),
+    ("twitter.com", "/i/oauth"),
+    ("x.com", "/i/oauth"),
+    ("linkedin.com", "/oauth"),
+    ("auth0.com", ""),
+    ("okta.com", ""),
+    ("pingidentity.com", ""),
+    ("onelogin.com", ""),
+    ("login.live.com", ""),
 ];
 
-/// Returns `true` when `url` looks like an OAuth/SSO provider redirect.
+/// Returns `true` when `url` is on a known OAuth/SSO provider endpoint,
+/// decided on the parsed host and path, never on a substring of the URL.
 pub(crate) fn is_oauth_redirect(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    OAUTH_HOSTS.iter().any(|&host| lower.contains(host))
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let path = parsed.path().to_ascii_lowercase();
+    OAUTH_ENDPOINTS.iter().any(|&(domain, prefix)| {
+        let on_domain = host == domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|sub| sub.ends_with('.'));
+        let on_path = path.starts_with(prefix);
+        on_domain && on_path
+    })
 }
 
 /// Extract a human-readable service name from an OAuth URL for display in

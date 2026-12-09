@@ -56,6 +56,24 @@ fn oauth_redirect_case_insensitive() {
     ));
 }
 
+#[test]
+fn oauth_redirect_matches_host_not_substring() {
+    // Tenant IdPs live on subdomains of the provider's own domain.
+    assert!(is_oauth_redirect(
+        "https://acme.okta.com/oauth2/v1/authorize"
+    ));
+    assert!(is_oauth_redirect("https://www.facebook.com/login/"));
+    for url in [
+        "https://evil.example/accounts.google.com/o/oauth2/auth",
+        "https://evil.example/?next=https://github.com/login/oauth",
+        "https://accounts.google.com.evil.example/o/oauth2/auth",
+        "https://notokta.com/oauth2/v1/authorize",
+        "https://github.com/owner/repo",
+    ] {
+        assert!(!is_oauth_redirect(url), "{url}");
+    }
+}
+
 // ── extract_multiselect_field ────────────────────────────────────────────────
 
 #[test]
