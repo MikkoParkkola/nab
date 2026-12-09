@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-09
+
+### Upgrade notes
+
+- 1Password items are matched by their website URL only. An item that has no
+  website URL (matched by title until now) is no longer used: add the site's
+  URL to it.
+- Saved logins are no longer offered to lookalike or sibling domains, and a
+  login form that posts to a different host than the login page now fails
+  instead of sending the password there.
+- Headless-browser render pages no longer load frames or workers and cannot
+  open popups.
+- On macOS and Windows, a server that sends an incomplete certificate chain
+  (missing intermediate) now fails, as it already did on Linux.
+
 ### Security
 
 - The YARA-X fetch screen now withholds the whole response when a pattern of
