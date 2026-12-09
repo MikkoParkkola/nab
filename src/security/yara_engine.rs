@@ -1307,7 +1307,10 @@ mod tests {
             labelled_marker("END", "RSA")
         );
         let out = redacted(&body);
-        assert!(!out.contains("RSAKEY") && !out.contains("DEK-Info"), "{out}");
+        assert!(
+            !out.contains("RSAKEY") && !out.contains("DEK-Info"),
+            "{out}"
+        );
         assert!(out.contains("Before.") && out.contains("After."), "{out}");
     }
 
@@ -1331,11 +1334,7 @@ mod tests {
 
     #[test]
     fn a_truncated_key_with_no_end_anywhere_loses_its_payload() {
-        let body = format!(
-            "Before.\n{}\n{}",
-            key_marker("BEGIN"),
-            payload("CUTKEY", 3)
-        );
+        let body = format!("Before.\n{}\n{}", key_marker("BEGIN"), payload("CUTKEY", 3));
         let out = redacted(&body);
         assert!(!out.contains("CUTKEY"), "{out}");
         assert!(out.contains("Before."), "{out}");
