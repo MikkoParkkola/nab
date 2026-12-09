@@ -17,7 +17,9 @@ pub struct DrProvider {
 
 impl DrProvider {
     pub fn new() -> Result<Self> {
-        let client = Client::builder().user_agent("nab/1.0").build()?;
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .user_agent("nab/1.0")
+            .build()?;
         Ok(Self { client })
     }
 

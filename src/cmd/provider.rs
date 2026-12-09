@@ -201,7 +201,7 @@ async fn install_from_url(url: &str, base_dir: &Path) -> Result<InstalledProvide
     let base_url = url.strip_suffix(".wasm").unwrap_or(url);
     let manifest_url = format!("{base_url}.manifest.toml");
 
-    let client = reqwest::Client::new();
+    let client = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2).build()?;
 
     let manifest_bytes = client
         .get(&manifest_url)

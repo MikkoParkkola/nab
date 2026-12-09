@@ -7,8 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-09
+
+### Upgrade notes
+
+- 1Password items are matched by their website URL only. An item that has no
+  website URL (matched by title until now) is no longer used: add the site's
+  URL to it.
+- Saved logins are no longer offered to lookalike or sibling domains, and a
+  login form that posts to a different host than the login page now fails
+  instead of sending the password there.
+- Headless-browser render pages no longer load frames or workers and cannot
+  open popups.
+- On macOS and Windows, a server that sends an incomplete certificate chain
+  (missing intermediate) now fails, as it already did on Linux.
+
 ### Security
 
+- The YARA-X fetch screen now withholds the whole response when a pattern of
+  a matching secret or injection rule reaches the scanner's per-pattern match
+  limit (100,000 hits). Before, only proximity rules did this, so on a page
+  padded with decoy keys, a secret on a line after the limit reached the agent.
+- Private keys of every PEM family (plain PKCS#8, RSA, EC, DSA, OPENSSH,
+  ENCRYPTED and other single-word labels) are now detected, and a BEGIN
+  marker alone triggers redaction, so a key cut off before its END is caught.
+  Before, only the plain unlabelled marker pair was detected, and only when
+  both markers were present.
+- A private key block is now removed whole, from its BEGIN marker through the
+  END marker with the same label, when the lines between are key payload
+  (base64, `Proc-Type:` / `DEK-Info:` headers, blank lines; indentation, inner
+  spaces and CRLF allowed) holding at least one full PEM line (64 base64
+  characters) in total. A block with no END loses its payload lines up to the
+  first padded (`=`) line. A key block mentioned in prose still removes only
+  the marker lines.
+- Saved logins are now matched to a site by host, not by substring. A
+  1Password, Keychain or Brave/Chrome login is used only when the site's host
+  equals the saved URL's host or is a subdomain of it, so a lookalike such as
+  `ithub.com`, `evilgithub.com` or `github.com.evil.io` no longer receives the
+  `github.com` password or TOTP. A parent-domain login covers a subdomain only
+  inside the same registrable domain, so a login saved for a public suffix
+  (`github.io`) or a hosting provider never covers tenant sites under it, and
+  exact-host logins are preferred over parent-domain ones. Item titles no
+  longer select a credential: a 1Password item without a website URL is not
+  used, so add the URL to such items (a URL without a scheme must be a bare
+  `host` or `host:port`). A URL with no host gets no credential. The login flow
+  submits the password and OTP only to the host the login started on, never
+  over plain HTTP once any page, redirect or submission of the login was
+  HTTPS, and never lets a redirect resend them to another host. It generates
+  the TOTP only for the chosen item, when the MFA form is submitted, and
+  recognises an OTP field by its type whatever its label; SMS and email
+  codes are the only fallback. A URI with a scheme but no host (`tel:`, `mailto:`) is never read
+  as a host. `Credential` debug output no longer shows the password or TOTP.
+  The MCP `login` tool asks before using a login saved for a different host
+  than the one being visited, naming only the two hosts, whether the login
+  was the only match or picked from several, and logs in with exactly the
+  login it checked. A password typed into the MCP `login` tool gets the same
+  host, HTTPS and redirect protections.
 - The headless-browser path (`BrowserLogin::login`, `render_markdown`,
   `render_with_cookies`) now applies the HTTP client's SSRF redirect check to
   the initial URL, every redirect hop and any later page navigation, so a
@@ -28,6 +82,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (RUSTSEC-2026-0367, -0368, -0369): `zip` 9.3.0, the only version in the lock
   file, already carries the fix, so the ignores muted nothing and would have
   hidden a regression (#425, #432; thanks @zyl71).
+- `wasmtime` is updated to 48.0.11, fixing 14 RustSec advisories that affect
+  guest WebAssembly execution: RUSTSEC-2026-0633 to RUSTSEC-2026-0643 and
+  RUSTSEC-2026-0646 to RUSTSEC-2026-0648.
+- `serde_json` is updated to 1.0.157, fixing RUSTSEC-2026-0649 (a `RawValue`
+  read from a map skipped JSON validation), RUSTSEC-2026-0650 (parsing
+  untrusted input could overflow the stack) and RUSTSEC-2026-0659.
+- Every rustls connection except the Chrome DevTools (CDP) socket now uses one
+  verifier that refuses the eight
+  compromised eMudhra intermediate CAs (October 2026), their Sectigo
+  cross-signs and chains built through a key-rollover certificate. A chain
+  must pass rustls-webpki's path check, which distrusts those keys, and then
+  the operating system's verifier. On macOS and Windows the chain the OS
+  builds is checked against the same keys too, so an intermediate the OS
+  fetches itself is caught. WebSocket, HTTP/3 and the heartbeat now use the
+  OS verifier as well, rather than raw system roots. On macOS and Windows a
+  server that sends an incomplete chain now fails, as it already did on Linux.
+- The LinkedIn impersonation client now matches the URL's host, not a
+  substring of the URL. Redirects that leave linkedin.com go through the
+  standard client without LinkedIn cookies. Its root store drops every root
+  that issued or cross-signed the compromised eMudhra intermediates; BoringSSL
+  offers no hook to check the keys themselves.
+- Bundled roots updated to webpki-roots 1.0.12 (RUSTSEC-2026-0381).
 
 ### Fixed
 
@@ -36,6 +112,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dictionary in front of it, and keeps a word space where a text-array
   positioning gap is wide enough to be one. A count that cannot be read is
   omitted instead of being reported as a single page.
+
+### Changed
+
+- The bundled fallback browser versions are refreshed to Chrome 159 and
+  Firefox 162. The weekly `bump-fingerprint` workflow now opens a tracking
+  issue for its pushed branch instead of a pull request.
 
 ## [0.13.3] - 2026-11-22
 
