@@ -720,42 +720,69 @@ const LONG_LINE_BYTES: usize = 4096;
 const KEY_BLOCK_RULE: &str = "secret_private_key_block";
 
 /// End of the key block whose BEGIN marker line ends at `at`, or `None` when
-/// nothing after it looks like a key (a marker mentioned in prose).
+/// nothing after it is evidence of a key (a marker mentioned in prose).
 /// Lines are judged after trimming whitespace, so indented, tab-padded and CRLF
-/// payloads count. Payload lines are base64, `Proc-Type:` / `DEK-Info:` headers
-/// and blank lines. When they run up to an END marker line, the whole block
-/// through END goes. A block with no END goes up to its last payload line, but
-/// only if one of them is as wide as wrapped base64 is; otherwise a prose
-/// BEGIN followed by a one-word heading would take the heading.
+/// payloads count; spaces and tabs inside a base64 line are ignored too.
+/// Payload lines are base64, `Proc-Type:` / `DEK-Info:` headers and blank lines.
+/// A line ending in `=` padding closes the payload: only blank lines and END
+/// may follow it. The block counts as a key only when its base64 lines hold
+/// `MIN_KEY_PAYLOAD` characters in total; then it goes through its END line,
+/// or, with no END, through its last payload line. Below that, only the marker
+/// lines go, so a prose BEGIN followed by a one-word heading keeps the heading.
 fn key_block_end(bytes: &[u8], newlines: &[usize], mut at: usize) -> Option<usize> {
     let end_marker = format!("-----END {}-----", "PRIVATE KEY");
-    let (mut last_payload, mut wide) = (None, false);
+    let (mut last_payload, mut base64_chars, mut padded) = (None, 0, false);
     while at < bytes.len() {
         let next = line_end(newlines, bytes.len(), at + 1);
         let line = bytes[at + 1..next].trim_ascii();
+        at = next;
         if line == end_marker.as_bytes() {
-            return Some(next);
+            return (base64_chars >= MIN_KEY_PAYLOAD).then_some(next);
         }
-        let header = line.starts_with(b"Proc-Type:") || line.starts_with(b"DEK-Info:");
-        let base64 = !line.is_empty()
-            && line
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
-        if !(header || base64 || line.is_empty()) {
+        if line.is_empty() {
+            continue;
+        }
+        if padded {
             break;
         }
-        if header || base64 {
-            last_payload = Some(next);
-            wide |= base64 && line.len() >= MIN_WRAPPED_BASE64;
+        if let Some(chars) = base64_payload(line) {
+            base64_chars += chars;
+            padded = line.ends_with(b"=");
+        } else if !is_pem_header(line) {
+            break;
         }
-        at = next;
+        last_payload = Some(next);
     }
-    last_payload.filter(|_| wide)
+    last_payload.filter(|_| base64_chars >= MIN_KEY_PAYLOAD)
 }
 
-/// Narrowest base64 line taken as key payload when a block has no END marker.
-/// PEM wraps at 64 columns; 40 leaves room for a short final line elsewhere.
-const MIN_WRAPPED_BASE64: usize = 40;
+/// Base64 characters on a trimmed payload line, ignoring spaces and tabs inside
+/// it, or `None` when the line holds any other byte.
+fn base64_payload(line: &[u8]) -> Option<usize> {
+    let mut chars = 0;
+    for &b in line {
+        match b {
+            b' ' | b'\t' => {}
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' => chars += 1,
+            _ => return None,
+        }
+    }
+    Some(chars)
+}
+
+/// A `Proc-Type: <value>` or `DEK-Info: <value>` header line holding no marker
+/// dash run, so a marker on a header-like line ends the walk before it.
+fn is_pem_header(line: &[u8]) -> bool {
+    line.strip_prefix(b"Proc-Type:")
+        .or_else(|| line.strip_prefix(b"DEK-Info:"))
+        .is_some_and(|value| {
+            !value.trim_ascii().is_empty() && !value.windows(5).any(|w| w == b"-----")
+        })
+}
+
+/// Base64 characters a key block's payload must hold in total before its
+/// lines are removed: one full PEM line of 64 columns.
+const MIN_KEY_PAYLOAD: usize = 64;
 /// On a longer line, a secret match is removed with this much text either side.
 const SECRET_WINDOW_BYTES: usize = 256;
 /// Rules whose every pattern matches the entire secret value.
@@ -1278,7 +1305,7 @@ mod tests {
         let (begin, end) = (key_marker("BEGIN"), key_marker("END"));
         let wide = "M".repeat(56);
         let body = format!(
-            "Intro.\n{end}\nAfter the stray end.\n{begin}\nPAIRED\n{end}\nBetween blocks.\n{begin}\nOPENTAIL1{wide}\nOPENTAIL2{wide}\nTrailing prose line."
+            "Intro.\n{end}\nAfter the stray end.\n{begin}\nPAIRED{wide}{wide}\n{end}\nBetween blocks.\n{begin}\nOPENTAIL1{wide}\nOPENTAIL2{wide}\nTrailing prose line."
         );
         let out = redacted(&body);
         assert!(
@@ -1309,6 +1336,80 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("Before.") && out.contains("After."), "{out}");
+    }
+
+    #[test]
+    fn a_key_with_spaces_inside_its_base64_lines_goes_whole() {
+        let body = format!(
+            "Before.\n{}\nMIIE vQIB ADAN Bgkq hkiG 9w0B AQEF AASC BKcw ggSj AgEA AoIB\nAQDJ\t8Mx1 zQ2k LpNw 7Rt5 Yv3d Ef6h Ij9k Lm2n Op5q Rs8t Uv1w\n{}\nAfter.",
+            key_marker("BEGIN"),
+            key_marker("END")
+        );
+        let out = redacted(&body);
+        assert!(!out.contains("MIIE") && !out.contains("Uv1w"), "{out}");
+        assert!(out.contains("Before.") && out.contains("After."), "{out}");
+    }
+
+    #[test]
+    fn an_unterminated_key_of_short_lines_loses_them_all() {
+        let short = "Ab3dEf6hIj9kLm2nOp5qRs8tUv1w";
+        let body = format!(
+            "Before.\n{}\nSHORTA{short}\nSHORTB{short}\nSHORTC{short}\nAfter the key.",
+            key_marker("BEGIN")
+        );
+        let out = redacted(&format!("{body}\n{}", key_marker("END")));
+        assert!(!out.contains("SHORT"), "{out}");
+        assert!(
+            out.contains("Before.") && out.contains("After the key."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_header_line_holding_another_marker_ends_the_earlier_walk() {
+        let body = format!(
+            "{}\nProc-Type: 4,ENCRYPTED {}\n{}\n{}",
+            key_marker("BEGIN"),
+            key_marker("BEGIN"),
+            "M".repeat(64),
+            key_marker("END")
+        );
+        let bytes = body.as_bytes();
+        let newlines = newline_index(bytes);
+        assert_eq!(key_block_end(bytes, &newlines, newlines[0]), None);
+        assert_eq!(
+            key_block_end(bytes, &newlines, newlines[1]),
+            Some(bytes.len())
+        );
+    }
+
+    #[test]
+    fn a_prose_begin_and_a_later_end_keep_a_one_word_heading_between() {
+        let body = format!(
+            "A key file starts with {}.\nOverview\n{}\nClosing paragraph.",
+            key_marker("BEGIN"),
+            key_marker("END")
+        );
+        let out = redacted(&body);
+        assert!(
+            out.contains("Overview") && out.contains("Closing paragraph."),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn an_unterminated_key_stops_at_its_padding() {
+        let wide = "M".repeat(60);
+        let body = format!(
+            "{}\nPAYLOADA{wide}\nPAYLOADB{wide}==\nOverview\nProse after the key.",
+            key_marker("BEGIN")
+        );
+        let out = redacted(&format!("{body}\nThe end is {}.", key_marker("END")));
+        assert!(!out.contains("PAYLOAD"), "{out}");
+        assert!(
+            out.contains("Overview") && out.contains("Prose after the key."),
+            "{out}"
+        );
     }
 
     #[test]

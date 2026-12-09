@@ -15,9 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   padded with decoy keys, a secret on a line after the limit reached the agent.
 - A private key block is now removed whole, from its BEGIN marker through its
   END marker, when the lines between are key payload (base64, `Proc-Type:` /
-  `DEK-Info:` headers, blank lines; indentation and CRLF allowed). A block with
-  no END loses its wrapped base64 lines. A key block mentioned in prose still
-  removes only the marker lines.
+  `DEK-Info:` headers, blank lines; indentation, inner spaces and CRLF
+  allowed) holding at least one full PEM line (64 base64 characters) in
+  total. A block with no END loses its payload lines up to the first padded
+  (`=`) line. A key block mentioned in prose still removes only the marker
+  lines.
 
 - The headless-browser path (`BrowserLogin::login`, `render_markdown`,
   `render_with_cookies`) now applies the HTTP client's SSRF redirect check to
