@@ -142,8 +142,7 @@ impl SiteProvider for GoogleWorkspaceProvider {
 
 /// Fetch a Google export URL and return the raw bytes.
 async fn fetch_export(export_url: &str, cookie_header: &str) -> Result<bytes::Bytes> {
-    let google_client = reqwest::Client::builder()
-        .use_rustls_tls()
+    let google_client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .gzip(true)
         .brotli(true)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {

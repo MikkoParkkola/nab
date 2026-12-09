@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-09
+
+### Upgrade notes
+
+- 1Password items are matched by their website URL only. An item that has no
+  website URL (matched by title until now) is no longer used: add the site's
+  URL to it.
+- Saved logins are no longer offered to lookalike or sibling domains, and a
+  login form that posts to a different host than the login page now fails
+  instead of sending the password there.
+- Headless-browser render pages no longer load frames or workers and cannot
+  open popups.
+- On macOS and Windows, a server that sends an incomplete certificate chain
+  (missing intermediate) now fails, as it already did on Linux.
+
 ### Security
 
 - Site providers and built-in site rules now match on the parsed URL host
@@ -85,6 +100,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `serde_json` is updated to 1.0.157, fixing RUSTSEC-2026-0649 (a `RawValue`
   read from a map skipped JSON validation), RUSTSEC-2026-0650 (parsing
   untrusted input could overflow the stack) and RUSTSEC-2026-0659.
+- Every rustls connection except the Chrome DevTools (CDP) socket now uses one
+  verifier that refuses the eight
+  compromised eMudhra intermediate CAs (October 2026), their Sectigo
+  cross-signs and chains built through a key-rollover certificate. A chain
+  must pass rustls-webpki's path check, which distrusts those keys, and then
+  the operating system's verifier. On macOS and Windows the chain the OS
+  builds is checked against the same keys too, so an intermediate the OS
+  fetches itself is caught. WebSocket, HTTP/3 and the heartbeat now use the
+  OS verifier as well, rather than raw system roots. On macOS and Windows a
+  server that sends an incomplete chain now fails, as it already did on Linux.
+- The LinkedIn impersonation client now matches the URL's host, not a
+  substring of the URL. Redirects that leave linkedin.com go through the
+  standard client without LinkedIn cookies. Its root store drops every root
+  that issued or cross-signed the compromised eMudhra intermediates; BoringSSL
+  offers no hook to check the keys themselves.
+- Bundled roots updated to webpki-roots 1.0.12 (RUSTSEC-2026-0381).
 
 ### Fixed
 

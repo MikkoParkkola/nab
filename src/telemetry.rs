@@ -11,7 +11,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use rand::RngExt;
@@ -467,30 +467,8 @@ fn build_body(
     }
 }
 
-fn heartbeat_tls() -> Option<rustls::ClientConfig> {
-    // An explicit provider. install_default() would replace the ring provider
-    // the HTTP/3 and browser paths install, and the first caller wins for the
-    // whole process.
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .ok()?;
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_native_certs::load_native_certs().certs {
-        let _ = roots.add(cert);
-    }
-    if roots.is_empty() {
-        return None;
-    }
-    Some(builder.with_root_certificates(roots).with_no_client_auth())
-}
-
 fn post_blocking(url: &str, body: &[u8]) {
-    let Some(tls) = heartbeat_tls() else {
-        return;
-    };
-    let Ok(client) = reqwest::blocking::Client::builder()
-        .use_preconfigured_tls(tls)
+    let Ok(client) = crate::tls::blocking_builder(crate::tls::Alpn::Http1And2)
         .timeout(WORKER_LIMIT)
         .connect_timeout(WORKER_LIMIT)
         .user_agent("heartbeat")
@@ -536,6 +514,7 @@ fn drive(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
     use std::time::Instant;
@@ -969,9 +948,12 @@ mod tests {
     #[test]
     fn tls_config_does_not_install_a_process_provider() {
         let before = rustls::crypto::CryptoProvider::get_default().map(Arc::as_ptr);
-        let config = heartbeat_tls();
+        let config = crate::tls::client_config(crate::tls::Alpn::Http1And2);
         let after = rustls::crypto::CryptoProvider::get_default().map(Arc::as_ptr);
         assert_eq!(before, after);
-        assert!(config.is_some());
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
     }
 }
