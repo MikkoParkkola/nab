@@ -4,7 +4,6 @@
 disallowed-methods = [
     { path = "reqwest::Client::new", reason = "use nab::tls::reqwest_builder" },
     { path = "reqwest::Client::builder", reason = "use nab::tls::reqwest_builder" },
-    { path = "reqwest::Client::default", reason = "use nab::tls::reqwest_builder" },
     { path = "reqwest::blocking::Client::new", reason = "use crate::tls::blocking_builder" },
     { path = "reqwest::blocking::Client::builder", reason = "use crate::tls::blocking_builder" },
     { path = "reqwest::get", reason = "use nab::tls::reqwest_builder" },

@@ -34,7 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `serde_json` is updated to 1.0.157, fixing RUSTSEC-2026-0649 (a `RawValue`
   read from a map skipped JSON validation), RUSTSEC-2026-0650 (parsing
   untrusted input could overflow the stack) and RUSTSEC-2026-0659.
-- Every rustls connection now uses one verifier that refuses the eight
+- Every rustls connection except the Chrome DevTools (CDP) socket now uses one
+  verifier that refuses the eight
   compromised eMudhra intermediate CAs (October 2026), their Sectigo
   cross-signs and chains built through a key-rollover certificate. A chain
   must pass rustls-webpki's path check, which distrusts those keys, and then

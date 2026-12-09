@@ -1,4 +1,4 @@
-//! One TLS trust policy for every rustls connection nab opens.
+//! One TLS trust policy for the rustls connections nab opens.
 //!
 //! A certificate chain must pass rustls-webpki's own path building first
 //! (rustls-webpki >= 0.103.16 hard-distrusts the eight compromised eMudhra
@@ -6,6 +6,23 @@
 //! verifier. On macOS and Windows the chain the OS builds is also checked
 //! against the same SPKI list, because the OS may complete a chain the
 //! server never sent.
+//!
+//! Invariant: the OS verifier is consulted only after webpki has accepted a
+//! path on which no certificate, the leaf included, carries a distrusted SPKI.
+//! webpki checks each path head and each anchor against its built-in list
+//! during path building (rustls-webpki 0.103.16, `verify_cert.rs` lines 62-67
+//! and 82-87), and builds only from the certificates the server sent plus the
+//! trusted roots (no AIA fetch). The leaf's signature verifies only under its
+//! issuer's key K, and K is therefore on a clean path to a trusted root. Any
+//! chain the OS builds for the same leaf starts at a holder of K, so no OS
+//! chain choice can admit a leaf signed by a compromised key; the native
+//! chain check is defence in depth. Not covered: revoking a clean K (or the
+//! leaf) remains the OS verifier's job.
+//!
+//! Exception: the Chrome DevTools (CDP) socket in `src/cmd/browser.rs` keeps
+//! tokio-tungstenite's bundled public roots (webpki, so the same distrust
+//! applies) instead of OS roots. The impersonation client (`BoringSSL`) gets
+//! only a filtered root store from here; see `impersonate_roots`.
 
 use std::sync::Arc;
 
@@ -178,11 +195,7 @@ impl ServerCertVerifier for EnforcedVerifier {
             let mut certs = Vec::with_capacity(intermediates.len() + 1);
             certs.push(end_entity.clone());
             certs.extend(intermediates.iter().cloned());
-            if native_chain_has_distrusted_spki(&certs, server_name) {
-                return Err(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::Revoked,
-                ));
-            }
+            native_chain_check(&certs, server_name)?;
         }
         #[cfg(not(any(target_os = "macos", windows)))]
         let _ = self.native;
@@ -228,7 +241,6 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 /// SHA-256 of a certificate's DER `SubjectPublicKeyInfo`.
-#[cfg(any(target_os = "macos", windows, test))]
 fn spki_sha256(cert_der: &[u8]) -> Option<[u8; 32]> {
     let der = CertificateDer::from(cert_der);
     let anchor = webpki::anchor_from_trusted_cert(&der).ok()?;
@@ -249,7 +261,7 @@ fn spki_sha256(cert_der: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// True when any certificate in `certs` carries a distrusted SPKI.
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(test)]
 fn has_distrusted_spki<'a>(certs: impl IntoIterator<Item = &'a [u8]>) -> bool {
     certs
         .into_iter()
@@ -257,12 +269,70 @@ fn has_distrusted_spki<'a>(certs: impl IntoIterator<Item = &'a [u8]>) -> bool {
         .any(|hash| DISTRUSTED_SPKI_SHA256.contains(&hash))
 }
 
-/// The bundle minus every root that issued or cross-signed the compromised
-/// intermediates.
+/// Verdict on an OS-built chain: refused when any certificate carries a
+/// distrusted SPKI, and also when any certificate's key cannot be read, so
+/// an unparsable certificate cannot slip past the check.
+#[cfg(any(target_os = "macos", windows, test))]
+fn native_chain_verdict<'a>(ders: impl IntoIterator<Item = &'a [u8]>) -> Result<(), rustls::Error> {
+    for der in ders {
+        match spki_sha256(der) {
+            None => {
+                return Err(rustls::Error::General(
+                    "a certificate in the OS-built chain has no readable public key".into(),
+                ));
+            }
+            Some(hash) if DISTRUSTED_SPKI_SHA256.contains(&hash) => {
+                return Err(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Revoked,
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The four roots that issued or cross-signed the compromised intermediates
+/// (public certificates from the advisory's roots.json).
+const EMUDHRA_ISSUERS_PEM: &str = include_str!("tls/emudhra-issuers.pem");
+
+/// Subject DER and SPKI hash of each issuing root.
+fn emudhra_issuer_identities() -> Vec<(Vec<u8>, [u8; 32])> {
+    use rustls::pki_types::pem::PemObject as _;
+    CertificateDer::pem_slice_iter(EMUDHRA_ISSUERS_PEM.as_bytes())
+        .filter_map(Result::ok)
+        .filter_map(|cert| {
+            let subject = webpki::anchor_from_trusted_cert(&cert)
+                .ok()?
+                .subject
+                .as_ref()
+                .to_vec();
+            Some((subject, spki_sha256(&cert)?))
+        })
+        .collect()
+}
+
+/// The bundle minus every certificate for an issuing root: the same
+/// certificate, the same key under another name, or the same name with
+/// another key. `BoringSSL` offers nab no verify hook, so this is the control
+/// on the impersonation path; it cannot catch a cross-sign through a root
+/// with a different name and key.
 fn without_emudhra_issuers<'a>(bundle: &'a [CertificateDer<'a>]) -> Vec<CertificateDer<'a>> {
+    let issuers = emudhra_issuer_identities();
     bundle
         .iter()
-        .filter(|cert| !EMUDHRA_ISSUER_SHA256.contains(&sha256(cert)))
+        .filter(|cert| {
+            if EMUDHRA_ISSUER_SHA256.contains(&sha256(cert)) {
+                return false;
+            }
+            let spki = spki_sha256(cert);
+            let subject = webpki::anchor_from_trusted_cert(cert)
+                .ok()
+                .map(|anchor| anchor.subject.as_ref().to_vec());
+            !issuers.iter().any(|(issuer_subject, issuer_spki)| {
+                spki.as_ref() == Some(issuer_spki) || subject.as_ref() == Some(issuer_subject)
+            })
+        })
         .cloned()
         .collect()
 }
@@ -398,53 +468,54 @@ pub(crate) fn blocking_builder(alpn: Alpn) -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder().tls_backend_preconfigured(client_config(alpn))
 }
 
-/// True when the chain macOS builds for `certs` (leaf first) carries a
-/// distrusted SPKI. `SecTrust` may add certificates the server never sent (AIA
-/// fetch, keychain cache). Its trust verdict is ignored here: the platform
-/// verifier has already ruled; this only inspects the chain it built.
-/// Errors count as distrusted (fail closed).
+/// Checks the chain macOS builds for `certs` (leaf first). `SecTrust` may
+/// add certificates the server never sent (AIA fetch, keychain cache). Its
+/// trust verdict is ignored here: the platform verifier has already ruled;
+/// this inspects the chain `SecTrust` builds. Any failure refuses (fail
+/// closed).
+///
+/// This is defence in depth. The webpki gate has already accepted a path on
+/// which the leaf's issuing key chains to a trusted root through no
+/// distrusted key, so a different chain chosen by the OS cannot make a
+/// forged leaf acceptable.
 // ponytail: a second SecTrust evaluation per handshake; fold into one
 // evaluation if the platform verifier ever exposes its chain.
 #[cfg(target_os = "macos")]
-fn native_chain_has_distrusted_spki(
+fn native_chain_check(
     certs: &[CertificateDer<'_>],
     server_name: &ServerName<'_>,
-) -> bool {
+) -> Result<(), rustls::Error> {
     use security_framework::certificate::SecCertificate;
     use security_framework::policy::SecPolicy;
     use security_framework::secure_transport::SslProtocolSide;
     use security_framework::trust::SecTrust;
 
-    let Ok(sec_certs) = certs
+    let unavailable = |what: &str| rustls::Error::General(format!("native chain check: {what}"));
+    let sec_certs = certs
         .iter()
         .map(|cert| SecCertificate::from_der(cert))
         .collect::<Result<Vec<_>, _>>()
-    else {
-        return true;
-    };
+        .map_err(|_| unavailable("unparsable certificate"))?;
     let host = match server_name {
         ServerName::DnsName(name) => Some(name.as_ref()),
         _ => None,
     };
     let policy = SecPolicy::create_ssl(SslProtocolSide::SERVER, host);
-    let Ok(trust) = SecTrust::create_with_certificates(&sec_certs, &[policy]) else {
-        return true;
-    };
+    let trust = SecTrust::create_with_certificates(&sec_certs, &[policy])
+        .map_err(|_| unavailable("SecTrust creation failed"))?;
     let _verdict = trust.evaluate_with_error();
-    trust
-        .chain()
-        .iter()
-        .any(|cert| has_distrusted_spki([cert.to_der().as_slice()]))
+    let chain: Vec<Vec<u8>> = trust.chain().iter().map(SecCertificate::to_der).collect();
+    native_chain_verdict(chain.iter().map(Vec::as_slice))
 }
 
 /// Windows counterpart: the chain CryptoAPI builds (`CertGetCertificateChain`,
 /// which may also fetch over AIA). Errors count as distrusted (fail closed).
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn native_chain_has_distrusted_spki(
+fn native_chain_check(
     certs: &[CertificateDer<'_>],
     _server_name: &ServerName<'_>,
-) -> bool {
+) -> Result<(), rustls::Error> {
     use windows_sys::Win32::Security::Cryptography::{
         CERT_CHAIN_CONTEXT, CERT_CHAIN_PARA, CERT_STORE_ADD_ALWAYS, CERT_STORE_PROV_MEMORY,
         CertAddEncodedCertificateToStore, CertCloseStore, CertCreateCertificateContext,
@@ -452,25 +523,25 @@ fn native_chain_has_distrusted_spki(
         CertOpenStore, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
     };
 
+    let unavailable = |what: &str| rustls::Error::General(format!("native chain check: {what}"));
     let Some((leaf, rest)) = certs.split_first() else {
-        return false;
+        return Err(unavailable("empty chain"));
     };
     let encoding = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
-    let Ok(leaf_len) = u32::try_from(leaf.len()) else {
-        return true;
-    };
+    let leaf_len = u32::try_from(leaf.len()).map_err(|_| unavailable("oversized certificate"))?;
     // SAFETY: every handle comes from the matching CryptoAPI constructor, is
     // checked for null before use, and is freed exactly once below. Slices are
-    // built from counts CryptoAPI returns with the chain context.
-    unsafe {
+    // built from counts CryptoAPI returns with the chain context, and copied
+    // out before the context is freed.
+    let chain_ders = unsafe {
         let store = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, std::ptr::null());
         if store.is_null() {
-            return true;
+            return Err(unavailable("CertOpenStore failed"));
         }
         for cert in rest {
             let Ok(len) = u32::try_from(cert.len()) else {
                 CertCloseStore(store, 0);
-                return true;
+                return Err(unavailable("oversized certificate"));
             };
             CertAddEncodedCertificateToStore(
                 store,
@@ -484,7 +555,7 @@ fn native_chain_has_distrusted_spki(
         let leaf_ctx = CertCreateCertificateContext(encoding, leaf.as_ptr(), leaf_len);
         if leaf_ctx.is_null() {
             CertCloseStore(store, 0);
-            return true;
+            return Err(unavailable("unparsable leaf certificate"));
         }
         let mut para: CERT_CHAIN_PARA = std::mem::zeroed();
         para.cbSize = u32::try_from(std::mem::size_of::<CERT_CHAIN_PARA>()).unwrap_or(u32::MAX);
@@ -499,8 +570,9 @@ fn native_chain_has_distrusted_spki(
             std::ptr::null(),
             &mut chain,
         );
-        let mut distrusted = built == 0 || chain.is_null();
-        if !chain.is_null() {
+        let mut ders: Option<Vec<Vec<u8>>> = None;
+        if built != 0 && !chain.is_null() {
+            let mut collected = Vec::new();
             let simple_chains =
                 std::slice::from_raw_parts((*chain).rgpChain, (*chain).cChain as usize);
             for &simple in simple_chains {
@@ -508,19 +580,26 @@ fn native_chain_has_distrusted_spki(
                     std::slice::from_raw_parts((*simple).rgpElement, (*simple).cElement as usize);
                 for &element in elements {
                     let ctx = (*element).pCertContext;
-                    let der = std::slice::from_raw_parts(
-                        (*ctx).pbCertEncoded,
-                        (*ctx).cbCertEncoded as usize,
+                    collected.push(
+                        std::slice::from_raw_parts(
+                            (*ctx).pbCertEncoded,
+                            (*ctx).cbCertEncoded as usize,
+                        )
+                        .to_vec(),
                     );
-                    distrusted |= has_distrusted_spki([der]);
                 }
             }
+            ders = Some(collected);
+        }
+        if !chain.is_null() {
             CertFreeCertificateChain(chain);
         }
         CertFreeCertificateContext(leaf_ctx);
         CertCloseStore(store, 0);
-        distrusted
-    }
+        ders
+    };
+    let chain_ders = chain_ders.ok_or_else(|| unavailable("CertGetCertificateChain failed"))?;
+    native_chain_verdict(chain_ders.iter().map(Vec::as_slice))
 }
 
 #[cfg(test)]

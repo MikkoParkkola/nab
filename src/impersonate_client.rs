@@ -12,6 +12,7 @@
 use anyhow::{Context, Result, bail};
 use rquest::StatusCode;
 use rquest_util::{Emulation, Profile};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Registrable domains that require TLS fingerprint impersonation. A host
@@ -39,10 +40,12 @@ fn is_impersonation_host(host: &str) -> bool {
 
 /// Check whether a URL targets a domain that requires TLS impersonation.
 ///
-/// Matches the parsed host, never a substring of the URL.
+/// Matches the parsed host, never a substring of the URL, and only over
+/// https: the impersonation client attaches session cookies.
 pub fn needs_impersonation(url: &str) -> bool {
     url::Url::parse(url)
         .ok()
+        .filter(|u| u.scheme() == "https")
         .and_then(|u| u.host_str().map(is_impersonation_host))
         .unwrap_or(false)
 }
@@ -110,14 +113,25 @@ pub async fn request_impersonated(
     let cert_store = rquest::tls::trust::CertStore::from_der_certs(&roots)
         .context("Failed to build impersonation root store")?;
 
-    // Redirects are followed only inside the impersonation domains. An
-    // off-domain hop stops here and is fetched below by the standard client.
-    let redirect = rquest::redirect::Policy::custom(|attempt| {
-        if attempt.previous.len() >= MAX_REDIRECTS {
+    // Redirects are followed only inside the impersonation domains and only
+    // over https. An off-domain hop is recorded and stopped here, then fetched
+    // below by the standard client.
+    let stopped: Arc<Mutex<Option<StoppedHop>>> = Arc::default();
+    let record = Arc::clone(&stopped);
+    let redirect = rquest::redirect::Policy::custom(move |attempt| {
+        let hops = attempt.previous.len();
+        if hops >= MAX_REDIRECTS {
             attempt.error("too many redirects")
+        } else if attempt.uri.scheme_str() != Some("https") {
+            attempt.error("refusing a plaintext redirect from the impersonation client")
         } else if attempt.uri.host().is_some_and(is_impersonation_host) {
             attempt.follow()
         } else {
+            *record.lock().unwrap_or_else(PoisonError::into_inner) = Some(StoppedHop {
+                target: attempt.uri.to_string(),
+                status: attempt.status,
+                hops,
+            });
             attempt.stop()
         }
     });
@@ -179,8 +193,12 @@ pub async fn request_impersonated(
         .await
         .context("Impersonated request failed")?;
 
-    if let Some(next) = off_domain_redirect(&response)? {
-        return fetch_off_domain(&next).await;
+    let stopped = stopped
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(hop) = stopped {
+        return fetch_off_domain(method, &hop).await;
     }
 
     let status = response.status();
@@ -203,35 +221,83 @@ pub async fn request_impersonated(
     })
 }
 
-/// The redirect target when the redirect policy stopped at a hop that leaves
-/// the impersonation domains.
-fn off_domain_redirect(response: &rquest::Response) -> Result<Option<url::Url>> {
-    if !response.status().is_redirection() {
-        return Ok(None);
+/// An off-domain redirect the impersonation policy stopped at.
+#[derive(Debug)]
+struct StoppedHop {
+    target: String,
+    status: StatusCode,
+    /// Redirect hops already used before this one.
+    hops: usize,
+}
+
+/// Browser-style navigation preference for the handed-off request (the
+/// standard client otherwise prefers Markdown).
+const HANDOFF_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+
+/// Checks that an off-domain redirect may be followed as a cookie-free GET.
+///
+/// 301/302/303 turn into GET, as browsers do. A 307/308 must repeat the
+/// method and body; replaying a `LinkedIn` POST body to another origin is
+/// refused instead.
+fn handoff_allowed(method: ImpersonatedMethod, status: StatusCode) -> Result<()> {
+    match (method, status.as_u16()) {
+        (_, 301..=303) | (ImpersonatedMethod::Get, 307 | 308) => Ok(()),
+        (ImpersonatedMethod::Post, 307 | 308) => {
+            bail!("refusing to replay a POST across origins on a {status} redirect")
+        }
+        _ => bail!("unexpected redirect status {status}"),
     }
-    let Some(location) = response
-        .headers()
-        .get(rquest::header::LOCATION)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return Ok(None);
-    };
-    let base = url::Url::parse(&response.uri().to_string()).context("Invalid response URI")?;
-    let next = base.join(location).context("Invalid redirect Location")?;
-    Ok((!next.host_str().is_some_and(is_impersonation_host)).then_some(next))
+}
+
+/// The standard client truncates at its cap; the hand-off fetches one byte
+/// more, so a body past the cap is an error rather than silent truncation.
+fn within_body_cap(len: usize, target: &str) -> Result<()> {
+    let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+    if len > cap {
+        bail!("redirect target {target} exceeded the {cap}-byte body cap");
+    }
+    Ok(())
+}
+
+/// Redirect hops left for the hand-off, counted against the original request.
+fn remaining_redirects(hops_used: usize) -> Result<u32> {
+    let left = MAX_REDIRECTS.saturating_sub(hops_used + 1);
+    if left == 0 {
+        bail!("too many redirects");
+    }
+    Ok(u32::try_from(left).unwrap_or(u32::MAX))
 }
 
 /// Follow an off-domain hop with the standard client: nab's enforced TLS
 /// verifier, SSRF checks, and no cookies or extra headers (they belong to the
 /// impersonation domain and must not cross origins).
-async fn fetch_off_domain(url: &url::Url) -> Result<ImpersonatedResponse> {
+async fn fetch_off_domain(
+    method: ImpersonatedMethod,
+    hop: &StoppedHop,
+) -> Result<ImpersonatedResponse> {
+    use crate::http_client::{SafeFetchConfig, SafeRequestOptions};
+    use crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+
+    handoff_allowed(method, hop.status)?;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static(HANDOFF_ACCEPT),
+    );
+    let options = SafeRequestOptions {
+        method: reqwest::Method::GET,
+        headers,
+        config: SafeFetchConfig {
+            max_redirects: remaining_redirects(hop.hops)?,
+            // One byte over the cap reveals truncation, which becomes an error.
+            max_body_size: DEFAULT_MAX_BODY_SIZE + 1,
+            prefer_markdown: false,
+        },
+        ..SafeRequestOptions::default()
+    };
     let client = crate::http_client::AcceleratedClient::new()?;
-    let response = client
-        .fetch_safe(
-            url.as_str(),
-            &crate::http_client::SafeFetchConfig::default(),
-        )
-        .await?;
+    let response = client.request_safe(&hop.target, options).await?;
+    within_body_cap(response.body.len(), &hop.target)?;
     Ok(ImpersonatedResponse {
         status: response.status,
         content_type: response.content_type,
@@ -274,6 +340,76 @@ mod tests {
         assert!(!needs_impersonation("not a url linkedin.com"));
         assert!(needs_impersonation("https://LinkedIn.com./in/x"));
         assert!(needs_impersonation("https://de.linkedin.com/in/x"));
+    }
+
+    #[test]
+    fn requires_https_before_attaching_cookies() {
+        assert!(!needs_impersonation("http://www.linkedin.com/in/x"));
+        assert!(!needs_impersonation("ws://www.linkedin.com/"));
+    }
+
+    #[tokio::test]
+    async fn refuses_plaintext_linkedin_urls() {
+        let err = request_impersonated(
+            ImpersonatedMethod::Get,
+            "http://www.linkedin.com/in/x",
+            Some("li_at=secret"),
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("must refuse");
+        assert!(err.to_string().contains("limited to"), "{err}");
+    }
+
+    #[test]
+    fn handoff_turns_moved_and_see_other_into_get() {
+        for status in [301, 302, 303] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert!(handoff_allowed(ImpersonatedMethod::Get, status).is_ok());
+            assert!(handoff_allowed(ImpersonatedMethod::Post, status).is_ok());
+        }
+    }
+
+    #[test]
+    fn handoff_refuses_to_replay_a_post_across_origins() {
+        for status in [307, 308] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert!(handoff_allowed(ImpersonatedMethod::Get, status).is_ok());
+            let err = handoff_allowed(ImpersonatedMethod::Post, status).unwrap_err();
+            assert!(err.to_string().contains("replay a POST"), "{err}");
+        }
+    }
+
+    #[test]
+    fn handoff_only_follows_redirect_statuses() {
+        for status in [200, 304, 404] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert!(handoff_allowed(ImpersonatedMethod::Get, status).is_err());
+        }
+    }
+
+    #[test]
+    fn handoff_spends_the_original_redirect_budget() {
+        assert_eq!(remaining_redirects(0).unwrap(), 9);
+        assert_eq!(remaining_redirects(8).unwrap(), 1);
+        assert!(remaining_redirects(9).is_err());
+        assert!(remaining_redirects(MAX_REDIRECTS).is_err());
+    }
+
+    #[test]
+    fn handoff_body_over_the_cap_is_an_error() {
+        let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+        assert!(within_body_cap(cap, "https://x.example/").is_ok());
+        let err = within_body_cap(cap + 1, "https://x.example/").unwrap_err();
+        assert!(err.to_string().contains("body cap"), "{err}");
+    }
+
+    #[test]
+    fn handoff_prefers_html_like_a_browser_navigation() {
+        assert!(HANDOFF_ACCEPT.starts_with("text/html"));
+        assert!(!HANDOFF_ACCEPT.contains("markdown"));
     }
 
     #[tokio::test]

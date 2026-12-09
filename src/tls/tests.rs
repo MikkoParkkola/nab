@@ -350,6 +350,131 @@ fn issuer_filter_drops_exactly_the_four_issuers() {
     assert_eq!(without_emudhra_issuers(&bundle), vec![control]);
 }
 
+/// The raw EC point of a P-384 root, presented to rcgen as someone else's
+/// public key (rcgen signs a certificate for it with the test CA's key).
+#[derive(Debug)]
+struct ForeignP384Key(Vec<u8>);
+
+impl rcgen::PublicKeyData for ForeignP384Key {
+    fn der_bytes(&self) -> &[u8] {
+        &self.0
+    }
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ECDSA_P384_SHA384
+    }
+}
+
+fn test_ca() -> (
+    CertificateDer<'static>,
+    rcgen::Issuer<'static, rcgen::KeyPair>,
+) {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "nab tls test CA");
+    let cert = params.self_signed(&key).unwrap();
+    (cert.der().clone(), Issuer::new(params, key))
+}
+
+#[test]
+fn issuer_filter_drops_other_certificates_for_an_issuer_key_or_name() {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, DnValue, IsCa, KeyPair};
+
+    let ecc_g3 = trusted_issuer_roots()[0].clone();
+    let anchor = webpki::anchor_from_trusted_cert(&ecc_g3).unwrap();
+    // SPKI value: AlgorithmIdentifier (18 bytes) then BIT STRING header (3).
+    let point = anchor.subject_public_key_info.as_ref()[21..].to_vec();
+    assert_eq!(point.len(), 97, "uncompressed P-384 point");
+    let (control, ca) = test_ca();
+
+    // Same key as emSign ECC Root CA - G3, different name.
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "Unrelated name, eMudhra key");
+    let same_key = params.signed_by(&ForeignP384Key(point), &ca).unwrap();
+    assert_eq!(spki_sha256(same_key.der()), spki_sha256(&ecc_g3));
+
+    // Same name as emSign ECC Root CA - G3, different key.
+    let printable = |s: &str| DnValue::PrintableString(s.try_into().unwrap());
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    // Start empty: rcgen's default name already holds a CN, which would keep
+    // CN first instead of the root's C, OU, O, CN order.
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    let dn = &mut params.distinguished_name;
+    dn.push(DnType::CountryName, printable("IN"));
+    dn.push(DnType::OrganizationalUnitName, printable("emSign PKI"));
+    dn.push(
+        DnType::OrganizationName,
+        printable("eMudhra Technologies Limited"),
+    );
+    dn.push(DnType::CommonName, printable("emSign ECC Root CA - G3"));
+    let same_name = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+    assert_eq!(
+        webpki::anchor_from_trusted_cert(same_name.der())
+            .unwrap()
+            .subject
+            .as_ref(),
+        anchor.subject.as_ref(),
+        "the constructed name must encode exactly like the real root's"
+    );
+
+    let bundle = vec![
+        same_key.der().clone(),
+        same_name.der().clone(),
+        control.clone(),
+    ];
+    assert_eq!(without_emudhra_issuers(&bundle), vec![control]);
+}
+
+#[test]
+fn embedded_issuer_roots_match_the_pinned_hashes() {
+    use rustls::pki_types::pem::PemObject as _;
+    use std::collections::BTreeSet;
+
+    let embedded: BTreeSet<[u8; 32]> =
+        CertificateDer::pem_slice_iter(EMUDHRA_ISSUERS_PEM.as_bytes())
+            .map(|cert| sha256(&cert.unwrap()))
+            .collect();
+    let pinned: BTreeSet<[u8; 32]> = EMUDHRA_ISSUER_SHA256.iter().copied().collect();
+    assert_eq!(embedded.len(), 4);
+    assert!(
+        embedded == pinned,
+        "src/tls/emudhra-issuers.pem does not match EMUDHRA_ISSUER_SHA256"
+    );
+    assert_eq!(emudhra_issuer_identities().len(), 4);
+}
+
+#[test]
+fn native_verdict_refuses_an_unreadable_certificate() {
+    let err = native_chain_verdict([b"not a certificate".as_slice()]).unwrap_err();
+    assert!(
+        matches!(err, rustls::Error::General(ref m) if m.contains("no readable public key")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn native_verdict_refuses_published_chains_and_passes_a_clean_one() {
+    for (host, chain) in published_chains() {
+        assert_eq!(
+            native_chain_verdict(chain.iter().map(AsRef::as_ref)),
+            Err(rustls::Error::InvalidCertificate(CertificateError::Revoked)),
+            "{host}"
+        );
+    }
+    let pki = test_pki();
+    assert_eq!(
+        native_chain_verdict([pki.leaf.as_ref(), pki.ca.as_ref()]),
+        Ok(())
+    );
+}
+
 #[test]
 fn boringssl_with_impersonate_roots_refuses_every_published_chain() {
     let roots = impersonate_roots();
@@ -564,8 +689,9 @@ async fn shipped_client_config_refuses_an_untrusted_server() {
 #[test]
 fn native_chain_probe_flags_every_published_chain() {
     for (host, chain) in published_chains() {
-        assert!(
-            native_chain_has_distrusted_spki(&chain, &name(&host)),
+        assert_eq!(
+            native_chain_check(&chain, &name(&host)),
+            Err(rustls::Error::InvalidCertificate(CertificateError::Revoked)),
             "{host}"
         );
     }
@@ -575,8 +701,8 @@ fn native_chain_probe_flags_every_published_chain() {
 #[test]
 fn native_chain_probe_passes_a_clean_chain() {
     let pki = test_pki();
-    assert!(!native_chain_has_distrusted_spki(
-        &[pki.leaf, pki.ca],
-        &name("localhost")
-    ));
+    assert_eq!(
+        native_chain_check(&[pki.leaf, pki.ca], &name("localhost")),
+        Ok(())
+    );
 }
