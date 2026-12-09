@@ -1233,9 +1233,10 @@ mod tests {
 
     #[test]
     fn nine_keys_on_nine_lines_are_all_removed() {
-        let lines: String = (0..9)
+        let lines = (0..9)
             .map(|i| format!("line{i} {}\n", fake_key()))
-            .collect();
+            .collect::<Vec<_>>()
+            .concat();
         let out = redacted(&format!("intro\n{lines}outro"));
         assert!(
             !out.contains(&fake_key()) && !out.contains("line8"),
@@ -1252,9 +1253,10 @@ mod tests {
     #[test]
     fn a_wrapped_private_key_loses_every_body_line() {
         // 28 lines: two markers around 26 body lines.
-        let key_lines: String = (0..26)
+        let key_lines = (0..26)
             .map(|i| format!("KEYBODY{i:02}{}\n", "M".repeat(56)))
-            .collect();
+            .collect::<Vec<_>>()
+            .concat();
         let body = format!(
             "First paragraph.\n{}\n{key_lines}{}\nLast paragraph.",
             key_marker("BEGIN"),
