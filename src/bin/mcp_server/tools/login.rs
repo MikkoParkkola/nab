@@ -121,8 +121,8 @@ impl LoginTool {
 
         // Whichever way it was selected, a login saved for a parent domain is
         // used only after the user confirms it.
-        if let Some(message) = confirm_message(&login) {
-            let labels = vec![choice_label(&login)];
+        if let Some(message) = confirm_text(login.host_check()) {
+            let labels = vec!["Use this login".to_owned()];
             elicit_credential_choice(runtime.as_ref(), message, labels).await?;
         }
         let credential = login.credential();
@@ -206,13 +206,10 @@ impl LoginTool {
     }
 }
 
-/// The question to ask before `login` is used, if it was saved for a parent
-/// domain of the visited host.
-fn confirm_message(login: &SavedLogin) -> Option<String> {
-    confirm_text(&login.credential().title, login.host_check())
-}
-
-fn confirm_text(title: &str, check: &HostCheck) -> Option<String> {
+/// The question to ask before a login saved for a parent domain of the
+/// visited host is used. It names only the two normalised hosts: item titles
+/// and usernames belong to the selection step, not to this approval.
+fn confirm_text(check: &HostCheck) -> Option<String> {
     let HostCheck::Confirm {
         saved_host,
         visited_host,
@@ -220,7 +217,7 @@ fn confirm_text(title: &str, check: &HostCheck) -> Option<String> {
     else {
         return None;
     };
-    let question = format!("'{title}' is saved for {saved_host}, not {visited_host}. Use it?");
+    let question = format!("A login saved for {saved_host} was found for {visited_host}. Use it?");
     Some(question)
 }
 
@@ -271,9 +268,9 @@ mod tests {
 
     #[test]
     fn only_parent_domain_logins_ask_for_confirmation() {
-        assert_eq!(confirm_text("Hub", &HostCheck::Exact), None);
-        let asked = confirm_text("Hub", &parent());
-        let expected = "'Hub' is saved for github.com, not gist.github.com. Use it?";
+        assert_eq!(confirm_text(&HostCheck::Exact), None);
+        let asked = confirm_text(&parent());
+        let expected = "A login saved for github.com was found for gist.github.com. Use it?";
         assert_eq!(asked.as_deref(), Some(expected));
     }
 

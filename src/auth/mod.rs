@@ -64,7 +64,7 @@ impl std::fmt::Display for OtpSource {
 }
 
 /// Credential from 1Password.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Credential {
     pub title: String,
     pub username: Option<String>,
@@ -74,6 +74,23 @@ pub struct Credential {
     pub has_totp: bool,
     /// For passkeys — the credential ID.
     pub passkey_credential_id: Option<String>,
+}
+
+/// Secrets are shown only as present or absent, so a logged or printed
+/// credential never leaks its password or TOTP code.
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = "<redacted>";
+        f.debug_struct("Credential")
+            .field("title", &self.title)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| redacted))
+            .field("url", &self.url)
+            .field("totp", &self.totp.as_ref().map(|_| redacted))
+            .field("has_totp", &self.has_totp)
+            .field("passkey_credential_id", &self.passkey_credential_id)
+            .finish()
+    }
 }
 
 /// How the saved host that selected a login relates to the visited host.
@@ -90,20 +107,46 @@ pub enum HostCheck {
 
 /// A 1Password login matched to a visited URL. The item it came from stays
 /// private so a TOTP can be generated for that exact item when it is needed.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SavedLogin {
     credential: Credential,
     host_check: HostCheck,
+    visited_host: url::Host<String>,
     item_id: String,
 }
 
+/// Only the match is shown; the credential's own `Debug` is redacted and
+/// the item id stays private.
+impl std::fmt::Debug for SavedLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedLogin")
+            .field("credential", &self.credential)
+            .field("host_check", &self.host_check)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SavedLogin {
-    pub(crate) fn new(credential: Credential, host_check: HostCheck, item_id: String) -> Self {
+    pub(crate) fn new(
+        credential: Credential,
+        host_check: HostCheck,
+        visited_host: url::Host<String>,
+        item_id: String,
+    ) -> Self {
         Self {
             credential,
             host_check,
+            visited_host,
             item_id,
         }
+    }
+
+    /// Refuse to use this login for any host but the one it was matched for.
+    pub(crate) fn ensure_matched_for(&self, url: &str) -> Result<()> {
+        if host_of(url).as_ref() != Some(&self.visited_host) {
+            anyhow::bail!("This login was matched for {}, not {url}", self.visited_host);
+        }
+        Ok(())
     }
 
     /// The credential to log in with.
@@ -412,10 +455,12 @@ pub(crate) fn host_of(s: &str) -> Option<url::Host<String>> {
 }
 
 /// `host` or `host:port` and nothing else: no path, user info or scheme, so
-/// `mailto:x` or a relative path never turns into a lookup.
+/// `mailto:x` or a relative path never turns into a lookup. The host must be
+/// dotted or `localhost`, because `tel:1234` has the same shape as `nas:1234`
+/// and a scheme must never be read as a host.
 fn is_bare_host(s: &str) -> bool {
     let (host, port) = s.split_once(':').unwrap_or((s, "0"));
-    !host.is_empty()
+    (host.contains('.') || host.eq_ignore_ascii_case("localhost"))
         && !host.contains(['/', '?', '#', '@', '\\', ' '])
         && !port.is_empty()
         && port.bytes().all(|b| b.is_ascii_digit())
@@ -479,7 +524,7 @@ fn login_from_details(item: OpItem, host: &url::Host<String>) -> Option<SavedLog
     };
     let item_id = item.id.clone();
     let credential = OnePasswordAuth::credential_from(item);
-    Some(SavedLogin::new(credential, host_check, item_id))
+    Some(SavedLogin::new(credential, host_check, host.clone(), item_id))
 }
 
 /// Exact-host logins first, each group in 1Password's order.
@@ -524,6 +569,13 @@ impl OtpRetriever {
             return Ok(Some(otp));
         }
 
+        Self::get_message_otp(domain)
+    }
+
+    /// OTP from SMS or email only. A login flow that already chose a
+    /// 1Password item uses this, so no other item's TOTP can be picked up.
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn get_message_otp(domain: &str) -> Result<Option<OtpCode>> {
         if let Ok(Some(otp)) = Self::get_sms_otp(domain) {
             info!("   ✅ Found SMS OTP via Beeper");
             return Ok(Some(otp));
@@ -799,6 +851,20 @@ mod tests {
     }
 
     #[test]
+    fn debug_output_redacts_secrets() {
+        let mut credential = OnePasswordAuth::credential_from(details("hub", &[]));
+        credential.password = Some("hunter2".to_owned());
+        credential.totp = Some("123456".to_owned());
+        let host = host_of("github.com").expect("host");
+        let item_id = "item-secret".to_owned();
+        let login = SavedLogin::new(credential, HostCheck::Exact, host, item_id);
+        let shown = format!("{login:?}");
+        for secret in ["hunter2", "123456", "item-secret"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+
+    #[test]
     fn public_suffix_items_do_not_match_subdomains() {
         assert!(!matches("https://github.io", "https://evil.github.io"));
         assert!(!matches("https://user.github.io", "https://bob.github.io"));
@@ -820,6 +886,8 @@ mod tests {
         assert_eq!(host_of("mailto:a@b.example"), None);
         assert_eq!(host_of("mailto:"), None);
         assert_eq!(host_of("login/page"), None);
+        assert_eq!(host_of("tel:1234"), None);
+        assert_eq!(host_of("sip:5060"), None);
         assert_eq!(
             host_of("github.com"),
             Some(url::Host::Domain("github.com".to_owned()))

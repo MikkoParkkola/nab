@@ -56,6 +56,7 @@ impl LoginFlow {
     /// The preset login, else the best 1Password match for `url`.
     fn resolve_login(&self, url: &str) -> Result<Option<SavedLogin>> {
         if let Some(ref login) = self.login {
+            login.ensure_matched_for(url)?;
             return Ok(Some(login.clone()));
         }
         match self.one_password {
@@ -263,28 +264,16 @@ impl LoginFlow {
 
         // Step 5: Resolve action URL and submit
         let action_url = form.resolve_action(url)?;
-        ensure_same_host(url, &action_url)?;
         debug!("Submitting form to: {}", action_url);
 
         let form_data = form.encode_urlencoded();
 
         // Extract origin from URL for CSRF protection
         let origin = extract_origin(url)?;
-
-        let mut request = self
-            .client
-            .inner()
-            .post(&action_url)
-            .header("Content-Type", form.content_type())
-            .header("Referer", url)
-            .header("Origin", &origin);
-
-        // Add cookies if available
-        if let Some(ref cookie) = self.cookie_header {
-            request = request.header("Cookie", cookie);
-        }
-
-        let response = request.body(form_data).send().await?;
+        let headers = [("Referer", url), ("Origin", origin.as_str())];
+        let response = self
+            .post_secret(url, action_url, form.content_type(), &headers, &form_data)
+            .await?;
 
         let final_url = response.url().to_string();
         let mut body = response.text().await?;
@@ -444,29 +433,69 @@ impl LoginFlow {
 
         // Submit MFA form
         let action_url = mfa_form.resolve_action(base_url)?;
-        ensure_same_host(base_url, &action_url)?;
         let form_data = mfa_form.encode_urlencoded();
 
         debug!("Submitting MFA form to: {}", action_url);
-        let mut request = self
-            .client
-            .inner()
-            .post(&action_url)
-            .header("Content-Type", mfa_form.content_type());
-
-        // Add cookies if available
-        if let Some(ref cookie) = self.cookie_header {
-            request = request.header("Cookie", cookie);
-        }
-
-        let response = request.body(form_data).send().await?;
+        let response = self
+            .post_secret(base_url, action_url, mfa_form.content_type(), &[], &form_data)
+            .await?;
 
         Ok(response.text().await?)
     }
 
-    /// Get OTP from SMS or email sources
-    fn get_otp_from_other_sources(domain: &str) -> Result<String> {
-        if let Some(otp_code) = OtpRetriever::get_otp_for_domain(domain)? {
+    /// POST a body that carries a password or OTP. The body is a one-shot
+    /// stream, which the HTTP client cannot replay, so it never resends it on
+    /// a redirect by itself (301/302/303 turn into a GET without the body);
+    /// a 307/308 is followed here only after the same host and scheme check.
+    async fn post_secret(
+        &self,
+        login_url: &str,
+        action_url: String,
+        content_type: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Result<reqwest::Response> {
+        let mut target = action_url;
+        for _ in 0..MAX_SECRET_REDIRECTS {
+            ensure_same_host(login_url, &target)?;
+            let chunk = futures::future::ready(Ok::<_, std::io::Error>(body.to_owned()));
+            let stream = reqwest::Body::wrap_stream(futures::stream::once(chunk));
+            let mut request = self
+                .client
+                .inner()
+                .post(&target)
+                .header("Content-Type", content_type)
+                .header("Content-Length", body.len())
+                .body(stream);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            if let Some(ref cookie) = self.cookie_header {
+                request = request.header("Cookie", cookie);
+            }
+
+            let response = request.send().await?;
+            let status = response.status();
+            if status != reqwest::StatusCode::TEMPORARY_REDIRECT
+                && status != reqwest::StatusCode::PERMANENT_REDIRECT
+            {
+                return Ok(response);
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .context("Redirect without a Location header")?;
+            target = response.url().join(location)?.to_string();
+        }
+        anyhow::bail!("Too many redirects while submitting credentials")
+    }
+
+    /// Get OTP from SMS or email, never 1Password: the 1Password TOTP must come
+    /// from the item whose password was used, which the caller already tried.
+    fn get_otp_from_other_sources(login_url: &str) -> Result<String> {
+        let host = host_of(login_url).context("No host in login URL")?;
+        if let Some(otp_code) = OtpRetriever::get_message_otp(&host.to_string())? {
             info!("Got OTP from {}", otp_code.source);
             return Ok(otp_code.code);
         }
@@ -618,9 +647,12 @@ pub struct LoginResult {
     pub message: String,
 }
 
+/// Hop limit for 307/308 redirects while submitting a password or OTP.
+const MAX_SECRET_REDIRECTS: usize = 10;
+
 /// Refuse to submit a password or OTP anywhere but the host the login started
-/// on: the credential was approved for that host, and a form action naming
-/// another host would hand it to a third party.
+/// on, or over plain HTTP once the login started on HTTPS: the credential was
+/// approved for that host, and another host or a downgrade hands it out.
 fn ensure_same_host(login_url: &str, action_url: &str) -> Result<()> {
     let login_host = host_of(login_url).context("No host in login URL")?;
     let action_host = host_of(action_url).context("No host in form action")?;
@@ -628,6 +660,10 @@ fn ensure_same_host(login_url: &str, action_url: &str) -> Result<()> {
         anyhow::bail!(
             "Refusing to submit credentials to {action_host}: the login started on {login_host}"
         );
+    }
+    let is_https = |u: &str| url::Url::parse(u).is_ok_and(|u| u.scheme() == "https");
+    if is_https(login_url) && !is_https(action_url) {
+        anyhow::bail!("Refusing to submit credentials over plain HTTP to {action_host}");
     }
     Ok(())
 }
@@ -707,13 +743,16 @@ mod tests {
         assert_eq!(form.fields.get("username"), Some(&"testuser".to_string()));
         assert_eq!(form.fields.get("password"), Some(&"testpass".to_string()));
 
-        // A preset login is used as is, with no second lookup.
-        let login = SavedLogin::new(credential, HostCheck::Exact, "item-1".to_owned());
+        // A preset login is used as is, with no second lookup, and only for
+        // the host it was matched for.
+        let host = host_of("https://example.com").unwrap();
+        let login = SavedLogin::new(credential, HostCheck::Exact, host, "item-1".to_owned());
         let client = AcceleratedClient::new().unwrap();
         let flow = LoginFlow::new(client, false, None).with_login(login);
-        let used = flow.resolve_login("https://example.com").unwrap();
+        let used = flow.resolve_login("https://example.com/login").unwrap();
         let title = used.map(|l| l.credential().title.clone());
         assert_eq!(title, Some("Test Site".to_string()));
+        assert!(flow.resolve_login("https://other.example").is_err());
     }
 
     #[test]
@@ -725,6 +764,53 @@ mod tests {
         assert!(other.is_err());
         let subdomain = ensure_same_host(login, "https://api.github.com/session");
         assert!(subdomain.is_err());
+        let downgrade = ensure_same_host(login, "http://github.com/session");
+        assert!(downgrade.is_err());
+    }
+
+    #[tokio::test]
+    async fn secret_post_is_not_replayed_to_another_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut requests = 0;
+            let wait = std::time::Duration::from_millis(500);
+            loop {
+                let next = tokio::time::timeout(wait, listener.accept()).await;
+                let Ok(Ok((mut socket, _))) = next else {
+                    break;
+                };
+                requests += 1;
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !String::from_utf8_lossy(&seen).contains("hunter2") {
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://localhost:{port}/next\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+            requests
+        });
+
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let flow = LoginFlow::new(client, false, None);
+        let login = format!("http://127.0.0.1:{port}/login");
+        let form = "application/x-www-form-urlencoded";
+        let body = "password=hunter2";
+        let result = flow.post_secret(&login, login.clone(), form, &[], body).await;
+
+        let error = result.expect_err("redirect to another host must be refused");
+        let message = error.to_string();
+        assert!(message.contains("Refusing to submit credentials to localhost"));
+        assert_eq!(server.await.unwrap(), 1);
     }
 
     #[test]
