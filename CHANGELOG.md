@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Saved logins are now matched to a site by host, not by substring. A
+  1Password, Keychain or Brave/Chrome login is used only when the site's host
+  equals the saved URL's host or is a subdomain of it, so a lookalike such as
+  `ithub.com`, `evilgithub.com` or `github.com.evil.io` no longer receives the
+  `github.com` password or TOTP. A saved public suffix (`github.io`) covers
+  only itself. Item titles no longer select a credential: a 1Password item
+  without a website URL is not used, so add the URL to such items. A URL with
+  no host gets no credential. The MCP `login` tool asks before using a login
+  saved for a different host than the one being visited.
 - The headless-browser path (`BrowserLogin::login`, `render_markdown`,
   `render_with_cookies`) now applies the HTTP client's SSRF redirect check to
   the initial URL, every redirect hop and any later page navigation, so a

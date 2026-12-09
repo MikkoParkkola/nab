@@ -107,13 +107,25 @@ impl LoginTool {
             }
             1 => {
                 let cred = &all_creds[0];
+                if needs_host_confirmation(&self.url, cred.url.as_deref()) {
+                    let saved = cred.url.as_deref().unwrap_or("no saved URL");
+                    let message = format!(
+                        "'{}' is saved for {saved}, not exactly {}. Use it?",
+                        cred.title, self.url
+                    );
+                    elicit_credential_choice(runtime.as_ref(), message, &all_creds).await?;
+                }
                 let _ = writeln!(output, "   Credential: {}", cred.title);
                 cred.clone()
             }
             _ => {
                 // Multiple matches — let the user choose via elicitation.
+                let message = format!(
+                    "Multiple credentials found for {}. Which one would you like to use?",
+                    self.url
+                );
                 let chosen_title =
-                    elicit_credential_choice(runtime.as_ref(), &self.url, &all_creds).await?;
+                    elicit_credential_choice(runtime.as_ref(), message, &all_creds).await?;
                 let cred = all_creds
                     .into_iter()
                     .find(|c| c.title == chosen_title)
@@ -197,5 +209,35 @@ impl LoginTool {
         let mut call_result = CallToolResult::text_content(vec![TextContent::from(output)]);
         call_result.structured_content = Some(structured);
         Ok(call_result)
+    }
+}
+
+/// A lone match is used unasked only when its saved URL names exactly the
+/// host being logged into; a subdomain match or an unparsable saved URL asks.
+fn needs_host_confirmation(visited: &str, saved_url: Option<&str>) -> bool {
+    let host = |u: &str| url::Url::parse(u).ok()?.host_str().map(str::to_owned);
+    saved_url
+        .and_then(host)
+        .is_none_or(|saved| host(visited) != Some(saved))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::needs_host_confirmation;
+
+    #[test]
+    fn exact_host_needs_no_confirmation() {
+        let saved = Some("https://github.com");
+        let visited = "https://github.com/login";
+        assert!(!needs_host_confirmation(visited, saved));
+    }
+
+    #[test]
+    fn subdomain_or_unknown_saved_host_needs_confirmation() {
+        let saved = Some("https://github.com");
+        assert!(needs_host_confirmation("https://gist.github.com", saved));
+        assert!(needs_host_confirmation("https://github.com", None));
+        let bare = Some("github.com");
+        assert!(needs_host_confirmation("https://github.com", bare));
     }
 }

@@ -859,14 +859,9 @@ impl CredentialRetriever {
     ///
     /// Priority: 1Password > Keychain > Browser passwords.
     pub fn get_credential_for_url(url: &str) -> Result<Option<Credential>> {
-        let domain = url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(std::string::ToString::to_string))
-            .unwrap_or_default();
-
-        if domain.is_empty() {
+        let Some(host) = super::host_of(url) else {
             return Ok(None);
-        }
+        };
 
         if OnePasswordAuth::is_available() {
             let auth = OnePasswordAuth::new(None);
@@ -876,12 +871,12 @@ impl CredentialRetriever {
             }
         }
 
-        if let Some(cred) = Self::get_keychain_credential(&domain)? {
+        if let Some(cred) = Self::get_keychain_credential(&host)? {
             info!("Found credential in Keychain");
             return Ok(Some(cred));
         }
 
-        if let Some(cred) = Self::get_browser_credential(&domain)? {
+        if let Some(cred) = Self::get_browser_credential(&host)? {
             info!("Found credential in browser");
             return Ok(Some(cred));
         }
@@ -891,9 +886,10 @@ impl CredentialRetriever {
 
     /// Get credential from macOS Keychain.
     #[allow(clippy::unnecessary_wraps)]
-    fn get_keychain_credential(domain: &str) -> Result<Option<Credential>> {
+    fn get_keychain_credential(host: &url::Host<String>) -> Result<Option<Credential>> {
+        let domain = host.to_string();
         let output = Command::new("security")
-            .args(["find-internet-password", "-s", domain, "-g"])
+            .args(["find-internet-password", "-s", &domain, "-g"])
             .output();
 
         if let Ok(output) = output
@@ -901,6 +897,15 @@ impl CredentialRetriever {
         {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
+
+            // Trust the server the returned item is saved for, not the query.
+            let server = stdout
+                .lines()
+                .find(|l| l.contains("\"srvr\""))
+                .and_then(|l| l.split('"').nth(3));
+            if !server.is_some_and(|s| super::saved_url_matches_host(s, host)) {
+                return Ok(None);
+            }
 
             let username = stdout
                 .lines()
@@ -936,9 +941,9 @@ impl CredentialRetriever {
     }
 
     /// Get credential from browser password manager (Brave then Chrome).
-    fn get_browser_credential(domain: &str) -> Result<Option<Credential>> {
+    fn get_browser_credential(host: &url::Host<String>) -> Result<Option<Credential>> {
         for browser in ["brave", "chrome"] {
-            if let Some(cred) = Self::get_chromium_password(browser, domain)? {
+            if let Some(cred) = Self::get_chromium_password(browser, host)? {
                 return Ok(Some(cred));
             }
         }
@@ -946,7 +951,10 @@ impl CredentialRetriever {
     }
 
     /// Get password from a Chromium-based browser (Brave/Chrome).
-    fn get_chromium_password(browser: &str, domain: &str) -> Result<Option<Credential>> {
+    fn get_chromium_password(
+        browser: &str,
+        host: &url::Host<String>,
+    ) -> Result<Option<Credential>> {
         let home = dirs::home_dir().context("No home directory")?;
 
         let login_data_path = match browser {
@@ -965,14 +973,14 @@ impl CredentialRetriever {
         let temp_db = temp_dir.join("Login Data");
         std::fs::copy(&login_data_path, &temp_db)?;
 
-        let query = format!(
-            "SELECT origin_url, username_value FROM logins WHERE origin_url LIKE '%{domain}%' LIMIT 1"
-        );
+        // Every row is read and matched here rather than filtered in SQL, so
+        // the host is never part of the query text.
+        let query = "SELECT origin_url, username_value FROM logins";
         let temp_db_str = temp_db
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("Invalid temp database path"))?;
         let output = Command::new("sqlite3")
-            .args(["-separator", "\t", temp_db_str, &query])
+            .args(["-separator", "\t", temp_db_str, query])
             .output();
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -981,19 +989,20 @@ impl CredentialRetriever {
             && output.status.success()
         {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(line) = stdout.lines().next() {
-                let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() >= 2 {
-                    return Ok(Some(Credential {
-                        title: format!("{browser} password: {domain}"),
-                        username: Some(parts[1].to_string()),
-                        password: None,
-                        url: Some(parts[0].to_string()),
-                        totp: None,
-                        has_totp: false,
-                        passkey_credential_id: None,
-                    }));
-                }
+            let row = stdout
+                .lines()
+                .filter_map(|line| line.split_once('\t'))
+                .find(|(origin, _)| super::saved_url_matches_host(origin, host));
+            if let Some((origin, username)) = row {
+                return Ok(Some(Credential {
+                    title: format!("{browser} password: {host}"),
+                    username: Some(username.to_string()),
+                    password: None,
+                    url: Some(origin.to_string()),
+                    totp: None,
+                    has_totp: false,
+                    passkey_credential_id: None,
+                }));
             }
         }
 

@@ -356,27 +356,48 @@ impl OnePasswordAuth {
 /// Host of a URL, or of a bare `host[:port][/path]` as 1Password items and
 /// CLI users often write it. `None` means there is no host to match against.
 pub(crate) fn host_of(s: &str) -> Option<url::Host<String>> {
-    Some(
-        url::Url::parse(s)
-            .ok()
-            .and_then(|u| u.host().map(|h| h.to_owned()))
-            .unwrap_or_else(|| url::Host::Domain(s.to_string())),
-    )
+    let parse = |s: &str| url::Url::parse(s).ok()?.host().map(|h| h.to_owned());
+    parse(s).or_else(|| {
+        // Only scheme-less input gets the `https://` retry, so a URL with an
+        // empty host (`https://`, `file:///x`) never turns into a lookup.
+        if s.contains("://") {
+            None
+        } else {
+            parse(&format!("https://{s}"))
+        }
+    })
 }
 
-/// Whether a saved login URL may be used on `visited`.
+/// Whether a saved login URL may be used on `visited`: the same host, or a
+/// dot-boundary subdomain of a saved registrable domain. Never a substring
+/// test, which would hand the `github.com` login to `ithub.com`.
 pub(crate) fn saved_url_matches_host(href: &str, visited: &url::Host<String>) -> bool {
-    href.contains(&visited.to_string())
+    let Some(saved) = host_of(href) else {
+        return false;
+    };
+    if &saved == visited {
+        return true;
+    }
+    match (&saved, visited) {
+        (url::Host::Domain(saved), url::Host::Domain(visited)) => {
+            let below_saved = visited
+                .strip_suffix(saved.as_str())
+                .is_some_and(|rest| rest.ends_with('.'));
+            // A login saved for a public suffix (`github.io`) must not cover
+            // every site registered under it.
+            let Ok(name) = addr::parse_domain_name(saved) else {
+                return false;
+            };
+            below_saved && name.root().is_some()
+        }
+        _ => false,
+    }
 }
 
-fn item_matches_host(item: &OpListItem, visited: &url::Host<String>) -> bool {
-    item.title
-        .to_lowercase()
-        .contains(&visited.to_string().to_lowercase())
-        || item.urls.as_ref().is_some_and(|urls| {
-            urls.iter()
-                .any(|u| saved_url_matches_host(&u.href, visited))
-        })
+/// Titles are free text and never select a credential; only saved URLs do.
+fn item_matches_host(item: &OpListItem, host: &url::Host<String>) -> bool {
+    let urls = item.urls.as_deref().unwrap_or_default();
+    urls.iter().any(|u| saved_url_matches_host(&u.href, host))
 }
 
 /// Multi-source OTP retrieval.
@@ -587,7 +608,7 @@ mod tests {
     #[test]
     fn public_suffix_items_do_not_match_subdomains() {
         assert!(!matches("https://github.io", "https://evil.github.io"));
-        assert!(!matches("https://user.github.io", "https://other.github.io"));
+        assert!(!matches("https://user.github.io", "https://bob.github.io"));
         assert!(matches("https://user.github.io", "https://user.github.io"));
     }
 
@@ -601,7 +622,8 @@ mod tests {
     #[test]
     fn missing_host_yields_no_lookup() {
         assert_eq!(host_of(""), None);
-        assert_eq!(host_of("mailto:"), None);
+        assert_eq!(host_of("https://"), None);
+        assert_eq!(host_of("file:///etc/passwd"), None);
         assert_eq!(
             host_of("github.com"),
             Some(url::Host::Domain("github.com".to_owned()))

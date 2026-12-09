@@ -87,10 +87,10 @@ pub(crate) async fn elicit_credentials(
     }
 }
 
-/// Ask the user to choose one credential when multiple match the domain.
+/// Ask the user to choose (or, with one entry, confirm) a credential for `url`.
 pub(crate) async fn elicit_credential_choice(
     runtime: Option<&Arc<dyn McpServer>>,
-    url: &str,
+    message: String,
     credentials: &[nab::auth::Credential],
 ) -> Result<String, CallToolError> {
     crate::ask::refuse_wait()?;
@@ -125,12 +125,7 @@ pub(crate) async fn elicit_credential_choice(
 
     let result = runtime
         .request_elicitation(ElicitRequestParams::FormParams(
-            ElicitRequestFormParams::new(
-                format!("Multiple credentials found for {url}. Which one would you like to use?"),
-                schema,
-                None,
-                None,
-            ),
+            ElicitRequestFormParams::new(message, schema, None, None),
         ))
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
