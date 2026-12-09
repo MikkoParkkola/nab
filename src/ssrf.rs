@@ -747,3 +747,141 @@ pub fn validate_redirect_target_with_policy(
 
     validate_url_with_policy(url, policy).map(|_| ())
 }
+
+// ─── Browser requests ────────────────────────────────────────────────────────
+
+/// `Content-Security-Policy` value added to a rendered top-level document.
+/// No `allow-popups`, so the page cannot open a window (a separate target a
+/// request guard cannot see); frames of any scheme and workers are refused for
+/// the same reason. Scripts still run, since SPAs need them.
+pub const RENDER_CSP_SANDBOX: &str =
+    "sandbox allow-scripts allow-same-origin allow-forms; frame-src 'none'; worker-src 'none'";
+
+/// Validates one request a browser is about to make (navigation, redirect hop
+/// or sub-resource).
+///
+/// **Both browser paths must use this**: `browser.rs` (chromiumoxide) and the
+/// raw-CDP `--render` path. Unlike [`validate_url_with_policy`], which returns
+/// the first allowed answer for a connection nab pins itself, this refuses a
+/// name if *any* DNS answer is denied: Chrome resolves the name on its own and
+/// may connect to any of them.
+///
+/// Local page schemes (`about:`, `data:`, `blob:`, Chrome internals) are not
+/// network targets and pass.
+///
+/// # Errors
+///
+/// Returns [`NabError::SsrfBlocked`] for a disallowed scheme, a denied address,
+/// or a name with at least one denied answer.
+pub fn validate_browser_request(url: &Url, policy: &SsrfPolicy) -> Result<(), NabError> {
+    if matches!(
+        url.scheme(),
+        "about" | "data" | "blob" | "chrome" | "chrome-extension" | "devtools"
+    ) {
+        return Ok(());
+    }
+    validate_redirect_target_with_policy(url, policy)?;
+    let Some(url::Host::Domain(name)) = url.host() else {
+        // IP literal: already checked above.
+        return Ok(());
+    };
+    let port = url.port_or_known_default().unwrap_or(443);
+    let answers: Vec<SocketAddr> = (name, port)
+        .to_socket_addrs()
+        .map_err(|e| NabError::SsrfBlocked(format!("cannot resolve {name}: {e}")))?
+        .collect();
+    check_every_answer(name, &answers, policy)
+}
+
+/// Fails unless every answer passes `policy`; an empty answer set fails too.
+fn check_every_answer(
+    name: &str,
+    answers: &[SocketAddr],
+    policy: &SsrfPolicy,
+) -> Result<(), NabError> {
+    if answers.is_empty() {
+        return Err(NabError::SsrfBlocked(format!("{name} has no addresses")));
+    }
+    for answer in answers {
+        validate_ip_with_policy(answer.ip(), policy).map_err(|e| {
+            NabError::SsrfBlocked(format!("{name} has a denied DNS answer: {e}"))
+        })?;
+    }
+    Ok(())
+}
+
+/// Where a 3xx response sends the browser: `location` resolved against
+/// `request_url`, for 301/302/303/307/308 only (a 300 or 304 body is rendered,
+/// not followed). `None` for any other status, a missing `Location` or an
+/// unparseable request URL. A `Location` that does not resolve is returned
+/// as-is so [`validate_browser_request`] refuses it.
+#[must_use]
+pub fn redirect_location(request_url: &str, status: u16, location: Option<&str>) -> Option<String> {
+    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = location?;
+    let base = Url::parse(request_url).ok()?;
+    Some(
+        base.join(location)
+            .map_or_else(|_| location.to_string(), String::from),
+    )
+}
+
+#[cfg(test)]
+mod browser_request_tests {
+    use super::*;
+
+    fn answer(ip: &str) -> SocketAddr {
+        SocketAddr::new(ip.parse().unwrap(), 443)
+    }
+
+    fn browser_check(raw: &str) -> Result<(), NabError> {
+        validate_browser_request(&Url::parse(raw).unwrap(), &SsrfPolicy::deny_all())
+    }
+
+    // No injectable resolver exists, so the mixed-answer rule is proven on the
+    // pure helper that `validate_browser_request` feeds its DNS answers to.
+    #[test]
+    fn mixed_public_and_loopback_answers_are_refused() {
+        let answers = [answer("1.1.1.1"), answer("127.0.0.1")];
+        let result = check_every_answer("mixed.test", &answers, &SsrfPolicy::deny_all());
+        assert!(matches!(result, Err(NabError::SsrfBlocked(_))));
+    }
+
+    #[test]
+    fn all_public_answers_pass_and_no_answers_fail() {
+        let policy = SsrfPolicy::deny_all();
+        let public = [answer("1.1.1.1"), answer("2606:4700:4700::1111")];
+        assert!(check_every_answer("public.test", &public, &policy).is_ok());
+        assert!(check_every_answer("empty.test", &[], &policy).is_err());
+    }
+
+    #[test]
+    fn browser_request_schemes_and_literals() {
+        assert!(browser_check("about:blank").is_ok());
+        assert!(browser_check("data:text/plain,hi").is_ok());
+        assert!(browser_check("http://1.1.1.1/").is_ok());
+        assert!(browser_check("http://127.0.0.1/").is_err());
+        assert!(browser_check("http://[::ffff:127.0.0.1]/").is_err());
+        assert!(browser_check("http://10.0.0.5/").is_err());
+        assert!(browser_check("file:///etc/passwd").is_err());
+        assert!(browser_check("http://localhost/").is_err());
+    }
+
+    #[test]
+    fn redirect_location_resolves_only_redirect_statuses() {
+        let base = "https://1.1.1.1/a/b";
+        assert_eq!(
+            redirect_location(base, 302, Some("/next")).as_deref(),
+            Some("https://1.1.1.1/next")
+        );
+        assert_eq!(
+            redirect_location(base, 308, Some("http://127.0.0.1/")).as_deref(),
+            Some("http://127.0.0.1/")
+        );
+        assert_eq!(redirect_location(base, 200, Some("/next")), None);
+        assert_eq!(redirect_location(base, 304, Some("/next")), None);
+        assert_eq!(redirect_location(base, 302, None), None);
+    }
+}

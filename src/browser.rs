@@ -422,39 +422,16 @@ impl BrowserLogin {
     }
 }
 
-/// Whether a browser request to `url` may proceed under `policy`.
-///
-/// HTTP(S) targets go through [`crate::ssrf::validate_redirect_target_with_policy`],
-/// the check the HTTP client runs before each redirect hop, so the browser
-/// honours the same `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST` opt-outs.
-/// Local page schemes (`about`, `data`, `blob`, Chrome internals) are not
-/// network targets and pass; every other scheme is refused.
+/// Whether a browser request to `url` may proceed under `policy`; see
+/// [`crate::ssrf::validate_browser_request`], shared with the `--render` path.
 #[cfg(any(feature = "browser", test))]
 fn browser_request_check(
     url: &str,
     policy: &crate::ssrf::SsrfPolicy,
 ) -> std::result::Result<(), crate::error::NabError> {
-    use crate::error::NabError;
-    let parsed = url::Url::parse(url).map_err(|err| NabError::InvalidUrl(err.to_string()))?;
-    match parsed.scheme() {
-        "about" | "data" | "blob" | "chrome" | "chrome-extension" | "devtools" => Ok(()),
-        _ => {
-            crate::ssrf::validate_redirect_target_with_policy(&parsed, policy)?;
-            // The HTTP client pins the one address it validated; Chrome resolves
-            // the name itself and may pick any answer, so every answer must pass.
-            if let Some(url::Host::Domain(host)) = parsed.host() {
-                use std::net::ToSocketAddrs;
-                let port = parsed.port_or_known_default().unwrap_or(443);
-                let addrs = (host, port).to_socket_addrs().map_err(|err| {
-                    NabError::SsrfBlocked(format!("DNS resolution failed for {host}: {err}"))
-                })?;
-                for addr in addrs {
-                    crate::ssrf::validate_ip_with_policy(addr.ip(), policy)?;
-                }
-            }
-            Ok(())
-        }
-    }
+    let parsed = url::Url::parse(url)
+        .map_err(|err| crate::error::NabError::InvalidUrl(err.to_string()))?;
+    crate::ssrf::validate_browser_request(&parsed, policy)
 }
 
 /// What a guarded page is for; decides which frames it may load.
@@ -717,11 +694,7 @@ async fn fulfill_sandboxed(
         .collect();
     headers.push(HeaderEntry {
         name: "Content-Security-Policy".to_string(),
-        // No allow-popups; frames of any scheme and workers are refused too,
-        // since either can run as a child target the guard cannot see.
-        value: "sandbox allow-scripts allow-same-origin allow-forms; \
-                frame-src 'none'; worker-src 'none'"
-            .to_string(),
+        value: crate::ssrf::RENDER_CSP_SANDBOX.to_string(),
     });
     let mut params = FulfillRequestParams::new(
         event.request_id.clone(),
@@ -745,23 +718,14 @@ fn paused_target(
     let Some(status) = event.response_status_code else {
         return Some(event.request.url.clone());
     };
-    // Only these statuses make Chrome follow `Location`; a 300 or 304 body
-    // is rendered and must go through the sandbox like any document.
-    if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-        return None;
-    }
     let location = event
         .response_headers
         .as_deref()?
         .iter()
-        .find(|h| h.name.eq_ignore_ascii_case("location"))?;
-    let base = url::Url::parse(&event.request.url).ok()?;
-    // An unparseable Location is handed to the request check as-is, which
-    // refuses it.
-    Some(
-        base.join(&location.value)
-            .map_or_else(|_| location.value.clone(), String::from),
-    )
+        .find(|h| h.name.eq_ignore_ascii_case("location"))
+        .map(|h| h.value.as_str());
+    let status = u16::try_from(status).ok()?;
+    crate::ssrf::redirect_location(&event.request.url, status, location)
 }
 
 /// Stop a rendered page from opening windows: a popup is a separate browser

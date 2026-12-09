@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
+use nab::NabError;
 use nab::content::budget::{max_tokens_with_output_headroom, truncate_to_budget};
 
 use super::output::{output_body, write_stdout_line};
@@ -98,6 +99,19 @@ struct BrowserRenderResult {
 }
 
 async fn render_with_browser(options: BrowserRenderOptions) -> Result<BrowserRenderResult> {
+    // Refuse a bad target before a browser is involved at all. Only HTTP(S)
+    // is rendered: a data: or blob: document would carry no CSP sandbox.
+    let policy = nab::ssrf::SsrfPolicy::from_env();
+    let scheme = url::Url::parse(&options.url).map(|u| u.scheme().to_string());
+    if !matches!(scheme.as_deref(), Ok("http" | "https")) {
+        return Err(NabError::SsrfBlocked(format!(
+            "browser target must be http or https: {}",
+            options.url
+        ))
+        .into());
+    }
+    check_browser_url(options.url.clone(), policy.clone()).await?;
+
     let mut request = options
         .cdp_url
         .as_str()
@@ -142,29 +156,70 @@ async fn render_with_browser(options: BrowserRenderOptions) -> Result<BrowserRen
         .context("CDP Target.attachToTarget response did not include sessionId")?
         .to_string();
 
-    client
-        .command("Page.enable", json!({}), Some(&session_id))
-        .await?;
-    client
-        .command("Runtime.enable", json!({}), Some(&session_id))
-        .await?;
+    client.guard = Some(RequestGuard {
+        policy,
+        session_id: session_id.clone(),
+        main_frame: target_id.clone(),
+    });
+    let rendered = drive_render(&mut client, &session_id, &options.url, options.wait_ms).await;
+    let _ = client
+        .command("Target.closeTarget", json!({ "targetId": target_id }), None)
+        .await;
+    let dom = rendered?;
+
+    if dom.html.trim().is_empty() {
+        bail!("browser rendered an empty DOM");
+    }
+
+    Ok(BrowserRenderResult {
+        final_url: dom.url,
+        title: dom.title,
+        html: dom.html,
+    })
+}
+
+/// Arms the request guard, navigates, waits for load plus `wait_ms`, and
+/// reads the DOM. Any refused top-level document ends it with the SSRF error.
+async fn drive_render(
+    client: &mut CdpClient,
+    session_id: &str,
+    url: &str,
+    wait_ms: u64,
+) -> Result<RenderedDom> {
+    let session = Some(session_id);
+    client.command("Page.enable", json!({}), session).await?;
+    client.command("Runtime.enable", json!({}), session).await?;
+    // Popups would open as targets the guard never sees; the CSP sandbox
+    // covers the document, this covers script that runs before it applies.
     client
         .command(
-            "Page.navigate",
-            json!({ "url": options.url }),
-            Some(&session_id),
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": "window.open = () => null;" }),
+            session,
         )
         .await?;
+    let every = |stage: &str| json!({ "urlPattern": "*", "requestStage": stage });
+    let patterns = json!([every("Request"), every("Response")]);
+    client
+        .command(
+            "Fetch.enable",
+            json!({ "patterns": patterns, "handleAuthRequests": false }),
+            session,
+        )
+        .await?;
+    client
+        .command("Page.navigate", json!({ "url": url }), session)
+        .await?;
 
-    let _ = tokio::time::timeout(
+    if let Ok(loaded) = tokio::time::timeout(
         PAGE_LOAD_TIMEOUT,
-        client.wait_event("Page.loadEventFired", Some(&session_id)),
+        client.wait_event("Page.loadEventFired", session),
     )
-    .await;
-
-    if options.wait_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(options.wait_ms)).await;
+    .await
+    {
+        loaded?;
     }
+    client.drain_for(Duration::from_millis(wait_ms)).await?;
 
     let eval_result = client
         .command(
@@ -181,34 +236,20 @@ async fn render_with_browser(options: BrowserRenderOptions) -> Result<BrowserRen
                 "returnByValue": true,
                 "awaitPromise": true
             }),
-            Some(&session_id),
+            session,
         )
         .await?;
     if let Some(exception) = eval_result.get("exceptionDetails") {
         bail!("browser DOM extraction failed: {exception}");
     }
-    let dom: RenderedDom = serde_json::from_value(
+    serde_json::from_value(
         eval_result
             .get("result")
             .and_then(|result| result.get("value"))
             .cloned()
             .context("CDP Runtime.evaluate response did not include a by-value DOM result")?,
     )
-    .context("failed to decode rendered DOM payload")?;
-
-    let _ = client
-        .command("Target.closeTarget", json!({ "targetId": target_id }), None)
-        .await;
-
-    if dom.html.trim().is_empty() {
-        bail!("browser rendered an empty DOM");
-    }
-
-    Ok(BrowserRenderResult {
-        final_url: dom.url,
-        title: dom.title,
-        html: dom.html,
-    })
+    .context("failed to decode rendered DOM payload")
 }
 
 #[derive(Debug, Deserialize)]
@@ -390,6 +431,16 @@ struct CdpClient {
     stream: CdpStream,
     next_id: u64,
     buffered_events: Vec<Value>,
+    guard: Option<RequestGuard>,
+}
+
+/// SSRF state for the render page once `Fetch.enable` is on: every paused
+/// request is settled inline, wherever the client happens to be reading.
+struct RequestGuard {
+    policy: nab::ssrf::SsrfPolicy,
+    session_id: String,
+    /// Chrome gives a page's main frame its target id.
+    main_frame: String,
 }
 
 impl CdpClient {
@@ -398,7 +449,92 @@ impl CdpClient {
             stream,
             next_id: 1,
             buffered_events: Vec::new(),
+            guard: None,
         }
+    }
+
+    /// Sends a command without waiting for its reply; the reply is skipped by
+    /// whichever read loop meets it.
+    async fn send_only(&mut self, method: &str, params: Value, session_id: &str) -> Result<()> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let frame = json!({ "id": id, "method": method, "params": params, "sessionId": session_id });
+        self.stream
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .with_context(|| format!("failed to send CDP command {method}"))
+    }
+
+    /// Settles `event` if it is a paused request; `Ok(false)` for any other
+    /// frame. A refused request is failed inside Chrome; a refused top-level
+    /// document also fails the render with the SSRF error.
+    async fn settle_paused(&mut self, event: &Value) -> Result<bool> {
+        let Some(guard) = &self.guard else {
+            return Ok(false);
+        };
+        if event.get("method").and_then(Value::as_str) != Some("Fetch.requestPaused") {
+            return Ok(false);
+        }
+        let params = &event["params"];
+        let session = guard.session_id.clone();
+        let policy = guard.policy.clone();
+        let document = params["resourceType"] == "Document";
+        let top = document && params["frameId"] == guard.main_frame.as_str();
+        let id = params["requestId"].clone();
+        let url = params["request"]["url"].as_str().unwrap_or_default();
+        let status = params["responseStatusCode"].as_u64();
+        let refuse = json!({ "requestId": id, "errorReason": "BlockedByClient" });
+
+        // The render reads only the top document; a subframe could run as a
+        // child target this guard never sees.
+        if document && !top && status.is_none() {
+            self.send_only("Fetch.failRequest", refuse, &session).await?;
+            return Ok(true);
+        }
+        let target = match status {
+            None => Some(url.to_string()),
+            Some(code) => nab::ssrf::redirect_location(
+                url,
+                u16::try_from(code).unwrap_or_default(),
+                header_value(params, "location"),
+            ),
+        };
+        let Some(target) = target else {
+            let mut resume = json!({ "requestId": id });
+            if top {
+                resume["responseHeaders"] = sandboxed_headers(params);
+            }
+            self.send_only("Fetch.continueResponse", resume, &session).await?;
+            return Ok(true);
+        };
+        match check_browser_url(target.clone(), policy).await {
+            Ok(()) => {
+                let resume = json!({ "requestId": id });
+                self.send_only("Fetch.continueRequest", resume, &session)
+                    .await?;
+            }
+            Err(refusal) => {
+                self.send_only("Fetch.failRequest", refuse, &session).await?;
+                if top {
+                    return Err(anyhow::Error::new(refusal)
+                        .context(format!("browser navigation refused for {target}")));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reads frames for `window`, settling paused requests as they arrive (a
+    /// plain sleep would leave them hanging) and buffering other events.
+    async fn drain_for(&mut self, window: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + window;
+        while let Ok(incoming) = tokio::time::timeout_at(deadline, self.next_json()).await {
+            let incoming = incoming?;
+            if !self.settle_paused(&incoming).await? && incoming.get("method").is_some() {
+                self.buffered_events.push(incoming);
+            }
+        }
+        Ok(())
     }
 
     async fn command(
@@ -432,6 +568,9 @@ impl CdpClient {
                 }
                 return Ok(incoming.get("result").cloned().unwrap_or_else(|| json!({})));
             }
+            if self.settle_paused(&incoming).await? {
+                continue;
+            }
             if incoming.get("method").is_some() {
                 self.buffered_events.push(incoming);
             }
@@ -449,6 +588,9 @@ impl CdpClient {
 
         loop {
             let incoming = self.next_json().await?;
+            if self.settle_paused(&incoming).await? {
+                continue;
+            }
             if event_matches(&incoming, method, session_id) {
                 return Ok(incoming);
             }
@@ -493,6 +635,40 @@ fn event_matches(event: &Value, method: &str, session_id: Option<&str>) -> bool 
     event.get("method").and_then(Value::as_str) == Some(method)
         && session_id
             .is_none_or(|expected| event.get("sessionId").and_then(Value::as_str) == Some(expected))
+}
+
+/// Value of the response header `name` (any case) in a paused-request event.
+fn header_value<'a>(params: &'a Value, name: &str) -> Option<&'a str> {
+    params["responseHeaders"]
+        .as_array()?
+        .iter()
+        .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        .and_then(|h| h["value"].as_str())
+}
+
+/// The paused response's headers plus the render CSP sandbox, so the page
+/// cannot open a window, a frame or a worker the guard would not see.
+fn sandboxed_headers(params: &Value) -> Value {
+    let mut headers = params["responseHeaders"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    headers.push(json!({
+        "name": "Content-Security-Policy",
+        "value": nab::ssrf::RENDER_CSP_SANDBOX,
+    }));
+    Value::Array(headers)
+}
+
+/// [`nab::ssrf::validate_browser_request`] off the async workers (it may
+/// resolve DNS).
+async fn check_browser_url(url: String, policy: nab::ssrf::SsrfPolicy) -> Result<(), NabError> {
+    tokio::task::spawn_blocking(move || {
+        let parsed = url::Url::parse(&url).map_err(|e| NabError::InvalidUrl(e.to_string()))?;
+        nab::ssrf::validate_browser_request(&parsed, &policy)
+    })
+    .await
+    .unwrap_or_else(|e| Err(NabError::SsrfBlocked(format!("request check failed: {e}"))))
 }
 
 #[cfg(test)]
@@ -578,7 +754,9 @@ mod tests {
         });
 
         let rendered = render_with_browser(BrowserRenderOptions {
-            url: "https://example.test/app".to_string(),
+            // A public IP literal: the target check resolves names, and a
+            // reserved test domain would fail DNS.
+            url: "https://1.1.1.1/app".to_string(),
             cdp_url: format!("ws://{addr}"),
             headers: Vec::new(),
             wait_ms: 0,
