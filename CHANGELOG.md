@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Browser rendering through a CDP endpoint (`--cdp-url` / `NAB_BROWSER_CDP_WS`)
+  now applies the SSRF policy the HTTP path uses, including
+  `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`. A denied target is refused
+  before the browser is contacted, a redirect hop to a denied address fails
+  the render, and a denied sub-request is failed while the page still renders.
+  A hostname is refused if any of its DNS answers is denied, since the browser
+  resolves the name itself. The rendered page loads no frames and cannot open
+  popups.
+
 ## [0.14.0] - 2026-12-09
 
 ### Upgrade notes
