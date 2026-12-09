@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `nab login` checks the page after the password for an MFA form before
+  reporting success, so an MFA challenge at a URL without "login" or "sign"
+  in it is no longer reported as a completed login.
+- `nab login` resolves the login and MFA form actions against the page that
+  served each form, so login works when the login page was reached through a
+  redirect. That page must be on the login host, like the form action.
+- `nab login` reports failure when the site rejects the password or OTP
+  (an error status, or the OTP form shown again), types the OTP only into a
+  visible OTP field (never a hidden or CSRF token field), and no longer treats
+  fields such as `referral_code` or `postcode` as an MFA challenge. Once a
+  redirect of the password submission reached HTTPS, the OTP is never sent
+  over HTTP.
+
 ## [0.14.0] - 2026-12-09
 
 ### Upgrade notes
@@ -112,18 +127,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dictionary in front of it, and keeps a word space where a text-array
   positioning gap is wide enough to be one. A count that cannot be read is
   omitted instead of being reported as a single page.
-- `nab login` checks the page after the password for an MFA form before
-  reporting success, so an MFA challenge at a URL without "login" or "sign"
-  in it is no longer reported as a completed login.
-- `nab login` resolves the login and MFA form actions against the page that
-  served each form, so login works when the login page was reached through a
-  redirect. That page must be on the login host, like the form action.
-- `nab login` reports failure when the site rejects the password or OTP
-  (an error status, or the OTP form shown again), types the OTP only into a
-  visible OTP field (never a hidden or CSRF token field), and no longer treats
-  fields such as `referral_code` or `postcode` as an MFA challenge. Once a
-  redirect of the password submission reached HTTPS, the OTP is never sent
-  over HTTP.
 
 ### Changed
 
