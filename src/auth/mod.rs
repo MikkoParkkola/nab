@@ -132,12 +132,11 @@ impl OnePasswordAuth {
 
     /// Get credential for a URL/domain.
     pub fn get_credential_for_url(&self, url: &str) -> Result<Option<Credential>> {
-        let domain = url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(std::string::ToString::to_string))
-            .unwrap_or_else(|| url.to_string());
+        let Some(host) = host_of(url) else {
+            return Ok(None);
+        };
 
-        debug!("Searching 1Password for domain: {}", domain);
+        debug!("Searching 1Password for host: {}", host);
 
         let mut cmd = Command::new(op_command());
         cmd.args(["item", "list", "--format=json"]);
@@ -156,15 +155,8 @@ impl OnePasswordAuth {
             serde_json::from_slice(&output.stdout).context("Failed to parse 1Password items")?;
 
         for item in items {
-            if item.title.to_lowercase().contains(&domain.to_lowercase()) {
+            if item_matches_host(&item, &host) {
                 return Self::get_item_details(&item.id);
-            }
-            if let Some(ref urls) = item.urls {
-                for url_entry in urls {
-                    if url_entry.href.contains(&domain) {
-                        return Self::get_item_details(&item.id);
-                    }
-                }
             }
         }
 
@@ -177,12 +169,11 @@ impl OnePasswordAuth {
     /// this method collects every matching item so callers can present a choice
     /// when multiple credentials exist for the same domain.
     pub fn get_all_credentials_for_url(&self, url: &str) -> Result<Vec<Credential>> {
-        let domain = url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(std::string::ToString::to_string))
-            .unwrap_or_else(|| url.to_string());
+        let Some(host) = host_of(url) else {
+            return Ok(Vec::new());
+        };
 
-        debug!("Listing all 1Password credentials for domain: {}", domain);
+        debug!("Listing all 1Password credentials for host: {}", host);
 
         let mut cmd = Command::new(op_command());
         cmd.args(["item", "list", "--format=json"]);
@@ -202,13 +193,9 @@ impl OnePasswordAuth {
 
         let mut credentials = Vec::new();
         for item in items {
-            let matches = item.title.to_lowercase().contains(&domain.to_lowercase())
-                || item
-                    .urls
-                    .as_ref()
-                    .is_some_and(|urls| urls.iter().any(|u| u.href.contains(&domain)));
-
-            if matches && let Ok(Some(cred)) = Self::get_item_details(&item.id) {
+            if item_matches_host(&item, &host)
+                && let Ok(Some(cred)) = Self::get_item_details(&item.id)
+            {
                 credentials.push(cred);
             }
         }
@@ -366,6 +353,32 @@ impl OnePasswordAuth {
     }
 }
 
+/// Host of a URL, or of a bare `host[:port][/path]` as 1Password items and
+/// CLI users often write it. `None` means there is no host to match against.
+pub(crate) fn host_of(s: &str) -> Option<url::Host<String>> {
+    Some(
+        url::Url::parse(s)
+            .ok()
+            .and_then(|u| u.host().map(|h| h.to_owned()))
+            .unwrap_or_else(|| url::Host::Domain(s.to_string())),
+    )
+}
+
+/// Whether a saved login URL may be used on `visited`.
+pub(crate) fn saved_url_matches_host(href: &str, visited: &url::Host<String>) -> bool {
+    href.contains(&visited.to_string())
+}
+
+fn item_matches_host(item: &OpListItem, visited: &url::Host<String>) -> bool {
+    item.title
+        .to_lowercase()
+        .contains(&visited.to_string().to_lowercase())
+        || item.urls.as_ref().is_some_and(|urls| {
+            urls.iter()
+                .any(|u| saved_url_matches_host(&u.href, visited))
+        })
+}
+
 /// Multi-source OTP retrieval.
 pub struct OtpRetriever;
 
@@ -497,6 +510,101 @@ mod tests {
         assert_eq!(
             OtpRetriever::extract_otp_from_text("there is no code here"),
             None
+        );
+    }
+
+    fn item(title: &str, hrefs: &[&str]) -> OpListItem {
+        OpListItem {
+            id: "id".to_owned(),
+            title: title.to_owned(),
+            urls: Some(
+                hrefs
+                    .iter()
+                    .map(|h| OpUrl {
+                        href: (*h).to_owned(),
+                        primary: None,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn matches(href: &str, visited: &str) -> bool {
+        let host = host_of(visited).expect("visited host");
+        item_matches_host(&item("Login", &[href]), &host)
+    }
+
+    #[test]
+    fn lookalike_hosts_do_not_match_saved_login() {
+        for visited in [
+            "https://ithub.com/login",
+            "https://hub.com",
+            "https://evilgithub.com",
+            "https://github.com.evil.io",
+        ] {
+            assert!(!matches("https://github.com", visited), "{visited}");
+        }
+    }
+
+    #[test]
+    fn saved_host_and_its_subdomains_match() {
+        for visited in [
+            "https://github.com/login",
+            "https://gist.github.com",
+            "https://api.github.com",
+            "https://GitHub.com",
+        ] {
+            assert!(matches("https://github.com", visited), "{visited}");
+        }
+    }
+
+    #[test]
+    fn port_and_scheme_are_ignored() {
+        assert!(matches("https://github.com", "https://github.com:8443/x"));
+        assert!(matches("https://github.com", "http://github.com"));
+    }
+
+    #[test]
+    fn bare_saved_hrefs_are_parsed_as_hosts() {
+        assert!(matches("github.com/login", "https://github.com"));
+        assert!(matches("github.com:443", "https://github.com"));
+        assert!(matches("localhost:8080", "http://localhost:3000"));
+        assert!(!matches("github.com", "https://ithub.com"));
+    }
+
+    #[test]
+    fn title_never_selects_a_credential() {
+        let host = host_of("https://github.com").expect("host");
+        assert!(!item_matches_host(&item("github.com", &[]), &host));
+        let no_urls = OpListItem {
+            id: "id".to_owned(),
+            title: "github.com".to_owned(),
+            urls: None,
+        };
+        assert!(!item_matches_host(&no_urls, &host));
+    }
+
+    #[test]
+    fn public_suffix_items_do_not_match_subdomains() {
+        assert!(!matches("https://github.io", "https://evil.github.io"));
+        assert!(!matches("https://user.github.io", "https://other.github.io"));
+        assert!(matches("https://user.github.io", "https://user.github.io"));
+    }
+
+    #[test]
+    fn ip_hosts_match_exactly() {
+        assert!(matches("http://10.0.0.1", "http://10.0.0.1:8080"));
+        assert!(!matches("http://110.0.0.1", "http://10.0.0.1"));
+        assert!(!matches("http://10.0.0.10", "http://10.0.0.1"));
+    }
+
+    #[test]
+    fn missing_host_yields_no_lookup() {
+        assert_eq!(host_of(""), None);
+        assert_eq!(host_of("mailto:"), None);
+        assert_eq!(
+            host_of("github.com"),
+            Some(url::Host::Domain("github.com".to_owned()))
         );
     }
 }
