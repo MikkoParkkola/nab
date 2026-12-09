@@ -473,12 +473,11 @@ fn decrypt_session_payload(
 }
 
 fn build_reqwest_client(profile: &BrowserProfile, jar: Arc<SessionJar>) -> Result<Client> {
-    Client::builder()
+    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .pool_max_idle_per_host(5)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_mins(1))
         .tcp_nodelay(true)
-        .use_rustls_tls()
         .brotli(true)
         .zstd(true)
         .gzip(true)

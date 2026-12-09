@@ -592,7 +592,7 @@ mod tests {
             cache.path().to_path_buf(),
             MAX_IMAGES_PER_PAGE,
         );
-        let client = reqwest::Client::builder()
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .no_proxy()
             .build()
             .expect("client");

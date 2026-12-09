@@ -76,6 +76,12 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tungstenite = "0.30"
 rustls = { version = "0.23", features = ["aws_lc_rs"] }
 rustls-native-certs = "0.8"
+# One TLS trust policy for every rustls connection (src/tls.rs): rustls-webpki's
+# path check first, then the OS verifier. 0.103.16 is the floor because it is
+# the first rustls-webpki that distrusts the compromised eMudhra intermediates.
+rustls-platform-verifier = "0.7"
+rustls-webpki = "0.103.16"
+webpki-root-certs = "1"
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # HTML PARSING (Browser-grade, from Servo)
@@ -217,11 +223,17 @@ base64 = "0.23"                        # Base64 encoding for WAF challenge respo
 webbrowser = { version = "1", optional = true }  # Cross-platform browser launcher for WAF escape hatch
 
 [target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3.5"         # macOS Keychain API (transitive via rustls, make direct)
+security-framework = { version = "3.5", features = ["macos-12"] }  # Keychain API; SecTrustCopyCertificateChain for src/tls.rs
 objc2 = "0.6"                      # Objective-C runtime bindings
 objc2-vision = { version = "0.3.2", features = ["VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNObservation", "VNTypes"] }
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSError", "NSString", "NSData", "NSDictionary"] }
 objc2-core-graphics = { version = "0.3.2", features = ["CGImage"] }
+
+# src/tls.rs on Windows: machine ROOT store as extra anchors, and the chain
+# CryptoAPI builds, checked against the eMudhra SPKI list.
+[target.'cfg(windows)'.dependencies]
+schannel = "0.1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [features]
 default = ["cli", "http3", "impersonate", "analyze", "browser-launcher", "js-dom-full"]
@@ -276,6 +288,13 @@ tempfile = "3"
 rust-mcp-schema = "=0.10.0"
 jsonschema = { version = "0.61.2", default-features = false }
 sha2 = "0.11"
+# src/tls tests: BoringSSL as the distrust-free positive control (the library
+# the impersonation client links), a throwaway CA for handshake tests, and a
+# local TLS server.
+btls = "0.5"
+# Exact pin: newer releases were under the 5-day supply-chain age rule when added.
+rcgen = "=0.14.10"
+tokio-rustls = "0.26"
 
 [[bin]]
 name = "nab"
