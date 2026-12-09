@@ -81,6 +81,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dictionary in front of it, and keeps a word space where a text-array
   positioning gap is wide enough to be one. A count that cannot be read is
   omitted instead of being reported as a single page.
+- `nab login` checks the page after the password for an MFA form before
+  reporting success, so an MFA challenge at a URL without "login" or "sign"
+  in it is no longer reported as a completed login.
+- `nab login` resolves the login and MFA form actions against the page that
+  served each form, so login works when the login page was reached through a
+  redirect. That page must be on the login host, like the form action.
 
 ### Changed
 
