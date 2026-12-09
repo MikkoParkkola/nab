@@ -31,12 +31,10 @@ fn fluid_present() -> bool {
             .is_file()
 }
 
+/// The two cases that need no `op` run their servers with a `PATH` that holds none.
 fn require_no_op() -> Check {
-    if on_path("op") {
-        Err("premise: op is on PATH".into())
-    } else {
-        Ok(())
-    }
+    crate::harness::hide_op();
+    Ok(())
 }
 
 fn served_http(message: &Value, budget: Duration, needle: &str, schema: Option<&str>) -> Check {
@@ -606,7 +604,12 @@ fn batch_body(result: &Value, url: &str) -> Check {
         return Err(format!("url {:?}", item["url"]));
     }
     if item["status"].as_i64() != Some(200) {
-        return Err(format!("status {:?}", item["status"]));
+        // The raw item carries the server's own error text when the fetch failed.
+        return Err(format!(
+            "status {:?}, item {}",
+            item["status"],
+            check::short(item)
+        ));
     }
     let content = item["content"].as_str().unwrap_or("");
     if !content.contains(wire::BATCH_BODY) {
