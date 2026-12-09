@@ -249,7 +249,10 @@ impl BrowserVersions {
     }
 
     fn fetch_json_once(url: &str) -> Result<serde_json::Value, String> {
-        let response = reqwest::blocking::get(url).map_err(|e| format!("Network error: {e}"))?;
+        let response = crate::tls::blocking_builder(crate::tls::Alpn::Http1And2)
+            .build()
+            .and_then(|client| client.get(url).send())
+            .map_err(|e| format!("Network error: {e}"))?;
         let response = response
             .error_for_status()
             .map_err(|e| format!("HTTP error: {e}"))?;

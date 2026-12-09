@@ -77,6 +77,8 @@ pub mod task;
 /// Daily heartbeat. Release builds only. Not a stable library API.
 #[doc(hidden)]
 pub mod telemetry;
+/// TLS trust policy shared by every rustls connection.
+pub mod tls;
 pub mod url_class;
 /// Internal implementation modules — not stable public API.
 #[doc(hidden)]

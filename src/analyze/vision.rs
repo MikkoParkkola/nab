@@ -352,7 +352,7 @@ Return ONLY valid JSON, no markdown."#;
             }]
         });
 
-        let client = reqwest::Client::new();
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2).build()?;
         let response = client
             .post("https://api.anthropic.com/v1/messages")
             .header("x-api-key", api_key)

@@ -1,0 +1,21 @@
+# Every TLS client goes through src/tls.rs (webpki-first verifier, eMudhra
+# distrust on OS-built chains). The only exceptions carry
+# #[allow(clippy::disallowed_methods, reason = "...")] at the call site.
+disallowed-methods = [
+    { path = "reqwest::Client::new", reason = "use nab::tls::reqwest_builder" },
+    { path = "reqwest::Client::builder", reason = "use nab::tls::reqwest_builder" },
+    { path = "reqwest::Client::default", reason = "use nab::tls::reqwest_builder" },
+    { path = "reqwest::blocking::Client::new", reason = "use crate::tls::blocking_builder" },
+    { path = "reqwest::blocking::Client::builder", reason = "use crate::tls::blocking_builder" },
+    { path = "reqwest::get", reason = "use nab::tls::reqwest_builder" },
+    { path = "reqwest::blocking::get", reason = "use crate::tls::blocking_builder" },
+    { path = "reqwest::ClientBuilder::use_rustls_tls", reason = "replaces the preconfigured nab TLS config" },
+    { path = "reqwest::ClientBuilder::tls_backend_rustls", reason = "replaces the preconfigured nab TLS config" },
+    { path = "reqwest::ClientBuilder::use_preconfigured_tls", reason = "only src/tls.rs sets the TLS config" },
+    { path = "reqwest::ClientBuilder::tls_backend_preconfigured", reason = "only src/tls.rs sets the TLS config" },
+    { path = "rustls::ClientConfig::builder", reason = "use crate::tls::client_config" },
+    { path = "rustls_native_certs::load_native_certs", reason = "roots come from src/tls.rs" },
+    { path = "tokio_tungstenite::connect_async", reason = "pass Connector::Rustls(crate::tls::client_config(..))" },
+    { path = "tokio_tungstenite::connect_async_tls_with_config", reason = "pass Some(Connector::Rustls(crate::tls::client_config(..)))" },
+    { path = "rquest::Client::builder", reason = "impersonation client is built only in src/impersonate_client.rs" },
+]

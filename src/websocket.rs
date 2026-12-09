@@ -36,9 +36,6 @@ pub struct WebSocket {
 impl WebSocket {
     /// Connect to a WebSocket endpoint
     pub async fn connect(url: &str, profile: &BrowserProfile) -> Result<Self> {
-        // Ensure crypto provider is installed
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         let uri: Uri = url.parse().context("Invalid WebSocket URL")?;
         let host = uri.host().context("No host in URL")?;
 
@@ -61,20 +58,15 @@ impl WebSocket {
 
         info!("Connecting WebSocket to {}", url);
 
-        // Connect with TLS using rustls
-        let connector = Connector::Rustls(std::sync::Arc::new(
-            rustls::ClientConfig::builder()
-                .with_root_certificates({
-                    let mut roots = rustls::RootCertStore::empty();
-                    let certs = rustls_native_certs::load_native_certs();
-                    for cert in certs.certs {
-                        let _ = roots.add(cert);
-                    }
-                    roots
-                })
-                .with_no_client_auth(),
-        ));
+        // Connect with TLS through nab's shared verifier
+        let connector = Connector::Rustls(std::sync::Arc::new(crate::tls::client_config(
+            crate::tls::Alpn::None,
+        )));
 
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the connector is nab's shared TLS config"
+        )]
         let (stream, response) =
             connect_async_tls_with_config(request, None, false, Some(connector))
                 .await

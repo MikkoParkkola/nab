@@ -322,7 +322,7 @@ fn handle_body(
 // ─── HTTP client ──────────────────────────────────────────────────────────────
 
 fn build_watch_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .user_agent(WATCH_USER_AGENT)
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))

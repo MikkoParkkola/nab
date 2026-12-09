@@ -67,7 +67,12 @@ impl FetchClient {
         base_url: Option<String>,
         http1_only: bool,
     ) -> Self {
-        let mut builder = Client::builder()
+        let alpn = if http1_only {
+            crate::tls::Alpn::Http1
+        } else {
+            crate::tls::Alpn::Http1And2
+        };
+        let mut builder = crate::tls::blocking_builder(alpn)
             .user_agent("nab/1.0")
             .redirect(reqwest::redirect::Policy::none()); // SSRF: Disable automatic redirects
 
