@@ -87,34 +87,24 @@ pub(crate) async fn elicit_credentials(
     }
 }
 
-/// Ask the user to choose (or, with one entry, confirm) a credential for `url`.
+/// Ask the user to pick one of `labels`; returns the chosen index. Options are
+/// identified by index, never by label, so equal labels stay distinct.
 pub(crate) async fn elicit_credential_choice(
     runtime: Option<&Arc<dyn McpServer>>,
     message: String,
-    credentials: &[nab::auth::Credential],
-) -> Result<String, CallToolError> {
+    labels: Vec<String>,
+) -> Result<usize, CallToolError> {
     crate::ask::refuse_wait()?;
     let runtime = runtime.ok_or_else(|| CallToolError::from_message("MCP runtime required"))?;
-    let titles: Vec<String> = credentials.iter().map(|c| c.title.clone()).collect();
-    let title_labels: Vec<String> = titles
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let username = credentials[i]
-                .username
-                .as_deref()
-                .map(|u| format!(" ({u})"))
-                .unwrap_or_default();
-            format!("{t}{username}")
-        })
-        .collect();
+    let count = labels.len();
+    let ids: Vec<String> = (0..count).map(|i| i.to_string()).collect();
 
     let mut properties = BTreeMap::new();
     properties.insert(
         "credential".into(),
         PrimitiveSchemaDefinition::LegacyTitledEnumSchema(LegacyTitledEnumSchema::new(
-            titles.clone(),
-            title_labels,
+            ids,
+            labels,
             None,
             Some("Select the credential to use for login".into()),
             Some("Credential".into()),
@@ -133,12 +123,19 @@ pub(crate) async fn elicit_credential_choice(
     match result.action {
         ElicitResultAction::Accept => {
             let content = result.content.unwrap_or_default();
-            extract_string_field(&content, "credential")
+            let chosen = extract_string_field(&content, "credential")?;
+            parse_choice(&chosen, count)
+                .ok_or_else(|| CallToolError::from_message("Selected credential not found"))
         }
         ElicitResultAction::Decline | ElicitResultAction::Cancel => {
             Err(CallToolError::from_message("Login cancelled by user"))
         }
     }
+}
+
+/// Index named by an option id, if it is one of the `count` offered.
+pub(crate) fn parse_choice(id: &str, count: usize) -> Option<usize> {
+    id.parse().ok().filter(|i| *i < count)
 }
 
 /// Perform a credential-based login using a manually-provided username + password.

@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
-use crate::auth::{Credential, OnePasswordAuth, OtpRetriever, host_of};
+use crate::auth::{Credential, OnePasswordAuth, OtpRetriever, SavedLogin, host_of};
 use crate::form::Form;
 use crate::http_client::AcceleratedClient;
 use crate::js_engine::JsEngine;
@@ -15,7 +15,7 @@ use crate::js_engine::JsEngine;
 pub struct LoginFlow {
     client: AcceleratedClient,
     one_password: Option<OnePasswordAuth>,
-    credential: Option<Credential>,
+    login: Option<SavedLogin>,
     cookie_header: Option<String>,
     #[cfg(feature = "browser")]
     use_browser: bool,
@@ -37,28 +37,29 @@ impl LoginFlow {
         Self {
             client,
             one_password,
-            credential: None,
+            login: None,
             cookie_header,
             #[cfg(feature = "browser")]
             use_browser: false,
         }
     }
 
-    /// Log in with this credential instead of looking one up, so the item a
-    /// caller already checked or confirmed is the one that gets submitted.
+    /// Log in with this login instead of looking one up. Without it the flow
+    /// does its own lookup, which may pick a different item than the one a
+    /// caller already checked or had the user choose.
     #[must_use]
-    pub fn with_credential(mut self, credential: Credential) -> Self {
-        self.credential = Some(credential);
+    pub fn with_login(mut self, login: SavedLogin) -> Self {
+        self.login = Some(login);
         self
     }
 
-    /// The preset credential, else the 1Password lookup for `url`.
-    fn resolve_credential(&self, url: &str) -> Result<Option<Credential>> {
-        if let Some(ref credential) = self.credential {
-            return Ok(Some(credential.clone()));
+    /// The preset login, else the best 1Password match for `url`.
+    fn resolve_login(&self, url: &str) -> Result<Option<SavedLogin>> {
+        if let Some(ref login) = self.login {
+            return Ok(Some(login.clone()));
         }
         match self.one_password {
-            Some(ref op) => op.get_credential_for_url(url),
+            Some(ref op) => Ok(op.get_all_logins_for_url(url)?.into_iter().next()),
             None => Ok(None),
         }
     }
@@ -247,17 +248,18 @@ impl LoginFlow {
         info!("Found login form: {} {}", form.method, form.action);
 
         // Step 3: Get credentials
-        if self.credential.is_none() && self.one_password.is_none() {
+        if self.login.is_none() && self.one_password.is_none() {
             anyhow::bail!("1Password authentication required but not enabled");
         }
-        let credential = self
-            .resolve_credential(url)?
+        let login = self
+            .resolve_login(url)?
             .context("No credentials found in 1Password for this URL")?;
+        let credential = login.credential();
 
         info!("Found credential: {}", credential.title);
 
         // Step 4: Fill form with credentials
-        Self::fill_form_with_credential(&mut form, &credential)?;
+        Self::fill_form_with_credential(&mut form, credential)?;
 
         // Step 5: Resolve action URL and submit
         let action_url = form.resolve_action(url)?;
@@ -296,7 +298,7 @@ impl LoginFlow {
 
         if !login_succeeded && Self::detect_mfa_required(&body) {
             info!("MFA required, attempting to get OTP...");
-            body = self.handle_mfa(url, &body, &credential).await?;
+            body = self.handle_mfa(url, &body, &login).await?;
         }
 
         Ok(LoginResult {
@@ -406,18 +408,13 @@ impl LoginFlow {
     }
 
     /// Handle MFA challenge
-    async fn handle_mfa(
-        &self,
-        base_url: &str,
-        html: &str,
-        credential: &Credential,
-    ) -> Result<String> {
-        // Try to get OTP code
-        // The TOTP comes from the credential whose password was just used,
-        // never from a second lookup that could pick a different item.
-        let otp_code = match credential.totp {
-            Some(ref totp) if credential.has_totp => totp.clone(),
-            _ => Self::get_otp_from_other_sources(base_url)?,
+    async fn handle_mfa(&self, base_url: &str, html: &str, login: &SavedLogin) -> Result<String> {
+        // The TOTP is generated now, when the MFA form is ready, for the same
+        // item whose password was just used; never from a second lookup.
+        let totp = login.credential().has_totp.then(|| login.current_totp());
+        let otp_code = match totp.flatten() {
+            Some(totp) => totp,
+            None => Self::get_otp_from_other_sources(base_url)?,
         };
 
         // Find MFA form
@@ -578,7 +575,7 @@ impl LoginFlow {
             .context("Failed to connect to Chrome. Start Chrome with: google-chrome --remote-debugging-port=9222")?;
 
         // Get credentials from 1Password if available
-        let credential = self.resolve_credential(url)?;
+        let credential = self.resolve_login(url)?.map(|l| l.credential().clone());
 
         // Perform browser login
         let cookies = browser
@@ -652,6 +649,7 @@ fn extract_origin(url: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::HostCheck;
 
     #[test]
     fn test_detect_mfa_required() {
@@ -709,11 +707,13 @@ mod tests {
         assert_eq!(form.fields.get("username"), Some(&"testuser".to_string()));
         assert_eq!(form.fields.get("password"), Some(&"testpass".to_string()));
 
-        // A preset credential is used as is, with no second lookup.
+        // A preset login is used as is, with no second lookup.
+        let login = SavedLogin::new(credential, HostCheck::Exact, "item-1".to_owned());
         let client = AcceleratedClient::new().unwrap();
-        let flow = LoginFlow::new(client, false, None).with_credential(credential);
-        let used = flow.resolve_credential("https://example.com").unwrap();
-        assert_eq!(used.map(|c| c.title), Some("Test Site".to_string()));
+        let flow = LoginFlow::new(client, false, None).with_login(login);
+        let used = flow.resolve_login("https://example.com").unwrap();
+        let title = used.map(|l| l.credential().title.clone());
+        assert_eq!(title, Some("Test Site".to_string()));
     }
 
     #[test]

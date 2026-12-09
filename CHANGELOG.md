@@ -20,10 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer select a credential: a 1Password item without a website URL is not
   used, so add the URL to such items (a URL without a scheme must be a bare
   `host` or `host:port`). A URL with no host gets no credential. The login flow
-  submits the password and OTP only to the host the login started on and uses
-  the TOTP of the same item as the password. The MCP `login` tool asks before
-  using a login saved for a different host than the one being visited, naming
-  both hosts, and logs in with the credential it checked.
+  submits the password and OTP only to the host the login started on, and
+  generates the TOTP for the same item as the password when the MFA form is
+  submitted. The MCP `login` tool asks before using a login saved for a
+  different host than the one being visited, naming both hosts, whether the
+  login was the only match or picked from several, and logs in with exactly
+  the login it checked.
 - The headless-browser path (`BrowserLogin::login`, `render_markdown`,
   `render_with_cookies`) now applies the HTTP client's SSRF redirect check to
   the initial URL, every redirect hop and any later page navigation, so a
