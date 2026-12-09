@@ -787,4 +787,169 @@ mod tests {
             _ => json!({}),
         }
     }
+
+    // ── render SSRF guard ────────────────────────────────────────────────
+    // Scripted CDP peer: logs every command it receives, answers each one via
+    // `cdp_mock_result`, and after `Page.navigate` replays the scripted events
+    // followed by `Page.loadEventFired`. Commands never wait on the script, so
+    // a client that ignores the Fetch domain still finishes its render.
+
+    type CommandLog = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+
+    fn mock_cdp_event(method: &str, params: Value) -> Value {
+        json!({ "method": method, "sessionId": "session-1", "params": params })
+    }
+
+    /// A `Fetch.requestPaused` event for the main frame. `status` set means
+    /// the response stage; `location` becomes its `Location` header.
+    fn paused_request(
+        id: &str,
+        url: &str,
+        resource_type: &str,
+        status: Option<u16>,
+        location: Option<&str>,
+    ) -> Value {
+        let mut params = json!({
+            "requestId": id,
+            "frameId": "target-1",
+            "resourceType": resource_type,
+            "request": { "url": url, "method": "GET", "headers": {} },
+        });
+        if let Some(code) = status {
+            params["responseStatusCode"] = json!(code);
+            params["responseHeaders"] = location
+                .map(|to| json!([{ "name": "Location", "value": to }]))
+                .unwrap_or_else(|| json!([]));
+        }
+        mock_cdp_event("Fetch.requestPaused", params)
+    }
+
+    async fn spawn_scripted_cdp(after_navigate: Vec<Value>) -> (String, CommandLog) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let log = CommandLog::default();
+        let seen = log.clone();
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while let Some(Ok(frame)) = ws.next().await {
+                let Message::Text(body) = frame else {
+                    continue;
+                };
+                let cmd: Value = serde_json::from_str(&body).unwrap();
+                seen.lock().unwrap().push(cmd.clone());
+                let method = cmd["method"].as_str().unwrap_or_default().to_string();
+                let reply = json!({ "id": cmd["id"], "result": cdp_mock_result(&method) });
+                let mut outgoing = vec![reply];
+                if method == "Page.navigate" {
+                    outgoing.extend(after_navigate.iter().cloned());
+                    outgoing.push(mock_cdp_event("Page.loadEventFired", json!({})));
+                }
+                for value in outgoing {
+                    if ws.send(Message::Text(value.to_string().into())).await.is_err() {
+                        return;
+                    }
+                }
+                if method == "Target.closeTarget" {
+                    return;
+                }
+            }
+        });
+        (endpoint, log)
+    }
+
+    /// Renders `url` against a scripted peer; returns the outcome (error text
+    /// on failure) and every command the client sent.
+    async fn guarded_render(
+        url: &str,
+        after_navigate: Vec<Value>,
+    ) -> (Result<(), String>, Vec<Value>) {
+        let (cdp_url, log) = spawn_scripted_cdp(after_navigate).await;
+        let outcome = render_with_browser(BrowserRenderOptions {
+            url: url.to_string(),
+            cdp_url,
+            headers: Vec::new(),
+            wait_ms: 0,
+        })
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("{e:#}"));
+        let sent = log.lock().unwrap().clone();
+        (outcome, sent)
+    }
+
+    fn sent_for(sent: &[Value], method: &str, request_id: &str) -> bool {
+        sent.iter()
+            .any(|cmd| cmd["method"] == method && cmd["params"]["requestId"] == request_id)
+    }
+
+    fn sent_method(sent: &[Value], method: &str) -> bool {
+        sent.iter().any(|c| c["method"] == method)
+    }
+
+    #[tokio::test]
+    async fn render_guard_control_plain_render_ok() {
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", Vec::new()).await;
+        assert_eq!(outcome, Ok(()));
+        assert!(sent_method(&sent, "Page.navigate"));
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_loopback_target_refused_before_navigate() {
+        let (outcome, sent) = guarded_render("http://127.0.0.1:9/admin", Vec::new()).await;
+        let error = outcome.err().unwrap_or_default();
+        assert!(
+            error.contains("SSRF blocked"),
+            "GUARD-RED-1 loopback target not refused with an SSRF error: {error:?}"
+        );
+        assert!(
+            !sent_method(&sent, "Page.navigate"),
+            "GUARD-RED-1 Page.navigate sent for a loopback target"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_redirect_hop_to_loopback_failed() {
+        let hop = paused_request(
+            "doc-1",
+            "http://1.1.1.1/start",
+            "Document",
+            Some(302),
+            Some("http://127.0.0.1/"),
+        );
+        let (outcome, sent) = guarded_render("http://1.1.1.1/start", vec![hop]).await;
+        assert!(
+            sent_for(&sent, "Fetch.failRequest", "doc-1"),
+            "GUARD-RED-2 302 hop to loopback was not failed"
+        );
+        let error = outcome.err().unwrap_or_default();
+        assert!(
+            error.contains("SSRF blocked"),
+            "GUARD-RED-2 render did not fail with an SSRF error: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_subrequests_checked_render_ok() {
+        let events = vec![
+            paused_request("img-private", "http://10.0.0.5/pixel.png", "Image", None, None),
+            paused_request("img-public", "http://1.1.1.1/pixel.png", "Image", None, None),
+        ];
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", events).await;
+        assert_eq!(
+            outcome,
+            Ok(()),
+            "GUARD-RED-3 render must survive a blocked sub-request"
+        );
+        assert!(
+            sent_for(&sent, "Fetch.failRequest", "img-private"),
+            "GUARD-RED-3 private sub-request was not failed"
+        );
+        assert!(
+            sent_for(&sent, "Fetch.continueRequest", "img-public"),
+            "GUARD-RED-3 public sub-request was not continued"
+        );
+    }
 }
