@@ -40,6 +40,7 @@ pub(crate) enum NativeChainCheck {
 /// SHA-256 of the DER `SubjectPublicKeyInfo` of the eight compromised eMudhra
 /// intermediates (<https://emudhra.we-have-a-problem.com>, impacted-intermediates.json).
 /// The same list rustls-webpki 0.103.16 embeds; nab applies it to OS-built chains.
+#[cfg(any(target_os = "macos", windows, test))]
 const DISTRUSTED_SPKI_SHA256: [[u8; 32]; 8] = [
     // EM DV TLS CA - G3B
     [
@@ -227,6 +228,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 /// SHA-256 of a certificate's DER `SubjectPublicKeyInfo`.
+#[cfg(any(target_os = "macos", windows, test))]
 fn spki_sha256(cert_der: &[u8]) -> Option<[u8; 32]> {
     let der = CertificateDer::from(cert_der);
     let anchor = webpki::anchor_from_trusted_cert(&der).ok()?;
@@ -247,6 +249,7 @@ fn spki_sha256(cert_der: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// True when any certificate in `certs` carries a distrusted SPKI.
+#[cfg(any(target_os = "macos", windows, test))]
 fn has_distrusted_spki<'a>(certs: impl IntoIterator<Item = &'a [u8]>) -> bool {
     certs
         .into_iter()

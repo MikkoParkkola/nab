@@ -951,6 +951,9 @@ mod tests {
         let config = crate::tls::client_config(crate::tls::Alpn::Http1And2);
         let after = rustls::crypto::CryptoProvider::get_default().map(Arc::as_ptr);
         assert_eq!(before, after);
-        assert!(!config.alpn_protocols.is_empty());
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
     }
 }

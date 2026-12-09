@@ -459,7 +459,10 @@ async fn handshake_fails_when_the_os_verifier_rejects() {
     let err = get_via(verifier, port)
         .await
         .expect_err("OS rejection must fail");
-    assert!(err.contains("certificate"), "{err}");
+    // SecTrust and CryptoAPI word the refusal differently from webpki (the
+    // Linux platform verifier: InvalidCertificate(UnknownIssuer)); all name
+    // the certificate.
+    assert!(err.to_ascii_lowercase().contains("certificate"), "{err}");
     server.await.unwrap();
 }
 
