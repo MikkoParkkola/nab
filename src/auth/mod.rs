@@ -64,7 +64,7 @@ impl std::fmt::Display for OtpSource {
 }
 
 /// Credential from 1Password.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Credential {
     pub title: String,
     pub username: Option<String>,
@@ -74,6 +74,109 @@ pub struct Credential {
     pub has_totp: bool,
     /// For passkeys — the credential ID.
     pub passkey_credential_id: Option<String>,
+}
+
+/// Secrets are shown only as present or absent, so a logged or printed
+/// credential never leaks its password or TOTP code.
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = "<redacted>";
+        f.debug_struct("Credential")
+            .field("title", &self.title)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| redacted))
+            .field("url", &self.url)
+            .field("totp", &self.totp.as_ref().map(|_| redacted))
+            .field("has_totp", &self.has_totp)
+            .field("passkey_credential_id", &self.passkey_credential_id)
+            .finish()
+    }
+}
+
+/// How the saved host that selected a login relates to the visited host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostCheck {
+    /// Saved for exactly the visited host.
+    Exact,
+    /// Saved for a parent domain of the visited host; ask before using it.
+    Confirm {
+        saved_host: String,
+        visited_host: String,
+    },
+}
+
+/// A 1Password login matched to a visited URL. The item it came from stays
+/// private so a TOTP can be generated for that exact item when it is needed.
+#[derive(Clone)]
+pub struct SavedLogin {
+    credential: Credential,
+    host_check: HostCheck,
+    visited_host: url::Host<String>,
+    item_id: String,
+}
+
+/// Only the match is shown; the credential's own `Debug` is redacted and
+/// the item id stays private.
+impl std::fmt::Debug for SavedLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedLogin")
+            .field("credential", &self.credential)
+            .field("host_check", &self.host_check)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SavedLogin {
+    pub(crate) fn new(
+        credential: Credential,
+        host_check: HostCheck,
+        visited_host: url::Host<String>,
+        item_id: String,
+    ) -> Self {
+        Self {
+            credential,
+            host_check,
+            visited_host,
+            item_id,
+        }
+    }
+
+    /// Refuse to use this login for any host but the one it was matched for.
+    pub(crate) fn ensure_matched_for(&self, url: &str) -> Result<()> {
+        if host_of(url).as_ref() != Some(&self.visited_host) {
+            anyhow::bail!(
+                "This login was matched for {}, not {url}",
+                self.visited_host
+            );
+        }
+        Ok(())
+    }
+
+    /// The credential to log in with.
+    #[must_use]
+    pub fn credential(&self) -> &Credential {
+        &self.credential
+    }
+
+    /// How the saved host relates to the visited host.
+    #[must_use]
+    pub fn host_check(&self) -> &HostCheck {
+        &self.host_check
+    }
+
+    /// A TOTP code for this login's own item, generated now.
+    pub(crate) fn current_totp(&self) -> Option<String> {
+        OnePasswordAuth::get_totp_code(&self.item_id).ok().flatten()
+    }
+
+    /// The credential with a TOTP code generated now, if its item has one.
+    fn into_credential(self) -> Credential {
+        let totp = self.credential.has_totp.then(|| self.current_totp());
+        Credential {
+            totp: totp.flatten(),
+            ..self.credential
+        }
+    }
 }
 
 /// 1Password item structure (from `op item get --format=json`).
@@ -105,7 +208,6 @@ struct OpField {
 #[derive(Debug, Deserialize)]
 struct OpListItem {
     id: String,
-    title: String,
     urls: Option<Vec<OpUrl>>,
 }
 
@@ -132,43 +234,9 @@ impl OnePasswordAuth {
 
     /// Get credential for a URL/domain.
     pub fn get_credential_for_url(&self, url: &str) -> Result<Option<Credential>> {
-        let domain = url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(std::string::ToString::to_string))
-            .unwrap_or_else(|| url.to_string());
-
-        debug!("Searching 1Password for domain: {}", domain);
-
-        let mut cmd = Command::new(op_command());
-        cmd.args(["item", "list", "--format=json"]);
-        if let Some(ref vault) = self.vault {
-            cmd.args(["--vault", vault]);
-        }
-
-        let output = cmd.output().context("Failed to run 'op item list'")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            warn!("1Password search failed: {}", stderr);
-            return Ok(None);
-        }
-
-        let items: Vec<OpListItem> =
-            serde_json::from_slice(&output.stdout).context("Failed to parse 1Password items")?;
-
-        for item in items {
-            if item.title.to_lowercase().contains(&domain.to_lowercase()) {
-                return Self::get_item_details(&item.id);
-            }
-            if let Some(ref urls) = item.urls {
-                for url_entry in urls {
-                    if url_entry.href.contains(&domain) {
-                        return Self::get_item_details(&item.id);
-                    }
-                }
-            }
-        }
-
-        Ok(None)
+        // Only the chosen item gets a TOTP code generated.
+        let login = self.get_all_logins_for_url(url)?.into_iter().next();
+        Ok(login.map(SavedLogin::into_credential))
     }
 
     /// Get all credentials that match a URL/domain.
@@ -177,12 +245,23 @@ impl OnePasswordAuth {
     /// this method collects every matching item so callers can present a choice
     /// when multiple credentials exist for the same domain.
     pub fn get_all_credentials_for_url(&self, url: &str) -> Result<Vec<Credential>> {
-        let domain = url::Url::parse(url)
-            .ok()
-            .and_then(|u| u.host_str().map(std::string::ToString::to_string))
-            .unwrap_or_else(|| url.to_string());
+        let logins = self.get_all_logins_for_url(url)?;
+        Ok(logins
+            .into_iter()
+            .map(SavedLogin::into_credential)
+            .collect())
+    }
 
-        debug!("Listing all 1Password credentials for domain: {}", domain);
+    /// Every matching login, exact-host matches first, each with how its
+    /// saved host relates to the visited host, so a caller can ask before
+    /// using a login saved for a parent domain. No TOTP code is generated
+    /// here; a login flow generates one for the chosen item when it needs it.
+    pub fn get_all_logins_for_url(&self, url: &str) -> Result<Vec<SavedLogin>> {
+        let Some(host) = host_of(url) else {
+            return Ok(Vec::new());
+        };
+
+        debug!("Listing all 1Password credentials for host: {}", host);
 
         let mut cmd = Command::new(op_command());
         cmd.args(["item", "list", "--format=json"]);
@@ -200,24 +279,39 @@ impl OnePasswordAuth {
         let items: Vec<OpListItem> =
             serde_json::from_slice(&output.stdout).context("Failed to parse 1Password items")?;
 
-        let mut credentials = Vec::new();
+        // The list only narrows which items to fetch; each login is matched
+        // again from its own details.
+        let mut logins = Vec::new();
         for item in items {
-            let matches = item.title.to_lowercase().contains(&domain.to_lowercase())
-                || item
-                    .urls
-                    .as_ref()
-                    .is_some_and(|urls| urls.iter().any(|u| u.href.contains(&domain)));
-
-            if matches && let Ok(Some(cred)) = Self::get_item_details(&item.id) {
-                credentials.push(cred);
+            let urls = item.urls.as_deref().unwrap_or_default();
+            if best_url_match(urls, &host).is_none() {
+                continue;
+            }
+            if let Ok(Some(details)) = Self::fetch_item(&item.id)
+                && let Some(login) = login_from_details(details, &host)
+            {
+                logins.push(login);
             }
         }
+        rank_logins(&mut logins);
 
-        Ok(credentials)
+        Ok(logins)
     }
 
-    /// Get full item details by ID.
+    /// Get full item details by ID, with a TOTP code generated now.
     fn get_item_details(item_id: &str) -> Result<Option<Credential>> {
+        let Some(item) = Self::fetch_item(item_id)? else {
+            return Ok(None);
+        };
+        let mut credential = Self::credential_from(item);
+        if credential.has_totp {
+            credential.totp = Self::get_totp_code(item_id).ok().flatten();
+        }
+        Ok(Some(credential))
+    }
+
+    /// `op item get` for one item, parsed.
+    fn fetch_item(item_id: &str) -> Result<Option<OpItem>> {
         debug!("Getting 1Password item details: {}", item_id);
 
         let output = Command::new(op_command())
@@ -233,15 +327,23 @@ impl OnePasswordAuth {
 
         let item: OpItem =
             serde_json::from_slice(&output.stdout).context("Failed to parse 1Password item")?;
+        Ok(Some(item))
+    }
 
+    /// Credential fields of an item. No TOTP code is generated here; the item
+    /// that is finally chosen gets one through [`SavedLogin`].
+    fn credential_from(item: OpItem) -> Credential {
         let mut username = None;
         let mut password = None;
-        let mut totp = None;
         let mut has_totp = false;
         let mut passkey_credential_id = None;
 
         if let Some(fields) = item.fields {
             for field in &fields {
+                // An OTP field is recognised by its type, whatever its label.
+                if field.field_type.as_deref() == Some("OTP") {
+                    has_totp = true;
+                }
                 match field.id.as_str() {
                     "username" => username.clone_from(&field.value),
                     "password" => password.clone_from(&field.value),
@@ -258,9 +360,6 @@ impl OnePasswordAuth {
                             }
                             if label_lower.contains("one-time") || label_lower.contains("totp") {
                                 has_totp = true;
-                                if field.field_type.as_deref() == Some("OTP") {
-                                    totp = Self::get_totp_code(&item.id).ok().flatten();
-                                }
                             }
                             if label_lower.contains("passkey") {
                                 passkey_credential_id.clone_from(&field.value);
@@ -277,15 +376,15 @@ impl OnePasswordAuth {
                 .map(|u| u.href)
         });
 
-        Ok(Some(Credential {
+        Credential {
             title: item.title,
             username,
             password,
             url,
-            totp,
+            totp: None,
             has_totp,
             passkey_credential_id,
-        }))
+        }
     }
 
     /// Get current TOTP code for an item.
@@ -366,6 +465,129 @@ impl OnePasswordAuth {
     }
 }
 
+/// Host of a URL, or of a bare `host[:port]` as 1Password items and CLI users
+/// often write it. `None` means there is no host to match against.
+pub(crate) fn host_of(s: &str) -> Option<url::Host<String>> {
+    let parse = |s: &str| url::Url::parse(s).ok()?.host().map(|h| h.to_owned());
+    if let Some(host) = parse(s) {
+        return Some(host);
+    }
+    if is_bare_host(s) {
+        parse(&format!("https://{s}"))
+    } else {
+        None
+    }
+}
+
+/// `host` or `host:port` and nothing else: no path, user info or scheme, so
+/// `mailto:x` or a relative path never turns into a lookup. The host must be
+/// dotted or `localhost`, because `tel:1234` has the same shape as `nas:1234`
+/// and a scheme must never be read as a host.
+fn is_bare_host(s: &str) -> bool {
+    let (host, port) = s.split_once(':').unwrap_or((s, "0"));
+    (host.contains('.') || host.eq_ignore_ascii_case("localhost"))
+        && !host.contains(['/', '?', '#', '@', '\\', ' '])
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// How a saved login URL relates to the visited host. Exact sorts first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HostMatch {
+    Exact,
+    Parent,
+}
+
+/// Whether a saved login URL may be used on `visited`: the same host, or a
+/// dot-boundary subdomain of it inside the same registrable domain. Never a
+/// substring test, which would hand the `github.com` login to `ithub.com`.
+pub(crate) fn saved_url_matches_host(href: &str, visited: &url::Host<String>) -> bool {
+    saved_url_match(href, visited).is_some()
+}
+
+fn saved_url_match(href: &str, visited: &url::Host<String>) -> Option<HostMatch> {
+    let saved = host_of(href)?;
+    if &saved == visited {
+        return Some(HostMatch::Exact);
+    }
+    let (url::Host::Domain(saved), url::Host::Domain(visited)) = (&saved, visited) else {
+        return None;
+    };
+    let below_saved = visited
+        .strip_suffix(saved.as_str())
+        .is_some_and(|rest| rest.ends_with('.'));
+    // Both must share one registrable domain, so a login saved for a public
+    // suffix (`github.io`) or for a provider (`amazonaws.com`) never covers
+    // tenant sites registered under it (`bucket.s3.amazonaws.com`).
+    let root = |d: &str| Some(addr::parse_domain_name(d).ok()?.root()?.to_owned());
+    let same_site = root(saved).is_some_and(|r| root(visited) == Some(r));
+    (below_saved && same_site).then_some(HostMatch::Parent)
+}
+
+/// Best match among an item's saved URLs and the normalised saved host behind
+/// it. Titles are free text and never select a credential; only URLs do.
+fn best_url_match(urls: &[OpUrl], host: &url::Host<String>) -> Option<(HostMatch, String)> {
+    let (m, href) = urls
+        .iter()
+        .filter_map(|u| Some((saved_url_match(&u.href, host)?, &u.href)))
+        .min_by_key(|(m, _)| *m)?;
+    Some((m, host_of(href)?.to_string()))
+}
+
+/// A login built from one `op item get` result. The match is taken from the
+/// same details that supply the password, never from the earlier item list,
+/// so an item edited in between cannot carry an outdated approval.
+fn login_from_details(item: OpItem, host: &url::Host<String>) -> Option<SavedLogin> {
+    let urls = item.urls.as_deref().unwrap_or_default();
+    let (m, saved_host) = best_url_match(urls, host)?;
+    let host_check = match m {
+        HostMatch::Exact => HostCheck::Exact,
+        HostMatch::Parent => HostCheck::Confirm {
+            saved_host,
+            visited_host: host.to_string(),
+        },
+    };
+    let item_id = item.id.clone();
+    let credential = OnePasswordAuth::credential_from(item);
+    Some(SavedLogin::new(
+        credential,
+        host_check,
+        host.clone(),
+        item_id,
+    ))
+}
+
+/// Exact-host logins first, each group in 1Password's order.
+fn rank_logins(logins: &mut [SavedLogin]) {
+    logins.sort_by_key(|l| l.host_check != HostCheck::Exact);
+}
+
+/// First saved browser login whose origin may be used on `host`, read from
+/// `sqlite3 -json` output, which keeps tabs and newlines inside values intact.
+/// Unparsable output yields no login.
+pub(crate) fn first_matching_login(
+    json: &[u8],
+    host: &url::Host<String>,
+) -> Option<(String, Option<String>)> {
+    // Columns are optional per row, so one NULL value skips only its own row
+    // (no origin) or yields no username, instead of failing the whole decode.
+    #[derive(Deserialize)]
+    struct Row {
+        origin_url: Option<String>,
+        username_value: Option<String>,
+    }
+    let rows: Vec<Row> = serde_json::from_slice(json).ok()?;
+    // First exact-host row, else the first parent-domain row.
+    let (_, origin, username) = rows
+        .into_iter()
+        .filter_map(|r| {
+            let origin = r.origin_url?;
+            Some((saved_url_match(&origin, host)?, origin, r.username_value))
+        })
+        .min_by_key(|(m, _, _)| *m)?;
+    Some((origin, username))
+}
+
 /// Multi-source OTP retrieval.
 pub struct OtpRetriever;
 
@@ -382,6 +604,13 @@ impl OtpRetriever {
             return Ok(Some(otp));
         }
 
+        Self::get_message_otp(domain)
+    }
+
+    /// OTP from SMS or email only. A login flow that already chose a
+    /// 1Password item uses this, so no other item's TOTP can be picked up.
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn get_message_otp(domain: &str) -> Result<Option<OtpCode>> {
         if let Ok(Some(otp)) = Self::get_sms_otp(domain) {
             info!("   ✅ Found SMS OTP via Beeper");
             return Ok(Some(otp));
@@ -497,6 +726,233 @@ mod tests {
         assert_eq!(
             OtpRetriever::extract_otp_from_text("there is no code here"),
             None
+        );
+    }
+
+    fn urls(hrefs: &[&str]) -> Vec<OpUrl> {
+        hrefs
+            .iter()
+            .map(|h| OpUrl {
+                href: (*h).to_owned(),
+                primary: None,
+            })
+            .collect()
+    }
+
+    /// `op item get` details with no OTP field, so no `op` process is run.
+    fn details(title: &str, hrefs: &[&str]) -> OpItem {
+        OpItem {
+            id: title.to_owned(),
+            title: title.to_owned(),
+            category: "LOGIN".to_owned(),
+            urls: Some(urls(hrefs)),
+            fields: None,
+        }
+    }
+
+    fn ranked(items: Vec<OpItem>, visited: &str) -> Vec<(String, HostCheck)> {
+        let host = host_of(visited).expect("host");
+        let mut logins: Vec<_> = items
+            .into_iter()
+            .filter_map(|item| login_from_details(item, &host))
+            .collect();
+        rank_logins(&mut logins);
+        logins
+            .into_iter()
+            .map(|l| (l.credential.title, l.host_check))
+            .collect()
+    }
+
+    fn matches(href: &str, visited: &str) -> bool {
+        let host = host_of(visited).expect("visited host");
+        best_url_match(&urls(&[href]), &host).is_some()
+    }
+
+    #[test]
+    fn lookalike_hosts_do_not_match_saved_login() {
+        for visited in [
+            "https://ithub.com/login",
+            "https://hub.com",
+            "https://evilgithub.com",
+            "https://github.com.evil.io",
+        ] {
+            assert!(!matches("https://github.com", visited), "{visited}");
+        }
+    }
+
+    #[test]
+    fn saved_host_and_its_subdomains_match() {
+        for visited in [
+            "https://github.com/login",
+            "https://gist.github.com",
+            "https://api.github.com",
+            "https://GitHub.com",
+        ] {
+            assert!(matches("https://github.com", visited), "{visited}");
+        }
+    }
+
+    #[test]
+    fn port_and_scheme_are_ignored() {
+        assert!(matches("https://github.com", "https://github.com:8443/x"));
+        assert!(matches("https://github.com", "http://github.com"));
+    }
+
+    #[test]
+    fn bare_saved_hrefs_are_parsed_as_hosts() {
+        assert!(matches("github.com", "https://github.com"));
+        assert!(matches("github.com:443", "https://github.com"));
+        assert!(matches("localhost:8080", "http://localhost:3000"));
+        assert!(!matches("github.com", "https://ithub.com"));
+        // Only `host[:port]` is read as a bare host; anything else is no host.
+        assert!(!matches("github.com/login", "https://github.com"));
+    }
+
+    #[test]
+    fn title_never_selects_a_credential() {
+        let host = host_of("https://github.com").expect("host");
+        let untitled_urls = details("github.com", &[]);
+        assert!(login_from_details(untitled_urls, &host).is_none());
+        let listed = br#"{"id": "1", "title": "github.com", "urls": null}"#;
+        let no_urls: OpListItem = serde_json::from_slice(listed).expect("item");
+        assert!(no_urls.urls.is_none());
+    }
+
+    #[test]
+    fn item_details_decide_the_match() {
+        // The list said github.com, but the details fetched for the password
+        // now name a lookalike: no login.
+        let host = host_of("https://github.com").expect("host");
+        let edited = details("hub", &["https://ithub.com"]);
+        assert!(login_from_details(edited, &host).is_none());
+    }
+
+    #[test]
+    fn provider_domain_login_does_not_cover_tenant_sites() {
+        let saved = "https://amazonaws.com";
+        assert!(!matches(saved, "https://bucket.s3.amazonaws.com"));
+        assert!(matches("https://example.com", "https://a.b.example.com"));
+    }
+
+    #[test]
+    fn browser_login_rows_keep_field_boundaries() {
+        let host = host_of("https://github.com").expect("host");
+        let json = br#"[
+            {"origin_url": "https://ithub.com/", "username_value": "x"},
+            {"origin_url": "https://github.com/", "username_value": "a\tb\nc"}
+        ]"#;
+        let (origin, user) = first_matching_login(json, &host).expect("row");
+        assert_eq!(origin, "https://github.com/");
+        assert_eq!(user.as_deref(), Some("a\tb\nc"));
+        assert_eq!(first_matching_login(b"", &host), None);
+    }
+
+    #[test]
+    fn browser_login_rows_with_null_values_do_not_hide_others() {
+        let host = host_of("https://github.com").expect("host");
+        let json = br#"[
+            {"origin_url": null, "username_value": "x"},
+            {"origin_url": "https://ithub.com/", "username_value": null},
+            {"origin_url": "https://github.com/", "username_value": null}
+        ]"#;
+        let (origin, user) = first_matching_login(json, &host).expect("row");
+        assert_eq!(origin, "https://github.com/");
+        assert_eq!(user, None);
+    }
+
+    #[test]
+    fn lookup_generates_no_totp_and_finds_otp_fields_by_type() {
+        let mut item = details("hub", &["https://github.com"]);
+        item.fields = Some(vec![OpField {
+            id: "f1".to_owned(),
+            label: Some("Authenticator".to_owned()),
+            value: None,
+            field_type: Some("OTP".to_owned()),
+        }]);
+        let credential = OnePasswordAuth::credential_from(item);
+        assert!(credential.has_totp);
+        assert_eq!(credential.totp, None);
+    }
+
+    #[test]
+    fn browser_login_prefers_an_exact_host_row() {
+        let host = host_of("https://gist.github.com").expect("host");
+        let json = br#"[
+            {"origin_url": "https://github.com/", "username_value": "parent"},
+            {"origin_url": "https://gist.github.com/", "username_value": "exact"}
+        ]"#;
+        let (_, user) = first_matching_login(json, &host).expect("row");
+        assert_eq!(user.as_deref(), Some("exact"));
+    }
+
+    #[test]
+    fn exact_host_items_rank_before_parent_domain_items() {
+        let items = vec![
+            details("parent", &["https://github.com"]),
+            details("other", &["https://gitlab.com"]),
+            details("exact", &["https://gist.github.com"]),
+            details("parent2", &["https://github.com"]),
+        ];
+        let parent = HostCheck::Confirm {
+            saved_host: "github.com".to_owned(),
+            visited_host: "gist.github.com".to_owned(),
+        };
+        let expected = vec![
+            ("exact".to_owned(), HostCheck::Exact),
+            ("parent".to_owned(), parent.clone()),
+            ("parent2".to_owned(), parent),
+        ];
+        assert_eq!(ranked(items, "https://gist.github.com"), expected);
+    }
+
+    #[test]
+    fn bare_visited_host_is_an_exact_match() {
+        let items = vec![details("hub", &["https://github.com/login"])];
+        let expected = vec![("hub".to_owned(), HostCheck::Exact)];
+        assert_eq!(ranked(items, "github.com"), expected);
+    }
+
+    #[test]
+    fn debug_output_redacts_secrets() {
+        let mut credential = OnePasswordAuth::credential_from(details("hub", &[]));
+        credential.password = Some("hunter2".to_owned());
+        credential.totp = Some("123456".to_owned());
+        let host = host_of("github.com").expect("host");
+        let item_id = "item-secret".to_owned();
+        let login = SavedLogin::new(credential, HostCheck::Exact, host, item_id);
+        let shown = format!("{login:?}");
+        for secret in ["hunter2", "123456", "item-secret"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+    }
+
+    #[test]
+    fn public_suffix_items_do_not_match_subdomains() {
+        assert!(!matches("https://github.io", "https://evil.github.io"));
+        assert!(!matches("https://user.github.io", "https://bob.github.io"));
+        assert!(matches("https://user.github.io", "https://user.github.io"));
+    }
+
+    #[test]
+    fn ip_hosts_match_exactly() {
+        assert!(matches("http://10.0.0.1", "http://10.0.0.1:8080"));
+        assert!(!matches("http://110.0.0.1", "http://10.0.0.1"));
+        assert!(!matches("http://10.0.0.10", "http://10.0.0.1"));
+    }
+
+    #[test]
+    fn missing_host_yields_no_lookup() {
+        assert_eq!(host_of(""), None);
+        assert_eq!(host_of("https://"), None);
+        assert_eq!(host_of("file:///etc/passwd"), None);
+        assert_eq!(host_of("mailto:a@b.example"), None);
+        assert_eq!(host_of("mailto:"), None);
+        assert_eq!(host_of("login/page"), None);
+        assert_eq!(host_of("tel:1234"), None);
+        assert_eq!(host_of("sip:5060"), None);
+        assert_eq!(
+            host_of("github.com"),
+            Some(url::Host::Domain("github.com".to_owned()))
         );
     }
 }

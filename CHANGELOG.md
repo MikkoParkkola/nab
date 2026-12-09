@@ -9,6 +9,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- The YARA-X fetch screen now withholds the whole response when a pattern of
+  a matching secret or injection rule reaches the scanner's per-pattern match
+  limit (100,000 hits). Before, only proximity rules did this, so on a page
+  padded with decoy keys, a secret on a line after the limit reached the agent.
+- Private keys of every PEM family (plain PKCS#8, RSA, EC, DSA, OPENSSH,
+  ENCRYPTED and other single-word labels) are now detected, and a BEGIN
+  marker alone triggers redaction, so a key cut off before its END is caught.
+  Before, only the plain unlabelled marker pair was detected, and only when
+  both markers were present.
+- A private key block is now removed whole, from its BEGIN marker through the
+  END marker with the same label, when the lines between are key payload
+  (base64, `Proc-Type:` / `DEK-Info:` headers, blank lines; indentation, inner
+  spaces and CRLF allowed) holding at least one full PEM line (64 base64
+  characters) in total. A block with no END loses its payload lines up to the
+  first padded (`=`) line. A key block mentioned in prose still removes only
+  the marker lines.
+- Saved logins are now matched to a site by host, not by substring. A
+  1Password, Keychain or Brave/Chrome login is used only when the site's host
+  equals the saved URL's host or is a subdomain of it, so a lookalike such as
+  `ithub.com`, `evilgithub.com` or `github.com.evil.io` no longer receives the
+  `github.com` password or TOTP. A parent-domain login covers a subdomain only
+  inside the same registrable domain, so a login saved for a public suffix
+  (`github.io`) or a hosting provider never covers tenant sites under it, and
+  exact-host logins are preferred over parent-domain ones. Item titles no
+  longer select a credential: a 1Password item without a website URL is not
+  used, so add the URL to such items (a URL without a scheme must be a bare
+  `host` or `host:port`). A URL with no host gets no credential. The login flow
+  submits the password and OTP only to the host the login started on, never
+  over plain HTTP once any page, redirect or submission of the login was
+  HTTPS, and never lets a redirect resend them to another host. It generates
+  the TOTP only for the chosen item, when the MFA form is submitted, and
+  recognises an OTP field by its type whatever its label; SMS and email
+  codes are the only fallback. A URI with a scheme but no host (`tel:`, `mailto:`) is never read
+  as a host. `Credential` debug output no longer shows the password or TOTP.
+  The MCP `login` tool asks before using a login saved for a different host
+  than the one being visited, naming only the two hosts, whether the login
+  was the only match or picked from several, and logs in with exactly the
+  login it checked. A password typed into the MCP `login` tool gets the same
+  host, HTTPS and redirect protections.
 - The headless-browser path (`BrowserLogin::login`, `render_markdown`,
   `render_with_cookies`) now applies the HTTP client's SSRF redirect check to
   the initial URL, every redirect hop and any later page navigation, so a
@@ -58,6 +97,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dictionary in front of it, and keeps a word space where a text-array
   positioning gap is wide enough to be one. A count that cannot be read is
   omitted instead of being reported as a single page.
+
+### Changed
+
+- The bundled fallback browser versions are refreshed to Chrome 159 and
+  Firefox 162. The weekly `bump-fingerprint` workflow now opens a tracking
+  issue for its pushed branch instead of a pull request.
 
 ## [0.13.3] - 2026-11-22
 

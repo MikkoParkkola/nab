@@ -334,19 +334,19 @@ impl Default for BrowserVersions {
             // successful API refresh. Kept fresh automatically by the
             // `bump-fingerprint` CI workflow (see .github/workflows/) so the
             // defaults never drift far from the live stable channel between
-            // releases. Last refreshed: 2026-06-02.
+            // releases. Last refreshed: 2026-12-09.
             chrome: vec![
-                ("149".into(), "149.0.7827.48".into()),
-                ("148".into(), "148.0.7778.216".into()),
-                ("147".into(), "147.0.7727.138".into()),
-                ("146".into(), "146.0.7680.178".into()),
-                ("145".into(), "145.0.7632.161".into()),
+                ("159".into(), "159.0.8154.58".into()),
+                ("158".into(), "158.0.8127.125".into()),
+                ("157".into(), "157.0.8103.80".into()),
+                ("156".into(), "156.0.8078.81".into()),
+                ("155".into(), "155.0.8059.88".into()),
             ],
             firefox: vec![
-                "151.0".into(),
-                "150.0".into(),
-                "149.0".into(),
-                "148.0".into(),
+                "162.0".into(),
+                "161.0".into(),
+                "160.0".into(),
+                "159.0".into(),
             ],
             safari: vec![
                 ("18.5".into(), "620.1.16".into()),

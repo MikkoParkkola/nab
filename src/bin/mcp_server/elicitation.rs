@@ -87,34 +87,24 @@ pub(crate) async fn elicit_credentials(
     }
 }
 
-/// Ask the user to choose one credential when multiple match the domain.
+/// Ask the user to pick one of `labels`; returns the chosen index. Options are
+/// identified by index, never by label, so equal labels stay distinct.
 pub(crate) async fn elicit_credential_choice(
     runtime: Option<&Arc<dyn McpServer>>,
-    url: &str,
-    credentials: &[nab::auth::Credential],
-) -> Result<String, CallToolError> {
+    message: String,
+    labels: Vec<String>,
+) -> Result<usize, CallToolError> {
     crate::ask::refuse_wait()?;
     let runtime = runtime.ok_or_else(|| CallToolError::from_message("MCP runtime required"))?;
-    let titles: Vec<String> = credentials.iter().map(|c| c.title.clone()).collect();
-    let title_labels: Vec<String> = titles
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let username = credentials[i]
-                .username
-                .as_deref()
-                .map(|u| format!(" ({u})"))
-                .unwrap_or_default();
-            format!("{t}{username}")
-        })
-        .collect();
+    let count = labels.len();
+    let ids: Vec<String> = (0..count).map(|i| i.to_string()).collect();
 
     let mut properties = BTreeMap::new();
     properties.insert(
         "credential".into(),
         PrimitiveSchemaDefinition::LegacyTitledEnumSchema(LegacyTitledEnumSchema::new(
-            titles.clone(),
-            title_labels,
+            ids,
+            labels,
             None,
             Some("Select the credential to use for login".into()),
             Some("Credential".into()),
@@ -125,12 +115,7 @@ pub(crate) async fn elicit_credential_choice(
 
     let result = runtime
         .request_elicitation(ElicitRequestParams::FormParams(
-            ElicitRequestFormParams::new(
-                format!("Multiple credentials found for {url}. Which one would you like to use?"),
-                schema,
-                None,
-                None,
-            ),
+            ElicitRequestFormParams::new(message, schema, None, None),
         ))
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
@@ -138,12 +123,19 @@ pub(crate) async fn elicit_credential_choice(
     match result.action {
         ElicitResultAction::Accept => {
             let content = result.content.unwrap_or_default();
-            extract_string_field(&content, "credential")
+            let chosen = extract_string_field(&content, "credential")?;
+            parse_choice(&chosen, count)
+                .ok_or_else(|| CallToolError::from_message("Selected credential not found"))
         }
         ElicitResultAction::Decline | ElicitResultAction::Cancel => {
             Err(CallToolError::from_message("Login cancelled by user"))
         }
     }
+}
+
+/// Index named by an option id, if it is one of the `count` offered.
+pub(crate) fn parse_choice(id: &str, count: usize) -> Option<usize> {
+    id.parse().ok().filter(|i| *i < count)
 }
 
 /// Perform a credential-based login using a manually-provided username + password.
@@ -160,8 +152,15 @@ pub(crate) async fn run_login_with_credentials(
 ) -> Result<CallToolResult, CallToolError> {
     let client = get_client().await;
 
-    let page_html = client
-        .fetch_text(url)
+    let page = client
+        .fetch(url)
+        .await
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+    // The final URL after redirects: the form is resolved against it, and an
+    // HTTPS page forbids posting the password over HTTP.
+    let page_url = page.url().to_string();
+    let page_html = page
+        .text()
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
 
@@ -184,17 +183,9 @@ pub(crate) async fn run_login_with_credentials(
         .or_insert_with(|| username.to_string());
     form.fields.insert("password".into(), password.to_string());
 
-    let action_url = form
-        .resolve_action(url)
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-    let form_data = form.encode_urlencoded();
-
-    let response = client
-        .inner()
-        .post(&action_url)
-        .header("Content-Type", form.content_type())
-        .body(form_data)
-        .send()
+    // Same protections as the 1Password login flow: only to this page's host,
+    // never downgraded to HTTP, never resent by a redirect.
+    let response = nab::login::submit_secret_form(client, url, &page_url, &form)
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
 
