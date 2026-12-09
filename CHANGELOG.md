@@ -37,6 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   positioning gap is wide enough to be one. A count that cannot be read is
   omitted instead of being reported as a single page.
 
+### Changed
+
+- The bundled fallback browser versions are refreshed to Chrome 159 and
+  Firefox 162. The weekly `bump-fingerprint` workflow now opens a tracking
+  issue for its pushed branch instead of a pull request.
+
 ## [0.13.3] - 2026-11-22
 
 0.13.2 was tagged but never published: its release run failed on a timing test.
