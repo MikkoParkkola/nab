@@ -384,6 +384,14 @@ mod tests {
                 .iter()
                 .any(|p| p.matches("https://ru.stackoverflow.com/questions/1"))
         );
+        // Query text cannot stand in for a path segment.
+        for url in [
+            "https://github.com/a?x=/b/issues/1",
+            "https://reddit.com/r/x?y=/comments/1",
+            "https://mastodon.social/@a?b=/1",
+        ] {
+            assert!(!providers.iter().any(|p| p.matches(url)), "{url}");
+        }
     }
 
     #[test]

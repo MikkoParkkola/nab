@@ -231,6 +231,11 @@ mod tests {
         let hosts = ["github.com", "www.github.com"];
         assert!(http_url_on_host("https://github.com/a/b", &hosts).is_some());
         assert!(http_url_on_host("http://WWW.GITHUB.COM/a/b", &hosts).is_some());
+        // The parser owns the authority: a port or userinfo does not change
+        // the host, and a trailing-dot host is a different string.
+        assert!(http_url_on_host("https://github.com:443/a/b", &hosts).is_some());
+        assert!(http_url_on_host("https://user@github.com/a/b", &hosts).is_some());
+        assert_eq!(http_url_on_host("https://github.com./a/b", &hosts), None);
         for url in [
             "https://blog.github.com/a/b",
             "https://gist.github.com/a/b",

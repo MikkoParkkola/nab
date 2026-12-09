@@ -469,9 +469,15 @@ fn parse_duration(s: &str) -> Result<u64> {
 /// `true` when `url` (scheme optional, as `--id` may omit it) is on an Areena
 /// host. Decided on the host part, never on a substring of the whole text.
 fn is_areena_url(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    host.eq_ignore_ascii_case("areena.yle.fi") || host.eq_ignore_ascii_case("arenan.yle.fi")
+    let with_scheme = if url.contains("://") {
+        url.to_owned()
+    } else {
+        format!("https://{url}")
+    };
+    url::Url::parse(&with_scheme).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https")
+            && matches!(parsed.host_str(), Some("areena.yle.fi" | "arenan.yle.fi"))
+    })
 }
 
 #[cfg(test)]
@@ -491,6 +497,8 @@ mod tests {
             "https://areena.yle.fi.evil.example/1-1",
             "https://areena.yle.fi@evil.example/1-1",
             "https://evil.example/?u=areena.yle.fi",
+            "evil.example/https://areena.yle.fi/1-1",
+            "evil.example/?u=https://areena.yle.fi/1-1",
         ] {
             assert!(!is_areena_url(url), "{url}");
         }

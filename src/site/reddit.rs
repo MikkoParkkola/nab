@@ -51,8 +51,13 @@ impl SiteProvider for RedditProvider {
         // Live routing uses the `reddit` TOML rule (same host list); this
         // provider is kept for direct use and must agree with it.
         crate::util::http_url_on_host(url, REDDIT_HOSTS).is_some_and(|parsed| {
-            let path = parsed.path().to_ascii_lowercase();
-            path.starts_with("/r/") && path.contains("/comments/")
+            // `/r/{sub}/comments/...`, the same shape the rule pattern requires.
+            let mut segments = parsed.path_segments().into_iter().flatten();
+            segments.next().is_some_and(|s| s.eq_ignore_ascii_case("r"))
+                && segments.next().is_some_and(|s| !s.is_empty())
+                && segments
+                    .next()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("comments"))
         })
     }
 
@@ -310,6 +315,7 @@ mod tests {
     fn does_not_match_non_comment_urls() {
         let provider = RedditProvider;
         assert!(!provider.matches("https://reddit.com/r/rust"));
+        assert!(!provider.matches("https://reddit.com/r/rust/wiki/comments/x"));
         assert!(!provider.matches("https://reddit.com/user/someone"));
         assert!(!provider.matches("https://youtube.com/watch?v=abc"));
     }

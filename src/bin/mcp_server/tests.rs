@@ -69,9 +69,27 @@ fn oauth_redirect_matches_host_not_substring() {
         "https://accounts.google.com.evil.example/o/oauth2/auth",
         "https://notokta.com/oauth2/v1/authorize",
         "https://github.com/owner/repo",
+        "ftp://accounts.google.com/o/oauth2/auth",
     ] {
         assert!(!is_oauth_redirect(url), "{url}");
     }
+}
+
+#[test]
+fn oauth_service_name_comes_from_the_matched_endpoint() {
+    use crate::elicitation::oauth_service_name;
+    assert_eq!(
+        oauth_service_name("https://acme.okta.com/authorize?next=google"),
+        "Okta"
+    );
+    assert_eq!(
+        oauth_service_name("https://login.live.com/oauth20_authorize.srf"),
+        "Microsoft"
+    );
+    assert_eq!(
+        oauth_service_name("https://evil.example/?u=github"),
+        "the OAuth provider"
+    );
 }
 
 // ── extract_multiselect_field ────────────────────────────────────────────────

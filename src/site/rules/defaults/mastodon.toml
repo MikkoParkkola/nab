@@ -7,21 +7,21 @@
 [site]
 name = "mastodon"
 patterns = [
-    "(?i)^https?://mastodon\\.social/@[^/]+/\\d+",
-    "(?i)^https?://mastodon\\.online/@[^/]+/\\d+",
-    "(?i)^https?://hachyderm\\.io/@[^/]+/\\d+",
-    "(?i)^https?://fosstodon\\.org/@[^/]+/\\d+",
-    "(?i)^https?://infosec\\.exchange/@[^/]+/\\d+",
-    "(?i)^https?://techhub\\.social/@[^/]+/\\d+",
-    "(?i)^https?://mstdn\\.social/@[^/]+/\\d+",
-    "(?i)^https?://mas\\.to/@[^/]+/\\d+",
-    "(?i)^https?://mastodon\\.world/@[^/]+/\\d+",
-    "(?i)^https?://universeodon\\.com/@[^/]+/\\d+",
-    "(?i)^https?://mastodon\\.gamedev\\.place/@[^/]+/\\d+",
-    "(?i)^https?://ruby\\.social/@[^/]+/\\d+",
-    "(?i)^https?://mathstodon\\.xyz/@[^/]+/\\d+",
-    "(?i)^https?://social\\.vivaldi\\.net/@[^/]+/\\d+",
-    "(?i)^https?://toot\\.community/@[^/]+/\\d+",
+    "(?i)^https?://mastodon\\.social/@[^/?#]+/\\d+",
+    "(?i)^https?://mastodon\\.online/@[^/?#]+/\\d+",
+    "(?i)^https?://hachyderm\\.io/@[^/?#]+/\\d+",
+    "(?i)^https?://fosstodon\\.org/@[^/?#]+/\\d+",
+    "(?i)^https?://infosec\\.exchange/@[^/?#]+/\\d+",
+    "(?i)^https?://techhub\\.social/@[^/?#]+/\\d+",
+    "(?i)^https?://mstdn\\.social/@[^/?#]+/\\d+",
+    "(?i)^https?://mas\\.to/@[^/?#]+/\\d+",
+    "(?i)^https?://mastodon\\.world/@[^/?#]+/\\d+",
+    "(?i)^https?://universeodon\\.com/@[^/?#]+/\\d+",
+    "(?i)^https?://mastodon\\.gamedev\\.place/@[^/?#]+/\\d+",
+    "(?i)^https?://ruby\\.social/@[^/?#]+/\\d+",
+    "(?i)^https?://mathstodon\\.xyz/@[^/?#]+/\\d+",
+    "(?i)^https?://social\\.vivaldi\\.net/@[^/?#]+/\\d+",
+    "(?i)^https?://toot\\.community/@[^/?#]+/\\d+",
 ]
 
 [rewrite]

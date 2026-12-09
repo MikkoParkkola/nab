@@ -228,71 +228,57 @@ pub(crate) fn extract_string_field(
 
 // ─── OAuth URL elicitation ────────────────────────────────────────────────────
 
-/// Known OAuth/SSO endpoints as `(domain, path prefix)`. The domain matches
-/// itself or any subdomain (tenant identity providers such as
+/// Known OAuth/SSO endpoints as `(domain, path prefix, display name)`. The
+/// domain matches itself or any subdomain (tenant identity providers such as
 /// `acme.okta.com`); an empty prefix means any path.
-const OAUTH_ENDPOINTS: &[(&str, &str)] = &[
-    ("accounts.google.com", ""),
-    ("github.com", "/login/oauth"),
-    ("login.microsoftonline.com", ""),
-    ("appleid.apple.com", ""),
-    ("facebook.com", "/login"),
-    ("twitter.com", "/i/oauth"),
-    ("x.com", "/i/oauth"),
-    ("linkedin.com", "/oauth"),
-    ("auth0.com", ""),
-    ("okta.com", ""),
-    ("pingidentity.com", ""),
-    ("onelogin.com", ""),
-    ("login.live.com", ""),
+const OAUTH_ENDPOINTS: &[(&str, &str, &str)] = &[
+    ("accounts.google.com", "", "Google"),
+    ("github.com", "/login/oauth", "GitHub"),
+    ("login.microsoftonline.com", "", "Microsoft"),
+    ("appleid.apple.com", "", "Apple"),
+    ("facebook.com", "/login", "Facebook"),
+    ("twitter.com", "/i/oauth", "X (Twitter)"),
+    ("x.com", "/i/oauth", "X (Twitter)"),
+    ("linkedin.com", "/oauth", "LinkedIn"),
+    ("auth0.com", "", "Auth0"),
+    ("okta.com", "", "Okta"),
+    ("pingidentity.com", "", "Ping Identity"),
+    ("onelogin.com", "", "OneLogin"),
+    ("login.live.com", "", "Microsoft"),
 ];
 
-/// Returns `true` when `url` is on a known OAuth/SSO provider endpoint,
-/// decided on the parsed host and path, never on a substring of the URL.
-pub(crate) fn is_oauth_redirect(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
+/// Display name of the known OAuth/SSO endpoint `url` is on, decided on the
+/// parsed scheme, host and path, never on a substring of the URL.
+fn oauth_endpoint_name(url: &str) -> Option<&'static str> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
     let path = parsed.path().to_ascii_lowercase();
-    OAUTH_ENDPOINTS.iter().any(|&(domain, prefix)| {
-        let on_domain = host == domain
-            || host
-                .strip_suffix(domain)
-                .is_some_and(|sub| sub.ends_with('.'));
-        let on_path = path.starts_with(prefix);
-        on_domain && on_path
-    })
+    OAUTH_ENDPOINTS
+        .iter()
+        .find(|&&(domain, prefix, _)| {
+            let on_domain = host == domain
+                || host
+                    .strip_suffix(domain)
+                    .is_some_and(|sub| sub.ends_with('.'));
+            on_domain && path.starts_with(prefix)
+        })
+        .map(|&(_, _, name)| name)
 }
 
-/// Extract a human-readable service name from an OAuth URL for display in
-/// the elicitation message.
+/// Returns `true` when `url` is on a known OAuth/SSO provider endpoint.
+pub(crate) fn is_oauth_redirect(url: &str) -> bool {
+    oauth_endpoint_name(url).is_some()
+}
+
+/// Human-readable service name for the elicitation message, taken from the
+/// endpoint that matched, so text elsewhere in the URL cannot change it.
 pub(crate) fn oauth_service_name(url: &str) -> String {
-    let lower = url.to_lowercase();
-    if lower.contains("google") {
-        "Google"
-    } else if lower.contains("github") {
-        "GitHub"
-    } else if lower.contains("microsoft") || lower.contains("live.com") {
-        "Microsoft"
-    } else if lower.contains("apple") {
-        "Apple"
-    } else if lower.contains("facebook") {
-        "Facebook"
-    } else if lower.contains("twitter") || lower.contains("x.com") {
-        "X (Twitter)"
-    } else if lower.contains("linkedin") {
-        "LinkedIn"
-    } else if lower.contains("auth0") {
-        "Auth0"
-    } else if lower.contains("okta") {
-        "Okta"
-    } else {
-        "the OAuth provider"
-    }
-    .to_string()
+    oauth_endpoint_name(url)
+        .unwrap_or("the OAuth provider")
+        .to_string()
 }
 
 /// Send a URL elicitation to guide the user through an OAuth/SSO flow.
