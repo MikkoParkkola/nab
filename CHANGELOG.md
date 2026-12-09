@@ -21,10 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   used, so add the URL to such items (a URL without a scheme must be a bare
   `host` or `host:port`). A URL with no host gets no credential. The login flow
   submits the password and OTP only to the host the login started on, never
-  downgrades from HTTPS to HTTP for them, and never lets a redirect resend
-  them to another host. It generates the TOTP for the same item as the
-  password when the MFA form is submitted; SMS and email codes are the only
-  fallback. A URI with a scheme but no host (`tel:`, `mailto:`) is never read
+  over plain HTTP once any page, redirect or submission of the login was
+  HTTPS, and never lets a redirect resend them to another host. It generates
+  the TOTP only for the chosen item, when the MFA form is submitted, and
+  recognises an OTP field by its type whatever its label; SMS and email
+  codes are the only fallback. A URI with a scheme but no host (`tel:`, `mailto:`) is never read
   as a host. `Credential` debug output no longer shows the password or TOTP.
   The MCP `login` tool asks before using a login saved for a different host
   than the one being visited, naming only the two hosts, whether the login

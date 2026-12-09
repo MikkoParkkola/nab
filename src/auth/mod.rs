@@ -168,6 +168,15 @@ impl SavedLogin {
     pub(crate) fn current_totp(&self) -> Option<String> {
         OnePasswordAuth::get_totp_code(&self.item_id).ok().flatten()
     }
+
+    /// The credential with a TOTP code generated now, if its item has one.
+    fn into_credential(self) -> Credential {
+        let totp = self.credential.has_totp.then(|| self.current_totp());
+        Credential {
+            totp: totp.flatten(),
+            ..self.credential
+        }
+    }
 }
 
 /// 1Password item structure (from `op item get --format=json`).
@@ -225,8 +234,9 @@ impl OnePasswordAuth {
 
     /// Get credential for a URL/domain.
     pub fn get_credential_for_url(&self, url: &str) -> Result<Option<Credential>> {
+        // Only the chosen item gets a TOTP code generated.
         let login = self.get_all_logins_for_url(url)?.into_iter().next();
-        Ok(login.map(|l| l.credential))
+        Ok(login.map(SavedLogin::into_credential))
     }
 
     /// Get all credentials that match a URL/domain.
@@ -236,12 +246,13 @@ impl OnePasswordAuth {
     /// when multiple credentials exist for the same domain.
     pub fn get_all_credentials_for_url(&self, url: &str) -> Result<Vec<Credential>> {
         let logins = self.get_all_logins_for_url(url)?;
-        Ok(logins.into_iter().map(|l| l.credential).collect())
+        Ok(logins.into_iter().map(SavedLogin::into_credential).collect())
     }
 
     /// Every matching login, exact-host matches first, each with how its
     /// saved host relates to the visited host, so a caller can ask before
-    /// using a login saved for a parent domain.
+    /// using a login saved for a parent domain. No TOTP code is generated
+    /// here; a login flow generates one for the chosen item when it needs it.
     pub fn get_all_logins_for_url(&self, url: &str) -> Result<Vec<SavedLogin>> {
         let Some(host) = host_of(url) else {
             return Ok(Vec::new());
@@ -284,9 +295,16 @@ impl OnePasswordAuth {
         Ok(logins)
     }
 
-    /// Get full item details by ID.
+    /// Get full item details by ID, with a TOTP code generated now.
     fn get_item_details(item_id: &str) -> Result<Option<Credential>> {
-        Ok(Self::fetch_item(item_id)?.map(Self::credential_from))
+        let Some(item) = Self::fetch_item(item_id)? else {
+            return Ok(None);
+        };
+        let mut credential = Self::credential_from(item);
+        if credential.has_totp {
+            credential.totp = Self::get_totp_code(item_id).ok().flatten();
+        }
+        Ok(Some(credential))
     }
 
     /// `op item get` for one item, parsed.
@@ -309,16 +327,20 @@ impl OnePasswordAuth {
         Ok(Some(item))
     }
 
-    /// Credential fields of an item, with a TOTP code generated now.
+    /// Credential fields of an item. No TOTP code is generated here; the item
+    /// that is finally chosen gets one through [`SavedLogin`].
     fn credential_from(item: OpItem) -> Credential {
         let mut username = None;
         let mut password = None;
-        let mut totp = None;
         let mut has_totp = false;
         let mut passkey_credential_id = None;
 
         if let Some(fields) = item.fields {
             for field in &fields {
+                // An OTP field is recognised by its type, whatever its label.
+                if field.field_type.as_deref() == Some("OTP") {
+                    has_totp = true;
+                }
                 match field.id.as_str() {
                     "username" => username.clone_from(&field.value),
                     "password" => password.clone_from(&field.value),
@@ -335,9 +357,6 @@ impl OnePasswordAuth {
                             }
                             if label_lower.contains("one-time") || label_lower.contains("totp") {
                                 has_totp = true;
-                                if field.field_type.as_deref() == Some("OTP") {
-                                    totp = Self::get_totp_code(&item.id).ok().flatten();
-                                }
                             }
                             if label_lower.contains("passkey") {
                                 passkey_credential_id.clone_from(&field.value);
@@ -359,7 +378,7 @@ impl OnePasswordAuth {
             username,
             password,
             url,
-            totp,
+            totp: None,
             has_totp,
             passkey_credential_id,
         }
@@ -546,19 +565,24 @@ fn rank_logins(logins: &mut [SavedLogin]) {
 pub(crate) fn first_matching_login(
     json: &[u8],
     host: &url::Host<String>,
-) -> Option<(String, String)> {
+) -> Option<(String, Option<String>)> {
+    // Columns are optional per row, so one NULL value skips only its own row
+    // (no origin) or yields no username, instead of failing the whole decode.
     #[derive(Deserialize)]
     struct Row {
-        origin_url: String,
-        username_value: String,
+        origin_url: Option<String>,
+        username_value: Option<String>,
     }
     let rows: Vec<Row> = serde_json::from_slice(json).ok()?;
     // First exact-host row, else the first parent-domain row.
-    let (_, row) = rows
+    let (_, origin, username) = rows
         .into_iter()
-        .filter_map(|r| Some((saved_url_match(&r.origin_url, host)?, r)))
-        .min_by_key(|(m, _)| *m)?;
-    Some((row.origin_url, row.username_value))
+        .filter_map(|r| {
+            let origin = r.origin_url?;
+            Some((saved_url_match(&origin, host)?, origin, r.username_value))
+        })
+        .min_by_key(|(m, _, _)| *m)?;
+    Some((origin, username))
 }
 
 /// Multi-source OTP retrieval.
@@ -816,8 +840,35 @@ mod tests {
         ]"#;
         let (origin, user) = first_matching_login(json, &host).expect("row");
         assert_eq!(origin, "https://github.com/");
-        assert_eq!(user, "a\tb\nc");
+        assert_eq!(user.as_deref(), Some("a\tb\nc"));
         assert_eq!(first_matching_login(b"", &host), None);
+    }
+
+    #[test]
+    fn browser_login_rows_with_null_values_do_not_hide_others() {
+        let host = host_of("https://github.com").expect("host");
+        let json = br#"[
+            {"origin_url": null, "username_value": "x"},
+            {"origin_url": "https://ithub.com/", "username_value": null},
+            {"origin_url": "https://github.com/", "username_value": null}
+        ]"#;
+        let (origin, user) = first_matching_login(json, &host).expect("row");
+        assert_eq!(origin, "https://github.com/");
+        assert_eq!(user, None);
+    }
+
+    #[test]
+    fn lookup_generates_no_totp_and_finds_otp_fields_by_type() {
+        let mut item = details("hub", &["https://github.com"]);
+        item.fields = Some(vec![OpField {
+            id: "f1".to_owned(),
+            label: Some("Authenticator".to_owned()),
+            value: None,
+            field_type: Some("OTP".to_owned()),
+        }]);
+        let credential = OnePasswordAuth::credential_from(item);
+        assert!(credential.has_totp);
+        assert_eq!(credential.totp, None);
     }
 
     #[test]
@@ -828,7 +879,7 @@ mod tests {
             {"origin_url": "https://gist.github.com/", "username_value": "exact"}
         ]"#;
         let (_, user) = first_matching_login(json, &host).expect("row");
-        assert_eq!(user, "exact");
+        assert_eq!(user.as_deref(), Some("exact"));
     }
 
     #[test]

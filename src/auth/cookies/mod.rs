@@ -991,7 +991,7 @@ impl CredentialRetriever {
         {
             return Ok(Some(Credential {
                 title: format!("{browser} password: {host}"),
-                username: Some(username),
+                username,
                 password: None,
                 url: Some(origin),
                 totp: None,

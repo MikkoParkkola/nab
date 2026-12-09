@@ -93,19 +93,20 @@ impl LoginFlow {
 
         // Step 1: Fetch the login page
         debug!("Fetching login page...");
-        let page_html = if let Some(ref cookie) = self.cookie_header {
+        let response = if let Some(ref cookie) = self.cookie_header {
             // Fetch with cookies using raw client
-            let response = self
-                .client
+            self.client
                 .inner()
                 .get(url)
                 .header("Cookie", cookie)
                 .send()
-                .await?;
-            response.text().await?
+                .await?
         } else {
-            self.client.fetch_text(url).await?
+            self.client.fetch(url).await?
         };
+        // Once any step of the flow is HTTPS, secrets never go over HTTP.
+        let transport = SecretTransport::of(url).after(response.url().as_str());
+        let page_html = response.text().await?;
 
         // Step 2: Detect CAPTCHA / SPA before form detection
         let captcha = Self::detect_captcha(&page_html);
@@ -271,9 +272,15 @@ impl LoginFlow {
         // Extract origin from URL for CSRF protection
         let origin = extract_origin(url)?;
         let headers = [("Referer", url), ("Origin", origin.as_str())];
-        let response = self
-            .post_secret(url, action_url, form.content_type(), &headers, &form_data)
-            .await?;
+        let target = SecretTarget {
+            login_url: url,
+            action_url,
+            content_type: form.content_type(),
+            transport,
+        };
+        let cookie = self.cookie_header.as_deref();
+        let response = post_secret(&self.client, cookie, target, &headers, &form_data).await?;
+        let transport = transport.after(response.url().as_str());
 
         let final_url = response.url().to_string();
         let mut body = response.text().await?;
@@ -287,7 +294,7 @@ impl LoginFlow {
 
         if !login_succeeded && Self::detect_mfa_required(&body) {
             info!("MFA required, attempting to get OTP...");
-            body = self.handle_mfa(url, &body, &login).await?;
+            body = self.handle_mfa(url, &body, &login, transport).await?;
         }
 
         Ok(LoginResult {
@@ -397,7 +404,13 @@ impl LoginFlow {
     }
 
     /// Handle MFA challenge
-    async fn handle_mfa(&self, base_url: &str, html: &str, login: &SavedLogin) -> Result<String> {
+    async fn handle_mfa(
+        &self,
+        base_url: &str,
+        html: &str,
+        login: &SavedLogin,
+        transport: SecretTransport,
+    ) -> Result<String> {
         // The TOTP is generated now, when the MFA form is ready, for the same
         // item whose password was just used; never from a second lookup.
         let totp = login.credential().has_totp.then(|| login.current_totp());
@@ -436,38 +449,16 @@ impl LoginFlow {
         let form_data = mfa_form.encode_urlencoded();
 
         debug!("Submitting MFA form to: {}", action_url);
-        let response = self
-            .post_secret(
-                base_url,
-                action_url,
-                mfa_form.content_type(),
-                &[],
-                &form_data,
-            )
-            .await?;
+        let target = SecretTarget {
+            login_url: base_url,
+            action_url,
+            content_type: mfa_form.content_type(),
+            transport,
+        };
+        let cookie = self.cookie_header.as_deref();
+        let response = post_secret(&self.client, cookie, target, &[], &form_data).await?;
 
         Ok(response.text().await?)
-    }
-
-    /// POST a body that carries a password or OTP. The body is a one-shot
-    /// stream, which the HTTP client cannot replay, so it never resends it on
-    /// a redirect by itself (301/302/303 turn into a GET without the body);
-    /// a 307/308 is followed here only after the same host and scheme check.
-    async fn post_secret(
-        &self,
-        login_url: &str,
-        action_url: String,
-        content_type: &str,
-        headers: &[(&str, &str)],
-        body: &str,
-    ) -> Result<reqwest::Response> {
-        let cookie = self.cookie_header.as_deref();
-        let target = SecretTarget {
-            login_url,
-            action_url,
-            content_type,
-        };
-        post_secret(&self.client, cookie, target, headers, body).await
     }
 
     /// Get OTP from SMS or email, never 1Password: the 1Password TOTP must come
@@ -629,12 +620,40 @@ pub struct LoginResult {
 /// Hop limit for 307/308 redirects while submitting a password or OTP.
 const MAX_SECRET_REDIRECTS: usize = 10;
 
+/// Which schemes a password or OTP may still travel over. It only tightens:
+/// once any page, redirect hop or submission of a login flow is HTTPS, every
+/// later secret submission must be HTTPS too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretTransport {
+    AnyScheme,
+    HttpsOnly,
+}
+
+impl SecretTransport {
+    fn of(url: &str) -> Self {
+        Self::AnyScheme.after(url)
+    }
+
+    fn after(self, url: &str) -> Self {
+        if self == Self::HttpsOnly || is_https(url) {
+            Self::HttpsOnly
+        } else {
+            Self::AnyScheme
+        }
+    }
+}
+
+fn is_https(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
+}
+
 /// Where a secret-bearing form goes: the page the login started on, the
-/// form action, and the body's content type.
+/// form action, the body's content type and the schemes still allowed.
 struct SecretTarget<'a> {
     login_url: &'a str,
     action_url: String,
     content_type: &'a str,
+    transport: SecretTransport,
 }
 
 /// Submit a filled login form that carries a user-supplied password, with the
@@ -654,6 +673,7 @@ pub async fn submit_secret_form(
         login_url,
         action_url: form.resolve_action(login_url)?,
         content_type: form.content_type(),
+        transport: SecretTransport::of(login_url),
     };
     post_secret(client, None, target, &[], &form.encode_urlencoded()).await
 }
@@ -670,8 +690,10 @@ async fn post_secret(
     body: &str,
 ) -> Result<reqwest::Response> {
     let mut url = target.action_url;
+    let mut transport = target.transport;
     for _ in 0..MAX_SECRET_REDIRECTS {
-        ensure_same_host(target.login_url, &url)?;
+        ensure_same_host(target.login_url, &url, transport)?;
+        transport = transport.after(&url);
         let chunk = futures::future::ready(Ok::<_, std::io::Error>(body.to_owned()));
         let stream = reqwest::Body::wrap_stream(futures::stream::once(chunk));
         let mut request = client
@@ -705,9 +727,9 @@ async fn post_secret(
 }
 
 /// Refuse to submit a password or OTP anywhere but the host the login started
-/// on, or over plain HTTP once the login started on HTTPS: the credential was
+/// on, or over plain HTTP once the flow has used HTTPS: the credential was
 /// approved for that host, and another host or a downgrade hands it out.
-fn ensure_same_host(login_url: &str, action_url: &str) -> Result<()> {
+fn ensure_same_host(login_url: &str, action_url: &str, transport: SecretTransport) -> Result<()> {
     let login_host = host_of(login_url).context("No host in login URL")?;
     let action_host = host_of(action_url).context("No host in form action")?;
     if login_host != action_host {
@@ -715,8 +737,7 @@ fn ensure_same_host(login_url: &str, action_url: &str) -> Result<()> {
             "Refusing to submit credentials to {action_host}: the login started on {login_host}"
         );
     }
-    let is_https = |u: &str| url::Url::parse(u).is_ok_and(|u| u.scheme() == "https");
-    if is_https(login_url) && !is_https(action_url) {
+    if transport.after(login_url) == SecretTransport::HttpsOnly && !is_https(action_url) {
         anyhow::bail!("Refusing to submit credentials over plain HTTP to {action_host}");
     }
     Ok(())
@@ -812,14 +833,25 @@ mod tests {
     #[test]
     fn credentials_are_only_submitted_to_the_login_host() {
         let login = "https://github.com/login";
-        let same = ensure_same_host(login, "https://github.com/session");
-        assert!(same.is_ok());
-        let other = ensure_same_host(login, "https://evil.example/collect");
-        assert!(other.is_err());
-        let subdomain = ensure_same_host(login, "https://api.github.com/session");
-        assert!(subdomain.is_err());
-        let downgrade = ensure_same_host(login, "http://github.com/session");
-        assert!(downgrade.is_err());
+        let check = |action| ensure_same_host(login, action, SecretTransport::of(login));
+        assert!(check("https://github.com/session").is_ok());
+        assert!(check("https://evil.example/collect").is_err());
+        assert!(check("https://api.github.com/session").is_err());
+        assert!(check("http://github.com/session").is_err());
+    }
+
+    #[test]
+    fn https_reached_anywhere_in_the_flow_forbids_later_http() {
+        let login = "http://github.com/login";
+        let plain = SecretTransport::of(login);
+        assert!(ensure_same_host(login, "http://github.com/session", plain).is_ok());
+        // The page answered from HTTPS, or a hop or the password POST was HTTPS.
+        let secured = plain.after("https://github.com/login");
+        assert_eq!(secured, SecretTransport::HttpsOnly);
+        let later = secured.after("http://github.com/mfa");
+        assert_eq!(later, SecretTransport::HttpsOnly);
+        assert!(ensure_same_host(login, "http://github.com/mfa", secured).is_err());
+        assert!(ensure_same_host(login, "https://github.com/mfa", secured).is_ok());
     }
 
     #[tokio::test]
@@ -855,13 +887,14 @@ mod tests {
         });
 
         let client = AcceleratedClient::new_http1_only().unwrap();
-        let flow = LoginFlow::new(client, false, None);
         let login = format!("http://127.0.0.1:{port}/login");
-        let form = "application/x-www-form-urlencoded";
-        let body = "password=hunter2";
-        let result = flow
-            .post_secret(&login, login.clone(), form, &[], body)
-            .await;
+        let target = SecretTarget {
+            login_url: &login,
+            action_url: login.clone(),
+            content_type: "application/x-www-form-urlencoded",
+            transport: SecretTransport::of(&login),
+        };
+        let result = post_secret(&client, None, target, &[], "password=hunter2").await;
 
         let error = result.expect_err("redirect to another host must be refused");
         let message = error.to_string();
