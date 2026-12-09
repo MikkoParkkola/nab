@@ -144,7 +144,10 @@ impl SavedLogin {
     /// Refuse to use this login for any host but the one it was matched for.
     pub(crate) fn ensure_matched_for(&self, url: &str) -> Result<()> {
         if host_of(url).as_ref() != Some(&self.visited_host) {
-            anyhow::bail!("This login was matched for {}, not {url}", self.visited_host);
+            anyhow::bail!(
+                "This login was matched for {}, not {url}",
+                self.visited_host
+            );
         }
         Ok(())
     }
@@ -524,7 +527,12 @@ fn login_from_details(item: OpItem, host: &url::Host<String>) -> Option<SavedLog
     };
     let item_id = item.id.clone();
     let credential = OnePasswordAuth::credential_from(item);
-    Some(SavedLogin::new(credential, host_check, host.clone(), item_id))
+    Some(SavedLogin::new(
+        credential,
+        host_check,
+        host.clone(),
+        item_id,
+    ))
 }
 
 /// Exact-host logins first, each group in 1Password's order.

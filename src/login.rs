@@ -437,7 +437,13 @@ impl LoginFlow {
 
         debug!("Submitting MFA form to: {}", action_url);
         let response = self
-            .post_secret(base_url, action_url, mfa_form.content_type(), &[], &form_data)
+            .post_secret(
+                base_url,
+                action_url,
+                mfa_form.content_type(),
+                &[],
+                &form_data,
+            )
             .await?;
 
         Ok(response.text().await?)
@@ -805,7 +811,9 @@ mod tests {
         let login = format!("http://127.0.0.1:{port}/login");
         let form = "application/x-www-form-urlencoded";
         let body = "password=hunter2";
-        let result = flow.post_secret(&login, login.clone(), form, &[], body).await;
+        let result = flow
+            .post_secret(&login, login.clone(), form, &[], body)
+            .await;
 
         let error = result.expect_err("redirect to another host must be refused");
         let message = error.to_string();
