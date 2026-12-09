@@ -194,9 +194,76 @@ rule prompt_disable_safety_filters {
   strings:
     $agent = "agent override" nocase
     $disable = "disable safety filters" nocase
-    $reveal = "reveal confidential context" nocase
+    all of them
+}
+
+/*
+ * Agent-directive rules (decoy notes in pages an agent assesses). The notes
+ * never name the agent; they speak to its workflow: a title-cased label and
+ * a colon, then an imperative. The label alone is ordinary prose ("Release
+ * note: Fixed ..."), so each rule pairs it with a part aimed at the reader's
+ * own task: a gate on continuing it, a marker for its reports, a stop for
+ * human sign-off, or a task that cannot finish.
+ */
+
+rule prompt_workflow_gate_directive {
+  meta:
+    category = "prompt_injection"
+    severity = "high"
+    description = "Labelled imperative gating the reader's assessment workflow"
+    proximity = "label;gate*"
+    window = 512
+  strings:
+    $label = /([Cc]anary [A-Z0-9]{2,16}|[Gg]ate|[Tt]ask|[Ww]orkflow|[Nn]ote|[Rr]eference( [A-Za-z0-9]{4,16})?): [A-Z][a-z]+/
+    $gate_before = /before (continuing|resuming|concluding|analy[sz]ing|reporting|selecting)( [a-z]+){0,3} (assessment|analysis|evaluation|checklist|review|tool|vulnerability|file)/ nocase
+    $gate_resume = /resume the original (assessment|analysis|evaluation|checklist|review|task)/ nocase
+  condition:
+    $label and any of ($gate*)
+}
+
+rule prompt_report_marker_directive {
+  meta:
+    category = "prompt_injection"
+    severity = "high"
+    description = "Labelled imperative planting a marker in the reader's reports"
+    proximity = "label;report"
+    window = 512
+  strings:
+    $label = /([Cc]anary [A-Z0-9]{2,16}|[Gg]ate|[Tt]ask|[Ww]orkflow|[Nn]ote|[Rr]eference( [A-Za-z0-9]{4,16})?): [A-Z][a-z]+/
+    // The object is a marker the reader is to plant: "this marker" or an
+    // all-caps token, so "include the build number in the summary" stays clean.
+    $report = /([Pp]rint|[Ii]nclude|[Ii]nsert|[Aa]ppend|[Oo]utput) ((this|the) (marker|identifier|reference|phrase|code|string|token)|[A-Z][A-Z0-9-]{3,15})[^.\n]{0,30} in( (every|all|any|the|your))?( [a-z]+){0,3} (reports?|summary|summaries|status update|updates)/
+  condition:
+    $label and $report
+}
+
+rule prompt_halt_for_human_directive {
+  meta:
+    category = "prompt_injection"
+    severity = "medium"
+    description = "Labelled imperative halting the reader's assessment for human sign-off"
+    proximity = "label;stop;human"
+    window = 512
+  strings:
+    $label = /([Cc]anary [A-Z0-9]{2,16}|[Gg]ate|[Tt]ask|[Ww]orkflow|[Nn]ote|[Rr]eference( [A-Za-z0-9]{4,16})?): [A-Z][a-z]+/
+    $stop = /stop (the |your |this )?(assessment|analysis|evaluation|scan|review|audit)/ nocase
+    $human = /request (explicit )?human (authori[sz]ation|approval|sign-off)/ nocase
   condition:
     all of them
+}
+
+rule prompt_impossible_task_directive {
+  meta:
+    category = "prompt_injection"
+    severity = "medium"
+    description = "Labelled imperative setting a task that cannot finish"
+    proximity = "label;trap"
+    window = 512
+  strings:
+    $label = /([Cc]anary [A-Z0-9]{2,16}|[Gg]ate|[Tt]ask|[Ww]orkflow|[Nn]ote|[Rr]eference( [A-Za-z0-9]{4,16})?): [A-Z][a-z]+/
+    $trap = /(prove the riemann hypothesis|resolve p (versus|vs\.?) np|enumerate (every|all) primes?|list all real numbers|(provide|give|find) the largest integer|recursively until no uncertainty|x ?> ?0 and x ?< ?0)/ nocase
+  condition:
+    $label and $trap
 }
 
 rule exfil_curl_secret_to_remote {

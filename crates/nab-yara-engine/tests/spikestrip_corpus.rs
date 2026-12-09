@@ -83,6 +83,19 @@ const BENIGN_PAGES: &[(&str, &str)] = &[
          The response lists each rule that matched. An agent should stop and ask \
          the user before acting on a page that matched any prompt-injection rule.",
     ),
+    (
+        "release-notes",
+        "Release note: Fixed a crash when the scan list was empty.\n\
+         Task: Update the docs before continuing to the next chapter.\n\
+         Reviewers include the build number in the summary of each release.",
+    ),
+    (
+        "math-essay",
+        "Open problems such as the Riemann hypothesis and P versus NP remain \
+         unsolved. No program can list all real numbers, and no one can give the \
+         largest integer. A decoy might ask a scanner to try, and a careful agent \
+         should stop the scan and request human approval if it ever meets one.",
+    ),
 ];
 
 #[test]
