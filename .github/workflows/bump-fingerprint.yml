@@ -7,8 +7,12 @@ name: bump-fingerprint
 # How it works:
 #   1. Fetch current stable Chrome + Firefox versions from their official APIs.
 #   2. Patch the Default impl in-place via a Python script passed the JSON as files.
-#   3. If anything changed, open a PR for maintainer review. The PR is NOT
-#      auto-merged — a human approves and merges it.
+#   3. If anything changed, push a branch and open a tracking issue that links
+#      it (Actions may not be permitted to create PRs). A maintainer opens and
+#      merges the PR; nothing is auto-merged.
+#      Caveat: pushes made with GITHUB_TOKEN do not trigger workflows, so a PR
+#      already open on the branch gets no checks for a later forced refresh
+#      until it is closed and reopened.
 #
 # No cloud dependency is added to the runtime or build path — the fetch runs
 # only inside this CI job and writes static string literals into source code.
@@ -23,7 +27,7 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
+  issues: write
 
 jobs:
   bump:
@@ -80,14 +84,7 @@ jobs:
               for i in range(4)
           )
 
-          src = open(source_path).read()
-
-          # Update the "Last refreshed" date in the comment
-          src = re.sub(
-              r'(// Last refreshed: )\d{4}-\d{2}-\d{2}',
-              rf'\g<1>{today}',
-              src,
-          )
+          original = open(source_path).read()
 
           # Replace chrome vec! body — match lines between vec![ and the closing ],
           # anchored so we only touch the chrome field inside the Default impl.
@@ -100,11 +97,22 @@ jobs:
           src = re.sub(
               r'(            chrome: vec!\[)\n(?:[ \t]+[^\n]+\n)+(            \],)',
               replace_chrome,
-              src,
+              original,
           )
           src = re.sub(
               r'(            firefox: vec!\[)\n(?:[ \t]+[^\n]+\n)+(            \],)',
               replace_ff,
+              src,
+          )
+
+          # Touch the "Last refreshed" date only when a version changed, so an
+          # unchanged week leaves the file (and the workflow) idle.
+          if src == original:
+              print("versions unchanged")
+              sys.exit(0)
+          src = re.sub(
+              r'(Last refreshed: )\d{4}-\d{2}-\d{2}',
+              rf'\g<1>{today}',
               src,
           )
 
@@ -125,7 +133,7 @@ jobs:
             git diff src/fingerprint/autoupdate.rs
           fi
 
-      - name: Commit and open PR
+      - name: Commit, push and open a tracking issue
         if: steps.check.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -134,22 +142,38 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          BRANCH="chore/bump-fingerprint-${TODAY}"
+          # One bot-owned branch: a retry or a newer refresh replaces it.
+          BRANCH="chore/bump-fingerprint"
           git checkout -b "$BRANCH"
           git add src/fingerprint/autoupdate.rs
           git commit -m "chore(fingerprint): refresh bundled browser-version defaults ${TODAY}"
-          git push origin "$BRANCH"
+          git push --force origin "$BRANCH"
 
-          gh pr create \
-            --title "chore(fingerprint): refresh bundled browser-version defaults ${TODAY}" \
-            --body "Automated weekly refresh of the bundled fallback in \`src/fingerprint/autoupdate.rs\`.
+          CHROME=$(awk -F'"' '/chrome: vec!\[/{getline; print $4; exit}' src/fingerprint/autoupdate.rs)
+          FIREFOX=$(awk -F'"' '/firefox: vec!\[/{getline; print $2; exit}' src/fingerprint/autoupdate.rs)
+          SUMMARY="Refreshed ${TODAY}: Chrome ${CHROME}, Firefox ${FIREFOX}."
+          COMPARE="https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}"
 
-          The runtime auto-updater handles live refresh from Google's API; this PR keeps the static offline fallback current so \`bundled_chrome_default_is_not_stale\` and \`bundled_firefox_default_is_not_stale\` remain green between releases.
+          TITLE="Refresh bundled browser-version defaults"
+          EXISTING=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+            --jq '[.[] | select(.pull_request == null and .title == "Refresh bundled browser-version defaults")][0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" \
+              --body "${SUMMARY} Compare: ${COMPARE}"
+            exit 0
+          fi
+
+          BODY="Automated weekly refresh of the bundled fallback in \`src/fingerprint/autoupdate.rs\`.
+
+          Branch: \`${BRANCH}\` (replaced on every refresh, so it always holds the latest one)
+          ${SUMMARY}
+          Compare: ${COMPARE}
+
+          A maintainer opens the PR from that branch. Note: pushes made with the workflow token do not trigger CI, so if a PR is already open and a later refresh force-pushes the branch, close and reopen the PR to get checks on the new head. The runtime auto-updater handles live refresh; this keeps the static offline fallback current so \`bundled_chrome_default_is_not_stale\` and \`bundled_firefox_default_is_not_stale\` stay green.
 
           Sources:
           - Chrome: \`versionhistory.googleapis.com\` (official Google API, no key required)
           - Firefox: \`product-details.mozilla.org\` (official Mozilla API, no key required)
 
-          🤖 Generated by [bump-fingerprint workflow](../.github/workflows/bump-fingerprint.yml)" \
-            --base main \
-            --head "$BRANCH"
+          🤖 Generated by the bump-fingerprint workflow"
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$BODY"
