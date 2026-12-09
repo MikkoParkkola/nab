@@ -176,17 +176,9 @@ pub(crate) async fn run_login_with_credentials(
         .or_insert_with(|| username.to_string());
     form.fields.insert("password".into(), password.to_string());
 
-    let action_url = form
-        .resolve_action(url)
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-    let form_data = form.encode_urlencoded();
-
-    let response = client
-        .inner()
-        .post(&action_url)
-        .header("Content-Type", form.content_type())
-        .body(form_data)
-        .send()
+    // Same protections as the 1Password login flow: only to this page's host,
+    // never downgraded to HTTP, never resent by a redirect.
+    let response = nab::login::submit_secret_form(client, url, &form)
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
 

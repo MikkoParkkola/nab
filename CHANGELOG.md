@@ -29,7 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The MCP `login` tool asks before using a login saved for a different host
   than the one being visited, naming only the two hosts, whether the login
   was the only match or picked from several, and logs in with exactly the
-  login it checked.
+  login it checked. A password typed into the MCP `login` tool gets the same
+  host, HTTPS and redirect protections.
 - The headless-browser path (`BrowserLogin::login`, `render_markdown`,
   `render_with_cookies`) now applies the HTTP client's SSRF redirect check to
   the initial URL, every redirect hop and any later page navigation, so a

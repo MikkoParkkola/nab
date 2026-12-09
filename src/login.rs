@@ -461,40 +461,13 @@ impl LoginFlow {
         headers: &[(&str, &str)],
         body: &str,
     ) -> Result<reqwest::Response> {
-        let mut target = action_url;
-        for _ in 0..MAX_SECRET_REDIRECTS {
-            ensure_same_host(login_url, &target)?;
-            let chunk = futures::future::ready(Ok::<_, std::io::Error>(body.to_owned()));
-            let stream = reqwest::Body::wrap_stream(futures::stream::once(chunk));
-            let mut request = self
-                .client
-                .inner()
-                .post(&target)
-                .header("Content-Type", content_type)
-                .header("Content-Length", body.len())
-                .body(stream);
-            for (name, value) in headers {
-                request = request.header(*name, *value);
-            }
-            if let Some(ref cookie) = self.cookie_header {
-                request = request.header("Cookie", cookie);
-            }
-
-            let response = request.send().await?;
-            let status = response.status();
-            if status != reqwest::StatusCode::TEMPORARY_REDIRECT
-                && status != reqwest::StatusCode::PERMANENT_REDIRECT
-            {
-                return Ok(response);
-            }
-            let location = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .context("Redirect without a Location header")?;
-            target = response.url().join(location)?.to_string();
-        }
-        anyhow::bail!("Too many redirects while submitting credentials")
+        let cookie = self.cookie_header.as_deref();
+        let target = SecretTarget {
+            login_url,
+            action_url,
+            content_type,
+        };
+        post_secret(&self.client, cookie, target, headers, body).await
     }
 
     /// Get OTP from SMS or email, never 1Password: the 1Password TOTP must come
@@ -655,6 +628,81 @@ pub struct LoginResult {
 
 /// Hop limit for 307/308 redirects while submitting a password or OTP.
 const MAX_SECRET_REDIRECTS: usize = 10;
+
+/// Where a secret-bearing form goes: the page the login started on, the
+/// form action, and the body's content type.
+struct SecretTarget<'a> {
+    login_url: &'a str,
+    action_url: String,
+    content_type: &'a str,
+}
+
+/// Submit a filled login form that carries a user-supplied password, with the
+/// same protections as [`LoginFlow`]: only to the host `login_url` is on,
+/// never from HTTPS to HTTP, and never resent by a redirect.
+///
+/// # Errors
+///
+/// Fails when the form action or a 307/308 hop leaves the login host or
+/// drops to plain HTTP, or when the request fails.
+pub async fn submit_secret_form(
+    client: &AcceleratedClient,
+    login_url: &str,
+    form: &Form,
+) -> Result<reqwest::Response> {
+    let target = SecretTarget {
+        login_url,
+        action_url: form.resolve_action(login_url)?,
+        content_type: form.content_type(),
+    };
+    post_secret(client, None, target, &[], &form.encode_urlencoded()).await
+}
+
+/// POST a body that carries a password or OTP. The body is a one-shot
+/// stream, which the HTTP client cannot replay, so it never resends it on a
+/// redirect by itself (301/302/303 turn into a GET without the body); a
+/// 307/308 is followed here only after the same host and scheme check.
+async fn post_secret(
+    client: &AcceleratedClient,
+    cookie: Option<&str>,
+    target: SecretTarget<'_>,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> Result<reqwest::Response> {
+    let mut url = target.action_url;
+    for _ in 0..MAX_SECRET_REDIRECTS {
+        ensure_same_host(target.login_url, &url)?;
+        let chunk = futures::future::ready(Ok::<_, std::io::Error>(body.to_owned()));
+        let stream = reqwest::Body::wrap_stream(futures::stream::once(chunk));
+        let mut request = client
+            .inner()
+            .post(&url)
+            .header("Content-Type", target.content_type)
+            .header("Content-Length", body.len())
+            .body(stream);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        if let Some(cookie) = cookie {
+            request = request.header("Cookie", cookie);
+        }
+
+        let response = request.send().await?;
+        let status = response.status();
+        if status != reqwest::StatusCode::TEMPORARY_REDIRECT
+            && status != reqwest::StatusCode::PERMANENT_REDIRECT
+        {
+            return Ok(response);
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .context("Redirect without a Location header")?;
+        url = response.url().join(location)?.to_string();
+    }
+    anyhow::bail!("Too many redirects while submitting credentials")
+}
 
 /// Refuse to submit a password or OTP anywhere but the host the login started
 /// on, or over plain HTTP once the login started on HTTPS: the credential was
@@ -819,6 +867,26 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("Refusing to submit credentials to localhost"));
         assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn typed_password_form_is_refused_off_host_or_over_http() {
+        use std::collections::HashMap;
+
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let login = "https://github.com/login";
+        for action in ["https://evil.example/collect", "http://github.com/session"] {
+            let form = Form {
+                action: action.to_string(),
+                method: "POST".to_string(),
+                enctype: "application/x-www-form-urlencoded".to_string(),
+                fields: HashMap::from([("password".to_string(), "hunter2".to_string())]),
+                hidden_fields: HashMap::new(),
+                is_login_form: true,
+            };
+            let result = submit_secret_form(&client, login, &form).await;
+            assert!(result.is_err(), "{action}");
+        }
     }
 
     #[test]
