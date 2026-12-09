@@ -451,6 +451,15 @@ fn embedded_issuer_roots_match_the_pinned_hashes() {
 }
 
 #[test]
+fn native_verdict_refuses_an_empty_chain() {
+    let err = native_chain_verdict(std::iter::empty::<&[u8]>()).unwrap_err();
+    assert!(
+        matches!(err, rustls::Error::General(ref m) if m.contains("empty")),
+        "{err:?}"
+    );
+}
+
+#[test]
 fn native_verdict_refuses_an_unreadable_certificate() {
     let err = native_chain_verdict([b"not a certificate".as_slice()]).unwrap_err();
     assert!(

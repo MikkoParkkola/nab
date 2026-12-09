@@ -12,7 +12,32 @@ use std::path::{Path, PathBuf};
 /// identifier boundary, so `AcceleratedClient::default()` does not match.
 const QUALIFIED: &[&str] = &["reqwest::get(", "reqwest::blocking::get("];
 const BARE: &[&str] = &["Client::default()", "ClientBuilder::default()"];
+/// Reported for `Default::default()` typed as a reqwest client or builder:
+/// `let c: Client = Default::default();`,
+/// `<reqwest::Client as Default>::default()`.
+const DEFAULT_CALL: &str = "Default::default() as a reqwest Client/ClientBuilder";
 const ALLOW: &str = "tls-guard: allow";
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// True when `word` occurs in `line` with no identifier character before it
+/// and none after it, except `Builder` (so `ClientBuilder` counts as `Client`).
+fn has_type_word(line: &str, word: &str) -> bool {
+    let mut rest = line;
+    while let Some(at) = rest.find(word) {
+        let before = rest[..at].chars().next_back();
+        let after = &rest[at + word.len()..];
+        let next = after.chars().next();
+        let ends_here = !next.is_some_and(is_ident) || after.starts_with("Builder");
+        if !before.is_some_and(is_ident) && ends_here {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
 
 fn violations_in(line: &str) -> Vec<&'static str> {
     let code = line.trim_start();
@@ -25,15 +50,14 @@ fn violations_in(line: &str) -> Vec<&'static str> {
         .filter(|p| line.contains(p))
         .collect();
     for pattern in BARE {
-        let mut rest = line;
-        while let Some(at) = rest.find(pattern) {
-            let before = rest[..at].chars().next_back();
-            if !before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-                found.push(pattern);
-                break;
-            }
-            rest = &rest[at + pattern.len()..];
+        if has_type_word(line, pattern) {
+            found.push(pattern);
         }
+    }
+    let default_call =
+        line.contains("Default::default()") || line.contains("as Default>::default()");
+    if default_call && found.is_empty() && has_type_word(line, "Client") {
+        found.push(DEFAULT_CALL);
     }
     found
 }
@@ -69,6 +93,31 @@ fn matcher_catches_each_pattern_and_respects_boundaries() {
         ["reqwest::blocking::get("]
     );
     let none: Vec<&str> = Vec::new();
+    assert_eq!(
+        violations_in("let c: reqwest::Client = Default::default();"),
+        [DEFAULT_CALL]
+    );
+    assert_eq!(
+        violations_in("let c: Client = Default::default();"),
+        [DEFAULT_CALL]
+    );
+    assert_eq!(
+        violations_in("let c = <reqwest::Client as Default>::default();"),
+        [DEFAULT_CALL]
+    );
+    assert_eq!(
+        violations_in("let b = <ClientBuilder as Default>::default();"),
+        [DEFAULT_CALL]
+    );
+    assert_eq!(
+        violations_in("let b: reqwest::blocking::ClientBuilder = Default::default();"),
+        [DEFAULT_CALL]
+    );
+    assert_eq!(
+        violations_in("let a: AcceleratedClient = Default::default();"),
+        none
+    );
+    assert_eq!(violations_in("let o: Options = Default::default();"), none);
     assert_eq!(violations_in("let c = AcceleratedClient::default();"), none);
     assert_eq!(
         violations_in("//! reqwest::blocking::get(url).text()"),

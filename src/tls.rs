@@ -270,11 +270,13 @@ fn has_distrusted_spki<'a>(certs: impl IntoIterator<Item = &'a [u8]>) -> bool {
 }
 
 /// Verdict on an OS-built chain: refused when any certificate carries a
-/// distrusted SPKI, and also when any certificate's key cannot be read, so
-/// an unparsable certificate cannot slip past the check.
+/// distrusted SPKI, when any certificate's key cannot be read, and when the
+/// chain is empty, so nothing unexamined passes (fail closed).
 #[cfg(any(target_os = "macos", windows, test))]
 fn native_chain_verdict<'a>(ders: impl IntoIterator<Item = &'a [u8]>) -> Result<(), rustls::Error> {
+    let mut seen = 0_usize;
     for der in ders {
+        seen += 1;
         match spki_sha256(der) {
             None => {
                 return Err(rustls::Error::General(
@@ -288,6 +290,9 @@ fn native_chain_verdict<'a>(ders: impl IntoIterator<Item = &'a [u8]>) -> Result<
             }
             Some(_) => {}
         }
+    }
+    if seen == 0 {
+        return Err(rustls::Error::General("the OS-built chain is empty".into()));
     }
     Ok(())
 }
@@ -543,7 +548,7 @@ fn native_chain_check(
                 CertCloseStore(store, 0);
                 return Err(unavailable("oversized certificate"));
             };
-            CertAddEncodedCertificateToStore(
+            let added = CertAddEncodedCertificateToStore(
                 store,
                 encoding,
                 cert.as_ptr(),
@@ -551,6 +556,10 @@ fn native_chain_check(
                 CERT_STORE_ADD_ALWAYS,
                 std::ptr::null_mut(),
             );
+            if added == 0 {
+                CertCloseStore(store, 0);
+                return Err(unavailable("CertAddEncodedCertificateToStore failed"));
+            }
         }
         let leaf_ctx = CertCreateCertificateContext(encoding, leaf.as_ptr(), leaf_len);
         if leaf_ctx.is_null() {

@@ -67,7 +67,7 @@ pub struct ImpersonatedResponse {
 }
 
 /// HTTP method for impersonated requests.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImpersonatedMethod {
     Get,
     Post,
@@ -118,19 +118,23 @@ pub async fn request_impersonated(
     // below by the standard client.
     let stopped: Arc<Mutex<Option<StoppedHop>>> = Arc::default();
     let record = Arc::clone(&stopped);
+    let effective = Mutex::new(method);
     let redirect = rquest::redirect::Policy::custom(move |attempt| {
         let hops = attempt.previous.len();
+        let mut current = effective.lock().unwrap_or_else(PoisonError::into_inner);
         if hops >= MAX_REDIRECTS {
             attempt.error("too many redirects")
         } else if attempt.uri.scheme_str() != Some("https") {
             attempt.error("refusing a plaintext redirect from the impersonation client")
         } else if attempt.uri.host().is_some_and(is_impersonation_host) {
+            *current = method_after(*current, attempt.status);
             attempt.follow()
         } else {
             *record.lock().unwrap_or_else(PoisonError::into_inner) = Some(StoppedHop {
                 target: attempt.uri.to_string(),
                 status: attempt.status,
                 hops,
+                method: *current,
             });
             attempt.stop()
         }
@@ -198,7 +202,7 @@ pub async fn request_impersonated(
         .unwrap_or_else(PoisonError::into_inner)
         .take();
     if let Some(hop) = stopped {
-        return fetch_off_domain(method, &hop).await;
+        return fetch_off_domain(&hop).await;
     }
 
     let status = response.status();
@@ -228,6 +232,9 @@ struct StoppedHop {
     status: StatusCode,
     /// Redirect hops already used before this one.
     hops: usize,
+    /// The method in effect when this redirect arrived (an earlier in-domain
+    /// 301/302/303 may already have turned a POST into a GET).
+    method: ImpersonatedMethod,
 }
 
 /// Browser-style navigation preference for the handed-off request (the
@@ -260,25 +267,30 @@ fn within_body_cap(len: usize, target: &str) -> Result<()> {
 }
 
 /// Redirect hops left for the hand-off, counted against the original request.
-fn remaining_redirects(hops_used: usize) -> Result<u32> {
+/// Zero still lets the hand-off fetch the destination; only a further
+/// redirect is then refused.
+fn remaining_redirects(hops_used: usize) -> u32 {
     let left = MAX_REDIRECTS.saturating_sub(hops_used + 1);
-    if left == 0 {
-        bail!("too many redirects");
+    u32::try_from(left).unwrap_or(u32::MAX)
+}
+
+/// The method a client uses after following `status`: 301/302 turn a POST
+/// into a GET (as browsers do), 303 always does, 307/308 keep it.
+fn method_after(method: ImpersonatedMethod, status: StatusCode) -> ImpersonatedMethod {
+    match status.as_u16() {
+        301..=303 => ImpersonatedMethod::Get,
+        _ => method,
     }
-    Ok(u32::try_from(left).unwrap_or(u32::MAX))
 }
 
 /// Follow an off-domain hop with the standard client: nab's enforced TLS
 /// verifier, SSRF checks, and no cookies or extra headers (they belong to the
 /// impersonation domain and must not cross origins).
-async fn fetch_off_domain(
-    method: ImpersonatedMethod,
-    hop: &StoppedHop,
-) -> Result<ImpersonatedResponse> {
+async fn fetch_off_domain(hop: &StoppedHop) -> Result<ImpersonatedResponse> {
     use crate::http_client::{SafeFetchConfig, SafeRequestOptions};
     use crate::ssrf::DEFAULT_MAX_BODY_SIZE;
 
-    handoff_allowed(method, hop.status)?;
+    handoff_allowed(hop.method, hop.status)?;
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::ACCEPT,
@@ -288,7 +300,7 @@ async fn fetch_off_domain(
         method: reqwest::Method::GET,
         headers,
         config: SafeFetchConfig {
-            max_redirects: remaining_redirects(hop.hops)?,
+            max_redirects: remaining_redirects(hop.hops),
             // One byte over the cap reveals truncation, which becomes an error.
             max_body_size: DEFAULT_MAX_BODY_SIZE + 1,
             prefer_markdown: false,
@@ -392,10 +404,25 @@ mod tests {
 
     #[test]
     fn handoff_spends_the_original_redirect_budget() {
-        assert_eq!(remaining_redirects(0).unwrap(), 9);
-        assert_eq!(remaining_redirects(8).unwrap(), 1);
-        assert!(remaining_redirects(9).is_err());
-        assert!(remaining_redirects(MAX_REDIRECTS).is_err());
+        assert_eq!(remaining_redirects(0), 9);
+        assert_eq!(remaining_redirects(8), 1);
+        // The policy allows the hop at 9 used; the hand-off may fetch the
+        // destination but follow no further redirect.
+        assert_eq!(remaining_redirects(9), 0);
+        assert_eq!(remaining_redirects(MAX_REDIRECTS), 0);
+    }
+
+    #[test]
+    fn an_in_domain_see_other_turns_the_post_into_a_get() {
+        use ImpersonatedMethod::{Get, Post};
+        let status = |code| StatusCode::from_u16(code).unwrap();
+        assert_eq!(method_after(Post, status(302)), Get);
+        assert_eq!(method_after(Post, status(303)), Get);
+        assert_eq!(method_after(Post, status(307)), Post);
+        assert_eq!(method_after(Get, status(308)), Get);
+        // POST, in-domain 302 → GET, then off-domain 307: allowed as GET.
+        let effective = method_after(Post, status(302));
+        assert!(handoff_allowed(effective, status(307)).is_ok());
     }
 
     #[test]
