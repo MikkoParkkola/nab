@@ -902,10 +902,11 @@ impl CredentialRetriever {
             let server = stdout
                 .lines()
                 .find(|l| l.contains("\"srvr\""))
-                .and_then(|l| l.split('"').nth(3));
-            if !server.is_some_and(|s| super::saved_url_matches_host(s, host)) {
+                .and_then(|l| l.split('"').nth(3))
+                .filter(|s| super::saved_url_matches_host(s, host));
+            let Some(server) = server else {
                 return Ok(None);
-            }
+            };
 
             let username = stdout
                 .lines()
@@ -933,6 +934,7 @@ impl CredentialRetriever {
                     totp: None,
                     has_totp: false,
                     passkey_credential_id: None,
+                    matched_host: super::host_of(server).map(|h| h.to_string()),
                 }));
             }
         }
@@ -980,30 +982,25 @@ impl CredentialRetriever {
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("Invalid temp database path"))?;
         let output = Command::new("sqlite3")
-            .args(["-separator", "\t", temp_db_str, query])
+            .args(["-json", temp_db_str, query])
             .output();
 
         let _ = std::fs::remove_dir_all(&temp_dir);
 
         if let Ok(output) = output
             && output.status.success()
+            && let Some((origin, username)) = super::first_matching_login(&output.stdout, host)
         {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let row = stdout
-                .lines()
-                .filter_map(|line| line.split_once('\t'))
-                .find(|(origin, _)| super::saved_url_matches_host(origin, host));
-            if let Some((origin, username)) = row {
-                return Ok(Some(Credential {
-                    title: format!("{browser} password: {host}"),
-                    username: Some(username.to_string()),
-                    password: None,
-                    url: Some(origin.to_string()),
-                    totp: None,
-                    has_totp: false,
-                    passkey_credential_id: None,
-                }));
-            }
+            return Ok(Some(Credential {
+                title: format!("{browser} password: {host}"),
+                username: Some(username),
+                password: None,
+                matched_host: super::host_of(&origin).map(|h| h.to_string()),
+                url: Some(origin),
+                totp: None,
+                has_totp: false,
+                passkey_credential_id: None,
+            }));
         }
 
         Ok(None)

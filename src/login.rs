@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
-use crate::auth::{Credential, OnePasswordAuth, OtpRetriever};
+use crate::auth::{Credential, OnePasswordAuth, OtpRetriever, host_of};
 use crate::form::Form;
 use crate::http_client::AcceleratedClient;
 use crate::js_engine::JsEngine;
@@ -15,6 +15,7 @@ use crate::js_engine::JsEngine;
 pub struct LoginFlow {
     client: AcceleratedClient,
     one_password: Option<OnePasswordAuth>,
+    credential: Option<Credential>,
     cookie_header: Option<String>,
     #[cfg(feature = "browser")]
     use_browser: bool,
@@ -36,9 +37,29 @@ impl LoginFlow {
         Self {
             client,
             one_password,
+            credential: None,
             cookie_header,
             #[cfg(feature = "browser")]
             use_browser: false,
+        }
+    }
+
+    /// Log in with this credential instead of looking one up, so the item a
+    /// caller already checked or confirmed is the one that gets submitted.
+    #[must_use]
+    pub fn with_credential(mut self, credential: Credential) -> Self {
+        self.credential = Some(credential);
+        self
+    }
+
+    /// The preset credential, else the 1Password lookup for `url`.
+    fn resolve_credential(&self, url: &str) -> Result<Option<Credential>> {
+        if let Some(ref credential) = self.credential {
+            return Ok(Some(credential.clone()));
+        }
+        match self.one_password {
+            Some(ref op) => op.get_credential_for_url(url),
+            None => Ok(None),
         }
     }
 
@@ -226,13 +247,12 @@ impl LoginFlow {
         info!("Found login form: {} {}", form.method, form.action);
 
         // Step 3: Get credentials
-        let credential = if let Some(ref op) = self.one_password {
-            debug!("Getting credentials from 1Password...");
-            op.get_credential_for_url(url)?
-                .context("No credentials found in 1Password for this URL")?
-        } else {
+        if self.credential.is_none() && self.one_password.is_none() {
             anyhow::bail!("1Password authentication required but not enabled");
-        };
+        }
+        let credential = self
+            .resolve_credential(url)?
+            .context("No credentials found in 1Password for this URL")?;
 
         info!("Found credential: {}", credential.title);
 
@@ -241,6 +261,7 @@ impl LoginFlow {
 
         // Step 5: Resolve action URL and submit
         let action_url = form.resolve_action(url)?;
+        ensure_same_host(url, &action_url)?;
         debug!("Submitting form to: {}", action_url);
 
         let form_data = form.encode_urlencoded();
@@ -392,25 +413,11 @@ impl LoginFlow {
         credential: &Credential,
     ) -> Result<String> {
         // Try to get OTP code
-        let otp_code = if credential.has_totp {
-            // Try 1Password TOTP first
-            if let Some(ref op) = self.one_password {
-                debug!("Getting TOTP from 1Password...");
-                if let Ok(Some(cred)) = op.get_credential_for_url(base_url) {
-                    if let Some(totp) = cred.totp {
-                        info!("Got TOTP from 1Password");
-                        totp
-                    } else {
-                        Self::get_otp_from_other_sources(base_url)?
-                    }
-                } else {
-                    Self::get_otp_from_other_sources(base_url)?
-                }
-            } else {
-                Self::get_otp_from_other_sources(base_url)?
-            }
-        } else {
-            Self::get_otp_from_other_sources(base_url)?
+        // The TOTP comes from the credential whose password was just used,
+        // never from a second lookup that could pick a different item.
+        let otp_code = match credential.totp {
+            Some(ref totp) if credential.has_totp => totp.clone(),
+            _ => Self::get_otp_from_other_sources(base_url)?,
         };
 
         // Find MFA form
@@ -440,6 +447,7 @@ impl LoginFlow {
 
         // Submit MFA form
         let action_url = mfa_form.resolve_action(base_url)?;
+        ensure_same_host(base_url, &action_url)?;
         let form_data = mfa_form.encode_urlencoded();
 
         debug!("Submitting MFA form to: {}", action_url);
@@ -570,12 +578,7 @@ impl LoginFlow {
             .context("Failed to connect to Chrome. Start Chrome with: google-chrome --remote-debugging-port=9222")?;
 
         // Get credentials from 1Password if available
-        let credential = if let Some(ref op) = self.one_password {
-            debug!("Getting credentials from 1Password...");
-            op.get_credential_for_url(url)?
-        } else {
-            None
-        };
+        let credential = self.resolve_credential(url)?;
 
         // Perform browser login
         let cookies = browser
@@ -616,6 +619,20 @@ pub struct LoginResult {
     pub final_url: String,
     pub body: String,
     pub message: String,
+}
+
+/// Refuse to submit a password or OTP anywhere but the host the login started
+/// on: the credential was approved for that host, and a form action naming
+/// another host would hand it to a third party.
+fn ensure_same_host(login_url: &str, action_url: &str) -> Result<()> {
+    let login_host = host_of(login_url).context("No host in login URL")?;
+    let action_host = host_of(action_url).context("No host in form action")?;
+    if login_host != action_host {
+        anyhow::bail!(
+            "Refusing to submit credentials to {action_host}: the login started on {login_host}"
+        );
+    }
+    Ok(())
 }
 
 /// Extract origin (scheme + host) from URL for CSRF protection
@@ -685,12 +702,27 @@ mod tests {
             totp: None,
             has_totp: false,
             passkey_credential_id: None,
+            matched_host: None,
         };
 
         LoginFlow::fill_form_with_credential(&mut form, &credential).unwrap();
 
         assert_eq!(form.fields.get("username"), Some(&"testuser".to_string()));
         assert_eq!(form.fields.get("password"), Some(&"testpass".to_string()));
+
+        // A preset credential is used as is, with no second lookup.
+        let client = AcceleratedClient::new().unwrap();
+        let flow = LoginFlow::new(client, false, None).with_credential(credential);
+        let used = flow.resolve_credential("https://example.com").unwrap();
+        assert_eq!(used.map(|c| c.title), Some("Test Site".to_string()));
+    }
+
+    #[test]
+    fn credentials_are_only_submitted_to_the_login_host() {
+        let login = "https://github.com/login";
+        assert!(ensure_same_host(login, "https://github.com/session").is_ok());
+        assert!(ensure_same_host(login, "https://evil.example/collect").is_err());
+        assert!(ensure_same_host(login, "https://api.github.com/session").is_err());
     }
 
     #[test]

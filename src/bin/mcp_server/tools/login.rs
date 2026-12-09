@@ -107,12 +107,8 @@ impl LoginTool {
             }
             1 => {
                 let cred = &all_creds[0];
-                if needs_host_confirmation(&self.url, cred.url.as_deref()) {
-                    let saved = cred.url.as_deref().unwrap_or("no saved URL");
-                    let message = format!(
-                        "'{}' is saved for {saved}, not exactly {}. Use it?",
-                        cred.title, self.url
-                    );
+                let matched = cred.matched_host.as_deref();
+                if let Some(message) = host_confirmation(&self.url, &cred.title, matched) {
                     elicit_credential_choice(runtime.as_ref(), message, &all_creds).await?;
                 }
                 let _ = writeln!(output, "   Credential: {}", cred.title);
@@ -163,7 +159,9 @@ impl LoginTool {
         } else {
             AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?
         };
-        let login_flow = LoginFlow::new(client, true, resolved_cookies);
+        // The flow submits exactly the credential checked or chosen above.
+        let login_flow = LoginFlow::new(client, true, resolved_cookies)
+            .with_credential(credential);
 
         let result = login_flow
             .login(&self.url)
@@ -212,32 +210,37 @@ impl LoginTool {
     }
 }
 
-/// A lone match is used unasked only when its saved URL names exactly the
-/// host being logged into; a subdomain match or an unparsable saved URL asks.
-fn needs_host_confirmation(visited: &str, saved_url: Option<&str>) -> bool {
-    let host = |u: &str| url::Url::parse(u).ok()?.host_str().map(str::to_owned);
-    saved_url
-        .and_then(host)
-        .is_none_or(|saved| host(visited) != Some(saved))
+/// The question to ask before a lone match is used, or `None` when the saved
+/// host that matched is exactly the visited host. Both hosts are normalised
+/// the way the lookup normalises them, and only hosts are shown.
+fn host_confirmation(url: &str, title: &str, matched_host: Option<&str>) -> Option<String> {
+    let visited = nab::auth::host_of(url).map(|h| h.to_string());
+    if visited.is_some() && visited.as_deref() == matched_host {
+        return None;
+    }
+    let visited = visited.unwrap_or_else(|| "an unknown host".to_owned());
+    let saved = matched_host.unwrap_or("an unknown host");
+    let question = format!("'{title}' is saved for {saved}, not {visited}. Use it?");
+    Some(question)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::needs_host_confirmation;
+    use super::host_confirmation;
 
     #[test]
     fn exact_host_needs_no_confirmation() {
-        let saved = Some("https://github.com");
-        let visited = "https://github.com/login";
-        assert!(!needs_host_confirmation(visited, saved));
+        let saved = Some("github.com");
+        assert_eq!(host_confirmation("https://github.com", "Hub", saved), None);
+        assert_eq!(host_confirmation("github.com", "Hub", saved), None);
     }
 
     #[test]
-    fn subdomain_or_unknown_saved_host_needs_confirmation() {
-        let saved = Some("https://github.com");
-        assert!(needs_host_confirmation("https://gist.github.com", saved));
-        assert!(needs_host_confirmation("https://github.com", None));
-        let bare = Some("github.com");
-        assert!(needs_host_confirmation("https://github.com", bare));
+    fn parent_or_unknown_saved_host_asks_naming_both_hosts() {
+        let asked = host_confirmation("https://gist.github.com/x", "Hub", Some("github.com"));
+        let expected = "'Hub' is saved for github.com, not gist.github.com. Use it?";
+        assert_eq!(asked.as_deref(), Some(expected));
+        let unknown = host_confirmation("https://github.com", "Hub", None);
+        assert!(unknown.is_some());
     }
 }

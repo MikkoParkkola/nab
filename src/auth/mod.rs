@@ -74,6 +74,10 @@ pub struct Credential {
     pub has_totp: bool,
     /// For passkeys — the credential ID.
     pub passkey_credential_id: Option<String>,
+    /// Normalised saved host that selected this credential for the lookup
+    /// URL; differs from the visited host when a parent-domain login matched.
+    #[serde(default)]
+    pub matched_host: Option<String>,
 }
 
 /// 1Password item structure (from `op item get --format=json`).
@@ -154,13 +158,10 @@ impl OnePasswordAuth {
         let items: Vec<OpListItem> =
             serde_json::from_slice(&output.stdout).context("Failed to parse 1Password items")?;
 
-        for item in items {
-            if item_matches_host(&item, &host) {
-                return Self::get_item_details(&item.id);
-            }
+        match rank_items(items, &host).into_iter().next() {
+            Some((item, saved)) => Self::get_item_details(&item.id, Some(saved)),
+            None => Ok(None),
         }
-
-        Ok(None)
     }
 
     /// Get all credentials that match a URL/domain.
@@ -192,10 +193,8 @@ impl OnePasswordAuth {
             serde_json::from_slice(&output.stdout).context("Failed to parse 1Password items")?;
 
         let mut credentials = Vec::new();
-        for item in items {
-            if item_matches_host(&item, &host)
-                && let Ok(Some(cred)) = Self::get_item_details(&item.id)
-            {
+        for (item, saved) in rank_items(items, &host) {
+            if let Ok(Some(cred)) = Self::get_item_details(&item.id, Some(saved)) {
                 credentials.push(cred);
             }
         }
@@ -204,7 +203,7 @@ impl OnePasswordAuth {
     }
 
     /// Get full item details by ID.
-    fn get_item_details(item_id: &str) -> Result<Option<Credential>> {
+    fn get_item_details(item_id: &str, matched: Option<String>) -> Result<Option<Credential>> {
         debug!("Getting 1Password item details: {}", item_id);
 
         let output = Command::new(op_command())
@@ -272,6 +271,7 @@ impl OnePasswordAuth {
             totp,
             has_totp,
             passkey_credential_id,
+            matched_host: matched,
         }))
     }
 
@@ -344,7 +344,7 @@ impl OnePasswordAuth {
 
         let mut passkeys = Vec::new();
         for item in items {
-            if let Ok(Some(cred)) = Self::get_item_details(&item.id) {
+            if let Ok(Some(cred)) = Self::get_item_details(&item.id, None) {
                 passkeys.push(cred);
             }
         }
@@ -353,51 +353,106 @@ impl OnePasswordAuth {
     }
 }
 
-/// Host of a URL, or of a bare `host[:port][/path]` as 1Password items and
-/// CLI users often write it. `None` means there is no host to match against.
-pub(crate) fn host_of(s: &str) -> Option<url::Host<String>> {
+/// Host of a URL, or of a bare `host[:port]` as 1Password items and CLI users
+/// often write it. `None` means there is no host to match against.
+pub fn host_of(s: &str) -> Option<url::Host<String>> {
     let parse = |s: &str| url::Url::parse(s).ok()?.host().map(|h| h.to_owned());
-    parse(s).or_else(|| {
-        // Only scheme-less input gets the `https://` retry, so a URL with an
-        // empty host (`https://`, `file:///x`) never turns into a lookup.
-        if s.contains("://") {
-            None
-        } else {
-            parse(&format!("https://{s}"))
-        }
-    })
+    if let Some(host) = parse(s) {
+        return Some(host);
+    }
+    if is_bare_host(s) {
+        parse(&format!("https://{s}"))
+    } else {
+        None
+    }
+}
+
+/// `host` or `host:port` and nothing else: no path, user info or scheme, so
+/// `mailto:x` or a relative path never turns into a lookup.
+fn is_bare_host(s: &str) -> bool {
+    let (host, port) = s.split_once(':').unwrap_or((s, "0"));
+    !host.is_empty()
+        && !host.contains(['/', '?', '#', '@', '\\', ' '])
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// How a saved login URL relates to the visited host. Exact sorts first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HostMatch {
+    Exact,
+    Parent,
 }
 
 /// Whether a saved login URL may be used on `visited`: the same host, or a
-/// dot-boundary subdomain of a saved registrable domain. Never a substring
-/// test, which would hand the `github.com` login to `ithub.com`.
+/// dot-boundary subdomain of it inside the same registrable domain. Never a
+/// substring test, which would hand the `github.com` login to `ithub.com`.
 pub(crate) fn saved_url_matches_host(href: &str, visited: &url::Host<String>) -> bool {
-    let Some(saved) = host_of(href) else {
-        return false;
-    };
-    if &saved == visited {
-        return true;
-    }
-    match (&saved, visited) {
-        (url::Host::Domain(saved), url::Host::Domain(visited)) => {
-            let below_saved = visited
-                .strip_suffix(saved.as_str())
-                .is_some_and(|rest| rest.ends_with('.'));
-            // A login saved for a public suffix (`github.io`) must not cover
-            // every site registered under it.
-            let Ok(name) = addr::parse_domain_name(saved) else {
-                return false;
-            };
-            below_saved && name.root().is_some()
-        }
-        _ => false,
-    }
+    saved_url_match(href, visited).is_some()
 }
 
-/// Titles are free text and never select a credential; only saved URLs do.
-fn item_matches_host(item: &OpListItem, host: &url::Host<String>) -> bool {
+fn saved_url_match(href: &str, visited: &url::Host<String>) -> Option<HostMatch> {
+    let saved = host_of(href)?;
+    if &saved == visited {
+        return Some(HostMatch::Exact);
+    }
+    let (url::Host::Domain(saved), url::Host::Domain(visited)) = (&saved, visited) else {
+        return None;
+    };
+    let below_saved = visited
+        .strip_suffix(saved.as_str())
+        .is_some_and(|rest| rest.ends_with('.'));
+    // Both must share one registrable domain, so a login saved for a public
+    // suffix (`github.io`) or for a provider (`amazonaws.com`) never covers
+    // tenant sites registered under it (`bucket.s3.amazonaws.com`).
+    let root = |d: &str| Some(addr::parse_domain_name(d).ok()?.root()?.to_owned());
+    let same_site = root(saved).is_some_and(|r| root(visited) == Some(r));
+    (below_saved && same_site).then_some(HostMatch::Parent)
+}
+
+/// Best match of an item and the normalised saved host behind it. Titles are
+/// free text and never select a credential; only saved URLs do.
+fn item_match(item: &OpListItem, host: &url::Host<String>) -> Option<(HostMatch, String)> {
     let urls = item.urls.as_deref().unwrap_or_default();
-    urls.iter().any(|u| saved_url_matches_host(&u.href, host))
+    let (m, href) = urls.iter()
+        .filter_map(|u| Some((saved_url_match(&u.href, host)?, &u.href)))
+        .min_by_key(|(m, _)| *m)?;
+    Some((m, host_of(href)?.to_string()))
+}
+
+/// Matching items, exact-host matches before parent-domain ones, each group
+/// in 1Password's order, paired with the saved host that matched.
+fn rank_items(items: Vec<OpListItem>, host: &url::Host<String>) -> Vec<(OpListItem, String)> {
+    let mut ranked: Vec<_> = items
+        .into_iter()
+        .filter_map(|item| {
+            let (m, saved) = item_match(&item, host)?;
+            Some((m, item, saved))
+        })
+        .collect();
+    ranked.sort_by_key(|(m, _, _)| *m);
+    ranked
+        .into_iter()
+        .map(|(_, item, saved)| (item, saved))
+        .collect()
+}
+
+/// First saved browser login whose origin may be used on `host`, read from
+/// `sqlite3 -json` output, which keeps tabs and newlines inside values intact.
+/// Unparsable output yields no login.
+pub(crate) fn first_matching_login(
+    json: &[u8],
+    host: &url::Host<String>,
+) -> Option<(String, String)> {
+    #[derive(Deserialize)]
+    struct Row {
+        origin_url: String,
+        username_value: String,
+    }
+    let rows: Vec<Row> = serde_json::from_slice(json).ok()?;
+    rows.into_iter()
+        .find(|r| saved_url_matches_host(&r.origin_url, host))
+        .map(|r| (r.origin_url, r.username_value))
 }
 
 /// Multi-source OTP retrieval.
@@ -552,7 +607,7 @@ mod tests {
 
     fn matches(href: &str, visited: &str) -> bool {
         let host = host_of(visited).expect("visited host");
-        item_matches_host(&item("Login", &[href]), &host)
+        item_match(&item("Login", &[href]), &host).is_some()
     }
 
     #[test]
@@ -587,22 +642,69 @@ mod tests {
 
     #[test]
     fn bare_saved_hrefs_are_parsed_as_hosts() {
-        assert!(matches("github.com/login", "https://github.com"));
+        assert!(matches("github.com", "https://github.com"));
         assert!(matches("github.com:443", "https://github.com"));
         assert!(matches("localhost:8080", "http://localhost:3000"));
         assert!(!matches("github.com", "https://ithub.com"));
+        // Only `host[:port]` is read as a bare host; anything else is no host.
+        assert!(!matches("github.com/login", "https://github.com"));
     }
 
     #[test]
     fn title_never_selects_a_credential() {
         let host = host_of("https://github.com").expect("host");
-        assert!(!item_matches_host(&item("github.com", &[]), &host));
+        assert!(item_match(&item("github.com", &[]), &host).is_none());
         let no_urls = OpListItem {
             id: "id".to_owned(),
             title: "github.com".to_owned(),
             urls: None,
         };
-        assert!(!item_matches_host(&no_urls, &host));
+        assert!(item_match(&no_urls, &host).is_none());
+    }
+
+    #[test]
+    fn provider_domain_login_does_not_cover_tenant_sites() {
+        let saved = "https://amazonaws.com";
+        assert!(!matches(saved, "https://bucket.s3.amazonaws.com"));
+        assert!(matches("https://example.com", "https://a.b.example.com"));
+    }
+
+    #[test]
+    fn browser_login_rows_keep_field_boundaries() {
+        let host = host_of("https://github.com").expect("host");
+        let json = br#"[
+            {"origin_url": "https://ithub.com/", "username_value": "x"},
+            {"origin_url": "https://github.com/", "username_value": "a\tb\nc"}
+        ]"#;
+        let (origin, user) = first_matching_login(json, &host).expect("row");
+        assert_eq!(origin, "https://github.com/");
+        assert_eq!(user, "a\tb\nc");
+        assert_eq!(first_matching_login(b"", &host), None);
+    }
+
+    #[test]
+    fn exact_host_items_rank_before_parent_domain_items() {
+        let host = host_of("https://gist.github.com").expect("host");
+        let items = vec![
+            item("parent", &["https://github.com"]),
+            item("other", &["https://gitlab.com"]),
+            item("exact", &["https://gist.github.com"]),
+            item("parent2", &["https://github.com"]),
+        ];
+        let ranked: Vec<_> = rank_items(items, &host)
+            .into_iter()
+            .map(|(item, saved)| (item.title, saved))
+            .collect();
+        let expected = [
+            ("exact", "gist.github.com"),
+            ("parent", "github.com"),
+            ("parent2", "github.com"),
+        ];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(t, s)| ((*t).to_owned(), (*s).to_owned()))
+            .collect();
+        assert_eq!(ranked, expected);
     }
 
     #[test]
@@ -624,6 +726,9 @@ mod tests {
         assert_eq!(host_of(""), None);
         assert_eq!(host_of("https://"), None);
         assert_eq!(host_of("file:///etc/passwd"), None);
+        assert_eq!(host_of("mailto:a@b.example"), None);
+        assert_eq!(host_of("mailto:"), None);
+        assert_eq!(host_of("login/page"), None);
         assert_eq!(
             host_of("github.com"),
             Some(url::Host::Domain("github.com".to_owned()))

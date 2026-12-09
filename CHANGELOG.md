@@ -13,11 +13,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1Password, Keychain or Brave/Chrome login is used only when the site's host
   equals the saved URL's host or is a subdomain of it, so a lookalike such as
   `ithub.com`, `evilgithub.com` or `github.com.evil.io` no longer receives the
-  `github.com` password or TOTP. A saved public suffix (`github.io`) covers
-  only itself. Item titles no longer select a credential: a 1Password item
-  without a website URL is not used, so add the URL to such items. A URL with
-  no host gets no credential. The MCP `login` tool asks before using a login
-  saved for a different host than the one being visited.
+  `github.com` password or TOTP. A parent-domain login covers a subdomain only
+  inside the same registrable domain, so a login saved for a public suffix
+  (`github.io`) or a hosting provider never covers tenant sites under it, and
+  exact-host logins are preferred over parent-domain ones. Item titles no
+  longer select a credential: a 1Password item without a website URL is not
+  used, so add the URL to such items (a URL without a scheme must be a bare
+  `host` or `host:port`). A URL with no host gets no credential. The login flow
+  submits the password and OTP only to the host the login started on and uses
+  the TOTP of the same item as the password. The MCP `login` tool asks before
+  using a login saved for a different host than the one being visited, naming
+  both hosts, and logs in with the credential it checked. `Credential` gains a
+  `matched_host` field.
 - The headless-browser path (`BrowserLogin::login`, `render_markdown`,
   `render_with_cookies`) now applies the HTTP client's SSRF redirect check to
   the initial URL, every redirect hop and any later page navigation, so a
