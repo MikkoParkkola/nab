@@ -11,7 +11,7 @@
 [site]
 name = "reddit"
 patterns = [
-    "(?i)^https?://(?:www\\.|old\\.)?reddit\\.com/r/[^/?#]+/comments/",
+    "(?i)^https?://(?:www\\.|old\\.)?reddit\\.com/r/[^/?#]+/comments/[^/?#]+",
 ]
 
 [rewrite]

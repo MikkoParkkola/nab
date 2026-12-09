@@ -389,6 +389,7 @@ mod tests {
             "https://github.com/a?x=/b/issues/1",
             "https://reddit.com/r/x?y=/comments/1",
             "https://mastodon.social/@a?b=/1",
+            "https://reddit.com/r/rust/comments/",
         ] {
             assert!(!providers.iter().any(|p| p.matches(url)), "{url}");
         }

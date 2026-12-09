@@ -469,7 +469,11 @@ fn parse_duration(s: &str) -> Result<u64> {
 /// `true` when `url` (scheme optional, as `--id` may omit it) is on an Areena
 /// host. Decided on the host part, never on a substring of the whole text.
 fn is_areena_url(url: &str) -> bool {
-    let with_scheme = if url.contains("://") {
+    // A scheme is a `://` before any path, query or fragment character.
+    let has_scheme = url
+        .find("://")
+        .is_some_and(|i| !url[..i].contains(['/', '?', '#']));
+    let with_scheme = if has_scheme {
         url.to_owned()
     } else {
         format!("https://{url}")
@@ -491,6 +495,7 @@ mod tests {
     fn is_areena_url_checks_the_host_only() {
         assert!(is_areena_url("https://areena.yle.fi/1-50552121"));
         assert!(is_areena_url("areena.yle.fi/1-50552121"));
+        assert!(is_areena_url("areena.yle.fi/1-1?ref=https://example.com/"));
         assert!(is_areena_url("https://ARENAN.yle.fi/1-1"));
         for url in [
             "https://evil.example/areena.yle.fi/1-1",

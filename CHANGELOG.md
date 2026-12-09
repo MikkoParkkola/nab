@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Site providers and built-in site rules now match on the parsed URL host
+  (with listed subdomains such as `www.` and `old.`), not on a substring of
+  the URL. Before, `https://blog.github.com/<section>/<post>/` was read as a
+  repository and returned a "Not Found" README, and any page whose URL merely
+  contained a provider's host (`https://evil.example/linkedin.com/posts/...`,
+  `https://github.com.evil.example/a/b`) was routed to that provider. The same
+  applies to the Reddit, Hacker News, Google Docs, Stack Overflow, YouTube,
+  Instagram, Wikipedia, Mastodon and GitHub issue rules, the stream
+  providers, and OAuth redirect detection. A 1Password passkey is now offered
+  only on its saved host, as saved logins already were.
+
 ## [0.14.0] - 2026-12-09
 
 ### Upgrade notes
@@ -23,18 +36,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (missing intermediate) now fails, as it already did on Linux.
 
 ### Security
-
-- Site providers and built-in site rules now match on the parsed URL host
-  (with listed subdomains such as `www.` and `old.`), not on a substring of
-  the URL. Before, `https://blog.github.com/<section>/<post>/` was read as a
-  repository and returned a "Not Found" README, and any page whose URL merely
-  contained a provider's host (`https://evil.example/linkedin.com/posts/...`,
-  `https://github.com.evil.example/a/b`) was routed to that provider. The same
-  applies to the Reddit, Hacker
-  News, Google Docs, Stack Overflow, YouTube, Instagram, Wikipedia, Mastodon
-  and GitHub issue rules, the stream providers, and OAuth redirect detection.
-  A 1Password passkey is now offered only on its saved host, as saved logins
-  already were.
 
 - The YARA-X fetch screen now withholds the whole response when a pattern of
   a matching secret or injection rule reaches the scanner's per-pattern match
