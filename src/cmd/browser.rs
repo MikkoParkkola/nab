@@ -945,6 +945,7 @@ mod tests {
         match method {
             "Target.createTarget" => json!({ "targetId": "target-1" }),
             "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
+            "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "frame-main" } } }),
             "Runtime.evaluate" => json!({
                 "result": {
                     "type": "object",
@@ -988,7 +989,8 @@ mod tests {
     ) -> Value {
         let mut params = json!({
             "requestId": id,
-            "frameId": "target-1",
+            // Not the target id, so a guard that assumes they match is caught.
+            "frameId": "frame-main",
             "resourceType": resource_type,
             "request": { "url": url, "method": "GET", "headers": {} },
         });
@@ -1013,6 +1015,14 @@ mod tests {
         reject_params: Vec<&'static str>,
         /// On `Page.navigate`, occupy the runtime's blocking pool for this long.
         stall: Option<Duration>,
+        /// Events sent just before the `Runtime.evaluate` reply.
+        before_dom: Vec<Value>,
+        /// `errorText` in the `Page.navigate` result.
+        navigate_error: Option<&'static str>,
+        /// Hold the `Target.createTarget` reply this long.
+        create_delay: Option<Duration>,
+        /// Overall render deadline for this test, when not the default.
+        render_timeout: Option<Duration>,
     }
 
     fn peer(after_navigate: Vec<Value>) -> Peer {
@@ -1024,16 +1034,21 @@ mod tests {
 
     /// Whether the peer refuses `cmd`: a method the test rejects, a
     /// `continueResponse` that sets headers without a status code (the
-    /// protocol requires all of them together), or request overrides sent at
-    /// the response stage, which Chrome would silently drop.
+    /// protocol requires all of them together) or that answers a
+    /// request-stage pause, request overrides sent at the response stage
+    /// (Chrome would silently drop them), or a `setBlockedURLs` with no list.
     fn chrome_rejects(peer: &Peer, cmd: &Value) -> bool {
         let method = cmd["method"].as_str().unwrap_or_default();
         let params = &cmd["params"];
-        let at_response_stage = peer.after_navigate.iter().any(|event| {
+        let mut pauses = peer.after_navigate.iter().chain(&peer.before_dom);
+        let paused = pauses.find(|event| event["params"]["requestId"] == params["requestId"]);
+        let at_response_stage = paused.is_some_and(|event| {
             let paused = &event["params"];
-            let same = paused["requestId"] == params["requestId"];
-            same && paused.get("responseStatusCode").is_some()
+            let status = paused.get("responseStatusCode");
+            status.is_some() || paused.get("responseErrorReason").is_some()
         });
+        let at_request_stage = paused.is_some() && !at_response_stage;
+        let blocks_nothing = params.get("urls").is_none() && params.get("urlPatterns").is_none();
         let overrides = ["url", "method", "postData", "headers"];
         let overridden = overrides.iter().any(|key| params.get(*key).is_some());
         let headers = params.get("responseHeaders");
@@ -1048,6 +1063,8 @@ mod tests {
             || unknown_param
             || (method == "Fetch.continueResponse" && sets_headers && code_missing)
             || (method == "Fetch.continueRequest" && at_response_stage && overridden)
+            || (method == "Fetch.continueResponse" && at_request_stage)
+            || (method == "Network.setBlockedURLs" && blocks_nothing)
     }
 
     async fn spawn_scripted_cdp(script: Peer) -> (String, CommandLog) {
@@ -1061,6 +1078,11 @@ mod tests {
                 return;
             };
             let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut unsettled: std::collections::HashSet<String> = after_navigate
+                .iter()
+                .filter_map(|event| event["params"]["requestId"].as_str().map(String::from))
+                .collect();
+            let mut load_due = false;
             while let Some(Ok(frame)) = ws.next().await {
                 let Message::Text(body) = frame else {
                     continue;
@@ -1068,13 +1090,33 @@ mod tests {
                 let cmd: Value = serde_json::from_str(&body).unwrap();
                 seen.lock().unwrap().push(cmd.clone());
                 let method = cmd["method"].as_str().unwrap_or_default().to_string();
+                let mut result = cdp_mock_result(&method);
+                if method == "Page.navigate"
+                    && let Some(error) = script.navigate_error
+                {
+                    result["errorText"] = json!(error);
+                }
+                if method == "Target.createTarget"
+                    && let Some(delay) = script.create_delay
+                {
+                    tokio::time::sleep(delay).await;
+                }
                 let reply = if chrome_rejects(&script, &cmd) {
                     let error = json!({ "code": -32000, "message": "rejected by the peer" });
                     json!({ "id": cmd["id"], "error": error })
                 } else {
-                    json!({ "id": cmd["id"], "result": cdp_mock_result(&method) })
+                    json!({ "id": cmd["id"], "result": result })
                 };
-                let mut outgoing = vec![reply];
+                if method.starts_with("Fetch.")
+                    && let Some(id) = cmd["params"]["requestId"].as_str()
+                {
+                    unsettled.remove(id);
+                }
+                let mut outgoing = Vec::new();
+                if method == "Runtime.evaluate" {
+                    outgoing.extend(script.before_dom.iter().cloned());
+                }
+                outgoing.push(reply);
                 if method == "Page.navigate" {
                     if let Some(stall) = script.stall {
                         // Queued ahead of the client's request check.
@@ -1082,7 +1124,13 @@ mod tests {
                             tokio::task::spawn_blocking(move || std::thread::sleep(stall));
                     }
                     outgoing.extend(after_navigate.iter().cloned());
+                    load_due = true;
+                }
+                // Like Chrome, the page loads only once its paused requests
+                // are settled.
+                if load_due && unsettled.is_empty() {
                     outgoing.push(mock_cdp_event("Page.loadEventFired", &json!({})));
+                    load_due = false;
                 }
                 for value in outgoing {
                     if ws
@@ -1326,19 +1374,37 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn render_guard_red_env_opt_out_not_used_by_test_render() {
-        // A range no other test touches. Set and never removed, so a
-        // parallel reader cannot race a removal.
-        // SAFETY: tests in this binary only read this variable.
-        unsafe { std::env::set_var(nab::ssrf::ALLOWLIST_ENV, "10.77.0.0/16") };
-        let (outcome, sent) = guarded_render("http://10.77.0.9/", peer(Vec::new())).await;
-        let error = outcome.err().unwrap_or_default();
+    /// Set only in the child process of the env-isolation test.
+    const ENV_CHILD: &str = "NAB_TEST_RENDER_ENV_CHILD";
+
+    // The opt-out env var is set only in a child process running this one
+    // test, so no other test can read it.
+    #[test]
+    fn render_guard_red_env_opt_out_not_used_by_test_render() {
+        let name = "cmd::browser::tests::render_guard_red_env_opt_out_not_used_by_test_render";
+        if std::env::var_os(ENV_CHILD).is_some() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let render = guarded_render("http://10.77.0.9/", peer(Vec::new()));
+            let (outcome, sent) = runtime.block_on(render);
+            let error = outcome.err().unwrap_or_default();
+            assert!(
+                error.contains("SSRF blocked"),
+                "GUARD-RED-8 test render followed the env opt-out: {error:?}"
+            );
+            assert!(!sent_method(&sent, "Page.navigate"));
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(ENV_CHILD, "1")
+            .env(nab::ssrf::ALLOWLIST_ENV, "10.77.0.0/16")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
         assert!(
-            error.contains("SSRF blocked"),
-            "GUARD-RED-8 test render followed the env opt-out: {error:?}"
+            child.status.success() && stdout.contains("1 passed"),
+            "GUARD-RED-8 child run failed or ran no test: {stdout}"
         );
-        assert!(!sent_method(&sent, "Page.navigate"));
     }
 
     #[tokio::test]
@@ -1379,6 +1445,103 @@ mod tests {
             );
             assert!(!sent_method(&sent, "Page.navigate"), "{entry} navigated");
         }
+    }
+
+    /// Longer than the render deadline: the create reply arrives only once
+    /// the render has timed out.
+    const CREATE_REPLY_DELAY: Duration = Duration::from_secs(92);
+
+    /// Longer than the render deadline: the request check is still blocked
+    /// when it passes.
+    const REQUEST_CHECK_STALL: Duration = Duration::from_secs(100);
+
+    #[tokio::test]
+    async fn render_guard_red_settlement_during_dom_read_still_checked() {
+        let image = paused_request("img-late", "http://1.1.1.1/a.png", "Image", None, None);
+        let script = Peer {
+            before_dom: vec![image],
+            reject: vec!["Fetch.continueRequest"],
+            ..Peer::default()
+        };
+        let (outcome, _) = guarded_render("http://1.1.1.1/page", script).await;
+        let error = outcome.err().unwrap_or_default();
+        assert!(
+            error.contains("Fetch.continueRequest"),
+            "GUARD-RED-C a settlement rejected after the DOM read went unnoticed: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_target_created_after_deadline_still_closed() {
+        let script = Peer {
+            create_delay: Some(CREATE_REPLY_DELAY),
+            ..Peer::default()
+        };
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", script).await;
+        assert!(outcome.is_err());
+        let closed = sent
+            .iter()
+            .any(|c| c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "target-1");
+        assert!(closed, "GUARD-RED-D a target created after the deadline was left open");
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_navigation_error_fails_the_render() {
+        let script = Peer {
+            navigate_error: Some("net::ERR_NAME_NOT_RESOLVED"),
+            ..Peer::default()
+        };
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", script).await;
+        let error = outcome.err().unwrap_or_default();
+        assert!(
+            error.contains("net::ERR_NAME_NOT_RESOLVED"),
+            "GUARD-RED-E navigation error ignored: {error:?}"
+        );
+        assert!(!sent_method(&sent, "Runtime.evaluate"));
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_response_error_resumed_not_rechecked() {
+        let params = json!({
+            "requestId": "img-err",
+            "frameId": "frame-main",
+            "resourceType": "Image",
+            "request": { "url": "http://1.1.1.1/a.png", "method": "GET", "headers": {} },
+            "responseErrorReason": "Failed",
+        });
+        let failed = mock_cdp_event("Fetch.requestPaused", &params);
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", peer(vec![failed])).await;
+        assert!(
+            sent_for(&sent, "Fetch.continueResponse", "img-err"),
+            "GUARD-RED-F a failed response was not resumed at the response stage"
+        );
+        assert!(
+            !sent_for(&sent, "Fetch.continueRequest", "img-err"),
+            "GUARD-RED-F a failed response was treated as a new request"
+        );
+        assert_eq!(outcome, Ok(()));
+    }
+
+    // One blocking thread, held by the peer from Page.navigate, so the
+    // request check cannot finish before the render deadline.
+    #[test]
+    fn render_guard_red_request_check_bounded_by_render_deadline() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let image = paused_request("img-1", "http://1.1.1.1/a.png", "Image", None, None);
+        let script = Peer {
+            stall: Some(REQUEST_CHECK_STALL),
+            render_timeout: Some(Duration::from_millis(300)),
+            ..peer(vec![image])
+        };
+        let (_, sent) = runtime.block_on(guarded_render("http://1.1.1.1/page", script));
+        assert!(
+            sent_for(&sent, "Fetch.failRequest", "img-1"),
+            "GUARD-RED-A a request check past the render deadline was not failed"
+        );
     }
 
     #[tokio::test]
