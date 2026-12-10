@@ -226,7 +226,11 @@ fn real_mdx_post_returns_the_server_rendered_article_not_a_partial_module() {
     let module = extract_spa_candidate(MDX_POST).expect("the module yields prose");
     assert_eq!(module.source, SpaSource::GenericAssignment);
     // Its text is prose read out of the page's own module, not module code.
-    assert!(!module.text.contains("_createMdxContent"), "{}", module.text);
+    assert!(
+        !module.text.contains("_createMdxContent"),
+        "{}",
+        module.text
+    );
     let head: String = module
         .text
         .lines()
