@@ -85,26 +85,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - Browser renders (`nab browser` and the library render calls) run in a
-  separate browser context whose traffic all goes through a proxy nab starts
-  for that render. The proxy applies the SSRF policy the HTTP path uses,
-  including `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`, to every request,
-  redirect hop and HTTPS tunnel, and connects only to the address it checked,
-  so a name that later resolves elsewhere is not followed. A denied target is
-  refused before the browser is contacted. A denied page or redirect hop fails
-  the render before its DOM is read; a denied sub-resource gets a fixed 403
-  and the page still renders. Each render may move at most 80 MiB through the
-  proxy and hold 32 connections; DNS lookups are bounded at 5 seconds, with at
-  most 16 in flight across the process. Before navigating, nab checks that the
-  browser's traffic really reaches its proxy and refuses the render if not.
-  The default context's cookies for the target host are copied into the
-  render context. The page loads no frames (a frame's request is refused
-  before it is sent), cannot open popups, start workers or service workers,
-  or use WebRTC, and downloads are refused. `nab browser` blocks WebSockets
-  outright; on the library path they go through the same proxy check. If
-  the page's document did not pass nab's document hook,
-  the render fails instead of returning it. The render context is disposed
-  of afterwards, even when the render fails or times out. Login pages keep
-  the per-request browser guard.
+  separate browser context whose TCP traffic all goes through a proxy nab
+  starts for that render. The proxy applies the SSRF policy the HTTP path
+  uses, including `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`, to every
+  request, redirect hop and HTTPS tunnel, and connects only to the address it
+  checked, so a name that later resolves elsewhere is not followed. A denied
+  target is refused before the browser is contacted. A denied page or
+  redirect hop fails the render before its DOM is read; a denied sub-resource
+  gets a fixed 403 and the page still renders. Each render may move at most
+  80 MiB through the proxy and hold 32 connections; DNS lookups are bounded
+  at 5 seconds, with at most 16 in flight across the process. Before
+  navigating, nab checks that the browser's traffic really reaches its proxy
+  and refuses the render if not. The default context's cookies for the
+  target host are copied into the render context. A frame that loads over
+  the network is refused before its request is sent; frames with no request
+  of their own (`about:blank`, `srcdoc`) still exist but fetch through the
+  same proxy. The page cannot start workers or service workers or create
+  WebRTC connections, and downloads are refused. `nab browser` closes a popup
+  before it runs anything; on the library path a popup is closed as soon as
+  Chrome reports it, so it can run briefly first. `nab browser` blocks
+  WebSockets outright; on the library path they go through the same proxy
+  check. The render fails unless the document it reads is the one that
+  passed nab's document hook. The render context is disposed of afterwards,
+  even when the render fails or times out. UDP (QUIC, WebRTC) does not go
+  through the proxy; the README names the Chrome flags that turn both off.
+  Login pages keep the per-request browser guard.
 - Site rules that ask for the standard HTTP client (`request.client =
   "standard"`, used by the Reddit rule) ignored `--proxy` and `--tor`: their
   requests went out directly, revealing the user's address to the site. They
