@@ -1,0 +1,7 @@
+<!DOCTYPE html>
+<html><head><title>Empty first extractor, article in JSON-LD</title>
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"Example Press","url":"https://example.com/"},{"@type":["Thing","BlogPosting"],"headline":"A graph-shaped article","articleBody":"GRAPHBODY-SENTINEL This article lives inside a graph container and its type is an array. The older selection rule looked only at a top-level string type, so it skipped this node and the page fell back to whatever else it could find. Both entry points should read the same body from the same container."}]}</script>
+</head>
+<body><div id="__next"></div>
+<script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"seoJsonLd":"{\"@context\":\"https://schema.org\",\"@type\":\"Article\",\"headline\":\"Metadata only, no body anywhere in this blob\",\"author\":{\"@type\":\"Person\",\"name\":\"A. Writer\"},\"datePublished\":\"2026-11-02\",\"publisher\":{\"@type\":\"Organization\",\"name\":\"Example Press\"},\"mainEntityOfPage\":\"https://example.com/posts/graph\"}"}}}</script>
+</body></html>

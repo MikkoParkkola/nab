@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 [site]
 name = "instagram"
-patterns = ["(?i)^https?://(?:www\\.)?instagram\\.com/(?:p|reel)/"]
+patterns = ["(?i)^https?://(?:(?:www|m)\\.)?instagram\\.com/(?:p|reels?)/"]
 
 # Primary: Instagram's internal oEmbed endpoint.
 # Meta has restricted the public oembed.com endpoint; the internal
@@ -39,8 +39,8 @@ media_urls_field = "thumbnail_url"
 # Used when the oEmbed API returns a non-JSON error (HTTP 4xx/5xx or
 # HTML response), which Meta increasingly does.
 [[fallback]]
-rewrite_from = ".*"
-rewrite_to   = "{url}"
+rewrite_from = "^(.*)$"
+rewrite_to   = "$1"
 type         = "html"
 
 [fallback.css]

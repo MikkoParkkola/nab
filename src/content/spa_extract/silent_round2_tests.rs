@@ -1,0 +1,120 @@
+//! Second-round cases for the extractor chain: ordering of candidates, JSON-LD
+//! container rules, and the compiled-module prose recovery.
+
+use super::{
+    extract_jsonld_content, extract_nextjs_content, extract_spa_data, is_nextjs_metadata_only,
+};
+
+/// A compiled MDX module whose `children` literals are `prose`.
+fn compiled_module(prose: &[&str]) -> String {
+    let children = prose
+        .iter()
+        .map(|text| format!("_jsx(_components.p, {{children: \"{text}\"}})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "\"use strict\"; const {{jsx: _jsx}} = arguments[0]; function _createMdxContent(props) \
+         {{ return _jsx(_Fragment, {{children: [{children}]}}); }} return {{default: 1}};"
+    )
+}
+
+const LONG_PROSE: [&str; 3] = [
+    "ORDER-SENTINEL The first recovered paragraph is long enough to be real prose.",
+    "The second recovered paragraph carries on with the argument of the article.",
+    "The third recovered paragraph finishes the post and makes the total long enough.",
+];
+
+#[test]
+fn compiled_module_prose_is_recovered_in_order_from_a_json_ld_body() {
+    let json = serde_json::json!({
+        "@context": "https://schema.org",
+        "@type": "BlogPosting",
+        "articleBody": compiled_module(&LONG_PROSE),
+    });
+    let html = format!(r#"<script type="application/ld+json">{json}</script>"#);
+    let document = scraper::Html::parse_document(&html);
+    let text = extract_jsonld_content(&document).expect("prose survives in the module");
+    assert_eq!(text, LONG_PROSE.join("\n\n"));
+}
+
+#[test]
+fn json_ld_body_of_only_whitespace_does_not_hide_the_readable_one() {
+    let json = serde_json::json!({
+        "@context": "https://schema.org",
+        "@graph": [
+            {"@type": "Article", "articleBody": " ".repeat(250)},
+            {"@type": "Article", "articleBody": "WHITESPACE-SENTINEL ".to_string() + &"readable ".repeat(30)},
+        ],
+    });
+    let html = format!(r#"<script type="application/ld+json">{json}</script>"#);
+    let document = scraper::Html::parse_document(&html);
+    let text = extract_jsonld_content(&document).expect("the readable body");
+    assert!(text.contains("WHITESPACE-SENTINEL"), "{text}");
+}
+
+#[test]
+fn a_related_article_nested_under_a_property_does_not_replace_the_pages_own() {
+    let own = "OWNBODY-SENTINEL ".to_string() + &"the page itself. ".repeat(15);
+    let related = "RELATED-SENTINEL ".to_string() + &"another page entirely. ".repeat(30);
+    let json = serde_json::json!({
+        "@context": "https://schema.org",
+        "@type": "Article",
+        "articleBody": own,
+        "citation": {"@type": "Article", "articleBody": related},
+    });
+    let html = format!(r#"<script type="application/ld+json">{json}</script>"#);
+    let document = scraper::Html::parse_document(&html);
+    let text = extract_jsonld_content(&document).expect("the page's own body");
+    assert!(text.contains("OWNBODY-SENTINEL"), "{text}");
+}
+
+#[test]
+fn a_long_summary_does_not_beat_a_recoverable_compiled_body() {
+    let data = serde_json::json!({"props": {"pageProps": {
+        "description": "SUMMARY-SENTINEL ".to_string() + &"teaser words. ".repeat(30),
+        "compiledSource": compiled_module(&LONG_PROSE),
+    }}});
+    let text = extract_nextjs_content(&data).expect("the recovered body");
+    assert!(text.contains("ORDER-SENTINEL"), "{text}");
+    assert!(!text.contains("SUMMARY-SENTINEL"), "{text}");
+}
+
+#[test]
+fn a_long_summary_does_not_close_chunk_recovery_but_is_still_the_last_resort() {
+    let data = serde_json::json!({"props": {"pageProps": {
+        "description": "SUMMARY-SENTINEL ".to_string() + &"teaser words. ".repeat(30),
+        "compiledSource": compiled_module(&["too short"]),
+    }}});
+    let html = format!(r#"<script id="__NEXT_DATA__" type="application/json">{data}</script>"#);
+    assert!(is_nextjs_metadata_only(&html));
+    let text = extract_nextjs_content(&data).expect("the summary, as a last resort");
+    assert!(text.contains("SUMMARY-SENTINEL"), "{text}");
+}
+
+#[test]
+fn a_later_body_field_is_tried_when_the_first_renders_empty() {
+    let metadata = serde_json::json!({
+        "@context": "https://schema.org",
+        "@type": "Article",
+        "headline": "Metadata only, with no article body anywhere inside this blob",
+        "author": {"@type": "Person", "name": "A. Writer"},
+        "publisher": {"@type": "Organization", "name": "Example Press"},
+    })
+    .to_string();
+    let article = "LATERBODY-SENTINEL a body in a second field. ".repeat(6);
+    let data = serde_json::json!({"props": {"pageProps": {
+        "seo": {"body": metadata},
+        "post": {"body": article},
+    }}});
+    let text = extract_nextjs_content(&data).expect("the second body field");
+    assert!(text.contains("LATERBODY-SENTINEL"), "{text}");
+}
+
+#[test]
+fn a_page_data_assignment_without_page_props_is_not_searched_whole() {
+    let store = "STOREONLY-SENTINEL a store string. ".repeat(10);
+    let html = format!(
+        r#"<html><body><script>window.__NEXT_DATA__ = {{"props":{{"store":{{"x":"{store}"}}}}}};</script></body></html>"#
+    );
+    assert_eq!(extract_spa_data(&html), None);
+}

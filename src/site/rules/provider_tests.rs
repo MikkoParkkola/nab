@@ -98,6 +98,116 @@ fn twitter_provider_does_not_match_mirror_article_hosts() {
     assert!(!p.matches("https://fixupx.com/i/article/123"));
 }
 
+fn reddit_fixture(post_body: &str) -> String {
+    format!(
+        r#"<html><body>
+        <div class="redditname"><a href="/r/rust/">rust</a></div>
+        <div id="siteTable" class="sitetable linklisting">
+          <div class="thing link">
+            <div class="entry">
+              <p class="title"><a class="title" href="/x">Fixture thread title</a></p>
+              <p class="tagline">submitted by <a class="author">post_author</a></p>
+              <div class="score"><span class="number">42</span> points</div>
+              {post_body}
+            </div>
+          </div>
+        </div>
+        <div class="commentarea"><div class="sitetable nestedlisting">
+          <div class="thing comment"><div class="entry">
+            <p class="tagline"><a class="author">first_commenter</a></p>
+            <div class="score"><span class="number">7</span> points</div>
+            <div class="usertext-body"><div class="md"><p>First comment text.</p></div></div>
+          </div></div>
+          <div class="thing comment"><div class="entry">
+            <p class="tagline"><a class="author">second_commenter</a></p>
+            <div class="usertext-body"><div class="md"><p>Second comment text.</p></div></div>
+          </div></div>
+        </div></div></body></html>"#
+    )
+}
+
+#[test]
+fn reddit_old_frontend_fallback_reads_the_post_not_a_comment() {
+    // When the JSON endpoint refuses us, the rule falls back to the
+    // server-rendered old.reddit.com page. Comments reuse the post's class
+    // names and the extractor takes the first match, so every selector must be
+    // scoped to the post.
+    let cfg = SiteRuleConfig::from_toml(include_str!("defaults/reddit.toml")).unwrap();
+    let css = &cfg.fallback[0].css;
+
+    let self_post = reddit_fixture(
+        r#"<div class="usertext-body"><div class="md"><p>Own post text.</p></div></div>"#,
+    );
+    let fields = extract_css_fields(&self_post, css);
+    assert_eq!(
+        fields.get("title").map(String::as_str),
+        Some("Fixture thread title")
+    );
+    assert_eq!(
+        fields.get("author").map(String::as_str),
+        Some("post_author")
+    );
+    assert_eq!(fields.get("subreddit").map(String::as_str), Some("rust"));
+    let body = fields.get("selftext").cloned().unwrap_or_default();
+    assert!(body.contains("Own post text."), "{body}");
+    assert!(!body.contains("comment text"), "{body}");
+
+    // A link post has no body of its own: it must not borrow a comment's.
+    let link_post = reddit_fixture("");
+    let fields = extract_css_fields(&link_post, css);
+    assert_eq!(fields.get("selftext"), None);
+    assert_eq!(
+        fields.get("author").map(String::as_str),
+        Some("post_author")
+    );
+    assert_eq!(fields.get("score").map(String::as_str), Some("42"));
+}
+
+#[test]
+fn fallback_request_targets_keep_comment_ids_and_original_urls() {
+    // Reddit: the JSON request and the old-Reddit HTML fallback must both keep
+    // a comment id after the post slug.
+    let reddit = make_provider(include_str!("defaults/reddit.toml"));
+    let permalink = "https://np.reddit.com/r/rust/comments/abc/slug/def456/?context=3";
+    assert_eq!(
+        reddit.rewrite_url(permalink),
+        "https://www.reddit.com/r/rust/comments/abc/slug/def456.json"
+    );
+    assert_eq!(
+        rewrite_url_with(
+            &reddit.fallback_rewrite_froms[0],
+            &reddit.config.fallback[0].rewrite_to,
+            permalink
+        ),
+        "https://old.reddit.com/r/rust/comments/abc/slug/def456"
+    );
+
+    // Instagram: the HTML fallback fetches the original URL as is (not
+    // percent-encoded into a different target).
+    let instagram = make_provider(include_str!("defaults/instagram.toml"));
+    let post = "https://m.instagram.com/p/ABC123/?img_index=2";
+    assert_eq!(
+        rewrite_url_with(
+            &instagram.fallback_rewrite_froms[0],
+            &instagram.config.fallback[0].rewrite_to,
+            post
+        ),
+        post
+    );
+}
+
+#[test]
+fn no_embedded_fallback_fetches_a_percent_encoded_url() {
+    // A bare `{url}` fallback target is percent-encoded by the rewrite, which
+    // is never a valid page to fetch.
+    for (name, toml) in crate::site::rules::embedded_rules() {
+        let cfg = SiteRuleConfig::from_toml(toml).unwrap();
+        for fb in &cfg.fallback {
+            assert_ne!(fb.rewrite_to, "{url}", "rule '{name}'");
+        }
+    }
+}
+
 #[test]
 fn youtube_provider_matches_watch_and_short_urls() {
     let p = youtube_provider();
