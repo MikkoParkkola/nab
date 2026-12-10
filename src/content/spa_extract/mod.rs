@@ -24,6 +24,8 @@
 
 mod spa;
 
+use spa::helpers::Ranking;
+use spa::inline::InlineHit;
 // Re-export the public API — callers use `content::spa_extract::*`.
 pub use spa::helpers::{find_content_by_key, find_longest_string};
 // Hidden: shared with the CLI diagnostics only. Carrying the signal on
@@ -48,9 +50,10 @@ pub enum SpaSource {
     /// Trusted to beat server-rendered HTML.
     Framework,
     /// An app-wide store assignment (`window.__PRELOADED_STATE__`,
-    /// `__APOLLO_STATE__`, `__NUXT__` and the like) or the catch-all scraper's
-    /// longest string from any `= {...}` assignment. Either can be a bio, a
-    /// keyword list, query variables or CSS, so it only fills a thin result.
+    /// `__APOLLO_STATE__`, `__NUXT__` and the like), the catch-all scraper's
+    /// longest string from any `= {...}` assignment, or the prose read back out
+    /// of a compiled script module. Each can be a bio, a keyword list, query
+    /// variables, CSS or only part of the page, so it only fills a thin result.
     GenericAssignment,
 }
 
@@ -80,62 +83,91 @@ pub fn extract_spa_data(html: &str) -> Option<String> {
 pub fn extract_spa_candidate(html: &str) -> Option<SpaCandidate> {
     // An extractor that finds nothing, or only text that renders empty
     // (metadata-only JSON-LD, a compiled script module), is a miss: the chain
-    // goes on to the next extractor instead of stopping on it.
-    let hit = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
-    let framework = |text: Option<String>| {
-        hit(text).map(|text| SpaCandidate {
-            text,
-            source: SpaSource::Framework,
-        })
-    };
+    // goes on to the next extractor instead of stopping on it. Text read back
+    // out of a compiled script module is only part of the page (its plain
+    // string literals), so every extractor's result goes through one `Ranking`:
+    // such prose is held, ranks with the catch-all scraper, fills a thin result
+    // and never replaces a server-rendered article.
     let document = scraper::Html::parse_document(html);
 
-    // Try __NEXT_DATA__ (Next.js) — highest priority, most structured
-    if let Some(found) = framework(spa::nextjs::try_extract_script_json(
-        &document,
+    // Try __NEXT_DATA__ (Next.js, highest priority, most structured), then
+    // __NUXT_DATA__ / __nuxt-data (Nuxt.js). From the first held recovery on, a
+    // later candidate replaces it only if it is a Framework hit.
+    let mut ranking = Ranking::default();
+    for selector in [
         "script#__NEXT_DATA__",
-    )) {
-        return Some(found);
-    }
-
-    // Try __NUXT_DATA__ / __NUXT_STATE__ (Nuxt.js)
-    for selector in &["script#__NUXT_DATA__", "script#__nuxt-data"] {
-        if let Some(found) = framework(spa::nextjs::try_extract_script_json(&document, selector)) {
-            return Some(found);
+        "script#__NUXT_DATA__",
+        "script#__nuxt-data",
+    ] {
+        let found = spa::nextjs::try_extract_script_candidate(&document, selector);
+        if let Some(text) = ranking.offer(found) {
+            return Some(framework(text));
         }
     }
 
     // Try SvelteKit fetched data blocks
-    if let Some(found) = framework(spa::sveltekit::extract_sveltekit_data(&document)) {
-        return Some(found);
+    let found = spa::sveltekit::extract_sveltekit_data(&document);
+    if let Some(text) = ranking.offer(found) {
+        return Some(framework(text));
     }
 
     // Try Gatsby SSR data blocks
-    if let Some(found) = framework(spa::gatsby::extract_gatsby_data(&document, html)) {
-        return Some(found);
+    let found = spa::gatsby::extract_gatsby_data(&document, html);
+    if let Some(text) = ranking.offer(found) {
+        return Some(framework(text));
     }
 
     // Try Angular Universal transfer state
-    if let Some(found) = framework(spa::angular::extract_angular_universal_state(&document)) {
-        return Some(found);
+    let found = spa::angular::extract_angular_universal_state(&document);
+    if let Some(text) = ranking.offer(found) {
+        return Some(framework(text));
     }
 
     // Try JSON-LD structured data (Schema.org — widely used by modern blogs)
-    if let Some(found) = framework(spa::jsonld::extract_jsonld_content(&document)) {
-        return Some(found);
+    let found = spa::jsonld::extract_jsonld_candidate(&document);
+    if let Some(text) = ranking.offer(found) {
+        return Some(framework(text));
     }
 
     // Try inline script variable assignments (window.__NEXT_DATA__ = {...}, etc.)
-    if let Some((text, source)) = spa::inline::extract_inline_script_json_with_source(html)
-        && let Some(text) = hit(Some(text))
-    {
-        return Some(SpaCandidate { text, source });
+    match spa::inline::extract_inline_script_hit(html) {
+        Some(InlineHit::PageData(text)) => return Some(framework(text)),
+        // Recovered page data goes through the same ranking as everything else.
+        Some(InlineHit::Recovered(text)) => {
+            ranking.offer(Some((text, true)));
+        }
+        // A store or the catch-all scraper only fills a thin result: it never
+        // replaces recovered prose already held.
+        Some(InlineHit::Store(text)) if !ranking.has_held() => {
+            return Some(SpaCandidate {
+                text,
+                source: SpaSource::GenericAssignment,
+            });
+        }
+        _ => {}
     }
 
     // Try hidden <code> elements with JSON (LinkedIn-style SPA hydration).
-    framework(spa::inline::extract_hidden_code_json(&document))
+    let found = spa::inline::extract_hidden_code_json(&document);
+    if let Some(text) = ranking.offer(found) {
+        return Some(framework(text));
+    }
+    ranking.into_held().map(|text| SpaCandidate {
+        text,
+        source: SpaSource::GenericAssignment,
+    })
 }
 
+/// A complete extractor result: trusted to beat server-rendered HTML.
+fn framework(text: String) -> SpaCandidate {
+    SpaCandidate {
+        text,
+        source: SpaSource::Framework,
+    }
+}
+
+#[cfg(test)]
+mod real_page_tests;
 #[cfg(test)]
 mod silent_round2_tests;
 #[cfg(test)]

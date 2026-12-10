@@ -31,13 +31,77 @@ pub(super) fn strings_longest_first(value: &serde_json::Value, min_len: usize) -
     out
 }
 
-/// Render `candidates` in order and return the first that is content.
-/// An empty render is a miss (see [`render_spa_content`]).
-pub(super) fn first_rendered(candidates: impl IntoIterator<Item = String>) -> Option<String> {
-    candidates
-        .into_iter()
-        .map(|candidate| render_spa_content(&candidate))
-        .find(|rendered| !rendered.trim().is_empty())
+/// Rendered text and whether it was recovered from a compiled script module
+/// (see [`first_rendered_with_origin`]). Every extractor that uses the shared
+/// renderer returns this, so the chain ranks recovered prose by one rule.
+pub(crate) type Rendered = (String, bool);
+
+/// Render `candidates` and return the first complete one, and whether the text
+/// was read back out of a compiled script module. An empty render is a miss
+/// (see [`render_with_origin`]). Recovered text is whatever the module's plain
+/// string literals hold, so it can be only part of the page and must not
+/// outrank a server-rendered article: it is held back as a fallback that wins
+/// only when no candidate renders complete, however the candidates are ordered.
+pub(super) fn first_rendered_with_origin(
+    candidates: impl IntoIterator<Item = String>,
+) -> Option<(String, bool)> {
+    prefer_complete(candidates.into_iter().map(|c| render_with_origin(&c)))
+}
+
+/// The first rendered `(text, recovered)` that is not recovered, else the first
+/// recovered one. An empty render is a miss and is skipped.
+pub(super) fn prefer_complete(
+    rendered: impl IntoIterator<Item = (String, bool)>,
+) -> Option<(String, bool)> {
+    let mut ranking = Ranking::default();
+    for found in rendered {
+        if let Some(text) = ranking.offer(Some(found)) {
+            return Some((text, false));
+        }
+    }
+    ranking.into_held().map(|text| (text, true))
+}
+
+/// The one place that picks between candidates: complete text wins at once;
+/// text recovered from a compiled module is only held (the first one kept) and
+/// is the answer when nothing complete turns up. Everything that ranks
+/// candidates, from one field list to the whole extractor chain, goes through it.
+#[derive(Default)]
+pub(crate) struct Ranking {
+    held: Option<String>,
+}
+
+impl Ranking {
+    /// Offer one extractor's result. Returns the text when it is complete (the
+    /// caller stops); a blank result is a miss, a recovered one is held.
+    pub(crate) fn offer(&mut self, found: Option<Rendered>) -> Option<String> {
+        let (text, recovered) = found?;
+        if text.trim().is_empty() {
+            return None;
+        }
+        if !recovered {
+            return Some(text);
+        }
+        self.held.get_or_insert(text);
+        None
+    }
+
+    pub(crate) fn has_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// The recovered text held back, if any.
+    pub(crate) fn into_held(self) -> Option<String> {
+        self.held
+    }
+}
+
+/// The article body of `content` when it is Schema.org JSON whose body renders
+/// complete (not recovered from a module). Lets an explicit article body in an
+/// unfamiliar field outrank recovered prose; arbitrary strings do not.
+pub(super) fn complete_schema_org_body(content: &str) -> Option<String> {
+    let (text, recovered) = render_article_body(&parse_schema_org_json(content)?);
+    (!recovered && !text.trim().is_empty()).then_some(text)
 }
 
 /// Recursively walk a JSON value tree looking for a string field named `key`.
@@ -162,26 +226,25 @@ pub(super) fn article_bodies<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a
     }
 }
 
-/// The page's own article body from a JSON-LD value, rendered: the first
-/// body, in document order, that renders to text (a compiled module gives up
-/// its prose, a whitespace-only body is skipped).
-pub(super) fn render_article_body(value: &serde_json::Value) -> String {
+/// The page's own article body from a JSON-LD value, rendered, and whether it
+/// was recovered from a compiled module: a complete body anywhere in document
+/// order beats a recovered one; a whitespace-only body is skipped.
+pub(super) fn render_article_body(value: &serde_json::Value) -> (String, bool) {
     let mut bodies = Vec::new();
     article_bodies(value, &mut bodies);
-    bodies
-        .into_iter()
-        .map(render_body)
-        .find(|rendered| !rendered.trim().is_empty())
-        .unwrap_or_default()
+    prefer_complete(bodies.into_iter().map(render_body)).unwrap_or_default()
 }
 
-/// Render one article body: compiled script yields its prose, anything else
-/// goes through the markup path.
-fn render_body(body: &str) -> String {
+/// Render one article body: compiled script yields its prose (recovered, so
+/// `true`), anything else goes through the markup path.
+fn render_body(body: &str) -> (String, bool) {
     if is_compiled_script(body) {
-        super::nextjs::extract_jsx_text_content(body).unwrap_or_default()
+        (
+            super::nextjs::extract_jsx_text_content(body).unwrap_or_default(),
+            true,
+        )
     } else {
-        render_markup(body)
+        (render_markup(body), false)
     }
 }
 
@@ -194,7 +257,10 @@ fn render_body(body: &str) -> String {
 /// recovered from its `children` literals, and a module that holds too little
 /// of it renders as an empty string. Empty is the one "not content" signal:
 /// every extractor treats it as a miss and moves on.
-pub(super) fn render_spa_content(content: &str) -> String {
+///
+/// Also says whether the text was recovered from a compiled script module,
+/// directly or as the body of serialized JSON-LD.
+pub(super) fn render_with_origin(content: &str) -> (String, bool) {
     if is_compiled_script(content) {
         // The article's text survives as `children` string literals inside the
         // module. Take it from there; a module with too little of it is a miss.
@@ -203,7 +269,7 @@ pub(super) fn render_spa_content(content: &str) -> String {
     if let Some(value) = parse_schema_org_json(content) {
         return render_article_body(&value);
     }
-    render_markup(content)
+    (render_markup(content), false)
 }
 
 /// `true` for a compiled MDX module: a script that opens with a strict-mode
@@ -285,7 +351,11 @@ pub(super) fn strip_html_comment_wrapper(s: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::render_spa_content;
+    use super::render_with_origin;
+
+    fn render_spa_content(content: &str) -> String {
+        render_with_origin(content).0
+    }
 
     const BODY: &str = "The full article text, long enough to count as a body. ";
 

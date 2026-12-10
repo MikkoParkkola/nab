@@ -16,10 +16,10 @@
 //! least-recently-used session is flushed to disk before being dropped.
 //!
 //! **Cookie seeding**: when a `Cookie:` request header string is provided at
-//! session creation, each `name=value` pair is synthesised into a response
-//! cookie scoped to the seed URL's domain/path and inserted into the store.
-//! This lets browser cookies (extracted from Brave/Chrome/etc.) bootstrap an
-//! authenticated session.
+//! session creation, each `name=value` pair is stored for the seed URL's
+//! host only (no subdomains), with `Path=/`, and `Secure` when the seed URL is
+//! HTTPS. This lets browser cookies (extracted from Brave/Chrome/etc.)
+//! bootstrap an authenticated session.
 //!
 //! # Example
 //!
@@ -48,7 +48,7 @@ use aes_gcm::aead::{Aead, Generate, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, Result, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
-use cookie_store::{Cookie as StoredCookie, CookieStore as PersistentCookieStore, RawCookie};
+use cookie_store::{Cookie as StoredCookie, CookieStore as PersistentCookieStore};
 use reqwest::Client;
 use reqwest_cookie_store::CookieStoreMutex;
 use serde::{Deserialize, Serialize};
@@ -96,6 +96,9 @@ pub struct SessionEntry {
 /// Thread-safe store of named [`SessionEntry`] values with LRU eviction.
 pub struct SessionStore {
     inner: Arc<RwLock<HashMap>>,
+    /// Names whose saved file was in an older format and was discarded,
+    /// until a caller takes the notice with [`SessionStore::take_discarded`].
+    discarded: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// Internal alias to keep the type tidy.
@@ -111,10 +114,31 @@ struct PersistedSessionEnvelope {
     ciphertext_hex: String,
 }
 
+/// The payload format written now. Format 1 (files without the field) stored
+/// seeded cookies for every subdomain and without `Secure`; such files are
+/// discarded on load rather than trusted.
+#[cfg_attr(windows, allow(dead_code))] // Windows keeps sessions in memory only.
+const SESSION_FORMAT: u32 = 2;
+
+fn legacy_session_format() -> u32 {
+    1
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedSessionPayload {
+    #[serde(default = "legacy_session_format")]
+    format: u32,
     profile: BrowserProfile,
     cookies: Vec<StoredCookie<'static>>,
+}
+
+/// What a saved session file holds.
+#[cfg_attr(windows, allow(dead_code))] // Windows keeps sessions in memory only.
+enum StoredSession {
+    Missing,
+    /// An older format, not loaded; the session starts again.
+    Discarded,
+    Loaded(Box<SessionEntry>),
 }
 
 impl Default for SessionStore {
@@ -128,7 +152,32 @@ impl SessionStore {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            discarded: Arc::default(),
         }
+    }
+
+    /// True once after `name`'s saved file was discarded for being in an
+    /// older format, so the caller can tell the user to log in again.
+    #[doc(hidden)]
+    pub fn take_discarded(&self, name: &str) -> bool {
+        self.discarded
+            .lock()
+            .is_ok_and(|mut names| names.remove(name))
+    }
+
+    /// The saved file for `name`, noting it when an older-format file was
+    /// discarded.
+    fn read_saved(&self, name: &str) -> Result<StoredSession> {
+        Ok(self.note_discard(name, read_saved_session(name)?))
+    }
+
+    fn note_discard(&self, name: &str, stored: StoredSession) -> StoredSession {
+        if matches!(stored, StoredSession::Discarded)
+            && let Ok(mut names) = self.discarded.lock()
+        {
+            names.insert(name.to_owned());
+        }
+        stored
     }
 
     /// Return the session named `name`, creating it if it does not exist.
@@ -137,8 +186,9 @@ impl SessionStore {
     /// used to pre-populate the store. Only applied at *creation*; ignored on
     /// subsequent calls for the same session name.
     ///
-    /// `seed_url` — the URL whose domain/path is used when synthesising response
-    /// cookies for the seed cookies. Defaults to `https://localhost/` when `None`.
+    /// `seed_url` — the URL the seed cookies are stored for: its host only,
+    /// with `Path=/`, and `Secure` when it is HTTPS. Defaults to
+    /// `https://localhost/` when `None`.
     ///
     /// Returns an error if `name` fails validation or a persisted session cannot
     /// be decrypted/loaded.
@@ -158,7 +208,8 @@ impl SessionStore {
             }
         }
 
-        if let Some(entry) = load_session_entry(name)? {
+        if let StoredSession::Loaded(entry) = self.read_saved(name)? {
+            let entry = *entry;
             let mut map = self.inner.write().await;
             if let Some(existing) = map.get_mut(name) {
                 existing.last_used = Instant::now();
@@ -548,6 +599,17 @@ fn persist_session_entry(_name: &str, _entry: &SessionEntry) -> Result<()> {
 
 #[cfg(not(windows))]
 fn persist_session_entry_in(name: &str, entry: &SessionEntry, state_dir: &Path) -> Result<()> {
+    write_session_in(name, entry, state_dir, SESSION_FORMAT)
+}
+
+/// Test support: write `entry` as nab versions before format 2 did.
+#[cfg(all(test, not(windows)))]
+fn write_legacy_session_for_test(name: &str, entry: &SessionEntry, state_dir: &Path) {
+    write_session_in(name, entry, state_dir, legacy_session_format()).unwrap();
+}
+
+#[cfg(not(windows))]
+fn write_session_in(name: &str, entry: &SessionEntry, state_dir: &Path, format: u32) -> Result<()> {
     validate_session_name(name)?;
     ensure_private_dir(state_dir)?;
     let session_dir = session_dir_for_state_dir(state_dir);
@@ -565,6 +627,7 @@ fn persist_session_entry_in(name: &str, entry: &SessionEntry, state_dir: &Path) 
             .collect::<Vec<_>>()
     };
     let payload = PersistedSessionPayload {
+        format,
         profile: entry.profile.clone(),
         cookies,
     };
@@ -592,23 +655,32 @@ fn persist_session_entry_in(_name: &str, _entry: &SessionEntry, _state_dir: &Pat
 }
 
 #[cfg(all(not(test), not(windows)))]
-fn load_session_entry(name: &str) -> Result<Option<SessionEntry>> {
+fn read_saved_session(name: &str) -> Result<StoredSession> {
     let state_dir = nab_state_dir()?;
-    load_session_entry_in(name, &state_dir)
+    read_session_in(name, &state_dir)
 }
 
 #[cfg(any(test, windows))]
-fn load_session_entry(_name: &str) -> Result<Option<SessionEntry>> {
-    Ok(None)
+fn read_saved_session(_name: &str) -> Result<StoredSession> {
+    Ok(StoredSession::Missing)
+}
+
+/// Test support: the saved session, or `None` when missing or discarded.
+#[cfg(all(test, not(windows)))]
+fn load_session_entry_in(name: &str, state_dir: &Path) -> Result<Option<SessionEntry>> {
+    Ok(match read_session_in(name, state_dir)? {
+        StoredSession::Loaded(entry) => Some(*entry),
+        StoredSession::Missing | StoredSession::Discarded => None,
+    })
 }
 
 #[cfg(not(windows))]
-fn load_session_entry_in(name: &str, state_dir: &Path) -> Result<Option<SessionEntry>> {
+fn read_session_in(name: &str, state_dir: &Path) -> Result<StoredSession> {
     validate_session_name(name)?;
     let session_dir = session_dir_for_state_dir(state_dir);
     let session_path = session_file_path(&session_dir, name);
     if !session_path.exists() {
-        return Ok(None);
+        return Ok(StoredSession::Missing);
     }
 
     let envelope_bytes = fs::read(&session_path)
@@ -616,6 +688,13 @@ fn load_session_entry_in(name: &str, state_dir: &Path) -> Result<Option<SessionE
     let envelope: PersistedSessionEnvelope = serde_json::from_slice(&envelope_bytes)
         .with_context(|| format!("Failed to parse '{}'", session_path.display()))?;
     let payload = decrypt_session_payload(name, &envelope, state_dir)?;
+    if payload.format < SESSION_FORMAT {
+        tracing::warn!(
+            "Session '{name}' was saved by an older nab with too widely scoped cookies; \
+             discarding it, log in again"
+        );
+        return Ok(StoredSession::Discarded);
+    }
     let cookie_store = PersistentCookieStore::from_cookies(
         payload
             .cookies
@@ -628,54 +707,77 @@ fn load_session_entry_in(name: &str, state_dir: &Path) -> Result<Option<SessionE
     let jar = Arc::new(SessionJar::new(cookie_store));
     let client = build_reqwest_client(&payload.profile, Arc::clone(&jar))?;
     let now = Instant::now();
-    Ok(Some(SessionEntry {
+    Ok(StoredSession::Loaded(Box::new(SessionEntry {
         client,
         profile: payload.profile,
         jar,
         last_used: now,
         created_at: now,
-    }))
+    })))
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn load_session_entry_in(_name: &str, _state_dir: &Path) -> Result<Option<SessionEntry>> {
     Ok(None)
 }
 
-/// Parse a `Cookie:` header string and add each pair to `jar` scoped to `seed_url`.
-///
-/// `Cookie:` format: `"name1=value1; name2=value2"`.
-/// The pairs are translated into response cookies scoped to the seed URL.
+/// Test support: `entry` written under `name` to `state_dir` and read back,
+/// as a named session is after a restart.
+#[cfg(all(test, not(windows)))]
+pub(crate) fn reloaded_for_test(
+    name: &str,
+    entry: &SessionEntry,
+    state_dir: &Path,
+) -> SessionEntry {
+    persist_session_entry_in(name, entry, state_dir).unwrap();
+    load_session_entry_in(name, state_dir)
+        .unwrap()
+        .expect("the session just written")
+}
+
+/// Add a `Cookie:` header string to `jar` for the seed URL, through
+/// [`import_cookie_header`]; without a seed URL, for `https://localhost/`.
+#[allow(clippy::unnecessary_wraps)] // Callers and tests use `?`/`unwrap`.
 fn seed_jar(jar: &SessionJar, cookie_str: &str, seed_url: Option<&str>) -> Result<()> {
     let url_str = seed_url.unwrap_or("https://localhost/");
     let Ok(url) = url_str.parse::<url::Url>() else {
         return Ok(());
     };
-
-    let domain = url.host_str().unwrap_or("localhost");
-    let path = if url.path().is_empty() {
-        "/"
-    } else {
-        url.path()
-    };
-
-    let mut store = jar
-        .lock()
-        .map_err(|_| anyhow::anyhow!("session cookie store lock poisoned"))?;
-    for pair in cookie_str.split(';') {
-        let pair = pair.trim();
-        if pair.is_empty() || !pair.contains('=') {
-            continue;
-        }
-
-        let set_cookie = format!("{pair}; Domain={domain}; Path={path}");
-        let Ok(cookie) = RawCookie::parse(set_cookie).map(cookie_store::RawCookie::into_owned)
-        else {
-            continue;
-        };
-        store.store_response_cookies(std::iter::once(cookie), &url);
-    }
+    import_cookie_header(jar, cookie_str, &url);
     Ok(())
+}
+
+/// Add the `name=value` pairs of a `Cookie:` header value (`"a=1; b=2"`) to
+/// `store` for `url`: the one rule for cookies supplied up front, whether
+/// seeded into a session or given to a login.
+///
+/// - Host-only (no `Domain`): sent to `url`'s host only, never to its
+///   subdomains or other hosts.
+/// - `Path=/`: a `Cookie:` header carries no path, and the cookies come from
+///   a browser session for the whole site, so a cookie supplied for a login
+///   page still reaches the form's action on another path.
+/// - `Secure` when `url` is HTTPS: never sent over plain HTTP afterwards.
+///
+/// Merge rule: pairs are stored in order, so of repeated names the last
+/// wins; a supplied pair replaces a stored cookie with the same name, host
+/// and path, and a cookie the site sets later replaces it in turn.
+pub(crate) fn import_cookie_header(
+    store: &dyn reqwest::cookie::CookieStore,
+    cookie_header: &str,
+    url: &url::Url,
+) {
+    let secure = if url.scheme() == "https" {
+        "; Secure"
+    } else {
+        ""
+    };
+    let values: Vec<reqwest::header::HeaderValue> = cookie_header
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| pair.contains('='))
+        .filter_map(|pair| format!("{pair}; Path=/{secure}").parse().ok())
+        .collect();
+    store.set_cookies(&mut values.iter(), url);
 }
 
 /// Remove the session with the oldest `last_used` timestamp from `map`.
@@ -882,6 +984,90 @@ mod tests {
 
     // ── cookie seeding ───────────────────────────────────────────────────────
 
+    #[cfg(not(windows))]
+    #[test]
+    fn r2_a_session_saved_by_an_older_nab_is_discarded() {
+        let state = tempfile::tempdir().unwrap();
+        let entry = build_session_entry(Some("sid=1"), Some("https://a.example/login")).unwrap();
+        // Written the way nab versions before format 2 wrote sessions.
+        write_legacy_session_for_test("old-format", &entry, state.path());
+
+        assert!(
+            load_session_entry_in("old-format", state.path())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn r2_a_reloaded_session_keeps_host_only_secure_cookies() {
+        let state = tempfile::tempdir().unwrap();
+        let entry = build_session_entry(Some("sid=1"), Some("https://a.example/login")).unwrap();
+        persist_session_entry_in("new-format", &entry, state.path()).unwrap();
+
+        let loaded = load_session_entry_in("new-format", state.path()).unwrap();
+        let loaded = loaded.expect("the session just written");
+        let sent = |u: &str| loaded.jar.cookies(&u.parse().unwrap()).is_some();
+        assert!(sent("https://a.example/x"));
+        assert!(!sent("http://a.example/x"));
+        assert!(!sent("https://sub.a.example/x"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_discarded_session_is_reported_once() {
+        let state = tempfile::tempdir().unwrap();
+        let entry = build_session_entry(None, None).unwrap();
+        write_legacy_session_for_test("old", &entry, state.path());
+        let store = SessionStore::new();
+
+        let stored = read_session_in("old", state.path()).unwrap();
+        assert!(matches!(
+            store.note_discard("old", stored),
+            StoredSession::Discarded
+        ));
+
+        assert!(store.take_discarded("old"));
+        assert!(!store.take_discarded("old"));
+    }
+
+    #[test]
+    fn round468_seeded_https_cookies_never_go_over_plain_http() {
+        let jar = SessionJar::new(PersistentCookieStore::default());
+        seed_jar(&jar, "sid=1", Some("https://a.example/login")).unwrap();
+        let sent = |u: &str| jar.cookies(&u.parse().unwrap()).is_some();
+        assert!(sent("https://a.example/session"));
+        assert!(!sent("http://a.example/session"));
+    }
+
+    #[test]
+    fn round468_seeded_cookies_stay_on_their_own_host() {
+        let jar = SessionJar::new(PersistentCookieStore::default());
+        seed_jar(&jar, "sid=1", Some("https://a.example/login")).unwrap();
+        let sent = |u: &str| jar.cookies(&u.parse().unwrap()).is_some();
+        assert!(sent("https://a.example/other"));
+        assert!(!sent("https://sub.a.example/other"));
+    }
+
+    #[test]
+    fn supplied_cookies_replace_stored_ones_and_site_updates_replace_them() {
+        let jar = SessionJar::new(PersistentCookieStore::default());
+        let url: url::Url = "https://a.example/login".parse().unwrap();
+        let sent = || jar.cookies(&url).unwrap().to_str().unwrap().to_owned();
+        import_cookie_header(&jar, "s=old", &url);
+        // A supplied pair replaces the stored cookie; of repeats, the last wins.
+        import_cookie_header(&jar, "s=new; t=1; t=2", &url);
+        let mut pairs: Vec<String> = sent().split("; ").map(str::to_owned).collect();
+        pairs.sort();
+        assert_eq!(pairs, ["s=new", "t=2"]);
+        // A cookie the site sets later replaces the supplied one.
+        let update = reqwest::header::HeaderValue::from_static("s=site; Path=/; Secure");
+        jar.set_cookies(&mut std::iter::once(&update), &url);
+        assert!(sent().contains("s=site"), "{}", sent());
+        assert!(!sent().contains("s=new"), "{}", sent());
+    }
+
     #[test]
     fn seed_jar_populates_from_cookie_header() {
         let jar = SessionJar::new(PersistentCookieStore::default());
@@ -1062,6 +1248,7 @@ mod tests {
 
     fn sample_payload() -> PersistedSessionPayload {
         PersistedSessionPayload {
+            format: SESSION_FORMAT,
             profile: random_profile(),
             cookies: Vec::new(),
         }
