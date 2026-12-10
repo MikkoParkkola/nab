@@ -1418,6 +1418,9 @@ mod tests {
             .expect("free port")
             .port();
         let profile = tempfile::tempdir().expect("chrome profile dir");
+        // Chrome's stderr goes to a file so a failed start explains itself.
+        let stderr_path = profile.path().join("chrome-stderr.log");
+        let stderr = std::fs::File::create(&stderr_path).expect("chrome stderr log");
         let mut child = std::process::Command::new(chrome)
             .arg("--headless=new")
             .arg(format!("--remote-debugging-port={port}"))
@@ -1425,9 +1428,12 @@ mod tests {
             .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
             // Popups must be stopped by nab, not by Chrome's own blocker.
             .arg("--disable-popup-blocking")
+            // Test browser only (own local pages): hosts without user
+            // namespaces, such as CI arm64 boxes, otherwise abort at start.
+            .arg("--no-sandbox")
             .arg("about:blank")
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(stderr)
             .spawn()
             .expect("launch chrome");
         for _ in 0..50 {
@@ -1437,8 +1443,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let _ = child.kill();
-        let _ = child.wait();
-        panic!("could not connect to the throwaway chrome");
+        let status = child.wait();
+        let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        let why = format!("port {port}, exit {status:?}");
+        panic!("could not connect to the throwaway chrome ({why}); its stderr:\n{log}");
     }
 
     /// Serve `body` as HTML on `ip` for every request; returns the port.
