@@ -19,7 +19,7 @@ use crate::elicitation::{
     oauth_service_name, resolve_login_cookies, run_login_with_credentials,
 };
 use crate::structured::{TOOL_TRUNCATION_LIMIT, truncate_markdown};
-use crate::tools::client::{persist_session, resolve_session_client};
+use crate::tools::client::{get_session_store, persist_session};
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
 
@@ -143,15 +143,25 @@ impl LoginTool {
             resolve_login_cookies(&self.url, self.cookies.as_deref(), runtime.as_ref()).await?;
 
         // Build the AcceleratedClient for the login flow.
-        // When a session is named, wrap the session's dedicated reqwest::Client
+        // When a session is named, use the session's client and cookie store,
         // so that all Set-Cookie headers from the login flow are stored in the
-        // session's cookie jar and available to subsequent fetch/submit calls.
+        // session and available to subsequent fetch/submit calls. Either way
+        // the flow adds the supplied cookies to the client's store, never as a
+        // fixed Cookie header that would hide cookies the site sets.
         let client = if let Some(ref session_name) = self.session {
-            let session_client =
-                resolve_session_client(session_name, resolved_cookies.as_deref(), &self.url)
-                    .await?;
+            let store = get_session_store().await;
+            let entry = store
+                .get_or_create(session_name, None, Some(&self.url))
+                .await
+                .map_err(|e| CallToolError::from_message(e.to_string()))?;
             let _ = writeln!(output, "   Session: {session_name}");
-            AcceleratedClient::from_client(session_client)
+            if store.take_discarded(session_name) {
+                output.push_str(
+                    "   Note: this session was saved by an older nab and was discarded; \
+                     logging in again\n",
+                );
+            }
+            AcceleratedClient::from_session(&entry)
                 .map_err(|e| CallToolError::from_message(e.to_string()))?
         } else {
             AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?
@@ -167,43 +177,59 @@ impl LoginTool {
             persist_session(session_name).await?;
         }
 
-        let _ = writeln!(output, "   Final URL: {}", result.final_url);
-        output.push_str("   Status: ✅ Login successful\n\n");
-
-        let router = ContentRouter::new();
-        let content_type = if result.body.starts_with('<') {
-            "text/html"
-        } else {
-            "text/plain"
-        };
-        let conversion = router
-            .convert(result.body.as_bytes(), content_type)
-            .map_err(|e| CallToolError::from_message(e.to_string()))?;
-
-        output.push_str(&truncate_markdown(
-            &conversion.markdown,
-            TOOL_TRUNCATION_LIMIT,
-        ));
-
-        let structured = crate::structured::build_structured([
-            ("url", serde_json::Value::String(self.url.clone())),
-            (
-                "final_url",
-                serde_json::Value::String(result.final_url.clone()),
-            ),
-            ("status", serde_json::Value::String("success".to_string())),
-            (
-                "content",
-                serde_json::Value::String(truncate_markdown(
-                    &conversion.markdown,
-                    TOOL_TRUNCATION_LIMIT,
-                )),
-            ),
-        ]);
-        let mut call_result = CallToolResult::text_content(vec![TextContent::from(output)]);
-        call_result.structured_content = Some(structured);
-        Ok(call_result)
+        login_report(&self.url, &result, output)
     }
+}
+
+/// The tool result for a finished login: its outcome (from
+/// `LoginResult::success`, with its message), final URL and page.
+fn login_report(
+    url: &str,
+    result: &nab::LoginResult,
+    mut output: String,
+) -> Result<CallToolResult, CallToolError> {
+    let _ = writeln!(output, "   Final URL: {}", result.final_url);
+    if result.success {
+        output.push_str("   Status: ✅ Login successful\n\n");
+    } else {
+        let _ = writeln!(output, "   Status: ❌ Not logged in: {}\n", result.message);
+    }
+
+    let router = ContentRouter::new();
+    let content_type = if result.body.starts_with('<') {
+        "text/html"
+    } else {
+        "text/plain"
+    };
+    let conversion = router
+        .convert(result.body.as_bytes(), content_type)
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+
+    output.push_str(&truncate_markdown(
+        &conversion.markdown,
+        TOOL_TRUNCATION_LIMIT,
+    ));
+
+    let status = if result.success { "success" } else { "failed" };
+    let structured = crate::structured::build_structured([
+        ("url", serde_json::Value::String(url.to_owned())),
+        (
+            "final_url",
+            serde_json::Value::String(result.final_url.clone()),
+        ),
+        ("status", serde_json::Value::String(status.to_owned())),
+        ("message", serde_json::Value::String(result.message.clone())),
+        (
+            "content",
+            serde_json::Value::String(truncate_markdown(
+                &conversion.markdown,
+                TOOL_TRUNCATION_LIMIT,
+            )),
+        ),
+    ]);
+    let mut call_result = CallToolResult::text_content(vec![TextContent::from(output)]);
+    call_result.structured_content = Some(structured);
+    Ok(call_result)
 }
 
 /// The question to ask before a login saved for a parent domain of the
@@ -245,7 +271,7 @@ mod tests {
     use crate::elicitation::parse_choice;
     use nab::auth::{Credential, HostCheck};
 
-    use super::{confirm_text, label_text};
+    use super::{confirm_text, label_text, login_report};
 
     fn parent() -> HostCheck {
         HostCheck::Confirm {
@@ -264,6 +290,41 @@ mod tests {
             has_totp: false,
             passkey_credential_id: None,
         }
+    }
+
+    fn report(
+        success: bool,
+        message: &str,
+    ) -> (String, serde_json::Map<String, serde_json::Value>) {
+        let result = nab::LoginResult {
+            success,
+            final_url: "https://example.com/home".to_owned(),
+            body: "<p>page</p>".to_owned(),
+            message: message.to_owned(),
+        };
+        let call = login_report("https://example.com/login", &result, String::new())
+            .expect("report builds");
+        let text = serde_json::to_string(&call.content).expect("content serialises");
+        (text, call.structured_content.expect("structured content"))
+    }
+
+    #[test]
+    fn login_report_accepted_is_success_with_message() {
+        let (text, structured) = report(true, "welcome back");
+        assert!(text.contains("Login successful"), "{text}");
+        assert!(!text.contains("Not logged in"), "{text}");
+        assert_eq!(structured["status"], "success");
+        assert_eq!(structured["message"], "welcome back");
+    }
+
+    #[test]
+    fn login_report_rejected_is_failure_with_message() {
+        let (text, structured) = report(false, "login form still present");
+        assert!(text.contains("Not logged in"), "{text}");
+        assert!(text.contains("login form still present"), "{text}");
+        assert!(!text.contains("Login successful"), "{text}");
+        assert_eq!(structured["status"], "failed");
+        assert_eq!(structured["message"], "login form still present");
     }
 
     #[test]
