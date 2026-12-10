@@ -281,7 +281,13 @@ async fn refused_fetch_names_the_status_and_the_remedy() {
             .expect_err("a refused fetch must fail");
         let msg = err.to_string();
         assert!(msg.contains(&format!("HTTP {status}")), "{msg}");
-        assert!(msg.contains("--cookies"), "{msg}");
+        if status == 429 {
+            // Rate limiting is not cured by logging in.
+            assert!(msg.contains("rate limit"), "{msg}");
+            assert!(!msg.contains("--cookies"), "{msg}");
+        } else {
+            assert!(msg.contains("--cookies"), "{msg}");
+        }
     }
 }
 
@@ -300,8 +306,8 @@ async fn other_http_errors_are_not_reported_as_refusals() {
 
 #[tokio::test]
 async fn refused_fetch_with_cookies_names_the_refused_cookies() {
-    // A 403 is "access denied", not "login required"; when cookies were sent
-    // the site refused them, so offering --cookies again would be no remedy.
+    // A 403 is "access denied", not "login required". Cookies were sent, so
+    // offering --cookies again is no remedy; they may be stale.
     let port = serve_status(403).await;
     let url = format!("http://127.0.0.1:{port}/thread");
     let client = AcceleratedClient::new().unwrap();
@@ -311,54 +317,79 @@ async fn refused_fetch_with_cookies_names_the_refused_cookies() {
         .expect_err("a refused fetch must fail");
     let msg = err.to_string();
     assert!(msg.contains("access denied (HTTP 403)"), "{msg}");
-    assert!(msg.contains("refused the cookies"), "{msg}");
+    assert!(msg.contains("even with the cookies sent"), "{msg}");
     assert!(!msg.contains("--cookies"), "{msg}");
     assert!(!msg.contains("login required"), "{msg}");
 }
 
-/// Answer `/api` with `200 {}` (no configured field) and every other path
-/// with `status`.
-async fn serve_empty_api_else_status(status: u16) -> u16 {
+#[tokio::test]
+async fn rate_limit_with_cookies_makes_no_cookie_claim() {
+    // 429 means rate limiting, whatever the cookies: it says nothing about
+    // whether the site accepted them.
+    let port = serve_status(429).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let err = refusal_fixture_provider()
+        .extract(&url, &client, Some("session=abc"), None)
+        .await
+        .expect_err("a rate-limited fetch must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("rate limit"), "{msg}");
+    assert!(!msg.contains("cookies"), "{msg}");
+}
+
+/// Serve every request on a local port: a target ending in `/api` gets
+/// `200 api_body`, every other target `status`. Returns the port and the
+/// request targets seen, in order (absolute URLs when used as a proxy).
+async fn serve_api_else_status(
+    api_body: &'static str,
+    status: u16,
+) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
     tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
-            let mut buf = [0u8; 2048];
+            let mut buf = [0u8; 4096];
             let n = socket.read(&mut buf).await.unwrap_or(0);
             let request = String::from_utf8_lossy(&buf[..n]);
-            let reply = if request.starts_with("GET /api ") {
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                 Content-Length: 2\r\nConnection: close\r\n\r\n{}"
-                    .to_string()
+            let target = request.split(' ').nth(1).unwrap_or_default().to_string();
+            let reply = if target.ends_with("/api") {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{api_body}",
+                    api_body.len()
+                )
             } else {
                 format!(
                     "HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )
             };
+            log.lock().unwrap().push(target);
             let _ = socket.write_all(reply.as_bytes()).await;
         }
     });
-    port
+    (port, seen)
 }
 
-#[tokio::test]
-async fn fallback_refusal_is_named_when_primary_yields_no_fields() {
-    // Reddit's rule shape: a JSON primary plus an HTML fallback. The primary
-    // answers with nothing usable and the fallback is refused: the refusal is
-    // the cause and must be named.
-    let provider = make_provider(
-        r#"
+/// Reddit's rule shape: a JSON primary (`BASE/api`) plus an HTML fallback
+/// (`BASE/page`) that supplies `body`, on the standard client. `base` is a
+/// regex for the scheme, host and port.
+fn fallback_fixture_provider(base: &str) -> ApiRuleProvider {
+    make_provider(
+        &r#"
 [site]
 name = "fallback-refusal-fixture"
-patterns = ["^http://127\\.0\\.0\\.1"]
+patterns = ["^BASE"]
 
 [rewrite]
-from = "^(http://127\\.0\\.0\\.1:[0-9]+)/.*"
+from = "^(BASE)/.*"
 to = "$1/api"
 
 [request]
@@ -367,29 +398,79 @@ accept = "application/json"
 
 [json]
 title = ".title"
+body = ".body"
 
 [template]
-format = "{title}"
+format = "{title} {body}"
 
 [[fallback]]
-rewrite_from = "^(http://127\\.0\\.0\\.1:[0-9]+)/.*"
+rewrite_from = "^(BASE)/.*"
 rewrite_to = "$1/page"
 type = "html"
 
 [fallback.css]
 title = "h1"
-"#,
-    );
-    let port = serve_empty_api_else_status(403).await;
+body = "article"
+"#
+        .replace("BASE", base),
+    )
+}
+
+const LOCAL_BASE: &str = r"http://127\\.0\\.0\\.1:[0-9]+";
+
+#[tokio::test]
+async fn fallback_refusal_is_named_when_primary_yields_no_fields() {
+    // The primary answers with an empty success and the fallback is refused:
+    // the refusal is the cause and must be named.
+    let (port, seen) = serve_api_else_status("{}", 403).await;
     let url = format!("http://127.0.0.1:{port}/thread");
     let client = AcceleratedClient::new().unwrap();
-    let err = provider
+    let err = fallback_fixture_provider(LOCAL_BASE)
         .extract(&url, &client, None, None)
         .await
         .expect_err("a refused fallback with an empty primary must fail");
     let msg = err.to_string();
     assert!(msg.contains("HTTP 403"), "{msg}");
     assert!(msg.contains("--cookies"), "{msg}");
+    // The 200 came from the primary, the 403 from the fallback.
+    assert_eq!(*seen.lock().unwrap(), ["/api", "/page"]);
+}
+
+#[tokio::test]
+async fn fallback_refusal_is_named_when_primary_lacks_the_body() {
+    // The primary recovers only metadata; the fallback that would supply the
+    // body is refused. Metadata alone must not hide the refusal.
+    let (port, _) = serve_api_else_status(r#"{"title":"Only a title"}"#, 403).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let err = fallback_fixture_provider(LOCAL_BASE)
+        .extract(&url, &client, None, None)
+        .await
+        .expect_err("a refused fallback for a missing body must fail");
+    assert!(err.to_string().contains("HTTP 403"), "{err}");
+}
+
+#[tokio::test]
+async fn standard_client_requests_keep_the_callers_proxy() {
+    // A caller that routes through a proxy (or Tor) must have the primary and
+    // the fallback request go through it, never direct.
+    let (proxy_port, seen) = serve_api_else_status("{}", 403).await;
+    let proxied = || {
+        reqwest::Client::builder()
+            .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{proxy_port}")).unwrap())
+            .build()
+            .unwrap()
+    };
+    let client = AcceleratedClient::from_clients(proxied(), proxied()).unwrap();
+    let err = fallback_fixture_provider(r"http://reader\\.invalid")
+        .extract("http://reader.invalid/thread", &client, None, None)
+        .await
+        .expect_err("the proxy refuses every page");
+    assert!(err.to_string().contains("HTTP 403"), "{err}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["http://reader.invalid/api", "http://reader.invalid/page"]
+    );
 }
 
 #[test]
