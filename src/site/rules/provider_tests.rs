@@ -118,6 +118,10 @@ fn twitter_rule_and_article_predicate_agree_on_article_urls() {
         "xtwitter.com",
         "evil.test/x.com",
         "evil.test/twitter.com",
+        "x.com:443",
+        "twitter.com:80",
+        "www.x.com:8443",
+        "evil.test@x.com",
     ];
     let paths = [
         "/i/article/1",
@@ -125,6 +129,8 @@ fn twitter_rule_and_article_predicate_agree_on_article_urls() {
         "/i/article/123#top",
         "/i/article/123/",
         "/i/article/123abc",
+        "/i/article/123abc?next=/status/456",
+        "/i/article/١٢٣",
         "/i/article/abc",
         "/i/article/",
         "/i/articles/1",
@@ -372,6 +378,39 @@ async fn failed_primary_without_fallbacks_names_the_failure() {
         err.chain()
             .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some()),
         "source chain lost: {full}"
+    );
+}
+
+#[tokio::test]
+async fn failed_primary_with_empty_fallbacks_keeps_the_primary_cause() {
+    // The primary fails (HTTP 500) and the fallback recovers nothing without
+    // a refusal: the error still names the failed primary request and keeps
+    // its cause as a typed source.
+    let port = serve_status(500).await;
+    let provider = local_rule_with_fallbacks(
+        r#"
+[[fallback]]
+rewrite_from = "^(BASE)/.*"
+rewrite_to = "$1/page"
+type = "html"
+
+[fallback.css]
+body = "article"
+"#,
+    );
+    let client = AcceleratedClient::new().unwrap();
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let err = provider
+        .extract(&url, &client, None, None)
+        .await
+        .expect_err("nothing was recovered");
+    let full = format!("{err:#}");
+    assert!(full.contains("primary request failed"), "{full}");
+    assert!(full.contains("500"), "{full}");
+    assert!(
+        err.chain()
+            .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some()),
+        "primary cause lost: {full}"
     );
 }
 

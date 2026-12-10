@@ -133,6 +133,35 @@ mod tests {
     }
 
     #[test]
+    fn x_article_url_matches_with_an_explicit_port() {
+        // `:443` is the default port: the same URL. Any port still names the
+        // x.com host.
+        assert!(is_x_article_url("https://x.com:443/i/article/123"));
+        assert!(is_x_article_url("http://twitter.com:80/i/article/123"));
+        assert!(is_x_article_url("https://x.com:8443/i/article/123"));
+    }
+
+    #[test]
+    fn x_article_url_rejects_non_ascii_digits_and_userinfo() {
+        // Arabic-Indic digits are digits to `\d`, not to an Article id.
+        assert!(!is_x_article_url("https://x.com/i/article/١٢٣"));
+        // A userinfo part hides the real host from a casual reader.
+        assert!(!is_x_article_url("https://evil.test@x.com/i/article/1"));
+    }
+
+    #[test]
+    fn canonical_x_article_url_uses_https_and_the_default_port() {
+        assert_eq!(
+            canonical_x_article_url("http://twitter.com:80/i/article/1?s=2").as_deref(),
+            Some("https://x.com/i/article/1?s=2")
+        );
+        assert_eq!(
+            canonical_x_article_url("https://x.com:443/i/article/1").as_deref(),
+            Some("https://x.com/i/article/1")
+        );
+    }
+
+    #[test]
     fn x_article_url_requires_a_whole_numeric_id() {
         // The id is the whole segment: digits, then the end, `/`, `?` or `#`.
         assert!(!is_x_article_url("https://x.com/i/article/123abc"));

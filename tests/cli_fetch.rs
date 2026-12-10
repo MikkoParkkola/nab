@@ -300,6 +300,112 @@ fn x_article_in_a_batch_fails_that_entry_with_the_remedy() {
     );
 }
 
+/// `-o *.md` is text extraction too, so it fails fast like stdout, before
+/// any request to the site.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_to_a_markdown_file_fails_fast() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("article.md");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+    listener
+        .set_nonblocking(true)
+        .expect("make local listener nonblocking");
+    let proxy = format!(
+        "http://{}",
+        listener.local_addr().expect("listener address")
+    );
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--proxy",
+            &proxy,
+            "-o",
+            file.to_str().expect("utf-8 path"),
+            "https://x.com/i/article/1",
+        ])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--features browser"));
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "a request left before the fail-fast"
+    );
+    assert!(!file.exists(), "no file is written");
+}
+
+/// HEAD asks for headers only, not the Article text: neither the single
+/// fetch nor a batch entry takes the article route.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_head_request_is_not_blocked() {
+    nab()
+        .args([
+            "fetch",
+            "-X",
+            "HEAD",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+            "https://x.com/i/article/1",
+        ])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .stderr(predicate::str::contains("--features browser").not());
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://x.com/i/article/1\n").expect("write batch file");
+    nab()
+        .args([
+            "fetch",
+            "-X",
+            "HEAD",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+            "--format",
+            "compact",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "https://example.invalid/unused",
+        ])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .stdout(predicate::str::contains("--features browser").not());
+}
+
+/// With the `browser` feature a batch still never renders, so an article
+/// entry says to fetch it on its own.
+#[cfg(feature = "browser")]
+#[test]
+fn x_article_in_a_batch_says_to_fetch_it_alone_in_browser_builds() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://x.com/i/article/1\n").expect("write batch file");
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+            "--format",
+            "compact",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "https://example.invalid/unused",
+        ])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .stdout(predicate::str::contains("without --batch"));
+}
+
 #[test]
 fn browser_help_lists_external_cdp_options() {
     nab()
