@@ -714,6 +714,7 @@ impl SiteProvider for ApiRuleProvider {
         // `Ok(None)` → API-level not-found; `Err` → HTTP/parse failure.
         // Both cases trigger fallback or a bail with a clear message.
         let mut refused: Option<u16> = None;
+        let mut primary_error: Option<anyhow::Error> = None;
         let primary_fields: Option<HashMap<String, String>> = match primary_result {
             Ok(opt) => opt,
             Err(e) => {
@@ -722,6 +723,7 @@ impl SiteProvider for ApiRuleProvider {
                     self.config.site.name
                 );
                 refused = refusal_status(&e);
+                primary_error = Some(e);
                 None
             }
         };
@@ -778,6 +780,13 @@ impl SiteProvider for ApiRuleProvider {
             None => {
                 if let Some(status) = refused {
                     return Err(refusal_error(&self.config.site.name, status, cookies));
+                }
+                // A failed request is not an API answer: name the failure.
+                if let Some(e) = primary_error {
+                    bail!(
+                        "primary request failed for rule '{}': {e:#}",
+                        self.config.site.name
+                    );
                 }
                 bail!(
                     "content not found via '{}' (API returned not-found envelope) for rule '{}'",

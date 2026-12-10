@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the remedy, instead of returning the thin page shell: the Article body is
   filled in by the logged-in page after it loads, and only the `browser`
   render can read it.
+- A site rule without a fallback whose request fails (a connection error or
+  an HTTP error other than a refusal) now says the request failed and why,
+  instead of claiming the site answered with a not-found envelope.
 - A site reader driven by a rule (Reddit, Stack Overflow, ...) now fails with
   an error naming the status and the remedy when an HTTP 401, 403 or 429, on
   its main request or on a fallback, keeps it from recovering the requested
