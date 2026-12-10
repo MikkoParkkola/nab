@@ -322,6 +322,80 @@ mod tests {
     }
 
     #[test]
+    fn embedded_rule_patterns_are_anchored_to_scheme_and_host() {
+        for (name, toml) in embedded_rules() {
+            let config = SiteRuleConfig::from_toml(toml).unwrap();
+            for pattern in &config.site.patterns {
+                assert!(
+                    pattern.starts_with("(?i)^https?://"),
+                    "rule '{name}' pattern is not host-anchored: {pattern}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_rules_do_not_match_lookalike_hosts() {
+        let real_urls = [
+            "https://github.com/owner/repo/issues/1",
+            "https://github.com/owner/repo/pull/2",
+            "https://www.reddit.com/r/rust/comments/abc123/t/",
+            "https://old.reddit.com/r/rust/comments/abc123",
+            "https://stackoverflow.com/questions/12345/title",
+            "https://www.youtube.com/watch?v=abc",
+            "https://youtu.be/abc",
+            "https://en.wikipedia.org/wiki/Rust",
+            "https://mastodon.social/@user/123456789",
+            "https://www.instagram.com/p/ABC123/",
+            "https://news.ycombinator.com/item?id=12345",
+            "https://x.com/user/status/123",
+        ];
+        let providers: Vec<_> = embedded_rules()
+            .into_iter()
+            .map(|(_, toml)| parse_and_build(toml).unwrap())
+            .collect();
+        for real in real_urls {
+            assert!(
+                providers.iter().any(|p| p.matches(real)),
+                "no embedded rule matches {real}"
+            );
+            let rest = real.strip_prefix("https://").unwrap();
+            let (host, path) = rest.split_once('/').unwrap();
+            for lookalike in [
+                format!("https://blog.{host}/{path}"),
+                format!("https://not{host}/{path}"),
+                format!("https://{host}.evil.example/{path}"),
+                format!("https://evil.example/{rest}"),
+                format!("https://evil.example/?u={real}"),
+                format!("https://{host}@evil.example/{path}"),
+            ] {
+                for p in &providers {
+                    assert!(
+                        !p.matches(&lookalike),
+                        "rule '{}' matches lookalike {lookalike}",
+                        p.name()
+                    );
+                }
+            }
+        }
+        // A sibling Stack Exchange site would be rewritten to the wrong API.
+        assert!(
+            !providers
+                .iter()
+                .any(|p| p.matches("https://ru.stackoverflow.com/questions/1"))
+        );
+        // Query text cannot stand in for a path segment.
+        for url in [
+            "https://github.com/a?x=/b/issues/1",
+            "https://reddit.com/r/x?y=/comments/1",
+            "https://mastodon.social/@a?b=/1",
+            "https://reddit.com/r/rust/comments/",
+        ] {
+            assert!(!providers.iter().any(|p| p.matches(url)), "{url}");
+        }
+    }
+
+    #[test]
     fn load_site_rules_returns_all_providers_no_user_overrides() {
         // Without any user config files, we get all embedded rules.
         let providers = load_site_rules();

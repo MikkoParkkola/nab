@@ -15,10 +15,10 @@
 
 [site]
 name = "stackoverflow"
-patterns = ["(?i)stackoverflow\\.com/questions/\\d+"]
+patterns = ["(?i)^https?://(?:www\\.)?stackoverflow\\.com/questions/\\d+"]
 
 [rewrite]
-from = "(?i)https?://stackoverflow\\.com/questions/(\\d+).*"
+from = "(?i)https?://(?:www\\.)?stackoverflow\\.com/questions/(\\d+).*"
 to   = "https://api.stackexchange.com/2.3/questions/$1?site=stackoverflow&filter=withbody&order=desc&sort=votes"
 
 [request]
@@ -70,7 +70,7 @@ views   = "view_count"
 # Used when the SE API omits body fields (no app key) or returns an error
 # (rate-limited, 400 from invalid filter, etc.).
 [[fallback]]
-rewrite_from = "(?i)https?://stackoverflow\\.com/questions/(\\d+).*"
+rewrite_from = "(?i)https?://(?:www\\.)?stackoverflow\\.com/questions/(\\d+).*"
 rewrite_to   = "https://stackoverflow.com/questions/$1"
 type         = "html"
 
@@ -80,7 +80,7 @@ ans_body = "#answers .answer .s-prose"
 
 [[fetch_additional]]
 prefix       = "ans"
-rewrite_from = "(?i)https?://stackoverflow\\.com/questions/(\\d+).*"
+rewrite_from = "(?i)https?://(?:www\\.)?stackoverflow\\.com/questions/(\\d+).*"
 rewrite_to   = "https://api.stackexchange.com/2.3/questions/$1/answers?site=stackoverflow&filter=withbody&order=desc&sort=votes&pagesize=3"
 accept       = "application/json"
 

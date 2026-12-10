@@ -163,7 +163,10 @@ impl StreamProvider for DrProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        url.contains("dr.dk/drtv") || url.contains("dr.dk/tv")
+        crate::util::http_url_on_host(url, &["dr.dk", "www.dr.dk"]).is_some_and(|u| {
+            let path = u.path();
+            path.starts_with("/drtv") || path.starts_with("/tv")
+        })
     }
 
     async fn get_stream_info(&self, id: &str) -> Result<StreamInfo> {
@@ -357,5 +360,7 @@ mod tests {
         assert!(provider.matches("https://www.dr.dk/drtv/episode/test_123"));
         assert!(provider.matches("https://dr.dk/tv/live"));
         assert!(!provider.matches("https://example.com"));
+        assert!(!provider.matches("https://evil.example/dr.dk/drtv/episode/x_1"));
+        assert!(!provider.matches("https://handr.dk/tv/live"));
     }
 }

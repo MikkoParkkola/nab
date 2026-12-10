@@ -32,15 +32,28 @@ impl LinkedInUrlKind {
     }
 }
 
+/// `linkedin.com`, `www.linkedin.com`, or a two-letter country host such as
+/// `fi.linkedin.com` (`LinkedIn`'s public-profile hosts). Decided on the parsed
+/// host, never on a substring of the URL.
+fn is_linkedin_host(host: &str) -> bool {
+    host == "linkedin.com"
+        || host == "www.linkedin.com"
+        || host
+            .strip_suffix(".linkedin.com")
+            .is_some_and(|cc| cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
 /// Classify a `LinkedIn` URL into its content type.
 #[must_use]
 pub fn classify_linkedin_url(url: &str) -> Option<LinkedInUrlKind> {
-    let lower = url.to_lowercase();
-    let path = lower.split('?').next().unwrap_or(&lower);
-
-    if !path.contains("linkedin.com/") {
+    let parsed = ::url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.host_str().is_some_and(is_linkedin_host)
+    {
         return None;
     }
+    let lower = parsed.path().to_lowercase();
+    let path = lower.as_str();
 
     // Order matters: more specific patterns first
     if path.contains("/recent-activity/") {

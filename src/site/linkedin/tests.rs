@@ -88,6 +88,26 @@ fn rejects_non_linkedin_urls() {
 }
 
 #[test]
+fn rejects_other_hosts_that_contain_linkedin_com() {
+    // These would get LinkedIn routing (and the authenticated cookie path).
+    for url in [
+        "https://evil.example/linkedin.com/posts/user_title-123",
+        "https://evil.example/?u=https://www.linkedin.com/in/someuser",
+        "https://linkedin.com.evil.example/in/someuser",
+        "https://notlinkedin.com/in/someuser",
+        "https://www.linkedin.com@evil.example/in/someuser",
+        "https://evil.linkedin.com.example/in/someuser",
+    ] {
+        assert_eq!(classify_linkedin_url(url), None, "{url}");
+    }
+    // Country subdomains are LinkedIn's own public profile hosts.
+    assert_eq!(
+        classify_linkedin_url("https://fi.linkedin.com/in/someuser"),
+        Some(LinkedInUrlKind::Profile)
+    );
+}
+
+#[test]
 fn rejects_bare_linkedin() {
     assert_eq!(classify_linkedin_url("https://www.linkedin.com/"), None);
     // /in/ without a username segment
