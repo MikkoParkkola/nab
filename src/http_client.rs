@@ -411,6 +411,28 @@ impl AcceleratedClient {
         self.profile.read().await.clone()
     }
 
+    /// A client that negotiates the HTTP version with the server (ALPN), for
+    /// sites that misbehave under HTTP/2 prior knowledge.
+    ///
+    /// A client built from the caller's own parts (`--proxy`, `--tor`,
+    /// [`Self::from_client`]) is returned as is: it carries the caller's
+    /// routing, which a fresh client would drop. Otherwise a fresh
+    /// negotiating client is built; like every nab client it honours the
+    /// `HTTP(S)_PROXY` / `ALL_PROXY` environment.
+    pub(crate) fn negotiating_client(&self) -> Result<std::borrow::Cow<'_, Client>> {
+        if self.safe_client_config.is_none() {
+            return Ok(std::borrow::Cow::Borrowed(&self.client));
+        }
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .gzip(true)
+            .brotli(true)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()?;
+        Ok(std::borrow::Cow::Owned(client))
+    }
+
     /// Rotate to a new random browser profile.
     ///
     /// Reqwest bakes default headers into the client at construction time, so this

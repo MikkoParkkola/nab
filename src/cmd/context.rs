@@ -146,7 +146,7 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
         .is_some_and(nab::site::rules::config::RuleEngine::is_browser);
     if !force_browser_engine {
         let site_router = SiteRouter::new();
-        if let Some(content) = site_router.try_extract(url, &client, cookie_opt).await {
+        if let Some(content) = site_router.try_extract(url, &client, cookie_opt).await? {
             let title = content
                 .metadata
                 .title

@@ -185,12 +185,8 @@ fn deduplicate(links: Vec<(String, String)>) -> Vec<(String, String)> {
 /// Returns an empty string when the URL has no recognisable registered domain
 /// (e.g., bare IP addresses), causing same-site filtering to exclude the link.
 fn registered_domain(url: &Url) -> String {
-    let host = url.host_str().unwrap_or("");
-    // `addr::parse_domain_name` returns a `DomainName` that exposes
-    // `root()` — the eTLD+1.  For IP addresses `parse_domain_name` fails.
-    addr::parse_domain_name(host)
-        .ok()
-        .and_then(|d| d.root().map(str::to_owned))
+    url.host_str()
+        .and_then(crate::util::registered_domain)
         .unwrap_or_default()
 }
 

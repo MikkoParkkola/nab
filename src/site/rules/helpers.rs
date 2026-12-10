@@ -12,7 +12,6 @@ use regex::Regex;
 
 use super::config::{ConcurrentFetchConfig, JsonConfig};
 use super::json_path;
-use crate::http_client::AcceleratedClient;
 use crate::site::Engagement;
 
 /// Parse a JSON response body.
@@ -30,94 +29,43 @@ pub(super) fn json_path_is_non_null(json: &serde_json::Value, path: &str) -> boo
     json_path::is_non_null(json, path)
 }
 
-/// Fetch a URL and extract JSON fields according to `json_config`.
-///
-/// Used for additional fetches.  Returns an empty map (rather than an error)
-/// when no fields match — the caller decides whether that warrants a warning.
-pub(super) async fn fetch_and_extract_json(
-    client: &AcceleratedClient,
-    url: &str,
-    accept: Option<&str>,
+/// Extract the fields `json_config` names from `json`; array paths (`[]`)
+/// are comma-joined, and paths that match nothing are left out.
+pub(super) fn extract_json_config_fields(
+    json: &serde_json::Value,
     json_config: &JsonConfig,
-    cookies: Option<&str>,
-) -> Result<HashMap<String, String>> {
-    let mut request = client.inner().get(url);
-    if let Some(accept_val) = accept {
-        request = request.header(reqwest::header::ACCEPT, accept_val);
-    }
-    if let Some(cookie_val) = cookies {
-        request = request.header(reqwest::header::COOKIE, cookie_val);
-    }
-
-    let body = request
-        .send()
-        .await
-        .with_context(|| format!("additional fetch request failed for '{url}'"))?
-        .error_for_status()
-        .with_context(|| format!("HTTP error for additional fetch '{url}'"))?
-        .text()
-        .await
-        .with_context(|| format!("failed to read additional fetch body from '{url}'"))?;
-
-    let json: serde_json::Value = serde_json::from_str(&body)
-        .with_context(|| format!("failed to parse JSON from additional fetch '{url}'"))?;
-
-    let fields = json_config
+) -> HashMap<String, String> {
+    json_config
         .0
         .iter()
         .filter_map(|(name, path)| {
             let value = if path.contains("[]") {
-                let arr = json_path::extract_array(&json, path);
+                let arr = json_path::extract_array(json, path);
                 if arr.is_empty() {
                     return None;
                 }
                 arr.join(", ")
             } else {
-                json_path::extract(&json, path)?
+                json_path::extract(json, path)?
             };
             Some((name.clone(), value))
         })
-        .collect();
-
-    Ok(fields)
+        .collect()
 }
 
-/// Fetch a list endpoint and expand items into numbered fields.
+/// Expand the items of a list response into numbered fields.
 ///
-/// Walks `items_path` in the JSON response to find an array, then extracts
-/// fields from each element using `cf.json`.  Fields are named
+/// Walks `items_path` in `json` to find an array, then extracts fields from
+/// each element using `cf.json`.  Fields are named
 /// `{prefix}_{idx}_{field}` (e.g., `story_0_title`).
 ///
 /// Respects `cf.item_limit()` to cap expansion.
-pub(super) async fn fetch_and_expand_items(
-    client: &AcceleratedClient,
-    url: &str,
+pub(super) fn expand_items(
+    json: &serde_json::Value,
     cf: &ConcurrentFetchConfig,
-    cookies: Option<&str>,
 ) -> Result<HashMap<String, String>> {
-    let mut request = client.inner().get(url);
-    if let Some(accept_val) = &cf.accept {
-        request = request.header(reqwest::header::ACCEPT, accept_val.as_str());
-    }
-    if let Some(cookie_val) = cookies {
-        request = request.header(reqwest::header::COOKIE, cookie_val);
-    }
-
-    let body = request
-        .send()
-        .await
-        .with_context(|| format!("concurrent fetch failed for '{url}'"))?
-        .error_for_status()
-        .with_context(|| format!("HTTP error for concurrent fetch '{url}'"))?
-        .text()
-        .await
-        .with_context(|| format!("failed to read concurrent fetch body from '{url}'"))?;
-
-    let json: serde_json::Value = serde_json::from_str(&body)
-        .with_context(|| format!("failed to parse JSON from concurrent fetch '{url}'"))?;
-
     // Navigate to the items array.
-    let items_array = extract_items_array(&json, &cf.items_path)?;
+    let items_array = extract_items_array(json, &cf.items_path)?;
 
     let limit = cf.item_limit();
     let mut fields = HashMap::new();

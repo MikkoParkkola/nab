@@ -7,8 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (library):** `SiteRouter::try_extract` and
+  `try_extract_with_html` return `Result<Option<SiteContent>>`. The error is
+  the new `site::ReaderRefused` (HTTP 401, 403 or 429), so `nab fetch`,
+  `nab context` and the MCP `fetch` tool report a refused site reader instead
+  of falling back to a page that says the content was not found. Other reader
+  failures still return `Ok(None)` and fall back as before.
+
 ### Fixed
 
+- A site reader driven by a rule (Reddit, Stack Overflow, ...) now fails with
+  an error naming the status and the remedy when an HTTP 401, 403 or 429, on
+  its main request or on a fallback, keeps it from recovering the requested
+  content, instead of "content not found" or a page with only the metadata
+  the main request returned. A refusal that loses nothing (another request
+  supplied the same fields) is not reported. A 401 or 403 without cookies
+  suggests logging in in your browser and retrying with `--cookies`; with
+  cookies sent, it says access was denied even with them (they may be
+  stale); a 429 says the site is rate limiting and to try again later.
+  Reddit's rule logs when it
+  sends browser cookies, and identifies itself as `nab` instead of a
+  hard-coded version.
+- A rule's HTML and JSON fallbacks now use the same HTTP client as its main
+  request, and send the rule's User-Agent. The Reddit rule's fallback page
+  (old.reddit.com) was fetched by the default client instead of the standard
+  one the rule asks for, and without the rule's User-Agent. Other custom
+  headers of a rule go only to its main request's origin, never to a
+  fallback on another site.
 - `nab login --cookies` and the MCP `login` tool no longer drop cookies the
   site sets during the login (such as a CSRF cookie) when cookies were
   supplied up front: supplied cookies now join the client's cookie store
@@ -35,8 +62,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   challenge. Once a 307/308 redirect of the password submission reached
   HTTPS, the OTP is never sent over HTTP.
 
+### Removed
+
+- `nab::site::reddit::RedditProvider`, a library-only Reddit reader that the
+  router never used: Reddit threads are read by the built-in `reddit` rule,
+  which already sends browser cookies. Library users should call the rule
+  through `nab::site::rules::load_site_rules()`.
+- The unused `scrypt` dependency (and the crates only it pulled in).
+
 ### Security
 
+<<<<<<< HEAD
+- Site rules that ask for the standard HTTP client (`request.client =
+  "standard"`, used by the Reddit rule) ignored `--proxy` and `--tor`: their
+  requests went out directly, revealing the user's address to the site. They
+  now go through the proxy or Tor the user chose. A proxy set in the
+  environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) was and is honoured.
+- Browser cookies read for a page are sent only to the same site (the same
+  registered domain, e.g. `www.reddit.com` and `old.reddit.com`). A site
+  rule's fallback or additional request to another site used to receive
+  them too.
+=======
 - Named sessions saved by older nab versions are discarded once on load; log in again.
 - Cookies supplied up front (`nab login --cookies`, and cookies seeded into
   MCP sessions used by `fetch`, `submit` and `login`) are stored for the
@@ -44,6 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Secure` when that URL is HTTPS, so they are never sent over plain HTTP.
   They apply to every path of that host, not only the path they were
   supplied for.
+>>>>>>> origin/main
 - Browser rendering through a CDP endpoint (`--cdp-url` / `NAB_BROWSER_CDP_WS`)
   now applies the SSRF policy the HTTP path uses, including
   `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`. A denied target is refused
