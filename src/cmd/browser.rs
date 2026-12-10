@@ -1000,6 +1000,8 @@ mod tests {
         after_navigate: Vec<Value>,
         /// Methods answered with a CDP error.
         reject: Vec<&'static str>,
+        /// Commands carrying any of these params are answered with an error.
+        reject_params: Vec<&'static str>,
         /// On `Page.navigate`, occupy the runtime's blocking pool for this long.
         stall: Option<Duration>,
     }
@@ -1029,7 +1031,9 @@ mod tests {
         let binary_headers = params.get("binaryResponseHeaders");
         let sets_headers = headers.is_some() || binary_headers.is_some();
         let code_missing = params.get("responseCode").is_none();
+        let unknown_param = peer.reject_params.iter().any(|key| params.get(*key).is_some());
         peer.reject.contains(&method)
+            || unknown_param
             || (method == "Fetch.continueResponse" && sets_headers && code_missing)
             || (method == "Fetch.continueRequest" && at_response_stage && overridden)
     }
@@ -1339,6 +1343,21 @@ mod tests {
             patterns.contains("ws://") && patterns.contains("wss://"),
             "GUARD-RED-b missing ws/wss patterns: {patterns}"
         );
+    }
+
+    #[tokio::test]
+    async fn websocket_block_falls_back_to_urls_when_patterns_rejected() {
+        let script = Peer {
+            reject_params: vec!["urlPatterns"],
+            ..Peer::default()
+        };
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", script).await;
+        assert_eq!(outcome, Ok(()));
+        let legacy = sent
+            .iter()
+            .find(|c| c["method"] == "Network.setBlockedURLs" && c["params"].get("urls").is_some())
+            .expect("no urls fallback after urlPatterns was rejected");
+        assert_eq!(legacy["params"]["urls"], json!(["ws://*", "wss://*"]));
     }
 
     #[tokio::test]
