@@ -274,6 +274,17 @@ fn resolve_url(src: &str, base: Option<&url::Url>) -> Option<String> {
 
 // ─── Markdown annotation ──────────────────────────────────────────────────────
 
+/// `true` when `markdown` has at least one image reference that
+/// [`FetchOcrEnricher::annotate_markdown`] could annotate: `![alt](url)` with a
+/// non-empty URL. Without one, OCR text could never reach the output. A stray
+/// `![` or a reference-style `![alt][id]` does not count.
+#[must_use]
+pub fn markdown_has_image_reference(markdown: &str) -> bool {
+    let chars: Vec<char> = markdown.chars().collect();
+    (0..chars.len().saturating_sub(1))
+        .any(|i| chars[i] == '!' && chars[i + 1] == '[' && parse_markdown_image(&chars, i).is_some())
+}
+
 /// Insert `[Image: <text>]` annotations into `markdown` for every image
 /// whose URL appears in `ocr_results`.
 ///
@@ -434,6 +445,18 @@ mod tests {
         let capped: Vec<_> = candidates.into_iter().take(3).collect();
         // THEN exactly 3 candidates
         assert_eq!(capped.len(), 3);
+    }
+
+    // ── markdown_has_image_reference ─────────────────────────────────────────
+
+    #[test]
+    fn markdown_has_image_reference_needs_an_annotatable_span() {
+        assert!(markdown_has_image_reference("a\n\n![](https://e.com/a.png)\n"));
+        assert!(markdown_has_image_reference("![alt](a.png \"title\")"));
+        assert!(!markdown_has_image_reference("No images, just a stray ![ here"));
+        assert!(!markdown_has_image_reference("![alt][ref]\n\n[ref]: /a.png"));
+        assert!(!markdown_has_image_reference("![alt]()"));
+        assert!(!markdown_has_image_reference(""));
     }
 
     // ── annotate_markdown ────────────────────────────────────────────────────

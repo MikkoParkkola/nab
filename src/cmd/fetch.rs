@@ -10,7 +10,7 @@ use serde_json::json;
 use nab::content::budget::{max_tokens_with_output_headroom, truncate_to_budget};
 use nab::content::diff::ContentSnapshot;
 use nab::content::diff_format::format_diff_terminal;
-use nab::content::ocr::fetch_integration::FetchOcrEnricher;
+use nab::content::ocr::fetch_integration::{FetchOcrEnricher, markdown_has_image_reference};
 use nab::content::response_classifier::{
     ResponseAnalysis, ResponseClass, ThinContentDiagnostic, classify_response,
     classify_thin_content,
@@ -1518,34 +1518,42 @@ fn thin_content_message(diagnostic: ThinContentDiagnostic) -> String {
 
 // ─── OCR enrichment ───────────────────────────────────────────────────────────
 
-/// `true` when `markdown` has an image reference `![alt](url)`. OCR text is only
-/// ever written after such a reference, so without one the OCR stage cannot
-/// change the output and is not worth its latency.
-fn markdown_keeps_image_references(markdown: &str) -> bool {
-    markdown.contains("![")
-}
-
 /// Run OCR on images in `html` and annotate `markdown` with recognized text.
 ///
-/// Returns the original markdown unchanged when the OCR engine is unavailable
-/// or when no thin-alt images are found.  Per-image errors are silently skipped.
+/// Returns the original markdown unchanged when the markdown has no image
+/// reference that could carry the text (the OCR engine is not even created),
+/// when the OCR engine is unavailable, or when no thin-alt images are found.
+/// Per-image errors are silently skipped.
 async fn enrich_with_ocr(
     markdown: &str,
     html: &str,
     url: &str,
     client: &AcceleratedClient,
 ) -> String {
-    if !markdown_keeps_image_references(markdown) {
+    enrich_with_ocr_using(markdown, html, url, client.inner(), FetchOcrEnricher::new).await
+}
+
+/// [`enrich_with_ocr`] with the enricher's construction injected, so a test can
+/// observe whether the OCR engine was set up at all.
+async fn enrich_with_ocr_using(
+    markdown: &str,
+    html: &str,
+    url: &str,
+    http: &reqwest::Client,
+    make_enricher: impl FnOnce() -> anyhow::Result<FetchOcrEnricher>,
+) -> String {
+    // OCR text is only written after a markdown image reference, so without one
+    // the stage cannot change the output and is not worth its latency.
+    if !markdown_has_image_reference(markdown) {
         return markdown.to_string();
     }
 
-    let enricher = match FetchOcrEnricher::new() {
+    let enricher = match make_enricher() {
         Ok(e) if e.is_available() => e,
         _ => return markdown.to_string(),
     };
 
-    let http = client.inner().clone();
-    let ocr_map = enricher.enrich_images(html, url, &http).await;
+    let ocr_map = enricher.enrich_images(html, url, http).await;
     if ocr_map.is_empty() {
         return markdown.to_string();
     }
@@ -1765,24 +1773,50 @@ pub(super) use super::non_empty;
 mod tests {
     use super::{
         TOR_PROXY_URL, build_client, build_fetch_diagnostics, emptied_sections_diagnostic,
-        markdown_keeps_image_references,
+        enrich_with_ocr_using,
     };
 
-    #[test]
-    fn ocr_is_skipped_when_the_converted_page_keeps_no_image_references() {
+    /// Runs `enrich_with_ocr_using` and returns the output with the number of
+    /// times the OCR enricher was constructed (the engine is built with it).
+    async fn run_ocr_stage(markdown: &str, html: &str) -> (String, usize) {
+        let created = std::cell::Cell::new(0_usize);
+        let http = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
+            .no_proxy()
+            .build()
+            .expect("client");
+        let out = enrich_with_ocr_using(markdown, html, "https://example.com/", &http, || {
+            created.set(created.get() + 1);
+            Err(anyhow::anyhow!("no OCR engine in this test"))
+        })
+        .await;
+        (out, created.get())
+    }
+
+    #[tokio::test]
+    async fn ocr_engine_is_never_created_for_a_page_that_keeps_no_image_references() {
         // The daniel.haxx.se page: its images are in the HTML, but the converted
         // markdown has no `![..](..)`, so OCR text could never reach the output.
         let html = include_str!("../../tests/fixtures/ocr_stall_daniel_haxx_se.html");
         let markdown =
             nab::content::html::html_to_markdown_with_url(html, Some("https://daniel.haxx.se/"));
-        assert!(!markdown_keeps_image_references(&markdown), "{markdown}");
+        let (out, created) = run_ocr_stage(&markdown, html).await;
+        assert_eq!(created, 0, "the OCR engine was set up for no reason");
+        assert_eq!(out, markdown);
     }
 
-    #[test]
-    fn ocr_still_runs_when_markdown_references_an_image() {
-        assert!(markdown_keeps_image_references(
-            "# Title\n\n![](https://example.com/chart.png)\n"
-        ));
+    #[tokio::test]
+    async fn ocr_engine_is_not_created_for_a_stray_or_reference_style_image_marker() {
+        for markdown in ["Wow! [not an image] and a stray ![ here", "![alt][ref]\n\n[ref]: /a.png"] {
+            let (_, created) = run_ocr_stage(markdown, "<img src=\"/a.png\" alt=\"\">").await;
+            assert_eq!(created, 0, "annotated nothing, so no OCR: {markdown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ocr_stage_still_starts_when_markdown_references_an_image() {
+        let markdown = "# Title\n\n![](https://example.com/chart.png)\n";
+        let (_, created) = run_ocr_stage(markdown, "<img src=\"/chart.png\" alt=\"\">").await;
+        assert_eq!(created, 1);
     }
 
     #[test]
