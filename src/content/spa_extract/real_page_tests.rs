@@ -54,6 +54,20 @@ const STORE_PAGE_GZ: &[u8] =
 
 const STORE_URL: &str = "https://example.test/collections/real-store";
 
+/// Markdown with link targets removed (`[text](target)` becomes `[text`), so the
+/// letters of a URL do not sit between the words being compared.
+fn strip_link_targets(markdown: &str) -> String {
+    let mut out = String::new();
+    let mut rest = markdown;
+    while let Some(open) = rest.find("](") {
+        out.push_str(&rest[..open + 1]);
+        let target = &rest[open + 2..];
+        rest = target.find(')').map_or("", |close| &target[close + 1..]);
+    }
+    out.push_str(rest);
+    out
+}
+
 fn store_page() -> String {
     use std::io::Read;
     let mut html = String::new();
@@ -71,7 +85,7 @@ fn reference_titles(html: &str) -> Vec<String> {
     document
         .select(&selector)
         .map(|t| {
-            let text = t.text().collect::<String>();
+            let text = visible_text(t);
             squash(
                 &text
                     .split_whitespace()
@@ -90,7 +104,10 @@ fn real_store_page_returns_the_server_rendered_cards_not_the_app_store() {
     let reference = reference_titles(&html);
     assert!(reference.len() >= 20, "fixture lost its story cards");
 
-    let output = squash(&html_to_markdown_with_url(&html, Some(STORE_URL)));
+    let output = squash(&strip_link_targets(&html_to_markdown_with_url(
+        &html,
+        Some(STORE_URL),
+    )));
     let found = |title: &String| output.contains(title.as_str());
     let found_count = reference.iter().filter(|t| found(t)).count();
     assert!(
@@ -123,6 +140,24 @@ fn real_store_page_returns_the_server_rendered_cards_not_the_app_store() {
     );
 }
 
+/// Text of an element without what the page does not show: style, script,
+/// noscript and template content (emotion keeps `<style>` inside cards).
+fn visible_text(element: scraper::ElementRef<'_>) -> String {
+    const HIDDEN: [&str; 4] = ["style", "script", "noscript", "template"];
+    element
+        .descendants()
+        .filter_map(|node| node.value().as_text().map(|text| (node, text)))
+        .filter(|(node, _)| {
+            !node.ancestors().any(|a| {
+                a.value()
+                    .as_element()
+                    .is_some_and(|e| HIDDEN.contains(&e.name()))
+            })
+        })
+        .map(|(_, text)| text.to_string())
+        .collect()
+}
+
 /// Story summaries rendered by the server, as squashed text of their first words.
 fn reference_summaries(html: &str) -> Vec<String> {
     const SPAN: usize = 8;
@@ -131,7 +166,7 @@ fn reference_summaries(html: &str) -> Vec<String> {
     document
         .select(&selector)
         .map(|t| {
-            let text = t.text().collect::<String>();
+            let text = visible_text(t);
             squash(
                 &text
                     .split_whitespace()
