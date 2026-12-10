@@ -571,7 +571,10 @@ mod tests {
         let msg = error_reaching_caller(&router, "https://refused.invalid/post")
             .await
             .unwrap_or_default();
-        assert!(msg.contains("HTTP 403"), "refusal did not reach the caller: {msg:?}");
+        assert!(
+            msg.contains("HTTP 403"),
+            "refusal did not reach the caller: {msg:?}"
+        );
     }
 
     #[test]
