@@ -804,9 +804,8 @@ fn check_every_answer(
         return Err(NabError::SsrfBlocked(format!("{name} has no addresses")));
     }
     for answer in answers {
-        validate_ip_with_policy(answer.ip(), policy).map_err(|e| {
-            NabError::SsrfBlocked(format!("{name} has a denied DNS answer: {e}"))
-        })?;
+        validate_ip_with_policy(answer.ip(), policy)
+            .map_err(|e| NabError::SsrfBlocked(format!("{name} has a denied DNS answer: {e}")))?;
     }
     Ok(())
 }

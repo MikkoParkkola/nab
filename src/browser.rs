@@ -429,8 +429,8 @@ fn browser_request_check(
     url: &str,
     policy: &crate::ssrf::SsrfPolicy,
 ) -> std::result::Result<(), crate::error::NabError> {
-    let parsed = url::Url::parse(url)
-        .map_err(|err| crate::error::NabError::InvalidUrl(err.to_string()))?;
+    let parsed =
+        url::Url::parse(url).map_err(|err| crate::error::NabError::InvalidUrl(err.to_string()))?;
     crate::ssrf::validate_browser_request(&parsed, policy)
 }
 

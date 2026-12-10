@@ -458,7 +458,8 @@ impl CdpClient {
     async fn send_only(&mut self, method: &str, params: Value, session_id: &str) -> Result<()> {
         let id = self.next_id;
         self.next_id += 1;
-        let frame = json!({ "id": id, "method": method, "params": params, "sessionId": session_id });
+        let frame =
+            json!({ "id": id, "method": method, "params": params, "sessionId": session_id });
         self.stream
             .send(Message::Text(frame.to_string().into()))
             .await
@@ -488,7 +489,8 @@ impl CdpClient {
         // The render reads only the top document; a subframe could run as a
         // child target this guard never sees.
         if document && !top && status.is_none() {
-            self.send_only("Fetch.failRequest", refuse, &session).await?;
+            self.send_only("Fetch.failRequest", refuse, &session)
+                .await?;
             return Ok(true);
         }
         let target = match status {
@@ -504,7 +506,8 @@ impl CdpClient {
             if top {
                 resume["responseHeaders"] = sandboxed_headers(params);
             }
-            self.send_only("Fetch.continueResponse", resume, &session).await?;
+            self.send_only("Fetch.continueResponse", resume, &session)
+                .await?;
             return Ok(true);
         };
         match check_browser_url(target.clone(), policy).await {
@@ -514,7 +517,8 @@ impl CdpClient {
                     .await?;
             }
             Err(refusal) => {
-                self.send_only("Fetch.failRequest", refuse, &session).await?;
+                self.send_only("Fetch.failRequest", refuse, &session)
+                    .await?;
                 if top {
                     return Err(anyhow::Error::new(refusal)
                         .context(format!("browser navigation refused for {target}")));
@@ -642,7 +646,11 @@ fn header_value<'a>(params: &'a Value, name: &str) -> Option<&'a str> {
     params["responseHeaders"]
         .as_array()?
         .iter()
-        .find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        .find(|h| {
+            h["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
         .and_then(|h| h["value"].as_str())
 }
 
@@ -849,7 +857,11 @@ mod tests {
                     outgoing.push(mock_cdp_event("Page.loadEventFired", &json!({})));
                 }
                 for value in outgoing {
-                    if ws.send(Message::Text(value.to_string().into())).await.is_err() {
+                    if ws
+                        .send(Message::Text(value.to_string().into()))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -935,8 +947,20 @@ mod tests {
     #[tokio::test]
     async fn render_guard_red_subrequests_checked_render_ok() {
         let events = vec![
-            paused_request("img-private", "http://10.0.0.5/pixel.png", "Image", None, None),
-            paused_request("img-public", "http://1.1.1.1/pixel.png", "Image", None, None),
+            paused_request(
+                "img-private",
+                "http://10.0.0.5/pixel.png",
+                "Image",
+                None,
+                None,
+            ),
+            paused_request(
+                "img-public",
+                "http://1.1.1.1/pixel.png",
+                "Image",
+                None,
+                None,
+            ),
         ];
         let (outcome, sent) = guarded_render("http://1.1.1.1/page", events).await;
         assert_eq!(
