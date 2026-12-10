@@ -318,6 +318,7 @@ impl FetchTool {
             nab::site::SiteRouter::new()
                 .try_extract(&self.url, client, cookie_opt)
                 .await
+                .map_err(|e| CallToolError::from_message(e.to_string()))?
         };
 
         // Determine markdown, status, content_type, and elapsed_ms from either

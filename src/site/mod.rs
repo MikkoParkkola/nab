@@ -14,7 +14,7 @@
 //! Provider loading order (first match wins):
 //! 1. **Rule-based providers** from `~/.config/nab/sites/*.toml` (user overrides)
 //! 2. **Rule-based providers** from embedded defaults (twitter, youtube, wikipedia, etc.)
-//! 3. **Hardcoded Rust providers** for platforms NOT covered by a rule (hackernews, github, google, lesswrong, linkedin, reddit)
+//! 3. **Hardcoded Rust providers** for platforms NOT covered by a rule (hackernews, github, google, lesswrong, linkedin, substack)
 //! 4. **CSS extractor plugins** from `~/.config/nab/plugins.toml`
 //!
 //! # Example
@@ -27,7 +27,7 @@
 //! let client = AcceleratedClient::new()?;
 //! let router = SiteRouter::new();
 //!
-//! if let Some(content) = router.try_extract("https://x.com/user/status/123", &client, None).await {
+//! if let Some(content) = router.try_extract("https://x.com/user/status/123", &client, None).await? {
 //!     println!("{}", content.markdown);
 //! }
 //! # Ok(())
@@ -40,7 +40,6 @@ pub mod google;
 pub mod hackernews;
 pub mod lesswrong;
 pub mod linkedin;
-pub mod reddit;
 pub mod rules;
 pub mod substack;
 pub mod wasm_manifest;
@@ -75,7 +74,7 @@ pub struct SiteMetadata {
 
 /// Format large numbers with K/M suffixes for compact display.
 ///
-/// Shared by hardcoded providers (hackernews, reddit) and the TOML template
+/// Shared by hardcoded providers (hackernews) and the TOML template
 /// engine via its string-based `format_number` wrapper.
 ///
 /// ```
@@ -104,6 +103,63 @@ pub struct SiteContent {
     /// Structured metadata about the content.
     pub metadata: SiteMetadata,
 }
+
+/// A site reader's fetch was refused: HTTP 401, 403 or 429.
+///
+/// [`SiteRouter::try_extract`] returns this as its error so the caller can
+/// tell the user why, instead of falling back to a page that only says the
+/// content was not found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderRefused {
+    reader: String,
+    status: u16,
+    cookies_sent: bool,
+}
+
+impl ReaderRefused {
+    /// Name of the reader that was refused (e.g. `reddit`).
+    #[must_use]
+    pub fn reader(&self) -> &str {
+        &self.reader
+    }
+
+    /// HTTP status of the refusal: 401, 403 or 429.
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+}
+
+impl std::fmt::Display for ReaderRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            reader,
+            status,
+            cookies_sent,
+        } = self;
+        write!(f, "'{reader}' answered HTTP {status}: ")?;
+        if *status == 429 {
+            // Rate limiting says nothing about the cookies, and logging in
+            // does not lift it.
+            return f.write_str("the site is rate limiting this client; try again later.");
+        }
+        write!(f, "access denied (HTTP {status})")?;
+        // Cookies are a remedy only when none were sent.
+        if *cookies_sent {
+            f.write_str(
+                " even with the cookies sent; they may be stale. \
+                 Log in again in your browser, or try again later.",
+            )
+        } else {
+            f.write_str(
+                ". If the page needs a login, log in in your browser and retry \
+                 with --cookies <browser>, or try again later.",
+            )
+        }
+    }
+}
+
+impl std::error::Error for ReaderRefused {}
 
 /// Provider for extracting content from a specific platform.
 #[async_trait]
@@ -138,7 +194,8 @@ pub trait SiteProvider: Send + Sync {
 /// providers loaded from `~/.config/nab/plugins.toml` are appended after the
 /// built-ins.  First match wins.
 ///
-/// Returns `None` if no provider matches or extraction fails.
+/// Returns `Ok(None)` if no provider matches or extraction fails, and
+/// [`ReaderRefused`] if the site refused the matching provider.
 pub struct SiteRouter {
     providers: Vec<Box<dyn SiteProvider>>,
 }
@@ -203,45 +260,56 @@ impl SiteRouter {
 
     /// Try to extract content using a specialized provider.
     ///
-    /// Returns `None` if no provider matches or extraction fails (logged as warning).
+    /// - `Ok(Some(content))`: a reader matched and read the page.
+    /// - `Ok(None)`: no reader matched, or the matching reader failed for a
+    ///   reason other than a refusal (logged as a warning); fetch the page
+    ///   the generic way.
+    ///
+    /// # Errors
+    ///
+    /// [`ReaderRefused`] when the site refused the matching reader (HTTP 401,
+    /// 403 or 429).
     pub async fn try_extract(
         &self,
         url: &str,
         client: &AcceleratedClient,
         cookies: Option<&str>,
-    ) -> Option<SiteContent> {
+    ) -> Result<Option<SiteContent>> {
         self.try_extract_with_html(url, client, cookies, None).await
     }
 
     /// Like [`try_extract`] but accepts pre-fetched HTML bytes for providers that can use them.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_extract`].
     pub async fn try_extract_with_html(
         &self,
         url: &str,
         client: &AcceleratedClient,
         cookies: Option<&str>,
         prefetched_html: Option<&[u8]>,
-    ) -> Option<SiteContent> {
-        for provider in &self.providers {
-            if provider.matches(url) {
-                tracing::debug!("Matched site provider: {}", provider.name());
-                match provider
-                    .extract(url, client, cookies, prefetched_html)
-                    .await
-                {
-                    Ok(content) => return Some(content),
-                    Err(e) => {
-                        tracing::warn!(
-                            "Site provider {} failed for {}: {}",
-                            provider.name(),
-                            url,
-                            e
-                        );
-                        return None;
-                    }
-                }
+    ) -> Result<Option<SiteContent>> {
+        let Some(provider) = self.providers.iter().find(|p| p.matches(url)) else {
+            return Ok(None);
+        };
+        tracing::debug!("Matched site provider: {}", provider.name());
+        match provider
+            .extract(url, client, cookies, prefetched_html)
+            .await
+        {
+            Ok(content) => Ok(Some(content)),
+            Err(e) if e.downcast_ref::<ReaderRefused>().is_some() => Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    "Site provider {} failed for {}: {}",
+                    provider.name(),
+                    url,
+                    e
+                );
+                Ok(None)
             }
         }
-        None
     }
 }
 
@@ -472,6 +540,88 @@ mod tests {
         // Extra provider should match
         let last = router.providers.last().unwrap();
         assert!(last.matches("https://myextra.com/article/1"));
+    }
+
+    /// A reader that matches one host and is always refused.
+    struct RefusedReader;
+
+    #[async_trait]
+    impl SiteProvider for RefusedReader {
+        fn name(&self) -> &'static str {
+            "refused-reader"
+        }
+        fn matches(&self, url: &str) -> bool {
+            url.starts_with("https://refused.invalid/")
+        }
+        async fn extract(
+            &self,
+            _url: &str,
+            _client: &AcceleratedClient,
+            _cookies: Option<&str>,
+            _prefetched_html: Option<&[u8]>,
+        ) -> Result<SiteContent> {
+            Err(anyhow::Error::new(ReaderRefused {
+                reader: "refused-reader".to_string(),
+                status: 403,
+                cookies_sent: false,
+            }))
+        }
+    }
+
+    /// The error message a caller of the router gets for `url`, if any.
+    async fn error_reaching_caller(router: &SiteRouter, url: &str) -> Option<String> {
+        let client = AcceleratedClient::new().unwrap();
+        router
+            .try_extract(url, &client, None)
+            .await
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    async fn router_hands_a_reader_refusal_to_its_caller() {
+        let router = SiteRouter::with_extra_providers(vec![Box::new(RefusedReader)]);
+        let msg = error_reaching_caller(&router, "https://refused.invalid/post")
+            .await
+            .unwrap_or_default();
+        assert!(
+            msg.contains("HTTP 403"),
+            "refusal did not reach the caller: {msg:?}"
+        );
+    }
+
+    /// A reader that matches one host and fails for an ordinary reason.
+    struct FailingReader;
+
+    #[async_trait]
+    impl SiteProvider for FailingReader {
+        fn name(&self) -> &'static str {
+            "failing-reader"
+        }
+        fn matches(&self, url: &str) -> bool {
+            url.starts_with("https://failing.invalid/")
+        }
+        async fn extract(
+            &self,
+            _url: &str,
+            _client: &AcceleratedClient,
+            _cookies: Option<&str>,
+            _prefetched_html: Option<&[u8]>,
+        ) -> Result<SiteContent> {
+            anyhow::bail!("upstream API changed its JSON shape")
+        }
+    }
+
+    #[tokio::test]
+    async fn router_keeps_an_ordinary_reader_failure_as_no_content() {
+        // Only a refusal changes the router's answer; any other failure
+        // still means "fetch the page the generic way".
+        let router = SiteRouter::with_extra_providers(vec![Box::new(FailingReader)]);
+        let client = AcceleratedClient::new().unwrap();
+        let outcome = router
+            .try_extract("https://failing.invalid/post", &client, None)
+            .await;
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
     }
 
     #[test]

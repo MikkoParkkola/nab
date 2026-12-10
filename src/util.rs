@@ -23,6 +23,13 @@ pub(crate) fn http_url_on_host(url: &str, hosts: &[&str]) -> Option<url::Url> {
     on_host.then_some(parsed)
 }
 
+/// The registered domain (eTLD+1, by Mozilla's public suffix list) of a host
+/// name: `old.reddit.com` → `reddit.com`. `None` for an IP address or a
+/// name without one (a bare public suffix such as `github.io`).
+pub(crate) fn registered_domain(host: &str) -> Option<String> {
+    Some(addr::parse_domain_name(host).ok()?.root()?.to_owned())
+}
+
 /// Build a `Referer` header value from a URL (scheme + host + `/`).
 ///
 /// Returns `None` if the URL cannot be parsed.

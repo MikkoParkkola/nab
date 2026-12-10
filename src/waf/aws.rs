@@ -14,7 +14,7 @@
 //! 1. Extracts the goku blob from the HTML.
 //! 2. Looks up the algorithm hash in an embedded
 //!    [`ChallengeAlgorithmMap`] to pick a native Rust implementation.
-//! 3. Computes the `PoW` in Rust via [`sha2`] / [`scrypt`].
+//! 3. Computes the `PoW` in Rust via [`sha2`].
 //! 4. POSTs the solution to the challenge `verify` endpoint.
 //! 5. Extracts the `aws-waf-token` cookie from the verify response.
 //!
