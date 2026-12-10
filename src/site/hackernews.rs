@@ -52,20 +52,9 @@ impl SiteProvider for HackerNewsProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        let normalized = url.to_lowercase();
-        let normalized = normalized.split('?').next().unwrap_or(&normalized);
-
-        if !normalized.contains("news.ycombinator.com") {
-            return false;
-        }
-
-        // Individual item pages are handled by the `hackernews-item` TOML rule.
-        // This hardcoded provider only handles front-page listing paths.
-        if normalized.contains("/item") {
-            return false;
-        }
-
-        front_page_list_type(normalized).is_some()
+        // Individual item pages (`/item`) are handled by the `hackernews-item`
+        // TOML rule; this provider only handles front-page listing paths.
+        front_page_list_type(url).is_some()
     }
 
     async fn extract(
@@ -75,33 +64,29 @@ impl SiteProvider for HackerNewsProvider {
         _cookies: Option<&str>,
         _prefetched_html: Option<&[u8]>,
     ) -> Result<SiteContent> {
-        let normalized = url.to_lowercase();
-        let path_part = normalized.split('?').next().unwrap_or(&normalized);
-        let list = front_page_list_type(path_part).unwrap_or("topstories");
+        let list = front_page_list_type(url).unwrap_or("topstories");
         fetch_front_page(list, url, client).await
     }
 }
 
-/// Map a HN URL path to the corresponding Firebase list name.
+/// Map a HN URL to the corresponding Firebase list name.
 ///
-/// Returns `None` if the path is not a recognised front-page listing.
-fn front_page_list_type(path: &str) -> Option<&'static str> {
-    // Strip trailing slash for matching.
-    let path = path.trim_end_matches('/');
-
-    if path.ends_with("news.ycombinator.com") || path.ends_with("/news") || path.ends_with("/front")
+/// Returns `None` unless the host is exactly `news.ycombinator.com` and the
+/// path is a recognised front-page listing.
+fn front_page_list_type(url: &str) -> Option<&'static str> {
+    let parsed = crate::util::http_url_on_host(url, &["news.ycombinator.com"])?;
+    match parsed
+        .path()
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+        .as_str()
     {
-        Some("topstories")
-    } else if path.ends_with("/newest") {
-        Some("newstories")
-    } else if path.ends_with("/best") {
-        Some("beststories")
-    } else if path.ends_with("/ask") {
-        Some("askstories")
-    } else if path.ends_with("/show") {
-        Some("showstories")
-    } else {
-        None
+        "" | "/news" | "/front" => Some("topstories"),
+        "/newest" => Some("newstories"),
+        "/best" => Some("beststories"),
+        "/ask" => Some("askstories"),
+        "/show" => Some("showstories"),
+        _ => None,
     }
 }
 
@@ -266,6 +251,19 @@ mod tests {
         let provider = HackerNewsProvider;
         assert!(!provider.matches("https://youtube.com/watch?v=abc"));
         assert!(!provider.matches("https://example.com/news"));
+    }
+
+    #[test]
+    fn does_not_match_other_hosts_that_contain_the_hn_host() {
+        let provider = HackerNewsProvider;
+        for url in [
+            "https://news.ycombinator.com.evil.example/",
+            "https://evil.example/news.ycombinator.com",
+            "https://evil.example/?u=news.ycombinator.com/newest",
+            "https://notnews.ycombinator.com/best",
+        ] {
+            assert!(!provider.matches(url), "{url}");
+        }
     }
 
     // ---- front_page_list_type() tests ------------------------------------------

@@ -228,7 +228,7 @@ impl MfaHandler {
         let passkeys = self.op_auth.list_passkeys()?;
         for passkey in passkeys {
             if let Some(ref url) = passkey.url
-                && url.contains(domain)
+                && passkey_url_matches_domain(url, domain)
             {
                 info!("   ✅ Found passkey in 1Password: {}", passkey.title);
                 // Note: Actual passkey signing requires 1Password browser extension
@@ -497,9 +497,35 @@ mod urlencoding {
     }
 }
 
+/// Whether a 1Password passkey saved for `url` may be offered on `domain`:
+/// the same host-matching rule as saved logins, never a substring test.
+fn passkey_url_matches_domain(url: &str, domain: &str) -> bool {
+    crate::auth::host_of(domain).is_some_and(|host| crate::auth::saved_url_matches_host(url, &host))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passkey_lookup_matches_host_not_substring() {
+        assert!(passkey_url_matches_domain(
+            "https://github.com/",
+            "github.com"
+        ));
+        assert!(!passkey_url_matches_domain(
+            "https://github.com/",
+            "ithub.com"
+        ));
+        assert!(!passkey_url_matches_domain(
+            "https://github.com/",
+            "hub.com"
+        ));
+        assert!(!passkey_url_matches_domain(
+            "https://github.com.evil.example/",
+            "github.com"
+        ));
+    }
 
     #[test]
     fn test_detect_mobiilivarmenne() {
