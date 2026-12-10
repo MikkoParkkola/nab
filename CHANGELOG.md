@@ -72,7 +72,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-<<<<<<< HEAD
 - Site rules that ask for the standard HTTP client (`request.client =
   "standard"`, used by the Reddit rule) ignored `--proxy` and `--tor`: their
   requests went out directly, revealing the user's address to the site. They
@@ -82,7 +81,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registered domain, e.g. `www.reddit.com` and `old.reddit.com`). A site
   rule's fallback or additional request to another site used to receive
   them too.
-=======
 - Named sessions saved by older nab versions are discarded once on load; log in again.
 - Cookies supplied up front (`nab login --cookies`, and cookies seeded into
   MCP sessions used by `fetch`, `submit` and `login`) are stored for the
@@ -90,7 +88,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Secure` when that URL is HTTPS, so they are never sent over plain HTTP.
   They apply to every path of that host, not only the path they were
   supplied for.
->>>>>>> origin/main
 - Browser rendering through a CDP endpoint (`--cdp-url` / `NAB_BROWSER_CDP_WS`)
   now applies the SSRF policy the HTTP path uses, including
   `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`. A denied target is refused
