@@ -128,19 +128,21 @@ impl std::fmt::Display for ReaderRefused {
         } = self;
         write!(f, "'{reader}' answered HTTP {status}: ")?;
         if *status == 429 {
-            f.write_str("the site is rate limiting this client. ")?;
-        } else {
-            write!(f, "access denied (HTTP {status}). ")?;
+            // Rate limiting says nothing about the cookies, and logging in
+            // does not lift it.
+            return f.write_str("the site is rate limiting this client; try again later.");
         }
+        write!(f, "access denied (HTTP {status}) ")?;
         // Cookies are a remedy only when none were sent.
         if *cookies_sent {
             f.write_str(
-                "The site refused the cookies sent with the request; \
-                 log in again in your browser, or try again later.",
+                "even with the cookies sent; they may be stale. \
+                 Log in again in your browser, or try again later.",
             )
         } else {
             f.write_str(
-                "Log in in your browser and retry with --cookies <browser>, or try again later.",
+                "to an anonymous request. Log in in your browser and retry \
+                 with --cookies <browser>, or try again later.",
             )
         }
     }

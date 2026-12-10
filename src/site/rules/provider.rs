@@ -379,6 +379,16 @@ impl ApiRuleProvider {
         (HashMap::new(), refused)
     }
 
+    /// Whether a field some fallback is configured to supply is missing.
+    fn fallback_fields_missing(&self, fields: &HashMap<String, String>) -> bool {
+        self.config.fallback.iter().any(|fb| {
+            fb.css
+                .keys()
+                .chain(fb.json.0.iter().map(|(name, _)| name))
+                .any(|name| !fields.contains_key(name))
+        })
+    }
+
     /// Fallback path: fetch URL (or reuse `prefetched_html`), parse HTML,
     /// extract fields via CSS selectors.
     async fn apply_html_fallback(
@@ -411,11 +421,11 @@ impl ApiRuleProvider {
         accept: Option<&str>,
         cookies: Option<&str>,
     ) -> Result<String> {
-        let standard;
+        let negotiating;
         let http = match self.config.request.client {
             ClientKind::Standard => {
-                standard = standard_client()?;
-                &standard
+                negotiating = client.negotiating_client()?;
+                &*negotiating
             }
             ClientKind::Default => client.inner(),
         };
@@ -504,14 +514,19 @@ impl ApiRuleProvider {
         cookies: Option<&str>,
     ) -> Result<String> {
         match self.config.request.client {
-            ClientKind::Standard => self.fetch_body_standard(api_url, cookies).await,
+            ClientKind::Standard => self.fetch_body_standard(client, api_url, cookies).await,
             ClientKind::Default => self.fetch_body_accelerated(client, api_url, cookies).await,
         }
     }
 
-    /// Fetch using a fresh standard `reqwest::Client` (ALPN negotiation).
-    async fn fetch_body_standard(&self, api_url: &str, cookies: Option<&str>) -> Result<String> {
-        let standard_client = standard_client()?;
+    /// Fetch using a client that negotiates the HTTP version (ALPN).
+    async fn fetch_body_standard(
+        &self,
+        client: &AcceleratedClient,
+        api_url: &str,
+        cookies: Option<&str>,
+    ) -> Result<String> {
+        let standard_client = client.negotiating_client()?;
 
         let mut request = self.apply_headers(standard_client.get(api_url));
         if let Some(cookie_val) = cookies {
@@ -597,19 +612,6 @@ impl ApiRuleProvider {
     }
 }
 
-/// A standard `reqwest::Client` that negotiates the HTTP version via ALPN,
-/// for rules with `request.client = "standard"`.
-fn standard_client() -> Result<reqwest::Client> {
-    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-        .gzip(true)
-        .brotli(true)
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .build()
-        .context("failed to build standard HTTP client")
-}
-
 /// HTTP status when `err` came from a 401, 403 or 429 answer to a rule fetch.
 ///
 /// These are the answers a site gives when it wants a login or is rate
@@ -687,11 +689,18 @@ impl SiteProvider for ApiRuleProvider {
                 // any fields that the primary API didn't return (e.g., SE API returns
                 // metadata but not body without an app key).
                 if !self.config.fallback.is_empty() {
-                    let (fb_fields, _) = self
+                    let (fb_fields, fb_refused) = self
                         .apply_fallbacks(url, client, cookies, prefetched_html)
                         .await;
                     for (k, v) in fb_fields {
                         f.entry(k).or_insert(v);
+                    }
+                    // Metadata alone must not hide a refusal of the fallback
+                    // that was to supply the rest (e.g. the body).
+                    if let Some(status) = fb_refused
+                        && self.fallback_fields_missing(&f)
+                    {
+                        return Err(refusal_error(&self.config.site.name, status, cookies));
                     }
                 }
                 f
