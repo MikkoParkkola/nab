@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use regex::Regex;
 
-use super::super::{SiteContent, SiteMetadata, SiteProvider};
+use super::super::{ReaderRefused, SiteContent, SiteMetadata, SiteProvider};
 use super::config::{AuthConfig, ClientKind, FallbackType, SiteRuleConfig};
 use super::helpers::{
     build_engagement, extract_css_fields, fetch_and_expand_items, fetch_and_extract_json,
@@ -606,20 +606,13 @@ fn refusal_status(err: &anyhow::Error) -> Option<u16> {
 }
 
 /// Error naming the cause of a refused fetch, so it is not mistaken for an
-/// empty page. Cookies are offered as a remedy only when none were sent.
+/// empty page.
 fn refusal_error(rule: &str, status: u16, cookies: Option<&str>) -> anyhow::Error {
-    let cause = if status == 429 {
-        "the site is rate limiting this client".to_string()
-    } else {
-        format!("access denied (HTTP {status})")
-    };
-    let remedy = if cookies.is_some_and(|c| !c.is_empty()) {
-        "The site refused the cookies sent with the request; \
-         log in again in your browser, or try again later."
-    } else {
-        "Log in in your browser and retry with --cookies <browser>, or try again later."
-    };
-    anyhow::anyhow!("'{rule}' answered HTTP {status}: {cause}. {remedy}")
+    anyhow::Error::new(ReaderRefused {
+        reader: rule.to_string(),
+        status,
+        cookies_sent: cookies.is_some_and(|c| !c.is_empty()),
+    })
 }
 
 #[async_trait]

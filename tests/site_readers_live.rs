@@ -26,7 +26,7 @@
 use std::path::PathBuf;
 
 use nab::AcceleratedClient;
-use nab::site::{SiteContent, SiteRouter};
+use nab::site::{ReaderRefused, SiteContent, SiteRouter};
 
 /// Readers that cannot be checked without a login; verify by hand.
 const MANUAL_ONLY: &[&str] = &["linkedin", "google-workspace", "instagram"];
@@ -148,7 +148,7 @@ const REDDIT_EXCERPT: &str = "highly compressable English sentences";
 type Routed = anyhow::Result<Option<SiteContent>>;
 
 async fn route(router: &SiteRouter, url: &str, client: &AcceleratedClient) -> Routed {
-    Ok(router.try_extract(url, client, None).await)
+    router.try_extract(url, client, None).await
 }
 
 /// `Some(observation)` when the reader is broken, `None` when it passes.
@@ -191,12 +191,10 @@ fn judge(check: &Check, routed: Routed) -> Option<String> {
     None
 }
 
-/// Whether `err` is the reader's named refusal (HTTP 401, 403 or 429).
+/// Whether `err` is the Reddit reader's named refusal (HTTP 401, 403 or 429).
 fn is_named_refusal(err: &anyhow::Error) -> bool {
-    let msg = err.to_string();
-    ["401", "403", "429"]
-        .iter()
-        .any(|status| msg.contains(&format!("'reddit' answered HTTP {status}")))
+    err.downcast_ref::<ReaderRefused>()
+        .is_some_and(|refused| refused.reader == "reddit")
 }
 
 /// Reddit's state as `Ok(state)` when expected, `Err(observation)` when not.

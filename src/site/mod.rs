@@ -27,7 +27,7 @@
 //! let client = AcceleratedClient::new()?;
 //! let router = SiteRouter::new();
 //!
-//! if let Some(content) = router.try_extract("https://x.com/user/status/123", &client, None).await {
+//! if let Some(content) = router.try_extract("https://x.com/user/status/123", &client, None).await? {
 //!     println!("{}", content.markdown);
 //! }
 //! # Ok(())
@@ -104,6 +104,50 @@ pub struct SiteContent {
     pub metadata: SiteMetadata,
 }
 
+/// A site reader's fetch was refused: HTTP 401, 403 or 429.
+///
+/// [`SiteRouter::try_extract`] returns this as its error so the caller can
+/// tell the user why, instead of falling back to a page that only says the
+/// content was not found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReaderRefused {
+    /// Name of the reader that was refused (e.g. `reddit`).
+    pub reader: String,
+    /// HTTP status of the refusal.
+    pub status: u16,
+    /// Whether browser cookies were sent with the refused request.
+    pub cookies_sent: bool,
+}
+
+impl std::fmt::Display for ReaderRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            reader,
+            status,
+            cookies_sent,
+        } = self;
+        write!(f, "'{reader}' answered HTTP {status}: ")?;
+        if *status == 429 {
+            f.write_str("the site is rate limiting this client. ")?;
+        } else {
+            write!(f, "access denied (HTTP {status}). ")?;
+        }
+        // Cookies are a remedy only when none were sent.
+        if *cookies_sent {
+            f.write_str(
+                "The site refused the cookies sent with the request; \
+                 log in again in your browser, or try again later.",
+            )
+        } else {
+            f.write_str(
+                "Log in in your browser and retry with --cookies <browser>, or try again later.",
+            )
+        }
+    }
+}
+
+impl std::error::Error for ReaderRefused {}
+
 /// Provider for extracting content from a specific platform.
 #[async_trait]
 pub trait SiteProvider: Send + Sync {
@@ -137,7 +181,8 @@ pub trait SiteProvider: Send + Sync {
 /// providers loaded from `~/.config/nab/plugins.toml` are appended after the
 /// built-ins.  First match wins.
 ///
-/// Returns `None` if no provider matches or extraction fails.
+/// Returns `Ok(None)` if no provider matches or extraction fails, and
+/// [`ReaderRefused`] if the site refused the matching provider.
 pub struct SiteRouter {
     providers: Vec<Box<dyn SiteProvider>>,
 }
@@ -202,45 +247,56 @@ impl SiteRouter {
 
     /// Try to extract content using a specialized provider.
     ///
-    /// Returns `None` if no provider matches or extraction fails (logged as warning).
+    /// - `Ok(Some(content))`: a reader matched and read the page.
+    /// - `Ok(None)`: no reader matched, or the matching reader failed for a
+    ///   reason other than a refusal (logged as a warning); fetch the page
+    ///   the generic way.
+    ///
+    /// # Errors
+    ///
+    /// [`ReaderRefused`] when the site refused the matching reader (HTTP 401,
+    /// 403 or 429).
     pub async fn try_extract(
         &self,
         url: &str,
         client: &AcceleratedClient,
         cookies: Option<&str>,
-    ) -> Option<SiteContent> {
+    ) -> Result<Option<SiteContent>> {
         self.try_extract_with_html(url, client, cookies, None).await
     }
 
     /// Like [`try_extract`] but accepts pre-fetched HTML bytes for providers that can use them.
+    ///
+    /// # Errors
+    ///
+    /// As [`try_extract`].
     pub async fn try_extract_with_html(
         &self,
         url: &str,
         client: &AcceleratedClient,
         cookies: Option<&str>,
         prefetched_html: Option<&[u8]>,
-    ) -> Option<SiteContent> {
-        for provider in &self.providers {
-            if provider.matches(url) {
-                tracing::debug!("Matched site provider: {}", provider.name());
-                match provider
-                    .extract(url, client, cookies, prefetched_html)
-                    .await
-                {
-                    Ok(content) => return Some(content),
-                    Err(e) => {
-                        tracing::warn!(
-                            "Site provider {} failed for {}: {}",
-                            provider.name(),
-                            url,
-                            e
-                        );
-                        return None;
-                    }
-                }
+    ) -> Result<Option<SiteContent>> {
+        let Some(provider) = self.providers.iter().find(|p| p.matches(url)) else {
+            return Ok(None);
+        };
+        tracing::debug!("Matched site provider: {}", provider.name());
+        match provider
+            .extract(url, client, cookies, prefetched_html)
+            .await
+        {
+            Ok(content) => Ok(Some(content)),
+            Err(e) if e.downcast_ref::<ReaderRefused>().is_some() => Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    "Site provider {} failed for {}: {}",
+                    provider.name(),
+                    url,
+                    e
+                );
+                Ok(None)
             }
         }
-        None
     }
 }
 
@@ -491,15 +547,22 @@ mod tests {
             _cookies: Option<&str>,
             _prefetched_html: Option<&[u8]>,
         ) -> Result<SiteContent> {
-            anyhow::bail!("'refused-reader' answered HTTP 403: access denied (HTTP 403)")
+            Err(anyhow::Error::new(ReaderRefused {
+                reader: "refused-reader".to_string(),
+                status: 403,
+                cookies_sent: false,
+            }))
         }
     }
 
     /// The error message a caller of the router gets for `url`, if any.
     async fn error_reaching_caller(router: &SiteRouter, url: &str) -> Option<String> {
         let client = AcceleratedClient::new().unwrap();
-        let _ = router.try_extract(url, &client, None).await;
-        None
+        router
+            .try_extract(url, &client, None)
+            .await
+            .err()
+            .map(|e| e.to_string())
     }
 
     #[tokio::test]

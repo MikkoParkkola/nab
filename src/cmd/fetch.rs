@@ -336,7 +336,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     if !cfg.raw_html && !force_browser_engine && file_destination.is_none() {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);
-        if let Some(site_content) = site_router.try_extract(&cfg.url, &client, cookie_opt).await {
+        if let Some(site_content) = site_router
+            .try_extract(&cfg.url, &client, cookie_opt)
+            .await?
+        {
             let (markdown, screen_notice) = nab::security::guard_fetch_output_with_notice(
                 &site_content.markdown,
                 "cli_fetch_site_provider",
@@ -804,7 +807,10 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     if !cfg.raw_html {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);
-        if let Some(site_content) = site_router.try_extract(&cfg.url, &client, cookie_opt).await {
+        if let Some(site_content) = site_router
+            .try_extract(&cfg.url, &client, cookie_opt)
+            .await?
+        {
             let md = nab::security::guard_fetch_output(
                 &site_content.markdown,
                 "task_fetch_site_provider",

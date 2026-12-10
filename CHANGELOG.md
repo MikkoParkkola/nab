@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (library):** `SiteRouter::try_extract` and
+  `try_extract_with_html` return `Result<Option<SiteContent>>`. The error is
+  the new `site::ReaderRefused` (HTTP 401, 403 or 429), so `nab fetch`,
+  `nab context` and the MCP `fetch` tool report a refused site reader instead
+  of falling back to a page that says the content was not found. Other reader
+  failures still return `Ok(None)` and fall back as before.
+
 ### Fixed
 
 - A site reader driven by a rule (Reddit, Stack Overflow, ...) whose site
