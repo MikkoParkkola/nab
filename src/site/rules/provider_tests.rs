@@ -89,6 +89,34 @@ fn twitter_provider_matches_direct_article_urls() {
 }
 
 #[test]
+fn twitter_rule_and_article_predicate_agree_on_article_urls() {
+    // The twitter rule claims article URLs so they are classified as X, and
+    // `url_class::is_x_article_url` routes them to the authed render. The
+    // two must agree on every article-shaped URL (the TOML cannot call the
+    // Rust predicate, so this test is what keeps them in step).
+    let p = twitter_provider();
+    for url in [
+        "https://x.com/i/article/1",
+        "https://www.x.com/i/article/1",
+        "https://mobile.x.com/i/article/1",
+        "https://twitter.com/i/article/1",
+        "https://www.twitter.com/i/article/1",
+        "https://mobile.twitter.com/i/article/1",
+        "HTTPS://TWITTER.COM/i/article/1",
+        "https://x.com/i/article/abc",
+        "https://api.fxtwitter.com/i/article/1",
+        "https://vxtwitter.com/i/article/1",
+        "https://evil.test/x.com/i/article/1",
+    ] {
+        assert_eq!(
+            p.matches(url),
+            crate::url_class::is_x_article_url(url),
+            "rule and predicate disagree on {url}"
+        );
+    }
+}
+
+#[test]
 fn twitter_provider_does_not_match_mirror_article_hosts() {
     // GIVEN: the twitter provider
     let p = twitter_provider();

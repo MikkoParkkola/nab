@@ -96,9 +96,18 @@ mod tests {
     }
 
     #[test]
-    fn x_article_url_rejects_twitter_com_apex() {
-        // The matcher is scoped to x.com only; twitter.com is out of scope here
-        // (the rule layer owns twitter.com routing).
-        assert!(!is_x_article_url("https://twitter.com/i/article/1"));
+    fn x_article_url_matches_twitter_com_hosts() {
+        // twitter.com serves the same Articles (it redirects to x.com), so its
+        // article URLs take the same authed render path.
+        assert!(is_x_article_url("https://twitter.com/i/article/1"));
+        assert!(is_x_article_url("https://www.twitter.com/i/article/1"));
+        assert!(is_x_article_url("https://mobile.twitter.com/i/article/1"));
+    }
+
+    #[test]
+    fn x_article_url_rejects_twitter_lookalike_hosts() {
+        assert!(!is_x_article_url("https://vxtwitter.com/i/article/1"));
+        assert!(!is_x_article_url("https://api.fxtwitter.com/i/article/1"));
+        assert!(!is_x_article_url("https://evil.test/twitter.com/i/article/1"));
     }
 }

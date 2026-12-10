@@ -182,6 +182,27 @@ fn fetch_render_requires_configured_cdp_endpoint() {
         .stderr(predicate::str::contains("never auto-launches"));
 }
 
+/// An X Article's body exists only after an authenticated render, so a build
+/// without the `browser` feature must say so up front instead of returning a
+/// thin page. The dead local proxy keeps the test off the network whatever
+/// the code does.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_without_browser_feature_fails_fast_with_the_remedy() {
+    for url in [
+        "https://x.com/i/article/1234567890",
+        "https://twitter.com/i/article/1234567890",
+    ] {
+        nab()
+            .args(["fetch", "--cookies", "none", "--proxy", "http://127.0.0.1:9", url])
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--features browser"))
+            .stderr(predicate::str::contains("session"));
+    }
+}
+
 #[test]
 fn browser_help_lists_external_cdp_options() {
     nab()
