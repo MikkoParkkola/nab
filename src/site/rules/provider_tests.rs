@@ -298,6 +298,100 @@ async fn other_http_errors_are_not_reported_as_refusals() {
     assert!(!msg.contains("--cookies"), "{msg}");
 }
 
+#[tokio::test]
+async fn refused_fetch_with_cookies_names_the_refused_cookies() {
+    // A 403 is "access denied", not "login required"; when cookies were sent
+    // the site refused them, so offering --cookies again would be no remedy.
+    let port = serve_status(403).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let err = refusal_fixture_provider()
+        .extract(&url, &client, Some("session=abc"), None)
+        .await
+        .expect_err("a refused fetch must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("access denied (HTTP 403)"), "{msg}");
+    assert!(msg.contains("refused the cookies"), "{msg}");
+    assert!(!msg.contains("--cookies"), "{msg}");
+    assert!(!msg.contains("login required"), "{msg}");
+}
+
+/// Answer `/api` with `200 {}` (no configured field) and every other path
+/// with `status`.
+async fn serve_empty_api_else_status(status: u16) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 2048];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let reply = if request.starts_with("GET /api ") {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: 2\r\nConnection: close\r\n\r\n{}"
+                    .to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            };
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn fallback_refusal_is_named_when_primary_yields_no_fields() {
+    // Reddit's rule shape: a JSON primary plus an HTML fallback. The primary
+    // answers with nothing usable and the fallback is refused: the refusal is
+    // the cause and must be named.
+    let provider = make_provider(
+        r#"
+[site]
+name = "fallback-refusal-fixture"
+patterns = ["^http://127\\.0\\.0\\.1"]
+
+[rewrite]
+from = "^(http://127\\.0\\.0\\.1:[0-9]+)/.*"
+to = "$1/api"
+
+[request]
+client = "standard"
+accept = "application/json"
+
+[json]
+title = ".title"
+
+[template]
+format = "{title}"
+
+[[fallback]]
+rewrite_from = "^(http://127\\.0\\.0\\.1:[0-9]+)/.*"
+rewrite_to = "$1/page"
+type = "html"
+
+[fallback.css]
+title = "h1"
+"#,
+    );
+    let port = serve_empty_api_else_status(403).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let err = provider
+        .extract(&url, &client, None, None)
+        .await
+        .expect_err("a refused fallback with an empty primary must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("HTTP 403"), "{msg}");
+    assert!(msg.contains("--cookies"), "{msg}");
+}
+
 #[test]
 fn youtube_provider_matches_watch_and_short_urls() {
     let p = youtube_provider();

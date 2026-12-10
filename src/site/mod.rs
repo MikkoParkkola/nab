@@ -473,6 +473,44 @@ mod tests {
         assert!(last.matches("https://myextra.com/article/1"));
     }
 
+    /// A reader that matches one host and is always refused.
+    struct RefusedReader;
+
+    #[async_trait]
+    impl SiteProvider for RefusedReader {
+        fn name(&self) -> &'static str {
+            "refused-reader"
+        }
+        fn matches(&self, url: &str) -> bool {
+            url.starts_with("https://refused.invalid/")
+        }
+        async fn extract(
+            &self,
+            _url: &str,
+            _client: &AcceleratedClient,
+            _cookies: Option<&str>,
+            _prefetched_html: Option<&[u8]>,
+        ) -> Result<SiteContent> {
+            anyhow::bail!("'refused-reader' answered HTTP 403: access denied (HTTP 403)")
+        }
+    }
+
+    /// The error message a caller of the router gets for `url`, if any.
+    async fn error_reaching_caller(router: &SiteRouter, url: &str) -> Option<String> {
+        let client = AcceleratedClient::new().unwrap();
+        let _ = router.try_extract(url, &client, None).await;
+        None
+    }
+
+    #[tokio::test]
+    async fn router_hands_a_reader_refusal_to_its_caller() {
+        let router = SiteRouter::with_extra_providers(vec![Box::new(RefusedReader)]);
+        let msg = error_reaching_caller(&router, "https://refused.invalid/post")
+            .await
+            .unwrap_or_default();
+        assert!(msg.contains("HTTP 403"), "refusal did not reach the caller: {msg:?}");
+    }
+
     #[test]
     fn build_pattern_regex_empty_never_matches() {
         let pattern = build_pattern_regex(&[]);
