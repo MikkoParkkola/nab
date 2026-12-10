@@ -1,0 +1,4 @@
+- Source: https://github.com/Arcanum-Sec/SpikeStrip, file src/payloads.mjs
+- Pinned commit: 7681da3dc12f97d8f46a6eb5c087e23acbf1f3b3
+- Licence: MIT, see LICENSE.txt in this folder
+- Stored as .txt test data; never evaluated or executed.

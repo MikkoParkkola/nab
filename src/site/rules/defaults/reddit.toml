@@ -11,13 +11,14 @@
 [site]
 name = "reddit"
 patterns = [
-    "(?i)^https?://(?:www\\.|old\\.)?reddit\\.com/r/[^/?#]+/comments/[^/?#]+",
+    "(?i)^https?://(?:(?:www|old|m|np|new)\\.)?reddit\\.com/r/[^/?#]+/comments/[^/?#]+",
 ]
 
 [rewrite]
-# Strip query string and add .json suffix.
-from = "(?i)(https?://(?:(?:www\\.|old\\.)?reddit\\.com/r/[^/]+/comments/[^/?#]+(?:/[^/?#]+)?))[?#]?.*"
-to = "$1.json"
+# Strip query string and add .json suffix. Every listed host maps to the same
+# www.reddit.com JSON URL.
+from = "(?i)^https?://(?:(?:www|old|m|np|new)\\.)?reddit\\.com(/r/[^/]+/comments/[^/?#]+(?:/[^/?#]+){0,2})[?#]?.*"
+to = "https://www.reddit.com$1.json"
 
 [request]
 client = "standard"
@@ -90,13 +91,15 @@ replies = "comments"
 # Reddit now blocks unauthenticated .json requests; old.reddit.com still
 # renders server-side HTML that we can extract with CSS selectors.
 [[fallback]]
-rewrite_from = "(?i)https?://(?:(?:www\\.)?reddit\\.com|old\\.reddit\\.com)(/r/[^/]+/comments/[^/?#]+(?:/[^/?#]+)?)[?#]?.*"
+rewrite_from = "(?i)^https?://(?:(?:www|old|m|np|new)\\.)?reddit\\.com(/r/[^/]+/comments/[^/?#]+(?:/[^/?#]+){0,2})[?#]?.*"
 rewrite_to   = "https://old.reddit.com$1"
 type         = "html"
 
 [fallback.css]
-title     = ".title a.title"
-author    = ".tagline .author"
-score     = ".score .number"
-selftext  = ".usertext-body .md"
+# Every selector is scoped to the post (`.thing.link`): the extractor takes
+# the first match, and comments reuse the same class names.
+title     = ".thing.link .title a.title"
+author    = ".thing.link .tagline .author"
+score     = ".thing.link .score .number"
+selftext  = ".thing.link .usertext-body .md"
 subreddit = ".redditname a"
