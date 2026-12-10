@@ -1,6 +1,6 @@
 //! Next.js SSR data extraction, JSX text extraction, and metadata detection.
 
-use super::helpers::{find_content_by_key, first_rendered, strings_longest_first};
+use super::helpers::{find_all_by_key, first_rendered, strings_longest_first};
 
 // Re-export webpack chunk functions so callers can use `nextjs::discover_*`.
 pub use super::webpack::{
@@ -21,16 +21,33 @@ pub(crate) fn try_extract_script_json(
     extract_nextjs_content(&data)
 }
 
-/// Recursively search a Next.js `pageProps` tree for the longest content field.
+/// Search a Next.js `pageProps` tree for the page's content.
 ///
-/// Next.js stores page data under `props.pageProps`. We use two strategies:
-///
-/// 1. **Named-key search**: Look for well-known content field names (most accurate).
-/// 2. **Longest-string fallback**: If named-key search fails, walk the entire tree
-///    and return the longest string value found. This handles sites like Stripe's
-///    developer blog that use proprietary key names (`bodyText`, `richContent`, etc.).
+/// Next.js stores page data under `props.pageProps`. Candidates are tried
+/// longest first, each skipped when it renders empty (metadata-only JSON-LD,
+/// a compiled script module): named body fields, then any other long string
+/// (sites with proprietary key names such as Stripe's `richContent`), and only
+/// then a summary field.
 pub fn extract_nextjs_content(data: &serde_json::Value) -> Option<String> {
-    const CONTENT_KEYS: &[&str] = &[
+    const MIN_CONTENT_LEN: usize = 200;
+
+    let page_props = data.get("props")?.get("pageProps")?;
+    let (body, summaries) = content_candidates(page_props, MIN_CONTENT_LEN);
+
+    // Page content first; a summary only when nothing else renders.
+    first_rendered(body).or_else(|| first_rendered(summaries))
+}
+
+/// Candidate strings of a `pageProps` tree, as `(body, summaries)`, each longest
+/// first. `body` is every named body field occurrence, then every other long
+/// string (unknown CMS shapes, a compiled module's `compiledSource`).
+/// `summaries` are the `excerpt`/`description`/`summary` values: shorter
+/// teasers that must neither beat the body nor count as it.
+fn content_candidates(
+    page_props: &serde_json::Value,
+    min_len: usize,
+) -> (Vec<String>, Vec<String>) {
+    const BODY_KEYS: &[&str] = &[
         "body",
         "bodyText",
         "bodyHtml",
@@ -52,26 +69,33 @@ pub fn extract_nextjs_content(data: &serde_json::Value) -> Option<String> {
         "text",
         "fullText",
         "full_text",
-        "excerpt",
-        "description",
-        "summary",
     ];
-    const MIN_CONTENT_LEN: usize = 200;
+    const SUMMARY_KEYS: &[&str] = &["excerpt", "description", "summary"];
 
-    let page_props = data.get("props")?.get("pageProps")?;
-
-    // Strategy 1: named-key search across the entire pageProps subtree
-    let mut named: Vec<String> = CONTENT_KEYS
-        .iter()
-        .filter_map(|key| find_content_by_key(page_props, key))
-        .filter(|found| found.len() >= MIN_CONTENT_LEN)
+    let by_keys = |keys: &[&str]| {
+        let mut found = Vec::new();
+        for key in keys {
+            found.extend(find_all_by_key(page_props, key));
+        }
+        found.retain(|text| text.len() >= min_len);
+        found.sort_by_key(|text| std::cmp::Reverse(text.len()));
+        found
+    };
+    let mut body = by_keys(BODY_KEYS);
+    let summaries = by_keys(SUMMARY_KEYS);
+    let others: Vec<String> = strings_longest_first(page_props, min_len)
+        .into_iter()
+        .filter(|text| !body.contains(text) && !summaries.contains(text))
         .collect();
-    named.sort_by_key(|found| std::cmp::Reverse(found.len()));
+    body.extend(others);
+    (body, summaries)
+}
 
-    // Strategy 2: longest-string fallback for unknown CMS structures. Either
-    // strategy skips a string that renders empty (metadata, compiled script).
-    first_rendered(named)
-        .or_else(|| first_rendered(strings_longest_first(page_props, MIN_CONTENT_LEN)))
+/// Whether `pageProps` holds page content that renders (summaries and
+/// compiled-script strings do not count). Shared by [`is_nextjs_metadata_only`]
+/// and webpack chunk discovery so the two cannot disagree.
+pub(super) fn page_props_have_content(page_props: &serde_json::Value) -> bool {
+    first_rendered(content_candidates(page_props, 200).0).is_some()
 }
 
 // ── Metadata-only detection ─────────────────────────────────────────────────
@@ -79,8 +103,9 @@ pub fn extract_nextjs_content(data: &serde_json::Value) -> Option<String> {
 /// Check if the page has `__NEXT_DATA__` with only metadata (no article body).
 ///
 /// Returns `true` if this is a Next.js page where `__NEXT_DATA__` exists but
-/// `pageProps` contains no string longer than 200 characters.
-/// Used to decide whether content chunk recovery is needed.
+/// `pageProps` holds no content that renders: no long string, or only
+/// summaries, metadata-only JSON-LD or a compiled script module. Used to decide
+/// whether content chunk recovery is needed.
 pub fn is_nextjs_metadata_only(html: &str) -> bool {
     let document = scraper::Html::parse_document(html);
 
@@ -97,9 +122,7 @@ pub fn is_nextjs_metadata_only(html: &str) -> bool {
     };
 
     if let Some(page_props) = next_data.get("props").and_then(|p| p.get("pageProps")) {
-        // Compiled script and metadata strings are not page content, so they
-        // do not count against "metadata only" either.
-        first_rendered(strings_longest_first(page_props, 200)).is_none()
+        !page_props_have_content(page_props)
     } else {
         true
     }
@@ -132,23 +155,25 @@ pub fn extract_jsx_text_content(js_source: &str) -> Option<String> {
             break;
         }
 
-        let Some(children_idx) = js_source[search_from..].find("children:\"") else {
+        let Some((abs_idx, quote)) = next_children_literal(js_source, search_from) else {
             break;
         };
-        let abs_idx = search_from + children_idx + 10; // skip past children:"
 
         if abs_idx >= js_source.len() || !js_source.is_char_boundary(abs_idx) {
             search_from = abs_idx.saturating_add(1);
             continue;
         }
 
-        if let Some(text) = extract_js_string_value(&js_source[abs_idx..]) {
+        if let Some(text) = extract_js_string_until(&js_source[abs_idx..], quote) {
             if is_substantial_jsx_text(&text) {
                 let mut context_start = abs_idx.saturating_sub(200);
                 while context_start < abs_idx && !js_source.is_char_boundary(context_start) {
                     context_start += 1;
                 }
                 let context = &js_source[context_start..abs_idx];
+                // Only the element this text belongs to: whatever precedes the
+                // previous element's closing `})` is not its context.
+                let context = context.rsplit_once("})").map_or(context, |(_, own)| own);
                 paragraphs.push(format_jsx_text(text, context));
             }
             search_from = abs_idx + 1;
@@ -199,24 +224,57 @@ fn format_jsx_text(text: String, context: &str) -> String {
     }
 }
 
+/// Find the next `children: "..."` (or single-quoted) string prop at or after
+/// `from`. Returns the byte index just past the opening quote and the quote.
+fn next_children_literal(src: &str, from: usize) -> Option<(usize, char)> {
+    const KEY: &str = "children:";
+    let mut at = from;
+    while let Some(found) = src[at..].find(KEY) {
+        let after_key = at + found + KEY.len();
+        let rest = &src[after_key..];
+        let trimmed = rest.trim_start();
+        if let Some(quote) = trimmed.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            let value_start = after_key + (rest.len() - trimmed.len()) + 1;
+            return Some((value_start, quote));
+        }
+        at = after_key;
+    }
+    None
+}
+
+#[cfg(test)]
 fn extract_js_string_value(s: &str) -> Option<String> {
+    extract_js_string_until(s, '"')
+}
+
+/// Decode a JS string literal body up to its closing `quote`.
+fn extract_js_string_until(s: &str, quote: char) -> Option<String> {
     let mut result = String::new();
-    let mut chars = s.chars();
+    let mut chars = s.chars().peekable();
     let mut escape_next = false;
 
     while let Some(c) = chars.next() {
         if escape_next {
             match c {
-                '"' => result.push('"'),
+                '"' | '\'' => result.push(c),
                 '\\' => result.push('\\'),
                 'n' => result.push('\n'),
                 't' => result.push('\t'),
                 'r' => result.push('\r'),
                 'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    if let Ok(code) = u32::from_str_radix(&hex, 16)
-                        && let Some(ch) = char::from_u32(code)
-                    {
+                    let mut code = read_hex4(&mut chars);
+                    // A high surrogate pairs with the `\uXXXX` that follows it.
+                    if let Some(high @ 0xD800..=0xDBFF) = code {
+                        let mut ahead = chars.clone();
+                        if ahead.next() == Some('\\')
+                            && ahead.next() == Some('u')
+                            && let Some(low @ 0xDC00..=0xDFFF) = read_hex4(&mut ahead)
+                        {
+                            chars = ahead;
+                            code = Some(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00));
+                        }
+                    }
+                    if let Some(ch) = code.and_then(char::from_u32) {
                         result.push(ch);
                     }
                 }
@@ -226,24 +284,34 @@ fn extract_js_string_value(s: &str) -> Option<String> {
                 }
             }
             escape_next = false;
+        } else if c == quote {
+            return Some(result);
+        } else if c == '\\' {
+            escape_next = true;
         } else {
-            match c {
-                '"' => return Some(result),
-                '\\' => escape_next = true,
-                _ => result.push(c),
-            }
+            result.push(c);
         }
     }
 
     None
 }
 
+/// Read four hex digits from `chars`, or `None` if they are not four hex digits.
+fn read_hex4(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<u32> {
+    let hex: String = chars.by_ref().take(4).collect();
+    u32::from_str_radix(&hex, 16).ok()
+}
+
 fn context_tail(context: &str, n: usize) -> &str {
-    if context.len() > n {
-        &context[context.len() - n..]
-    } else {
-        context
+    if context.len() <= n {
+        return context;
     }
+    // Start on a char boundary: a multibyte char may straddle the cut.
+    let mut start = context.len() - n;
+    while !context.is_char_boundary(start) {
+        start += 1;
+    }
+    &context[start..]
 }
 
 fn is_heading_context(context: &str) -> bool {
@@ -336,6 +404,49 @@ mod tests {
         assert_eq!(
             extract_js_string_value(r#"path\\to\\file" rest"#),
             Some("path\\to\\file".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_jsx_text_content_survives_multibyte_text_before_the_call() {
+        // The context window and its tail both start mid-way through a run of
+        // two-byte chars: slicing at a raw byte offset would panic.
+        let jsx = format!(
+            "{}(0,t.jsx)(s.p,{{children:\"{}\"}})",
+            "é".repeat(150),
+            "A long paragraph of ordinary prose. ".repeat(8)
+        );
+        let content = extract_jsx_text_content(&jsx).expect("the paragraph");
+        assert!(content.starts_with("A long paragraph"), "{content}");
+    }
+
+    #[test]
+    fn extract_jsx_text_content_reads_spaced_and_single_quoted_children() {
+        let jsx = format!(
+            "(0,t.jsx)(s.p,{{children: 'Single quoted paragraph. {}'}})",
+            "More prose follows here. ".repeat(10)
+        );
+        let content = extract_jsx_text_content(&jsx).expect("single-quoted children");
+        assert!(content.starts_with("Single quoted paragraph."), "{content}");
+    }
+
+    #[test]
+    fn extract_jsx_text_content_does_not_leak_a_heading_into_the_next_paragraph() {
+        let jsx = format!(
+            "(0,t.jsx)(s.h2,{{children:\"A Heading Long Enough\"}}),(0,t.jsx)(s.p,{{children:\"{}\"}})",
+            "Body prose that follows the heading. ".repeat(8)
+        );
+        let content = extract_jsx_text_content(&jsx).expect("content");
+        let mut parts = content.split("\n\n");
+        assert_eq!(parts.next(), Some("## A Heading Long Enough"));
+        assert!(parts.next().is_some_and(|p| p.starts_with("Body prose")));
+    }
+
+    #[test]
+    fn extract_js_string_value_joins_surrogate_pairs() {
+        assert_eq!(
+            extract_js_string_value(r#"😀 smile" rest"#),
+            Some("\u{1F600} smile".to_string())
         );
     }
 

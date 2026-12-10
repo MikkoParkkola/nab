@@ -69,6 +69,24 @@ pub fn find_content_by_key(value: &serde_json::Value, key: &str) -> Option<Strin
     }
 }
 
+/// Every string value stored under a field named `key`, anywhere in the tree.
+pub(super) fn find_all_by_key(value: &serde_json::Value, key: &str) -> Vec<String> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .flat_map(|(name, child)| match child {
+                serde_json::Value::String(text) if name == key => vec![text.clone()],
+                other => find_all_by_key(other, key),
+            })
+            .collect(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .flat_map(|item| find_all_by_key(item, key))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Returns `true` for a Schema.org type name that denotes an article
 /// (`Article`, `NewsArticle`, `BlogPosting`, `SocialMediaPosting`, `Report`, ...).
 pub(super) fn is_article_type(name: &str) -> bool {
@@ -103,10 +121,13 @@ fn parse_schema_org_json(content: &str) -> Option<serde_json::Value> {
     schema.then_some(value)
 }
 
-/// Returns the longest `articleBody`/`text` of at least 200 bytes on an
-/// article-typed node anywhere in `value`. A long `text` on an Answer, Comment
-/// or other non-article node is not an article body.
-pub(super) fn find_article_body(value: &serde_json::Value) -> Option<&str> {
+/// Collects, in document order, the `articleBody`/`text` strings of at least
+/// 200 bytes on the article-typed nodes of a JSON-LD value. Only JSON-LD
+/// containers are walked (arrays, `@graph`, `mainEntity`), so a long body on a
+/// related or cited article nested under another property does not compete
+/// with the page's own. A long `text` on an Answer, Comment or other
+/// non-article node is not an article body.
+pub(super) fn article_bodies<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
     const MIN_BODY_LEN: usize = 200;
     match value {
         serde_json::Value::Object(map) => {
@@ -117,24 +138,50 @@ pub(super) fn find_article_body(value: &serde_json::Value) -> Option<&str> {
                     .any(|name| name.as_str().is_some_and(is_article_type)),
                 _ => false,
             };
-            let own = is_article
-                .then(|| {
-                    ["articleBody", "text"]
-                        .iter()
-                        .filter_map(|key| map.get(*key).and_then(serde_json::Value::as_str))
-                        .filter(|body| body.len() >= MIN_BODY_LEN && !is_compiled_script(body))
-                        .max_by_key(|body| body.len())
-                })
-                .flatten();
-            own.into_iter()
-                .chain(map.values().filter_map(find_article_body))
-                .max_by_key(|body| body.len())
+            if is_article {
+                for key in ["articleBody", "text"] {
+                    if let Some(body) = map.get(key).and_then(serde_json::Value::as_str)
+                        && body.len() >= MIN_BODY_LEN
+                    {
+                        out.push(body);
+                    }
+                }
+            }
+            for key in ["@graph", "mainEntity"] {
+                if let Some(child) = map.get(key) {
+                    article_bodies(child, out);
+                }
+            }
         }
-        serde_json::Value::Array(items) => items
-            .iter()
-            .filter_map(find_article_body)
-            .max_by_key(|body| body.len()),
-        _ => None,
+        serde_json::Value::Array(items) => {
+            for item in items {
+                article_bodies(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The page's own article body from a JSON-LD value, rendered: the first
+/// body, in document order, that renders to text (a compiled module gives up
+/// its prose, a whitespace-only body is skipped).
+pub(super) fn render_article_body(value: &serde_json::Value) -> String {
+    let mut bodies = Vec::new();
+    article_bodies(value, &mut bodies);
+    bodies
+        .into_iter()
+        .map(render_body)
+        .find(|rendered| !rendered.trim().is_empty())
+        .unwrap_or_default()
+}
+
+/// Render one article body: compiled script yields its prose, anything else
+/// goes through the markup path.
+fn render_body(body: &str) -> String {
+    if is_compiled_script(body) {
+        super::nextjs::extract_jsx_text_content(body).unwrap_or_default()
+    } else {
+        render_markup(body)
     }
 }
 
@@ -151,23 +198,36 @@ pub(super) fn render_spa_content(content: &str) -> String {
     if is_compiled_script(content) {
         // The article's text survives as `children` string literals inside the
         // module. Take it from there; a module with too little of it is a miss.
-        let minified = content.replace("children: \"", "children:\"");
-        return super::nextjs::extract_jsx_text_content(&minified).unwrap_or_default();
+        return render_body(content);
     }
     if let Some(value) = parse_schema_org_json(content) {
-        return find_article_body(&value).map_or_else(String::new, render_markup);
+        return render_article_body(&value);
     }
     render_markup(content)
 }
 
-/// `true` for a compiled MDX module: it defines `_createMdxContent`, or it is
-/// a strict-mode script that reads its runtime from `arguments[0]`. Prose that
-/// merely quotes `arguments[0]` or a JSX snippet is not matched.
+/// `true` for a compiled MDX module: a script that opens with a strict-mode
+/// directive (as `@mdx-js` output does) and then reads its runtime from
+/// `arguments[0]` or defines `_createMdxContent`. Prose that merely quotes or
+/// names those, or opens with the words "use strict" in running text, is not
+/// matched because the directive must be the whole first statement.
 pub fn is_compiled_script(content: &str) -> bool {
-    let trimmed = content.trim_start();
-    content.contains("function _createMdxContent")
-        || ((trimmed.starts_with("\"use strict\"") || trimmed.starts_with("'use strict'"))
-            && content.contains("arguments[0]"))
+    let rest = content.trim_start();
+    let after_directive = ["\"use strict\"", "'use strict'"]
+        .iter()
+        .find_map(|directive| rest.strip_prefix(directive))
+        .map(str::trim_start);
+    after_directive.is_some_and(|body| {
+        let reads_runtime = body.contains("arguments[0]") || body.contains("_createMdxContent");
+        body.starts_with(';') && reads_runtime
+    })
+}
+
+/// Looser check for a whole HTML page, where the module sits inside a JSON or
+/// script string and so does not start at a string boundary.
+pub fn page_holds_compiled_script(html: &str) -> bool {
+    html.contains("use strict")
+        && (html.contains("arguments[0]") || html.contains("_createMdxContent"))
 }
 
 fn render_markup(content: &str) -> String {

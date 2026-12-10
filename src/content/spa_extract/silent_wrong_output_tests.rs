@@ -2,8 +2,9 @@
 //! script is not page text, an empty render is a miss, and one body rule
 //! serves every entry point. Fixtures live under `tests/fixtures/`.
 
+use super::spa::helpers::is_compiled_script;
 use super::{
-    discover_nextjs_content_chunks, extract_jsonld_content, extract_spa_data, is_compiled_script,
+    discover_nextjs_content_chunks, extract_jsonld_content, extract_spa_data,
     is_nextjs_metadata_only,
 };
 use crate::content::html::html_to_markdown_with_url;
@@ -32,8 +33,13 @@ fn compiled_mdx_module_is_not_page_text() {
 #[test]
 fn compiled_mdx_module_gives_up_its_prose_not_its_code() {
     let text = extract_spa_data(MDX_RECOVERABLE).expect("the children literals hold the article");
-    assert!(text.contains("RECOVER-SENTINEL"), "{text}");
-    assert!(text.contains("## Counting the outages"), "{text}");
+    let expected = [
+        "## Counting the outages that never happened",
+        "RECOVER-SENTINEL Quiet maintenance work is the reason a product keeps running, yet it is the first thing a metrics-driven manager cuts.",
+        "A team that measures only visible output will reward the loudest dashboards instead of the quietest fixes.",
+    ]
+    .join("\n\n");
+    assert_eq!(text, expected);
     assert!(!text.contains("_createMdxContent"), "{text}");
     assert!(!text.contains("arguments[0]"), "{text}");
 }
@@ -75,7 +81,12 @@ fn prose_quoting_arguments_and_jsx_is_still_content() {
 
 #[test]
 fn compiled_script_detector_is_narrow() {
-    assert!(is_compiled_script("function _createMdxContent(props) {}"));
+    assert!(is_compiled_script(
+        "\"use strict\";\nconst {jsx: _jsx} = arguments[0];\nfunction _createMdxContent(props) {}"
+    ));
+    assert!(!is_compiled_script(
+        "function _createMdxContent(props) {} appears in an article about MDX."
+    ));
     assert!(is_compiled_script(
         "\"use strict\"; const {jsx: _jsx} = arguments[0]; return 1;"
     ));

@@ -1,6 +1,5 @@
 //! Next.js webpack chunk discovery and URL resolution.
 
-use super::helpers::{first_rendered, strings_longest_first};
 use super::inline::extract_balanced_json;
 
 /// Discover Next.js content chunk URLs from the HTML page.
@@ -29,7 +28,7 @@ pub fn discover_nextjs_content_chunks(html: &str, page_url: &str) -> Vec<String>
 
     // If __NEXT_DATA__ already has substantial content, no need for chunks
     if let Some(page_props) = next_data.get("props").and_then(|p| p.get("pageProps"))
-        && first_rendered(strings_longest_first(page_props, 200)).is_some()
+        && super::nextjs::page_props_have_content(page_props)
     {
         return Vec::new();
     }

@@ -29,7 +29,7 @@ pub use spa::helpers::{find_content_by_key, find_longest_string};
 // Hidden: shared with the CLI diagnostics only. Carrying the signal on
 // `ConversionResult` would touch six constructors and the MCP layer.
 #[doc(hidden)]
-pub use spa::helpers::is_compiled_script;
+pub use spa::helpers::page_holds_compiled_script;
 pub use spa::inline::{
     extract_balanced_json, extract_inline_script_json, unwrap_api_response_bodies,
 };
@@ -136,6 +136,8 @@ pub fn extract_spa_candidate(html: &str) -> Option<SpaCandidate> {
     framework(spa::inline::extract_hidden_code_json(&document))
 }
 
+#[cfg(test)]
+mod silent_round2_tests;
 #[cfg(test)]
 mod silent_wrong_output_tests;
 
