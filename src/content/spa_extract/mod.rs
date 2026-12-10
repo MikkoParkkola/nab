@@ -48,9 +48,10 @@ pub enum SpaSource {
     /// Trusted to beat server-rendered HTML.
     Framework,
     /// An app-wide store assignment (`window.__PRELOADED_STATE__`,
-    /// `__APOLLO_STATE__`, `__NUXT__` and the like) or the catch-all scraper's
-    /// longest string from any `= {...}` assignment. Either can be a bio, a
-    /// keyword list, query variables or CSS, so it only fills a thin result.
+    /// `__APOLLO_STATE__`, `__NUXT__` and the like), the catch-all scraper's
+    /// longest string from any `= {...}` assignment, or the prose read back out
+    /// of a compiled script module. Each can be a bio, a keyword list, query
+    /// variables, CSS or only part of the page, so it only fills a thin result.
     GenericAssignment,
 }
 
@@ -90,18 +91,37 @@ pub fn extract_spa_candidate(html: &str) -> Option<SpaCandidate> {
     };
     let document = scraper::Html::parse_document(html);
 
-    // Try __NEXT_DATA__ (Next.js) — highest priority, most structured
-    if let Some(found) = framework(spa::nextjs::try_extract_script_json(
-        &document,
-        "script#__NEXT_DATA__",
-    )) {
-        return Some(found);
-    }
+    // Page data from a script tag. Text read back out of a compiled script
+    // module is only part of the page (its plain string literals), so it ranks
+    // with the catch-all scraper: it fills a thin result and never replaces a
+    // server-rendered article.
+    let script_data = |selector: &str| {
+        spa::nextjs::try_extract_script_candidate(&document, selector)
+            .filter(|(text, _)| !text.trim().is_empty())
+            .map(|(text, recovered)| SpaCandidate {
+                text,
+                source: if recovered {
+                    SpaSource::GenericAssignment
+                } else {
+                    SpaSource::Framework
+                },
+            })
+    };
 
-    // Try __NUXT_DATA__ / __NUXT_STATE__ (Nuxt.js)
-    for selector in &["script#__NUXT_DATA__", "script#__nuxt-data"] {
-        if let Some(found) = framework(spa::nextjs::try_extract_script_json(&document, selector)) {
-            return Some(found);
+    // Try __NEXT_DATA__ (Next.js, highest priority, most structured), then
+    // __NUXT_DATA__ / __nuxt-data (Nuxt.js). A recovered module is only kept as
+    // the last resort, so later extractors still get their turn.
+    let mut recovered_fallback: Option<SpaCandidate> = None;
+    for selector in [
+        "script#__NEXT_DATA__",
+        "script#__NUXT_DATA__",
+        "script#__nuxt-data",
+    ] {
+        if let Some(found) = script_data(selector) {
+            if found.source == SpaSource::Framework {
+                return Some(found);
+            }
+            recovered_fallback.get_or_insert(found);
         }
     }
 
@@ -133,7 +153,7 @@ pub fn extract_spa_candidate(html: &str) -> Option<SpaCandidate> {
     }
 
     // Try hidden <code> elements with JSON (LinkedIn-style SPA hydration).
-    framework(spa::inline::extract_hidden_code_json(&document))
+    framework(spa::inline::extract_hidden_code_json(&document)).or(recovered_fallback)
 }
 
 #[cfg(test)]

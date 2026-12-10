@@ -1,6 +1,8 @@
 //! Next.js SSR data extraction, JSX text extraction, and metadata detection.
 
-use super::helpers::{find_all_by_key, first_rendered, strings_longest_first};
+use super::helpers::{
+    find_all_by_key, first_rendered, first_rendered_with_origin, strings_longest_first,
+};
 
 // Re-export webpack chunk functions so callers can use `nextjs::discover_*`.
 pub use super::webpack::{
@@ -9,33 +11,40 @@ pub use super::webpack::{
 
 // ── Core extraction ─────────────────────────────────────────────────────────
 
-/// Extract and convert content from a JSON-bearing `<script>` element.
-pub(crate) fn try_extract_script_json(
+/// Extract and convert content from a JSON-bearing `<script>` element, and
+/// whether that text was read back out of a compiled script module.
+pub(crate) fn try_extract_script_candidate(
     document: &scraper::Html,
     css_selector: &str,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let sel = scraper::Selector::parse(css_selector).ok()?;
     let script = document.select(&sel).next()?;
     let json_text = script.text().collect::<String>();
     let data: serde_json::Value = serde_json::from_str(&json_text).ok()?;
-    extract_nextjs_content(&data)
+    extract_nextjs_candidate(&data)
 }
 
 /// Search a Next.js `pageProps` tree for the page's content.
 ///
 /// Next.js stores page data under `props.pageProps`. Candidates are tried
 /// longest first, each skipped when it renders empty (metadata-only JSON-LD,
-/// a compiled script module): named body fields, then any other long string
-/// (sites with proprietary key names such as Stripe's `richContent`), and only
-/// then a summary field.
+/// a compiled script module with too little prose): named body fields, then
+/// any other long string (sites with proprietary key names such as Stripe's
+/// `richContent`), and only then a summary field.
 pub fn extract_nextjs_content(data: &serde_json::Value) -> Option<String> {
+    extract_nextjs_candidate(data).map(|(text, _)| text)
+}
+
+/// [`extract_nextjs_content`] plus whether the text came from a compiled script
+/// module (see `first_rendered_with_origin`).
+fn extract_nextjs_candidate(data: &serde_json::Value) -> Option<(String, bool)> {
     const MIN_CONTENT_LEN: usize = 200;
 
     let page_props = data.get("props")?.get("pageProps")?;
     let (body, summaries) = content_candidates(page_props, MIN_CONTENT_LEN);
 
     // Page content first; a summary only when nothing else renders.
-    first_rendered(body).or_else(|| first_rendered(summaries))
+    first_rendered_with_origin(body).or_else(|| first_rendered_with_origin(summaries))
 }
 
 /// Candidate strings of a `pageProps` tree, as `(body, summaries)`, each longest

@@ -25,6 +25,14 @@ const LONG_PROSE: [&str; 3] = [
 ];
 
 #[test]
+fn prose_from_a_module_fills_a_page_whose_html_has_no_article() {
+    // No server-rendered article here, so the recovered prose is all there is.
+    let html = include_str!("../../../tests/fixtures/silent-mdx-recoverable-children.html");
+    let markdown = crate::content::html::html_to_markdown_with_url(html, None);
+    assert!(markdown.contains("RECOVER-SENTINEL"), "{markdown}");
+}
+
+#[test]
 fn compiled_module_prose_is_recovered_in_order_from_a_json_ld_body() {
     let json = serde_json::json!({
         "@context": "https://schema.org",

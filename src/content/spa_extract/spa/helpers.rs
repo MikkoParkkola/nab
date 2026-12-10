@@ -34,10 +34,20 @@ pub(super) fn strings_longest_first(value: &serde_json::Value, min_len: usize) -
 /// Render `candidates` in order and return the first that is content.
 /// An empty render is a miss (see [`render_spa_content`]).
 pub(super) fn first_rendered(candidates: impl IntoIterator<Item = String>) -> Option<String> {
-    candidates
-        .into_iter()
-        .map(|candidate| render_spa_content(&candidate))
-        .find(|rendered| !rendered.trim().is_empty())
+    first_rendered_with_origin(candidates).map(|(text, _)| text)
+}
+
+/// Like [`first_rendered`], also saying whether the winning candidate was a
+/// compiled script module whose prose was read back out of it. That text is
+/// whatever the module's plain string literals hold, so it can be only part of
+/// the page and must not outrank a server-rendered article.
+pub(super) fn first_rendered_with_origin(
+    candidates: impl IntoIterator<Item = String>,
+) -> Option<(String, bool)> {
+    candidates.into_iter().find_map(|candidate| {
+        let rendered = render_spa_content(&candidate);
+        (!rendered.trim().is_empty()).then(|| (rendered, is_compiled_script(&candidate)))
+    })
 }
 
 /// Recursively walk a JSON value tree looking for a string field named `key`.
