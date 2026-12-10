@@ -135,6 +135,15 @@ jobs:
         env:
           NAB_NET_TESTS: ${{ matrix.net_tests }}
           RUSTFLAGS: ${{ matrix.rustflags }}
+      # The CryptoAPI chain check and the handshake tests in src/tls only run
+      # here. Warnings in that module are errors through #[deny(warnings)] on
+      # it; a crate-wide -Dwarnings would trip the dormant session helpers.
+      - name: TLS unit tests (Windows)
+        if: matrix.name == 'windows-cli-hermetic'
+        run: "cargo test --locked --lib tls::"
+        env:
+          NAB_NET_TESTS: "0"
+          RUSTFLAGS: ${{ matrix.rustflags }}
 
   build:
     name: Build (${{ matrix.name }})

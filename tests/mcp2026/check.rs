@@ -780,6 +780,10 @@ fn pinned_text() -> Result<String, String> {
     Ok(text)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test harness fetching a pinned public schema; not shipped, and the library's TLS builder is not reachable from integration tests' blocking context"
+)]
 fn fetch_pin() -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))

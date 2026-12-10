@@ -108,6 +108,13 @@ async fn render_with_browser(options: BrowserRenderOptions) -> Result<BrowserRen
     }
 
     let _ = rustls::crypto::ring::default_provider().install_default();
+    // CDP stays on tokio-tungstenite's bundled public roots (webpki-roots via
+    // rustls-webpki, which distrusts the compromised eMudhra intermediates). The
+    // shared verifier would widen it to OS-private roots.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "CDP keeps bundled public roots; see comment above"
+    )]
     let (stream, _) = connect_async(request)
         .await
         .context("failed to connect to CDP WebSocket endpoint")?;

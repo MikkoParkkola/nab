@@ -447,7 +447,10 @@ async fn fetch_sherpa_onnx() -> Result<()> {
 async fn download_with_progress(url: &str, dest: &Path) -> Result<()> {
     use futures::StreamExt as _;
 
-    let response = reqwest::get(url)
+    let response = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
+        .build()?
+        .get(url)
+        .send()
         .await
         .with_context(|| format!("GET {url}"))?
         .error_for_status()

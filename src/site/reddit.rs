@@ -66,8 +66,7 @@ impl SiteProvider for RedditProvider {
         // Build a fresh client without http2_prior_knowledge. The AcceleratedClient
         // forces H2 without ALPN negotiation, which causes Reddit to return HTML
         // instead of JSON. A standard client negotiates the protocol via TLS ALPN.
-        let reddit_client = reqwest::Client::builder()
-            .use_rustls_tls()
+        let reddit_client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .gzip(true)
             .brotli(true)
             .connect_timeout(std::time::Duration::from_secs(10))

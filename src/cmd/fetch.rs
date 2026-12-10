@@ -1731,7 +1731,7 @@ fn build_client_with_proxy(proxy_url: &str, no_redirect: bool) -> Result<Acceler
     let profile = nab::random_profile();
     let headers = profile.to_headers();
 
-    let mut builder = reqwest::Client::builder()
+    let mut builder = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
         .proxy(proxy)
         .default_headers(headers.clone());
     if no_redirect {
@@ -1739,7 +1739,7 @@ fn build_client_with_proxy(proxy_url: &str, no_redirect: bool) -> Result<Acceler
     }
 
     let inner_client = builder.build()?;
-    let no_redirect_client = reqwest::Client::builder()
+    let no_redirect_client = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
         .proxy(no_redirect_proxy)
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())

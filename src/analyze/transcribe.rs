@@ -293,7 +293,7 @@ impl VllmTranscriber {
     /// vLLM's OpenAI-compatible endpoint does not return per-segment
     /// timestamps, so `start` and `end` are set to `0.0`.
     pub async fn transcribe(&self, audio_path: &Path) -> Result<Vec<TranscriptSegment>> {
-        let client = reqwest::Client::new();
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2).build()?;
         let text = self.post_audio(&client, audio_path).await?;
         Ok(vec![TranscriptSegment {
             start: 0.0,
@@ -311,7 +311,7 @@ impl VllmTranscriber {
         audio_path: &Path,
         language: &str,
     ) -> Result<Vec<TranscriptSegment>> {
-        let client = reqwest::Client::new();
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2).build()?;
         let text = self
             .post_audio_with_language(&client, audio_path, language)
             .await?;
