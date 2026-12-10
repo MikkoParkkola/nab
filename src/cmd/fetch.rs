@@ -1772,8 +1772,8 @@ pub(super) use super::non_empty;
 #[cfg(test)]
 mod tests {
     use super::{
-        TOR_PROXY_URL, build_client, build_fetch_diagnostics, emptied_sections_diagnostic,
-        enrich_with_ocr_using,
+        FetchOcrEnricher, TOR_PROXY_URL, build_client, build_fetch_diagnostics,
+        emptied_sections_diagnostic, enrich_with_ocr_using,
     };
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
@@ -1821,6 +1821,80 @@ mod tests {
         let markdown = "# Title\n\n![](https://example.com/chart.png)\n";
         let (_, created) = run_ocr_stage(markdown, "<img src=\"/chart.png\" alt=\"\">").await;
         assert_eq!(created, 1);
+    }
+
+    /// An OCR engine that always reads the same text.
+    struct FixedTextEngine;
+
+    #[async_trait::async_trait]
+    impl nab::content::ocr::OcrEngine for FixedTextEngine {
+        fn name(&self) -> &'static str {
+            "fixed_text"
+        }
+        fn supported_languages(&self) -> &'static [&'static str] {
+            &["*"]
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn ocr_image(
+            &self,
+            _image_bytes: &[u8],
+        ) -> Result<nab::content::ocr::OcrResult, nab::content::ocr::OcrError> {
+            Ok(nab::content::ocr::OcrResult {
+                text: "fixed ocr text".to_string(),
+                language: None,
+                confidence: 1.0,
+                regions: vec![],
+            })
+        }
+    }
+
+    /// Serves a few bytes for any request, so the enricher has an "image".
+    async fn spawn_image_server() -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(b"\x89PNG").await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn ocr_text_lands_after_the_image_when_the_markdown_references_it() {
+        let addr = spawn_image_server().await;
+        let image = format!("http://{addr}/chart.png");
+        let html = format!(r#"<img src="{image}" alt="">"#);
+        let markdown = format!("# Title\n\n![]({image})\n\nAfter.");
+        let cache = tempfile::tempdir().expect("tempdir");
+        let http = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
+            .no_proxy()
+            .build()
+            .expect("client");
+
+        let out =
+            enrich_with_ocr_using(&markdown, &html, &format!("http://{addr}/"), &http, || {
+                Ok(FetchOcrEnricher::with_engine_and_cache(
+                    std::sync::Arc::new(FixedTextEngine),
+                    cache.path().to_path_buf(),
+                    3,
+                ))
+            })
+            .await;
+
+        let expected = format!("# Title\n\n![]({image}) [Image: fixed ocr text]\n\nAfter.");
+        assert_eq!(out, expected);
     }
 
     #[test]
