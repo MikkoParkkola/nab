@@ -2,9 +2,11 @@
 //! script is not page text, an empty render is a miss, and one body rule
 //! serves every entry point. Fixtures live under `tests/fixtures/`.
 
-use super::{extract_jsonld_content, extract_spa_data};
+use super::{extract_jsonld_content, extract_spa_data, is_compiled_script};
 use crate::content::html::html_to_markdown_with_url;
 
+const QUOTES_ARGUMENTS: &str =
+    include_str!("../../../tests/fixtures/silent-article-quotes-arguments.html");
 const MDX_WITH_LEDE: &str = include_str!("../../../tests/fixtures/silent-mdx-with-lede.html");
 const MDX_ONLY: &str = include_str!("../../../tests/fixtures/silent-mdx-compiled-only.html");
 const EMPTY_THEN_STRING: &str =
@@ -48,6 +50,25 @@ fn jsonld_entry_point_reads_graph_and_array_type() {
     let document = scraper::Html::parse_document(EMPTY_THEN_JSONLD);
     let text = extract_jsonld_content(&document).expect("@graph node with an array @type");
     assert!(text.contains("GRAPHBODY-SENTINEL"), "{text}");
+}
+
+#[test]
+fn prose_quoting_arguments_and_jsx_is_still_content() {
+    let text = extract_spa_data(QUOTES_ARGUMENTS).expect("an article about JSX is content");
+    assert!(text.contains("QUOTEJS-SENTINEL"), "{text}");
+    assert!(text.contains("arguments[0]"), "{text}");
+}
+
+#[test]
+fn compiled_script_detector_is_narrow() {
+    assert!(is_compiled_script("function _createMdxContent(props) {}"));
+    assert!(is_compiled_script(
+        "\"use strict\"; const {jsx: _jsx} = arguments[0]; return 1;"
+    ));
+    let quoting_prose = "Read the helpers from arguments[0] and call _jsx(x).";
+    let directive_prose = "\"use strict\" is a directive; no runtime here.";
+    assert!(!is_compiled_script(quoting_prose));
+    assert!(!is_compiled_script(directive_prose));
 }
 
 #[test]

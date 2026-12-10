@@ -9,24 +9,35 @@
 /// Skips strings shorter than `min_len` to avoid picking up IDs, slugs, or
 /// short metadata strings.
 pub fn find_longest_string(value: &serde_json::Value, min_len: usize) -> Option<String> {
-    match value {
-        serde_json::Value::String(s) => {
-            if s.len() >= min_len {
-                Some(s.clone())
-            } else {
-                None
-            }
+    strings_longest_first(value, min_len).into_iter().next()
+}
+
+/// Every string of at least `min_len` bytes in a JSON tree, longest first.
+///
+/// Callers that render a candidate try them in order, so a longest string that
+/// is not content (metadata, compiled script) does not hide the next one.
+pub(super) fn strings_longest_first(value: &serde_json::Value, min_len: usize) -> Vec<String> {
+    fn walk(value: &serde_json::Value, min_len: usize, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(s) if s.len() >= min_len => out.push(s.clone()),
+            serde_json::Value::Object(map) => map.values().for_each(|v| walk(v, min_len, out)),
+            serde_json::Value::Array(arr) => arr.iter().for_each(|v| walk(v, min_len, out)),
+            _ => {}
         }
-        serde_json::Value::Object(map) => map
-            .values()
-            .filter_map(|v| find_longest_string(v, min_len))
-            .max_by_key(std::string::String::len),
-        serde_json::Value::Array(arr) => arr
-            .iter()
-            .filter_map(|v| find_longest_string(v, min_len))
-            .max_by_key(std::string::String::len),
-        _ => None,
     }
+    let mut out = Vec::new();
+    walk(value, min_len, &mut out);
+    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    out
+}
+
+/// Render `candidates` in order and return the first that is content.
+/// An empty render is a miss (see [`render_spa_content`]).
+pub(super) fn first_rendered(candidates: impl IntoIterator<Item = String>) -> Option<String> {
+    candidates
+        .into_iter()
+        .map(|candidate| render_spa_content(&candidate))
+        .find(|rendered| !rendered.trim().is_empty())
 }
 
 /// Recursively walk a JSON value tree looking for a string field named `key`.
@@ -95,8 +106,7 @@ fn parse_schema_org_json(content: &str) -> Option<serde_json::Value> {
 /// Returns the longest `articleBody`/`text` of at least 200 bytes on an
 /// article-typed node anywhere in `value`. A long `text` on an Answer, Comment
 /// or other non-article node is not an article body.
-fn find_article_body(value: &serde_json::Value) -> Option<&str> {
-    // Mirrors `MIN_CONTENT_LEN` in `jsonld.rs`.
+pub(super) fn find_article_body(value: &serde_json::Value) -> Option<&str> {
     const MIN_BODY_LEN: usize = 200;
     match value {
         serde_json::Value::Object(map) => {
@@ -133,11 +143,27 @@ fn find_article_body(value: &serde_json::Value) -> Option<&str> {
 /// Serialized Schema.org JSON is data, not markup: it renders as its article
 /// body, or as an empty string when it is metadata only (headline, author,
 /// dates), so the caller falls through to readability extraction (MIK-8673).
+/// A compiled script module (MDX output) is not page text either and also
+/// renders as an empty string. Empty is the one "not content" signal: every
+/// extractor treats it as a miss and moves on.
 pub(super) fn render_spa_content(content: &str) -> String {
+    if is_compiled_script(content) {
+        return String::new();
+    }
     if let Some(value) = parse_schema_org_json(content) {
         return find_article_body(&value).map_or_else(String::new, render_markup);
     }
     render_markup(content)
+}
+
+/// `true` for a compiled MDX module: it defines `_createMdxContent`, or it is
+/// a strict-mode script that reads its runtime from `arguments[0]`. Prose that
+/// merely quotes `arguments[0]` or a JSX snippet is not matched.
+pub fn is_compiled_script(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    content.contains("_createMdxContent")
+        || ((trimmed.starts_with("\"use strict\"") || trimmed.starts_with("'use strict'"))
+            && content.contains("arguments[0]"))
 }
 
 fn render_markup(content: &str) -> String {

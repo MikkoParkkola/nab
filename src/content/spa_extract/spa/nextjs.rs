@@ -1,6 +1,8 @@
 //! Next.js SSR data extraction, JSX text extraction, and metadata detection.
 
-use super::helpers::{find_content_by_key, find_longest_string, render_spa_content};
+use super::helpers::{
+    find_content_by_key, find_longest_string, first_rendered, strings_longest_first,
+};
 
 // Re-export webpack chunk functions so callers can use `nextjs::discover_*`.
 pub use super::webpack::{
@@ -61,22 +63,17 @@ pub fn extract_nextjs_content(data: &serde_json::Value) -> Option<String> {
     let page_props = data.get("props")?.get("pageProps")?;
 
     // Strategy 1: named-key search across the entire pageProps subtree
-    let mut best: Option<String> = None;
-    for key in CONTENT_KEYS {
-        if let Some(found) = find_content_by_key(page_props, key) {
-            let current_best_len = best.as_deref().map_or(0, str::len);
-            if found.len() >= MIN_CONTENT_LEN && found.len() > current_best_len {
-                best = Some(found);
-            }
-        }
-    }
+    let mut named: Vec<String> = CONTENT_KEYS
+        .iter()
+        .filter_map(|key| find_content_by_key(page_props, key))
+        .filter(|found| found.len() >= MIN_CONTENT_LEN)
+        .collect();
+    named.sort_by_key(|found| std::cmp::Reverse(found.len()));
 
-    // Strategy 2: longest-string fallback for unknown CMS structures.
-    if best.is_none() {
-        best = find_longest_string(page_props, MIN_CONTENT_LEN);
-    }
-
-    best.map(|content| render_spa_content(&content))
+    // Strategy 2: longest-string fallback for unknown CMS structures. Either
+    // strategy skips a string that renders empty (metadata, compiled script).
+    first_rendered(named)
+        .or_else(|| first_rendered(strings_longest_first(page_props, MIN_CONTENT_LEN)))
 }
 
 // ── Metadata-only detection ─────────────────────────────────────────────────

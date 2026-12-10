@@ -1480,7 +1480,23 @@ fn build_fetch_diagnostics(
         }
     }
 
-    if let Some(thin) = classify_thin_content(content_type, html_len, markdown_len, quality) {
+    let thin = classify_thin_content(content_type, html_len, markdown_len, quality);
+
+    // The extractors skip a compiled script module as page text. When nothing
+    // better was found, say so instead of returning a silent near-empty page.
+    if (thin.is_some() || body_text.trim().is_empty())
+        && nab::content::spa_extract::is_compiled_script(raw_text)
+    {
+        warnings.push(
+            "Page text not found: the page's body is a compiled script module (MDX), not \
+             readable text, so it was left out.\nTry:\n1. nab browser <url>  (explicit \
+             external-CDP browser rendering)\n2. nab fetch --remote-fallback <url>  (public \
+             URLs only; sends the URL to r.jina.ai)"
+                .to_string(),
+        );
+    }
+
+    if let Some(thin) = thin {
         warnings.push(thin_content_message(thin));
         if !allow_jina_fallback {
             warnings.push(
@@ -1935,6 +1951,40 @@ mod tests {
     }
 
     // ── Tor / proxy routing tests ─────────────────────────────────────────────
+
+    #[test]
+    fn diagnostics_say_so_when_the_only_body_is_a_compiled_mdx_module() {
+        let raw = "<html><body><script>function _createMdxContent(props) {}</script></body></html>";
+        let warnings =
+            build_fetch_diagnostics(200, raw, Some("text/html"), 25_000, "", None, false);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("Page text not found")),
+            "expected a compiled-module warning, got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_stay_quiet_when_readable_text_was_found_beside_a_compiled_module() {
+        let raw = "<html><body><script>function _createMdxContent(props) {}</script></body></html>";
+        let article = "A readable paragraph of the article. ".repeat(40);
+        let warnings = build_fetch_diagnostics(
+            200,
+            raw,
+            Some("text/html"),
+            raw.len(),
+            &article,
+            None,
+            false,
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("Page text not found")),
+            "got: {warnings:?}"
+        );
+    }
 
     #[test]
     fn tor_proxy_url_uses_socks5h_scheme() {

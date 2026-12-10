@@ -1,7 +1,10 @@
 //! Generic inline `<script>` variable assignment extraction, hidden `<code>` JSON
 //! extraction, and balanced-JSON parser.
 
-use super::helpers::{collect_text_from_json, render_spa_content, strip_html_comment_wrapper};
+use super::helpers::{
+    collect_text_from_json, first_rendered, render_spa_content, strings_longest_first,
+    strip_html_comment_wrapper,
+};
 use super::nextjs::extract_nextjs_content;
 use crate::content::spa_extract::SpaSource;
 
@@ -143,16 +146,18 @@ fn extract_content_from_generic_inline_assignments(
 }
 
 fn extract_content_from_json_slice(json_start: &str, min_content_len: usize) -> Option<String> {
-    use super::helpers::find_longest_string;
-
     let json_str = extract_balanced_json(json_start)?;
     let data = serde_json::from_str::<serde_json::Value>(json_str).ok()?;
 
-    if let Some(content) = extract_nextjs_content(&data) {
-        return Some(content);
+    // A Next.js envelope's page content is `props.pageProps`. Its other props
+    // are app-wide state (a Redux or Apollo store), whose longest string is
+    // arbitrary, so they are never searched (MIK-9717).
+    if data.get("props").is_some() {
+        return extract_nextjs_content(&data);
     }
 
-    find_longest_string(&data, min_content_len).map(|content| render_spa_content(&content))
+    extract_nextjs_content(&data)
+        .or_else(|| first_rendered(strings_longest_first(&data, min_content_len)))
 }
 
 /// Extract a balanced JSON object or array from the beginning of a string.
