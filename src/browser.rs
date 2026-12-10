@@ -767,8 +767,10 @@ impl Drop for ContextGuard {
         let context = self.context.clone();
         runtime.spawn(async move {
             let dispose = page.execute(DisposeBrowserContextParams::new(context));
-            if let Err(err) = tokio::time::timeout(CLEANUP_TIMEOUT, dispose).await {
-                warn!("render context disposal after a cancelled render timed out: {err}");
+            match tokio::time::timeout(CLEANUP_TIMEOUT, dispose).await {
+                Ok(Ok(_)) => debug!("disposed the context of a cancelled render"),
+                Ok(Err(err)) => warn!("disposing a cancelled render's context failed: {err}"),
+                Err(_) => warn!("disposing a cancelled render's context timed out"),
             }
         });
     }
@@ -1881,6 +1883,41 @@ try {{
         (port, lines)
     }
 
+    /// A UDP socket on `ip` standing in for a STUN server: its port, a count
+    /// of the datagrams it gets, and the task counting them.
+    #[cfg(feature = "browser")]
+    async fn stun_counter(
+        ip: std::net::IpAddr,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let socket = tokio::net::UdpSocket::bind((ip, 0))
+            .await
+            .expect("stun socket");
+        let port = socket.local_addr().expect("stun addr").port();
+        let packets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&packets);
+        let task = tokio::spawn(async move {
+            let mut datagram = vec![0u8; 1500];
+            while socket.recv_from(&mut datagram).await.is_ok() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        (port, packets, task)
+    }
+
+    /// Prints nab's own debug and warning log in a live test run with
+    /// `--nocapture`.
+    #[cfg(feature = "browser")]
+    fn show_nab_log() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("nab=debug")
+            .with_test_writer()
+            .try_init();
+    }
+
     /// The live suite's setup: requires `NAB_LIVE_CHROME=1` and returns this
     /// host's non-loopback address, allowlisted for the render.
     #[cfg(feature = "browser")]
@@ -1916,18 +1953,7 @@ try {{
         let (report_port, reports) = recording_listener(lan_ip).await;
         let (loop_port, loop_hits) =
             counting_listener(std::net::IpAddr::from([127, 0, 0, 1])).await;
-        let stun = tokio::net::UdpSocket::bind((lan_ip, 0))
-            .await
-            .expect("stun socket");
-        let stun_port = stun.local_addr().expect("stun addr").port();
-        let stun_packets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counted = std::sync::Arc::clone(&stun_packets);
-        let stun_task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 1500];
-            while stun.recv_from(&mut buf).await.is_ok() {
-                counted.fetch_add(1, Ordering::SeqCst);
-            }
-        });
+        let (stun_port, stun_packets, stun_task) = stun_counter(lan_ip).await;
         let popup = format!(
             r"<html><body><p>popup</p><script>
 const kind = typeof RTCPeerConnection + '-' + typeof Worker;
@@ -2039,12 +2065,25 @@ document.getElementById('f').submit();
             listed.map(|r| r.result.browser_context_ids.len())
         };
         let before = contexts().await;
+        // Show nab's own account of the disposal (debug and warn lines).
+        show_nab_log();
         let url = format!("http://{lan_ip}:{stall_port}/");
         let cancelled =
             tokio::time::timeout(Duration::from_secs(4), browser.render_markdown(&url)).await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let after = contexts().await;
-        println!("PROBE cancel: render {cancelled:?}; contexts before {before:?} after {after:?}");
+        // The guard disposes in a spawned task bounded at 5 s: poll for 6 s.
+        let cancelled_at = std::time::Instant::now();
+        let mut after = contexts().await;
+        while after.as_ref().ok() != before.as_ref().ok()
+            && cancelled_at.elapsed() < Duration::from_secs(6)
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            after = contexts().await;
+        }
+        let waited = cancelled_at.elapsed();
+        println!(
+            "PROBE cancel: render {cancelled:?}; contexts before {before:?} after {after:?} \
+             (after {waited:?})"
+        );
         drop(browser);
         let _ = child.kill();
         let _ = child.wait();
