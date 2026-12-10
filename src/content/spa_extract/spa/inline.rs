@@ -2,8 +2,7 @@
 //! extraction, and balanced-JSON parser.
 
 use super::helpers::{
-    collect_text_from_json, first_rendered, render_spa_content, strings_longest_first,
-    strip_html_comment_wrapper,
+    collect_text_from_json, first_rendered, strings_longest_first, strip_html_comment_wrapper,
 };
 use super::nextjs::extract_nextjs_content;
 use crate::content::spa_extract::SpaSource;
@@ -151,8 +150,13 @@ fn extract_content_from_json_slice(json_start: &str, min_content_len: usize) -> 
 
     // A Next.js envelope's page content is `props.pageProps`. Its other props
     // are app-wide state (a Redux or Apollo store), whose longest string is
-    // arbitrary, so they are never searched (MIK-9717).
-    if data.get("props").is_some() {
+    // arbitrary, so they are never searched (MIK-9717). A generic store that
+    // merely has a `props` key is not a Next envelope and keeps the fallback.
+    let is_next_envelope = data
+        .get("props")
+        .is_some_and(|props| props.get("pageProps").is_some())
+        || data.get("buildId").is_some();
+    if is_next_envelope {
         return extract_nextjs_content(&data);
     }
 
@@ -239,11 +243,12 @@ pub(crate) fn extract_hidden_code_json(document: &scraper::Html) -> Option<Strin
         return None;
     }
 
-    all_text
+    let mut candidates: Vec<String> = all_text
         .into_iter()
         .filter(|s| s.len() >= MIN_CONTENT_LEN)
-        .max_by_key(std::string::String::len)
-        .map(|content| render_spa_content(&content))
+        .collect();
+    candidates.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    first_rendered(candidates)
 }
 
 /// Unwrap pre-fetched API response envelopes from a JSON value.

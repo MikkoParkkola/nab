@@ -1483,10 +1483,8 @@ fn build_fetch_diagnostics(
     let thin = classify_thin_content(content_type, html_len, markdown_len, quality);
 
     // The extractors skip a compiled script module as page text. When nothing
-    // better was found, say so instead of returning a silent near-empty page.
-    if (thin.is_some() || body_text.trim().is_empty())
-        && nab::content::spa_extract::is_compiled_script(raw_text)
-    {
+    // readable came back, say so instead of returning a silent empty page.
+    if body_text.trim().is_empty() && nab::content::spa_extract::is_compiled_script(raw_text) {
         warnings.push(
             "Page text not found: the page's body is a compiled script module (MDX), not \
              readable text, so it was left out.\nTry:\n1. nab browser <url>  (explicit \
@@ -1975,6 +1973,26 @@ mod tests {
             Some("text/html"),
             raw.len(),
             &article,
+            None,
+            false,
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("Page text not found")),
+            "got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_stay_quiet_for_a_short_real_article_beside_a_compiled_module() {
+        let raw = "<html><body><script>function _createMdxContent(props) {}</script></body></html>";
+        let warnings = build_fetch_diagnostics(
+            200,
+            raw,
+            Some("text/html"),
+            25_000,
+            "A short but real article body.",
             None,
             false,
         );

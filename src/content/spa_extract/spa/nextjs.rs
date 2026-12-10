@@ -1,8 +1,6 @@
 //! Next.js SSR data extraction, JSX text extraction, and metadata detection.
 
-use super::helpers::{
-    find_content_by_key, find_longest_string, first_rendered, strings_longest_first,
-};
+use super::helpers::{find_content_by_key, first_rendered, strings_longest_first};
 
 // Re-export webpack chunk functions so callers can use `nextjs::discover_*`.
 pub use super::webpack::{
@@ -99,7 +97,9 @@ pub fn is_nextjs_metadata_only(html: &str) -> bool {
     };
 
     if let Some(page_props) = next_data.get("props").and_then(|p| p.get("pageProps")) {
-        find_longest_string(page_props, 200).is_none()
+        // Compiled script and metadata strings are not page content, so they
+        // do not count against "metadata only" either.
+        first_rendered(strings_longest_first(page_props, 200)).is_none()
     } else {
         true
     }

@@ -122,7 +122,7 @@ pub(super) fn find_article_body(value: &serde_json::Value) -> Option<&str> {
                     ["articleBody", "text"]
                         .iter()
                         .filter_map(|key| map.get(*key).and_then(serde_json::Value::as_str))
-                        .filter(|body| body.len() >= MIN_BODY_LEN)
+                        .filter(|body| body.len() >= MIN_BODY_LEN && !is_compiled_script(body))
                         .max_by_key(|body| body.len())
                 })
                 .flatten();
@@ -143,12 +143,16 @@ pub(super) fn find_article_body(value: &serde_json::Value) -> Option<&str> {
 /// Serialized Schema.org JSON is data, not markup: it renders as its article
 /// body, or as an empty string when it is metadata only (headline, author,
 /// dates), so the caller falls through to readability extraction (MIK-8673).
-/// A compiled script module (MDX output) is not page text either and also
-/// renders as an empty string. Empty is the one "not content" signal: every
-/// extractor treats it as a miss and moves on.
+/// A compiled script module (MDX output) is not page text either: its text is
+/// recovered from its `children` literals, and a module that holds too little
+/// of it renders as an empty string. Empty is the one "not content" signal:
+/// every extractor treats it as a miss and moves on.
 pub(super) fn render_spa_content(content: &str) -> String {
     if is_compiled_script(content) {
-        return String::new();
+        // The article's text survives as `children` string literals inside the
+        // module. Take it from there; a module with too little of it is a miss.
+        let minified = content.replace("children: \"", "children:\"");
+        return super::nextjs::extract_jsx_text_content(&minified).unwrap_or_default();
     }
     if let Some(value) = parse_schema_org_json(content) {
         return find_article_body(&value).map_or_else(String::new, render_markup);
@@ -161,7 +165,7 @@ pub(super) fn render_spa_content(content: &str) -> String {
 /// merely quotes `arguments[0]` or a JSX snippet is not matched.
 pub fn is_compiled_script(content: &str) -> bool {
     let trimmed = content.trim_start();
-    content.contains("_createMdxContent")
+    content.contains("function _createMdxContent")
         || ((trimmed.starts_with("\"use strict\"") || trimmed.starts_with("'use strict'"))
             && content.contains("arguments[0]"))
 }

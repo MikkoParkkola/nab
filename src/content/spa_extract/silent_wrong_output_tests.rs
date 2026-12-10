@@ -2,13 +2,18 @@
 //! script is not page text, an empty render is a miss, and one body rule
 //! serves every entry point. Fixtures live under `tests/fixtures/`.
 
-use super::{extract_jsonld_content, extract_spa_data, is_compiled_script};
+use super::{
+    discover_nextjs_content_chunks, extract_jsonld_content, extract_spa_data, is_compiled_script,
+    is_nextjs_metadata_only,
+};
 use crate::content::html::html_to_markdown_with_url;
 
 const QUOTES_ARGUMENTS: &str =
     include_str!("../../../tests/fixtures/silent-article-quotes-arguments.html");
 const MDX_WITH_LEDE: &str = include_str!("../../../tests/fixtures/silent-mdx-with-lede.html");
 const MDX_ONLY: &str = include_str!("../../../tests/fixtures/silent-mdx-compiled-only.html");
+const MDX_RECOVERABLE: &str =
+    include_str!("../../../tests/fixtures/silent-mdx-recoverable-children.html");
 const EMPTY_THEN_STRING: &str =
     include_str!("../../../tests/fixtures/silent-empty-render-next-string.html");
 const EMPTY_THEN_JSONLD: &str =
@@ -20,6 +25,15 @@ const STORE_UNDER_PROPS: &str =
 fn compiled_mdx_module_is_not_page_text() {
     let text = extract_spa_data(MDX_WITH_LEDE).expect("the lede is the page text");
     assert!(text.contains("Quiet maintenance work"), "{text}");
+    assert!(!text.contains("_createMdxContent"), "{text}");
+    assert!(!text.contains("arguments[0]"), "{text}");
+}
+
+#[test]
+fn compiled_mdx_module_gives_up_its_prose_not_its_code() {
+    let text = extract_spa_data(MDX_RECOVERABLE).expect("the children literals hold the article");
+    assert!(text.contains("RECOVER-SENTINEL"), "{text}");
+    assert!(text.contains("## Counting the outages"), "{text}");
     assert!(!text.contains("_createMdxContent"), "{text}");
     assert!(!text.contains("arguments[0]"), "{text}");
 }
@@ -66,9 +80,90 @@ fn compiled_script_detector_is_narrow() {
         "\"use strict\"; const {jsx: _jsx} = arguments[0]; return 1;"
     ));
     let quoting_prose = "Read the helpers from arguments[0] and call _jsx(x).";
+    let naming_prose = "The compiler emits a helper named _createMdxContent for each post.";
     let directive_prose = "\"use strict\" is a directive; no runtime here.";
     assert!(!is_compiled_script(quoting_prose));
+    assert!(!is_compiled_script(naming_prose));
     assert!(!is_compiled_script(directive_prose));
+}
+
+#[test]
+fn generic_store_with_a_props_key_keeps_its_fallback() {
+    // A store that merely has a `props` key is not a Next.js envelope.
+    let body = "STOREPROPS-SENTINEL readable text held by a generic store. ".repeat(6);
+    let html = format!(
+        r#"<html><body><script>window.__APOLLO_STATE__ = {{"props":{{"note":"{body}"}}}};</script></body></html>"#
+    );
+    let text = extract_spa_data(&html).expect("the store's only text is the fallback");
+    assert!(text.contains("STOREPROPS-SENTINEL"), "{text}");
+}
+
+#[test]
+fn json_ld_body_that_is_a_compiled_module_is_skipped() {
+    let module = format!(
+        "\"use strict\"; const {{jsx: _jsx}} = arguments[0]; {}",
+        "return _jsx(Fragment, {}); ".repeat(12)
+    );
+    let json = serde_json::json!({
+        "@context": "https://schema.org",
+        "@type": "Article",
+        "articleBody": module,
+    });
+    let html = format!(r#"<script type="application/ld+json">{json}</script>"#);
+    let document = scraper::Html::parse_document(&html);
+    assert_eq!(extract_jsonld_content(&document), None);
+}
+
+#[test]
+fn gatsby_payload_tries_the_sibling_when_the_longest_string_is_not_content() {
+    let article = "GATSBYSIB-SENTINEL the shorter sibling is the article. ".repeat(4);
+    let payload = serde_json::json!({"result": {"seo": metadata_only_json(), "body": article}});
+    let html = format!(r#"<script type="application/json" data-gatsby-ssr>{payload}</script>"#);
+    let text = extract_spa_data(&html).expect("the sibling string is the article");
+    assert!(text.contains("GATSBYSIB-SENTINEL"), "{text}");
+}
+
+#[test]
+fn sveltekit_payload_tries_the_sibling_when_the_longest_string_is_not_content() {
+    let article = "SVELTESIB-SENTINEL the shorter sibling is the article. ".repeat(4);
+    let payload =
+        serde_json::json!({"status": 200, "body": {"seo": metadata_only_json(), "text": article}});
+    let html = format!(
+        r#"<script type="application/json" data-sveltekit-fetched data-url="/p">{payload}</script>"#
+    );
+    let text = extract_spa_data(&html).expect("the sibling string is the article");
+    assert!(text.contains("SVELTESIB-SENTINEL"), "{text}");
+}
+
+#[test]
+fn angular_state_tries_the_sibling_when_the_longest_string_is_not_content() {
+    let article = "ANGULARSIB-SENTINEL the shorter sibling is the article. ".repeat(4);
+    let state = serde_json::json!({"k": {"body": {"seo": metadata_only_json(), "text": article}}});
+    let html = format!(r#"<script id="serverApp-state" type="application/json">{state}</script>"#);
+    let text = extract_spa_data(&html).expect("the sibling string is the article");
+    assert!(text.contains("ANGULARSIB-SENTINEL"), "{text}");
+}
+
+/// Serialized Schema.org JSON with no article body: it renders as empty, and
+/// it is longer than the article string placed beside it in the tests above.
+fn metadata_only_json() -> String {
+    serde_json::json!({
+        "@context": "https://schema.org",
+        "@type": "Article",
+        "headline": "Metadata only, and the longest string in this payload",
+        "author": {"@type": "Person", "name": "A. Writer"},
+        "publisher": {"@type": "Organization", "name": "Example Press"},
+        "mainEntityOfPage": "https://example.com/posts/sibling",
+    })
+    .to_string()
+}
+
+#[test]
+fn a_rejected_compiled_module_leaves_chunk_recovery_open() {
+    let html = MDX_ONLY.replace(r#"{"props":"#, r#"{"buildId":"b1","props":"#);
+    assert!(is_nextjs_metadata_only(&html));
+    let found = discover_nextjs_content_chunks(&html, "https://example.com/p");
+    assert_eq!(found, vec!["b1".to_string()]);
 }
 
 #[test]
