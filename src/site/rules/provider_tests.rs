@@ -95,24 +95,52 @@ fn twitter_rule_and_article_predicate_agree_on_article_urls() {
     // two must agree on every article-shaped URL (the TOML cannot call the
     // Rust predicate, so this test is what keeps them in step).
     let p = twitter_provider();
-    for url in [
-        "https://x.com/i/article/1",
-        "https://www.x.com/i/article/1",
-        "https://mobile.x.com/i/article/1",
-        "https://twitter.com/i/article/1",
-        "https://www.twitter.com/i/article/1",
-        "https://mobile.twitter.com/i/article/1",
-        "HTTPS://TWITTER.COM/i/article/1",
-        "https://x.com/i/article/abc",
-        "https://api.fxtwitter.com/i/article/1",
-        "https://vxtwitter.com/i/article/1",
-        "https://evil.test/x.com/i/article/1",
-    ] {
-        assert_eq!(
-            p.matches(url),
-            crate::url_class::is_x_article_url(url),
-            "rule and predicate disagree on {url}"
-        );
+    // Every candidate host, scheme and article-shaped path, crossed: a host
+    // or path form added to only one side shows up as a disagreement.
+    let hosts = [
+        "x.com",
+        "twitter.com",
+        "www.x.com",
+        "www.twitter.com",
+        "mobile.x.com",
+        "mobile.twitter.com",
+        "m.x.com",
+        "m.twitter.com",
+        "api.x.com",
+        "api.twitter.com",
+        "X.COM",
+        "TWITTER.COM",
+        "fxtwitter.com",
+        "api.fxtwitter.com",
+        "vxtwitter.com",
+        "fixupx.com",
+        "nitter.net",
+        "xtwitter.com",
+        "evil.test/x.com",
+        "evil.test/twitter.com",
+    ];
+    let paths = [
+        "/i/article/1",
+        "/i/article/123?s=20",
+        "/i/article/123#top",
+        "/i/article/123/",
+        "/i/article/123abc",
+        "/i/article/abc",
+        "/i/article/",
+        "/i/articles/1",
+        "/I/ARTICLE/1",
+    ];
+    for scheme in ["https", "http", "HTTPS", "ftp"] {
+        for host in hosts {
+            for path in paths {
+                let url = format!("{scheme}://{host}{path}");
+                assert_eq!(
+                    p.matches(&url),
+                    crate::url_class::is_x_article_url(&url),
+                    "rule and predicate disagree on {url}"
+                );
+            }
+        }
     }
 }
 
@@ -330,10 +358,18 @@ async fn failed_primary_without_fallbacks_names_the_failure() {
         .extract(&url, &client, None, None)
         .await
         .expect_err("a failed primary request must fail");
-    let msg = err.to_string();
-    assert!(msg.contains("primary request failed"), "{msg}");
-    assert!(msg.contains("500"), "{msg}");
-    assert!(!msg.contains("not-found envelope"), "{msg}");
+    let top = err.to_string();
+    assert!(top.contains("primary request failed"), "{top}");
+    assert!(top.contains("/api"), "the top line names the request: {top}");
+    let full = format!("{err:#}");
+    assert!(full.contains("500"), "{full}");
+    assert!(!full.contains("not-found envelope"), "{full}");
+    // The cause stays a typed source, not just text.
+    assert!(
+        err.chain()
+            .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some()),
+        "source chain lost: {full}"
+    );
 }
 
 #[tokio::test]

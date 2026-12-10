@@ -47,6 +47,17 @@ pub fn is_x_article_url(url: &str) -> bool {
     X_ARTICLE_RE.is_match(url)
 }
 
+/// The `x.com` form of an X Article URL, or `None` when `url` is not one.
+///
+/// X serves Articles from `x.com`, and the login cookies that matter are
+/// `x.com`'s: a `twitter.com` (or `www.`/`mobile.`) article URL redirects
+/// there. The authed render looks up cookies for, scopes cookies to and
+/// navigates to this URL.
+#[must_use]
+pub fn canonical_x_article_url(url: &str) -> Option<String> {
+    is_x_article_url(url).then(|| url.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +125,47 @@ mod tests {
         assert!(!is_x_article_url(
             "https://evil.test/twitter.com/i/article/1"
         ));
+    }
+
+    #[test]
+    fn x_article_url_requires_a_whole_numeric_id() {
+        // The id is the whole segment: digits, then the end, `/`, `?` or `#`.
+        assert!(!is_x_article_url("https://x.com/i/article/123abc"));
+        assert!(!is_x_article_url("https://twitter.com/i/article/1x"));
+        assert!(!is_x_article_url("https://x.com/i/article/12.3"));
+        assert!(is_x_article_url("https://x.com/i/article/123?s=20"));
+        assert!(is_x_article_url("https://x.com/i/article/123#top"));
+        assert!(is_x_article_url("https://x.com/i/article/123/"));
+    }
+
+    #[test]
+    fn canonical_x_article_url_moves_every_article_host_to_x_com() {
+        for (url, canonical) in [
+            (
+                "https://twitter.com/i/article/1?s=20",
+                "https://x.com/i/article/1?s=20",
+            ),
+            (
+                "https://www.twitter.com/i/article/1",
+                "https://x.com/i/article/1",
+            ),
+            (
+                "https://mobile.twitter.com/i/article/1#a",
+                "https://x.com/i/article/1#a",
+            ),
+            ("https://www.x.com/i/article/1", "https://x.com/i/article/1"),
+            ("https://x.com/i/article/1", "https://x.com/i/article/1"),
+        ] {
+            assert_eq!(
+                canonical_x_article_url(url).as_deref(),
+                Some(canonical),
+                "{url}"
+            );
+        }
+        assert_eq!(canonical_x_article_url("https://x.com/home"), None);
+        assert_eq!(
+            canonical_x_article_url("https://twitter.com/u/status/1"),
+            None
+        );
     }
 }
