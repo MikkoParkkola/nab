@@ -1,6 +1,6 @@
 //! `SvelteKit` prefetch data block extraction.
 
-use super::helpers::{find_longest_string, render_spa_content};
+use super::helpers::{first_rendered, strings_longest_first};
 
 /// Extract content from `SvelteKit`'s prefetch data script blocks.
 ///
@@ -20,7 +20,7 @@ pub(crate) fn extract_sveltekit_data(document: &scraper::Html) -> Option<String>
         scraper::Selector::parse(r#"script[type="application/json"][data-sveltekit-fetched]"#)
             .ok()?;
 
-    let mut best: Option<String> = None;
+    let mut candidates: Vec<String> = Vec::new();
 
     for script in document.select(&sel) {
         let json_text = script.text().collect::<String>();
@@ -38,15 +38,11 @@ pub(crate) fn extract_sveltekit_data(document: &scraper::Html) -> Option<String>
             _ => value.clone(),
         };
 
-        if let Some(text) = find_longest_string(&payload, MIN_CONTENT_LEN) {
-            let current_best_len = best.as_deref().map_or(0, str::len);
-            if text.len() > current_best_len {
-                best = Some(text);
-            }
-        }
+        candidates.extend(strings_longest_first(&payload, MIN_CONTENT_LEN));
     }
 
-    best.map(|content| render_spa_content(&content))
+    candidates.sort_by_key(|text| std::cmp::Reverse(text.len()));
+    first_rendered(candidates)
 }
 
 #[cfg(test)]

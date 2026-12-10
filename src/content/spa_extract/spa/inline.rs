@@ -1,7 +1,9 @@
 //! Generic inline `<script>` variable assignment extraction, hidden `<code>` JSON
 //! extraction, and balanced-JSON parser.
 
-use super::helpers::{collect_text_from_json, render_spa_content, strip_html_comment_wrapper};
+use super::helpers::{
+    collect_text_from_json, first_rendered, strings_longest_first, strip_html_comment_wrapper,
+};
 use super::nextjs::extract_nextjs_content;
 use crate::content::spa_extract::SpaSource;
 
@@ -57,19 +59,24 @@ pub(crate) fn extract_inline_script_json_with_source(html: &str) -> Option<(Stri
 
     // Each tier searches every script before the next tier starts, so script
     // order cannot let a store outrank page data.
-    let first_named = |patterns: &[&str]| {
+    let first_named = |patterns: &[&str], scope: Scope| {
         scripts.iter().find_map(|script_text| {
             patterns.iter().find_map(|pattern| {
-                extract_content_from_named_inline_assignment(script_text, pattern, MIN_CONTENT_LEN)
+                extract_content_from_named_inline_assignment(
+                    script_text,
+                    pattern,
+                    MIN_CONTENT_LEN,
+                    scope,
+                )
             })
         })
     };
-    if let Some(content) = first_named(PAGE_DATA_PATTERNS) {
+    if let Some(content) = first_named(PAGE_DATA_PATTERNS, Scope::PageDataOnly) {
         return Some((content, SpaSource::Framework));
     }
     // A store still outranks the catch-all scraper, and skipping the scraper
     // here keeps it from rescanning a multi-megabyte store at every `=`.
-    if let Some(content) = first_named(STORE_PATTERNS) {
+    if let Some(content) = first_named(STORE_PATTERNS, Scope::Any) {
         return Some((content, SpaSource::GenericAssignment));
     }
 
@@ -78,7 +85,11 @@ pub(crate) fn extract_inline_script_json_with_source(html: &str) -> Option<(Stri
     scripts
         .iter()
         .filter_map(|script_text| {
-            extract_content_from_generic_inline_assignments(script_text, MIN_CONTENT_LEN)
+            extract_content_from_generic_inline_assignments(
+                script_text,
+                MIN_CONTENT_LEN,
+                PAGE_DATA_PATTERNS,
+            )
         })
         .max_by_key(String::len)
         .map(|content| (content, SpaSource::GenericAssignment))
@@ -91,6 +102,7 @@ fn extract_content_from_named_inline_assignment(
     script_text: &str,
     pattern: &str,
     min_content_len: usize,
+    scope: Scope,
 ) -> Option<String> {
     script_text
         .match_indices(pattern)
@@ -103,13 +115,14 @@ fn extract_content_from_named_inline_assignment(
                 .char_indices()
                 .find(|(_, c)| *c == '{' || *c == '[')
                 .map(|(idx, _)| idx)?;
-            extract_content_from_json_slice(&after_eq[json_offset..], min_content_len)
+            extract_content_from_json_slice(&after_eq[json_offset..], min_content_len, scope).0
         })
 }
 
 fn extract_content_from_generic_inline_assignments(
     script_text: &str,
     min_content_len: usize,
+    page_data_targets: &[&str],
 ) -> Option<String> {
     let mut best: Option<String> = None;
     let mut search_from = 0;
@@ -127,32 +140,73 @@ fn extract_content_from_generic_inline_assignments(
         };
 
         let json_start_idx = after_eq_idx + json_offset;
-        if let Some(content) =
-            extract_content_from_json_slice(&script_text[json_start_idx..], min_content_len)
-        {
+        let (content, consumed) = extract_content_from_json_slice(
+            &script_text[json_start_idx..],
+            min_content_len,
+            Scope::Any,
+        );
+        // A page-data assignment was already read (and possibly rejected) by
+        // the named pass, whose only content is `props.pageProps`.
+        let assigned_to = script_text[..after_eq_idx - 1].trim_end();
+        let is_page_data = page_data_targets
+            .iter()
+            .any(|target| assigned_to.ends_with(target));
+        if let Some(content) = content.filter(|_| !is_page_data) {
             let current_best_len = best.as_deref().map_or(0, str::len);
             if content.len() > current_best_len {
                 best = Some(content);
             }
         }
 
-        search_from = json_start_idx + 1;
+        // Past a whole JSON value: an `=` inside its strings is not an
+        // assignment, and rescanning it would re-read a rejected page-data
+        // assignment's store strings.
+        search_from = json_start_idx + consumed.max(1);
     }
 
     best
 }
 
-fn extract_content_from_json_slice(json_start: &str, min_content_len: usize) -> Option<String> {
-    use super::helpers::find_longest_string;
+/// What a JSON slice is allowed to yield.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// Any assignment: a Next.js envelope is searched under `props.pageProps`
+    /// only, other JSON falls back to its longest renderable string.
+    Any,
+    /// A named page-data assignment (`__NEXT_DATA__`): only `props.pageProps`
+    /// is page content, whatever else the object holds.
+    PageDataOnly,
+}
 
-    let json_str = extract_balanced_json(json_start)?;
-    let data = serde_json::from_str::<serde_json::Value>(json_str).ok()?;
+/// Content of the JSON value at the start of `json_start`, and how many bytes
+/// that value spans (0 when it is not valid JSON).
+fn extract_content_from_json_slice(
+    json_start: &str,
+    min_content_len: usize,
+    scope: Scope,
+) -> (Option<String>, usize) {
+    let Some(json_str) = extract_balanced_json(json_start) else {
+        return (None, 0);
+    };
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(json_str) else {
+        return (None, 0);
+    };
+    let consumed = json_str.len();
 
-    if let Some(content) = extract_nextjs_content(&data) {
-        return Some(content);
+    // A Next.js envelope's page content is `props.pageProps`. Its other props
+    // are app-wide state (a Redux or Apollo store), whose longest string is
+    // arbitrary, so they are never searched (MIK-9717). A generic store that
+    // merely has a `props` key is not a Next envelope and keeps the fallback.
+    let is_next_envelope = data
+        .get("props")
+        .is_some_and(|props| props.get("pageProps").is_some());
+    if is_next_envelope || scope == Scope::PageDataOnly {
+        return (extract_nextjs_content(&data), consumed);
     }
 
-    find_longest_string(&data, min_content_len).map(|content| render_spa_content(&content))
+    let content = extract_nextjs_content(&data)
+        .or_else(|| first_rendered(strings_longest_first(&data, min_content_len)));
+    (content, consumed)
 }
 
 /// Extract a balanced JSON object or array from the beginning of a string.
@@ -234,11 +288,12 @@ pub(crate) fn extract_hidden_code_json(document: &scraper::Html) -> Option<Strin
         return None;
     }
 
-    all_text
+    let mut candidates: Vec<String> = all_text
         .into_iter()
         .filter(|s| s.len() >= MIN_CONTENT_LEN)
-        .max_by_key(std::string::String::len)
-        .map(|content| render_spa_content(&content))
+        .collect();
+    candidates.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    first_rendered(candidates)
 }
 
 /// Unwrap pre-fetched API response envelopes from a JSON value.

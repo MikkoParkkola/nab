@@ -1,6 +1,6 @@
 //! Angular Universal server transfer state extraction.
 
-use super::helpers::{find_longest_string, render_spa_content};
+use super::helpers::{first_rendered, strings_longest_first};
 
 /// Extract content from Angular Universal's server transfer state.
 ///
@@ -25,7 +25,7 @@ pub(crate) fn extract_angular_universal_state(document: &scraper::Html) -> Optio
 
     // The root is an object whose keys are Angular transfer state keys.
     // Each value may be a JSON-encoded string or a plain object.
-    let mut best: Option<String> = None;
+    let mut candidates: Vec<String> = Vec::new();
 
     let entries = match &value {
         serde_json::Value::Object(map) => map.values().cloned().collect::<Vec<_>>(),
@@ -43,15 +43,11 @@ pub(crate) fn extract_angular_universal_state(document: &scraper::Html) -> Optio
             _ => entry.clone(),
         };
 
-        if let Some(text) = find_longest_string(&payload, MIN_CONTENT_LEN) {
-            let current_best_len = best.as_deref().map_or(0, str::len);
-            if text.len() > current_best_len {
-                best = Some(text);
-            }
-        }
+        candidates.extend(strings_longest_first(&payload, MIN_CONTENT_LEN));
     }
 
-    best.map(|content| render_spa_content(&content))
+    candidates.sort_by_key(|text| std::cmp::Reverse(text.len()));
+    first_rendered(candidates)
 }
 
 #[cfg(test)]
