@@ -188,6 +188,11 @@ async fn render_target(
         .context("CDP Target.createBrowserContext reply lacks browserContextId")?
         .to_string();
     *context_id = Some(context.clone());
+    // No file a page offers is saved anywhere.
+    let no_downloads = json!({ "behavior": "deny", "browserContextId": context });
+    client
+        .command("Browser.setDownloadBehavior", no_downloads, None)
+        .await?;
 
     let create = json!({ "url": "about:blank", "browserContextId": context });
     let target = client.command("Target.createTarget", create, None).await?;
@@ -251,9 +256,9 @@ async fn drive_render(
     client
         .command("Network.setBypassServiceWorker", bypass, session)
         .await?;
-    // Popups would open as targets the guard never sees; the CSP sandbox
-    // covers the document, this covers script that runs before it applies.
-    let popups = json!({ "source": nab::ssrf::RENDER_BLOCK_POPUPS });
+    // Before any page script runs: no popups (targets nab never sees), no
+    // WebRTC, no workers; see the constant for why each goes.
+    let popups = json!({ "source": nab::ssrf::RENDER_PAGE_LOCKDOWN });
     client
         .command("Page.addScriptToEvaluateOnNewDocument", popups, session)
         .await?;
@@ -270,8 +275,8 @@ async fn drive_render(
         session_id: session_id.to_string(),
         main_frame,
     });
-    // Only the top document's response is paused, to add the CSP sandbox;
-    // every SSRF decision is the proxy's.
+    // Document responses only: a frame's document is refused, the main
+    // frame's passes. Every SSRF decision is the proxy's.
     let documents = json!({
         "urlPattern": "*",
         "resourceType": "Document",
@@ -335,9 +340,9 @@ async fn drive_render(
             .context("CDP Runtime.evaluate response did not include a by-value DOM result")?,
     )
     .context("failed to decode rendered DOM payload")?;
-    // Fail closed: a page whose document never got the CSP sandbox may have
-    // opened frames or workers; its DOM is not returned.
-    if let Some(why) = nab::render_proxy::unsandboxed_page(&client.sandboxed_urls, &dom.url) {
+    // Fail closed: if the shown document never passed the document hook,
+    // its frames were not refused either; its DOM is not returned.
+    if let Some(why) = nab::render_proxy::unhooked_page(&client.hooked_urls, &dom.url) {
         bail!("{why}");
     }
     Ok(dom)
@@ -632,8 +637,8 @@ struct CdpClient {
     /// Settlement commands sent without waiting, by id, until their replies
     /// arrive; a rejected one fails the render.
     settlements: HashMap<u64, String>,
-    /// Top-document URLs resumed with the CSP sandbox.
-    sandboxed_urls: Vec<String>,
+    /// Main-frame document URLs the document hook let through.
+    hooked_urls: Vec<String>,
     /// URLs the main frame navigated to or was asked to, from CDP events.
     main_frame_urls: Vec<String>,
     /// Reads, writes and request checks past this fail with the timeout error.
@@ -656,7 +661,7 @@ impl CdpClient {
             buffered_events: Vec::new(),
             guard: None,
             settlements: HashMap::new(),
-            sandboxed_urls: Vec::new(),
+            hooked_urls: Vec::new(),
             main_frame_urls: Vec::new(),
             deadline,
         }
@@ -683,8 +688,8 @@ impl CdpClient {
         Ok(())
     }
 
-    /// Resumes `event` if it is a paused document response, adding the CSP
-    /// sandbox to the main frame's; `Ok(false)` for any other frame.
+    /// Settles `event` if it is a paused document response: a subframe's is
+    /// failed, the main frame's resumed; `Ok(false)` for any other frame.
     async fn settle_paused(&mut self, event: &Value) -> Result<bool> {
         let Some(guard) = &self.guard else {
             return Ok(false);
@@ -694,19 +699,27 @@ impl CdpClient {
         }
         let params = &event["params"];
         let session = guard.session_id.clone();
-        // A response that failed has nothing to sandbox; resume it as it is.
-        let top = params["frameId"] == guard.main_frame.as_str()
-            && params["resourceType"] == "Document"
-            && params.get("responseErrorReason").is_none();
-        let resume = if top {
+        let id = params["requestId"].clone();
+        // A frame's document is refused outright: a frame would run as a
+        // separate target this connection never sees.
+        if params["frameId"] != guard.main_frame.as_str() {
+            let refuse = json!({ "requestId": id, "errorReason": "BlockedByClient" });
+            self.send_only("Fetch.failRequest", refuse, &session)
+                .await?;
+            return Ok(true);
+        }
+        // The main frame's document passes untouched; one that loaded is
+        // noted for the fail-closed check before the DOM is returned.
+        if params.get("responseErrorReason").is_none() {
             let url = params["request"]["url"].as_str().unwrap_or_default();
-            self.sandboxed_urls.push(url.to_string());
-            sandboxed_resume(params)
-        } else {
-            json!({ "requestId": params["requestId"] })
-        };
-        self.send_only("Fetch.continueResponse", resume, &session)
-            .await?;
+            self.hooked_urls.push(url.to_string());
+        }
+        self.send_only(
+            "Fetch.continueResponse",
+            json!({ "requestId": id }),
+            &session,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -933,36 +946,6 @@ fn event_matches(event: &Value, method: &str, session_id: Option<&str>) -> bool 
     event.get("method").and_then(Value::as_str) == Some(method)
         && session_id
             .is_none_or(|expected| event.get("sessionId").and_then(Value::as_str) == Some(expected))
-}
-
-/// The paused response's headers plus the render CSP sandbox, so the page
-/// cannot open a window, a frame or a worker the guard would not see.
-fn sandboxed_headers(params: &Value) -> Value {
-    let mut headers = params["responseHeaders"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    headers.push(json!({
-        "name": "Content-Security-Policy",
-        "value": nab::ssrf::RENDER_CSP_SANDBOX,
-    }));
-    Value::Array(headers)
-}
-
-/// `Fetch.continueResponse` params for the top document: its own status (and
-/// status text, when Chrome gave one) with the sandboxed header set.
-fn sandboxed_resume(params: &Value) -> Value {
-    let mut resume = json!({
-        "requestId": params["requestId"],
-        "responseCode": params["responseStatusCode"],
-        "responseHeaders": sandboxed_headers(params),
-    });
-    if let Some(text) = params["responseStatusText"].as_str()
-        && !text.is_empty()
-    {
-        resume["responsePhrase"] = json!(text);
-    }
-    resume
 }
 
 fn timed_out() -> anyhow::Error {
@@ -1541,21 +1524,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn render_guard_red_top_document_resumed_with_its_status_and_sandbox() {
+    async fn render_guard_subframe_document_failed_main_document_untouched() {
         let top = paused_request("top", "http://1.1.1.1/page", "Document", Some(200), None);
-        let (outcome, sent) = guarded_render("http://1.1.1.1/page", peer(vec![top])).await;
+        let mut frame = paused_request("frame", "http://1.1.1.1/f", "Document", Some(200), None);
+        frame["params"]["frameId"] = json!("frame-child");
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", peer(vec![top, frame])).await;
+        let failed = command(&sent, "Fetch.failRequest", "frame")
+            .expect("a subframe document was not refused");
+        assert_eq!(failed["params"]["errorReason"], "BlockedByClient");
+        assert!(!sent_for(&sent, "Fetch.continueResponse", "frame"));
+        // The main frame's document passes with nothing added: Chrome shows
+        // response-stage header overrides but does not enforce a CSP from them.
         let resume = command(&sent, "Fetch.continueResponse", "top")
-            .expect("GUARD-RED-4 top document was not resumed with continueResponse");
-        assert_eq!(
-            resume["params"]["responseCode"], 200,
-            "GUARD-RED-4 continueResponse dropped the response code: {resume}"
-        );
-        assert!(
-            resume["params"]["responseHeaders"]
-                .to_string()
-                .contains("Content-Security-Policy"),
-            "GUARD-RED-4 continueResponse lost the CSP sandbox: {resume}"
-        );
+            .expect("the main document was not resumed");
+        assert_eq!(resume["params"], json!({ "requestId": "top" }));
         assert_eq!(outcome, Ok(()));
     }
 
@@ -1662,8 +1644,8 @@ mod tests {
         );
     }
 
-    // An inline document never reaches a response-stage pause, so it would
-    // run without the CSP sandbox: only http(s) may start a render.
+    // An inline document never reaches the document hook (and never goes
+    // through the proxy): only http(s) may start a render.
     #[tokio::test]
     async fn render_guard_non_http_entry_urls_refused_before_navigate() {
         let entries = [
@@ -2203,13 +2185,30 @@ mod tests {
             "RTCPeerConnection",
             "webkitRTCPeerConnection",
             "RTCDataChannel",
+            "'Worker'",
+            "'SharedWorker'",
+            "'serviceWorker'",
         ] {
             assert!(source.contains(name), "{name} left in place: {source}");
         }
     }
 
     #[tokio::test]
-    async fn proxy_unsandboxed_page_fails_the_render() {
+    async fn proxy_downloads_denied_in_the_render_context_before_navigation() {
+        let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        assert_eq!(r.outcome, Ok(()));
+        let deny = index_where(&r.sent, "Browser.setDownloadBehavior", |p| {
+            p["behavior"] == "deny" && p["browserContextId"] == "ctx-1"
+        });
+        let first_nav = index_where(&r.sent, "Page.navigate", |_| true);
+        assert!(
+            deny.is_some() && deny < first_nav,
+            "downloads not denied for the render context before navigating"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_unhooked_page_fails_the_render() {
         for (case, top_document) in [
             ("never paused", TopDocument::Missing),
             ("paused for another frame", TopDocument::OtherFrame),
@@ -2220,7 +2219,10 @@ mod tests {
             };
             let r = proxied_render("http://1.1.1.1/page", script).await;
             let error = r.outcome.err().unwrap_or_default();
-            assert!(error.contains("not sandboxed"), "{case}: {error:?}");
+            assert!(
+                error.contains("did not pass the document hook"),
+                "{case}: {error:?}"
+            );
         }
         // The control: the same render with the document paused passes.
         let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;

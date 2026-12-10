@@ -388,8 +388,18 @@ impl BrowserLogin {
         proxy: &RenderProxy,
         context: &chromiumoxide::cdp::browser_protocol::browser::BrowserContextId,
     ) -> Result<String> {
+        use chromiumoxide::cdp::browser_protocol::browser::{
+            SetDownloadBehaviorBehavior, SetDownloadBehaviorParams,
+        };
         use chromiumoxide::cdp::browser_protocol::page::NavigateParams;
         use chromiumoxide::cdp::browser_protocol::target::CreateTargetParams;
+        // No file a page offers is saved anywhere.
+        let mut no_downloads = SetDownloadBehaviorParams::new(SetDownloadBehaviorBehavior::Deny);
+        no_downloads.browser_context_id = Some(context.clone());
+        self.browser
+            .execute(no_downloads)
+            .await
+            .context("failed to deny downloads in the render context")?;
         let mut blank = CreateTargetParams::new("about:blank");
         blank.browser_context_id = Some(context.clone());
         let page = self
@@ -398,8 +408,7 @@ impl BrowserLogin {
             .await
             .context("failed to open browser page")?;
         block_window_open(&page).await?;
-        let sandbox = DocumentSandbox::arm(&page).await?;
-        log_document_csp(&page).await;
+        let hook = DocumentHook::arm(&page).await?;
 
         // Chrome may report the challenge's 204 as an aborted navigation;
         // only whether the proxy saw it counts.
@@ -443,8 +452,9 @@ impl BrowserLogin {
         if proxy.budget_exhausted() {
             anyhow::bail!("browser render stopped: it used up its network byte budget");
         }
-        // The document actually shown (after any redirect) must be sandboxed.
-        sandbox.ensure_clean(pages.last().map_or(url, String::as_str))?;
+        // The document actually shown (after any redirect) must have passed
+        // the hook, or its frames were never refused.
+        hook.ensure_clean(pages.last().map_or(url, String::as_str))?;
         page.content()
             .await
             .context("failed to read rendered DOM from the browser")
@@ -481,8 +491,8 @@ impl BrowserLogin {
     }
 }
 
-/// Whether a browser request to `url` may proceed under `policy`; see
-/// [`crate::ssrf::validate_browser_request`], shared with the `--render` path.
+/// Whether a login-page browser request to `url` may proceed under `policy`;
+/// see [`crate::ssrf::validate_browser_request`].
 #[cfg(any(feature = "browser", test))]
 fn browser_request_check(
     url: &str,
@@ -561,34 +571,14 @@ impl SsrfFetchGuard {
         let page = page.clone();
         let task_guard = guard.clone();
         tokio::spawn(async move {
-            use crate::ssrf::{PausedFrame, PausedStep};
+            use crate::ssrf::PausedStep;
             while let Some(event) = events.next().await {
                 let document = event.resource_type == ResourceType::Document;
-                // Only login pages use this guard; renders go through the proxy.
-                let (url, frame) = (&event.request.url, PausedFrame::Login);
-                let step = crate::ssrf::paused_step(url, document, frame, paused_stage(&event));
+                let step = crate::ssrf::paused_step(&event.request.url, paused_stage(&event));
                 let request_id = event.request_id.clone();
                 let (url, stage) = match step {
-                    PausedStep::Refuse => {
-                        // A frame from another site would run as a child
-                        // target this guard cannot see.
-                        debug!(
-                            "refusing a subframe on a render page: {}",
-                            event.request.url
-                        );
-                        let reason = ErrorReason::BlockedByClient;
-                        let refuse = FailRequestParams::new(request_id, reason);
-                        let settled = page.execute(refuse).await.err();
-                        task_guard.note_rejection(settled);
-                        continue;
-                    }
                     PausedStep::Resume => {
-                        let settled = resume_response(&page, &event, ResumeAs::Unchanged).await;
-                        task_guard.note_rejection(settled);
-                        continue;
-                    }
-                    PausedStep::ResumeSandboxed => {
-                        let settled = resume_response(&page, &event, ResumeAs::Sandboxed).await;
+                        let settled = resume_response(&page, &event).await;
                         task_guard.note_rejection(settled);
                         continue;
                     }
@@ -640,9 +630,7 @@ impl SsrfFetchGuard {
         }
     }
 
-    /// Check a caller-supplied target before navigating to it. Only HTTP(S)
-    /// pages are rendered: a `data:` or `blob:` document would skip the
-    /// response-stage sandbox that keeps render pages from opening popups.
+    /// Check a caller-supplied target before navigating to it: http(s) only.
     fn check(&self, url: &str) -> Result<()> {
         let parsed = url::Url::parse(url).map_err(|e| {
             crate::error::NabError::SsrfBlocked(format!("unparseable browser target {url}: {e}"))
@@ -667,54 +655,15 @@ impl SsrfFetchGuard {
     }
 }
 
-/// How [`resume_response`] lets a paused response through.
-#[cfg(feature = "browser")]
-#[derive(Clone, Copy)]
-enum ResumeAs {
-    Unchanged,
-    /// The render page's top document: with a CSP `sandbox`.
-    Sandboxed,
-}
-
-/// Resume a paused response that needs no SSRF check; returns the settlement
-/// error, if any. The top document of a render page keeps its status and
-/// gets a CSP `sandbox` without `allow-popups` added to its headers, so its
-/// links, forms and scripts cannot open a window (a separate target the
-/// guard cannot see), even when the connected Chrome allows popups.
+/// Resumes a paused response unchanged; returns the settlement error, if any.
 #[cfg(feature = "browser")]
 async fn resume_response(
     page: &chromiumoxide::Page,
     event: &chromiumoxide::cdp::browser_protocol::fetch::EventRequestPaused,
-    resume_as: ResumeAs,
 ) -> Option<String> {
-    use chromiumoxide::cdp::browser_protocol::fetch::{
-        ContinueResponseParams, FailRequestParams, HeaderEntry,
-    };
-    use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
-    let mut params = ContinueResponseParams::new(event.request_id.clone());
-    if matches!(resume_as, ResumeAs::Sandboxed) {
-        // The protocol takes headers only together with the status code.
-        let mut headers = event.response_headers.clone().unwrap_or_default();
-        headers.push(HeaderEntry {
-            name: "Content-Security-Policy".to_string(),
-            value: crate::ssrf::RENDER_CSP_SANDBOX.to_string(),
-        });
-        params.response_code = event.response_status_code;
-        params.response_phrase = event
-            .response_status_text
-            .clone()
-            .filter(|text| !text.is_empty());
-        params.response_headers = Some(headers);
-    }
-    let error = page.execute(params).await.err()?.to_string();
-    if matches!(resume_as, ResumeAs::Sandboxed) {
-        // Fail closed: an unsandboxed top document could open popups.
-        let refuse = FailRequestParams::new(event.request_id.clone(), ErrorReason::BlockedByClient);
-        if let Err(err) = page.execute(refuse).await {
-            debug!("could not refuse the unsandboxed render page: {err}");
-        }
-    }
-    Some(error)
+    use chromiumoxide::cdp::browser_protocol::fetch::ContinueResponseParams;
+    let resume = ContinueResponseParams::new(event.request_id.clone());
+    page.execute(resume).await.err().map(|e| e.to_string())
 }
 
 /// Which stage a paused login request is at: a failed response, a response
@@ -754,62 +703,34 @@ fn paused_location(
 #[cfg(feature = "browser")]
 async fn block_window_open(page: &chromiumoxide::Page) -> Result<()> {
     use chromiumoxide::cdp::browser_protocol::page::AddScriptToEvaluateOnNewDocumentParams;
-    let script = AddScriptToEvaluateOnNewDocumentParams::new(crate::ssrf::RENDER_BLOCK_POPUPS);
+    let script = AddScriptToEvaluateOnNewDocumentParams::new(crate::ssrf::RENDER_PAGE_LOCKDOWN);
     page.execute(script)
         .await
         .context("failed to disable window.open on the render page")?;
     Ok(())
 }
 
-/// Logs, at debug level, the Content-Security-Policy Chrome reports for each
-/// document response on `page`, so a live run shows whether the sandbox
-/// header reached the document. Only that header is logged, never cookies.
+/// A render page's only Fetch hook, on document responses. A subframe's
+/// document is failed (a frame would run as a target nab does not see); the
+/// main frame's passes untouched. The render proxy makes every SSRF
+/// decision, so none is made here.
 #[cfg(feature = "browser")]
-async fn log_document_csp(page: &chromiumoxide::Page) {
-    use chromiumoxide::cdp::browser_protocol::network::{EventResponseReceived, ResourceType};
-    let Ok(mut responses) = page.event_listener::<EventResponseReceived>().await else {
-        return;
-    };
-    tokio::spawn(async move {
-        while let Some(event) = responses.next().await {
-            if event.r#type != ResourceType::Document {
-                continue;
-            }
-            let headers = serde_json::to_value(&event.response.headers).unwrap_or_default();
-            let csp: Vec<String> = headers
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"))
-                .map(|(_, value)| value.to_string())
-                .collect();
-            debug!(
-                "document {} reached the page with CSP {csp:?}",
-                event.response.url
-            );
-        }
-    });
-}
-
-/// A render page's only Fetch hook. Every document response is let through,
-/// the main frame's with the CSP sandbox added; the render proxy makes every
-/// SSRF decision, so none is made here.
-#[cfg(feature = "browser")]
-struct DocumentSandbox {
+struct DocumentHook {
     /// The first settlement Chrome rejected; the render fails on it.
     rejected: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    /// Every paused document as `(url, sandboxed)`, in order. The render
-    /// fails closed if no top document was sandboxed.
-    resumed: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+    /// Every paused document as `(url, passed)`, in order: `passed` for a
+    /// main-frame document that loaded. The render fails closed unless the
+    /// shown document is among them.
+    seen: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
 }
 
 #[cfg(feature = "browser")]
-impl DocumentSandbox {
+impl DocumentHook {
     async fn arm(page: &chromiumoxide::Page) -> Result<Self> {
         use chromiumoxide::cdp::browser_protocol::fetch::{
-            EnableParams, EventRequestPaused, RequestPattern, RequestStage,
+            EnableParams, EventRequestPaused, FailRequestParams, RequestPattern, RequestStage,
         };
-        use chromiumoxide::cdp::browser_protocol::network::ResourceType;
+        use chromiumoxide::cdp::browser_protocol::network::{ErrorReason, ResourceType};
         let mut paused = page
             .event_listener::<EventRequestPaused>()
             .await
@@ -825,7 +746,7 @@ impl DocumentSandbox {
             .build();
         page.execute(enable)
             .await
-            .context("failed to enable the document sandbox hook")?;
+            .context("failed to enable the render's document hook")?;
         let main = page
             .mainframe()
             .await
@@ -833,52 +754,48 @@ impl DocumentSandbox {
             .context("the browser page has no main frame")?;
         let rejected: std::sync::Arc<std::sync::Mutex<Option<String>>> = std::sync::Arc::default();
         let slot = std::sync::Arc::clone(&rejected);
-        let resumed: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>> =
-            std::sync::Arc::default();
-        let record = std::sync::Arc::clone(&resumed);
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>> = std::sync::Arc::default();
+        let record = std::sync::Arc::clone(&seen);
         let page = page.clone();
         tokio::spawn(async move {
             while let Some(event) = paused.next().await {
-                // A failed response has no document to sandbox.
-                let top = event.frame_id == main && event.response_error_reason.is_none();
-                let how = if top {
-                    ResumeAs::Sandboxed
-                } else {
-                    ResumeAs::Unchanged
-                };
+                let in_main = event.frame_id == main;
+                let loaded_in_main = in_main && event.response_error_reason.is_none();
                 if let Ok(mut log) = record.lock() {
-                    log.push((event.request.url.clone(), top));
+                    log.push((event.request.url.clone(), loaded_in_main));
                 }
-                if let Some(error) = resume_response(&page, &event, how).await
+                let settled = if in_main {
+                    resume_response(&page, &event).await
+                } else {
+                    let id = event.request_id.clone();
+                    let refuse = FailRequestParams::new(id, ErrorReason::BlockedByClient);
+                    page.execute(refuse).await.err().map(|e| e.to_string())
+                };
+                if let Some(error) = settled
                     && let Ok(mut first) = slot.lock()
                 {
                     first.get_or_insert(error);
                 }
             }
         });
-        Ok(Self { rejected, resumed })
+        Ok(Self { rejected, seen })
     }
 
-    /// Fails if Chrome rejected a settlement, or if the page's document was
-    /// never sandboxed (the hook did not see it): either way the page may
-    /// have run without the CSP.
-    fn ensure_clean(&self, target: &str) -> Result<()> {
+    /// Fails if Chrome rejected a settlement, or if the shown document never
+    /// passed this hook (it did not fire, so frames were not refused).
+    fn ensure_clean(&self, shown: &str) -> Result<()> {
         let rejected = self.rejected.lock().ok().and_then(|slot| slot.clone());
         if let Some(error) = rejected {
             anyhow::bail!("browser rejected a document settlement: {error}");
         }
-        let resumed = self
-            .resumed
-            .lock()
-            .map(|log| log.clone())
-            .unwrap_or_default();
-        let sandboxed: Vec<String> = resumed
+        let seen = self.seen.lock().map(|log| log.clone()).unwrap_or_default();
+        let passed: Vec<String> = seen
             .iter()
-            .filter(|(_, sandboxed)| *sandboxed)
+            .filter(|(_, passed)| *passed)
             .map(|(url, _)| url.clone())
             .collect();
-        if let Some(why) = crate::render_proxy::unsandboxed_page(&sandboxed, target) {
-            anyhow::bail!("{why}; paused documents: {resumed:?}");
+        if let Some(why) = crate::render_proxy::unhooked_page(&passed, shown) {
+            anyhow::bail!("{why}; paused documents: {seen:?}");
         }
         Ok(())
     }
@@ -1677,12 +1594,13 @@ mod tests {
     }
 
     /// Live render through the guard proxy against a real Chrome. Chrome
-    /// must accept the proxied context, the Document-only response hook and
-    /// the sandboxed `continueResponse`, and answer the namespace check, or
-    /// the render fails. The page then tries what the render must stop:
-    /// a frame and a worker (CSP), an image from loopback (proxy denial,
-    /// which also shows `<-loopback>` took effect), and WebRTC to a STUN
-    /// server nab controls (constructors removed).
+    /// must accept the proxied context and the Document-only response hook,
+    /// and answer the namespace check, or the render fails. The page then
+    /// tries what the render must stop: a frame (its document is refused at
+    /// the hook, so the frame's server sees nothing), workers and a service
+    /// worker (removed), an image from loopback (proxy denial, which also
+    /// shows `<-loopback>` took effect), and WebRTC to a STUN server nab
+    /// controls (constructors removed).
     ///
     /// Run with `NAB_LIVE_CHROME=1 NAB_TEST_CHROME=<chrome binary>
     /// cargo test --features browser -- --ignored live_render_through_proxy`.
@@ -1696,12 +1614,6 @@ mod tests {
             Ok("1"),
             "set NAB_LIVE_CHROME=1 to run the live suite"
         );
-        // Show nab's debug log (the CSP each document arrived with).
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter("nab=debug")
-            .with_test_writer()
-            .try_init();
-        println!("render CSP sent: {}", crate::ssrf::RENDER_CSP_SANDBOX);
         let lan_ip = std::net::UdpSocket::bind("0.0.0.0:0")
             .and_then(|sock| sock.connect("192.0.2.1:9").map(|()| sock))
             .and_then(|sock| sock.local_addr())
@@ -1729,18 +1641,14 @@ mod tests {
 
         let page = format!(
             r#"<html><head><title>live proxy</title></head><body>
-<p>proxied page body</p><p id="csp">VIOLATIONS none</p><p id="rtc">RTC unknown</p>
+<p>proxied page body</p><p id="workers">WORKERS unknown</p><p id="rtc">RTC unknown</p>
 <script>
-const seen = [];
-document.addEventListener('securitypolicyviolation', (e) => {{
-  seen.push(e.effectiveDirective);
-  document.getElementById('csp').textContent = 'VIOLATIONS ' + seen.sort().join(' ');
-}});
+document.getElementById('workers').textContent = 'WORKERS ' + typeof Worker + ' ' +
+  typeof SharedWorker + ' ' + typeof navigator.serviceWorker;
 document.getElementById('rtc').textContent = 'RTC ' + typeof RTCPeerConnection;
 const frame = document.createElement('iframe');
 frame.src = 'http://{lan_ip}:{frame_port}/frame';
 document.body.appendChild(frame);
-try {{ new Worker('data:text/javascript,1'); }} catch (e) {{ seen.push('worker-threw'); }}
 const img = new Image();
 img.src = 'http://127.0.0.1:{loop_port}/pixel.png';
 document.body.appendChild(img);
@@ -1769,12 +1677,8 @@ try {{
         };
         assert!(markdown.contains("proxied page body"), "{markdown}");
         assert!(
-            markdown.contains("frame-src"),
-            "frame not refused by CSP: {markdown}"
-        );
-        assert!(
-            markdown.contains("worker-src") || markdown.contains("worker-threw"),
-            "worker not refused: {markdown}"
+            markdown.contains("WORKERS undefined undefined undefined"),
+            "workers or the service worker left in place: {markdown}"
         );
         assert!(
             markdown.contains("RTC undefined"),

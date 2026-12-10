@@ -760,18 +760,19 @@ async fn answer_challenge(
     send(&mut client.stream, answer, shared).await && !head.closes(&head.first[2])
 }
 
-/// Why a render must fail because the page it shows ran without the CSP
-/// sandbox: `sandboxed` are the top-document URLs the response hook resumed
-/// with the sandbox, `shown` is the URL of the document the render read.
-/// `None` when that document was sandboxed. Both render paths fail closed on
-/// `Some`, so a hook that never fired cannot pass silently.
+/// Why a render must fail because the page it shows never passed the
+/// render's document hook, the hook that refuses every subframe document:
+/// `hooked` are the top-document URLs the hook resumed, `shown` is the URL
+/// of the document the render read. `None` when that document passed it.
+/// Both render paths fail closed on `Some`, so a hook that never fired
+/// cannot pass silently.
 #[must_use]
-pub fn unsandboxed_page(sandboxed: &[String], shown: &str) -> Option<String> {
-    if sandboxed.iter().any(|url| url == shown) {
+pub fn unhooked_page(hooked: &[String], shown: &str) -> Option<String> {
+    if hooked.iter().any(|url| url == shown) {
         return None;
     }
     Some(format!(
-        "the render page's document was not sandboxed (shown: {shown}; sandboxed: {sandboxed:?})"
+        "the render page's document did not pass the document hook (shown: {shown}; hooked: {hooked:?})"
     ))
 }
 
@@ -1498,15 +1499,15 @@ mod tests {
     }
 
     #[test]
-    fn unsandboxed_page_only_passes_the_sandboxed_shown_url() {
+    fn unhooked_page_only_passes_the_hooked_shown_url() {
         let shown = "https://a.test/page";
-        let sandboxed = vec!["https://a.test/start".to_string(), shown.to_string()];
-        assert_eq!(unsandboxed_page(&sandboxed, shown), None);
-        // A sandboxed redirect hop does not cover the page it led to.
+        let hooked = vec!["https://a.test/start".to_string(), shown.to_string()];
+        assert_eq!(unhooked_page(&hooked, shown), None);
+        // A hooked redirect hop does not cover the page it led to.
         let only_hop = vec!["https://a.test/start".to_string()];
-        let why = unsandboxed_page(&only_hop, shown).unwrap_or_default();
-        assert!(why.contains("not sandboxed"), "{why:?}");
-        assert!(unsandboxed_page(&[], shown).is_some());
+        let why = unhooked_page(&only_hop, shown).unwrap_or_default();
+        assert!(why.contains("did not pass the document hook"), "{why:?}");
+        assert!(unhooked_page(&[], shown).is_some());
     }
 
     #[test]

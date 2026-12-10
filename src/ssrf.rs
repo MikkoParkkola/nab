@@ -750,33 +750,29 @@ pub fn validate_redirect_target_with_policy(
 
 // ─── Browser requests ────────────────────────────────────────────────────────
 
-/// `Content-Security-Policy` value added to a rendered top-level document.
-/// No `allow-popups`, so the page cannot open a window (a separate target a
-/// request guard cannot see); frames of any scheme and workers are refused for
-/// the same reason. Scripts still run, since SPAs need them. `connect-src`
-/// keeps script connections on http(s): Fetch does not pause WebSockets.
+/// Script installed on every new render document, before any page script.
+/// Both browser paths use it. It removes what would let a page act outside
+/// the render's guards: `window.open` (a popup is a target nab does not
+/// see), the WebRTC constructors (UDP that bypasses the render proxy; nab
+/// cannot set Chrome's launch flag that would keep it proxied), and the
+/// worker constructors and service worker registration (worker traffic is
+/// not seen by the render's document hook). Frames are refused separately,
+/// by failing every subframe document at that hook.
 #[doc(hidden)]
-pub const RENDER_CSP_SANDBOX: &str = "sandbox allow-scripts allow-same-origin allow-forms; \
-     frame-src 'none'; worker-src 'none'; connect-src http: https:";
+pub const RENDER_PAGE_LOCKDOWN: &str = "window.open = () => null; \
+     for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', \
+     'Worker', 'SharedWorker']) { \
+     try { Object.defineProperty(window, name, { value: undefined, configurable: false }); } catch (e) {} } \
+     try { Object.defineProperty(Navigator.prototype, 'serviceWorker', \
+     { get: () => undefined, configurable: false }); } catch (e) {}";
 
-/// Script installed on every new render document so page code cannot open a
-/// window before the CSP sandbox applies. Both browser paths use it. It also
-/// removes the WebRTC constructors: their UDP traffic would leave the browser
-/// outside the render proxy, and nab cannot set Chrome's launch flag that
-/// would keep it proxied.
-#[doc(hidden)]
-pub const RENDER_BLOCK_POPUPS: &str = "window.open = () => null; \
-     for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel']) { \
-     try { Object.defineProperty(window, name, { value: undefined, configurable: false }); } catch (e) {} }";
-
-/// Validates one request a browser is about to make (navigation, redirect hop
-/// or sub-resource).
+/// Validates one request the login page's browser is about to make
+/// (navigation, redirect hop or sub-resource), and the first URL of a render.
 ///
-/// **Both browser paths must use this**: `browser.rs` (chromiumoxide) and the
-/// raw-CDP `--render` path. Unlike [`validate_url_with_policy`], which returns
-/// the first allowed answer for a connection nab pins itself, this refuses a
-/// name if *any* DNS answer is denied: Chrome resolves the name on its own and
-/// may connect to any of them.
+/// Unlike [`validate_url_with_policy`], which returns the first allowed answer
+/// for a connection nab pins itself, this refuses a name if *any* DNS answer
+/// is denied: Chrome resolves the name on its own and may connect to any of
+/// them.
 ///
 /// Local page schemes (`about:`, `data:`, `blob:`, Chrome internals) are not
 /// network targets and pass.
@@ -785,7 +781,7 @@ pub const RENDER_BLOCK_POPUPS: &str = "window.open = () => null; \
 ///
 /// Returns [`NabError::SsrfBlocked`] for a disallowed scheme, a denied address,
 /// or a name with at least one denied answer.
-pub fn validate_browser_request(url: &Url, policy: &SsrfPolicy) -> Result<(), NabError> {
+pub(crate) fn validate_browser_request(url: &Url, policy: &SsrfPolicy) -> Result<(), NabError> {
     browser_request_with_resolver(url, policy, |name, port| {
         (name, port).to_socket_addrs().map(Iterator::collect)
     })
@@ -862,9 +858,13 @@ fn check_every_answer(
 /// not followed). `None` for any other status, a missing `Location` or an
 /// unparseable request URL. A `Location` that does not resolve is returned
 /// as-is so [`validate_browser_request`] refuses it.
-#[doc(hidden)]
+#[cfg(any(feature = "browser", test))]
 #[must_use]
-pub fn redirect_location(request_url: &str, status: u16, location: Option<&str>) -> Option<String> {
+pub(crate) fn redirect_location(
+    request_url: &str,
+    status: u16,
+    location: Option<&str>,
+) -> Option<String> {
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {
         return None;
     }
@@ -876,25 +876,11 @@ pub fn redirect_location(request_url: &str, status: u16, location: Option<&str>)
     )
 }
 
-/// Which frame a paused request belongs to, as far as the guard cares.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PausedFrame {
-    /// The main frame of a render page.
-    RenderTop,
-    /// Any other frame of a render page; render pages load no subframe document.
-    RenderChild,
-    /// A login page, which keeps its frames for sign-in flows.
-    Login,
-}
-
-/// How a browser path settles one `Fetch.requestPaused` event. Both browser
-/// paths take this decision from [`paused_step`], so they cannot drift apart.
-#[doc(hidden)]
+/// How the login page's Fetch guard settles one `Fetch.requestPaused` event,
+/// from [`paused_step`].
+#[cfg(any(feature = "browser", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PausedStep {
-    /// Fail the request (`BlockedByClient`) without a check.
-    Refuse,
+pub(crate) enum PausedStep {
     /// Request stage: check this URL, then `Fetch.continueRequest` or fail.
     CheckRequest(String),
     /// Response stage of a 3xx: check the redirect target, then
@@ -902,15 +888,12 @@ pub enum PausedStep {
     CheckRedirect(String),
     /// A response with nothing to check: resume it unchanged.
     Resume,
-    /// The render page's top document: resume it with [`RENDER_CSP_SANDBOX`]
-    /// added to its headers, keeping its status code.
-    ResumeSandboxed,
 }
 
 /// Where in its life a request was paused.
-#[doc(hidden)]
+#[cfg(any(feature = "browser", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PausedStage<'a> {
+pub(crate) enum PausedStage<'a> {
     /// Before the request is sent.
     Request,
     /// A response arrived; `location` is its `Location` header, if any.
@@ -924,29 +907,18 @@ pub enum PausedStage<'a> {
     ResponseError,
 }
 
-/// Decides how to settle a paused request.
-#[doc(hidden)]
+/// Decides how the login guard settles a paused request.
+#[cfg(any(feature = "browser", test))]
 #[must_use]
-pub fn paused_step(
-    request_url: &str,
-    is_document: bool,
-    frame: PausedFrame,
-    stage: PausedStage<'_>,
-) -> PausedStep {
+pub(crate) fn paused_step(request_url: &str, stage: PausedStage<'_>) -> PausedStep {
     let (status, location) = match stage {
-        PausedStage::Request if is_document && frame == PausedFrame::RenderChild => {
-            return PausedStep::Refuse;
-        }
         PausedStage::Request => return PausedStep::CheckRequest(request_url.to_string()),
         // Nothing reached the browser; let Chrome report the failure.
         PausedStage::ResponseError => return PausedStep::Resume,
         PausedStage::Response { status, location } => (status, location),
     };
-    match redirect_location(request_url, status, location) {
-        Some(target) => PausedStep::CheckRedirect(target),
-        None if is_document && frame == PausedFrame::RenderTop => PausedStep::ResumeSandboxed,
-        None => PausedStep::Resume,
-    }
+    redirect_location(request_url, status, location)
+        .map_or(PausedStep::Resume, PausedStep::CheckRedirect)
 }
 
 #[cfg(test)]
@@ -1018,8 +990,7 @@ mod browser_request_tests {
     }
 
     #[test]
-    fn paused_step_covers_each_stage_and_frame() {
-        use PausedFrame::{Login, RenderChild, RenderTop};
+    fn paused_step_covers_each_stage() {
         let page = "https://1.1.1.1/a";
         let ok = PausedStage::Response {
             status: 200,
@@ -1029,20 +1000,15 @@ mod browser_request_tests {
             status: 302,
             location: Some("/b"),
         };
-        let step = |document, frame, stage| paused_step(page, document, frame, stage);
-        let request = PausedStage::Request;
-        assert_eq!(step(true, RenderChild, request), PausedStep::Refuse);
         let check = PausedStep::CheckRequest(page.to_string());
-        assert_eq!(step(true, Login, request), check);
-        assert_eq!(step(false, RenderChild, request), check);
+        assert_eq!(paused_step(page, PausedStage::Request), check);
         let redirect = PausedStep::CheckRedirect("https://1.1.1.1/b".to_string());
-        assert_eq!(step(true, RenderTop, moved), redirect);
-        assert_eq!(step(true, RenderTop, ok), PausedStep::ResumeSandboxed);
-        assert_eq!(step(true, Login, ok), PausedStep::Resume);
-        assert_eq!(step(false, RenderTop, ok), PausedStep::Resume);
-        let failed = PausedStage::ResponseError;
-        assert_eq!(step(true, RenderTop, failed), PausedStep::Resume);
-        assert_eq!(step(true, RenderChild, failed), PausedStep::Resume);
+        assert_eq!(paused_step(page, moved), redirect);
+        assert_eq!(paused_step(page, ok), PausedStep::Resume);
+        assert_eq!(
+            paused_step(page, PausedStage::ResponseError),
+            PausedStep::Resume
+        );
     }
 
     #[test]
