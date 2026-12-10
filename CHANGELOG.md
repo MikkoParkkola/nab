@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `nab login` checks the page after the password for an MFA form before
+  reporting success, so an MFA challenge at a URL without "login" or "sign"
+  in it is no longer reported as a completed login.
+- `nab login` resolves the login and MFA form actions against the page that
+  served each form, so login works when the login page was reached through a
+  redirect. That page must be on the login host, like the form action.
+- `nab login` reports failure when the site does not accept the password or
+  OTP: a reply that is not 2xx, the login form shown again, or the OTP form
+  shown again. It types the OTP only into a visible OTP field (never a hidden
+  or CSRF field), prefers a code field over an OTP device or challenge field,
+  recognises names such as `sms_code`, `passcode` or `one-time-code`, and no
+  longer treats fields such as `referral_code` or `postcode` as an MFA
+  challenge. Once a 307/308 redirect of the password submission reached
+  HTTPS, the OTP is never sent over HTTP.
+
 ### Security
 
 - Site providers and built-in site rules now match on the parsed URL host
