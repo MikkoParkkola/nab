@@ -360,8 +360,13 @@ impl BrowserLogin {
             .map(|mut list| std::mem::take(&mut *list))
             .unwrap_or_default();
         for stale in leftover {
-            let dispose = self.browser.execute(DisposeBrowserContextParams::new(stale));
-            if !matches!(tokio::time::timeout(CLEANUP_TIMEOUT, dispose).await, Ok(Ok(_))) {
+            let dispose = self
+                .browser
+                .execute(DisposeBrowserContextParams::new(stale));
+            if !matches!(
+                tokio::time::timeout(CLEANUP_TIMEOUT, dispose).await,
+                Ok(Ok(_))
+            ) {
                 warn!("could not dispose of a cancelled render's context");
             }
         }
@@ -2097,7 +2102,13 @@ document.getElementById('f').submit();
         };
         let pages = || async {
             let listed = browser.browser.execute(GetTargetsParams::default()).await;
-            listed.map(|r| r.result.target_infos.iter().filter(|t| t.r#type == "page").count())
+            listed.map(|r| {
+                r.result
+                    .target_infos
+                    .iter()
+                    .filter(|t| t.r#type == "page")
+                    .count()
+            })
         };
         let (contexts_before, pages_before) = (contexts().await, pages().await);
         show_nab_log();
@@ -2127,8 +2138,15 @@ document.getElementById('f').submit();
         drop(browser);
         let _ = child.kill();
         let _ = child.wait();
-        assert!(cancelled.is_err(), "the render was meant to be cancelled mid-load");
-        assert_eq!(pages_after.ok(), pages_before.ok(), "the cancelled render's page stayed open");
+        assert!(
+            cancelled.is_err(),
+            "the render was meant to be cancelled mid-load"
+        );
+        assert_eq!(
+            pages_after.ok(),
+            pages_before.ok(),
+            "the cancelled render's page stayed open"
+        );
         assert!(next.is_ok(), "the next render failed: {next:?}");
         assert_eq!(
             contexts_after.ok(),
