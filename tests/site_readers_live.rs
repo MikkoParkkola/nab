@@ -136,9 +136,13 @@ const CHECKS: &[Check] = &[
     },
 ];
 
-const REDDIT_URL: &str = "https://www.reddit.com/r/redditdev/comments/1wubcvf/moving_data_api_apps_to_the_developer_platform/";
-/// Words of the probed thread's title, lower case.
-const REDDIT_TITLE_WORDS: &str = "developer platform";
+/// A self post whose text is known (verified from an archived capture), on
+/// the old-Reddit route the reader falls back to.
+const REDDIT_URL: &str =
+    "https://old.reddit.com/r/rust/comments/1001jiy/compressing_strings_for_random_access/";
+const REDDIT_TITLE: &str = "Compressing strings for random access";
+/// From the post body (the post's own spelling).
+const REDDIT_EXCERPT: &str = "highly compressable English sentences";
 
 /// What the router produced for one URL.
 type Routed = anyhow::Result<Option<SiteContent>>;
@@ -202,13 +206,16 @@ fn judge_reddit(routed: Routed) -> Result<&'static str, String> {
         Err(e) => Err(format!("a generic error, not the named refusal: {e:#}")),
         Ok(None) => Err("no content and no refusal (silent empty result)".into()),
         Ok(Some(content)) => {
-            let title = content.metadata.title.unwrap_or_default().to_lowercase();
-            if content.metadata.platform == "Reddit" && title.contains(REDDIT_TITLE_WORDS) {
-                Ok("answering again: thread title read")
+            let title = content.metadata.title.unwrap_or_default();
+            if content.metadata.platform == "Reddit"
+                && title.contains(REDDIT_TITLE)
+                && content.markdown.contains(REDDIT_EXCERPT)
+            {
+                Ok("answering again: thread title and text read")
             } else {
                 let shown: String = content.markdown.chars().take(1500).collect();
                 Err(format!(
-                    "content without the thread title (platform '{}'):\n\n{shown}",
+                    "content without the thread title and text (platform '{}', title '{title}'):\n\n{shown}",
                     content.metadata.platform
                 ))
             }

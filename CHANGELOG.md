@@ -9,10 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A site reader driven by a rule (Reddit, GitHub, Stack Overflow, ...) whose
-  site answers HTTP 401, 403 or 429 now fails with an error naming the status
-  and the remedy (log in in your browser and retry with `--cookies`, or try
-  again later), instead of "content not found". Reddit's rule logs when it
+- A site reader driven by a rule (Reddit, Stack Overflow, ...) whose site
+  answers HTTP 401, 403 or 429, on its main request or on a fallback, now
+  fails with an error naming the status and the remedy (log in in your
+  browser and retry with `--cookies`, or try again later; with cookies sent,
+  that the site refused them), instead of "content not found". Reddit's rule logs when it
   sends browser cookies, and identifies itself as `nab` instead of a
   hard-coded version.
 - A page whose embedded data holds a compiled MDX module no longer returns that script as the page text: the prose in its `children` strings is recovered when there is enough of it, otherwise the extractor moves on to the next string or the HTML. `nab fetch` says "Page text not found" when nothing readable remains.

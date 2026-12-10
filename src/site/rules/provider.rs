@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use regex::Regex;
 
 use super::super::{SiteContent, SiteMetadata, SiteProvider};
-use super::config::{AuthConfig, ClientKind, FallbackType, JsonConfig, SiteRuleConfig};
+use super::config::{AuthConfig, ClientKind, FallbackType, SiteRuleConfig};
 use super::helpers::{
     build_engagement, extract_css_fields, fetch_and_expand_items, fetch_and_extract_json,
     intern_name, parse_response_json, rewrite_url_with,
@@ -312,7 +312,8 @@ impl ApiRuleProvider {
     }
 
     /// Try each configured fallback in order, returning the fields from the
-    /// first one that produces a non-empty map.
+    /// first one that produces a non-empty map, plus the status of the first
+    /// fallback fetch that was refused (see [`refusal_status`]).
     ///
     /// `prefetched_html` is used for the first `type = "html"` fallback whose
     /// `rewrite_to` resolves to the original URL, avoiding a redundant fetch.
@@ -322,7 +323,8 @@ impl ApiRuleProvider {
         client: &AcceleratedClient,
         cookies: Option<&str>,
         prefetched_html: Option<&[u8]>,
-    ) -> HashMap<String, String> {
+    ) -> (HashMap<String, String>, Option<u16>) {
+        let mut refused = None;
         for (fb, rewrite_re) in self
             .config
             .fallback
@@ -337,9 +339,9 @@ impl ApiRuleProvider {
                 fetch_url
             );
 
-            let fields = match fb.fallback_type {
+            let result = match fb.fallback_type {
                 FallbackType::Json => {
-                    self.apply_json_fallback(
+                    fetch_and_extract_json(
                         client,
                         &fetch_url,
                         fb.accept.as_deref(),
@@ -360,33 +362,21 @@ impl ApiRuleProvider {
                 }
             };
 
-            if !fields.is_empty() {
-                return fields;
+            match result {
+                Ok(fields) if !fields.is_empty() => return (fields, refused),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "{} fallback failed for rule '{}' at '{}': {e}",
+                        fb.fallback_type.as_str(),
+                        self.config.site.name,
+                        fetch_url
+                    );
+                    refused = refused.or_else(|| refusal_status(&e));
+                }
             }
         }
-        HashMap::new()
-    }
-
-    /// Fallback path: fetch URL, parse JSON, extract fields.
-    async fn apply_json_fallback(
-        &self,
-        client: &AcceleratedClient,
-        url: &str,
-        accept: Option<&str>,
-        json_config: &JsonConfig,
-        cookies: Option<&str>,
-    ) -> HashMap<String, String> {
-        match fetch_and_extract_json(client, url, accept, json_config, cookies).await {
-            Ok(fields) => fields,
-            Err(e) => {
-                tracing::warn!(
-                    "JSON fallback failed for rule '{}' at '{}': {e}",
-                    self.config.site.name,
-                    url
-                );
-                HashMap::new()
-            }
-        }
+        (HashMap::new(), refused)
     }
 
     /// Fallback path: fetch URL (or reuse `prefetched_html`), parse HTML,
@@ -396,45 +386,18 @@ impl ApiRuleProvider {
         client: &AcceleratedClient,
         ctx: &FallbackContext<'_>,
         css_map: &HashMap<String, String>,
-    ) -> HashMap<String, String> {
+    ) -> Result<HashMap<String, String>> {
         // Reuse pre-fetched bytes when the resolved URL is the original URL.
-        let html: String = if ctx.fetch_url == ctx.original_url {
-            if let Some(bytes) = ctx.prefetched_html {
+        let html = match ctx.prefetched_html {
+            Some(bytes) if ctx.fetch_url == ctx.original_url => {
                 String::from_utf8_lossy(bytes).into_owned()
-            } else {
-                match self
-                    .fetch_html(client, ctx.fetch_url, ctx.accept, ctx.cookies)
-                    .await
-                {
-                    Ok(h) => h,
-                    Err(e) => {
-                        tracing::warn!(
-                            "HTML fallback fetch failed for rule '{}' at '{}': {e}",
-                            self.config.site.name,
-                            ctx.fetch_url
-                        );
-                        return HashMap::new();
-                    }
-                }
             }
-        } else {
-            match self
-                .fetch_html(client, ctx.fetch_url, ctx.accept, ctx.cookies)
-                .await
-            {
-                Ok(h) => h,
-                Err(e) => {
-                    tracing::warn!(
-                        "HTML fallback fetch failed for rule '{}' at '{}': {e}",
-                        self.config.site.name,
-                        ctx.fetch_url
-                    );
-                    return HashMap::new();
-                }
+            _ => {
+                self.fetch_html(client, ctx.fetch_url, ctx.accept, ctx.cookies)
+                    .await?
             }
         };
-
-        extract_css_fields(&html, css_map)
+        Ok(extract_css_fields(&html, css_map))
     }
 
     /// Fetch a URL as text, applying the optional `Accept` header.
@@ -643,17 +606,20 @@ fn refusal_status(err: &anyhow::Error) -> Option<u16> {
 }
 
 /// Error naming the cause of a refused fetch, so it is not mistaken for an
-/// empty page.
-fn refusal_error(rule: &str, status: u16) -> anyhow::Error {
+/// empty page. Cookies are offered as a remedy only when none were sent.
+fn refusal_error(rule: &str, status: u16, cookies: Option<&str>) -> anyhow::Error {
     let cause = if status == 429 {
-        "rate limiting this client"
+        "the site is rate limiting this client".to_string()
     } else {
-        "refusing anonymous access (login required)"
+        format!("access denied (HTTP {status})")
     };
-    anyhow::anyhow!(
-        "'{rule}' answered HTTP {status}: the site is {cause}. \
-         Log in in your browser and retry with --cookies <browser>, or try again later."
-    )
+    let remedy = if cookies.is_some_and(|c| !c.is_empty()) {
+        "The site refused the cookies sent with the request; \
+         log in again in your browser, or try again later."
+    } else {
+        "Log in in your browser and retry with --cookies <browser>, or try again later."
+    };
+    anyhow::anyhow!("'{rule}' answered HTTP {status}: {cause}. {remedy}")
 }
 
 #[async_trait]
@@ -711,7 +677,7 @@ impl SiteProvider for ApiRuleProvider {
                 // any fields that the primary API didn't return (e.g., SE API returns
                 // metadata but not body without an app key).
                 if !self.config.fallback.is_empty() {
-                    let fb_fields = self
+                    let (fb_fields, _) = self
                         .apply_fallbacks(url, client, cookies, prefetched_html)
                         .await;
                     for (k, v) in fb_fields {
@@ -720,18 +686,23 @@ impl SiteProvider for ApiRuleProvider {
                 }
                 f
             }
-            Some(_empty) if !self.config.fallback.is_empty() => {
-                // Extracted successfully but no paths matched — try fallbacks.
+            Some(_) | None if !self.config.fallback.is_empty() => {
+                // Primary yielded no fields, an API-level not-found or a fetch
+                // error — try fallbacks; a refusal on any path is the cause.
                 tracing::debug!(
-                    "ApiRuleProvider '{}': primary yielded no fields, trying fallbacks",
+                    "ApiRuleProvider '{}': primary yielded nothing, trying fallbacks",
                     self.config.site.name
                 );
-                let fb_fields = self
+                let (fb_fields, fb_refused) = self
                     .apply_fallbacks(url, client, cookies, prefetched_html)
                     .await;
                 if fb_fields.is_empty() {
+                    if let Some(status) = refused.or(fb_refused) {
+                        return Err(refusal_error(&self.config.site.name, status, cookies));
+                    }
                     bail!(
-                        "no fields extracted from primary or fallbacks for rule '{}'",
+                        "content not found via '{}' and no fallback succeeded for rule '{}'",
+                        api_url,
                         self.config.site.name
                     );
                 }
@@ -744,30 +715,9 @@ impl SiteProvider for ApiRuleProvider {
                     self.config.site.name
                 );
             }
-            None if !self.config.fallback.is_empty() => {
-                // API-level not-found or fetch error — try fallbacks.
-                tracing::debug!(
-                    "ApiRuleProvider '{}': primary not-found/failed, trying fallbacks",
-                    self.config.site.name
-                );
-                let fb_fields = self
-                    .apply_fallbacks(url, client, cookies, prefetched_html)
-                    .await;
-                if fb_fields.is_empty() {
-                    if let Some(status) = refused {
-                        return Err(refusal_error(&self.config.site.name, status));
-                    }
-                    bail!(
-                        "content not found via '{}' and no fallback succeeded for rule '{}'",
-                        api_url,
-                        self.config.site.name
-                    );
-                }
-                fb_fields
-            }
             None => {
                 if let Some(status) = refused {
-                    return Err(refusal_error(&self.config.site.name, status));
+                    return Err(refusal_error(&self.config.site.name, status, cookies));
                 }
                 bail!(
                     "content not found via '{}' (API returned not-found envelope) for rule '{}'",
