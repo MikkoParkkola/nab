@@ -1,6 +1,8 @@
 //! Next.js SSR data extraction, JSX text extraction, and metadata detection.
 
-use super::helpers::{find_all_by_key, first_rendered_with_origin, strings_longest_first};
+use super::helpers::{
+    complete_schema_org_body, find_all_by_key, first_rendered_with_origin, strings_longest_first,
+};
 
 // Re-export webpack chunk functions so callers can use `nextjs::discover_*`.
 pub use super::webpack::{
@@ -108,10 +110,20 @@ fn content_candidates(page_props: &serde_json::Value, min_len: usize) -> Candida
 /// The page's body content: a named body field, and only when none renders,
 /// any other long string. Prose recovered from a compiled module in a named
 /// field is not superseded by an unrecognised field (a long keyword list, say),
-/// so `others` are never tried once a named field yields text.
+/// except by an explicit complete Schema.org article body, which is recognised
+/// wherever it sits.
 fn best_body(candidates: Candidates) -> Option<(String, bool)> {
-    first_rendered_with_origin(candidates.body)
-        .or_else(|| first_rendered_with_origin(candidates.others))
+    match first_rendered_with_origin(candidates.body) {
+        Some((text, true)) => Some(
+            candidates
+                .others
+                .iter()
+                .find_map(|other| complete_schema_org_body(other))
+                .map_or((text, true), |body| (body, false)),
+        ),
+        found @ Some(_) => found,
+        None => first_rendered_with_origin(candidates.others),
+    }
 }
 
 /// Whether `pageProps` holds page content that renders (summaries do not

@@ -2,7 +2,7 @@
 //! extraction, and balanced-JSON parser.
 
 use super::helpers::{
-    Rendered, collect_text_from_json, first_rendered_with_origin, strings_longest_first,
+    Ranking, Rendered, collect_text_from_json, first_rendered_with_origin, strings_longest_first,
     strip_html_comment_wrapper,
 };
 use super::nextjs::extract_nextjs_candidate;
@@ -23,9 +23,29 @@ pub fn extract_inline_script_json(html: &str) -> Option<String> {
 }
 
 /// Like [`extract_inline_script_json`], but also reports whether page data
-/// ([`SpaSource::Framework`]) or an app-wide store or the catch-all scraper
-/// ([`SpaSource::GenericAssignment`]) produced the text.
+/// ([`SpaSource::Framework`]) or an app-wide store, the catch-all scraper or
+/// prose recovered from a compiled module ([`SpaSource::GenericAssignment`])
+/// produced the text.
 pub(crate) fn extract_inline_script_json_with_source(html: &str) -> Option<(String, SpaSource)> {
+    Some(match extract_inline_script_hit(html)? {
+        InlineHit::PageData(text) => (text, SpaSource::Framework),
+        InlineHit::Recovered(text) | InlineHit::Store(text) => {
+            (text, SpaSource::GenericAssignment)
+        }
+    })
+}
+
+/// What an inline assignment yielded, ranked by how far it can be trusted.
+pub(crate) enum InlineHit {
+    /// Complete page data: trusted to beat server-rendered HTML.
+    PageData(String),
+    /// Page data whose only text was recovered from a compiled module.
+    Recovered(String),
+    /// An app-wide store or the catch-all scraper.
+    Store(String),
+}
+
+pub(crate) fn extract_inline_script_hit(html: &str) -> Option<InlineHit> {
     // The current page's own props: trusted to beat server-rendered HTML.
     const PAGE_DATA_PATTERNS: &[&str] = &[
         "window.__NEXT_DATA__",
@@ -59,32 +79,24 @@ pub(crate) fn extract_inline_script_json_with_source(html: &str) -> Option<(Stri
         .collect();
 
     // Each tier searches every script before the next tier starts, so script
-    // order cannot let a store outrank page data.
-    let first_named = |patterns: &[&str], scope: Scope| {
-        scripts.iter().find_map(|script_text| {
-            patterns.iter().find_map(|pattern| {
-                extract_content_from_named_inline_assignment(
-                    script_text,
-                    pattern,
-                    MIN_CONTENT_LEN,
-                    scope,
-                )
-            })
-        })
-    };
-    if let Some((text, recovered)) = first_named(PAGE_DATA_PATTERNS, Scope::PageDataOnly) {
-        // Prose recovered from a compiled module is only part of the page.
-        let source = if recovered {
-            SpaSource::GenericAssignment
-        } else {
-            SpaSource::Framework
-        };
-        return Some((text, source));
+    // order cannot let a store outrank page data. Within the page-data tier
+    // every assignment is ranked, so a complete one anywhere beats a recovered one.
+    let mut ranking = Ranking::default();
+    for found in named_hits(&scripts, PAGE_DATA_PATTERNS, Scope::PageDataOnly) {
+        if let Some(text) = ranking.offer(found) {
+            return Some(InlineHit::PageData(text));
+        }
+    }
+    if let Some(text) = ranking.into_held() {
+        return Some(InlineHit::Recovered(text));
     }
     // A store still outranks the catch-all scraper, and skipping the scraper
     // here keeps it from rescanning a multi-megabyte store at every `=`.
-    if let Some((text, _)) = first_named(STORE_PATTERNS, Scope::Any) {
-        return Some((text, SpaSource::GenericAssignment));
+    if let Some((text, _)) = named_hits(&scripts, STORE_PATTERNS, Scope::Any)
+        .flatten()
+        .next()
+    {
+        return Some(InlineHit::Store(text));
     }
 
     // Only fills thin pages now, so take the longest hit on the page rather
@@ -99,7 +111,27 @@ pub(crate) fn extract_inline_script_json_with_source(html: &str) -> Option<(Stri
             )
         })
         .max_by_key(|(text, _)| text.len())
-        .map(|(text, _)| (text, SpaSource::GenericAssignment))
+        .map(|(text, _)| InlineHit::Store(text))
+}
+
+/// Every `pattern = {...}` result, script by script and pattern by pattern, as
+/// the iterator is consumed (a caller that stops early skips the rest).
+fn named_hits<'a>(
+    scripts: &'a [String],
+    patterns: &'a [&'a str],
+    scope: Scope,
+) -> impl Iterator<Item = Option<Rendered>> + 'a {
+    const MIN_CONTENT_LEN: usize = 200;
+    scripts.iter().flat_map(move |script_text| {
+        patterns.iter().map(move |pattern| {
+            extract_content_from_named_inline_assignment(
+                script_text,
+                pattern,
+                MIN_CONTENT_LEN,
+                scope,
+            )
+        })
+    })
 }
 
 /// The first assignment `pattern = {...}` in the script that yields content.

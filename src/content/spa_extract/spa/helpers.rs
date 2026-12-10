@@ -53,17 +53,55 @@ pub(super) fn first_rendered_with_origin(
 pub(super) fn prefer_complete(
     rendered: impl IntoIterator<Item = (String, bool)>,
 ) -> Option<(String, bool)> {
-    let mut recovered = None;
-    for (text, was_recovered) in rendered {
-        if text.trim().is_empty() {
-            continue;
-        }
-        if !was_recovered {
+    let mut ranking = Ranking::default();
+    for found in rendered {
+        if let Some(text) = ranking.offer(Some(found)) {
             return Some((text, false));
         }
-        recovered.get_or_insert((text, true));
     }
-    recovered
+    ranking.into_held().map(|text| (text, true))
+}
+
+/// The one place that picks between candidates: complete text wins at once;
+/// text recovered from a compiled module is only held (the first one kept) and
+/// is the answer when nothing complete turns up. Everything that ranks
+/// candidates, from one field list to the whole extractor chain, goes through it.
+#[derive(Default)]
+pub(crate) struct Ranking {
+    held: Option<String>,
+}
+
+impl Ranking {
+    /// Offer one extractor's result. Returns the text when it is complete (the
+    /// caller stops); a blank result is a miss, a recovered one is held.
+    pub(crate) fn offer(&mut self, found: Option<Rendered>) -> Option<String> {
+        let (text, recovered) = found?;
+        if text.trim().is_empty() {
+            return None;
+        }
+        if !recovered {
+            return Some(text);
+        }
+        self.held.get_or_insert(text);
+        None
+    }
+
+    pub(crate) fn has_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// The recovered text held back, if any.
+    pub(crate) fn into_held(self) -> Option<String> {
+        self.held
+    }
+}
+
+/// The article body of `content` when it is Schema.org JSON whose body renders
+/// complete (not recovered from a module). Lets an explicit article body in an
+/// unfamiliar field outrank recovered prose; arbitrary strings do not.
+pub(super) fn complete_schema_org_body(content: &str) -> Option<String> {
+    let (text, recovered) = render_article_body(&parse_schema_org_json(content)?);
+    (!recovered && !text.trim().is_empty()).then_some(text)
 }
 
 /// Recursively walk a JSON value tree looking for a string field named `key`.
