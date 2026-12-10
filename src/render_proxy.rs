@@ -335,19 +335,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         }
     }
 
-    /// Reads more bytes into the buffer; `false` at end of stream.
+    /// Reads more bytes into the buffer; `false` at end of stream or on a
+    /// read error (see [`Self::read_more`] where the two differ).
     async fn fill(&mut self) -> bool {
-        // Straight into the buffer: no stack array held across the await.
-        self.buf.reserve(16 * 1024);
-        matches!(self.stream.read_buf(&mut self.buf).await, Ok(n) if n > 0)
+        matches!(self.read_more().await, Ok(true))
     }
 
-    /// The next message head (without its blank line), or `None` at end of
+    /// Reads more bytes into the buffer: `Ok(false)` at a clean end of
+    /// stream, an error when the read failed.
+    async fn read_more(&mut self) -> std::io::Result<bool> {
+        // Straight into the buffer: no stack array held across the await.
+        self.buf.reserve(16 * 1024);
+        Ok(self.stream.read_buf(&mut self.buf).await? > 0)
+    }
+
+    /// The next message head, blank line included, or `None` at end of
     /// stream or when it would take more than [`MAX_HEAD`] bytes.
-    async fn head(&mut self) -> Option<String> {
-        let mut head = self.through(b"\r\n\r\n").await?;
-        head.truncate(head.len() - 4);
-        String::from_utf8(head).ok()
+    async fn head(&mut self) -> Option<Vec<u8>> {
+        self.through(b"\r\n\r\n").await
     }
 
     /// The next CRLF-terminated line, terminator included, within
@@ -385,37 +390,64 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// A parsed request or response head.
+/// A request or response head, parsed by `httparse`: its start line and
+/// fields are validated there, and every field is re-serialized on its own
+/// CRLF line, so nothing the peer framed oddly is passed through as is.
 struct Head {
     /// Request: method, target, version. Response: version, status, reason.
     first: [String; 3],
-    headers: Vec<(String, String)>,
+    headers: Vec<(String, Vec<u8>)>,
 }
 
+/// Most fields accepted in one head.
+const MAX_FIELDS: usize = 128;
+
 impl Head {
-    fn parse(raw: &str) -> Option<Self> {
-        let mut lines = raw.split("\r\n");
-        let mut parts = lines.next()?.splitn(3, ' ');
+    /// A request head, `raw` including its blank line.
+    fn request(raw: &[u8]) -> Option<Self> {
+        let mut fields = [httparse::EMPTY_HEADER; MAX_FIELDS];
+        let mut parsed = httparse::Request::new(&mut fields);
+        if !parsed.parse(raw).ok()?.is_complete() {
+            return None;
+        }
         let first = [
-            parts.next()?.to_string(),
-            parts.next()?.to_string(),
-            parts.next().unwrap_or_default().to_string(),
+            parsed.method?.to_string(),
+            parsed.path?.to_string(),
+            format!("HTTP/1.{}", parsed.version?),
         ];
-        let headers = lines
-            .map(|line| {
-                let (name, value) = line.split_once(':')?;
-                Some((name.trim().to_string(), value.trim().to_string()))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(Self { first, headers })
+        Some(Self::with_fields(first, parsed.headers))
     }
 
-    /// Every value of header `name`.
+    /// A response head, `raw` including its blank line.
+    fn response(raw: &[u8]) -> Option<Self> {
+        let mut fields = [httparse::EMPTY_HEADER; MAX_FIELDS];
+        let mut parsed = httparse::Response::new(&mut fields);
+        if !parsed.parse(raw).ok()?.is_complete() {
+            return None;
+        }
+        let first = [
+            format!("HTTP/1.{}", parsed.version?),
+            parsed.code?.to_string(),
+            parsed.reason.unwrap_or_default().to_string(),
+        ];
+        Some(Self::with_fields(first, parsed.headers))
+    }
+
+    fn with_fields(first: [String; 3], fields: &[httparse::Header<'_>]) -> Self {
+        let headers = fields
+            .iter()
+            .map(|field| (field.name.to_string(), field.value.to_vec()))
+            .collect();
+        Self { first, headers }
+    }
+
+    /// Every value of header `name` that is text.
     fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         self.headers
             .iter()
             .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+            .filter_map(|(_, v)| std::str::from_utf8(v).ok())
+            .map(str::trim)
     }
 
     /// Whether either side asked to close after this exchange.
@@ -431,19 +463,19 @@ impl Head {
     /// The head re-serialized with `first` as its first line, skipping
     /// hop-by-hop proxy headers.
     fn to_wire(&self, first: &str) -> Vec<u8> {
-        let mut out = format!("{first}\r\n");
+        let mut out = format!("{first}\r\n").into_bytes();
         for (name, value) in &self.headers {
             let hop = ["proxy-connection", "proxy-authorization", "keep-alive"];
             if hop.iter().any(|h| name.eq_ignore_ascii_case(h)) {
                 continue;
             }
-            out.push_str(name);
-            out.push_str(": ");
-            out.push_str(value);
-            out.push_str("\r\n");
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value);
+            out.extend_from_slice(b"\r\n");
         }
-        out.push_str("\r\n");
-        out.into_bytes()
+        out.extend_from_slice(b"\r\n");
+        out
     }
 }
 
@@ -479,13 +511,17 @@ fn framing(head: &Head, request: bool) -> Option<Framing> {
     }
 }
 
-/// The body framing of a response to `method` with `status`.
+/// The body framing of a response to `method`. The framing fields are
+/// validated on every response head, then a 1xx, a HEAD answer, a 204 and
+/// a 304 carry no body whatever they declare.
 fn response_framing(head: &Head, method: &str) -> Option<Framing> {
     let status: u16 = head.first[1].parse().ok()?;
-    if method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304 {
-        return Some(Framing::None);
-    }
-    framing(head, false)
+    let declared = framing(head, false)?;
+    let bodiless = (100..200).contains(&status)
+        || method.eq_ignore_ascii_case("HEAD")
+        || status == 204
+        || status == 304;
+    Some(if bodiless { Framing::None } else { declared })
 }
 
 /// Writes `bytes` to `to`, charging them to the render's budget first.
@@ -521,42 +557,32 @@ where
     match framing {
         Framing::None => true,
         Framing::Length(n) => copy_exact(from, to, n, shared).await,
-        Framing::UntilClose => {
-            while let Some(chunk) = from.some(16 * 1024).await {
-                if !send(to, &chunk, shared).await {
-                    return false;
-                }
-            }
-            true
-        }
+        Framing::UntilClose => relay_until_close(from, to, shared).await,
         Framing::Chunked => loop {
+            // Each chunk is re-framed from its parsed size: extensions and
+            // trailers are dropped (a recipient must ignore them anyway), so
+            // nothing odd in the original framing reaches the client.
             let Some(size_line) = from.line().await else {
                 return false;
             };
-            let text = String::from_utf8_lossy(&size_line);
-            let digits = text.trim_end().split(';').next().unwrap_or_default().trim();
-            let Ok(size) = u64::from_str_radix(digits, 16) else {
+            let Some(size) = chunk_size(&size_line) else {
                 return false;
             };
-            if !send(to, &size_line, shared).await {
+            if size > MAX_CHUNK || !send(to, format!("{size:x}\r\n").as_bytes(), shared).await {
                 return false;
             }
             if size == 0 {
-                // Trailers, up to the blank line that ends the body.
+                // Skip any trailers, up to the blank line that ends the body.
                 loop {
-                    let Some(line) = from.line().await else {
-                        return false;
-                    };
-                    if !send(to, &line, shared).await {
-                        return false;
-                    }
-                    if line == b"\r\n" {
-                        return true;
+                    match from.line().await {
+                        Some(line) if line == b"\r\n" => return send(to, b"\r\n", shared).await,
+                        Some(_) => {}
+                        None => return false,
                     }
                 }
             }
             // The chunk, then exactly the CRLF that must end it.
-            if size > MAX_CHUNK || !copy_exact(from, to, size, shared).await {
+            if !copy_exact(from, to, size, shared).await {
                 return false;
             }
             match from.line().await {
@@ -568,6 +594,45 @@ where
                 _ => return false,
             }
         },
+    }
+}
+
+/// The size a chunk-size line declares: 1 to 16 hex digits, then optionally
+/// `;` and extensions, then CRLF. `None` for anything else.
+fn chunk_size(line: &[u8]) -> Option<u64> {
+    let line = line.strip_suffix(b"\r\n")?;
+    let digits = line.split(|&b| b == b';').next()?;
+    let valid = !digits.is_empty() && digits.len() <= 16 && digits.iter().all(u8::is_ascii_hexdigit);
+    if !valid {
+        return None;
+    }
+    u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+}
+
+/// Relays a body that ends when the upstream closes, re-framed as chunked
+/// for the client. The final empty chunk goes out only on a clean end of
+/// stream: a read error leaves the body unterminated, so the client sees a
+/// failed response rather than a complete-looking truncated one.
+async fn relay_until_close<A, B>(from: &mut Wire<A>, to: &mut B, shared: &Shared) -> bool
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncWrite + Unpin,
+{
+    loop {
+        if from.buf.is_empty() {
+            match from.read_more().await {
+                Ok(true) => continue,
+                Ok(false) => return send(to, b"0\r\n\r\n", shared).await,
+                Err(_) => return false,
+            }
+        }
+        let piece: Vec<u8> = from.buf.drain(..).collect();
+        let mut framed = format!("{:x}\r\n", piece.len()).into_bytes();
+        framed.extend_from_slice(&piece);
+        framed.extend_from_slice(b"\r\n");
+        if !send(to, &framed, shared).await {
+            return false;
+        }
     }
 }
 
@@ -633,7 +698,7 @@ type Upstream = Option<(String, Wire<TcpStream>)>;
 async fn serve_client(mut client: Wire<TcpStream>, shared: Arc<Shared>) {
     let mut upstream: Upstream = None;
     while let Some(raw) = client.head().await {
-        let Some(head) = Head::parse(&raw) else {
+        let Some(head) = Head::request(&raw) else {
             refuse(&mut client.stream, "400 Bad Request", &shared).await;
             return;
         };
@@ -770,20 +835,21 @@ async fn relay_response(
 ) -> Option<bool> {
     loop {
         let raw = server.head().await?;
-        let head = Head::parse(&raw)?;
+        let mut head = Head::response(&raw)?;
         let first = head.first.join(" ");
         let status: u16 = head.first[1].parse().ok()?;
         if status == 101 {
             // An upgrade would turn this exchange into a tunnel.
             return None;
         }
-        // Framing is settled before anything reaches the client, so an
-        // ambiguous response is never half-forwarded.
-        let body = if (100..200).contains(&status) {
-            Framing::None
-        } else {
-            response_framing(&head, method)?
-        };
+        // Framing is settled (and validated) before anything reaches the
+        // client, so an ambiguous response is never half-forwarded.
+        let body = response_framing(&head, method)?;
+        if body == Framing::UntilClose {
+            // Re-framed as chunked, so a truncated body is visible.
+            head.headers
+                .push(("transfer-encoding".to_string(), b"chunked".to_vec()));
+        }
         if !send(client, &head.to_wire(first.trim_end()), shared).await {
             return None;
         }
@@ -983,11 +1049,12 @@ mod tests {
                 tokio::spawn(async move {
                     let mut wire = Wire::new(conn);
                     while let Some(raw) = wire.head().await {
-                        let head = Head::parse(&raw).unwrap();
+                        let head = Head::request(&raw).unwrap();
                         let mut body = Vec::new();
                         let framing = framing(&head, true).unwrap();
                         copy_body(&mut wire, &mut body, framing, &unlimited()).await;
-                        log.lock().unwrap().push((raw, body));
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        log.lock().unwrap().push((text, body));
                         // Like a real server, a HEAD answer carries no body.
                         let answer = if head.first[0] == "HEAD" {
                             reply.split_inclusive("\r\n\r\n").next().unwrap_or(reply)
@@ -1035,11 +1102,11 @@ mod tests {
         let Some(raw) = conn.head().await else {
             return (String::new(), Vec::new());
         };
-        let head = Head::parse(&raw).unwrap();
+        let head = Head::response(&raw).unwrap();
         let mut body = Vec::new();
         let framing = response_framing(&head, method).unwrap();
         copy_body(conn, &mut body, framing, &unlimited()).await;
-        (raw, body)
+        (String::from_utf8_lossy(&raw).into_owned(), body)
     }
 
     const OK_HELLO: &str = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello";

@@ -199,6 +199,7 @@ tempfile = "3"
 # ═══════════════════════════════════════════════════════════════════════════════
 clap = { version = "4", features = ["derive"] }
 http = "1.4.1"
+httparse = "1.10"                   # render proxy heads; already in the tree via hyper
 dirs = "7.0.0"
 rust-mcp-sdk = { version = "0.9", default-features = false, features = ["server", "macros", "stdio", "streamable-http", "hyper-server"] }
 
