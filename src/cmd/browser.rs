@@ -1021,6 +1021,8 @@ mod tests {
 
     fn cdp_mock_result(method: &str) -> Value {
         match method {
+            "Target.createBrowserContext" => json!({ "browserContextId": "ctx-1" }),
+            "Storage.getCookies" => json!({ "cookies": [mock_session_cookie()] }),
             "Target.createTarget" => json!({ "targetId": "target-1" }),
             "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
             "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "frame-main" } } }),
@@ -1036,6 +1038,17 @@ mod tests {
             }),
             _ => json!({}),
         }
+    }
+
+    /// A session cookie for the render host `1.1.1.1`, shaped like a
+    /// `Storage.getCookies` entry from Chrome.
+    fn mock_session_cookie() -> Value {
+        json!({
+            "name": "sid", "value": "v1", "domain": "1.1.1.1", "path": "/",
+            "expires": -1, "size": 5, "httpOnly": true, "secure": false,
+            "session": true, "sameSite": "Lax", "priority": "Medium",
+            "sameParty": false, "sourceScheme": "NonSecure", "sourcePort": 80
+        })
     }
 
     // ── render SSRF guard ────────────────────────────────────────────────
@@ -1104,6 +1117,75 @@ mod tests {
         create_delay: Option<Duration>,
         /// Overall render deadline for this test, when not the default.
         render_timeout: Option<Duration>,
+        /// How the peer treats the proxy namespace challenge navigation.
+        challenge: Challenge,
+        /// URLs the "page" requests through nab's proxy after the target
+        /// navigation, in order, before the load event.
+        via_proxy: Vec<&'static str>,
+        /// A main-frame navigation the page starts after loading: announced
+        /// with `Page.frameRequestedNavigation`, then requested via the proxy.
+        main_frame_hop: Option<&'static str>,
+        /// Hold the `Target.disposeBrowserContext` reply this long.
+        hold_dispose: Option<Duration>,
+    }
+
+    /// What the peer does with the `http://nab-render-check.invalid/<token>`
+    /// navigation. On main nab never sends one, so this has no effect there.
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    enum Challenge {
+        /// Request the exact URL through the proxy nab configured, as Chrome would.
+        #[default]
+        Answer,
+        /// Never request it (a browser whose network cannot reach the proxy).
+        Ignore,
+        /// Request a different token through the proxy.
+        WrongToken,
+    }
+
+    /// Host of the namespace challenge URL (design §2 step 9).
+    const CHALLENGE_HOST: &str = "nab-render-check.invalid";
+
+    /// Proxy-log key for the probe the peer makes while holding the dispose reply.
+    const DURING_DISPOSE: &str = "during-dispose";
+
+    /// How long a test waits for the peer to finish after the render returns.
+    const PEER_WIND_DOWN: Duration = Duration::from_secs(5);
+
+    /// The namespace-check and dispose bounds (design §2), and the slack a
+    /// test allows on each side of them.
+    const FIVE_SECONDS: Duration = Duration::from_secs(5);
+    const BOUND_SLACK: Duration = Duration::from_millis(900);
+
+    /// The refusal text when the challenge is never observed (design §2).
+    const NOT_REACHABLE: &str = "the browser's network is not reachable from nab's render proxy";
+
+    /// The fixed denial body (design §1).
+    const DENIAL_BODY: &str = "blocked by nab SSRF policy";
+
+    /// One request the peer sent through nab's proxy: the URL and the raw
+    /// response (status line, headers and body), empty if the proxy closed.
+    type ProxyLog = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// Sends `GET <url>` in absolute form to the proxy at `proxy` (the
+    /// `proxyServer` value nab gave Chrome) and returns the raw response.
+    async fn get_via_proxy(proxy: &str, url: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = proxy.trim_start_matches("http://").to_string();
+        let Ok(mut conn) = tokio::net::TcpStream::connect(&addr).await else {
+            return String::new();
+        };
+        let host = url::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(String::from))
+            .unwrap_or_default();
+        let head = format!("GET {url} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        if conn.write_all(head.as_bytes()).await.is_err() {
+            return String::new();
+        }
+        let mut raw = Vec::new();
+        let read = conn.read_to_end(&mut raw);
+        let _ = tokio::time::timeout(Duration::from_secs(3), read).await;
+        String::from_utf8_lossy(&raw).into_owned()
     }
 
     fn peer(after_navigate: Vec<Value>) -> Peer {
@@ -1148,13 +1230,19 @@ mod tests {
             || (method == "Network.setBlockedURLs" && blocks_nothing)
     }
 
-    async fn spawn_scripted_cdp(script: Peer) -> (String, CommandLog) {
+    /// The scripted peer's endpoint, logs, and its task (which ends once nab
+    /// closes the CDP connection).
+    type ScriptedCdp = (String, CommandLog, ProxyLog, tokio::task::JoinHandle<()>);
+
+    async fn spawn_scripted_cdp(script: Peer) -> ScriptedCdp {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
         let log = CommandLog::default();
         let seen = log.clone();
+        let proxied = ProxyLog::default();
+        let proxied_by_peer = proxied.clone();
         let after_navigate = script.after_navigate.clone();
-        tokio::spawn(async move {
+        let peer_task = tokio::spawn(async move {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
@@ -1164,6 +1252,7 @@ mod tests {
                 .filter_map(|event| event["params"]["requestId"].as_str().map(String::from))
                 .collect();
             let mut load_due = false;
+            let mut proxy_server = String::new();
             while let Some(Ok(frame)) = ws.next().await {
                 let Message::Text(body) = frame else {
                     continue;
@@ -1171,6 +1260,64 @@ mod tests {
                 let cmd: Value = serde_json::from_str(&body).unwrap();
                 seen.lock().unwrap().push(cmd.clone());
                 let method = cmd["method"].as_str().unwrap_or_default().to_string();
+                if method == "Target.createBrowserContext" {
+                    let server = cmd["params"]["proxyServer"].as_str().unwrap_or_default();
+                    proxy_server = server.to_string();
+                }
+                if method == "Target.disposeBrowserContext"
+                    && let Some(hold) = script.hold_dispose
+                {
+                    // While the reply is held, the proxy must already be gone.
+                    let response = get_via_proxy(&proxy_server, "http://1.1.1.1/").await;
+                    let probe = (DURING_DISPOSE.to_string(), response);
+                    proxied_by_peer.lock().unwrap().push(probe);
+                    tokio::time::sleep(hold).await;
+                }
+                let nav_url = cmd["params"]["url"].as_str().unwrap_or_default().to_string();
+                let nav_host = url::Url::parse(&nav_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(String::from));
+                let challenge_nav =
+                    method == "Page.navigate" && nav_host.as_deref() == Some(CHALLENGE_HOST);
+                if challenge_nav {
+                    let asked = match script.challenge {
+                        Challenge::Answer => Some(nav_url.clone()),
+                        Challenge::WrongToken => {
+                            Some(format!("http://{CHALLENGE_HOST}/0000000000000000"))
+                        }
+                        Challenge::Ignore => None,
+                    };
+                    if let Some(asked) = asked {
+                        let response = get_via_proxy(&proxy_server, &asked).await;
+                        proxied_by_peer.lock().unwrap().push((asked, response));
+                    }
+                    let reply = json!({ "id": cmd["id"], "result": { "frameId": "frame-main" } });
+                    if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                if method == "Page.navigate" {
+                    for target in &script.via_proxy {
+                        let response = get_via_proxy(&proxy_server, target).await;
+                        proxied_by_peer
+                            .lock()
+                            .unwrap()
+                            .push(((*target).to_string(), response));
+                    }
+                    if let Some(hop) = script.main_frame_hop {
+                        let params = json!({ "frameId": "frame-main", "url": hop, "reason": "scriptInitiated", "disposition": "currentTab" });
+                        let event = mock_cdp_event("Page.frameRequestedNavigation", &params);
+                        if ws.send(Message::Text(event.to_string().into())).await.is_err() {
+                            return;
+                        }
+                        let response = get_via_proxy(&proxy_server, hop).await;
+                        proxied_by_peer
+                            .lock()
+                            .unwrap()
+                            .push((hop.to_string(), response));
+                    }
+                }
                 let mut result = cdp_mock_result(&method);
                 if method == "Page.navigate"
                     && let Some(error) = script.navigate_error
@@ -1224,14 +1371,62 @@ mod tests {
                 }
             }
         });
-        (endpoint, log)
+        (endpoint, log, proxied, peer_task)
+    }
+
+    /// Everything a proxied test render leaves behind.
+    struct Rendered {
+        /// `Ok` or the error text.
+        outcome: Result<(), String>,
+        /// Every command nab sent, in order.
+        sent: Vec<Value>,
+        /// Every request the peer made through nab's proxy, with the response.
+        proxied: Vec<(String, String)>,
+        /// Wall time of the render call.
+        elapsed: Duration,
+    }
+
+    /// Like [`guarded_render`], also returning the proxy traffic and timing.
+    async fn proxied_render(url: &str, script: Peer) -> Rendered {
+        let render_timeout = script.render_timeout.unwrap_or(TEST_RENDER_TIMEOUT);
+        let (cdp_url, log, proxied, peer_task) = spawn_scripted_cdp(script).await;
+        let started = std::time::Instant::now();
+        let outcome = render_with_browser(test_options(url, cdp_url, render_timeout))
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"));
+        let elapsed = started.elapsed();
+        // The peer logs a proxy response only after reading it; wait for the
+        // peer to see the CDP connection close so nothing is missed.
+        let _ = tokio::time::timeout(PEER_WIND_DOWN, peer_task).await;
+        let sent = log.lock().unwrap().clone();
+        let proxied = proxied.lock().unwrap().clone();
+        Rendered {
+            outcome,
+            sent,
+            proxied,
+            elapsed,
+        }
+    }
+
+    fn test_options(url: &str, cdp_url: String, render_timeout: Duration) -> BrowserRenderOptions {
+        BrowserRenderOptions {
+            url: url.to_string(),
+            cdp_url,
+            headers: Vec::new(),
+            wait_ms: 0,
+            // Never the caller's environment: a test opt-out must not leak in.
+            policy: nab::ssrf::SsrfPolicy::deny_all(),
+            page_load_timeout: TEST_LOAD_TIMEOUT,
+            render_timeout,
+        }
     }
 
     /// Renders `url` against a scripted peer; returns the outcome (error text
     /// on failure) and every command the client sent.
     async fn guarded_render(url: &str, script: Peer) -> (Result<(), String>, Vec<Value>) {
         let render_timeout = script.render_timeout.unwrap_or(TEST_RENDER_TIMEOUT);
-        let (cdp_url, log) = spawn_scripted_cdp(script).await;
+        let (cdp_url, log, _, _) = spawn_scripted_cdp(script).await;
         let outcome = render_with_browser(BrowserRenderOptions {
             url: url.to_string(),
             cdp_url,
@@ -1658,5 +1853,333 @@ mod tests {
             .expect("GUARD-RED-c service workers not bypassed");
         assert!(bypass < navigate);
         assert_eq!(sent[bypass]["params"]["bypass"], true);
+    }
+
+    // ── render guard proxy (design v5) ───────────────────────────────────
+
+    /// Every `Page.navigate` URL nab sent, in order.
+    fn navigations(sent: &[Value]) -> Vec<String> {
+        sent.iter()
+            .filter(|c| c["method"] == "Page.navigate")
+            .filter_map(|c| c["params"]["url"].as_str().map(String::from))
+            .collect()
+    }
+
+    /// Index of the first command `method` whose params satisfy `pick`.
+    fn index_where(sent: &[Value], method: &str, pick: impl Fn(&Value) -> bool) -> Option<usize> {
+        sent.iter()
+            .position(|c| c["method"] == method && pick(&c["params"]))
+    }
+
+    /// Index of the navigation to `url`.
+    fn navigate_to(sent: &[Value], url: &str) -> Option<usize> {
+        index_where(sent, "Page.navigate", |p| p["url"] == url)
+    }
+
+    /// The `proxyServer` nab gave Chrome, if it created a context.
+    fn proxy_server(sent: &[Value]) -> Option<String> {
+        let ctx = sent
+            .iter()
+            .find(|c| c["method"] == "Target.createBrowserContext")?;
+        ctx["params"]["proxyServer"].as_str().map(String::from)
+    }
+
+    /// The token path of the challenge navigation, if nab sent one.
+    fn challenge_token(sent: &[Value]) -> Option<String> {
+        navigations(sent).into_iter().find_map(|nav| {
+            let parsed = url::Url::parse(&nav).ok()?;
+            (parsed.host_str() == Some(CHALLENGE_HOST)).then(|| parsed.path().to_string())
+        })
+    }
+
+    #[tokio::test]
+    async fn proxy_red_context_bound_to_nab_proxy_and_challenge_answered() {
+        let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        assert_eq!(r.outcome, Ok(()), "PROXY-RED-7a plain proxied render failed");
+        let server = proxy_server(&r.sent);
+        let ctx = r
+            .sent
+            .iter()
+            .find(|c| c["method"] == "Target.createBrowserContext");
+        let ctx = ctx.map(|c| c["params"].clone()).unwrap_or_default();
+        let port = server
+            .as_deref()
+            .and_then(|s| s.strip_prefix("http://127.0.0.1:"))
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(0);
+        assert_ne!(port, 0, "PROXY-RED-7a no loopback proxyServer: {ctx}");
+        assert_eq!(ctx["proxyBypassList"], "<-loopback>", "PROXY-RED-7a {ctx}");
+        assert_eq!(ctx["disposeOnDetach"], true, "PROXY-RED-7a {ctx}");
+        let target = index_where(&r.sent, "Target.createTarget", |p| {
+            p["browserContextId"] == "ctx-1"
+        });
+        assert!(target.is_some(), "PROXY-RED-7a target not created in the proxied context");
+        // The challenge went to nab's own listener and nab answered it.
+        let token = challenge_token(&r.sent).unwrap_or_default();
+        let answered = r.proxied.iter().any(|(asked, response)| {
+            asked == &format!("http://{CHALLENGE_HOST}{token}")
+                && response.starts_with("HTTP/1.1 204")
+        });
+        assert!(!token.is_empty() && answered, "PROXY-RED-7a challenge unanswered: {:?}", r.proxied);
+    }
+
+    #[tokio::test]
+    async fn proxy_red_challenge_token_is_128_bit_and_per_render() {
+        let first = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        let second = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        let a = challenge_token(&first.sent).unwrap_or_default();
+        let b = challenge_token(&second.sent).unwrap_or_default();
+        let hex = |t: &str| {
+            let digits = t.trim_start_matches('/');
+            digits.len() == 32 && digits.chars().all(|c| c.is_ascii_hexdigit())
+        };
+        assert!(hex(&a) && hex(&b), "PROXY-RED-7b token not 32 hex digits: {a:?} {b:?}");
+        assert_ne!(a, b, "PROXY-RED-7b token reused across renders");
+    }
+
+    #[tokio::test]
+    async fn proxy_red_step_order_and_cookie_copy() {
+        let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        let challenge = index_where(&r.sent, "Page.navigate", |p| {
+            p["url"].as_str().unwrap_or_default().contains(CHALLENGE_HOST)
+        });
+        let steps = [
+            index_where(&r.sent, "Target.createBrowserContext", |_| true),
+            index_where(&r.sent, "Target.createTarget", |_| true),
+            index_where(&r.sent, "Target.attachToTarget", |_| true),
+            challenge,
+            index_where(&r.sent, "Storage.getCookies", |_| true),
+            index_where(&r.sent, "Storage.setCookies", |_| true),
+            navigate_to(&r.sent, "http://1.1.1.1/page"),
+        ];
+        let ordered = steps.iter().all(Option::is_some) && steps.windows(2).all(|w| w[0] < w[1]);
+        assert!(ordered, "PROXY-RED-14 step order wrong: {steps:?}");
+        let set = index_where(&r.sent, "Storage.setCookies", |_| true)
+            .map(|i| r.sent[i]["params"].clone())
+            .unwrap_or_default();
+        assert_eq!(set["browserContextId"], "ctx-1", "PROXY-RED-8 {set}");
+        let cookie = set["cookies"][0].as_object().cloned().unwrap_or_default();
+        let mut keys: Vec<&str> = cookie.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        // A session cookie carries no `expires`; Chrome-only fields are not copied.
+        let expected = [
+            "domain", "httpOnly", "name", "path", "priority", "sameSite", "secure",
+            "sourcePort", "sourceScheme", "value",
+        ];
+        assert_eq!(keys, expected, "PROXY-RED-8 cookie param keys: {set}");
+        assert_eq!(cookie.get("value"), Some(&json!("v1")), "PROXY-RED-8 {set}");
+    }
+
+    #[tokio::test]
+    async fn proxy_red_unobserved_challenge_refused_after_five_seconds() {
+        let script = Peer {
+            challenge: Challenge::Ignore,
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains(NOT_REACHABLE), "PROXY-RED-7c not refused: {error:?}");
+        assert!(
+            r.elapsed >= FIVE_SECONDS - BOUND_SLACK && r.elapsed < FIVE_SECONDS + BOUND_SLACK * 2,
+            "PROXY-RED-7c refused after {:?}, not at the 5 s bound",
+            r.elapsed
+        );
+        assert!(
+            navigate_to(&r.sent, "http://1.1.1.1/page").is_none(),
+            "PROXY-RED-7c navigated to the target anyway"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_red_wrong_challenge_token_refused() {
+        let script = Peer {
+            challenge: Challenge::WrongToken,
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains(NOT_REACHABLE), "PROXY-RED-7d wrong token accepted: {error:?}");
+        let wrong = r.proxied.first().map(|(_, resp)| resp.clone()).unwrap_or_default();
+        assert!(
+            wrong.starts_with("HTTP/1.1 403"),
+            "PROXY-RED-7d wrong token not denied by the proxy: {wrong:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_red_fetch_hook_is_document_response_only() {
+        let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        let enable = index_where(&r.sent, "Fetch.enable", |_| true)
+            .map(|i| r.sent[i]["params"]["patterns"].clone())
+            .unwrap_or_default();
+        let only = json!([{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Response" }]);
+        assert_eq!(enable, only, "PROXY-RED-9 Fetch.enable patterns");
+    }
+
+    #[tokio::test]
+    async fn proxy_red_main_frame_hop_denied_at_proxy_fails_before_dom() {
+        let script = Peer {
+            main_frame_hop: Some("http://10.0.0.5/admin"),
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let hop = r
+            .proxied
+            .iter()
+            .find(|(asked, _)| asked == "http://10.0.0.5/admin")
+            .map(|(_, resp)| resp.clone())
+            .unwrap_or_default();
+        assert!(
+            hop.starts_with("HTTP/1.1 403") && hop.ends_with(DENIAL_BODY),
+            "PROXY-RED-10a hop not denied by the proxy: {hop:?}"
+        );
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains("SSRF blocked"), "PROXY-RED-10a render not failed: {error:?}");
+        assert!(
+            !sent_method(&r.sent, "Runtime.evaluate"),
+            "PROXY-RED-10a DOM read after a denied main-frame hop"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_red_denied_subresource_gets_fixed_403_render_continues() {
+        let script = Peer {
+            via_proxy: vec!["http://10.0.0.5/pixel.png"],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let pixel = r
+            .proxied
+            .iter()
+            .find(|(asked, _)| asked == "http://10.0.0.5/pixel.png")
+            .map(|(_, resp)| resp.clone())
+            .unwrap_or_default();
+        let body = pixel.split("\r\n\r\n").nth(1).unwrap_or_default();
+        assert!(pixel.starts_with("HTTP/1.1 403"), "PROXY-RED-10b {pixel:?}");
+        assert_eq!(body, DENIAL_BODY, "PROXY-RED-10b denial body leaks detail");
+        assert_eq!(r.outcome, Ok(()), "PROXY-RED-10b a denied sub-resource failed the render");
+    }
+
+    /// Whether nab disposed the proxied context `ctx-1`.
+    fn disposed(sent: &[Value]) -> bool {
+        index_where(sent, "Target.disposeBrowserContext", |p| {
+            p["browserContextId"] == "ctx-1"
+        })
+        .is_some()
+    }
+
+    #[tokio::test]
+    async fn proxy_red_context_disposed_on_every_exit() {
+        let success = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        let page_error = Peer {
+            navigate_error: Some("net::ERR_CONNECTION_RESET"),
+            ..Peer::default()
+        };
+        let page_error = proxied_render("http://1.1.1.1/page", page_error).await;
+        // The render deadline passes while the create reply is held.
+        let timeout = Peer {
+            create_delay: Some(CREATE_REPLY_DELAY),
+            render_timeout: Some(SHORT_RENDER_TIMEOUT),
+            ..Peer::default()
+        };
+        let timeout = proxied_render("http://1.1.1.1/page", timeout).await;
+        let exits = [
+            ("success", success.outcome.is_ok(), &success.sent),
+            ("page error", page_error.outcome.is_err(), &page_error.sent),
+            ("timeout", timeout.outcome.is_err(), &timeout.sent),
+        ];
+        for (exit, expected_outcome, sent) in exits {
+            assert!(expected_outcome, "PROXY-RED-11 {exit}: unexpected outcome");
+            assert!(disposed(sent), "PROXY-RED-11 {exit}: context not disposed");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_red_relays_closed_before_dispose_is_answered() {
+        let script = Peer {
+            hold_dispose: Some(Duration::from_secs(1)),
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let probe = r.proxied.iter().find(|(asked, _)| asked == DURING_DISPOSE);
+        assert!(
+            probe.is_some_and(|(_, response)| response.is_empty()),
+            "PROXY-RED-11 proxy still served while dispose was pending: {probe:?}"
+        );
+        // Awaited, not fire-and-forget: the render waited for the held reply.
+        assert!(
+            r.elapsed >= Duration::from_millis(900),
+            "PROXY-RED-11 dispose not awaited ({:?})",
+            r.elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_red_dispose_bounded_at_five_seconds() {
+        let script = Peer {
+            hold_dispose: Some(FIVE_SECONDS * 2),
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert!(disposed(&r.sent), "PROXY-RED-11 no dispose sent");
+        assert!(
+            r.elapsed >= FIVE_SECONDS - BOUND_SLACK && r.elapsed < FIVE_SECONDS + BOUND_SLACK * 2,
+            "PROXY-RED-11 dispose wait {:?} not bounded at 5 s",
+            r.elapsed
+        );
+        assert_eq!(r.outcome, Ok(()), "PROXY-RED-11 a slow dispose failed the render");
+    }
+
+    #[tokio::test]
+    async fn proxy_red_cancelled_render_closes_cdp_and_proxy() {
+        let script = Peer {
+            challenge: Challenge::Ignore,
+            ..Peer::default()
+        };
+        let (cdp_url, log, _, peer_task) = spawn_scripted_cdp(script).await;
+        let options = test_options("http://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
+        let render = tokio::spawn(render_with_browser(options));
+        // The render is waiting on the challenge when the caller gives up.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        render.abort();
+        let cdp_closed = tokio::time::timeout(PEER_WIND_DOWN, peer_task).await.is_ok();
+        let sent = log.lock().unwrap().clone();
+        let server = proxy_server(&sent).unwrap_or_default();
+        let after = get_via_proxy(&server, "http://1.1.1.1/").await;
+        assert!(!server.is_empty(), "PROXY-RED-11 no proxy was started");
+        assert!(cdp_closed, "PROXY-RED-11 CDP connection outlived the cancelled render");
+        assert!(after.is_empty(), "PROXY-RED-11 proxy still serving: {after:?}");
+    }
+
+    #[tokio::test]
+    async fn proxy_red_non_loopback_cdp_refused_without_connecting() {
+        // A non-loopback address of this host: the endpoint is reachable, so
+        // only the local-CDP rule can keep nab from connecting.
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        probe.connect("192.0.2.1:9").unwrap();
+        let local_ip = probe.local_addr().unwrap().ip();
+        assert!(!local_ip.is_loopback(), "test host has no non-loopback address");
+        let listener = tokio::net::TcpListener::bind((local_ip, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = accepts.clone();
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let options = test_options("http://1.1.1.1/page", format!("ws://{addr}"), TEST_RENDER_TIMEOUT);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), render_with_browser(options)).await;
+        let error = match outcome {
+            Ok(Err(e)) => format!("{e:#}"),
+            _ => String::new(),
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            accepts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "PROXY-RED-12 nab connected to a non-loopback CDP endpoint"
+        );
+        assert!(error.contains("local CDP"), "PROXY-RED-12 wrong refusal: {error:?}");
     }
 }
