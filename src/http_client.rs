@@ -42,9 +42,10 @@ pub struct AcceleratedClient {
     no_redirect_client: Client,
     profile: Arc<RwLock<BrowserProfile>>,
     safe_client_config: Option<SafeClientConfig>,
-    /// The cookie jar of `client`, when this type built `client` itself; a
-    /// client passed in from outside keeps its own store, which is opaque here.
-    cookies: Option<Arc<reqwest::cookie::Jar>>,
+    /// The cookie store of `client`, when this type built `client` itself or
+    /// took it from a session; a client passed in alone keeps its own store,
+    /// which is opaque here.
+    cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
 }
 
 /// Returns a reqwest `ClientBuilder` with common acceleration settings applied.
@@ -126,7 +127,7 @@ impl AcceleratedClient {
         no_redirect_client: Client,
         profile: BrowserProfile,
         safe_client_config: Option<SafeClientConfig>,
-        cookies: Option<Arc<reqwest::cookie::Jar>>,
+        cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
     ) -> Self {
         Self {
             client,
@@ -137,18 +138,37 @@ impl AcceleratedClient {
         }
     }
 
-    /// Add the pairs of a `Cookie:` header value for `url`'s site to this
-    /// client's jar, each with `Path=/`. Returns false, adding nothing, for a
-    /// client passed in from outside, whose cookie store is not reachable.
+    /// A client for a named session: its client, fingerprint and cookie
+    /// store, so cookies supplied to a login join the session's store.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the redirect-checking client cannot be built.
+    #[doc(hidden)]
+    pub fn from_session(entry: &crate::session::SessionEntry) -> Result<Self> {
+        let headers = entry.profile.to_headers();
+        let no_redirect_client = build_http_client(
+            &headers,
+            TransportMode::Http2Adaptive,
+            reqwest::redirect::Policy::none(),
+        )?;
+        Ok(Self::from_parts(
+            entry.client.clone(),
+            no_redirect_client,
+            entry.profile.clone(),
+            None,
+            Some(entry.jar.clone()),
+        ))
+    }
+
+    /// Add the pairs of a `Cookie:` header value to this client's cookie
+    /// store for `url` (see [`crate::session::import_cookie_header`] for the
+    /// rule). Returns false, adding nothing, when the store is not reachable.
     pub(crate) fn add_cookies(&self, cookie_header: &str, url: &Url) -> bool {
-        let Some(jar) = &self.cookies else {
+        let Some(store) = &self.cookies else {
             return false;
         };
-        for pair in cookie_header.split(';').map(str::trim) {
-            if pair.contains('=') {
-                jar.add_cookie_str(&format!("{pair}; Path=/"), url);
-            }
-        }
+        crate::session::import_cookie_header(store.as_ref(), cookie_header, url);
         true
     }
 
@@ -1108,6 +1128,18 @@ mod tests {
     #[test]
     fn client_new_no_redirect_succeeds() {
         assert!(AcceleratedClient::new_no_redirect().is_ok());
+    }
+
+    #[test]
+    fn round468_supplied_https_cookies_never_go_over_plain_http() {
+        let client = AcceleratedClient::new().unwrap();
+        let login: Url = "https://a.example/login".parse().unwrap();
+        assert!(client.add_cookies("sid=1", &login));
+        let jar = client.cookies.as_ref().unwrap();
+        let sent = |u: &str| jar.cookies(&u.parse().unwrap()).is_some();
+        assert!(sent("https://a.example/session"));
+        assert!(!sent("http://a.example/session"));
+        assert!(!sent("https://sub.a.example/session"));
     }
 
     #[tokio::test]

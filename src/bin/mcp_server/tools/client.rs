@@ -49,36 +49,6 @@ pub(crate) async fn resolve_session_client(
     Ok(entry.client)
 }
 
-/// The named session's client for a login at `login_url`, with `cookies`
-/// added to the session's jar for that site (`Path=/`) whether the session
-/// is new, live or reloaded. The login then sends cookies only through the
-/// jar, so cookies the site sets during it are sent with these.
-pub(crate) async fn login_session_client(
-    name: &str,
-    cookies: Option<&str>,
-    login_url: &str,
-) -> Result<reqwest::Client, CallToolError> {
-    use reqwest::cookie::CookieStore;
-
-    let entry = get_session_store()
-        .await
-        .get_or_create(name, None, Some(login_url))
-        .await
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-    if let Some(cookies) = cookies
-        && let Ok(url) = url::Url::parse(login_url)
-    {
-        let values: Vec<reqwest::header::HeaderValue> = cookies
-            .split(';')
-            .map(str::trim)
-            .filter(|pair| pair.contains('='))
-            .filter_map(|pair| format!("{pair}; Path=/").parse().ok())
-            .collect();
-        entry.jar.set_cookies(&mut values.iter(), &url);
-    }
-    Ok(entry.client)
-}
-
 pub(crate) async fn persist_session(name: &str) -> Result<(), CallToolError> {
     let store = get_session_store().await;
     store
@@ -99,34 +69,4 @@ pub(crate) async fn build_transient_client(
     let entry = nab::session::build_transient_entry(seed, Some(seed_url))
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     Ok(entry.client)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use reqwest::cookie::CookieStore;
-
-    #[tokio::test]
-    async fn login_cookies_reach_a_session_that_already_exists() {
-        let name = "login-cookie-import-test";
-        let login_url = "https://login.example/auth/login";
-        // The session exists before the login brings cookies.
-        login_session_client(name, None, login_url).await.unwrap();
-
-        login_session_client(name, Some("seed=1; other=2"), login_url)
-            .await
-            .unwrap();
-
-        let entry = get_session_store()
-            .await
-            .get_or_create(name, None, None)
-            .await
-            .unwrap();
-        // Sent to the form's action on another path of the same site.
-        let action = url::Url::parse("https://login.example/session").unwrap();
-        let sent = entry.jar.cookies(&action).expect("cookies for the site");
-        let mut pairs: Vec<&str> = sent.to_str().unwrap().split("; ").collect();
-        pairs.sort_unstable();
-        assert_eq!(pairs, ["other=2", "seed=1"]);
-    }
 }

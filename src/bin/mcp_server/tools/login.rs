@@ -19,7 +19,7 @@ use crate::elicitation::{
     oauth_service_name, resolve_login_cookies, run_login_with_credentials,
 };
 use crate::structured::{TOOL_TRUNCATION_LIMIT, truncate_markdown};
-use crate::tools::client::{login_session_client, persist_session};
+use crate::tools::client::{get_session_store, persist_session};
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
 
@@ -143,25 +143,25 @@ impl LoginTool {
             resolve_login_cookies(&self.url, self.cookies.as_deref(), runtime.as_ref()).await?;
 
         // Build the AcceleratedClient for the login flow.
-        // When a session is named, wrap the session's dedicated reqwest::Client
+        // When a session is named, use the session's client and cookie store,
         // so that all Set-Cookie headers from the login flow are stored in the
-        // session's cookie jar and available to subsequent fetch/submit calls.
-        // The supplied cookies go into that jar too, never a fixed Cookie
-        // header, which would hide the cookies the site sets during the login.
-        let (client, flow_cookies) = if let Some(ref session_name) = self.session {
-            let session_client =
-                login_session_client(session_name, resolved_cookies.as_deref(), &self.url).await?;
-            let _ = writeln!(output, "   Session: {session_name}");
-            let client = AcceleratedClient::from_client(session_client)
+        // session and available to subsequent fetch/submit calls. Either way
+        // the flow adds the supplied cookies to the client's store, never as a
+        // fixed Cookie header that would hide cookies the site sets.
+        let client = if let Some(ref session_name) = self.session {
+            let entry = get_session_store()
+                .await
+                .get_or_create(session_name, None, Some(&self.url))
+                .await
                 .map_err(|e| CallToolError::from_message(e.to_string()))?;
-            (client, None)
+            let _ = writeln!(output, "   Session: {session_name}");
+            AcceleratedClient::from_session(&entry)
+                .map_err(|e| CallToolError::from_message(e.to_string()))?
         } else {
-            let client =
-                AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?;
-            (client, resolved_cookies)
+            AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?
         };
         // The flow submits exactly the login checked or chosen above.
-        let login_flow = LoginFlow::new(client, true, flow_cookies).with_login(login);
+        let login_flow = LoginFlow::new(client, true, resolved_cookies).with_login(login);
 
         let result = login_flow
             .login(&self.url)

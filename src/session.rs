@@ -16,10 +16,10 @@
 //! least-recently-used session is flushed to disk before being dropped.
 //!
 //! **Cookie seeding**: when a `Cookie:` request header string is provided at
-//! session creation, each `name=value` pair is synthesised into a response
-//! cookie scoped to the seed URL's domain/path and inserted into the store.
-//! This lets browser cookies (extracted from Brave/Chrome/etc.) bootstrap an
-//! authenticated session.
+//! session creation, each `name=value` pair is stored for the seed URL's
+//! host only (no subdomains), with `Path=/`, and `Secure` when the seed URL is
+//! HTTPS. This lets browser cookies (extracted from Brave/Chrome/etc.)
+//! bootstrap an authenticated session.
 //!
 //! # Example
 //!
@@ -48,7 +48,7 @@ use aes_gcm::aead::{Aead, Generate, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, Result, bail};
 use argon2::{Algorithm, Argon2, Params, Version};
-use cookie_store::{Cookie as StoredCookie, CookieStore as PersistentCookieStore, RawCookie};
+use cookie_store::{Cookie as StoredCookie, CookieStore as PersistentCookieStore};
 use reqwest::Client;
 use reqwest_cookie_store::CookieStoreMutex;
 use serde::{Deserialize, Serialize};
@@ -137,8 +137,9 @@ impl SessionStore {
     /// used to pre-populate the store. Only applied at *creation*; ignored on
     /// subsequent calls for the same session name.
     ///
-    /// `seed_url` — the URL whose domain/path is used when synthesising response
-    /// cookies for the seed cookies. Defaults to `https://localhost/` when `None`.
+    /// `seed_url` — the URL the seed cookies are stored for: its host only,
+    /// with `Path=/`, and `Secure` when it is HTTPS. Defaults to
+    /// `https://localhost/` when `None`.
     ///
     /// Returns an error if `name` fails validation or a persisted session cannot
     /// be decrypted/loaded.
@@ -642,38 +643,63 @@ fn load_session_entry_in(_name: &str, _state_dir: &Path) -> Result<Option<Sessio
     Ok(None)
 }
 
-/// Parse a `Cookie:` header string and add each pair to `jar` for the seed
-/// URL's host.
-///
-/// `Cookie:` format: `"name1=value1; name2=value2"`. A `Cookie:` header says
-/// nothing about paths, and seeded cookies come from a browser session for
-/// the whole site, so each pair gets `Path=/`: a cookie seeded from a login
-/// page must still reach the form's action on another path.
+/// Test support: `entry` written under `name` to `state_dir` and read back,
+/// as a named session is after a restart.
+#[cfg(all(test, not(windows)))]
+pub(crate) fn reloaded_for_test(
+    name: &str,
+    entry: &SessionEntry,
+    state_dir: &Path,
+) -> SessionEntry {
+    persist_session_entry_in(name, entry, state_dir).unwrap();
+    load_session_entry_in(name, state_dir)
+        .unwrap()
+        .expect("the session just written")
+}
+
+/// Add a `Cookie:` header string to `jar` for the seed URL, through
+/// [`import_cookie_header`]; without a seed URL, for `https://localhost/`.
+#[allow(clippy::unnecessary_wraps)] // Callers and tests use `?`/`unwrap`.
 fn seed_jar(jar: &SessionJar, cookie_str: &str, seed_url: Option<&str>) -> Result<()> {
     let url_str = seed_url.unwrap_or("https://localhost/");
     let Ok(url) = url_str.parse::<url::Url>() else {
         return Ok(());
     };
-
-    let domain = url.host_str().unwrap_or("localhost");
-
-    let mut store = jar
-        .lock()
-        .map_err(|_| anyhow::anyhow!("session cookie store lock poisoned"))?;
-    for pair in cookie_str.split(';') {
-        let pair = pair.trim();
-        if pair.is_empty() || !pair.contains('=') {
-            continue;
-        }
-
-        let set_cookie = format!("{pair}; Domain={domain}; Path=/");
-        let Ok(cookie) = RawCookie::parse(set_cookie).map(cookie_store::RawCookie::into_owned)
-        else {
-            continue;
-        };
-        store.store_response_cookies(std::iter::once(cookie), &url);
-    }
+    import_cookie_header(jar, cookie_str, &url);
     Ok(())
+}
+
+/// Add the `name=value` pairs of a `Cookie:` header value (`"a=1; b=2"`) to
+/// `store` for `url`: the one rule for cookies supplied up front, whether
+/// seeded into a session or given to a login.
+///
+/// - Host-only (no `Domain`): sent to `url`'s host only, never to its
+///   subdomains or other hosts.
+/// - `Path=/`: a `Cookie:` header carries no path, and the cookies come from
+///   a browser session for the whole site, so a cookie supplied for a login
+///   page still reaches the form's action on another path.
+/// - `Secure` when `url` is HTTPS: never sent over plain HTTP afterwards.
+///
+/// Merge rule: pairs are stored in order, so of repeated names the last
+/// wins; a supplied pair replaces a stored cookie with the same name, host
+/// and path, and a cookie the site sets later replaces it in turn.
+pub(crate) fn import_cookie_header(
+    store: &dyn reqwest::cookie::CookieStore,
+    cookie_header: &str,
+    url: &url::Url,
+) {
+    let secure = if url.scheme() == "https" {
+        "; Secure"
+    } else {
+        ""
+    };
+    let values: Vec<reqwest::header::HeaderValue> = cookie_header
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| pair.contains('='))
+        .filter_map(|pair| format!("{pair}; Path=/{secure}").parse().ok())
+        .collect();
+    store.set_cookies(&mut values.iter(), url);
 }
 
 /// Remove the session with the oldest `last_used` timestamp from `map`.
@@ -879,6 +905,42 @@ mod tests {
     }
 
     // ── cookie seeding ───────────────────────────────────────────────────────
+
+    #[test]
+    fn round468_seeded_https_cookies_never_go_over_plain_http() {
+        let jar = SessionJar::new(PersistentCookieStore::default());
+        seed_jar(&jar, "sid=1", Some("https://a.example/login")).unwrap();
+        let sent = |u: &str| jar.cookies(&u.parse().unwrap()).is_some();
+        assert!(sent("https://a.example/session"));
+        assert!(!sent("http://a.example/session"));
+    }
+
+    #[test]
+    fn round468_seeded_cookies_stay_on_their_own_host() {
+        let jar = SessionJar::new(PersistentCookieStore::default());
+        seed_jar(&jar, "sid=1", Some("https://a.example/login")).unwrap();
+        let sent = |u: &str| jar.cookies(&u.parse().unwrap()).is_some();
+        assert!(sent("https://a.example/other"));
+        assert!(!sent("https://sub.a.example/other"));
+    }
+
+    #[test]
+    fn supplied_cookies_replace_stored_ones_and_site_updates_replace_them() {
+        let jar = SessionJar::new(PersistentCookieStore::default());
+        let url: url::Url = "https://a.example/login".parse().unwrap();
+        let sent = || jar.cookies(&url).unwrap().to_str().unwrap().to_owned();
+        import_cookie_header(&jar, "s=old", &url);
+        // A supplied pair replaces the stored cookie; of repeats, the last wins.
+        import_cookie_header(&jar, "s=new; t=1; t=2", &url);
+        let mut pairs: Vec<String> = sent().split("; ").map(str::to_owned).collect();
+        pairs.sort();
+        assert_eq!(pairs, ["s=new", "t=2"]);
+        // A cookie the site sets later replaces the supplied one.
+        let update = reqwest::header::HeaderValue::from_static("s=site; Path=/; Secure");
+        jar.set_cookies(&mut std::iter::once(&update), &url);
+        assert!(sent().contains("s=site"), "{}", sent());
+        assert!(!sent().contains("s=new"), "{}", sent());
+    }
 
     #[test]
     fn seed_jar_populates_from_cookie_header() {

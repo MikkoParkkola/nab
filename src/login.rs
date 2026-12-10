@@ -151,7 +151,7 @@ impl LoginFlow {
                                     // Try cookie-based auth as fallback
                                     if self.cookie_header.is_some() {
                                         info!("Attempting cookie-based authentication instead...");
-                                        return self.cookie_auth_fallback(url).await;
+                                        return self.cookie_auth_fallback(url, cookie).await;
                                     }
 
                                     #[cfg(feature = "browser")]
@@ -173,7 +173,7 @@ impl LoginFlow {
                                 // Try cookie-based auth as fallback
                                 if self.cookie_header.is_some() {
                                     info!("Attempting cookie-based authentication instead...");
-                                    return self.cookie_auth_fallback(url).await;
+                                    return self.cookie_auth_fallback(url, cookie).await;
                                 }
 
                                 #[cfg(feature = "browser")]
@@ -196,7 +196,7 @@ impl LoginFlow {
                         // Try cookie-based auth as fallback
                         if self.cookie_header.is_some() {
                             info!("Attempting cookie-based authentication instead...");
-                            return self.cookie_auth_fallback(url).await;
+                            return self.cookie_auth_fallback(url, cookie).await;
                         }
 
                         anyhow::bail!(
@@ -215,7 +215,7 @@ impl LoginFlow {
                 // Try cookie-based auth as fallback
                 if self.cookie_header.is_some() {
                     info!("Attempting cookie-based authentication instead...");
-                    return self.cookie_auth_fallback(url).await;
+                    return self.cookie_auth_fallback(url, cookie).await;
                 }
 
                 if is_spa {
@@ -241,7 +241,7 @@ impl LoginFlow {
             warn!("{} detected on login form", captcha_type);
             if self.cookie_header.is_some() {
                 info!("Falling back to browser cookie authentication...");
-                return self.cookie_auth_fallback(url).await;
+                return self.cookie_auth_fallback(url, cookie).await;
             }
             #[cfg(feature = "browser")]
             warn!("💡 CAPTCHA detected. Try browser-based login: nab login <url> --browser");
@@ -490,20 +490,20 @@ impl LoginFlow {
         html_lower.contains("<script>") || html_lower.contains("<script ")
     }
 
-    /// Fallback: use browser cookies to access the target URL directly
-    async fn cookie_auth_fallback(&self, url: &str) -> Result<LoginResult> {
-        let cookie = self
-            .cookie_header
+    /// Fallback: use the supplied cookies to access the target URL directly.
+    /// `cookie` is the fixed header from [`Self::manual_cookie`]; when the
+    /// cookies are in the client's store it is `None`, and the store sends
+    /// them along with any cookie the site set on the first request.
+    async fn cookie_auth_fallback(&self, url: &str, cookie: Option<&str>) -> Result<LoginResult> {
+        self.cookie_header
             .as_ref()
             .context("No browser cookies available for fallback")?;
 
-        let response = self
-            .client
-            .inner()
-            .get(url)
-            .header("Cookie", cookie)
-            .send()
-            .await?;
+        let mut request = self.client.inner().get(url);
+        if let Some(cookie) = cookie {
+            request = request.header("Cookie", cookie);
+        }
+        let response = request.send().await?;
 
         let final_url = response.url().to_string();
         let status = response.status();
@@ -1439,6 +1439,99 @@ mod tests {
             ("/login", page_setting_cookie("csrf=t1; Path=/", LOGIN_FORM)),
             ("/session", page("<p>Welcome</p>")),
         ]
+    }
+
+    #[tokio::test]
+    async fn round468_supplied_cookies_reach_the_login_page_get() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(sent_cookies(&heads[0]), ["seed=1"]);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn round468_cookie_fallback_keeps_cookies_the_page_set() {
+        // No login form: the flow falls back to the supplied cookies. The
+        // first GET set `site=2`; the fallback GET must send it too.
+        let routes = vec![("/app", page_setting_cookie("site=2; Path=/", "<p>Home</p>"))];
+        let (port, server) = record_heads(routes).await;
+        let url = format!("http://127.0.0.1:{port}/app");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(sent_cookies(&heads[1]), ["seed=1", "site=2"]);
+        assert!(result.unwrap().success);
+    }
+
+    /// Logs in through a named session's client with `seed=1` supplied; the
+    /// session already holds `old=0`. The password POST must carry the
+    /// session's cookie, the supplied one and the one the login page set.
+    async fn assert_session_login_keeps_every_cookie(
+        entry: crate::session::SessionEntry,
+        port: u16,
+        server: tokio::task::JoinHandle<Vec<String>>,
+    ) {
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::from_session(&entry).unwrap();
+
+        let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(sent_cookies(&heads[1]), ["csrf=t1", "old=0", "seed=1"]);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn a_live_named_session_keeps_its_cookies_and_gains_new_ones() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let store = crate::session::SessionStore::new();
+        let name = "round468-live";
+        store
+            .get_or_create(name, Some("old=0"), Some(&url))
+            .await
+            .unwrap();
+        let entry = store.get_or_create(name, None, None).await.unwrap();
+
+        assert_session_login_keeps_every_cookie(entry, port, server).await;
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_reloaded_named_session_keeps_its_cookies_and_gains_new_ones() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let state = tempfile::tempdir().unwrap();
+        let saved = crate::session::build_transient_entry(Some("old=0"), Some(&url)).unwrap();
+        let entry = crate::session::reloaded_for_test("round468-reloaded", &saved, state.path());
+
+        assert_session_login_keeps_every_cookie(entry, port, server).await;
+    }
+
+    #[tokio::test]
+    async fn a_named_session_login_falls_back_to_supplied_cookies() {
+        let routes = vec![("/app", page_setting_cookie("site=2; Path=/", "<p>Home</p>"))];
+        let (port, server) = record_heads(routes).await;
+        let url = format!("http://127.0.0.1:{port}/app");
+        let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
+        let client = AcceleratedClient::from_session(&entry).unwrap();
+
+        let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(sent_cookies(&heads[1]), ["seed=1", "site=2"]);
+        assert!(result.unwrap().success);
     }
 
     #[tokio::test]

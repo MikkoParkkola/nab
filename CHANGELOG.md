@@ -11,11 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `nab login --cookies` and the MCP `login` tool no longer drop cookies the
   site sets during the login (such as a CSRF cookie) when cookies were
-  supplied up front: supplied cookies now join the client's cookie jar
+  supplied up front: supplied cookies now join the client's cookie store
   instead of being sent as a fixed `Cookie` header. With a named MCP session
-  they are added to the session even when it already exists, and cookies
-  seeded into a session apply to the whole site, not only the path of the
-  page they were seeded from.
+  they join the session, also when it already exists, and the fallback to
+  the supplied cookies on pages without a login form works there too.
 - `nab login` checks the page after the password for an MFA form before
   reporting success, so an MFA challenge at a URL without "login" or "sign"
   in it is no longer reported as a completed login.
@@ -33,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Cookies supplied up front (`nab login --cookies`, and cookies seeded into
+  MCP sessions used by `fetch`, `submit` and `login`) are stored for the
+  given URL's host only, no longer for its subdomains, and are marked
+  `Secure` when that URL is HTTPS, so they are never sent over plain HTTP.
+  They apply to every path of that host, not only the path they were
+  supplied for.
 - Site providers and built-in site rules now match on the parsed URL host
   (with listed subdomains such as `www.` and `old.`), not on a substring of
   the URL. Before, `https://blog.github.com/<section>/<post>/` was read as a
