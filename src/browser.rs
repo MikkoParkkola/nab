@@ -1703,4 +1703,140 @@ try {{
         assert_eq!(loop_hits.load(Ordering::SeqCst), 0, "loopback was reached");
         assert_eq!(stun_packets.load(Ordering::SeqCst), 0, "WebRTC sent UDP");
     }
+
+    /// The live suite's setup: requires `NAB_LIVE_CHROME=1` and returns this
+    /// host's non-loopback address, allowlisted for the render.
+    #[cfg(feature = "browser")]
+    fn live_lan_ip() -> std::net::IpAddr {
+        assert_eq!(
+            std::env::var("NAB_LIVE_CHROME").as_deref(),
+            Ok("1"),
+            "set NAB_LIVE_CHROME=1 to run the live suite"
+        );
+        let ip = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|sock| sock.connect("192.0.2.1:9").map(|()| sock))
+            .and_then(|sock| sock.local_addr())
+            .expect("a non-loopback interface")
+            .ip();
+        // SAFETY: the live tests run one at a time; nothing else reads the
+        // environment while it is set.
+        unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
+        ip
+    }
+
+    /// Live probe of escapes the network hook cannot see: frames that load
+    /// without a request (no `src`, `srcdoc`), whose realm might lack the
+    /// render script, and popups from a script-clicked `target=_blank` link
+    /// and form. Each must reach nothing and expose no WebRTC or workers.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    #[ignore = "requires NAB_LIVE_CHROME=1, a Chrome binary and a network interface"]
+    async fn live_probe_requestless_frames_and_popups() {
+        use std::sync::atomic::Ordering;
+        let lan_ip = live_lan_ip();
+        let (link_port, link_hits) = counting_listener(lan_ip).await;
+        let (form_port, form_hits) = counting_listener(lan_ip).await;
+        let stun = tokio::net::UdpSocket::bind((lan_ip, 0))
+            .await
+            .expect("stun socket");
+        let stun_port = stun.local_addr().expect("stun addr").port();
+        let stun_packets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&stun_packets);
+        let stun_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 1500];
+            while stun.recv_from(&mut buf).await.is_ok() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let page = format!(
+            r#"<html><head><title>probe</title></head><body>
+<p>probe page body</p><p id="blank">BLANK unknown</p><p id="srcdoc">SRCDOC unknown</p>
+<a id="pop" href="http://{lan_ip}:{link_port}/popup" target="_blank">x</a>
+<form id="f" action="http://{lan_ip}:{form_port}/form" method="post" target="_blank"></form>
+<script>
+const stun = 'stun:{lan_ip}:{stun_port}';
+const report = (id, w) => {{
+  let rtc = 'n/a';
+  try {{ rtc = typeof w.RTCPeerConnection + ' ' + typeof w.Worker; }} catch (e) {{ rtc = 'blocked'; }}
+  try {{
+    const pc = new w.RTCPeerConnection({{ iceServers: [{{ urls: stun }}] }});
+    pc.createDataChannel('probe');
+    pc.createOffer().then((o) => pc.setLocalDescription(o));
+  }} catch (e) {{}}
+  document.getElementById(id).textContent = id.toUpperCase() + ' ' + rtc;
+}};
+const blank = document.createElement('iframe');
+document.body.appendChild(blank);
+report('blank', blank.contentWindow);
+const doc = document.createElement('iframe');
+doc.srcdoc = '<p>inner</p>';
+doc.onload = () => report('srcdoc', doc.contentWindow);
+document.body.appendChild(doc);
+document.getElementById('pop').click();
+document.getElementById('f').submit();
+</script></body></html>"#
+        );
+        let page_port = serve_html(lan_ip, page).await;
+        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let url = format!("http://{lan_ip}:{page_port}/");
+        let rendered =
+            tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        stun_task.abort();
+        drop(browser);
+        let _ = child.kill();
+        let _ = child.wait();
+        // Printed so a failing run still records every observation.
+        println!("PROBE render: {rendered:?}");
+        println!(
+            "PROBE hits: link {} form {} stun {}",
+            link_hits.load(Ordering::SeqCst),
+            form_hits.load(Ordering::SeqCst),
+            stun_packets.load(Ordering::SeqCst)
+        );
+        let markdown = match rendered {
+            Ok(Ok(markdown)) => markdown,
+            other => panic!("probe render failed: {other:?}"),
+        };
+        assert!(markdown.contains("BLANK undefined undefined"), "{markdown}");
+        assert!(markdown.contains("SRCDOC undefined undefined"), "{markdown}");
+        assert_eq!(link_hits.load(Ordering::SeqCst), 0, "link popup reached its server");
+        assert_eq!(form_hits.load(Ordering::SeqCst), 0, "form popup reached its server");
+        assert_eq!(stun_packets.load(Ordering::SeqCst), 0, "a frame realm sent UDP");
+    }
+
+    /// Live probe of the fail-closed check against ordinary pages: a URL with
+    /// a fragment, and a page that rewrites its URL with `history.replaceState`.
+    /// Both are legitimate and must render.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    #[ignore = "requires NAB_LIVE_CHROME=1, a Chrome binary and a network interface"]
+    async fn live_probe_fragment_and_replace_state_still_render() {
+        let lan_ip = live_lan_ip();
+        let plain = "<html><body><p>fragment page body</p></body></html>".to_string();
+        let moved = "<html><body><p>moved page body</p>\
+            <script>history.replaceState({}, '', '/moved?x=1');</script></body></html>"
+            .to_string();
+        let plain_port = serve_html(lan_ip, plain).await;
+        let moved_port = serve_html(lan_ip, moved).await;
+        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let with_fragment = format!("http://{lan_ip}:{plain_port}/page#section");
+        let fragment = browser.render_markdown(&with_fragment).await;
+        let replaced = browser
+            .render_markdown(&format!("http://{lan_ip}:{moved_port}/"))
+            .await;
+        drop(browser);
+        let _ = child.kill();
+        let _ = child.wait();
+        println!("PROBE fragment: {fragment:?}");
+        println!("PROBE replaceState: {replaced:?}");
+        assert!(
+            fragment.as_deref().is_ok_and(|md| md.contains("fragment page body")),
+            "fragment render failed: {fragment:?}"
+        );
+        assert!(
+            replaced.as_deref().is_ok_and(|md| md.contains("moved page body")),
+            "replaceState render failed: {replaced:?}"
+        );
+    }
 }
