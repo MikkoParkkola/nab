@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 [site]
 name = "youtube"
-patterns = ["(?i)youtube\\.com/watch", "(?i)youtu\\.be/"]
+patterns = [
+    "(?i)^https?://(?:www\\.|m\\.)?youtube\\.com/watch",
+    "(?i)^https?://youtu\\.be/",
+]
 
 [rewrite]
 from = ".*"

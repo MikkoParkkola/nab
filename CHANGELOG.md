@@ -17,6 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A hostname is refused if any of its DNS answers is denied, since the browser
   resolves the name itself. The rendered page loads no frames and cannot open
   popups.
+- Site providers and built-in site rules now match on the parsed URL host
+  (with listed subdomains such as `www.` and `old.`), not on a substring of
+  the URL. Before, `https://blog.github.com/<section>/<post>/` was read as a
+  repository and returned a "Not Found" README, and any page whose URL merely
+  contained a provider's host (`https://evil.example/linkedin.com/posts/...`,
+  `https://github.com.evil.example/a/b`) was routed to that provider. The same
+  applies to the Reddit, Hacker News, Google Docs, Stack Overflow, YouTube,
+  Instagram, Wikipedia, Mastodon and GitHub issue rules, the stream
+  providers, and OAuth redirect detection. A 1Password passkey is now offered
+  only on its saved host, as saved logins already were.
 
 ## [0.14.0] - 2026-12-09
 
