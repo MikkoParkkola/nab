@@ -327,14 +327,20 @@ async fn drive_render(
     }
     // Pauses settled while the DOM was read: their replies count too.
     client.await_settlements().await?;
-    serde_json::from_value(
+    let dom: RenderedDom = serde_json::from_value(
         eval_result
             .get("result")
             .and_then(|result| result.get("value"))
             .cloned()
             .context("CDP Runtime.evaluate response did not include a by-value DOM result")?,
     )
-    .context("failed to decode rendered DOM payload")
+    .context("failed to decode rendered DOM payload")?;
+    // Fail closed: a page whose document never got the CSP sandbox may have
+    // opened frames or workers; its DOM is not returned.
+    if let Some(why) = nab::render_proxy::unsandboxed_page(&client.sandboxed_urls, &dom.url) {
+        bail!("{why}");
+    }
+    Ok(dom)
 }
 
 /// How long the browser gets to show its traffic really reaches the proxy.
@@ -626,6 +632,8 @@ struct CdpClient {
     /// Settlement commands sent without waiting, by id, until their replies
     /// arrive; a rejected one fails the render.
     settlements: HashMap<u64, String>,
+    /// Top-document URLs resumed with the CSP sandbox.
+    sandboxed_urls: Vec<String>,
     /// URLs the main frame navigated to or was asked to, from CDP events.
     main_frame_urls: Vec<String>,
     /// Reads, writes and request checks past this fail with the timeout error.
@@ -648,6 +656,7 @@ impl CdpClient {
             buffered_events: Vec::new(),
             guard: None,
             settlements: HashMap::new(),
+            sandboxed_urls: Vec::new(),
             main_frame_urls: Vec::new(),
             deadline,
         }
@@ -690,6 +699,8 @@ impl CdpClient {
             && params["resourceType"] == "Document"
             && params.get("responseErrorReason").is_none();
         let resume = if top {
+            let url = params["request"]["url"].as_str().unwrap_or_default();
+            self.sandboxed_urls.push(url.to_string());
             sandboxed_resume(params)
         } else {
             json!({ "requestId": params["requestId"] })
@@ -1122,7 +1133,24 @@ mod tests {
         main_frame_hop: Option<&'static str>,
         /// Hold the `Target.disposeBrowserContext` reply this long.
         hold_dispose: Option<Duration>,
+        /// Whether the shown document's response reaches the hook.
+        top_document: TopDocument,
     }
+
+    /// How the document the render reads reaches the Document response hook.
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    enum TopDocument {
+        /// Paused in the main frame, as Chrome does.
+        #[default]
+        Paused,
+        /// Paused, but reported for another frame.
+        OtherFrame,
+        /// Never paused (a hook that did not fire).
+        Missing,
+    }
+
+    /// The URL the mock DOM read reports (`cdp_mock_result`).
+    const RENDERED_URL: &str = "https://example.test/rendered";
 
     /// What the peer does with the `http://nab-render-check.invalid/<token>`
     /// navigation. On main nab never sends one, so this has no effect there.
@@ -1243,7 +1271,18 @@ mod tests {
         let seen = log.clone();
         let proxied = ProxyLog::default();
         let proxied_by_peer = proxied.clone();
-        let after_navigate = script.after_navigate.clone();
+        let mut after_navigate = script.after_navigate.clone();
+        // Like Chrome, the shown document's response pauses at the hook.
+        let shown = |frame: &str| {
+            let mut pause = paused_request("doc-shown", RENDERED_URL, "Document", Some(200), None);
+            pause["params"]["frameId"] = json!(frame);
+            pause
+        };
+        match script.top_document {
+            TopDocument::Paused => after_navigate.push(shown("frame-main")),
+            TopDocument::OtherFrame => after_navigate.push(shown("frame-child")),
+            TopDocument::Missing => {}
+        }
         let peer_task = tokio::spawn(async move {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
@@ -1664,6 +1703,8 @@ mod tests {
         let script = Peer {
             before_dom: vec![late],
             reject: vec!["Fetch.continueResponse"],
+            // No earlier pause: only the one during the DOM read is rejected.
+            top_document: TopDocument::Missing,
             ..Peer::default()
         };
         let (outcome, _) = guarded_render("http://1.1.1.1/page", script).await;
@@ -2165,6 +2206,25 @@ mod tests {
         ] {
             assert!(source.contains(name), "{name} left in place: {source}");
         }
+    }
+
+    #[tokio::test]
+    async fn proxy_unsandboxed_page_fails_the_render() {
+        for (case, top_document) in [
+            ("never paused", TopDocument::Missing),
+            ("paused for another frame", TopDocument::OtherFrame),
+        ] {
+            let script = Peer {
+                top_document,
+                ..Peer::default()
+            };
+            let r = proxied_render("http://1.1.1.1/page", script).await;
+            let error = r.outcome.err().unwrap_or_default();
+            assert!(error.contains("not sandboxed"), "{case}: {error:?}");
+        }
+        // The control: the same render with the document paused passes.
+        let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        assert_eq!(r.outcome, Ok(()));
     }
 
     #[test]

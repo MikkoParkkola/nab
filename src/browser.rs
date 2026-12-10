@@ -442,7 +442,8 @@ impl BrowserLogin {
         if proxy.budget_exhausted() {
             anyhow::bail!("browser render stopped: it used up its network byte budget");
         }
-        sandbox.ensure_clean()?;
+        // The document actually shown (after any redirect) must be sandboxed.
+        sandbox.ensure_clean(pages.last().map_or(url, String::as_str))?;
         page.content()
             .await
             .context("failed to read rendered DOM from the browser")
@@ -766,6 +767,9 @@ async fn block_window_open(page: &chromiumoxide::Page) -> Result<()> {
 struct DocumentSandbox {
     /// The first settlement Chrome rejected; the render fails on it.
     rejected: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Every paused document as `(url, sandboxed)`, in order. The render
+    /// fails closed if no top document was sandboxed.
+    resumed: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
 }
 
 #[cfg(feature = "browser")]
@@ -798,6 +802,9 @@ impl DocumentSandbox {
             .context("the browser page has no main frame")?;
         let rejected: std::sync::Arc<std::sync::Mutex<Option<String>>> = std::sync::Arc::default();
         let slot = std::sync::Arc::clone(&rejected);
+        let resumed: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>> =
+            std::sync::Arc::default();
+        let record = std::sync::Arc::clone(&resumed);
         let page = page.clone();
         tokio::spawn(async move {
             while let Some(event) = paused.next().await {
@@ -808,6 +815,9 @@ impl DocumentSandbox {
                 } else {
                     ResumeAs::Unchanged
                 };
+                if let Ok(mut log) = record.lock() {
+                    log.push((event.request.url.clone(), top));
+                }
                 if let Some(error) = resume_response(&page, &event, how).await
                     && let Ok(mut first) = slot.lock()
                 {
@@ -815,15 +825,29 @@ impl DocumentSandbox {
                 }
             }
         });
-        Ok(Self { rejected })
+        Ok(Self { rejected, resumed })
     }
 
-    /// Fails if Chrome rejected a settlement, since that document's
-    /// sandbox is then unknown.
-    fn ensure_clean(&self) -> Result<()> {
+    /// Fails if Chrome rejected a settlement, or if the page's document was
+    /// never sandboxed (the hook did not see it): either way the page may
+    /// have run without the CSP.
+    fn ensure_clean(&self, target: &str) -> Result<()> {
         let rejected = self.rejected.lock().ok().and_then(|slot| slot.clone());
         if let Some(error) = rejected {
             anyhow::bail!("browser rejected a document settlement: {error}");
+        }
+        let resumed = self
+            .resumed
+            .lock()
+            .map(|log| log.clone())
+            .unwrap_or_default();
+        let sandboxed: Vec<String> = resumed
+            .iter()
+            .filter(|(_, sandboxed)| *sandboxed)
+            .map(|(url, _)| url.clone())
+            .collect();
+        if let Some(why) = crate::render_proxy::unsandboxed_page(&sandboxed, target) {
+            anyhow::bail!("{why}; paused documents: {resumed:?}");
         }
         Ok(())
     }

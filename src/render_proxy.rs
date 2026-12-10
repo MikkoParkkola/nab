@@ -25,11 +25,11 @@ use crate::ssrf::{DEFAULT_MAX_BODY_SIZE, SsrfPolicy};
 /// and tunnel in both directions: room for eight responses of the largest
 /// size the plain HTTP path accepts. Running out stops every relay and fails
 /// the render.
-pub const RENDER_BYTE_BUDGET: usize = 8 * DEFAULT_MAX_BODY_SIZE;
+pub(crate) const RENDER_BYTE_BUDGET: usize = 8 * DEFAULT_MAX_BODY_SIZE;
 
 /// Host the namespace challenge is sent to. `.invalid` never resolves, so
 /// only a browser whose traffic really reaches this proxy can get an answer.
-pub const CHALLENGE_HOST: &str = "nab-render-check.invalid";
+pub(crate) const CHALLENGE_HOST: &str = "nab-render-check.invalid";
 
 /// The body of every denial. It carries no address or resolution detail.
 pub(crate) const DENIAL_BODY: &str = "blocked by nab SSRF policy";
@@ -200,7 +200,7 @@ impl RenderProxy {
 
     /// Every URL denied so far, in order.
     #[must_use]
-    pub fn denials(&self) -> Vec<String> {
+    pub(crate) fn denials(&self) -> Vec<String> {
         self.shared
             .denials
             .lock()
@@ -758,6 +758,21 @@ async fn answer_challenge(
     shared.challenge_seen.store(true, Ordering::SeqCst);
     let answer = b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n";
     send(&mut client.stream, answer, shared).await && !head.closes(&head.first[2])
+}
+
+/// Why a render must fail because the page it shows ran without the CSP
+/// sandbox: `sandboxed` are the top-document URLs the response hook resumed
+/// with the sandbox, `shown` is the URL of the document the render read.
+/// `None` when that document was sandboxed. Both render paths fail closed on
+/// `Some`, so a hook that never fired cannot pass silently.
+#[must_use]
+pub fn unsandboxed_page(sandboxed: &[String], shown: &str) -> Option<String> {
+    if sandboxed.iter().any(|url| url == shown) {
+        return None;
+    }
+    Some(format!(
+        "the render page's document was not sandboxed (shown: {shown}; sandboxed: {sandboxed:?})"
+    ))
 }
 
 /// Whether a cookie stored for `cookie_domain` goes with requests to `host`
@@ -1480,6 +1495,18 @@ mod tests {
         let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         keys
+    }
+
+    #[test]
+    fn unsandboxed_page_only_passes_the_sandboxed_shown_url() {
+        let shown = "https://a.test/page";
+        let sandboxed = vec!["https://a.test/start".to_string(), shown.to_string()];
+        assert_eq!(unsandboxed_page(&sandboxed, shown), None);
+        // A sandboxed redirect hop does not cover the page it led to.
+        let only_hop = vec!["https://a.test/start".to_string()];
+        let why = unsandboxed_page(&only_hop, shown).unwrap_or_default();
+        assert!(why.contains("not sandboxed"), "{why:?}");
+        assert!(unsandboxed_page(&[], shown).is_some());
     }
 
     #[test]
