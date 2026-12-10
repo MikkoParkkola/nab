@@ -233,6 +233,53 @@ fn recovered_prose_in_an_inline_page_data_assignment_only_fills_a_thin_result() 
     assert_eq!(found.source, SpaSource::GenericAssignment);
 }
 
+fn complete_body() -> String {
+    "<p>COMPLETE-SENTINEL the whole article in its own field. </p>".repeat(5)
+}
+
+#[test]
+fn a_later_complete_inline_page_data_assignment_beats_an_earlier_recovered_one() {
+    let recovered =
+        serde_json::json!({"props": {"pageProps": {"source": compiled_module(&LONG_PROSE)}}});
+    let complete = serde_json::json!({"props": {"pageProps": {"body": complete_body()}}});
+    let html = format!(
+        "<script>window.__NEXT_DATA__ = {recovered};</script>\
+         <script>window.__NEXT_DATA__ = {complete};</script>"
+    );
+    let found = extract_spa_candidate(&html).expect("the complete body");
+    assert!(found.text.contains("COMPLETE-SENTINEL"), "{}", found.text);
+    assert_eq!(found.source, SpaSource::Framework);
+}
+
+#[test]
+fn complete_hidden_json_beats_recovered_inline_page_data() {
+    let recovered =
+        serde_json::json!({"props": {"pageProps": {"source": compiled_module(&LONG_PROSE)}}});
+    let hidden = serde_json::json!({"body": "COMPLETE-SENTINEL a plain body. ".repeat(10)});
+    let html = format!(
+        "<script>window.__NEXT_DATA__ = {recovered};</script><code><!--{hidden}--></code>"
+    );
+    let found = extract_spa_candidate(&html).expect("the hidden body");
+    assert!(found.text.contains("COMPLETE-SENTINEL"), "{}", found.text);
+    assert_eq!(found.source, SpaSource::Framework);
+}
+
+#[test]
+fn a_schema_org_body_in_an_unfamiliar_field_beats_recovered_prose() {
+    let article = serde_json::json!({
+        "@context": "https://schema.org",
+        "@type": "Article",
+        "articleBody": complete_body(),
+    });
+    let data = serde_json::json!({"props": {"pageProps": {
+        "source": compiled_module(&LONG_PROSE),
+        "structuredData": article.to_string(),
+    }}});
+    let text = extract_nextjs_content(&data).expect("the complete body");
+    assert!(text.contains("COMPLETE-SENTINEL"), "{text}");
+    assert!(!text.contains("ORDER-SENTINEL"), "{text}");
+}
+
 #[test]
 fn a_recoverable_partial_module_still_counts_as_metadata_only() {
     let html = next_data_page(
