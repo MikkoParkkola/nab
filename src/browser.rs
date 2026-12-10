@@ -23,6 +23,28 @@ use tracing::{debug, info, warn};
 
 #[cfg(feature = "browser")]
 use crate::auth::Credential;
+#[cfg(feature = "browser")]
+use crate::render_proxy::RenderProxy;
+
+/// Bound on one whole render, the same as the `nab browser` command's.
+#[cfg(feature = "browser")]
+const RENDER_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Bound on disposing of a render's browser context.
+#[cfg(feature = "browser")]
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the browser has to show its traffic reaches the render proxy.
+#[cfg(feature = "browser")]
+const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often that check looks at the proxy.
+#[cfg(feature = "browser")]
+const CHALLENGE_POLL: Duration = Duration::from_millis(25);
+
+/// Settle window after load for a plain render (SPAs hydrate after load).
+#[cfg(feature = "browser")]
+const RENDER_SETTLE: Duration = Duration::from_millis(800);
 
 /// Chrome `DevTools` Protocol client for browser automation
 #[cfg(feature = "browser")]
@@ -89,7 +111,7 @@ impl BrowserLogin {
     pub async fn login(&self, url: &str, credential: Option<&Credential>) -> Result<Vec<Cookie>> {
         info!("Starting browser login for {}", url);
 
-        let (page, guard) = self.open_guarded(PageUse::Login).await?;
+        let (page, guard) = self.open_guarded().await?;
         if let Err(err) = goto_guarded(&page, &guard, url).await {
             let _ = page.close().await;
             return Err(err);
@@ -270,30 +292,7 @@ impl BrowserLogin {
     /// wraps so the brain-driven loop can escalate to a browser without nab ever
     /// bundling Chromium — it orchestrates the user's EXTERNAL Chrome over CDP.
     pub async fn render_markdown(&self, url: &str) -> Result<String> {
-        let (page, guard) = self.open_guarded(PageUse::Render).await?;
-        if let Err(err) = block_window_open(&page).await {
-            let _ = page.close().await;
-            return Err(err);
-        }
-        let rendered = async {
-            goto_guarded(&page, &guard, url).await?;
-            page.wait_for_navigation()
-                .await
-                .context("failed to navigate the browser page")?;
-            // SPAs hydrate after load; give the DOM a brief settle window.
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            let html = page
-                .content()
-                .await
-                .context("failed to read rendered DOM from the browser")?;
-            // A meta/JS navigation during the settle window is refused too.
-            guard.ensure_clean()?;
-            Ok::<_, anyhow::Error>(html)
-        }
-        .await;
-        // Best-effort close so the orchestrated browser does not accumulate tabs.
-        let _ = page.close().await;
-        Self::dom_to_markdown(&rendered?, url)
+        self.render_proxied(url, &[], RENDER_SETTLE).await
     }
 
     /// Render `url` with the supplied session `cookies` injected into the page
@@ -324,82 +323,130 @@ impl BrowserLogin {
     /// navigation fails, the DOM cannot be read, or the YARA screen rejects the
     /// rendered content.
     pub async fn render_with_cookies(&self, url: &str, cookies: &[Cookie]) -> Result<String> {
-        use chromiumoxide::cdp::browser_protocol::network::{CookieParam, SetCookiesParams};
+        self.render_proxied(url, cookies, COOKIE_RENDER_SETTLE).await
+    }
 
-        // Open a blank page first so cookies are present in the context BEFORE
-        // the first navigation to the target URL.
-        let (page, guard) = self.open_guarded(PageUse::Render).await?;
-        if let Err(err) = block_window_open(&page).await {
-            let _ = page.close().await;
-            return Err(err);
+    /// Renders `url` in a fresh browser context whose every request goes
+    /// through a per-render [`RenderProxy`], then converts the DOM. The
+    /// context is disposed of on every exit, after the proxy has stopped.
+    async fn render_proxied(&self, url: &str, cookies: &[Cookie], settle: Duration) -> Result<String> {
+        use chromiumoxide::cdp::browser_protocol::target::{
+            CreateBrowserContextParams, DisposeBrowserContextParams,
+        };
+        let policy = crate::ssrf::SsrfPolicy::from_env();
+        let target = url::Url::parse(url).map_err(|e| {
+            crate::error::NabError::SsrfBlocked(format!("unparseable browser target {url}: {e}"))
+        })?;
+        crate::ssrf::validate_render_target(&target, &policy)?;
+        let proxy = RenderProxy::start(policy)
+            .await
+            .context("failed to start the render proxy")?;
+        // `<-loopback>` drops Chrome's implicit loopback bypass, so loopback
+        // requests go through the proxy too (it is not a typo for a bypass).
+        let create = CreateBrowserContextParams {
+            proxy_server: Some(proxy.server()),
+            proxy_bypass_list: Some("<-loopback>".to_string()),
+            dispose_on_detach: Some(true),
+            ..Default::default()
+        };
+        let context = self
+            .browser
+            .execute(create)
+            .await
+            .context("failed to create the render browser context")?
+            .result
+            .browser_context_id;
+        let render = self.render_in_context(url, cookies, settle, &proxy, &context);
+        let rendered = tokio::time::timeout(RENDER_TIMEOUT, render)
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("browser rendering timed out")));
+        proxy.shutdown().await;
+        let dispose = self.browser.execute(DisposeBrowserContextParams::new(context));
+        match tokio::time::timeout(CLEANUP_TIMEOUT, dispose).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => warn!("render context disposal failed: {err}"),
+            Err(_) => warn!("render context disposal timed out"),
         }
-        if let Err(err) = guard.check(url) {
-            let _ = page.close().await;
-            return Err(err);
-        }
-
-        if !cookies.is_empty() {
-            // Each CookieParam carries an explicit `url` so the CDP backend can
-            // scope it. We issue `Network.setCookies` directly via `execute`
-            // rather than `Page::set_cookies`, because the latter validates the
-            // current page URL and rejects `about:blank` — yet injecting cookies
-            // BEFORE the first real navigation is exactly the requirement here.
-            let params: Vec<CookieParam> = cookies
-                .iter()
-                .map(|c| {
-                    let mut p = CookieParam::new(c.name.clone(), c.value.clone());
-                    p.url = Some(url.to_string());
-                    p.domain = Some(c.domain.clone());
-                    p.path = Some(c.path.clone());
-                    p.secure = Some(c.secure);
-                    p.http_only = Some(c.http_only);
-                    p
-                })
-                .collect();
-            // SECURITY: log the count only — never the cookie names or values.
-            debug!(
-                "injecting {} session cookie(s) before navigation",
-                params.len()
-            );
-            page.execute(SetCookiesParams::new(params))
-                .await
-                .context("failed to inject session cookies into the browser context")?;
-        }
-
-        let rendered = async {
-            goto_guarded(&page, &guard, url)
-                .await
-                .context("failed to navigate to the authed render target")?;
-            page.wait_for_navigation()
-                .await
-                .context("failed waiting for navigation on the authed render target")?;
-            // The authed XHR paints into the DOM AFTER hydration; give it a generous
-            // settle window beyond the load event (network-idle proxy).
-            tokio::time::sleep(COOKIE_RENDER_SETTLE).await;
-            let html = page
-                .content()
-                .await
-                .context("failed to read rendered DOM from the authed page")?;
-            guard.ensure_clean()?;
-            Ok::<_, anyhow::Error>(html)
-        }
-        .await;
-        let _ = page.close().await;
         Self::dom_to_markdown(&rendered?, url)
+    }
+
+    /// The render inside the proxied `context`: open the page, prove its
+    /// traffic reaches the proxy, copy cookies, navigate, read the DOM.
+    async fn render_in_context(
+        &self,
+        url: &str,
+        cookies: &[Cookie],
+        settle: Duration,
+        proxy: &RenderProxy,
+        context: &chromiumoxide::cdp::browser_protocol::browser::BrowserContextId,
+    ) -> Result<String> {
+        use chromiumoxide::cdp::browser_protocol::page::NavigateParams;
+        use chromiumoxide::cdp::browser_protocol::target::CreateTargetParams;
+        let mut blank = CreateTargetParams::new("about:blank");
+        blank.browser_context_id = Some(context.clone());
+        let page = self
+            .browser
+            .new_page(blank)
+            .await
+            .context("failed to open browser page")?;
+        block_window_open(&page).await?;
+        let sandbox = DocumentSandbox::arm(&page).await?;
+
+        // Chrome may report the challenge's 204 as an aborted navigation;
+        // only whether the proxy saw it counts.
+        let _ = page.execute(NavigateParams::new(proxy.challenge_url())).await;
+        let until = tokio::time::Instant::now() + CHALLENGE_TIMEOUT;
+        while !proxy.challenge_seen() {
+            if tokio::time::Instant::now() >= until {
+                anyhow::bail!("the browser's network is not reachable from nab's render proxy");
+            }
+            tokio::time::sleep(CHALLENGE_POLL).await;
+        }
+
+        copy_default_cookies(&self.browser, url, context).await?;
+        set_caller_cookies(&page, url, cookies).await?;
+
+        let navigated = page.goto(url).await;
+        let navigated = match navigated {
+            Ok(_) => page.wait_for_navigation().await.map(|_| ()),
+            Err(err) => Err(err),
+        };
+        // The page itself denied by the proxy is the SSRF error, whatever
+        // Chrome made of the 403 or the refused tunnel.
+        let mut pages = vec![url.to_string()];
+        if let Ok(Some(now)) = page.url().await {
+            pages.push(now);
+        }
+        if let Some(refusal) = proxy.page_refusal(&pages) {
+            return Err(anyhow::Error::new(refusal).context("browser navigation refused"));
+        }
+        navigated.context("failed to navigate the browser page")?;
+        // SPAs hydrate after load; give the DOM time to settle.
+        tokio::time::sleep(settle).await;
+        if let Ok(Some(now)) = page.url().await {
+            pages.push(now);
+        }
+        if let Some(refusal) = proxy.page_refusal(&pages) {
+            return Err(anyhow::Error::new(refusal).context("browser navigation refused"));
+        }
+        if proxy.budget_exhausted() {
+            anyhow::bail!("browser render stopped: it used up its network byte budget");
+        }
+        sandbox.ensure_clean()?;
+        page.content()
+            .await
+            .context("failed to read rendered DOM from the browser")
     }
 
     /// Open `about:blank` with the SSRF Fetch guard armed, so no later
     /// navigation or redirect hop on the page reaches a denied address.
-    async fn open_guarded(
-        &self,
-        page_use: PageUse,
-    ) -> Result<(chromiumoxide::Page, SsrfFetchGuard)> {
+    async fn open_guarded(&self) -> Result<(chromiumoxide::Page, SsrfFetchGuard)> {
         let page = self
             .browser
             .new_page("about:blank")
             .await
             .context("failed to open browser page")?;
-        match SsrfFetchGuard::arm(&page, page_use).await {
+        match SsrfFetchGuard::arm(&page).await {
             Ok(guard) => Ok((page, guard)),
             Err(err) => {
                 let _ = page.close().await;
@@ -434,17 +481,6 @@ fn browser_request_check(
     crate::ssrf::validate_browser_request(&parsed, policy)
 }
 
-/// What a guarded page is for; decides which frames it may load.
-#[cfg(feature = "browser")]
-#[derive(Clone, Copy)]
-enum PageUse {
-    /// Unattended render: only the top document is read, so subframes and
-    /// popups are refused outright.
-    Render,
-    /// Interactive login: the user may need sign-in frames and popups.
-    Login,
-}
-
 /// Refuses the first document navigation the Fetch guard failed.
 ///
 /// Subresource requests to denied targets are failed inside Chrome but do not
@@ -474,12 +510,11 @@ impl SsrfFetchGuard {
     /// itself with `Runtime.runIfWaitingForDebugger` inside its handler,
     /// before an embedder sees `Target.attachedToTarget`, and it offers no
     /// call to send commands on a child session. Fetch therefore cannot be
-    /// armed on a child target before it loads. A render page instead refuses
-    /// every subframe document (seen here, on the parent, before the frame
-    /// starts) and every popup, so no child target with network access is
-    /// created. The login page keeps frames and popups for sign-in flows,
-    /// and worker traffic is not intercepted.
-    async fn arm(page: &chromiumoxide::Page, page_use: PageUse) -> Result<Self> {
+    /// armed on a child target before it loads. This guard now serves only
+    /// the login page, which keeps frames and popups for sign-in flows;
+    /// renders are guarded by [`RenderProxy`] instead. Worker traffic on a
+    /// login page is not intercepted.
+    async fn arm(page: &chromiumoxide::Page) -> Result<Self> {
         use chromiumoxide::cdp::browser_protocol::fetch::{
             ContinueRequestParams, ContinueResponseParams, EnableParams, EventRequestPaused,
             FailRequestParams, RequestPattern, RequestStage,
@@ -511,27 +546,15 @@ impl SsrfFetchGuard {
         .await
         .context("failed to enable the browser Fetch domain")?;
 
-        let main_frame = render_main_frame(page, page_use).await?;
         let page = page.clone();
         let task_guard = guard.clone();
         tokio::spawn(async move {
-            use crate::ssrf::{PausedFrame, PausedStage, PausedStep};
+            use crate::ssrf::{PausedFrame, PausedStep};
             while let Some(event) = events.next().await {
-                let frame = match main_frame.as_ref() {
-                    None => PausedFrame::Login,
-                    Some(main) if *main == event.frame_id => PausedFrame::RenderTop,
-                    Some(_) => PausedFrame::RenderChild,
-                };
-                let stage = match event.response_status_code {
-                    _ if event.response_error_reason.is_some() => PausedStage::ResponseError,
-                    Some(code) => PausedStage::Response {
-                        status: u16::try_from(code).unwrap_or_default(),
-                        location: paused_location(&event),
-                    },
-                    None => PausedStage::Request,
-                };
                 let document = event.resource_type == ResourceType::Document;
-                let step = crate::ssrf::paused_step(&event.request.url, document, frame, stage);
+                // Only login pages use this guard; renders go through the proxy.
+                let (url, frame) = (&event.request.url, PausedFrame::Login);
+                let step = crate::ssrf::paused_step(url, document, frame, paused_stage(&event));
                 let request_id = event.request_id.clone();
                 let (url, stage) = match step {
                     PausedStep::Refuse => {
@@ -632,24 +655,6 @@ impl SsrfFetchGuard {
     }
 }
 
-/// The main frame of a render page, whose subframes the guard refuses;
-/// `None` for a login page, which keeps its frames.
-#[cfg(feature = "browser")]
-async fn render_main_frame(
-    page: &chromiumoxide::Page,
-    page_use: PageUse,
-) -> Result<Option<chromiumoxide::cdp::browser_protocol::page::FrameId>> {
-    match page_use {
-        PageUse::Render => Ok(Some(
-            page.mainframe()
-                .await
-                .context("failed to read the browser page's main frame")?
-                .context("the browser page has no main frame")?,
-        )),
-        PageUse::Login => Ok(None),
-    }
-}
-
 /// How [`resume_response`] lets a paused response through.
 #[cfg(feature = "browser")]
 #[derive(Clone, Copy)]
@@ -700,6 +705,24 @@ async fn resume_response(
     Some(error)
 }
 
+/// Which stage a paused login request is at: a failed response, a response
+/// (with its status and any `Location`), or a request not yet sent.
+#[cfg(feature = "browser")]
+fn paused_stage(
+    event: &chromiumoxide::cdp::browser_protocol::fetch::EventRequestPaused,
+) -> crate::ssrf::PausedStage<'_> {
+    use crate::ssrf::PausedStage;
+    if event.response_error_reason.is_some() {
+        return PausedStage::ResponseError;
+    }
+    event
+        .response_status_code
+        .map_or(PausedStage::Request, |code| PausedStage::Response {
+            status: u16::try_from(code).unwrap_or_default(),
+            location: paused_location(event),
+        })
+}
+
 /// The `Location` header of a paused response, if any.
 #[cfg(feature = "browser")]
 fn paused_location(
@@ -723,6 +746,145 @@ async fn block_window_open(page: &chromiumoxide::Page) -> Result<()> {
     page.execute(script)
         .await
         .context("failed to disable window.open on the render page")?;
+    Ok(())
+}
+
+/// A render page's only Fetch hook. Every document response is let through,
+/// the main frame's with the CSP sandbox added; the render proxy makes every
+/// SSRF decision, so none is made here.
+#[cfg(feature = "browser")]
+struct DocumentSandbox {
+    /// The first settlement Chrome rejected; the render fails on it.
+    rejected: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+#[cfg(feature = "browser")]
+impl DocumentSandbox {
+    async fn arm(page: &chromiumoxide::Page) -> Result<Self> {
+        use chromiumoxide::cdp::browser_protocol::fetch::{
+            EnableParams, EventRequestPaused, RequestPattern, RequestStage,
+        };
+        use chromiumoxide::cdp::browser_protocol::network::ResourceType;
+        let mut paused = page
+            .event_listener::<EventRequestPaused>()
+            .await
+            .context("failed to listen for paused browser documents")?;
+        let documents = RequestPattern::builder()
+            .url_pattern("*")
+            .resource_type(ResourceType::Document)
+            .request_stage(RequestStage::Response)
+            .build();
+        let enable = EnableParams::builder()
+            .handle_auth_requests(false)
+            .pattern(documents)
+            .build();
+        page.execute(enable)
+            .await
+            .context("failed to enable the document sandbox hook")?;
+        let main = page
+            .mainframe()
+            .await
+            .context("failed to read the browser page's main frame")?
+            .context("the browser page has no main frame")?;
+        let rejected: std::sync::Arc<std::sync::Mutex<Option<String>>> = std::sync::Arc::default();
+        let slot = std::sync::Arc::clone(&rejected);
+        let page = page.clone();
+        tokio::spawn(async move {
+            while let Some(event) = paused.next().await {
+                // A failed response has no document to sandbox.
+                let top = event.frame_id == main && event.response_error_reason.is_none();
+                let how = if top {
+                    ResumeAs::Sandboxed
+                } else {
+                    ResumeAs::Unchanged
+                };
+                if let Some(error) = resume_response(&page, &event, how).await
+                    && let Ok(mut first) = slot.lock()
+                {
+                    first.get_or_insert(error);
+                }
+            }
+        });
+        Ok(Self { rejected })
+    }
+
+    /// Fails if Chrome rejected a settlement, since that document's
+    /// sandbox is then unknown.
+    fn ensure_clean(&self) -> Result<()> {
+        let rejected = self.rejected.lock().ok().and_then(|slot| slot.clone());
+        if let Some(error) = rejected {
+            anyhow::bail!("browser rejected a document settlement: {error}");
+        }
+        Ok(())
+    }
+}
+
+/// Copies the default context's cookies for `url`'s host into the render
+/// `context`, mapped by [`crate::render_proxy::cookie_for_context`].
+#[cfg(feature = "browser")]
+async fn copy_default_cookies(
+    browser: &chromiumoxide::Browser,
+    url: &str,
+    context: &chromiumoxide::cdp::browser_protocol::browser::BrowserContextId,
+) -> Result<()> {
+    use chromiumoxide::cdp::browser_protocol::network::CookieParam;
+    use chromiumoxide::cdp::browser_protocol::storage::{GetCookiesParams, SetCookiesParams};
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    let stored = browser
+        .execute(GetCookiesParams::default())
+        .await
+        .context("failed to read the browser's cookies")?
+        .result
+        .cookies;
+    let params: Vec<CookieParam> = stored
+        .iter()
+        .filter(|cookie| crate::render_proxy::cookie_applies(&host, &cookie.domain))
+        .filter_map(|cookie| serde_json::to_value(cookie).ok())
+        .filter_map(|cookie| crate::render_proxy::cookie_for_context(&cookie))
+        .filter_map(|param| serde_json::from_value(param).ok())
+        .collect();
+    if params.is_empty() {
+        return Ok(());
+    }
+    // The count only: cookie names and values never reach a log.
+    debug!("copying {} cookie(s) into the render context", params.len());
+    let mut set = SetCookiesParams::new(params);
+    set.browser_context_id = Some(context.clone());
+    browser
+        .execute(set)
+        .await
+        .context("failed to copy cookies into the render context")?;
+    Ok(())
+}
+
+/// Sets the caller's session `cookies` on the render page before its first
+/// navigation. `Network.setCookies` on the page lands in the page's own
+/// context; each cookie names `url`, since the page is still `about:blank`.
+#[cfg(feature = "browser")]
+async fn set_caller_cookies(page: &chromiumoxide::Page, url: &str, cookies: &[Cookie]) -> Result<()> {
+    use chromiumoxide::cdp::browser_protocol::network::{CookieParam, SetCookiesParams};
+    if cookies.is_empty() {
+        return Ok(());
+    }
+    let params: Vec<CookieParam> = cookies
+        .iter()
+        .map(|cookie| {
+            let mut param = CookieParam::new(cookie.name.clone(), cookie.value.clone());
+            param.url = Some(url.to_string());
+            param.domain = Some(cookie.domain.clone());
+            param.path = Some(cookie.path.clone());
+            param.secure = Some(cookie.secure);
+            param.http_only = Some(cookie.http_only);
+            param
+        })
+        .collect();
+    debug!("setting {} caller cookie(s) before navigation", params.len());
+    page.execute(SetCookiesParams::new(params))
+        .await
+        .context("failed to inject session cookies into the browser context")?;
     Ok(())
 }
 

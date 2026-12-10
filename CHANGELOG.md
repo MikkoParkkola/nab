@@ -28,21 +28,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   challenge. Once a 307/308 redirect of the password submission reached
   HTTPS, the OTP is never sent over HTTP.
 
+### Changed
+
+- Browser renders through the library (`BrowserLogin::render_markdown` and
+  `render_with_cookies`) now stop after 90 seconds, the same bound
+  `nab browser` uses. Before, a render that never finished loading had no
+  overall limit.
+- `nab browser` (`--cdp-url` / `NAB_BROWSER_CDP_WS`) accepts only a CDP
+  endpoint on this machine's loopback: `ws://127.0.0.1`, `ws://[::1]` or
+  `ws://localhost` (or `wss://` on those hosts). A remote endpoint is
+  refused before nab connects, because the render proxy below cannot stand in
+  front of a browser on another host.
+
 ### Security
 
-- Browser rendering through a CDP endpoint (`--cdp-url` / `NAB_BROWSER_CDP_WS`)
-  now applies the SSRF policy the HTTP path uses, including
-  `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`. A denied target is refused
-  before the browser is contacted, a redirect hop to a denied address fails
-  the render, and a denied sub-request is failed while the page still renders.
-  A hostname is refused if any of its DNS answers is denied, since the browser
-  resolves the name itself. The rendered page loads no frames and cannot open
-  popups. The render runs without service workers or WebSockets, and the page
-  is always closed afterwards, even when the render fails or times out; if
-  the browser answers the page-creation request too late to tell, the error
-  says a blank tab may be left open. If the browser refuses one of nab's
-  request settlements or cannot start the navigation, the render fails
-  instead of returning a partial page.
+- Browser renders (`nab browser` and the library render calls) run in a
+  separate browser context whose traffic all goes through a proxy nab starts
+  for that render. The proxy applies the SSRF policy the HTTP path uses,
+  including `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`, to every request,
+  redirect hop and HTTPS tunnel, and connects only to the address it checked,
+  so a name that later resolves elsewhere is not followed. A denied target is
+  refused before the browser is contacted. A denied page or redirect hop fails
+  the render before its DOM is read; a denied sub-resource gets a fixed 403
+  and the page still renders. Each render may move at most 80 MiB through the
+  proxy and hold 32 connections; DNS lookups are bounded at 5 seconds, with at
+  most 16 in flight across the process. Before navigating, nab checks that the
+  browser's traffic really reaches its proxy and refuses the render if not.
+  The default context's cookies for the target host are copied into the
+  render context. The page loads no frames, opens no popups and runs without
+  service workers or WebSockets, and the render context is disposed of
+  afterwards, even when the render fails or times out. Login pages keep the
+  per-request browser guard.
 - Site providers and built-in site rules now match on the parsed URL host
   (with listed subdomains such as `www.` and `old.`), not on a substring of
   the URL. Before, `https://blog.github.com/<section>/<post>/` was read as a

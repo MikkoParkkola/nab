@@ -818,3 +818,642 @@ pub fn cookie_for_context(stored: &serde_json::Value) -> Option<serde_json::Valu
     Some(Value::Object(param))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Addresses the fake check pins hosts to. They are never connected to:
+    /// the test dialer records them and connects to a local server instead.
+    const PIN_A: &str = "203.0.113.1:80";
+    const PIN_B: &str = "203.0.113.2:80";
+
+    fn pin(addr: &str) -> SocketAddr {
+        addr.parse().unwrap()
+    }
+
+    /// What a test proxy was asked to dial and check.
+    #[derive(Default)]
+    struct Calls {
+        dialled: Mutex<Vec<SocketAddr>>,
+        checked: Mutex<Vec<String>>,
+    }
+
+    /// A check that pins `a.test` to [`PIN_A`] and `b.test` to [`PIN_B`] and
+    /// denies every other host.
+    fn fake_check(calls: Arc<Calls>) -> Check {
+        Arc::new(move |url: &url::Url, _: &SsrfPolicy| {
+            let host = url.host_str().unwrap_or_default().to_string();
+            calls.checked.lock().unwrap().push(host.clone());
+            match host.as_str() {
+                "a.test" => Ok(pin(PIN_A)),
+                "b.test" => Ok(pin(PIN_B)),
+                _ => Err(NabError::SsrfBlocked(format!("{host} denied"))),
+            }
+        })
+    }
+
+    /// A dialer that records the pinned address and connects to `server`.
+    fn fake_dial(calls: Arc<Calls>, server: SocketAddr) -> Dial {
+        Arc::new(move |addr| {
+            calls.dialled.lock().unwrap().push(addr);
+            Box::pin(TcpStream::connect(server))
+        })
+    }
+
+    fn leaked_lookup_cap() -> &'static Semaphore {
+        Box::leak(Box::new(Semaphore::new(MAX_LOOKUPS)))
+    }
+
+    async fn proxy_with(check: Check, dial: Dial, budget: usize) -> RenderProxy {
+        let seams = Seams {
+            check,
+            dial,
+            budget,
+            lookups: leaked_lookup_cap(),
+        };
+        RenderProxy::start_with(SsrfPolicy::deny_all(), seams)
+            .await
+            .unwrap()
+    }
+
+    /// A proxy over the fake check, dialling `server`.
+    async fn test_proxy(server: SocketAddr) -> (RenderProxy, Arc<Calls>) {
+        let calls = Arc::new(Calls::default());
+        let check = fake_check(calls.clone());
+        let dial = fake_dial(calls.clone(), server);
+        (proxy_with(check, dial, RENDER_BYTE_BUDGET).await, calls)
+    }
+
+    /// Each request head (and its Content-Length or chunked body, raw) an
+    /// origin received.
+    type Seen = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    /// An HTTP origin answering every request with `reply`, keeping each
+    /// connection open for the next request.
+    async fn origin(reply: &'static str) -> (SocketAddr, Seen) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Seen::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut wire = Wire::new(conn);
+                    while let Some(raw) = wire.head().await {
+                        let head = Head::parse(&raw).unwrap();
+                        let mut body = Vec::new();
+                        let framing = framing(&head, true).unwrap();
+                        copy_body(&mut wire, &mut body, framing, &unlimited()).await;
+                        log.lock().unwrap().push((raw, body));
+                        // Like a real server, a HEAD answer carries no body.
+                        let answer = if head.first[0] == "HEAD" {
+                            reply.split_inclusive("\r\n\r\n").next().unwrap_or(reply)
+                        } else {
+                            reply
+                        };
+                        if wire.stream.write_all(answer.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Budget bookkeeping for test-side copies, which nothing limits.
+    fn unlimited() -> Shared {
+        Shared {
+            policy: SsrfPolicy::deny_all(),
+            check: Arc::new(|_: &url::Url, _: &SsrfPolicy| Err(NabError::SsrfBlocked(String::new()))),
+            dial: Arc::new(|addr| Box::pin(TcpStream::connect(addr))),
+            lookups: leaked_lookup_cap(),
+            token_path: String::new(),
+            challenge_seen: AtomicBool::new(false),
+            denials: Mutex::new(Vec::new()),
+            budget_left: AtomicUsize::new(usize::MAX),
+            exhausted: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            stop: Notify::new(),
+        }
+    }
+
+    /// A client connection to `proxy`, read through a [`Wire`].
+    async fn client(proxy: &RenderProxy) -> Wire<TcpStream> {
+        let conn = TcpStream::connect(("127.0.0.1", proxy.port)).await.unwrap();
+        Wire::new(conn)
+    }
+
+    /// Sends `request` and reads one response: its head and its body.
+    async fn ask(conn: &mut Wire<TcpStream>, request: &str, method: &str) -> (String, Vec<u8>) {
+        conn.stream.write_all(request.as_bytes()).await.unwrap();
+        let Some(raw) = conn.head().await else {
+            return (String::new(), Vec::new());
+        };
+        let head = Head::parse(&raw).unwrap();
+        let mut body = Vec::new();
+        let framing = response_framing(&head, method).unwrap();
+        copy_body(conn, &mut body, framing, &unlimited()).await;
+        (raw, body)
+    }
+
+    const OK_HELLO: &str = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello";
+
+    fn first_lines(seen: &Seen) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|(head, _)| head.lines().next().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    fn dialled(calls: &Calls) -> Vec<SocketAddr> {
+        calls.dialled.lock().unwrap().clone()
+    }
+
+    fn assert_no_dial(calls: &Calls) {
+        assert_eq!(dialled(calls), Vec::<SocketAddr>::new());
+    }
+
+    #[tokio::test]
+    async fn keepalive_checks_each_request_and_dials_each_pin() {
+        let (server, seen) = origin(OK_HELLO).await;
+        let (proxy, calls) = test_proxy(server).await;
+        let mut conn = client(&proxy).await;
+        let a = ask(&mut conn, "GET http://a.test/1 HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        let b = ask(&mut conn, "GET http://b.test/2 HTTP/1.1\r\nHost: b.test\r\n\r\n", "GET").await;
+        assert_eq!(a.1, b"hello");
+        assert_eq!(b.1, b"hello");
+        assert_eq!(dialled(&calls), vec![pin(PIN_A), pin(PIN_B)]);
+        // Forwarded in origin-form, not absolute-form.
+        assert_eq!(first_lines(&seen), ["GET /1 HTTP/1.1", "GET /2 HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn keepalive_second_host_denied_without_dial() {
+        let (server, _) = origin(OK_HELLO).await;
+        let (proxy, calls) = test_proxy(server).await;
+        let mut conn = client(&proxy).await;
+        let a = ask(&mut conn, "GET http://a.test/1 HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        let c = ask(&mut conn, "GET http://c.test/2 HTTP/1.1\r\nHost: c.test\r\n\r\n", "GET").await;
+        assert_eq!(a.1, b"hello");
+        assert!(c.0.starts_with("HTTP/1.1 403"), "{:?}", c.0);
+        assert_eq!(c.1, b"blocked by nab SSRF policy");
+        assert_eq!(dialled(&calls), vec![pin(PIN_A)]);
+        assert_eq!(proxy.denials(), ["http://c.test/2"]);
+    }
+
+    #[tokio::test]
+    async fn denial_body_is_the_fixed_text() {
+        assert_eq!(DENIAL_BODY, "blocked by nab SSRF policy");
+    }
+
+    #[tokio::test]
+    async fn post_body_forwarded_byte_exact() {
+        let (server, seen) = origin(OK_HELLO).await;
+        let (proxy, _) = test_proxy(server).await;
+        let mut conn = client(&proxy).await;
+        let post = "POST http://a.test/form HTTP/1.1\r\nHost: a.test\r\ncontent-length: 7\r\n\r\nx=1&y=2";
+        let reply = ask(&mut conn, post, "POST").await;
+        assert_eq!(reply.1, b"hello");
+        let received = seen.lock().unwrap().clone();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].1, b"x=1&y=2");
+    }
+
+    #[tokio::test]
+    async fn head_response_has_no_body_and_next_request_parses() {
+        let (server, seen) = origin(OK_HELLO).await;
+        let (proxy, _) = test_proxy(server).await;
+        let mut conn = client(&proxy).await;
+        let head = ask(&mut conn, "HEAD http://a.test/h HTTP/1.1\r\nHost: a.test\r\n\r\n", "HEAD").await;
+        assert!(head.0.starts_with("HTTP/1.1 200"), "{:?}", head.0);
+        assert_eq!(head.1, Vec::<u8>::new());
+        // The HEAD answer's Content-Length did not make the proxy wait for a
+        // body, so the same connection carries the next exchange intact.
+        let next = ask(&mut conn, "GET http://a.test/g HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        assert_eq!(next.1, b"hello");
+        assert_eq!(first_lines(&seen), ["HEAD /h HTTP/1.1", "GET /g HTTP/1.1"]);
+    }
+
+    #[tokio::test]
+    async fn chunked_request_body_forwarded_and_chunked_response_relayed() {
+        let chunked = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+        let (server, seen) = origin(chunked).await;
+        let (proxy, _) = test_proxy(server).await;
+        let mut conn = client(&proxy).await;
+        let request = "POST http://a.test/c HTTP/1.1\r\nHost: a.test\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let reply = ask(&mut conn, request, "POST").await;
+        assert_eq!(reply.1, b"3\r\nabc\r\n0\r\n\r\n");
+        let received = seen.lock().unwrap().clone();
+        assert_eq!(received[0].1, b"5\r\nhello\r\n0\r\n\r\n");
+        // Still usable afterwards: the chunked framing ended where it should.
+        let again = ask(&mut conn, "GET http://a.test/2 HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        assert_eq!(again.1, b"3\r\nabc\r\n0\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn conflicting_length_and_chunked_refused_without_check_or_dial() {
+        let (server, seen) = origin(OK_HELLO).await;
+        let (proxy, calls) = test_proxy(server).await;
+        let mut conn = client(&proxy).await;
+        let smuggle = "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\ncontent-length: 4\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n";
+        let reply = ask(&mut conn, smuggle, "POST").await;
+        assert!(reply.0.starts_with("HTTP/1.1 400"), "{:?}", reply.0);
+        assert_no_dial(&calls);
+        assert!(calls.checked.lock().unwrap().is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn origin_form_request_refused() {
+        let (server, _) = origin(OK_HELLO).await;
+        let (proxy, calls) = test_proxy(server).await;
+        let mut conn = client(&proxy).await;
+        let reply = ask(&mut conn, "GET /x HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        assert!(reply.0.starts_with("HTTP/1.1 400"), "{:?}", reply.0);
+        assert_no_dial(&calls);
+    }
+
+    /// A server that echoes every byte back on each connection.
+    async fn echo_server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut read, mut write) = conn.split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+        addr
+    }
+
+    const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+
+    /// Opens a CONNECT tunnel to `authority` and returns the stream with
+    /// everything read before the first tunnel byte.
+    async fn connect(proxy: &RenderProxy, authority: &str) -> (TcpStream, Vec<u8>) {
+        let mut conn = TcpStream::connect(("127.0.0.1", proxy.port)).await.unwrap();
+        let request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+        conn.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = vec![0u8; ESTABLISHED.len()];
+        let got = tokio::time::timeout(Duration::from_secs(5), conn.read_exact(&mut answer)).await;
+        if !matches!(got, Ok(Ok(_))) {
+            answer.clear();
+        }
+        (conn, answer)
+    }
+
+    #[tokio::test]
+    async fn connect_allowed_answers_200_then_splices_both_ways() {
+        let server = echo_server().await;
+        let (proxy, calls) = test_proxy(server).await;
+        let (mut tunnel, answer) = connect(&proxy, "a.test:443").await;
+        assert_eq!(answer, ESTABLISHED);
+        tunnel.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        tunnel.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
+        assert_eq!(dialled(&calls), vec![pin(PIN_A)]);
+    }
+
+    #[tokio::test]
+    async fn connect_denied_gets_403_and_no_dial() {
+        let server = echo_server().await;
+        let (proxy, calls) = test_proxy(server).await;
+        let mut conn = TcpStream::connect(("127.0.0.1", proxy.port)).await.unwrap();
+        conn.write_all(b"CONNECT c.test:443 HTTP/1.1\r\nHost: c.test:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        let _ = conn.read_to_string(&mut answer).await;
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer:?}");
+        assert!(answer.ends_with("blocked by nab SSRF policy"), "{answer:?}");
+        assert_no_dial(&calls);
+        assert_eq!(proxy.denials(), ["c.test:443"]);
+    }
+
+    #[test]
+    fn render_byte_budget_is_eighty_mib() {
+        assert_eq!(RENDER_BYTE_BUDGET, 83_886_080);
+    }
+
+    /// Bytes one 100-byte echo round trip through a fresh tunnel charges:
+    /// the 200 line plus 100 bytes each way.
+    const TUNNEL_ROUND_TRIP: usize = ESTABLISHED.len() + 200;
+
+    /// Runs one 100-byte echo through a tunnel on a proxy with `budget`;
+    /// returns whether the full echo came back, and the proxy.
+    async fn echo_under_budget(budget: usize) -> (bool, RenderProxy) {
+        let server = echo_server().await;
+        let calls = Arc::new(Calls::default());
+        let check = fake_check(calls.clone());
+        let proxy = proxy_with(check, fake_dial(calls, server), budget).await;
+        let (mut tunnel, answer) = connect(&proxy, "a.test:443").await;
+        assert_eq!(answer, ESTABLISHED);
+        tunnel.write_all(&[7u8; 100]).await.unwrap();
+        let mut back = vec![0u8; 100];
+        let read = tokio::time::timeout(Duration::from_secs(2), tunnel.read_exact(&mut back));
+        (matches!(read.await, Ok(Ok(_))), proxy)
+    }
+
+    #[tokio::test]
+    async fn budget_exact_amount_relays_one_byte_less_stops() {
+        let (full, proxy) = echo_under_budget(TUNNEL_ROUND_TRIP).await;
+        assert!(full, "the exact budget must carry the whole round trip");
+        assert!(!proxy.budget_exhausted());
+        let (full, proxy) = echo_under_budget(TUNNEL_ROUND_TRIP - 1).await;
+        assert!(!full, "one byte under the budget must not carry it");
+        assert!(proxy.budget_exhausted());
+    }
+
+    #[tokio::test]
+    async fn budget_exhaustion_closes_every_relay() {
+        let (http_server, _) = origin(OK_HELLO).await;
+        let echo = echo_server().await;
+        let calls = Arc::new(Calls::default());
+        let check = fake_check(calls.clone());
+        // a.test goes to the HTTP origin, b.test to the echo server.
+        let dial: Dial = Arc::new(move |addr| {
+            let to = if addr == pin(PIN_A) { http_server } else { echo };
+            Box::pin(TcpStream::connect(to))
+        });
+        let proxy = proxy_with(check, dial, 4096).await;
+        // A plain keep-alive connection, idle after one exchange.
+        let mut plain = client(&proxy).await;
+        let first = ask(&mut plain, "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        assert_eq!(first.1, b"hello");
+        // A tunnel that then pushes past the budget.
+        let (mut tunnel, answer) = connect(&proxy, "b.test:443").await;
+        assert_eq!(answer, ESTABLISHED);
+        let _ = tunnel.write_all(&[1u8; 8192]).await;
+        let mut sink = Vec::new();
+        let drained = tokio::time::timeout(Duration::from_secs(2), tunnel.read_to_end(&mut sink));
+        assert!(drained.await.is_ok(), "tunnel left open after exhaustion");
+        assert!(proxy.budget_exhausted());
+        // The idle plain connection was closed too.
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(2), plain.stream.read_to_end(&mut rest));
+        assert!(matches!(closed.await, Ok(Ok(0))), "plain relay outlived the budget");
+    }
+
+    #[tokio::test]
+    async fn connection_over_the_cap_closed_without_response() {
+        assert_eq!(MAX_CLIENT_CONNECTIONS, 32);
+        let (server, _) = origin(OK_HELLO).await;
+        let (proxy, _) = test_proxy(server).await;
+        let mut held = Vec::new();
+        for _ in 0..MAX_CLIENT_CONNECTIONS {
+            held.push(client(&proxy).await);
+        }
+        // Let the accept loop take all 32 before the next one arrives.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut over = client(&proxy).await;
+        let mut bytes = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(2), over.stream.read_to_end(&mut bytes));
+        assert!(matches!(read.await, Ok(Ok(0))), "33rd connection not closed empty: {bytes:?}");
+        // The 32 held ones are all still served.
+        let held_reply = ask(&mut held[0], "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        assert_eq!(held_reply.1, b"hello");
+        // Once one closes, a new connection is served again.
+        drop(held.pop());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut again = client(&proxy).await;
+        let reply = ask(&mut again, "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        assert_eq!(reply.1, b"hello");
+    }
+
+    /// A check for `a.test` that blocks the calling thread for `stall` first.
+    fn slow_check(stall: Duration) -> Check {
+        Arc::new(move |url: &url::Url, _: &SsrfPolicy| {
+            std::thread::sleep(stall);
+            if url.host_str() == Some("a.test") {
+                Ok(pin(PIN_A))
+            } else {
+                Err(NabError::SsrfBlocked(String::new()))
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn lookup_finishing_inside_five_seconds_is_used() {
+        assert_eq!(LOOKUP_TIMEOUT, Duration::from_secs(5));
+        let (server, _) = origin(OK_HELLO).await;
+        let calls = Arc::new(Calls::default());
+        let check = slow_check(Duration::from_millis(4_200));
+        let proxy = proxy_with(check, fake_dial(calls.clone(), server), RENDER_BYTE_BUDGET).await;
+        let mut conn = client(&proxy).await;
+        let reply = ask(&mut conn, "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        assert_eq!(reply.1, b"hello");
+        assert_eq!(dialled(&calls), vec![pin(PIN_A)]);
+    }
+
+    #[tokio::test]
+    async fn lookup_past_five_seconds_is_denied_without_dial() {
+        let (server, _) = origin(OK_HELLO).await;
+        let calls = Arc::new(Calls::default());
+        let check = slow_check(Duration::from_millis(6_000));
+        let proxy = proxy_with(check, fake_dial(calls.clone(), server), RENDER_BYTE_BUDGET).await;
+        let mut conn = client(&proxy).await;
+        let started = std::time::Instant::now();
+        let reply = ask(&mut conn, "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        let waited = started.elapsed();
+        assert!(reply.0.starts_with("HTTP/1.1 403"), "{:?}", reply.0);
+        assert!(waited >= Duration::from_millis(4_800) && waited < Duration::from_millis(5_800), "{waited:?}");
+        assert_no_dial(&calls);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lookup_cap_is_process_wide_and_freed_only_by_a_returning_lookup() {
+        assert_eq!(MAX_LOOKUPS, 16);
+        let (server, _) = origin(OK_HELLO).await;
+        let lookups = leaked_lookup_cap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let check: Check = Arc::new(move |url: &url::Url, _: &SsrfPolicy| {
+            if url.host_str() == Some("stuck.test") {
+                let _ = held.lock().unwrap().recv();
+            }
+            Ok(pin(PIN_A))
+        });
+        let build = |check: Check| {
+            let calls = Arc::new(Calls::default());
+            let seams = Seams {
+                check,
+                dial: fake_dial(calls, server),
+                budget: RENDER_BYTE_BUDGET,
+                lookups,
+            };
+            RenderProxy::start_with(SsrfPolicy::deny_all(), seams)
+        };
+        // Two renders, eight stuck lookups each: all 16 slots taken.
+        let renders = [build(check.clone()).await.unwrap(), build(check).await.unwrap()];
+        for proxy in &renders {
+            for _ in 0..MAX_LOOKUPS / 2 {
+                let mut conn = client(proxy).await;
+                tokio::spawn(async move {
+                    let stuck = "GET http://stuck.test/ HTTP/1.1\r\nHost: stuck.test\r\n\r\n";
+                    ask(&mut conn, stuck, "GET").await
+                });
+            }
+        }
+        // Past the stuck callers' own 5 s timeout: they gave up, but their
+        // lookups still run, so their slots must still be held.
+        tokio::time::sleep(LOOKUP_TIMEOUT + Duration::from_millis(500)).await;
+        let free = "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let mut conn = client(&renders[0]).await;
+        let started = std::time::Instant::now();
+        let waited_out = ask(&mut conn, free, "GET").await;
+        assert!(waited_out.0.starts_with("HTTP/1.1 403"), "{:?}", waited_out.0);
+        assert!(started.elapsed() >= Duration::from_millis(4_800), "17th lookup did not wait");
+        // One lookup returns: exactly one slot frees and the next request runs.
+        release.send(()).unwrap();
+        let mut conn = client(&renders[1]).await;
+        let reply = ask(&mut conn, free, "GET").await;
+        assert_eq!(reply.1, b"hello");
+        for _ in 1..MAX_LOOKUPS {
+            let _ = release.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_dial_once_the_render_has_ended() {
+        let calls = Arc::new(Calls::default());
+        let check = fake_check(calls.clone());
+        let proxy = proxy_with(check, fake_dial(calls.clone(), pin(PIN_A)), RENDER_BYTE_BUDGET).await;
+        let url = url::Url::parse("http://a.test/").unwrap();
+        assert_eq!(pinned(&proxy.shared, url.clone()).await, Some(pin(PIN_A)));
+        proxy.shared.halt();
+        assert_eq!(pinned(&proxy.shared, url).await, None);
+    }
+
+    #[tokio::test]
+    async fn challenge_answered_204_with_no_check_and_no_dial() {
+        let (server, _) = origin(OK_HELLO).await;
+        let (proxy, calls) = test_proxy(server).await;
+        let url = proxy.challenge_url();
+        let token = url.trim_start_matches(&format!("http://{CHALLENGE_HOST}/"));
+        assert_eq!(token.len(), 32);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(!proxy.challenge_seen());
+        let mut conn = client(&proxy).await;
+        let request = format!("GET {url} HTTP/1.1\r\nHost: {CHALLENGE_HOST}\r\n\r\n");
+        let reply = ask(&mut conn, &request, "GET").await;
+        assert!(reply.0.starts_with("HTTP/1.1 204"), "{:?}", reply.0);
+        assert!(proxy.challenge_seen());
+        assert!(calls.checked.lock().unwrap().is_empty());
+        assert_no_dial(&calls);
+    }
+
+    #[tokio::test]
+    async fn wrong_challenge_token_denied_and_not_seen() {
+        let (server, _) = origin(OK_HELLO).await;
+        let (proxy, calls) = test_proxy(server).await;
+        let mut conn = client(&proxy).await;
+        let wrong = format!("http://{CHALLENGE_HOST}/{}", "0".repeat(32));
+        let request = format!("GET {wrong} HTTP/1.1\r\nHost: {CHALLENGE_HOST}\r\n\r\n");
+        let reply = ask(&mut conn, &request, "GET").await;
+        assert!(reply.0.starts_with("HTTP/1.1 403"), "{:?}", reply.0);
+        assert!(!proxy.challenge_seen());
+        assert_no_dial(&calls);
+    }
+
+    fn stored_cookie() -> serde_json::Value {
+        serde_json::json!({
+            "name": "sid", "value": "v1", "domain": ".a.test", "path": "/",
+            "expires": 1_900_000_000.0, "size": 5, "httpOnly": true, "secure": true,
+            "session": false, "sameSite": "Lax", "priority": "Medium",
+            "sameParty": false, "sourceScheme": "Secure", "sourcePort": 443
+        })
+    }
+
+    fn keys(value: &serde_json::Value) -> Vec<String> {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn persistent_cookie_copied_field_by_field() {
+        let param = cookie_for_context(&stored_cookie()).unwrap();
+        let expected = [
+            "domain", "expires", "httpOnly", "name", "path", "priority", "sameSite", "secure",
+            "sourcePort", "sourceScheme", "value",
+        ];
+        assert_eq!(keys(&param), expected);
+        assert_eq!(param["expires"], 1_900_000_000.0);
+        assert_eq!(param["sourcePort"], 443);
+    }
+
+    #[test]
+    fn session_cookie_carries_no_expiry() {
+        let mut stored = stored_cookie();
+        stored["session"] = serde_json::json!(true);
+        stored["expires"] = serde_json::json!(-1);
+        let param = cookie_for_context(&stored).unwrap();
+        assert!(param.get("expires").is_none(), "{param}");
+        assert_eq!(param["value"], "v1");
+    }
+
+    #[test]
+    fn partition_key_copied_with_exactly_its_two_fields() {
+        let mut stored = stored_cookie();
+        stored["partitionKey"] = serde_json::json!({
+            "topLevelSite": "https://top.test",
+            "hasCrossSiteAncestor": false,
+            "extra": "dropped",
+        });
+        stored["partitionKeyOpaque"] = serde_json::json!(false);
+        let param = cookie_for_context(&stored).unwrap();
+        assert_eq!(
+            param["partitionKey"],
+            serde_json::json!({ "topLevelSite": "https://top.test", "hasCrossSiteAncestor": false })
+        );
+        assert!(param.get("partitionKeyOpaque").is_none());
+    }
+
+    #[test]
+    fn opaque_partition_key_cookie_skipped() {
+        let mut stored = stored_cookie();
+        stored["partitionKey"] = serde_json::json!({ "topLevelSite": "", "hasCrossSiteAncestor": false });
+        stored["partitionKeyOpaque"] = serde_json::json!(true);
+        assert_eq!(cookie_for_context(&stored), None);
+    }
+
+    #[test]
+    fn cookie_applies_to_host_and_subdomains_only() {
+        let cases = [
+            ("a.test", ".a.test", true),
+            ("www.a.test", ".a.test", true),
+            ("a.test", "a.test", true),
+            ("WWW.A.TEST", ".a.test", true),
+            ("evila.test", ".a.test", false),
+            ("a.test.evil", ".a.test", false),
+            ("b.test", ".a.test", false),
+            ("a.test", "", false),
+            ("a.test", ".", false),
+        ];
+        for (host, domain, expected) in cases {
+            assert_eq!(cookie_applies(host, domain), expected, "{host} vs {domain}");
+        }
+    }
+
+    #[tokio::test]
+    async fn page_refusal_only_for_the_page_itself() {
+        let (server, _) = origin(OK_HELLO).await;
+        let (proxy, _) = test_proxy(server).await;
+        let mut conn = client(&proxy).await;
+        let _ = ask(&mut conn, "GET http://c.test/img.png HTTP/1.1\r\nHost: c.test\r\n\r\n", "GET").await;
+        let page = vec!["http://a.test/".to_string(), "https://d.test/next".to_string()];
+        assert!(proxy.page_refusal(&page).is_none(), "a sub-resource denial failed the page");
+        // An https main-frame hop is denied at CONNECT, recorded as host:port.
+        let _ = connect(&proxy, "d.test:443").await;
+        let refusal = proxy.page_refusal(&page).map(|e| e.to_string()).unwrap_or_default();
+        assert!(refusal.contains("SSRF blocked"), "{refusal:?}");
+        assert!(refusal.contains("d.test:443"), "{refusal:?}");
+    }
+}
+

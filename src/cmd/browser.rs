@@ -2054,4 +2054,25 @@ mod tests {
         );
         assert!(error.contains("local CDP"), "PROXY-RED-12 wrong refusal: {error:?}");
     }
+
+    #[test]
+    fn require_local_cdp_accepts_only_loopback_websockets() {
+        let cases = [
+            ("ws://127.0.0.1:9222/devtools/browser/x", true),
+            ("wss://127.0.0.1:9222/devtools/browser/x", true),
+            ("ws://[::1]:9222/devtools/browser/x", true),
+            ("ws://localhost:9222/devtools/browser/x", true),
+            ("ws://LOCALHOST:9222/", true),
+            ("wss://example.com/devtools/browser/x", false),
+            ("ws://10.0.0.1:9222/", false),
+            ("ws://127.0.0.2:9222/", false),
+            ("ws://localhost.evil.com:9222/", false),
+            ("ws://127.0.0.1.nip.io:9222/", false),
+            ("http://127.0.0.1:9222/", false),
+            ("not a url", false),
+        ];
+        for (url, local) in cases {
+            assert_eq!(require_local_cdp(url).is_ok(), local, "{url}");
+        }
+    }
 }

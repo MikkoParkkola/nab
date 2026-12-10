@@ -65,7 +65,7 @@ nab fetch <url> --cookies brave                  # use your existing Brave sessi
 nab fetch <url> --1password                      # 1Password login (TOTP/MFA supported); alias: --op
 nab fetch <url> --batch urls.txt --parallel 8    # batch CLI fetch
 nab fetch <url> --format json                    # structured output instead of markdown
-nab fetch <url> --render --browser-cdp-url wss://... # JS-heavy SPA via external CDP (opt-in)
+nab fetch <url> --render --browser-cdp-url ws://127.0.0.1:9222/devtools/browser/<id> # JS-heavy SPA via a local Chrome (opt-in)
 nab otp <domain>                                 # pull a one-time code: 1Password TOTP → SMS → email
 ```
 
