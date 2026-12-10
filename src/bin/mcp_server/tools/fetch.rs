@@ -251,7 +251,7 @@ impl FetchTool {
                 self.headers,
                 &response_headers,
             );
-            write_body_info(&mut output, body_bytes.len());
+            write_body_info(&mut output, body_bytes.len(), &response_headers);
 
             let conversion = convert_body_async_with_options(
                 &body_bytes,
@@ -349,7 +349,7 @@ impl FetchTool {
                 self.headers,
                 &response_headers,
             );
-            write_body_info(&mut output, body_bytes.len());
+            write_body_info(&mut output, body_bytes.len(), &response_headers);
 
             let conversion = convert_body_async_with_options(
                 &body_bytes,

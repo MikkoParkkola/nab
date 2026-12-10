@@ -673,6 +673,43 @@ impl SafeFetchResponse {
     }
 }
 
+/// Warning for a body that stopped at the download cap, or `None` when the
+/// whole body arrived. `content_length` is the server's claim, when given.
+#[must_use]
+pub fn body_cap_note(received: usize, content_length: Option<u64>, cap: usize) -> Option<String> {
+    let cut = received >= cap && content_length.is_none_or(|n| n > received as u64);
+    cut.then(|| {
+        let total = content_length.map_or("unknown".to_string(), |n| n.to_string());
+        format!(
+            "TRUNCATED: received {received} bytes of {total} (download cap {cap} bytes); \
+             the content below is incomplete"
+        )
+    })
+}
+
+/// [`body_cap_note`] for a response's header list; finds `content-length`
+/// case-insensitively and treats an unparsable value as absent.
+#[must_use]
+pub fn body_cap_note_for(
+    headers: &[(String, String)],
+    received: usize,
+    cap: usize,
+) -> Option<String> {
+    let declared = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok());
+    body_cap_note(received, declared, cap)
+}
+
+impl SafeFetchResponse {
+    /// Warning when the body stopped at `cap` bytes with more still to come.
+    #[must_use]
+    pub fn cap_note(&self, cap: usize) -> Option<String> {
+        body_cap_note_for(&self.headers, self.body.len(), cap)
+    }
+}
+
 /// Reads a response body up to `max_size` bytes.
 ///
 /// Reads the body in chunks via streaming to avoid allocating the entire
@@ -716,6 +753,62 @@ impl Default for AcceleratedClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_cap_note_fires_only_for_a_cut_body() {
+        assert!(body_cap_note(10, Some(10), 10).is_none());
+        assert!(body_cap_note(5, None, 10).is_none());
+        let note = body_cap_note(10, Some(25), 10).unwrap();
+        assert!(
+            note.contains("TRUNCATED") && note.contains("10 bytes of 25"),
+            "{note}"
+        );
+        assert!(body_cap_note(10, None, 10).unwrap().contains("of unknown"));
+    }
+
+    #[test]
+    fn cap_note_reads_content_length_from_the_response_headers() {
+        let headers = |len: &str| vec![("Content-Length".to_string(), len.to_string())];
+        // Exactly the cap, and the server said so: nothing was cut.
+        assert!(body_cap_note_for(&headers("10"), 10, 10).is_none());
+        // Cap reached while the server announced more: cut.
+        let note = body_cap_note_for(&headers("25"), 10, 10).unwrap();
+        assert!(note.contains("10 bytes of 25"), "{note}");
+        // No header: a body at the cap is reported as possibly cut.
+        assert!(body_cap_note_for(&[], 10, 10).is_some());
+    }
+
+    #[test]
+    fn cap_note_edge_cases() {
+        let h = |name: &str, len: &str| vec![(name.to_string(), len.to_string())];
+        // content-length == cap == received: not flagged, any header case.
+        assert!(body_cap_note_for(&h("content-length", "10"), 10, 10).is_none());
+        // Absent header, received == cap: flagged.
+        assert!(
+            body_cap_note_for(&[], 10, 10)
+                .unwrap()
+                .contains("of unknown")
+        );
+        // Declared more than received: flagged.
+        assert!(body_cap_note_for(&h("CONTENT-LENGTH", "11"), 10, 10).is_some());
+        // Below the cap: never flagged.
+        assert!(body_cap_note_for(&[], 5, 10).is_none());
+    }
+
+    #[test]
+    fn safe_response_cap_note_delegates() {
+        let response = SafeFetchResponse {
+            status: StatusCode::OK,
+            version: reqwest::Version::HTTP_11,
+            url: "http://example.test/".parse().unwrap(),
+            content_type: "application/pdf".to_string(),
+            headers: vec![("Content-Length".to_string(), "25".to_string())],
+            body: Bytes::from_static(b"0123456789"),
+            redirect_count: 0,
+        };
+        assert!(response.cap_note(10).unwrap().contains("10 bytes of 25"));
+        assert!(response.cap_note(20).is_none());
+    }
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::{Arc, Mutex};
 

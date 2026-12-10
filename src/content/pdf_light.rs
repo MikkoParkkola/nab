@@ -85,44 +85,128 @@ impl ContentHandler for PdfLightHandler {
     }
 
     fn to_markdown(&self, bytes: &[u8], content_type: &str) -> Result<ConversionResult> {
-        let start = std::time::Instant::now();
-
-        if !is_pdf(bytes) {
-            anyhow::bail!("Not a PDF: missing %PDF- header");
-        }
-
-        let found_pages = count_pages(bytes);
-        let scan = &bytes[..bytes.len().min(MAX_SCAN_BYTES)];
-
-        // Collect stream contents (inflating FlateDecode, skipping images).
-        // Born-digital PDFs keep their text inside compressed content streams,
-        // which a raw byte scan cannot see.
-        let decompressed = collect_stream_contents(scan).unwrap_or_default();
-
-        // Scan decompressed streams first; fall back to raw bytes for
-        // old-style uncompressed PDFs.
-        let text = extract_pdf_text(&decompressed).or_else(|| extract_pdf_text(scan));
-
-        // Classify on raw bytes plus decompressed content, so fonts hidden
-        // inside compressed object streams still count as a text layer.
-        let kind = classify_pdf(scan, &decompressed);
-
-        let markdown = build_markdown(text, found_pages, kind);
-
-        Ok(ConversionResult {
-            markdown,
-            page_count: (found_pages > 0).then_some(found_pages),
-            content_type: content_type.to_string(),
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-            quality: None,
-            emptied_sections: Vec::new(),
-        })
+        convert_pdf(bytes, content_type, std::ffi::OsStr::new("pdftotext"))
     }
+}
+
+/// [`PdfLightHandler::to_markdown`] with the second-opinion reader's program
+/// named, so tests can stand in for poppler's `pdftotext`.
+fn convert_pdf(
+    bytes: &[u8],
+    content_type: &str,
+    pdftotext: &std::ffi::OsStr,
+) -> Result<ConversionResult> {
+    let start = std::time::Instant::now();
+
+    if !is_pdf(bytes) {
+        anyhow::bail!("Not a PDF: missing %PDF- header");
+    }
+
+    let found_pages = count_pages(bytes);
+    let scan = &bytes[..bytes.len().min(MAX_SCAN_BYTES)];
+
+    // Collect stream contents (inflating FlateDecode, skipping images).
+    // Born-digital PDFs keep their text inside compressed content streams,
+    // which a raw byte scan cannot see.
+    let decompressed = collect_stream_contents(scan).unwrap_or_default();
+
+    // Scan decompressed streams first; fall back to raw bytes for
+    // old-style uncompressed PDFs.
+    let text = extract_pdf_text(&decompressed).or_else(|| extract_pdf_text(scan));
+
+    // Classify on raw bytes plus decompressed content, so fonts hidden
+    // inside compressed object streams still count as a text layer.
+    let kind = classify_pdf(scan, &decompressed);
+
+    let mut notes = Vec::new();
+    let scan_cut = bytes.len() > MAX_SCAN_BYTES;
+    let chars = text.as_deref().map_or(0, |t| t.trim().chars().count());
+    if scan_cut {
+        notes.push(format!(
+            "only the first {} MiB of the {} byte PDF was scanned; later pages are missing",
+            MAX_SCAN_BYTES / (1024 * 1024),
+            bytes.len()
+        ));
+    }
+    if chars >= MAX_OUTPUT_CHARS {
+        notes.push(format!(
+            "text output was cut at {MAX_OUTPUT_CHARS} characters; the rest is missing"
+        ));
+    }
+    let implausible = implausible_parse(chars, found_pages, bytes.len());
+    if implausible {
+        notes.push(format!(
+            "the parse looks implausible: {chars} characters and {found_pages} pages \
+             for a {} byte document",
+            bytes.len()
+        ));
+    }
+
+    // The built-in scanner found nothing, found too little, or only saw part
+    // of the file: ask a full PDF reader before reporting anything as fact.
+    let needs_second_opinion = chars == 0 || implausible || scan_cut;
+    let mut text = text;
+    if needs_second_opinion {
+        match run_pdftotext(pdftotext, bytes) {
+            Ok(full) if !full.trim().is_empty() => {
+                text = Some(full);
+                notes.clear();
+                notes.push("recovered with the system pdftotext".to_string());
+            }
+            Ok(_) => notes.push("pdftotext found no text either".to_string()),
+            Err(why) => notes.push(format!("pdftotext fallback unavailable: {why}")),
+        }
+    }
+
+    let mut markdown = build_markdown(text, found_pages, kind);
+    for note in &notes {
+        markdown = format!("[WARNING: {note}]\n{markdown}");
+    }
+
+    Ok(ConversionResult {
+        markdown,
+        page_count: (found_pages > 0).then_some(found_pages),
+        content_type: content_type.to_string(),
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        quality: None,
+        emptied_sections: Vec::new(),
+    })
 }
 
 /// Returns `true` if bytes start with the `%PDF-` magic header.
 fn is_pdf(bytes: &[u8]) -> bool {
     bytes.starts_with(b"%PDF-")
+}
+
+/// A big file that parsed to one page, or to almost no text per page, was
+/// probably misread rather than empty.
+fn implausible_parse(chars: usize, pages: usize, input_len: usize) -> bool {
+    const ONE_PAGE_BIG_FILE: usize = 1024 * 1024;
+    const SPARSE_FILE: usize = 256 * 1024;
+    const MIN_CHARS_PER_PAGE: usize = 20;
+    (pages <= 1 && input_len >= ONE_PAGE_BIG_FILE)
+        || (chars < MIN_CHARS_PER_PAGE * pages.max(1) && input_len >= SPARSE_FILE)
+}
+
+/// Extract text with the given `pdftotext` program (poppler's, when installed).
+fn run_pdftotext(program: &std::ffi::OsStr, bytes: &[u8]) -> Result<String, String> {
+    use std::io::Write as _;
+
+    let mut file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    file.write_all(bytes).map_err(|e| e.to_string())?;
+    let output = std::process::Command::new(program)
+        .arg(file.path())
+        .arg("-")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "pdftotext is not installed".to_string(),
+            _ => e.to_string(),
+        })?;
+    if !output.status.success() {
+        return Err(format!("pdftotext exited with {}", output.status));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Count leaf page objects (`/Type /Page`, not the `/Type /Pages` tree).
@@ -400,9 +484,6 @@ fn stream_span(
     })
 }
 
-/// Page objects inside an object stream; `None` when the stream is an object
-/// stream that could not be read in full (byte budget spent, or a filter this
-/// reader does not decode).
 /// End of the stream body from a direct `/Length` value, when the bytes at
 /// that offset (after an optional EOL) are `endstream`. Data that happens to
 /// contain the word `endstream` then does not cut the body short.
@@ -437,6 +518,9 @@ fn direct_length_end(dict: &[u8], bytes: &[u8], data_start: usize) -> Option<usi
     tail[skip..].starts_with(b"endstream").then_some(end)
 }
 
+/// Page objects inside an object stream; `None` when the stream is an object
+/// stream that could not be read in full (byte budget spent, or a filter this
+/// reader does not decode).
 fn page_tokens_in_object_stream(
     bytes: &[u8],
     span: &StreamSpan,
@@ -1560,6 +1644,113 @@ mod tests {
         // THEN: "1 page" (not "1 pages")
         assert!(md.contains("1 page"), "got: {md}");
         assert!(!md.contains("1 pages"), "got: {md}");
+    }
+
+    // ─── Loud failures and the pdftotext fallback ─────────────────────────
+
+    fn padded_pdf(text_block: &[u8], pad: usize) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n/Type /Page\n".to_vec();
+        pdf.extend_from_slice(text_block);
+        pdf.extend(std::iter::repeat_n(b'%', pad));
+        pdf.extend_from_slice(b"\n%%EOF");
+        pdf
+    }
+
+    #[test]
+    fn big_one_page_parse_with_little_text_is_flagged_implausible() {
+        let pdf = padded_pdf(b"BT\n(tiny) Tj\nET\n", 1_200_000);
+        let md = PdfLightHandler
+            .to_markdown(&pdf, "application/pdf")
+            .unwrap()
+            .markdown;
+        assert!(md.contains("implausible"), "got: {md}");
+    }
+
+    #[test]
+    fn pdf_past_the_scan_window_says_it_was_cut() {
+        let pdf = padded_pdf(b"BT\n(first page text) Tj\nET\n", MAX_SCAN_BYTES + 10);
+        let md = PdfLightHandler
+            .to_markdown(&pdf, "application/pdf")
+            .unwrap()
+            .markdown;
+        assert!(md.contains("first page text"), "got: {md}");
+        assert!(md.contains("was scanned"), "got: {md}");
+    }
+
+    #[test]
+    fn text_past_the_output_cap_says_it_was_cut() {
+        let mut block = Vec::new();
+        for _ in 0..2000 {
+            block.extend_from_slice(b"BT\n(0123456789012345678901234567890123456789) Tj\nET\n");
+        }
+        let pdf = padded_pdf(&block, 0);
+        let md = PdfLightHandler
+            .to_markdown(&pdf, "application/pdf")
+            .unwrap()
+            .markdown;
+        assert!(md.contains("text output was cut"), "got: {md}");
+    }
+
+    #[test]
+    fn missing_pdftotext_is_reported_not_hidden() {
+        let err = run_pdftotext(
+            std::ffi::OsStr::new("no-such-pdftotext-binary"),
+            b"%PDF-1.4",
+        )
+        .unwrap_err();
+        assert!(err.contains("not installed"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdftotext_output_is_returned_when_the_binary_works() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("fake-pdftotext");
+        std::fs::write(&stub, "#!/bin/sh\necho recovered words\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let got = run_pdftotext(stub.as_os_str(), b"%PDF-1.4").unwrap();
+        assert!(got.contains("recovered words"), "got: {got}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn implausible_parse_uses_pdftotext_text_and_drops_the_warning() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("fake-pdftotext");
+        std::fs::write(&stub, "#!/bin/sh\necho text only poppler can read\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pdf = padded_pdf(b"BT\n(tiny) Tj\nET\n", 1_200_000);
+
+        let md = convert_pdf(&pdf, "application/pdf", stub.as_os_str())
+            .unwrap()
+            .markdown;
+
+        assert!(md.contains("text only poppler can read"), "got: {md}");
+        assert!(
+            md.contains("recovered with the system pdftotext"),
+            "got: {md}"
+        );
+        assert!(!md.contains("implausible"), "got: {md}");
+    }
+
+    #[test]
+    fn implausible_parse_without_pdftotext_keeps_the_warning_and_says_why() {
+        let pdf = padded_pdf(b"BT\n(tiny) Tj\nET\n", 1_200_000);
+
+        let md = convert_pdf(
+            &pdf,
+            "application/pdf",
+            std::ffi::OsStr::new("no-such-pdftotext-binary"),
+        )
+        .unwrap()
+        .markdown;
+
+        assert!(md.contains("implausible"), "got: {md}");
+        assert!(md.contains("pdftotext is not installed"), "got: {md}");
     }
 
     // ─── ContentHandler trait ─────────────────────────────────────────────

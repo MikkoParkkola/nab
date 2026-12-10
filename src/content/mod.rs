@@ -193,6 +193,16 @@ impl ContentRouter {
             );
         }
 
+        // A PDF is a PDF whatever the server called it (octet-stream is common).
+        if bytes.starts_with(b"%PDF-")
+            && let Some(handler) = self
+                .handlers
+                .iter()
+                .find(|h| h.supported_types().contains(&"application/pdf"))
+        {
+            return handler.to_markdown(bytes, "application/pdf");
+        }
+
         for handler in &self.handlers {
             if handler.supported_types().iter().any(|t| *t == mime) {
                 return handler.to_markdown(bytes, content_type);
@@ -223,6 +233,19 @@ impl Default for ContentRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn router_detects_pdf_by_magic_bytes_when_served_as_octet_stream() {
+        let pdf = b"%PDF-1.4\n/Type /Page\nBT\n(Magic byte text) Tj\nET\n%%EOF";
+        for ct in ["application/octet-stream", "text/plain", ""] {
+            let md = ContentRouter::new().convert(pdf, ct).unwrap().markdown;
+            assert!(md.contains("Magic byte text"), "{ct}: {md}");
+            assert!(
+                !md.contains("%PDF-"),
+                "{ct}: raw PDF bytes passed through: {md}"
+            );
+        }
+    }
 
     #[test]
     fn router_dispatches_html_to_html_handler() {

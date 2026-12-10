@@ -266,9 +266,19 @@ pub(crate) fn write_response_summary(
     }
 }
 
-/// Write the body size line to `output`.
-pub(crate) fn write_body_info(output: &mut String, body_len: usize) {
+/// Write the body size line to `output`, plus a warning when the download
+/// stopped at the body cap.
+pub(crate) fn write_body_info(
+    output: &mut String,
+    body_len: usize,
+    response_headers: &[(String, String)],
+) {
     let _ = writeln!(output, "\n📄 Body: {body_len} bytes");
+    if let Some(note) =
+        nab::http_client::body_cap_note_for(response_headers, body_len, nab::DEFAULT_MAX_BODY_SIZE)
+    {
+        let _ = writeln!(output, "⚠️ {note}");
+    }
 }
 
 // ─── Validation test runners ─────────────────────────────────────────────────
@@ -327,7 +337,21 @@ pub(crate) async fn run_tls_test(client: &AcceleratedClient, output: &mut String
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_cookie_browser_name_with;
+    use super::{resolve_cookie_browser_name_with, write_body_info};
+
+    #[test]
+    fn body_info_warns_only_when_the_cap_cut_the_body() {
+        let cap = nab::DEFAULT_MAX_BODY_SIZE;
+        let length = |n: usize| vec![("content-length".to_string(), n.to_string())];
+
+        let mut exact = String::new();
+        write_body_info(&mut exact, cap, &length(cap));
+        assert!(!exact.contains("TRUNCATED"), "{exact}");
+
+        let mut cut = String::new();
+        write_body_info(&mut cut, cap, &length(cap + 1));
+        assert!(cut.contains("TRUNCATED"), "{cut}");
+    }
 
     #[test]
     fn cookie_browser_defaults_to_auto_detection_when_omitted() {

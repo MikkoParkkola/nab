@@ -555,6 +555,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             raw_text: &raw_text,
             content_type: &content_type,
             quality: None,
+            cap_note: None,
             file_output: FileOutput::Withheld,
         };
         return save_file_destination(cfg, path, &response, &body_bytes);
@@ -562,8 +563,18 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let body_len = body_bytes.len();
 
+    // Every output format says so when the download stopped at the cap.
+    let cap_note = nab::http_client::body_cap_note_for(
+        &response_headers,
+        body_len,
+        nab::DEFAULT_MAX_BODY_SIZE,
+    );
+    if let Some(note) = &cap_note {
+        eprintln!("⚠️  {note}");
+    }
+
     let (body_text, quality, emptied_sections) = if markdown && !cfg.links {
-        let converted = convert_body_to_markdown(
+        let mut converted = convert_body_to_markdown(
             &body_bytes,
             &content_type,
             &cfg.url,
@@ -571,6 +582,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             cfg.html_options,
         )
         .await?;
+
+        converted.markdown =
+            prefix_cap_note(std::mem::take(&mut converted.markdown), cap_note.as_deref());
 
         // Attempt Next.js content chunk recovery when extraction yields thin content.
         // The readability extractor may capture 300-600 chars of nav/header/footer
@@ -661,6 +675,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             raw_text: &raw_text,
             content_type: &content_type,
             quality: quality.as_ref(),
+            cap_note: cap_note.as_deref(),
             file_output: FileOutput::Text,
         },
     )?;
@@ -829,8 +844,13 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
-    let (_status, _version, _set_cookies, content_type, _response_headers, body_bytes) =
+    let (_status, _version, _set_cookies, content_type, response_headers, body_bytes) =
         maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
+    let cap_note = nab::http_client::body_cap_note_for(
+        &response_headers,
+        body_bytes.len(),
+        nab::DEFAULT_MAX_BODY_SIZE,
+    );
 
     let raw = String::from_utf8_lossy(&body_bytes).to_string();
     let markdown = if cfg.raw_html {
@@ -846,6 +866,8 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
         .await?
         .markdown
     };
+    // The model reads this text, so the note goes in front of every format.
+    let markdown = prefix_cap_note(markdown, cap_note.as_deref());
 
     let markdown = nab::security::guard_fetch_output(&markdown, "task_fetch", &cfg.url)?;
     Ok(FetchedContent {
@@ -886,11 +908,7 @@ async fn execute_safe_get(
         .map(|(_, v)| v.clone())
         .collect();
 
-    let resp_headers: Vec<(String, String)> = if show_headers {
-        safe_resp.headers.clone()
-    } else {
-        Vec::new()
-    };
+    let resp_headers = kept_headers(&safe_resp.headers, show_headers);
 
     Ok((
         safe_resp.status,
@@ -900,6 +918,58 @@ async fn execute_safe_get(
         resp_headers,
         safe_resp.body,
     ))
+}
+
+/// The `--format json` document for one response.
+fn json_output(
+    url: &str,
+    resp: &FetchResponse<'_>,
+    saved: Option<(&std::path::Path, usize)>,
+) -> Result<serde_json::Value> {
+    let is_text = matches!(resp.file_output, FileOutput::Text);
+    let metadata = serde_json::json!({
+        "title": if is_text { extract_title(resp.raw_text) } else { None },
+        "content_length": resp.body_len,
+        "content_type": resp.content_type,
+    });
+    let mut output = serde_json::json!({
+        "url": url,
+        "status": resp.status.as_u16(),
+        "content_type": resp.content_type,
+        "markdown": if is_text { Some(resp.body_text) } else { None },
+        "metadata": metadata,
+        "elapsed_ms": (resp.elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+    });
+    if let Some((path, bytes)) = saved {
+        output["saved_to"] = serde_json::json!(path.display().to_string());
+        output["saved_bytes"] = serde_json::json!(bytes);
+    }
+    if let Some(note) = resp.cap_note {
+        output["truncated"] = serde_json::json!(note);
+    }
+    if let Some(q) = resp.quality {
+        output["confidence"] = serde_json::json!(q.confidence);
+        output["quality"] = serde_json::to_value(q)?;
+    }
+    Ok(output)
+}
+
+/// Puts the download-cap note in front of text a reader will take as complete.
+fn prefix_cap_note(text: String, note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("[{note}]\n\n{text}"),
+        None => text,
+    }
+}
+
+/// All response headers with `--headers`; otherwise only `content-length`,
+/// which the truncation note needs to tell a cut body from an exact fit.
+fn kept_headers(headers: &[(String, String)], show_all: bool) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| show_all || name.eq_ignore_ascii_case("content-length"))
+        .cloned()
+        .collect()
 }
 
 fn build_safe_request_headers(
@@ -988,11 +1058,7 @@ async fn execute_manual_request(
         .map(|(_, v)| v.clone())
         .collect();
 
-    let resp_headers: Vec<(String, String)> = if cfg.show_headers {
-        safe_resp.headers.clone()
-    } else {
-        Vec::new()
-    };
+    let resp_headers = kept_headers(&safe_resp.headers, cfg.show_headers);
 
     Ok((
         safe_resp.status,
@@ -1208,6 +1274,8 @@ struct FetchResponse<'a> {
     content_type: &'a str,
     /// Extraction quality score — present for HTML, absent for raw/binary content.
     quality: Option<&'a nab::content::quality::QualityScore>,
+    /// Set when the body stopped at the download cap.
+    cap_note: Option<&'a str>,
     /// What `-o` receives.
     file_output: FileOutput<'a>,
 }
@@ -1305,28 +1373,7 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
             }
         }
         OutputFormat::Json => {
-            let is_text = matches!(resp.file_output, FileOutput::Text);
-            let metadata = serde_json::json!({
-                "title": if is_text { extract_title(resp.raw_text) } else { None },
-                "content_length": resp.body_len,
-                "content_type": resp.content_type,
-            });
-            let mut output = serde_json::json!({
-                "url": cfg.url,
-                "status": resp.status.as_u16(),
-                "content_type": resp.content_type,
-                "markdown": if is_text { Some(resp.body_text) } else { None },
-                "metadata": metadata,
-                "elapsed_ms": (resp.elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
-            });
-            if let Some((path, bytes)) = saved {
-                output["saved_to"] = serde_json::json!(path.display().to_string());
-                output["saved_bytes"] = serde_json::json!(bytes);
-            }
-            if let Some(q) = resp.quality {
-                output["confidence"] = serde_json::json!(q.confidence);
-                output["quality"] = serde_json::to_value(q)?;
-            }
+            let output = json_output(&cfg.url, resp, saved)?;
             write_stdout_line(&serde_json::to_string(&output)?)?;
             if let Some(path) = out_path {
                 let mut file = File::create(path)?;
@@ -1753,8 +1800,69 @@ pub(super) use super::non_empty;
 #[cfg(test)]
 mod tests {
     use super::{
-        TOR_PROXY_URL, build_client, build_fetch_diagnostics, emptied_sections_diagnostic,
+        FetchResponse, FileOutput, TOR_PROXY_URL, build_client, build_fetch_diagnostics,
+        emptied_sections_diagnostic, json_output, kept_headers, prefix_cap_note,
     };
+
+    fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    fn json_for(cap_note: Option<&str>) -> serde_json::Value {
+        let profile = nab::random_profile();
+        let response = FetchResponse {
+            profile: &profile,
+            cookie_header: "",
+            status: reqwest::StatusCode::OK,
+            version: "HTTP/2",
+            elapsed: std::time::Duration::from_millis(5),
+            response_headers: &[],
+            body_len: nab::DEFAULT_MAX_BODY_SIZE,
+            body_text: "first part of the file",
+            raw_text: "first part of the file",
+            content_type: "application/pdf",
+            quality: None,
+            cap_note,
+            file_output: FileOutput::Text,
+        };
+        json_output("https://example.test/a.pdf", &response, None).unwrap()
+    }
+
+    #[test]
+    fn json_output_reports_a_truncated_download() {
+        let cap = nab::DEFAULT_MAX_BODY_SIZE;
+        let note = nab::http_client::body_cap_note_for(&[], cap, cap).unwrap();
+        let cut = json_for(Some(&note));
+        assert_eq!(cut["truncated"], serde_json::json!(note));
+        assert_eq!(cut["markdown"], "first part of the file");
+        assert!(json_for(None).get("truncated").is_none());
+    }
+
+    #[test]
+    fn markdown_gets_the_note_in_front_only_when_the_download_was_cut() {
+        let cut = prefix_cap_note("body".to_string(), Some("TRUNCATED: received 5 bytes of 9"));
+        assert_eq!(cut, "[TRUNCATED: received 5 bytes of 9]\n\nbody");
+        assert_eq!(prefix_cap_note("body".to_string(), None), "body");
+    }
+
+    #[test]
+    fn content_length_survives_without_the_headers_flag_so_an_exact_fit_is_not_flagged() {
+        let cap = nab::DEFAULT_MAX_BODY_SIZE;
+        let wire = headers(&[
+            ("Content-Type", "application/pdf"),
+            ("Content-Length", &cap.to_string()),
+        ]);
+        let kept = kept_headers(&wire, false);
+        assert_eq!(kept, headers(&[("Content-Length", &cap.to_string())]));
+        assert!(nab::http_client::body_cap_note_for(&kept, cap, cap).is_none());
+
+        let chunked = kept_headers(&headers(&[("Content-Type", "application/pdf")]), false);
+        assert!(nab::http_client::body_cap_note_for(&chunked, cap, cap).is_some());
+        assert_eq!(kept_headers(&wire, true), wire);
+    }
 
     #[test]
     fn emptied_sections_diagnostic_names_the_raw_html_flag() {

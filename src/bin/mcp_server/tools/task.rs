@@ -75,7 +75,7 @@ impl TaskFetcher for McpFetcher {
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let screened =
             nab::security::guard_fetch_output(&conversion.markdown, "mcp_task_api", &req.url)?;
-        Ok(screened)
+        Ok(with_cap_note(&resp, screened))
     }
 
     async fn fetch_raw(&self, url: &str) -> anyhow::Result<String> {
@@ -104,7 +104,15 @@ impl TaskFetcher for McpFetcher {
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let raw = String::from_utf8_lossy(&resp.body);
         let screened = nab::security::guard_fetch_output(&raw, "mcp_task_submit", url)?;
-        Ok(screened)
+        Ok(with_cap_note(&resp, screened))
+    }
+}
+
+/// Puts the truncation note in front of text the loop's model will read.
+fn with_cap_note(resp: &nab::SafeFetchResponse, text: String) -> String {
+    match resp.cap_note(nab::DEFAULT_MAX_BODY_SIZE) {
+        Some(note) => format!("[{note}]\n\n{text}"),
+        None => text,
     }
 }
 

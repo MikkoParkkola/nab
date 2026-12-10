@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A PDF served as `application/octet-stream`, `text/plain` or with no
+  content type is now converted as a PDF, not echoed back as raw bytes.
+- A PDF whose text came out far too small for the file (a large single-page
+  parse with little text) now says the result looks implausible, and a PDF
+  whose text was cut at the output cap or whose file was only partly scanned
+  says so, instead of returning the partial text silently.
+- The MCP `fetch` tool now warns when the download stopped at the 10 MiB cap
+  with more still to come. A body of exactly 10 MiB, where the server's
+  content-length agrees, is not flagged.
+- `nab fetch` says the same on stderr in every output format, puts it in front
+  of the markdown, and adds a `truncated` field to `--format json`. A body that
+  exactly fills the cap, with a matching content-length, is not flagged.
+- When the built-in PDF reader's result looks implausible, `nab` asks the
+  system `pdftotext` and uses its text when it has any. Without `pdftotext`,
+  the warning stays and says it is not installed.
+
 ## [0.14.0] - 2026-12-09
 
 ### Upgrade notes
