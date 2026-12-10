@@ -15,11 +15,13 @@
 //! be there.
 //!
 //! For every broken reader a report `<reader>.md` is written, as soon as its
-//! probe has run, to the directory in `NAB_READER_REPORT_DIR` (default: the
-//! system temp dir); the workflow turns each report into one issue. A report
+//! probe has run, to the report directory; the workflow turns each report
+//! into one issue. A report
 //! for a reader that comes back empty includes the warnings logged during
-//! its probe (the router logs why a reader failed). The test first removes
-//! the previous run's files, and writes `complete` only after the last
+//! its probe (the router logs why a reader failed). The report directory
+//! must start empty (without `NAB_READER_REPORT_DIR` the test makes a new
+//! one under the system temp dir and deletes nothing), and the test writes
+//! `complete` only after the last
 //! probe, so a run that stopped early is never read as a full one.
 //!
 //! Readers that need a login are listed in `MANUAL_ONLY`.
@@ -275,9 +277,33 @@ fn every_rule_reader_is_probed_or_manual() {
     }
 }
 
-/// Every reader this test can write a report for.
-fn reported_readers() -> impl Iterator<Item = &'static str> {
-    CHECKS.iter().map(|c| c.reader).chain(["reddit"])
+/// The directory this run writes its reports to: `NAB_READER_REPORT_DIR`
+/// (the workflow passes a fresh, job-owned one), or else a new directory
+/// under the system temp dir. It must start empty, so no earlier run's files
+/// can pass for this run's, and the test never deletes anything in it.
+fn fresh_report_dir() -> PathBuf {
+    let dir = std::env::var_os("NAB_READER_REPORT_DIR").map_or_else(
+        || {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!(
+                "nab-reader-reports-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&dir).expect("create a new report dir");
+            dir
+        },
+        PathBuf::from,
+    );
+    std::fs::create_dir_all(&dir).expect("report dir");
+    let is_empty = std::fs::read_dir(&dir)
+        .expect("read report dir")
+        .next()
+        .is_none();
+    assert!(is_empty, "report dir {} must be new and empty", dir.display());
+    println!("reports: {}", dir.display());
+    dir
 }
 
 /// Write the report for one broken reader as soon as its probe has run.
@@ -290,16 +316,7 @@ fn write_report(dir: &Path, reader: &str, url: &str, observed: &str) {
 #[tokio::test]
 #[ignore = "live network: run with --ignored (weekly workflow)"]
 async fn every_no_login_reader_reads_its_known_page() {
-    let report_dir =
-        std::env::var_os("NAB_READER_REPORT_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
-    std::fs::create_dir_all(&report_dir).expect("report dir");
-    // A previous run's files must not pass for this run's: remove the
-    // completion record and this test's own reports (only those; the
-    // default dir is the shared temp dir).
-    let _ = std::fs::remove_file(report_dir.join("complete"));
-    for reader in reported_readers() {
-        let _ = std::fs::remove_file(report_dir.join(format!("{reader}.md")));
-    }
+    let report_dir = fresh_report_dir();
 
     let log = Captured::default();
     let writer = log.clone();

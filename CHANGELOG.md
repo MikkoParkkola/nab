@@ -18,20 +18,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A site reader driven by a rule (Reddit, Stack Overflow, ...) whose site
-  answers HTTP 401, 403 or 429, on its main request or on a fallback, now
-  fails with an error naming the status and the remedy, instead of "content
-  not found" or a page with only the metadata the main request returned. A
-  401 or 403 to an anonymous request suggests logging in in your browser and
-  retrying with `--cookies`; with cookies sent, it says access was denied
-  even with them (they may be stale); a 429 says the site is rate limiting
-  and to try again later. Reddit's rule logs when it
+- A site reader driven by a rule (Reddit, Stack Overflow, ...) now fails with
+  an error naming the status and the remedy when an HTTP 401, 403 or 429, on
+  its main request or on a fallback, keeps it from recovering the requested
+  content, instead of "content not found" or a page with only the metadata
+  the main request returned. A refusal that loses nothing (another request
+  supplied the same fields) is not reported. A 401 or 403 without cookies
+  suggests logging in in your browser and retrying with `--cookies`; with
+  cookies sent, it says access was denied even with them (they may be
+  stale); a 429 says the site is rate limiting and to try again later.
+  Reddit's rule logs when it
   sends browser cookies, and identifies itself as `nab` instead of a
   hard-coded version.
-- A rule's HTML fallback now uses the same HTTP client and custom headers as
-  its main request. The Reddit rule's fallback page (old.reddit.com) was
-  fetched by the default client instead of the standard one the rule asks
-  for, and without the rule's User-Agent.
+- A rule's HTML and JSON fallbacks now use the same HTTP client as its main
+  request, and send the rule's User-Agent. The Reddit rule's fallback page
+  (old.reddit.com) was fetched by the default client instead of the standard
+  one the rule asks for, and without the rule's User-Agent. Other custom
+  headers of a rule go only to its main request's origin, never to a
+  fallback on another site.
 - `nab fetch` no longer runs image OCR when the converted page keeps no image references: the recognised text could never reach the output, so the stage only added latency.
 - A page whose embedded data holds a compiled MDX module no longer returns that script as the page text: the prose in its `children` strings is recovered when there is enough of it, otherwise the extractor moves on to the next string or the HTML. `nab fetch` says "Page text not found" when nothing readable remains.
 - An embedded-data extractor that finds only metadata-only JSON-LD no longer stops the chain: the next-longest string and the later extractors are tried.
