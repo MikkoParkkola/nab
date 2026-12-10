@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `nab fetch` no longer runs image OCR when the converted page keeps no image references: the recognised text could never reach the output, so the stage only added latency.
+
 ## [0.14.0] - 2026-12-09
 
 ### Upgrade notes

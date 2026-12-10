@@ -1521,8 +1521,8 @@ fn thin_content_message(diagnostic: ThinContentDiagnostic) -> String {
 /// `true` when `markdown` has an image reference `![alt](url)`. OCR text is only
 /// ever written after such a reference, so without one the OCR stage cannot
 /// change the output and is not worth its latency.
-fn markdown_keeps_image_references(_markdown: &str) -> bool {
-    true
+fn markdown_keeps_image_references(markdown: &str) -> bool {
+    markdown.contains("![")
 }
 
 /// Run OCR on images in `html` and annotate `markdown` with recognized text.
