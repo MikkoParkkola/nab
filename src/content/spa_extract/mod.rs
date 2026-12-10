@@ -143,7 +143,10 @@ pub fn extract_spa_candidate(html: &str) -> Option<SpaCandidate> {
 /// [`SpaSource::Framework`] hit and ends the chain; text recovered from a
 /// compiled script module is held (the first one kept) as a
 /// [`SpaSource::GenericAssignment`] fallback and the chain goes on.
-fn rank(found: Option<spa::helpers::Rendered>, held: &mut Option<SpaCandidate>) -> Option<SpaCandidate> {
+fn rank(
+    found: Option<spa::helpers::Rendered>,
+    held: &mut Option<SpaCandidate>,
+) -> Option<SpaCandidate> {
     let (text, recovered) = found?;
     if !recovered {
         return Some(SpaCandidate {

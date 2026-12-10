@@ -225,7 +225,8 @@ fn recovered_prose_in_a_sveltekit_block_only_fills_a_thin_result() {
 
 #[test]
 fn recovered_prose_in_an_inline_page_data_assignment_only_fills_a_thin_result() {
-    let data = serde_json::json!({"props": {"pageProps": {"source": compiled_module(&LONG_PROSE)}}});
+    let data =
+        serde_json::json!({"props": {"pageProps": {"source": compiled_module(&LONG_PROSE)}}});
     let html = format!("<html><body><script>window.__NEXT_DATA__ = {data};</script></body></html>");
     let found = extract_spa_candidate(&html).expect("the recovered prose");
     assert!(found.text.contains("ORDER-SENTINEL"), "{}", found.text);
