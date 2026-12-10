@@ -54,6 +54,7 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
         wait_ms: cfg.wait_ms,
         policy: nab::ssrf::SsrfPolicy::from_env(),
         page_load_timeout: PAGE_LOAD_TIMEOUT,
+        render_timeout: RENDER_TIMEOUT,
     })
     .await?;
 
@@ -90,6 +91,8 @@ struct BrowserRenderOptions {
     /// Loaded from the environment at the CLI entry; tests pass their own.
     policy: nab::ssrf::SsrfPolicy,
     page_load_timeout: Duration,
+    /// Bound on the whole render; cleanup gets its own after it.
+    render_timeout: Duration,
 }
 
 struct BrowserRenderResult {
@@ -105,7 +108,7 @@ async fn render_with_browser(options: BrowserRenderOptions) -> Result<BrowserRen
 }
 
 async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderResult> {
-    let deadline = tokio::time::Instant::now() + RENDER_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + options.render_timeout;
     // Refuse a bad target before a browser is involved at all.
     let preflight = check_off_thread(
         options.url.clone(),
@@ -170,9 +173,12 @@ async fn render_target(
     options: &BrowserRenderOptions,
     target_id: &mut Option<String>,
 ) -> Result<RenderedDom> {
-    let target = client
-        .command("Target.createTarget", json!({ "url": "about:blank" }), None)
-        .await?;
+    let create = json!({ "url": "about:blank" });
+    let create_id = client.send_command("Target.createTarget", create, None).await?;
+    // If the reply misses the deadline, Chrome may still create the target:
+    // cleanup keeps waiting for this reply to close it.
+    client.pending_create = Some(create_id);
+    let target = client.reply_to(create_id, "Target.createTarget").await?;
     let id = target
         .get("targetId")
         .and_then(Value::as_str)
@@ -192,12 +198,6 @@ async fn render_target(
         .and_then(Value::as_str)
         .context("CDP Target.attachToTarget response did not include sessionId")?
         .to_string();
-
-    client.guard = Some(RequestGuard {
-        policy: options.policy.clone(),
-        session_id: session_id.clone(),
-        main_frame: id,
-    });
     drive_render(client, &session_id, options).await
 }
 
@@ -240,13 +240,24 @@ async fn drive_render(
         .await?;
     // Popups would open as targets the guard never sees; the CSP sandbox
     // covers the document, this covers script that runs before it applies.
+    let popups = json!({ "source": nab::ssrf::RENDER_BLOCK_POPUPS });
     client
-        .command(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": "window.open = () => null;" }),
-            session,
-        )
+        .command("Page.addScriptToEvaluateOnNewDocument", popups, session)
         .await?;
+    // The guard compares each pause's frame to the page's main frame; read
+    // its id rather than assume it equals the target id.
+    let tree = client
+        .command("Page.getFrameTree", json!({}), session)
+        .await?;
+    let main_frame = tree["frameTree"]["frame"]["id"]
+        .as_str()
+        .context("CDP Page.getFrameTree response did not include the main frame id")?
+        .to_string();
+    client.guard = Some(RequestGuard {
+        policy: options.policy.clone(),
+        session_id: session_id.to_string(),
+        main_frame,
+    });
     let every = |stage: &str| json!({ "urlPattern": "*", "requestStage": stage });
     let patterns = json!([every("Request"), every("Response")]);
     client
@@ -256,9 +267,13 @@ async fn drive_render(
             session,
         )
         .await?;
-    client
+    let navigated = client
         .command("Page.navigate", json!({ "url": options.url }), session)
         .await?;
+    // A navigation Chrome could not start has no DOM worth reading.
+    if let Some(error) = navigated.get("errorText").and_then(Value::as_str) {
+        bail!("browser navigation failed: {error}");
+    }
 
     // Missing the load event is not an error: the DOM is read regardless.
     let load_deadline = tokio::time::Instant::now() + options.page_load_timeout;
@@ -290,6 +305,8 @@ async fn drive_render(
     if let Some(exception) = eval_result.get("exceptionDetails") {
         bail!("browser DOM extraction failed: {exception}");
     }
+    // Pauses settled while the DOM was read: their replies count too.
+    client.await_settlements().await?;
     serde_json::from_value(
         eval_result
             .get("result")
@@ -483,7 +500,10 @@ struct CdpClient {
     /// Settlement commands sent without waiting, by id, until their replies
     /// arrive; a rejected one fails the render.
     settlements: HashMap<u64, String>,
-    /// Reads past this fail with the timeout error.
+    /// A `Target.createTarget` sent but not yet answered; cleanup closes the
+    /// target if the reply turns up late.
+    pending_create: Option<u64>,
+    /// Reads, writes and request checks past this fail with the timeout error.
     deadline: tokio::time::Instant,
 }
 
@@ -492,7 +512,7 @@ struct CdpClient {
 struct RequestGuard {
     policy: nab::ssrf::SsrfPolicy,
     session_id: String,
-    /// Chrome gives a page's main frame its target id.
+    /// The page's main frame id, from `Page.getFrameTree`.
     main_frame: String,
 }
 
@@ -504,8 +524,18 @@ impl CdpClient {
             buffered_events: Vec::new(),
             guard: None,
             settlements: HashMap::new(),
+            pending_create: None,
             deadline,
         }
+    }
+
+    /// Writes one command frame, bounded by the deadline so a stalled socket
+    /// cannot hold the render (or its cleanup) past it.
+    async fn write(&mut self, method: &str, frame: &Value) -> Result<()> {
+        let message = Message::Text(frame.to_string().into());
+        within(self.deadline, self.stream.send(message))
+            .await?
+            .with_context(|| format!("failed to send CDP command {method}"))
     }
 
     /// Sends a settlement command without waiting; its reply is checked by
@@ -515,10 +545,7 @@ impl CdpClient {
         self.next_id += 1;
         let frame =
             json!({ "id": id, "method": method, "params": params, "sessionId": session_id });
-        self.stream
-            .send(Message::Text(frame.to_string().into()))
-            .await
-            .with_context(|| format!("failed to send CDP command {method}"))?;
+        self.write(method, &frame).await?;
         self.settlements.insert(id, method.to_string());
         Ok(())
     }
@@ -527,7 +554,7 @@ impl CdpClient {
     /// frame. A refused request is failed inside Chrome; a refused top-level
     /// document also fails the render with the SSRF error.
     async fn settle_paused(&mut self, event: &Value) -> Result<bool> {
-        use nab::ssrf::{PausedFrame, PausedStep};
+        use nab::ssrf::{PausedFrame, PausedStage, PausedStep};
         let Some(guard) = &self.guard else {
             return Ok(false);
         };
@@ -546,13 +573,17 @@ impl CdpClient {
         let top = document && frame == PausedFrame::RenderTop;
         let id = params["requestId"].clone();
         let url = params["request"]["url"].as_str().unwrap_or_default();
-        let status = params["responseStatusCode"]
-            .as_u64()
-            .map(|code| u16::try_from(code).unwrap_or_default());
-        let location = header_value(params, "location");
+        let stage = match params["responseStatusCode"].as_u64() {
+            _ if params.get("responseErrorReason").is_some() => PausedStage::ResponseError,
+            Some(code) => PausedStage::Response {
+                status: u16::try_from(code).unwrap_or_default(),
+                location: header_value(params, "location"),
+            },
+            None => PausedStage::Request,
+        };
         let refuse = json!({ "requestId": id, "errorReason": "BlockedByClient" });
 
-        let step = nab::ssrf::paused_step(url, document, frame, status, location);
+        let step = nab::ssrf::paused_step(url, document, frame, stage);
         let (target, resume) = match step {
             PausedStep::Refuse => {
                 self.send_only("Fetch.failRequest", refuse, &session)
@@ -574,16 +605,33 @@ impl CdpClient {
             PausedStep::CheckRequest(target) => (target, "Fetch.continueRequest"),
             PausedStep::CheckRedirect(target) => (target, "Fetch.continueResponse"),
         };
-        let checked =
-            check_off_thread(target.clone(), policy, nab::ssrf::validate_browser_request).await;
+        // DNS may hang; a check still running at the deadline refuses the
+        // request instead of holding the render past it.
+        let check = check_off_thread(target.clone(), policy, nab::ssrf::validate_browser_request);
+        let checked = tokio::time::timeout_at(self.deadline, check)
+            .await
+            .unwrap_or_else(|_| {
+                Err(NabError::SsrfBlocked(format!(
+                    "request check for {target} did not finish before the render deadline"
+                )))
+            });
         match checked {
             Ok(()) => {
                 self.send_only(resume, json!({ "requestId": id }), &session)
                     .await?;
             }
             Err(refusal) => {
-                self.send_only("Fetch.failRequest", refuse, &session)
-                    .await?;
+                // The refusal goes out even past the render deadline, under a
+                // short bound of its own, so Chrome is not left holding the
+                // request; the render deadline itself does not move.
+                let render_deadline = self.deadline;
+                let now = tokio::time::Instant::now();
+                if now >= render_deadline {
+                    self.deadline = now + SETTLE_TIMEOUT;
+                }
+                let sent = self.send_only("Fetch.failRequest", refuse, &session).await;
+                self.deadline = render_deadline;
+                sent?;
                 if top {
                     return Err(anyhow::Error::new(refusal)
                         .context(format!("browser navigation refused for {target}")));
@@ -660,15 +708,31 @@ impl CdpClient {
         Ok(())
     }
 
-    /// Closes the render target, when one was created, under a fresh bound so
-    /// a render that ran out of time still cleans up. The close error is kept.
+    /// Closes the render target under a fresh bound, so a render that ran out
+    /// of time still cleans up. A target whose create reply never came in
+    /// time is waited for (same bound) and closed if it appears; if it does
+    /// not, the outcome is reported as unknown. Close errors are kept.
     async fn close(&mut self, target_id: Option<&str>) -> Result<()> {
         // The target is going away: its pauses and late replies no longer matter.
         self.guard = None;
         self.settlements.clear();
         self.deadline = tokio::time::Instant::now() + SETTLE_TIMEOUT;
-        let Some(target_id) = target_id else {
-            return Ok(());
+        let late_target;
+        let target_id = match (target_id, self.pending_create.take()) {
+            (Some(id), _) => id,
+            (None, None) => return Ok(()),
+            (None, Some(create_id)) => {
+                let created = self.reply_to(create_id, "Target.createTarget").await;
+                let created = created.with_context(|| {
+                    "render target state unknown: Target.createTarget got no reply in time, \
+                     so a blank tab may be left open"
+                })?;
+                late_target = created["targetId"]
+                    .as_str()
+                    .context("late Target.createTarget reply did not include targetId")?
+                    .to_string();
+                &late_target
+            }
         };
         let params = json!({ "targetId": target_id });
         self.command("Target.closeTarget", params, None).await?;
@@ -681,9 +745,19 @@ impl CdpClient {
         params: Value,
         session_id: Option<&str>,
     ) -> Result<Value> {
+        let id = self.send_command(method, params, session_id).await?;
+        self.reply_to(id, method).await
+    }
+
+    /// Sends a command and returns its id; [`Self::reply_to`] waits for the reply.
+    async fn send_command(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
-
         let mut message = json!({
             "id": id,
             "method": method,
@@ -692,18 +766,22 @@ impl CdpClient {
         if let Some(session_id) = session_id {
             message["sessionId"] = json!(session_id);
         }
+        self.write(method, &message).await?;
+        Ok(id)
+    }
 
-        self.stream
-            .send(Message::Text(message.to_string().into()))
-            .await
-            .with_context(|| format!("failed to send CDP command {method}"))?;
-
+    /// Reads until the reply to command `id` arrives, handling everything
+    /// else on the way; fails at the deadline.
+    async fn reply_to(&mut self, id: u64, method: &str) -> Result<Value> {
         loop {
             let frame = self
                 .read_before(self.deadline)
                 .await?
                 .ok_or_else(timed_out)?;
             if frame.get("id").and_then(Value::as_u64) == Some(id) {
+                if self.pending_create == Some(id) {
+                    self.pending_create = None;
+                }
                 if let Some(error) = frame.get("error") {
                     bail!("CDP command {method} failed: {error}");
                 }
@@ -824,10 +902,7 @@ fn sandboxed_resume(params: &Value) -> Value {
 }
 
 fn timed_out() -> anyhow::Error {
-    anyhow!(
-        "browser rendering timed out after {}s",
-        RENDER_TIMEOUT.as_secs()
-    )
+    anyhow!("browser rendering timed out")
 }
 
 /// Runs an SSRF `check` on `url` off the async workers (it may resolve DNS).
@@ -931,6 +1006,7 @@ mod tests {
             wait_ms: 0,
             policy: nab::ssrf::SsrfPolicy::deny_all(),
             page_load_timeout: TEST_LOAD_TIMEOUT,
+            render_timeout: TEST_RENDER_TIMEOUT,
         })
         .await
         .unwrap();
@@ -970,6 +1046,9 @@ mod tests {
 
     /// Page-load deadline for test renders.
     const TEST_LOAD_TIMEOUT: Duration = Duration::from_millis(200);
+
+    /// Render deadline for test renders that do not set their own.
+    const TEST_RENDER_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// Longer than the page-load deadline the render runs under.
     const LOAD_DEADLINE_STALL: Duration = Duration::from_secs(1);
@@ -1149,6 +1228,7 @@ mod tests {
     /// Renders `url` against a scripted peer; returns the outcome (error text
     /// on failure) and every command the client sent.
     async fn guarded_render(url: &str, script: Peer) -> (Result<(), String>, Vec<Value>) {
+        let render_timeout = script.render_timeout.unwrap_or(TEST_RENDER_TIMEOUT);
         let (cdp_url, log) = spawn_scripted_cdp(script).await;
         let outcome = render_with_browser(BrowserRenderOptions {
             url: url.to_string(),
@@ -1158,6 +1238,7 @@ mod tests {
             // Never the caller's environment: a test opt-out must not leak in.
             policy: nab::ssrf::SsrfPolicy::deny_all(),
             page_load_timeout: TEST_LOAD_TIMEOUT,
+            render_timeout,
         })
         .await
         .map(|_| ())
@@ -1447,13 +1528,16 @@ mod tests {
         }
     }
 
-    /// Longer than the render deadline: the create reply arrives only once
-    /// the render has timed out.
-    const CREATE_REPLY_DELAY: Duration = Duration::from_secs(92);
+    /// Longer than the short render deadline the tests below set: the create
+    /// reply arrives only once the render has timed out.
+    const CREATE_REPLY_DELAY: Duration = Duration::from_millis(600);
 
-    /// Longer than the render deadline: the request check is still blocked
-    /// when it passes.
-    const REQUEST_CHECK_STALL: Duration = Duration::from_secs(100);
+    /// Longer than the short render deadline the tests below set: the request
+    /// check is still blocked when it passes.
+    const REQUEST_CHECK_STALL: Duration = Duration::from_secs(1);
+
+    /// A render deadline shorter than the delays above.
+    const SHORT_RENDER_TIMEOUT: Duration = Duration::from_millis(300);
 
     #[tokio::test]
     async fn render_guard_red_settlement_during_dom_read_still_checked() {
@@ -1475,6 +1559,7 @@ mod tests {
     async fn render_guard_red_target_created_after_deadline_still_closed() {
         let script = Peer {
             create_delay: Some(CREATE_REPLY_DELAY),
+            render_timeout: Some(SHORT_RENDER_TIMEOUT),
             ..Peer::default()
         };
         let (outcome, sent) = guarded_render("http://1.1.1.1/page", script).await;
@@ -1534,7 +1619,7 @@ mod tests {
         let image = paused_request("img-1", "http://1.1.1.1/a.png", "Image", None, None);
         let script = Peer {
             stall: Some(REQUEST_CHECK_STALL),
-            render_timeout: Some(Duration::from_millis(300)),
+            render_timeout: Some(SHORT_RENDER_TIMEOUT),
             ..peer(vec![image])
         };
         let (_, sent) = runtime.block_on(guarded_render("http://1.1.1.1/page", script));

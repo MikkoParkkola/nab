@@ -454,6 +454,9 @@ enum PageUse {
 #[derive(Clone)]
 struct SsrfFetchGuard {
     blocked: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// The first settlement command Chrome rejected; it fails the render as
+    /// on the raw-CDP path, since the request's fate is then unknown.
+    rejected: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     policy: crate::ssrf::SsrfPolicy,
 }
 
@@ -485,6 +488,7 @@ impl SsrfFetchGuard {
 
         let guard = Self {
             blocked: std::sync::Arc::default(),
+            rejected: std::sync::Arc::default(),
             policy: crate::ssrf::SsrfPolicy::from_env(),
         };
         let mut events = page
@@ -511,20 +515,23 @@ impl SsrfFetchGuard {
         let page = page.clone();
         let task_guard = guard.clone();
         tokio::spawn(async move {
-            use crate::ssrf::{PausedFrame, PausedStep};
+            use crate::ssrf::{PausedFrame, PausedStage, PausedStep};
             while let Some(event) = events.next().await {
                 let frame = match main_frame.as_ref() {
                     None => PausedFrame::Login,
                     Some(main) if *main == event.frame_id => PausedFrame::RenderTop,
                     Some(_) => PausedFrame::RenderChild,
                 };
-                let status = event
-                    .response_status_code
-                    .map(|code| u16::try_from(code).unwrap_or_default());
-                let location = paused_location(&event);
+                let stage = match event.response_status_code {
+                    _ if event.response_error_reason.is_some() => PausedStage::ResponseError,
+                    Some(code) => PausedStage::Response {
+                        status: u16::try_from(code).unwrap_or_default(),
+                        location: paused_location(&event),
+                    },
+                    None => PausedStage::Request,
+                };
                 let document = event.resource_type == ResourceType::Document;
-                let step =
-                    crate::ssrf::paused_step(&event.request.url, document, frame, status, location);
+                let step = crate::ssrf::paused_step(&event.request.url, document, frame, stage);
                 let request_id = event.request_id.clone();
                 let (url, stage) = match step {
                     PausedStep::Refuse => {
@@ -536,17 +543,18 @@ impl SsrfFetchGuard {
                         );
                         let reason = ErrorReason::BlockedByClient;
                         let refuse = FailRequestParams::new(request_id, reason);
-                        if let Err(err) = page.execute(refuse).await {
-                            debug!("ssrf fetch guard could not fail a subframe: {err}");
-                        }
+                        let settled = page.execute(refuse).await.err();
+                        task_guard.note_rejection(settled);
                         continue;
                     }
                     PausedStep::Resume => {
-                        resume_response(&page, &event, ResumeAs::Unchanged).await;
+                        let settled = resume_response(&page, &event, ResumeAs::Unchanged).await;
+                        task_guard.note_rejection(settled);
                         continue;
                     }
                     PausedStep::ResumeSandboxed => {
-                        resume_response(&page, &event, ResumeAs::Sandboxed).await;
+                        let settled = resume_response(&page, &event, ResumeAs::Sandboxed).await;
+                        task_guard.note_rejection(settled);
                         continue;
                     }
                     PausedStep::CheckRequest(url) => (url, RequestStage::Request),
@@ -580,12 +588,21 @@ impl SsrfFetchGuard {
                         .await
                         .err()
                 };
-                if let Some(err) = settled {
-                    debug!("ssrf fetch guard could not settle a paused request: {err}");
-                }
+                task_guard.note_rejection(settled);
             }
         });
         Ok(guard)
+    }
+
+    /// Keeps the first settlement error for [`Self::ensure_clean`].
+    fn note_rejection(&self, settled: Option<impl std::fmt::Display>) {
+        let Some(error) = settled else {
+            return;
+        };
+        debug!("ssrf fetch guard could not settle a paused request: {error}");
+        if let Ok(mut slot) = self.rejected.lock() {
+            slot.get_or_insert_with(|| error.to_string());
+        }
     }
 
     /// Check a caller-supplied target before navigating to it. Only HTTP(S)
@@ -599,12 +616,17 @@ impl SsrfFetchGuard {
         Ok(())
     }
 
-    /// Fail if a document navigation was refused, with the HTTP path's SSRF error.
+    /// Fail if a document navigation was refused, with the HTTP path's SSRF
+    /// error, or if Chrome rejected a settlement.
     fn ensure_clean(&self) -> Result<()> {
         let blocked = self.blocked.lock().ok().and_then(|slot| slot.clone());
         if let Some(url) = blocked {
             self.check(&url)?;
             anyhow::bail!("browser navigation refused for {url}");
+        }
+        let rejected = self.rejected.lock().ok().and_then(|slot| slot.clone());
+        if let Some(error) = rejected {
+            anyhow::bail!("browser rejected a request settlement: {error}");
         }
         Ok(())
     }
@@ -637,88 +659,45 @@ enum ResumeAs {
     Sandboxed,
 }
 
-/// Resume a paused response that needs no SSRF check. The top document of
-/// a render page gets a CSP `sandbox` without `allow-popups`, so its links,
-/// forms and scripts cannot open a window (a separate target the guard cannot
-/// see), even when the connected Chrome allows popups.
+/// Resume a paused response that needs no SSRF check; returns the settlement
+/// error, if any. The top document of a render page keeps its status and
+/// gets a CSP `sandbox` without `allow-popups` added to its headers, so its
+/// links, forms and scripts cannot open a window (a separate target the
+/// guard cannot see), even when the connected Chrome allows popups.
 #[cfg(feature = "browser")]
 async fn resume_response(
     page: &chromiumoxide::Page,
     event: &chromiumoxide::cdp::browser_protocol::fetch::EventRequestPaused,
     resume_as: ResumeAs,
-) {
-    use chromiumoxide::cdp::browser_protocol::fetch::{ContinueResponseParams, FailRequestParams};
-    use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
-    let settled = match resume_as {
-        ResumeAs::Sandboxed => match fulfill_sandboxed(page, event).await {
-            Ok(()) => None,
-            // Fail closed: an unsandboxed top document could open popups.
-            Err(err) => {
-                debug!("could not sandbox the render page, refusing it: {err:#}");
-                page.execute(FailRequestParams::new(
-                    event.request_id.clone(),
-                    ErrorReason::BlockedByClient,
-                ))
-                .await
-                .err()
-            }
-        },
-        ResumeAs::Unchanged => page
-            .execute(ContinueResponseParams::new(event.request_id.clone()))
-            .await
-            .err(),
-    };
-    if let Some(err) = settled {
-        debug!("ssrf fetch guard could not continue a response: {err}");
-    }
-}
-
-/// Fulfil a paused top-document response with its own body and headers plus
-/// a CSP `sandbox` that omits `allow-popups`.
-#[cfg(feature = "browser")]
-async fn fulfill_sandboxed(
-    page: &chromiumoxide::Page,
-    event: &chromiumoxide::cdp::browser_protocol::fetch::EventRequestPaused,
-) -> Result<()> {
-    use base64::Engine;
+) -> Option<String> {
     use chromiumoxide::cdp::browser_protocol::fetch::{
-        FulfillRequestParams, GetResponseBodyParams, HeaderEntry,
+        ContinueResponseParams, FailRequestParams, HeaderEntry,
     };
-    let body = page
-        .execute(GetResponseBodyParams::new(event.request_id.clone()))
-        .await
-        .context("failed to read the paused response body")?
-        .result;
-    let body = if body.base64_encoded {
-        body.body
-    } else {
-        base64::engine::general_purpose::STANDARD.encode(body.body.as_bytes())
-    };
-    // The body comes back decoded, so length and encoding headers no longer apply.
-    let mut headers: Vec<HeaderEntry> = event
-        .response_headers
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|h| {
-            !h.name.eq_ignore_ascii_case("content-length")
-                && !h.name.eq_ignore_ascii_case("content-encoding")
-        })
-        .collect();
-    headers.push(HeaderEntry {
-        name: "Content-Security-Policy".to_string(),
-        value: crate::ssrf::RENDER_CSP_SANDBOX.to_string(),
-    });
-    let mut params = FulfillRequestParams::new(
-        event.request_id.clone(),
-        event.response_status_code.unwrap_or(200),
-    );
-    params.response_headers = Some(headers);
-    params.body = Some(body.into());
-    page.execute(params)
-        .await
-        .context("failed to fulfil the sandboxed response")?;
-    Ok(())
+    use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
+    let mut params = ContinueResponseParams::new(event.request_id.clone());
+    if matches!(resume_as, ResumeAs::Sandboxed) {
+        // The protocol takes headers only together with the status code.
+        let mut headers = event.response_headers.clone().unwrap_or_default();
+        headers.push(HeaderEntry {
+            name: "Content-Security-Policy".to_string(),
+            value: crate::ssrf::RENDER_CSP_SANDBOX.to_string(),
+        });
+        params.response_code = event.response_status_code;
+        params.response_phrase = event
+            .response_status_text
+            .clone()
+            .filter(|text| !text.is_empty());
+        params.response_headers = Some(headers);
+    }
+    let error = page.execute(params).await.err()?.to_string();
+    if matches!(resume_as, ResumeAs::Sandboxed) {
+        // Fail closed: an unsandboxed top document could open popups.
+        let refuse = FailRequestParams::new(event.request_id.clone(), ErrorReason::BlockedByClient);
+        if let Err(err) = page.execute(refuse).await {
+            debug!("could not refuse the unsandboxed render page: {err}");
+        }
+    }
+    Some(error)
 }
 
 /// The `Location` header of a paused response, if any.
@@ -740,7 +719,7 @@ fn paused_location(
 #[cfg(feature = "browser")]
 async fn block_window_open(page: &chromiumoxide::Page) -> Result<()> {
     use chromiumoxide::cdp::browser_protocol::page::AddScriptToEvaluateOnNewDocumentParams;
-    let script = AddScriptToEvaluateOnNewDocumentParams::new("window.open = () => null;");
+    let script = AddScriptToEvaluateOnNewDocumentParams::new(crate::ssrf::RENDER_BLOCK_POPUPS);
     page.execute(script)
         .await
         .context("failed to disable window.open on the render page")?;

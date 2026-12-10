@@ -759,6 +759,11 @@ pub fn validate_redirect_target_with_policy(
 pub const RENDER_CSP_SANDBOX: &str = "sandbox allow-scripts allow-same-origin allow-forms; \
      frame-src 'none'; worker-src 'none'; connect-src http: https:";
 
+/// Script installed on every new render document so page code cannot open a
+/// window before the CSP sandbox applies. Both browser paths use it.
+#[doc(hidden)]
+pub const RENDER_BLOCK_POPUPS: &str = "window.open = () => null;";
+
 /// Validates one request a browser is about to make (navigation, redirect hop
 /// or sub-resource).
 ///
@@ -897,24 +902,42 @@ pub enum PausedStep {
     ResumeSandboxed,
 }
 
-/// Decides how to settle a paused request. `status` is `None` at the request
-/// stage; `location` is the response's `Location` header, if any.
+/// Where in its life a request was paused.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PausedStage<'a> {
+    /// Before the request is sent.
+    Request,
+    /// A response arrived; `location` is its `Location` header, if any.
+    Response {
+        /// HTTP status code.
+        status: u16,
+        /// `Location` header value.
+        location: Option<&'a str>,
+    },
+    /// The request failed (`responseErrorReason`), so there is no response.
+    ResponseError,
+}
+
+/// Decides how to settle a paused request.
 #[doc(hidden)]
 #[must_use]
 pub fn paused_step(
     request_url: &str,
     is_document: bool,
     frame: PausedFrame,
-    status: Option<u16>,
-    location: Option<&str>,
+    stage: PausedStage<'_>,
 ) -> PausedStep {
-    let Some(code) = status else {
-        if is_document && frame == PausedFrame::RenderChild {
+    let (status, location) = match stage {
+        PausedStage::Request if is_document && frame == PausedFrame::RenderChild => {
             return PausedStep::Refuse;
         }
-        return PausedStep::CheckRequest(request_url.to_string());
+        PausedStage::Request => return PausedStep::CheckRequest(request_url.to_string()),
+        // Nothing reached the browser; let Chrome report the failure.
+        PausedStage::ResponseError => return PausedStep::Resume,
+        PausedStage::Response { status, location } => (status, location),
     };
-    match redirect_location(request_url, code, location) {
+    match redirect_location(request_url, status, location) {
         Some(target) => PausedStep::CheckRedirect(target),
         None if is_document && frame == PausedFrame::RenderTop => PausedStep::ResumeSandboxed,
         None => PausedStep::Resume,
@@ -993,34 +1016,28 @@ mod browser_request_tests {
     fn paused_step_covers_each_stage_and_frame() {
         use PausedFrame::{Login, RenderChild, RenderTop};
         let page = "https://1.1.1.1/a";
-        assert_eq!(
-            paused_step(page, true, RenderChild, None, None),
-            PausedStep::Refuse
-        );
-        assert_eq!(
-            paused_step(page, true, Login, None, None),
-            PausedStep::CheckRequest(page.to_string())
-        );
-        assert_eq!(
-            paused_step(page, false, RenderChild, None, None),
-            PausedStep::CheckRequest(page.to_string())
-        );
-        assert_eq!(
-            paused_step(page, true, RenderTop, Some(302), Some("/b")),
-            PausedStep::CheckRedirect("https://1.1.1.1/b".to_string())
-        );
-        assert_eq!(
-            paused_step(page, true, RenderTop, Some(200), None),
-            PausedStep::ResumeSandboxed
-        );
-        assert_eq!(
-            paused_step(page, true, Login, Some(200), None),
-            PausedStep::Resume
-        );
-        assert_eq!(
-            paused_step(page, false, RenderTop, Some(200), None),
-            PausedStep::Resume
-        );
+        let ok = PausedStage::Response {
+            status: 200,
+            location: None,
+        };
+        let moved = PausedStage::Response {
+            status: 302,
+            location: Some("/b"),
+        };
+        let step = |document, frame, stage| paused_step(page, document, frame, stage);
+        let request = PausedStage::Request;
+        assert_eq!(step(true, RenderChild, request), PausedStep::Refuse);
+        let check = PausedStep::CheckRequest(page.to_string());
+        assert_eq!(step(true, Login, request), check);
+        assert_eq!(step(false, RenderChild, request), check);
+        let redirect = PausedStep::CheckRedirect("https://1.1.1.1/b".to_string());
+        assert_eq!(step(true, RenderTop, moved), redirect);
+        assert_eq!(step(true, RenderTop, ok), PausedStep::ResumeSandboxed);
+        assert_eq!(step(true, Login, ok), PausedStep::Resume);
+        assert_eq!(step(false, RenderTop, ok), PausedStep::Resume);
+        let failed = PausedStage::ResponseError;
+        assert_eq!(step(true, RenderTop, failed), PausedStep::Resume);
+        assert_eq!(step(true, RenderChild, failed), PausedStep::Resume);
     }
 
     #[test]
