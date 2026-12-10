@@ -140,12 +140,14 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
     let mut context_id = None;
     let rendered = render_target(&mut client, &options, &proxy, &mut context_id).await;
     // Every relay ends before the context is disposed, so nothing the page
-    // started is still moving while it goes away.
-    proxy.shutdown().await;
+    // started is still moving while it goes away. Running out of budget up
+    // to this point fails the render, even after its last check passed.
+    let stopped = proxy.shutdown().await;
     if let Err(close) = client.close(context_id.as_deref()).await {
         tracing::warn!("browser render cleanup failed: {close:#}");
     }
     let dom = rendered?;
+    stopped?;
 
     if dom.html.trim().is_empty() {
         bail!("browser rendered an empty DOM");
@@ -230,14 +232,6 @@ async fn drive_render(
     let session = Some(session_id);
     client.command("Page.enable", json!({}), session).await?;
     client.command("Runtime.enable", json!({}), session).await?;
-    // Every target this page opens (a popup, a frame or a worker in its own
-    // process) is attached paused: a popup is closed before it runs, anything
-    // else resumes under the page's other guards. Scoped to this page's
-    // session, so nothing else in the user's browser is touched.
-    let children = json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true });
-    client
-        .command("Target.setAutoAttach", children, session)
-        .await?;
     // Fetch never pauses WebSocket traffic, so block it outright; a service
     // worker would serve requests from a cache the guard never sees.
     let block = |scheme: &str| json!({ "urlPattern": format!("{scheme}://*:*/*"), "block": true });
@@ -276,6 +270,15 @@ async fn drive_render(
         session_id: session_id.to_string(),
         main_frame,
     });
+    // Every target this page opens (a popup, a frame or a worker in its own
+    // process) is attached paused: a popup is closed before it runs, anything
+    // else resumes under the page's other guards. Scoped to this page's
+    // session, so nothing else in the user's browser is touched; turned on
+    // only now that the guard knows that session.
+    let children = json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true });
+    client
+        .command("Target.setAutoAttach", children, session)
+        .await?;
     // Documents only, at both stages: a frame's document is refused before
     // its request is sent; the main frame's request goes on, and its
     // response is noted. Every SSRF decision is the proxy's.
@@ -314,10 +317,10 @@ async fn drive_render(
     // fragment and history changes keep it) must have passed the document
     // hook, or its frames were never refused. Its DOM is read under that
     // same document only.
-    let Some((loader, shown)) = client.committed.clone() else {
+    let Some((loader, _)) = client.committed.clone() else {
         bail!("the render page never committed a document");
     };
-    if let Some(why) = nab::render_proxy::unhooked_page(&client.hooked_urls, &shown) {
+    if let Some(why) = nab::render_proxy::unhooked_page(&client.hooked_loaders, &loader) {
         bail!("{why}");
     }
 
@@ -652,8 +655,9 @@ struct CdpClient {
     /// Settlement commands sent without waiting, by id, until their replies
     /// arrive; a rejected one fails the render.
     settlements: HashMap<u64, String>,
-    /// Main-frame document URLs the document hook let through.
-    hooked_urls: Vec<String>,
+    /// Network ids of the main-frame documents the document hook let
+    /// through; Chrome uses a navigation's loader id as its network id.
+    hooked_loaders: Vec<String>,
     /// The main frame's last committed document: `(loaderId, url)` from
     /// `Page.frameNavigated`, its URL without the fragment. Fragment
     /// changes and `history` edits keep it; a new document replaces it.
@@ -680,7 +684,7 @@ impl CdpClient {
             buffered_events: Vec::new(),
             guard: None,
             settlements: HashMap::new(),
-            hooked_urls: Vec::new(),
+            hooked_loaders: Vec::new(),
             committed: None,
             main_frame_urls: Vec::new(),
             deadline,
@@ -742,10 +746,12 @@ impl CdpClient {
             return Ok(true);
         }
         // The main frame's document passes untouched; one that loaded is
-        // noted for the fail-closed check before the DOM is returned.
-        if params.get("responseErrorReason").is_none() {
-            let url = params["request"]["url"].as_str().unwrap_or_default();
-            self.hooked_urls.push(url.to_string());
+        // noted, by its network id (a navigation's loader id), for the
+        // fail-closed check before the DOM is returned.
+        if params.get("responseErrorReason").is_none()
+            && let Some(network) = params["networkId"].as_str()
+        {
+            self.hooked_loaders.push(network.to_string());
         }
         self.send_only(
             "Fetch.continueResponse",
@@ -757,10 +763,18 @@ impl CdpClient {
     }
 
     /// Handles a target the page opened, attached paused: a popup (`page`)
-    /// is closed before it runs anything; a frame or worker resumes.
+    /// is closed before it runs anything; a frame or worker resumes. Only a
+    /// child of the render page's own session counts: the browser-level
+    /// attach of the render tab itself has no such session and is left alone.
     /// `Ok(false)` for any other frame.
     async fn gate_attached(&mut self, frame: &Value) -> Result<bool> {
         if frame["method"] != "Target.attachedToTarget" {
+            return Ok(false);
+        }
+        let Some(guard) = &self.guard else {
+            return Ok(false);
+        };
+        if frame["sessionId"] != guard.session_id.as_str() {
             return Ok(false);
         }
         let params = &frame["params"];
@@ -1183,6 +1197,9 @@ mod tests {
         OtherFrame,
         /// Never paused (a hook that did not fire).
         Missing,
+        /// Paused in the main frame at the same URL, but for an earlier
+        /// document (another network id) than the one that commits.
+        EarlierDocument,
     }
 
     /// The URL the mock DOM read reports (`cdp_mock_result`).
@@ -1329,15 +1346,18 @@ mod tests {
         let proxied = ProxyLog::default();
         let proxied_by_peer = proxied.clone();
         let mut after_navigate = script.after_navigate.clone();
-        // Like Chrome, the shown document's response pauses at the hook.
-        let shown = |frame: &str| {
+        // Like Chrome, the shown document's response pauses at the hook,
+        // carrying its navigation's loader id as its network id.
+        let shown = |frame: &str, network: &str| {
             let mut pause = paused_request("doc-shown", RENDERED_URL, "Document", Some(200), None);
             pause["params"]["frameId"] = json!(frame);
+            pause["params"]["networkId"] = json!(network);
             pause
         };
         match script.top_document {
-            TopDocument::Paused => after_navigate.push(shown("frame-main")),
-            TopDocument::OtherFrame => after_navigate.push(shown("frame-child")),
+            TopDocument::Paused => after_navigate.push(shown("frame-main", "loader-1")),
+            TopDocument::OtherFrame => after_navigate.push(shown("frame-child", "loader-1")),
+            TopDocument::EarlierDocument => after_navigate.push(shown("frame-main", "loader-0")),
             TopDocument::Missing => {}
         }
         // Then Chrome commits the main frame's document (URL without the
@@ -2330,6 +2350,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_render_tab_own_attach_is_not_closed() {
+        // Attaching to the render tab makes Chrome report the tab itself at
+        // browser level, with no session: that is not a popup of the page.
+        let own = json!({
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "session-1",
+                "targetInfo": { "targetId": "target-1", "type": "page" },
+                "waitingForDebugger": false,
+            },
+        });
+        let script = Peer {
+            after_navigate: vec![own],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+        let closed = index_where(&r.sent, "Target.closeTarget", |p| {
+            p["targetId"] == "target-1"
+        });
+        assert_eq!(closed, None, "the render tab was closed as a popup");
+        let disposed = index_where(&r.sent, "Target.disposeBrowserContext", |_| true);
+        assert!(disposed.is_some(), "the render did not reach its cleanup");
+    }
+
+    #[tokio::test]
     async fn proxy_downloads_denied_in_the_render_context_before_navigation() {
         let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
         assert_eq!(r.outcome, Ok(()));
@@ -2348,6 +2394,7 @@ mod tests {
         for (case, top_document) in [
             ("never paused", TopDocument::Missing),
             ("paused for another frame", TopDocument::OtherFrame),
+            ("an earlier document at the same URL", TopDocument::EarlierDocument),
         ] {
             let script = Peer {
                 top_document,

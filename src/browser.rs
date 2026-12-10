@@ -34,6 +34,11 @@ const RENDER_TIMEOUT: Duration = Duration::from_secs(90);
 #[cfg(feature = "browser")]
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Most contexts left by cancelled renders that one render disposes of
+/// before its own work, so a long backlog cannot eat its time.
+#[cfg(feature = "browser")]
+const DISPOSALS_PER_RENDER: usize = 4;
+
 /// How long the browser has to show its traffic reaches the render proxy.
 #[cfg(feature = "browser")]
 const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -341,8 +346,9 @@ impl BrowserLogin {
     }
 
     /// Renders `url` in a fresh browser context whose every request goes
-    /// through a per-render [`RenderProxy`], then converts the DOM. The
-    /// context is disposed of on every exit, after the proxy has stopped.
+    /// through a per-render [`RenderProxy`], then converts the DOM. One
+    /// deadline from entry bounds everything up to the DOM read; the context
+    /// is disposed of on every exit, after the proxy has stopped.
     async fn render_proxied(
         &self,
         url: &str,
@@ -352,27 +358,18 @@ impl BrowserLogin {
         use chromiumoxide::cdp::browser_protocol::target::{
             CreateBrowserContextParams, DisposeBrowserContextParams,
         };
-        let policy = crate::ssrf::SsrfPolicy::from_env();
-        // Contexts a cancelled render left behind go first.
-        let leftover: Vec<_> = self
-            .pending_disposals
-            .lock()
-            .map(|mut list| std::mem::take(&mut *list))
-            .unwrap_or_default();
-        for stale in leftover {
-            let dispose = self
-                .browser
-                .execute(DisposeBrowserContextParams::new(stale));
-            if !matches!(
-                tokio::time::timeout(CLEANUP_TIMEOUT, dispose).await,
-                Ok(Ok(_))
-            ) {
-                warn!("could not dispose of a cancelled render's context");
-            }
-        }
+        let deadline = tokio::time::Instant::now() + RENDER_TIMEOUT;
+        let timed_out = |_| anyhow::anyhow!("browser rendering timed out");
+        // Contexts cancelled renders left behind go first.
+        tokio::time::timeout_at(deadline, self.dispose_pending())
+            .await
+            .map_err(timed_out)?;
         // The proxy checks the target first, under the shared lookup cap and
         // bound, before any browser state is created.
-        let proxy = RenderProxy::start(policy, url).await?;
+        let policy = crate::ssrf::SsrfPolicy::from_env();
+        let proxy = tokio::time::timeout_at(deadline, RenderProxy::start(policy, url))
+            .await
+            .map_err(timed_out)??;
         // `<-loopback>` drops Chrome's implicit loopback bypass, so loopback
         // requests go through the proxy too (it is not a typo for a bypass).
         let create = CreateBrowserContextParams {
@@ -381,10 +378,9 @@ impl BrowserLogin {
             dispose_on_detach: Some(true),
             ..Default::default()
         };
-        let context = self
-            .browser
-            .execute(create)
+        let context = tokio::time::timeout_at(deadline, self.browser.execute(create))
             .await
+            .map_err(timed_out)?
             .context("failed to create the render browser context")?
             .result
             .browser_context_id;
@@ -396,10 +392,10 @@ impl BrowserLogin {
             pending: std::sync::Arc::clone(&self.pending_disposals),
         };
         let render = self.render_in_context(url, cookies, settle, &proxy, &context, &guard.page);
-        let rendered = tokio::time::timeout(RENDER_TIMEOUT, render)
+        let rendered = tokio::time::timeout_at(deadline, render)
             .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("browser rendering timed out")));
-        proxy.shutdown().await;
+            .unwrap_or_else(|elapsed| Err(timed_out(elapsed)));
+        let stopped = proxy.shutdown().await;
         let dispose = self
             .browser
             .execute(DisposeBrowserContextParams::new(context));
@@ -409,7 +405,41 @@ impl BrowserLogin {
             Err(_) => warn!("render context disposal timed out"),
         }
         guard.disarm();
-        Self::dom_to_markdown(&rendered?, url)
+        let html = rendered?;
+        // Running out of budget after the last check still fails the render.
+        stopped?;
+        Self::dom_to_markdown(&html, url)
+    }
+
+    /// Disposes of up to [`DISPOSALS_PER_RENDER`] contexts cancelled renders
+    /// left behind. An id leaves the queue only once Chrome confirms the
+    /// disposal, so a cleanup that is itself cancelled loses nothing; one
+    /// that fails moves to the back and is tried again by a later render.
+    async fn dispose_pending(&self) {
+        use chromiumoxide::cdp::browser_protocol::target::DisposeBrowserContextParams;
+        let batch: Vec<_> = self
+            .pending_disposals
+            .lock()
+            .map(|queue| queue.iter().take(DISPOSALS_PER_RENDER).cloned().collect())
+            .unwrap_or_default();
+        for stale in batch {
+            let dispose = self
+                .browser
+                .execute(DisposeBrowserContextParams::new(stale.clone()));
+            let disposed = matches!(
+                tokio::time::timeout(CLEANUP_TIMEOUT, dispose).await,
+                Ok(Ok(_))
+            );
+            if !disposed {
+                warn!("could not dispose of a cancelled render's context; kept for a later render");
+            }
+            if let Ok(mut queue) = self.pending_disposals.lock() {
+                queue.retain(|id| *id != stale);
+                if !disposed {
+                    queue.push(stale);
+                }
+            }
+        }
     }
 
     /// The render inside the proxied `context`: open the page, prove its
@@ -484,17 +514,15 @@ impl BrowserLogin {
         // Fail closed: the document now shown (the main frame's last commit;
         // fragment and history changes keep it) must have passed the hook,
         // and its DOM is read under that same document only.
-        let (loader, shown) = hook
+        let (loader, _) = hook
             .committed()
             .context("the render page never committed a document")?;
-        hook.ensure_clean(&shown)?;
+        hook.ensure_clean(&loader)?;
         let html = page
             .content()
             .await
             .context("failed to read rendered DOM from the browser")?;
-        if hook.committed().map(|(id, _)| id) != Some(loader) {
-            anyhow::bail!("the render page changed documents while its DOM was read");
-        }
+        hook.accept_read(&loader)?;
         // A denial or the budget running out during the read counts too.
         refuse_denied_page(url, &hook, proxy)?;
         Ok(html)
@@ -857,9 +885,10 @@ async fn close_popups_of(
 struct DocumentHook {
     /// The first settlement Chrome rejected; the render fails on it.
     rejected: std::sync::Arc<std::sync::Mutex<Option<String>>>,
-    /// Every paused document as `(url, passed)`, in order: `passed` for a
-    /// main-frame document that loaded. The render fails closed unless the
-    /// shown document is among them.
+    /// Every paused main-frame document response as `(networkId, passed)`,
+    /// in order: `passed` when it loaded. A navigation's network request id
+    /// is its loader id, so the render fails closed unless the committed
+    /// document's loader passed here; a matching URL is not enough.
     seen: std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>,
     /// Main-frame document URLs requested so far, committed or not.
     requested: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -945,8 +974,11 @@ impl DocumentHook {
                     page.execute(go).await.err().map(|e| e.to_string())
                 } else {
                     let loaded = event.response_error_reason.is_none();
+                    // No network id means no identity: it can never pass.
+                    let network = event.network_id.as_ref().map(|id| id.inner().clone());
+                    let passed = loaded && network.is_some();
                     if let Ok(mut log) = record.lock() {
-                        log.push((event.request.url.clone(), loaded));
+                        log.push((network.unwrap_or_default(), passed));
                     }
                     resume_response(&page, &event).await
                 };
@@ -978,9 +1010,10 @@ impl DocumentHook {
             .unwrap_or_default()
     }
 
-    /// Fails if Chrome rejected a settlement, or if the shown document never
-    /// passed this hook (it did not fire, so frames were not refused).
-    fn ensure_clean(&self, shown: &str) -> Result<()> {
+    /// Fails if Chrome rejected a settlement, or if the document committed
+    /// under `loader` never passed this hook (it did not fire, so frames
+    /// were not refused).
+    fn ensure_clean(&self, loader: &str) -> Result<()> {
         let rejected = self.rejected.lock().ok().and_then(|slot| slot.clone());
         if let Some(error) = rejected {
             anyhow::bail!("browser rejected a document settlement: {error}");
@@ -989,12 +1022,22 @@ impl DocumentHook {
         let passed: Vec<String> = seen
             .iter()
             .filter(|(_, passed)| *passed)
-            .map(|(url, _)| url.clone())
+            .map(|(id, _)| id.clone())
             .collect();
-        if let Some(why) = crate::render_proxy::unhooked_page(&passed, shown) {
+        if let Some(why) = crate::render_proxy::unhooked_page(&passed, loader) {
             anyhow::bail!("{why}; paused documents: {seen:?}");
         }
         Ok(())
+    }
+
+    /// Accepts a DOM read under `loader` only if that document is still the
+    /// committed one and nothing was rejected meanwhile: a settlement Chrome
+    /// refused during the read fails the render like one refused before it.
+    fn accept_read(&self, loader: &str) -> Result<()> {
+        if self.committed().map(|(id, _)| id).as_deref() != Some(loader) {
+            anyhow::bail!("the render page changed documents while its DOM was read");
+        }
+        self.ensure_clean(loader)
     }
 }
 
@@ -1254,6 +1297,45 @@ fn launch_default_browser(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document hook whose main frame committed `loader`, with `passed`
+    /// as the documents it resumed after they loaded.
+    #[cfg(feature = "browser")]
+    fn hook_after(loader: &str, passed: &[&str]) -> DocumentHook {
+        let hook = DocumentHook {
+            rejected: std::sync::Arc::default(),
+            seen: std::sync::Arc::default(),
+            requested: std::sync::Arc::default(),
+            committed: std::sync::Arc::default(),
+        };
+        *hook.committed.lock().unwrap() = Some((loader.to_string(), "https://a.test/".to_string()));
+        *hook.seen.lock().unwrap() = passed.iter().map(|id| ((*id).to_string(), true)).collect();
+        hook
+    }
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn dom_read_accepted_only_for_the_committed_unrejected_document() {
+        // The control: the committed document passed and nothing was refused.
+        assert!(hook_after("loader-1", &["loader-1"]).accept_read("loader-1").is_ok());
+        // A settlement Chrome refused while the DOM was being read.
+        let hook = hook_after("loader-1", &["loader-1"]);
+        *hook.rejected.lock().unwrap() = Some("No resource with given id".to_string());
+        let error = hook.accept_read("loader-1").unwrap_err().to_string();
+        assert!(error.contains("rejected a document settlement"), "{error}");
+        // Another document committed during the read.
+        let error = hook_after("loader-2", &["loader-1", "loader-2"])
+            .accept_read("loader-1")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("changed documents"), "{error}");
+        // Only an earlier document at the same URL passed the hook.
+        let error = hook_after("loader-1", &["loader-0"])
+            .accept_read("loader-1")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("did not pass the document hook"), "{error}");
+    }
 
     #[test]
     fn scope_domain_collapses_subdomain_to_dot_parent() {

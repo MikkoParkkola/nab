@@ -177,20 +177,11 @@ impl RenderProxy {
         let url = url::Url::parse(target).map_err(|e| {
             NabError::SsrfBlocked(format!("unparseable render target {target}: {e}"))
         })?;
-        let too_slow = || NabError::SsrfBlocked(format!("checking {target} took too long"));
-        let permit = tokio::time::timeout(LOOKUP_TIMEOUT, self.shared.lookups.acquire())
-            .await
-            .map_err(|_| too_slow())?
-            .map_err(|_| too_slow())?;
         let policy = self.shared.policy.clone();
-        let check = tokio::task::spawn_blocking(move || {
-            let _slot = permit;
-            crate::ssrf::validate_render_target(&url, &policy)
-        });
-        tokio::time::timeout(LOOKUP_TIMEOUT, check)
+        let check = move || crate::ssrf::validate_render_target(&url, &policy);
+        bounded_lookup(self.shared.lookups, check)
             .await
-            .map_err(|_| too_slow())?
-            .map_err(|_| too_slow())?
+            .ok_or_else(|| NabError::SsrfBlocked(format!("checking {target} took too long")))?
     }
 
     pub(crate) async fn start_with(policy: SsrfPolicy, seams: Seams) -> std::io::Result<Self> {
@@ -264,13 +255,17 @@ impl RenderProxy {
                 return url::Url::parse(denied).is_ok_and(|d| pages.contains(&d));
             }
             // A CONNECT denial records `host:port` only; it is an https page.
-            pages.iter().any(|page| {
-                page.scheme() == "https"
-                    && page.host_str().is_some_and(|host| {
-                        let port = page.port_or_known_default().unwrap_or(443);
-                        *denied == format!("{host}:{port}")
-                    })
-            })
+            // Both sides are compared parsed, so bracketing, case and a
+            // trailing dot cannot hide a match.
+            let Some(tunnel) = url::Url::parse(&format!("https://{denied}/"))
+                .ok()
+                .and_then(|u| authority(&u))
+            else {
+                return false;
+            };
+            pages
+                .iter()
+                .any(|page| page.scheme() == "https" && authority(page).as_ref() == Some(&tunnel))
         })?;
         Some(NabError::SsrfBlocked(format!(
             "the render proxy refused the page at {refused}"
@@ -278,10 +273,27 @@ impl RenderProxy {
     }
 
     /// Stops accepting, ends every relay, and waits until they are gone.
-    pub async fn shutdown(mut self) {
+    ///
+    /// # Errors
+    /// [`NabError::SsrfBlocked`] when the render ran out of its byte budget
+    /// at any point, up to and including this shutdown, so a render that
+    /// overspent after its last check still fails.
+    pub async fn shutdown(mut self) -> Result<(), NabError> {
         self.shared.halt();
         let _ = (&mut self.task).await;
+        if self.budget_exhausted() {
+            return Err(NabError::SsrfBlocked(
+                "the render used up its network byte budget".to_string(),
+            ));
+        }
+        Ok(())
     }
+}
+
+/// A URL's host (lowercase, without a trailing dot; IPv6 bracketed) and port.
+fn authority(url: &url::Url) -> Option<(String, u16)> {
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    Some((host, url.port_or_known_default()?))
 }
 
 impl Drop for RenderProxy {
@@ -636,25 +648,34 @@ where
     }
 }
 
-/// Checks `url` and returns the address to dial, or `None` when it is
-/// denied, the lookup does not finish in time, or the render has ended.
-async fn pinned(shared: &Arc<Shared>, url: url::Url) -> Option<SocketAddr> {
-    let permit = tokio::time::timeout(LOOKUP_TIMEOUT, shared.lookups.acquire())
+/// Runs a blocking `lookup` off the async workers under the lookup cap.
+/// Getting a slot and the lookup share one [`LOOKUP_TIMEOUT`]; `None` when
+/// that runs out. The slot is held until the lookup itself returns, even
+/// after its caller has stopped waiting.
+async fn bounded_lookup<T, F>(lookups: &'static Semaphore, lookup: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + LOOKUP_TIMEOUT;
+    let permit = tokio::time::timeout_at(deadline, lookups.acquire())
         .await
         .ok()?
         .ok()?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _slot = permit;
+        lookup()
+    });
+    tokio::time::timeout_at(deadline, task).await.ok()?.ok()
+}
+
+/// Checks `url` and returns the address to dial, or `None` when it is
+/// denied, the lookup does not finish in time, or the render has ended.
+async fn pinned(shared: &Arc<Shared>, url: url::Url) -> Option<SocketAddr> {
     let check = shared.check.clone();
     let policy = shared.policy.clone();
-    let lookup = tokio::task::spawn_blocking(move || {
-        // The slot is held until the lookup itself returns, even after its
-        // caller has stopped waiting.
-        let _slot = permit;
-        check(&url, &policy)
-    });
-    let addr = tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
-        .await
-        .ok()?
-        .ok()?
+    let addr = bounded_lookup(shared.lookups, move || check(&url, &policy))
+        .await?
         .ok()?;
     (!shared.halted()).then_some(addr)
 }
@@ -887,17 +908,19 @@ async fn answer_challenge(
 
 /// Why a render must fail because the page it shows never passed the
 /// render's document hook, the hook that refuses every subframe document:
-/// `hooked` are the top-document URLs the hook resumed, `shown` is the URL
-/// of the document the render read. `None` when that document passed it.
-/// Both render paths fail closed on `Some`, so a hook that never fired
-/// cannot pass silently.
+/// `hooked` are the network request ids of the main-frame documents the hook
+/// resumed, `loader` is the loader id of the document the render read.
+/// Chrome gives a navigation the same id in both roles, so this is identity,
+/// not a URL match: an earlier response at the same URL does not count.
+/// `None` when that document passed. Both render paths fail closed on
+/// `Some`, so a hook that never fired cannot pass silently.
 #[must_use]
-pub fn unhooked_page(hooked: &[String], shown: &str) -> Option<String> {
-    if hooked.iter().any(|url| url == shown) {
+pub fn unhooked_page(hooked: &[String], loader: &str) -> Option<String> {
+    if !loader.is_empty() && hooked.iter().any(|id| id == loader) {
         return None;
     }
     Some(format!(
-        "the render page's document did not pass the document hook (shown: {shown}; hooked: {hooked:?})"
+        "the render page's document did not pass the document hook (committed loader: {loader}; hooked: {hooked:?})"
     ))
 }
 
@@ -1338,7 +1361,16 @@ mod tests {
         let answer = get_through(server).await;
         let text = String::from_utf8_lossy(&answer);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
-        assert!(!answer.ends_with(b"0\r\n\r\n"), "{text:?}");
+        // The client must be able to tell the body is incomplete: it is
+        // framed as chunked, and the chunk that would end it never comes.
+        // A plain close after the bytes would look like a whole body.
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or_default();
+        assert!(
+            head.to_ascii_lowercase().contains("\r\ntransfer-encoding: chunked"),
+            "{text:?}"
+        );
+        assert!(body.starts_with(char::is_alphanumeric), "no chunk relayed: {text:?}");
+        assert!(!body.ends_with("0\r\n\r\n"), "{text:?}");
     }
 
     #[tokio::test]
@@ -1833,15 +1865,16 @@ mod tests {
     }
 
     #[test]
-    fn unhooked_page_only_passes_the_hooked_shown_url() {
-        let shown = "https://a.test/page";
-        let hooked = vec!["https://a.test/start".to_string(), shown.to_string()];
-        assert_eq!(unhooked_page(&hooked, shown), None);
-        // A hooked redirect hop does not cover the page it led to.
-        let only_hop = vec!["https://a.test/start".to_string()];
-        let why = unhooked_page(&only_hop, shown).unwrap_or_default();
+    fn unhooked_page_only_passes_the_committed_loader() {
+        let hooked = vec!["loader-0".to_string(), "loader-1".to_string()];
+        assert_eq!(unhooked_page(&hooked, "loader-1"), None);
+        // Another document's pass does not cover the committed one.
+        let other = vec!["loader-0".to_string()];
+        let why = unhooked_page(&other, "loader-1").unwrap_or_default();
         assert!(why.contains("did not pass the document hook"), "{why:?}");
-        assert!(unhooked_page(&[], shown).is_some());
+        assert!(unhooked_page(&[], "loader-1").is_some());
+        // A response with no network id is never an identity.
+        assert!(unhooked_page(&[String::new()], "").is_some());
     }
 
     #[test]
@@ -1948,5 +1981,43 @@ mod tests {
             .unwrap_or_default();
         assert!(refusal.contains("SSRF blocked"), "{refusal:?}");
         assert!(refusal.contains("d.test:443"), "{refusal:?}");
+    }
+
+    #[tokio::test]
+    async fn page_refusal_matches_tunnel_authorities_however_written() {
+        // (CONNECT authority, the page it denies, the same host on another port)
+        for (authority, page, elsewhere) in [
+            ("[2001:db8::1]:443", "https://[2001:DB8::1]/x", "https://[2001:db8::1]:9/x"),
+            ("Example.TEST.:443", "https://example.test/x", "https://example.test:9/x"),
+            ("e.test:8443", "https://e.test:8443/x", "https://e.test/x"),
+        ] {
+            let (server, _) = origin(OK_HELLO).await;
+            let (proxy, _) = test_proxy(server).await;
+            let _ = connect(&proxy, authority).await;
+            assert_eq!(proxy.denials(), [authority]);
+            let pages = [page.to_string()];
+            assert!(proxy.page_refusal(&pages).is_some(), "{authority} vs {page}");
+            let other = [elsewhere.to_string()];
+            assert!(proxy.page_refusal(&other).is_none(), "{authority} vs {elsewhere}");
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_a_budget_spent_after_the_last_check() {
+        let (server, _) = origin(OK_HELLO).await;
+        let calls = Arc::new(Calls::default());
+        let dial = fake_dial(calls.clone(), server);
+        let proxy = proxy_with(fake_check(calls), dial, 10).await;
+        assert!(!proxy.budget_exhausted());
+        let _ = send_raw(&proxy, b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n").await;
+        let error = proxy.shutdown().await.map_err(|e| e.to_string());
+        assert!(
+            error.as_ref().is_err_and(|e| e.contains("byte budget")),
+            "{error:?}"
+        );
+        // The control: a proxy that stayed in budget shuts down cleanly.
+        let (server, _) = origin(OK_HELLO).await;
+        let (proxy, _) = test_proxy(server).await;
+        assert!(proxy.shutdown().await.is_ok());
     }
 }
