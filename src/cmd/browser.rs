@@ -363,7 +363,9 @@ async fn confirm_proxy_reachable(
         if now >= until {
             bail!("the browser's network is not reachable from nab's render proxy");
         }
-        client.drain_until((now + CHALLENGE_POLL).min(until)).await?;
+        client
+            .drain_until((now + CHALLENGE_POLL).min(until))
+            .await?;
     }
     // A load event from the challenge must not stand in for the real page's.
     client
@@ -386,13 +388,18 @@ async fn copy_cookies(client: &mut CdpClient, target: &str, context_id: &str) ->
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|c| nab::render_proxy::cookie_applies(&host, c["domain"].as_str().unwrap_or_default()))
+        .filter(|c| {
+            nab::render_proxy::cookie_applies(&host, c["domain"].as_str().unwrap_or_default())
+        })
         .filter_map(nab::render_proxy::cookie_for_context)
         .collect();
     if cookies.is_empty() {
         return Ok(());
     }
-    tracing::debug!("copying {} cookie(s) into the render context", cookies.len());
+    tracing::debug!(
+        "copying {} cookie(s) into the render context",
+        cookies.len()
+    );
     let params = json!({ "cookies": cookies, "browserContextId": context_id });
     client.command("Storage.setCookies", params, None).await?;
     Ok(())
@@ -700,7 +707,9 @@ impl CdpClient {
         };
         let params = &frame["params"];
         let url = match frame["method"].as_str() {
-            Some("Page.frameRequestedNavigation") if params["frameId"] == guard.main_frame.as_str() => {
+            Some("Page.frameRequestedNavigation")
+                if params["frameId"] == guard.main_frame.as_str() =>
+            {
                 params["url"].as_str()
             }
             Some("Page.frameNavigated") if params["frame"]["id"] == guard.main_frame.as_str() => {
@@ -1260,7 +1269,11 @@ mod tests {
                 let (mut outgoing, own_reply) =
                     page_traffic(&script, &cmd, &proxy_server, &proxied_by_peer).await;
                 if let Some(reply) = own_reply {
-                    if ws.send(Message::Text(reply.to_string().into())).await.is_err() {
+                    if ws
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                     continue;
@@ -1335,13 +1348,19 @@ mod tests {
         {
             // The proxy must already be gone while this reply is held.
             let response = get_via_proxy(proxy_server, "http://1.1.1.1/").await;
-            proxied.lock().unwrap().push((DURING_DISPOSE.to_string(), response));
+            proxied
+                .lock()
+                .unwrap()
+                .push((DURING_DISPOSE.to_string(), response));
             tokio::time::sleep(hold).await;
         }
         if method != "Page.navigate" {
             return (Vec::new(), None);
         }
-        let url = cmd["params"]["url"].as_str().unwrap_or_default().to_string();
+        let url = cmd["params"]["url"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         let host = url::Url::parse(&url)
             .ok()
             .and_then(|u| u.host_str().map(String::from));
@@ -1635,7 +1654,13 @@ mod tests {
 
     #[tokio::test]
     async fn render_guard_red_settlement_during_dom_read_still_checked() {
-        let late = paused_request("doc-late", "http://1.1.1.1/page", "Document", Some(200), None);
+        let late = paused_request(
+            "doc-late",
+            "http://1.1.1.1/page",
+            "Document",
+            Some(200),
+            None,
+        );
         let script = Peer {
             before_dom: vec![late],
             reject: vec!["Fetch.continueResponse"],
@@ -1767,7 +1792,11 @@ mod tests {
     #[tokio::test]
     async fn proxy_red_context_bound_to_nab_proxy_and_challenge_answered() {
         let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
-        assert_eq!(r.outcome, Ok(()), "PROXY-RED-7a plain proxied render failed");
+        assert_eq!(
+            r.outcome,
+            Ok(()),
+            "PROXY-RED-7a plain proxied render failed"
+        );
         let server = proxy_server(&r.sent);
         let ctx = r
             .sent
@@ -1785,14 +1814,21 @@ mod tests {
         let target = index_where(&r.sent, "Target.createTarget", |p| {
             p["browserContextId"] == "ctx-1"
         });
-        assert!(target.is_some(), "PROXY-RED-7a target not created in the proxied context");
+        assert!(
+            target.is_some(),
+            "PROXY-RED-7a target not created in the proxied context"
+        );
         // The challenge went to nab's own listener and nab answered it.
         let token = challenge_token(&r.sent).unwrap_or_default();
         let answered = r.proxied.iter().any(|(asked, response)| {
             asked == &format!("http://{CHALLENGE_HOST}{token}")
                 && response.starts_with("HTTP/1.1 204")
         });
-        assert!(!token.is_empty() && answered, "PROXY-RED-7a challenge unanswered: {:?}", r.proxied);
+        assert!(
+            !token.is_empty() && answered,
+            "PROXY-RED-7a challenge unanswered: {:?}",
+            r.proxied
+        );
     }
 
     #[tokio::test]
@@ -1805,7 +1841,10 @@ mod tests {
             let digits = t.trim_start_matches('/');
             digits.len() == 32 && digits.chars().all(|c| c.is_ascii_hexdigit())
         };
-        assert!(hex(&a) && hex(&b), "PROXY-RED-7b token not 32 hex digits: {a:?} {b:?}");
+        assert!(
+            hex(&a) && hex(&b),
+            "PROXY-RED-7b token not 32 hex digits: {a:?} {b:?}"
+        );
         assert_ne!(a, b, "PROXY-RED-7b token reused across renders");
     }
 
@@ -1813,7 +1852,10 @@ mod tests {
     async fn proxy_red_step_order_and_cookie_copy() {
         let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
         let challenge = index_where(&r.sent, "Page.navigate", |p| {
-            p["url"].as_str().unwrap_or_default().contains(CHALLENGE_HOST)
+            p["url"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(CHALLENGE_HOST)
         });
         let steps = [
             index_where(&r.sent, "Target.createBrowserContext", |_| true),
@@ -1835,8 +1877,16 @@ mod tests {
         keys.sort_unstable();
         // A session cookie carries no `expires`; Chrome-only fields are not copied.
         let expected = [
-            "domain", "httpOnly", "name", "path", "priority", "sameSite", "secure",
-            "sourcePort", "sourceScheme", "value",
+            "domain",
+            "httpOnly",
+            "name",
+            "path",
+            "priority",
+            "sameSite",
+            "secure",
+            "sourcePort",
+            "sourceScheme",
+            "value",
         ];
         assert_eq!(keys, expected, "PROXY-RED-8 cookie param keys: {set}");
         assert_eq!(cookie.get("value"), Some(&json!("v1")), "PROXY-RED-8 {set}");
@@ -1850,7 +1900,10 @@ mod tests {
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
         let error = r.outcome.err().unwrap_or_default();
-        assert!(error.contains(NOT_REACHABLE), "PROXY-RED-7c not refused: {error:?}");
+        assert!(
+            error.contains(NOT_REACHABLE),
+            "PROXY-RED-7c not refused: {error:?}"
+        );
         assert!(
             at_five_second_bound(r.elapsed),
             "PROXY-RED-7c refused after {:?}, not at the 5 s bound",
@@ -1870,8 +1923,15 @@ mod tests {
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
         let error = r.outcome.err().unwrap_or_default();
-        assert!(error.contains(NOT_REACHABLE), "PROXY-RED-7d wrong token accepted: {error:?}");
-        let wrong = r.proxied.first().map(|(_, resp)| resp.clone()).unwrap_or_default();
+        assert!(
+            error.contains(NOT_REACHABLE),
+            "PROXY-RED-7d wrong token accepted: {error:?}"
+        );
+        let wrong = r
+            .proxied
+            .first()
+            .map(|(_, resp)| resp.clone())
+            .unwrap_or_default();
         assert!(
             wrong.starts_with("HTTP/1.1 403"),
             "PROXY-RED-7d wrong token not denied by the proxy: {wrong:?}"
@@ -1884,7 +1944,8 @@ mod tests {
         let enable = index_where(&r.sent, "Fetch.enable", |_| true)
             .map(|i| r.sent[i]["params"]["patterns"].clone())
             .unwrap_or_default();
-        let only = json!([{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Response" }]);
+        let only =
+            json!([{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Response" }]);
         assert_eq!(enable, only, "PROXY-RED-9 Fetch.enable patterns");
     }
 
@@ -1906,7 +1967,10 @@ mod tests {
             "PROXY-RED-10a hop not denied by the proxy: {hop:?}"
         );
         let error = r.outcome.err().unwrap_or_default();
-        assert!(error.contains("SSRF blocked"), "PROXY-RED-10a render not failed: {error:?}");
+        assert!(
+            error.contains("SSRF blocked"),
+            "PROXY-RED-10a render not failed: {error:?}"
+        );
         assert!(
             !sent_method(&r.sent, "Runtime.evaluate"),
             "PROXY-RED-10a DOM read after a denied main-frame hop"
@@ -1929,7 +1993,11 @@ mod tests {
         let body = pixel.split("\r\n\r\n").nth(1).unwrap_or_default();
         assert!(pixel.starts_with("HTTP/1.1 403"), "PROXY-RED-10b {pixel:?}");
         assert_eq!(body, DENIAL_BODY, "PROXY-RED-10b denial body leaks detail");
-        assert_eq!(r.outcome, Ok(()), "PROXY-RED-10b a denied sub-resource failed the render");
+        assert_eq!(
+            r.outcome,
+            Ok(()),
+            "PROXY-RED-10b a denied sub-resource failed the render"
+        );
     }
 
     /// Whether nab disposed the proxied context `ctx-1`.
@@ -1999,7 +2067,11 @@ mod tests {
             "PROXY-RED-11 dispose wait {:?} not bounded at 5 s",
             r.elapsed
         );
-        assert_eq!(r.outcome, Ok(()), "PROXY-RED-11 a slow dispose failed the render");
+        assert_eq!(
+            r.outcome,
+            Ok(()),
+            "PROXY-RED-11 a slow dispose failed the render"
+        );
     }
 
     #[tokio::test]
@@ -2014,13 +2086,21 @@ mod tests {
         // The render is waiting on the challenge when the caller gives up.
         tokio::time::sleep(Duration::from_secs(1)).await;
         render.abort();
-        let cdp_closed = tokio::time::timeout(PEER_WIND_DOWN, peer_task).await.is_ok();
+        let cdp_closed = tokio::time::timeout(PEER_WIND_DOWN, peer_task)
+            .await
+            .is_ok();
         let sent = log.lock().unwrap().clone();
         let server = proxy_server(&sent).unwrap_or_default();
         let after = get_via_proxy(&server, "http://1.1.1.1/").await;
         assert!(!server.is_empty(), "PROXY-RED-11 no proxy was started");
-        assert!(cdp_closed, "PROXY-RED-11 CDP connection outlived the cancelled render");
-        assert!(after.is_empty(), "PROXY-RED-11 proxy still serving: {after:?}");
+        assert!(
+            cdp_closed,
+            "PROXY-RED-11 CDP connection outlived the cancelled render"
+        );
+        assert!(
+            after.is_empty(),
+            "PROXY-RED-11 proxy still serving: {after:?}"
+        );
     }
 
     #[tokio::test]
@@ -2030,7 +2110,10 @@ mod tests {
         let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         probe.connect("192.0.2.1:9").unwrap();
         let local_ip = probe.local_addr().unwrap().ip();
-        assert!(!local_ip.is_loopback(), "test host has no non-loopback address");
+        assert!(
+            !local_ip.is_loopback(),
+            "test host has no non-loopback address"
+        );
         let listener = tokio::net::TcpListener::bind((local_ip, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let accepts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2040,8 +2123,13 @@ mod tests {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });
-        let options = test_options("http://1.1.1.1/page", format!("ws://{addr}"), TEST_RENDER_TIMEOUT);
-        let outcome = tokio::time::timeout(Duration::from_secs(3), render_with_browser(options)).await;
+        let options = test_options(
+            "http://1.1.1.1/page",
+            format!("ws://{addr}"),
+            TEST_RENDER_TIMEOUT,
+        );
+        let outcome =
+            tokio::time::timeout(Duration::from_secs(3), render_with_browser(options)).await;
         let error = match outcome {
             Ok(Err(e)) => format!("{e:#}"),
             _ => String::new(),
@@ -2052,7 +2140,10 @@ mod tests {
             0,
             "PROXY-RED-12 nab connected to a non-loopback CDP endpoint"
         );
-        assert!(error.contains("local CDP"), "PROXY-RED-12 wrong refusal: {error:?}");
+        assert!(
+            error.contains("local CDP"),
+            "PROXY-RED-12 wrong refusal: {error:?}"
+        );
     }
 
     #[test]

@@ -323,13 +323,19 @@ impl BrowserLogin {
     /// navigation fails, the DOM cannot be read, or the YARA screen rejects the
     /// rendered content.
     pub async fn render_with_cookies(&self, url: &str, cookies: &[Cookie]) -> Result<String> {
-        self.render_proxied(url, cookies, COOKIE_RENDER_SETTLE).await
+        self.render_proxied(url, cookies, COOKIE_RENDER_SETTLE)
+            .await
     }
 
     /// Renders `url` in a fresh browser context whose every request goes
     /// through a per-render [`RenderProxy`], then converts the DOM. The
     /// context is disposed of on every exit, after the proxy has stopped.
-    async fn render_proxied(&self, url: &str, cookies: &[Cookie], settle: Duration) -> Result<String> {
+    async fn render_proxied(
+        &self,
+        url: &str,
+        cookies: &[Cookie],
+        settle: Duration,
+    ) -> Result<String> {
         use chromiumoxide::cdp::browser_protocol::target::{
             CreateBrowserContextParams, DisposeBrowserContextParams,
         };
@@ -361,7 +367,9 @@ impl BrowserLogin {
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("browser rendering timed out")));
         proxy.shutdown().await;
-        let dispose = self.browser.execute(DisposeBrowserContextParams::new(context));
+        let dispose = self
+            .browser
+            .execute(DisposeBrowserContextParams::new(context));
         match tokio::time::timeout(CLEANUP_TIMEOUT, dispose).await {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => warn!("render context disposal failed: {err}"),
@@ -394,7 +402,9 @@ impl BrowserLogin {
 
         // Chrome may report the challenge's 204 as an aborted navigation;
         // only whether the proxy saw it counts.
-        let _ = page.execute(NavigateParams::new(proxy.challenge_url())).await;
+        let _ = page
+            .execute(NavigateParams::new(proxy.challenge_url()))
+            .await;
         let until = tokio::time::Instant::now() + CHALLENGE_TIMEOUT;
         while !proxy.challenge_seen() {
             if tokio::time::Instant::now() >= until {
@@ -864,7 +874,11 @@ async fn copy_default_cookies(
 /// navigation. `Network.setCookies` on the page lands in the page's own
 /// context; each cookie names `url`, since the page is still `about:blank`.
 #[cfg(feature = "browser")]
-async fn set_caller_cookies(page: &chromiumoxide::Page, url: &str, cookies: &[Cookie]) -> Result<()> {
+async fn set_caller_cookies(
+    page: &chromiumoxide::Page,
+    url: &str,
+    cookies: &[Cookie],
+) -> Result<()> {
     use chromiumoxide::cdp::browser_protocol::network::{CookieParam, SetCookiesParams};
     if cookies.is_empty() {
         return Ok(());
@@ -881,7 +895,10 @@ async fn set_caller_cookies(page: &chromiumoxide::Page, url: &str, cookies: &[Co
             param
         })
         .collect();
-    debug!("setting {} caller cookie(s) before navigation", params.len());
+    debug!(
+        "setting {} caller cookie(s) before navigation",
+        params.len()
+    );
     page.execute(SetCookiesParams::new(params))
         .await
         .context("failed to inject session cookies into the browser context")?;

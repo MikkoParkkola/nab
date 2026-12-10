@@ -113,12 +113,10 @@ impl Shared {
                 self.halt();
                 return false;
             };
-            match self.budget_left.compare_exchange(
-                left,
-                after,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
+            match self
+                .budget_left
+                .compare_exchange(left, after, Ordering::SeqCst, Ordering::SeqCst)
+            {
                 Ok(_) => return true,
                 Err(now) => left = now,
             }
@@ -553,7 +551,10 @@ async fn pinned(shared: &Arc<Shared>, url: url::Url) -> Option<SocketAddr> {
 /// Dials the pinned address under the connect timeout.
 async fn dial(shared: &Shared, addr: SocketAddr) -> Option<TcpStream> {
     let connect = (shared.dial)(addr);
-    tokio::time::timeout(CONNECT_TIMEOUT, connect).await.ok()?.ok()
+    tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        .await
+        .ok()?
+        .ok()
 }
 
 /// Sends the fixed denial and records `url`.
@@ -926,7 +927,9 @@ mod tests {
     fn unlimited() -> Shared {
         Shared {
             policy: SsrfPolicy::deny_all(),
-            check: Arc::new(|_: &url::Url, _: &SsrfPolicy| Err(NabError::SsrfBlocked(String::new()))),
+            check: Arc::new(|_: &url::Url, _: &SsrfPolicy| {
+                Err(NabError::SsrfBlocked(String::new()))
+            }),
             dial: Arc::new(|addr| Box::pin(TcpStream::connect(addr))),
             lookups: leaked_lookup_cap(),
             token_path: String::new(),
@@ -981,8 +984,18 @@ mod tests {
         let (server, seen) = origin(OK_HELLO).await;
         let (proxy, calls) = test_proxy(server).await;
         let mut conn = client(&proxy).await;
-        let a = ask(&mut conn, "GET http://a.test/1 HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
-        let b = ask(&mut conn, "GET http://b.test/2 HTTP/1.1\r\nHost: b.test\r\n\r\n", "GET").await;
+        let a = ask(
+            &mut conn,
+            "GET http://a.test/1 HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            "GET",
+        )
+        .await;
+        let b = ask(
+            &mut conn,
+            "GET http://b.test/2 HTTP/1.1\r\nHost: b.test\r\n\r\n",
+            "GET",
+        )
+        .await;
         assert_eq!(a.1, b"hello");
         assert_eq!(b.1, b"hello");
         assert_eq!(dialled(&calls), vec![pin(PIN_A), pin(PIN_B)]);
@@ -995,8 +1008,18 @@ mod tests {
         let (server, _) = origin(OK_HELLO).await;
         let (proxy, calls) = test_proxy(server).await;
         let mut conn = client(&proxy).await;
-        let a = ask(&mut conn, "GET http://a.test/1 HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
-        let c = ask(&mut conn, "GET http://c.test/2 HTTP/1.1\r\nHost: c.test\r\n\r\n", "GET").await;
+        let a = ask(
+            &mut conn,
+            "GET http://a.test/1 HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            "GET",
+        )
+        .await;
+        let c = ask(
+            &mut conn,
+            "GET http://c.test/2 HTTP/1.1\r\nHost: c.test\r\n\r\n",
+            "GET",
+        )
+        .await;
         assert_eq!(a.1, b"hello");
         assert!(c.0.starts_with("HTTP/1.1 403"), "{:?}", c.0);
         assert_eq!(c.1, b"blocked by nab SSRF policy");
@@ -1014,7 +1037,8 @@ mod tests {
         let (server, seen) = origin(OK_HELLO).await;
         let (proxy, _) = test_proxy(server).await;
         let mut conn = client(&proxy).await;
-        let post = "POST http://a.test/form HTTP/1.1\r\nHost: a.test\r\ncontent-length: 7\r\n\r\nx=1&y=2";
+        let post =
+            "POST http://a.test/form HTTP/1.1\r\nHost: a.test\r\ncontent-length: 7\r\n\r\nx=1&y=2";
         let reply = ask(&mut conn, post, "POST").await;
         assert_eq!(reply.1, b"hello");
         let received = seen.lock().unwrap().clone();
@@ -1027,12 +1051,22 @@ mod tests {
         let (server, seen) = origin(OK_HELLO).await;
         let (proxy, _) = test_proxy(server).await;
         let mut conn = client(&proxy).await;
-        let head = ask(&mut conn, "HEAD http://a.test/h HTTP/1.1\r\nHost: a.test\r\n\r\n", "HEAD").await;
+        let head = ask(
+            &mut conn,
+            "HEAD http://a.test/h HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            "HEAD",
+        )
+        .await;
         assert!(head.0.starts_with("HTTP/1.1 200"), "{:?}", head.0);
         assert_eq!(head.1, Vec::<u8>::new());
         // The HEAD answer's Content-Length did not make the proxy wait for a
         // body, so the same connection carries the next exchange intact.
-        let next = ask(&mut conn, "GET http://a.test/g HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        let next = ask(
+            &mut conn,
+            "GET http://a.test/g HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            "GET",
+        )
+        .await;
         assert_eq!(next.1, b"hello");
         assert_eq!(first_lines(&seen), ["HEAD /h HTTP/1.1", "GET /g HTTP/1.1"]);
     }
@@ -1049,7 +1083,12 @@ mod tests {
         let received = seen.lock().unwrap().clone();
         assert_eq!(received[0].1, b"5\r\nhello\r\n0\r\n\r\n");
         // Still usable afterwards: the chunked framing ended where it should.
-        let again = ask(&mut conn, "GET http://a.test/2 HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        let again = ask(
+            &mut conn,
+            "GET http://a.test/2 HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            "GET",
+        )
+        .await;
         assert_eq!(again.1, b"3\r\nabc\r\n0\r\n\r\n");
     }
 
@@ -1178,13 +1217,22 @@ mod tests {
         let check = fake_check(calls.clone());
         // a.test goes to the HTTP origin, b.test to the echo server.
         let dial: Dial = Arc::new(move |addr| {
-            let to = if addr == pin(PIN_A) { http_server } else { echo };
+            let to = if addr == pin(PIN_A) {
+                http_server
+            } else {
+                echo
+            };
             Box::pin(TcpStream::connect(to))
         });
         let proxy = proxy_with(check, dial, 4096).await;
         // A plain keep-alive connection, idle after one exchange.
         let mut plain = client(&proxy).await;
-        let first = ask(&mut plain, "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        let first = ask(
+            &mut plain,
+            "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            "GET",
+        )
+        .await;
         assert_eq!(first.1, b"hello");
         // A tunnel that then pushes past the budget.
         let (mut tunnel, answer) = connect(&proxy, "b.test:443").await;
@@ -1196,8 +1244,12 @@ mod tests {
         assert!(proxy.budget_exhausted());
         // The idle plain connection was closed too.
         let mut rest = Vec::new();
-        let closed = tokio::time::timeout(Duration::from_secs(2), plain.stream.read_to_end(&mut rest));
-        assert!(matches!(closed.await, Ok(Ok(0))), "plain relay outlived the budget");
+        let closed =
+            tokio::time::timeout(Duration::from_secs(2), plain.stream.read_to_end(&mut rest));
+        assert!(
+            matches!(closed.await, Ok(Ok(0))),
+            "plain relay outlived the budget"
+        );
     }
 
     #[tokio::test]
@@ -1213,16 +1265,30 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let mut over = client(&proxy).await;
         let mut bytes = Vec::new();
-        let read = tokio::time::timeout(Duration::from_secs(2), over.stream.read_to_end(&mut bytes));
-        assert!(matches!(read.await, Ok(Ok(0))), "33rd connection not closed empty: {bytes:?}");
+        let read =
+            tokio::time::timeout(Duration::from_secs(2), over.stream.read_to_end(&mut bytes));
+        assert!(
+            matches!(read.await, Ok(Ok(0))),
+            "33rd connection not closed empty: {bytes:?}"
+        );
         // The 32 held ones are all still served.
-        let held_reply = ask(&mut held[0], "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        let held_reply = ask(
+            &mut held[0],
+            "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            "GET",
+        )
+        .await;
         assert_eq!(held_reply.1, b"hello");
         // Once one closes, a new connection is served again.
         drop(held.pop());
         tokio::time::sleep(Duration::from_millis(200)).await;
         let mut again = client(&proxy).await;
-        let reply = ask(&mut again, "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        let reply = ask(
+            &mut again,
+            "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            "GET",
+        )
+        .await;
         assert_eq!(reply.1, b"hello");
     }
 
@@ -1246,7 +1312,12 @@ mod tests {
         let check = slow_check(Duration::from_millis(4_200));
         let proxy = proxy_with(check, fake_dial(calls.clone(), server), RENDER_BYTE_BUDGET).await;
         let mut conn = client(&proxy).await;
-        let reply = ask(&mut conn, "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        let reply = ask(
+            &mut conn,
+            "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            "GET",
+        )
+        .await;
         assert_eq!(reply.1, b"hello");
         assert_eq!(dialled(&calls), vec![pin(PIN_A)]);
     }
@@ -1259,10 +1330,18 @@ mod tests {
         let proxy = proxy_with(check, fake_dial(calls.clone(), server), RENDER_BYTE_BUDGET).await;
         let mut conn = client(&proxy).await;
         let started = std::time::Instant::now();
-        let reply = ask(&mut conn, "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n", "GET").await;
+        let reply = ask(
+            &mut conn,
+            "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+            "GET",
+        )
+        .await;
         let waited = started.elapsed();
         assert!(reply.0.starts_with("HTTP/1.1 403"), "{:?}", reply.0);
-        assert!(waited >= Duration::from_millis(4_800) && waited < Duration::from_millis(5_800), "{waited:?}");
+        assert!(
+            waited >= Duration::from_millis(4_800) && waited < Duration::from_millis(5_800),
+            "{waited:?}"
+        );
         assert_no_dial(&calls);
     }
 
@@ -1290,7 +1369,10 @@ mod tests {
             RenderProxy::start_with(SsrfPolicy::deny_all(), seams)
         };
         // Two renders, eight stuck lookups each: all 16 slots taken.
-        let renders = [build(check.clone()).await.unwrap(), build(check).await.unwrap()];
+        let renders = [
+            build(check.clone()).await.unwrap(),
+            build(check).await.unwrap(),
+        ];
         for proxy in &renders {
             for _ in 0..MAX_LOOKUPS / 2 {
                 let mut conn = client(proxy).await;
@@ -1307,8 +1389,15 @@ mod tests {
         let mut conn = client(&renders[0]).await;
         let started = std::time::Instant::now();
         let waited_out = ask(&mut conn, free, "GET").await;
-        assert!(waited_out.0.starts_with("HTTP/1.1 403"), "{:?}", waited_out.0);
-        assert!(started.elapsed() >= Duration::from_millis(4_800), "17th lookup did not wait");
+        assert!(
+            waited_out.0.starts_with("HTTP/1.1 403"),
+            "{:?}",
+            waited_out.0
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(4_800),
+            "17th lookup did not wait"
+        );
         // One lookup returns: exactly one slot frees and the next request runs.
         release.send(()).unwrap();
         let mut conn = client(&renders[1]).await;
@@ -1320,10 +1409,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_uses_the_process_wide_lookup_cap() {
+        let first = RenderProxy::start(SsrfPolicy::deny_all()).await.unwrap();
+        let second = RenderProxy::start(SsrfPolicy::deny_all()).await.unwrap();
+        // Every render shares the one static cap; none gets its own.
+        assert!(std::ptr::eq(first.shared.lookups, &LOOKUPS));
+        assert!(std::ptr::eq(first.shared.lookups, second.shared.lookups));
+    }
+
+    #[tokio::test]
     async fn no_dial_once_the_render_has_ended() {
         let calls = Arc::new(Calls::default());
         let check = fake_check(calls.clone());
-        let proxy = proxy_with(check, fake_dial(calls.clone(), pin(PIN_A)), RENDER_BYTE_BUDGET).await;
+        let proxy = proxy_with(
+            check,
+            fake_dial(calls.clone(), pin(PIN_A)),
+            RENDER_BYTE_BUDGET,
+        )
+        .await;
         let url = url::Url::parse("http://a.test/").unwrap();
         assert_eq!(pinned(&proxy.shared, url.clone()).await, Some(pin(PIN_A)));
         proxy.shared.halt();
@@ -1380,8 +1483,17 @@ mod tests {
     fn persistent_cookie_copied_field_by_field() {
         let param = cookie_for_context(&stored_cookie()).unwrap();
         let expected = [
-            "domain", "expires", "httpOnly", "name", "path", "priority", "sameSite", "secure",
-            "sourcePort", "sourceScheme", "value",
+            "domain",
+            "expires",
+            "httpOnly",
+            "name",
+            "path",
+            "priority",
+            "sameSite",
+            "secure",
+            "sourcePort",
+            "sourceScheme",
+            "value",
         ];
         assert_eq!(keys(&param), expected);
         assert_eq!(param["expires"], 1_900_000_000.0);
@@ -1418,7 +1530,8 @@ mod tests {
     #[test]
     fn opaque_partition_key_cookie_skipped() {
         let mut stored = stored_cookie();
-        stored["partitionKey"] = serde_json::json!({ "topLevelSite": "", "hasCrossSiteAncestor": false });
+        stored["partitionKey"] =
+            serde_json::json!({ "topLevelSite": "", "hasCrossSiteAncestor": false });
         stored["partitionKeyOpaque"] = serde_json::json!(true);
         assert_eq!(cookie_for_context(&stored), None);
     }
@@ -1446,14 +1559,27 @@ mod tests {
         let (server, _) = origin(OK_HELLO).await;
         let (proxy, _) = test_proxy(server).await;
         let mut conn = client(&proxy).await;
-        let _ = ask(&mut conn, "GET http://c.test/img.png HTTP/1.1\r\nHost: c.test\r\n\r\n", "GET").await;
-        let page = vec!["http://a.test/".to_string(), "https://d.test/next".to_string()];
-        assert!(proxy.page_refusal(&page).is_none(), "a sub-resource denial failed the page");
+        let _ = ask(
+            &mut conn,
+            "GET http://c.test/img.png HTTP/1.1\r\nHost: c.test\r\n\r\n",
+            "GET",
+        )
+        .await;
+        let page = vec![
+            "http://a.test/".to_string(),
+            "https://d.test/next".to_string(),
+        ];
+        assert!(
+            proxy.page_refusal(&page).is_none(),
+            "a sub-resource denial failed the page"
+        );
         // An https main-frame hop is denied at CONNECT, recorded as host:port.
         let _ = connect(&proxy, "d.test:443").await;
-        let refusal = proxy.page_refusal(&page).map(|e| e.to_string()).unwrap_or_default();
+        let refusal = proxy
+            .page_refusal(&page)
+            .map(|e| e.to_string())
+            .unwrap_or_default();
         assert!(refusal.contains("SSRF blocked"), "{refusal:?}");
         assert!(refusal.contains("d.test:443"), "{refusal:?}");
     }
 }
-
