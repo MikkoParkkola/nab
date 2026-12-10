@@ -131,20 +131,9 @@ async fn render_with_browser(options: BrowserRenderOptions) -> Result<BrowserRen
         .context("failed to connect to CDP WebSocket endpoint")?;
     let mut client = CdpClient::new(stream, deadline);
 
-    // A fresh context: no cookies, cache or service workers from the
-    // connected browser's other pages.
-    let context = client
-        .command("Target.createBrowserContext", json!({}), None)
-        .await?;
-    let context_id = context
-        .get("browserContextId")
-        .and_then(Value::as_str)
-        .context("CDP Target.createBrowserContext response did not include browserContextId")?
-        .to_string();
-
     let mut target_id = None;
-    let rendered = render_in_context(&mut client, &options, &context_id, &mut target_id).await;
-    let cleanup = client.close(target_id.as_deref(), &context_id).await;
+    let rendered = render_target(&mut client, &options, &mut target_id).await;
+    let cleanup = client.close(target_id.as_deref()).await;
     let dom = match (rendered, cleanup) {
         (Ok(dom), Ok(())) => dom,
         (Ok(dom), Err(close)) => {
@@ -168,21 +157,15 @@ async fn render_with_browser(options: BrowserRenderOptions) -> Result<BrowserRen
     })
 }
 
-/// Creates and attaches the render target inside `context_id`, recording its
-/// id in `target_id` as soon as it exists so the caller can close it, then
-/// drives the render.
-async fn render_in_context(
+/// Creates and attaches the render target, recording its id in `target_id`
+/// as soon as it exists so the caller can close it, then drives the render.
+async fn render_target(
     client: &mut CdpClient,
     options: &BrowserRenderOptions,
-    context_id: &str,
     target_id: &mut Option<String>,
 ) -> Result<RenderedDom> {
     let target = client
-        .command(
-            "Target.createTarget",
-            json!({ "url": "about:blank", "browserContextId": context_id }),
-            None,
-        )
+        .command("Target.createTarget", json!({ "url": "about:blank" }), None)
         .await?;
     let id = target
         .get("targetId")
@@ -232,10 +215,19 @@ async fn drive_render(
     client.command("Runtime.enable", json!({}), session).await?;
     // Fetch never pauses WebSocket traffic, so block it outright; a service
     // worker would serve requests from a cache the guard never sees.
-    let sockets = json!({ "urls": ["ws://*", "wss://*"] });
-    client
+    let block = |scheme: &str| json!({ "urlPattern": format!("{scheme}://*:*/*"), "block": true });
+    let sockets = json!({ "urlPatterns": [block("ws"), block("wss")] });
+    if client
         .command("Network.setBlockedURLs", sockets, session)
-        .await?;
+        .await
+        .is_err()
+    {
+        // A Chrome that predates `urlPatterns` takes the older wildcard list.
+        let legacy = json!({ "urls": ["ws://*", "wss://*"] });
+        client
+            .command("Network.setBlockedURLs", legacy, session)
+            .await?;
+    }
     let bypass = json!({ "bypass": true });
     client
         .command("Network.setBypassServiceWorker", bypass, session)
@@ -662,33 +654,19 @@ impl CdpClient {
         Ok(())
     }
 
-    /// Closes the render target (when one was created) and disposes of the
-    /// browser context, under a fresh bound so a render that ran out of time
-    /// still cleans up. Every close error is kept.
-    async fn close(&mut self, target_id: Option<&str>, context_id: &str) -> Result<()> {
+    /// Closes the render target, when one was created, under a fresh bound so
+    /// a render that ran out of time still cleans up. The close error is kept.
+    async fn close(&mut self, target_id: Option<&str>) -> Result<()> {
         // The target is going away: its pauses and late replies no longer matter.
         self.guard = None;
         self.settlements.clear();
         self.deadline = tokio::time::Instant::now() + SETTLE_TIMEOUT;
-        let mut failures = Vec::new();
-        if let Some(target_id) = target_id {
-            let params = json!({ "targetId": target_id });
-            if let Err(e) = self.command("Target.closeTarget", params, None).await {
-                failures.push(format!("{e:#}"));
-            }
-        }
-        let params = json!({ "browserContextId": context_id });
-        if let Err(e) = self
-            .command("Target.disposeBrowserContext", params, None)
-            .await
-        {
-            failures.push(format!("{e:#}"));
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            bail!("{}", failures.join("; "))
-        }
+        let Some(target_id) = target_id else {
+            return Ok(());
+        };
+        let params = json!({ "targetId": target_id });
+        self.command("Target.closeTarget", params, None).await?;
+        Ok(())
     }
 
     async fn command(
@@ -956,7 +934,6 @@ mod tests {
 
     fn cdp_mock_result(method: &str) -> Value {
         match method {
-            "Target.createBrowserContext" => json!({ "browserContextId": "context-1" }),
             "Target.createTarget" => json!({ "targetId": "target-1" }),
             "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
             "Runtime.evaluate" => json!({
@@ -1034,21 +1011,27 @@ mod tests {
         }
     }
 
-    /// Whether Chrome would refuse `cmd`: a method the test rejects, a
-    /// `continueRequest` for a pause at the response stage, or a
-    /// `continueResponse` that sets headers without a status code.
+    /// Whether the peer refuses `cmd`: a method the test rejects, a
+    /// `continueResponse` that sets headers without a status code (the
+    /// protocol requires all of them together), or request overrides sent at
+    /// the response stage, which Chrome would silently drop.
     fn chrome_rejects(peer: &Peer, cmd: &Value) -> bool {
         let method = cmd["method"].as_str().unwrap_or_default();
-        let id = &cmd["params"]["requestId"];
+        let params = &cmd["params"];
         let at_response_stage = peer.after_navigate.iter().any(|event| {
-            let params = &event["params"];
-            params["requestId"] == *id && params.get("responseStatusCode").is_some()
+            let paused = &event["params"];
+            let same = paused["requestId"] == params["requestId"];
+            same && paused.get("responseStatusCode").is_some()
         });
+        let overrides = ["url", "method", "postData", "headers"];
+        let overridden = overrides.iter().any(|key| params.get(*key).is_some());
+        let headers = params.get("responseHeaders");
+        let binary_headers = params.get("binaryResponseHeaders");
+        let sets_headers = headers.is_some() || binary_headers.is_some();
+        let code_missing = params.get("responseCode").is_none();
         peer.reject.contains(&method)
-            || (method == "Fetch.continueRequest" && at_response_stage)
-            || (method == "Fetch.continueResponse"
-                && cmd["params"].get("responseHeaders").is_some()
-                && cmd["params"].get("responseCode").is_none())
+            || (method == "Fetch.continueResponse" && sets_headers && code_missing)
+            || (method == "Fetch.continueRequest" && at_response_stage && overridden)
     }
 
     async fn spawn_scripted_cdp(script: Peer) -> (String, CommandLog) {
@@ -1233,8 +1216,10 @@ mod tests {
         assert_eq!(outcome, Ok(()));
     }
 
+    // Chrome accepts continueRequest here too (it continues the response);
+    // continueResponse states the intent and is what both paths now send.
     #[tokio::test]
-    async fn render_guard_red_allowed_redirect_resumed_as_a_response() {
+    async fn render_guard_allowed_redirect_resumed_as_a_response() {
         let hop = paused_request(
             "doc-1",
             "http://1.1.1.1/start",
@@ -1245,11 +1230,11 @@ mod tests {
         let (outcome, sent) = guarded_render("http://1.1.1.1/start", peer(vec![hop])).await;
         assert!(
             sent_for(&sent, "Fetch.continueResponse", "doc-1"),
-            "GUARD-RED-F3 allowed 302 not resumed with continueResponse"
+            "allowed 302 not resumed with continueResponse"
         );
         assert!(
             !sent_for(&sent, "Fetch.continueRequest", "doc-1"),
-            "GUARD-RED-F3 continueRequest sent for a response-stage pause"
+            "continueRequest sent for a response-stage pause"
         );
         assert_eq!(outcome, Ok(()));
     }
@@ -1301,10 +1286,6 @@ mod tests {
         assert!(
             sent_method(&sent, "Target.closeTarget"),
             "GUARD-RED-7 target left open after attach failed"
-        );
-        assert!(
-            sent_method(&sent, "Target.disposeBrowserContext"),
-            "GUARD-RED-7 browser context left open after attach failed"
         );
     }
 
@@ -1361,7 +1342,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn render_guard_red_fresh_context_and_no_service_worker() {
+    async fn render_guard_red_service_workers_bypassed_before_navigate() {
         let (outcome, sent) = guarded_render("http://1.1.1.1/page", peer(Vec::new())).await;
         assert_eq!(outcome, Ok(()));
         let navigate = position(&sent, "Page.navigate").unwrap();
@@ -1369,14 +1350,5 @@ mod tests {
             .expect("GUARD-RED-c service workers not bypassed");
         assert!(bypass < navigate);
         assert_eq!(sent[bypass]["params"]["bypass"], true);
-        let context = position(&sent, "Target.createBrowserContext")
-            .expect("GUARD-RED-c no fresh browser context");
-        let target = position(&sent, "Target.createTarget").unwrap();
-        assert!(context < target);
-        assert_eq!(sent[target]["params"]["browserContextId"], "context-1");
-        assert!(
-            sent_method(&sent, "Target.disposeBrowserContext"),
-            "GUARD-RED-c browser context not disposed"
-        );
     }
 }
