@@ -19,7 +19,7 @@ use nab::content::snapshot_store::SnapshotStore;
 use nab::{AcceleratedClient, SafeFetchConfig};
 
 use crate::helpers::{
-    convert_body_async_with_options, fetch_safe_response, fetch_with_cookies,
+    FetchedPage, convert_body_async_with_options, fetch_safe_response, fetch_with_cookies,
     fetch_with_session_response, resolve_cookie_header, write_body_info, write_response_summary,
 };
 use crate::structured::{FetchStructuredParams, build_fetch_structured_v2, truncate_markdown};
@@ -33,6 +33,8 @@ struct FetchDiagnosticMetadata {
     thin_content_detected: bool,
     /// Headings extraction kept with their whole section dropped (MIK-9504).
     emptied_sections: Vec<String>,
+    /// Warning text when the download cap discarded part of the response body.
+    download_note: Option<String>,
 }
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
@@ -239,8 +241,14 @@ impl FetchTool {
                 let _ = writeln!(output, "🔑 Session: {sn}");
             }
 
-            let (status, content_type, response_headers, body_bytes, elapsed) =
-                fetch_with_session_response(&session_client, &self.url, start).await?;
+            let FetchedPage {
+                status,
+                content_type,
+                headers: response_headers,
+                body: body_bytes,
+                elapsed,
+                truncated,
+            } = fetch_with_session_response(&session_client, &self.url, start).await?;
             persist_session(session_name).await?;
             let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
 
@@ -251,7 +259,9 @@ impl FetchTool {
                 self.headers,
                 &response_headers,
             );
-            write_body_info(&mut output, body_bytes.len());
+            let download_note =
+                truncated.then(|| nab::http_client::truncation_note(body_bytes.len()));
+            write_body_info(&mut output, body_bytes.len(), download_note.as_deref());
 
             let conversion = convert_body_async_with_options(
                 &body_bytes,
@@ -269,6 +279,7 @@ impl FetchTool {
                 conversion.quality.as_ref(),
             );
             diagnostics.emptied_sections = conversion.emptied_sections;
+            diagnostics.download_note = download_note;
 
             if let Some(pages) = conversion.page_count {
                 let _ = writeln!(
@@ -327,20 +338,26 @@ impl FetchTool {
             let config = SafeFetchConfig::default();
             let ssrf_policy = self.ssrf_policy();
 
-            let (status, content_type, response_headers, body_bytes, elapsed) =
-                if cookie_header.is_empty() {
-                    fetch_safe_response(client, &self.url, &config, &ssrf_policy, start).await?
-                } else {
-                    fetch_with_cookies(
-                        client,
-                        &self.url,
-                        &cookie_header,
-                        &profile,
-                        &ssrf_policy,
-                        start,
-                    )
-                    .await?
-                };
+            let FetchedPage {
+                status,
+                content_type,
+                headers: response_headers,
+                body: body_bytes,
+                elapsed,
+                truncated,
+            } = if cookie_header.is_empty() {
+                fetch_safe_response(client, &self.url, &config, &ssrf_policy, start).await?
+            } else {
+                fetch_with_cookies(
+                    client,
+                    &self.url,
+                    &cookie_header,
+                    &profile,
+                    &ssrf_policy,
+                    start,
+                )
+                .await?
+            };
             let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
 
             write_response_summary(
@@ -350,7 +367,9 @@ impl FetchTool {
                 self.headers,
                 &response_headers,
             );
-            write_body_info(&mut output, body_bytes.len());
+            let download_note =
+                truncated.then(|| nab::http_client::truncation_note(body_bytes.len()));
+            write_body_info(&mut output, body_bytes.len(), download_note.as_deref());
 
             let conversion = convert_body_async_with_options(
                 &body_bytes,
@@ -408,6 +427,7 @@ impl FetchTool {
                 conversion.quality.as_ref(),
             );
             diagnostics.emptied_sections = emptied_sections;
+            diagnostics.download_note = download_note;
 
             (
                 final_markdown,
@@ -450,7 +470,13 @@ impl FetchTool {
 
         // Unified post-processing pipeline: diff → focus → budget
         let has_diff = if self.diff {
-            let (diff_output, had_diff) = apply_diff(&self.url, &markdown);
+            // The stored baseline carries the cap note, so a later diff knows
+            // this snapshot came from an incomplete download.
+            let snapshot_text = nab::http_client::prefix_truncation_note(
+                markdown.clone(),
+                diagnostics.download_note.as_deref(),
+            );
+            let (diff_output, had_diff) = apply_diff(&self.url, &snapshot_text);
             output.push('\n');
             output.push_str(&diff_output);
             had_diff
@@ -499,6 +525,7 @@ impl FetchTool {
             response_reason: diagnostics.response_reason,
             thin_content_detected: diagnostics.thin_content_detected,
             emptied_sections: &diagnostics.emptied_sections,
+            download_note: diagnostics.download_note.as_deref(),
         });
 
         let mut result = CallToolResult::text_content(vec![TextContent::from(output)]);
@@ -576,6 +603,7 @@ fn trace_fetch_classification(
         thin_content_detected: thin_content_detected
             || classification.has_class(ResponseClass::ThinContent),
         emptied_sections: Vec::new(),
+        download_note: None,
     }
 }
 

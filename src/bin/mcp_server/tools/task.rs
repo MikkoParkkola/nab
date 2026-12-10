@@ -75,7 +75,10 @@ impl TaskFetcher for McpFetcher {
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let screened =
             nab::security::guard_fetch_output(&conversion.markdown, "mcp_task_api", &req.url)?;
-        Ok(screened)
+        Ok(nab::http_client::prefix_truncation_note(
+            screened,
+            resp.cap_note().as_deref(),
+        ))
     }
 
     async fn fetch_raw(&self, url: &str) -> anyhow::Result<String> {
@@ -104,7 +107,10 @@ impl TaskFetcher for McpFetcher {
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let raw = String::from_utf8_lossy(&resp.body);
         let screened = nab::security::guard_fetch_output(&raw, "mcp_task_submit", url)?;
-        Ok(screened)
+        Ok(nab::http_client::prefix_truncation_note(
+            screened,
+            resp.cap_note().as_deref(),
+        ))
     }
 }
 
@@ -220,7 +226,7 @@ impl TaskTool {
         let cookie_header = resolve_cookie_header(&self.url, None);
         let ssrf_policy = nab::SsrfPolicy::from_env();
 
-        let (_status, content_type, _headers, body_bytes, _elapsed) = fetch_with_cookies(
+        let page = fetch_with_cookies(
             client,
             &self.url,
             &cookie_header,
@@ -231,8 +237,8 @@ impl TaskTool {
         .await?;
 
         let conversion = convert_body_async_with_options(
-            &body_bytes,
-            &content_type,
+            &page.body,
+            &page.content_type,
             &self.url,
             HtmlConversionOptions::default(),
         )
@@ -240,8 +246,12 @@ impl TaskTool {
         let markdown =
             nab::security::guard_fetch_output(&conversion.markdown, "mcp_task", &self.url)
                 .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let cap_note = page
+            .truncated
+            .then(|| nab::http_client::truncation_note(page.body.len()));
+        let markdown = nab::http_client::prefix_truncation_note(markdown, cap_note.as_deref());
 
-        let raw = String::from_utf8_lossy(&body_bytes);
+        let raw = String::from_utf8_lossy(&page.body);
         let discovered_apis = discover_apis(&raw);
 
         // Self-contained mode (§9.1): when the caller opts in and the client

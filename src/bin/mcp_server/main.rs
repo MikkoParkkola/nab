@@ -187,6 +187,10 @@ fn fetch_output_schema() -> ToolOutputSchema {
     );
     emptied.insert("items".into(), serde_json::json!({"type": "string"}));
     props.insert("emptied_sections".into(), emptied);
+    props.insert(
+        "download_note".into(),
+        string_prop("Warning that the download stopped at the size cap and the content is incomplete; present only then"),
+    );
     ToolOutputSchema::new(
         vec![
             "url".into(),
