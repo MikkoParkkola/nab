@@ -30,6 +30,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Browser rendering through a CDP endpoint (`--cdp-url` / `NAB_BROWSER_CDP_WS`)
+  now applies the SSRF policy the HTTP path uses, including
+  `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`. A denied target is refused
+  before the browser is contacted, a redirect hop to a denied address fails
+  the render, and a denied sub-request is failed while the page still renders.
+  A hostname is refused if any of its DNS answers is denied, since the browser
+  resolves the name itself. The rendered page loads no frames and cannot open
+  popups. The render runs without service workers or WebSockets, and the page
+  is always closed afterwards, even when the render fails or times out; if
+  the browser answers the page-creation request too late to tell, the error
+  says a blank tab may be left open. If the browser refuses one of nab's
+  request settlements or cannot start the navigation, the render fails
+  instead of returning a partial page.
 - Site providers and built-in site rules now match on the parsed URL host
   (with listed subdomains such as `www.` and `old.`), not on a substring of
   the URL. Before, `https://blog.github.com/<section>/<post>/` was read as a
