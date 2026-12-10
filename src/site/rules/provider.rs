@@ -401,6 +401,9 @@ impl ApiRuleProvider {
     }
 
     /// Fetch a URL as text, applying the optional `Accept` header.
+    ///
+    /// Uses the same client kind as the primary request (`request.client`),
+    /// so a site that needs ALPN negotiation gets it on the fallback too.
     async fn fetch_html(
         &self,
         client: &AcceleratedClient,
@@ -408,7 +411,15 @@ impl ApiRuleProvider {
         accept: Option<&str>,
         cookies: Option<&str>,
     ) -> Result<String> {
-        let mut request = client.inner().get(url);
+        let standard;
+        let http = match self.config.request.client {
+            ClientKind::Standard => {
+                standard = standard_client()?;
+                &standard
+            }
+            ClientKind::Default => client.inner(),
+        };
+        let mut request = http.get(url);
         if let Some(accept_val) = accept {
             request = request.header(reqwest::header::ACCEPT, accept_val);
         }
@@ -500,14 +511,7 @@ impl ApiRuleProvider {
 
     /// Fetch using a fresh standard `reqwest::Client` (ALPN negotiation).
     async fn fetch_body_standard(&self, api_url: &str, cookies: Option<&str>) -> Result<String> {
-        let standard_client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-            .gzip(true)
-            .brotli(true)
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .build()
-            .context("failed to build standard HTTP client")?;
+        let standard_client = standard_client()?;
 
         let mut request = self.apply_headers(standard_client.get(api_url));
         if let Some(cookie_val) = cookies {
@@ -591,6 +595,19 @@ impl ApiRuleProvider {
         }
         request
     }
+}
+
+/// A standard `reqwest::Client` that negotiates the HTTP version via ALPN,
+/// for rules with `request.client = "standard"`.
+fn standard_client() -> Result<reqwest::Client> {
+    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .gzip(true)
+        .brotli(true)
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .context("failed to build standard HTTP client")
 }
 
 /// HTTP status when `err` came from a 401, 403 or 429 answer to a rule fetch.
