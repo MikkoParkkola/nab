@@ -11,16 +11,19 @@ use std::sync::LazyLock;
 
 /// X (Twitter) long-form **Article** URL matcher.
 ///
-/// Matches `https://x.com/i/article/<id>` and the `www.`/`mobile.` host
-/// variants, case-insensitively. Deliberately scoped to the `x.com` apex only:
-/// look-alike mirrors (`fxtwitter.com`, `vxtwitter.com`, …) and ordinary status
-/// / profile / home URLs must NOT match, because the authed DOM-render path is
-/// expensive and X-specific.
+/// Matches `https://x.com/i/article/<id>` and `https://twitter.com/i/article/<id>`
+/// (twitter.com serves the same Articles), with the `www.`/`mobile.` host
+/// variants, case-insensitively. Look-alike mirrors (`fxtwitter.com`,
+/// `vxtwitter.com`, …) and ordinary status / profile / home URLs must NOT
+/// match, because the authed DOM-render path is expensive and X-specific.
+///
+/// The `twitter` site rule's article pattern (`site/rules/defaults/twitter.toml`)
+/// must agree with this one; a test in `provider_tests.rs` keeps them in step.
 ///
 /// Compiled once. The pattern is a literal we control, so the `expect` cannot
 /// fire at runtime.
 static X_ARTICLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^https?://(?:www\.|mobile\.)?x\.com/i/article/\d+")
+    Regex::new(r"(?i)^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/i/article/\d+")
         .expect("static X article URL regex is valid")
 });
 

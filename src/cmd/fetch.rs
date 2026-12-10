@@ -227,17 +227,25 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // `RuleEngine::is_browser`, because the api rule shadows the browser engine
     // for these URLs (verified by the rule-layer agent).
     //
-    // Feature split: when built WITHOUT `browser` (the default build lacks
-    // chromiumoxide), the explicit `--render-dom` flag errors clearly, but the
-    // automatic X-Article match falls through to the normal fetch ladder so
-    // existing `nab fetch` behaviour is never broken (requirement 3).
+    // Feature split: when built WITHOUT `browser` (the default build and every
+    // release binary lack chromiumoxide), an X Article cannot be read at all:
+    // its body is filled in by the logged-in page after it loads, and the
+    // normal fetch ladder only returns a thin shell. Such a URL fails here,
+    // before any request, with the remedy. This replaces the earlier silent
+    // fall-through on purpose. `--render-dom` without the feature errors in
+    // `cmd_fetch_render_dom`.
     let want_render_dom = cfg.render_dom
         || (file_destination.is_none() && nab::url_class::is_x_article_url(&cfg.url));
-    #[cfg(feature = "browser")]
-    let render_dom_active = want_render_dom;
     #[cfg(not(feature = "browser"))]
-    let render_dom_active = cfg.render_dom; // auto-match falls through without the feature
-    if render_dom_active {
+    if want_render_dom && !cfg.render_dom {
+        return Err(anyhow::anyhow!(
+            "X Articles are filled in by the logged-in page after it loads; this nab was \
+             built without the `browser` feature that renders them. Rebuild with \
+             `cargo install nab --features browser` and run Chrome with \
+             --remote-debugging-port=9222."
+        ));
+    }
+    if want_render_dom {
         if cfg.batch_file.is_some() {
             return Err(anyhow::anyhow!(
                 "--render-dom cannot be combined with --batch; render one URL at a time"
@@ -245,8 +253,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
         return cmd_fetch_render_dom(cfg).await;
     }
-    // Silence unused warnings in builds where the auto branch is inert.
-    let _ = want_render_dom;
 
     if cfg.render || cfg.interactive {
         if cfg.batch_file.is_some() {

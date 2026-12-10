@@ -13,24 +13,21 @@ name = "twitter"
 #  - `(?:x|twitter)\.com/.+/status/\d+` — status posts, handled by the
 #    FxTwitter rewrite + JSON extraction below (incl. long-form X Articles
 #    reachable via /status/).
-#  - `x\.com/i/article/\d+` — direct X Article URLs.  These have NO /status/<id>
+#  - `(?:x|twitter)\.com/i/article/\d+` — direct X Article URLs (twitter.com
+#    serves the same Articles).  These have NO /status/<id>
 #    so they CANNOT be rewritten to FxTwitter (article-id != status-id;
 #    FxTwitter is keyed on status-id).  We still match them so the URL is
 #    classified as Twitter/X-family rather than falling through to a raw fetch
 #    that returns a JS shell.  The `[rewrite].from` regex deliberately does NOT
 #    cover this shape, so `rewrite_url` is a no-op and the URL is left untouched
-#    for the authenticated engine render path.  A separate Rust engine keys its
-#    render on the SAME URL shape:
-#        (?i)^https?://(?:www\.|mobile\.)?x\.com/i/article/\d+
+#    for the authenticated engine render path, which keys on
+#    `nab::url_class::is_x_article_url`.  That predicate and this branch must
+#    match the same URLs; a test in provider_tests.rs keeps them in step.
 #    INTEGRATION NOTE: because this whole rule is engine="api" (one engine per
-#    [site]), engine_for_url() returns Api — NOT Browser — for article URLs too.
-#    If the engine render path keys on engine_for_url()==Browser it will be
-#    shadowed; it must key on the article URL regex independently (after the API
-#    provider's try_extract returns None).  The clean alternative — a separate
-#    defaults/twitter-article.toml with engine="browser" registered in
-#    mod.rs::embedded_rules() — is out of scope for this two-file change.
+#    [site]), engine_for_url() returns Api — NOT Browser — for article URLs too,
+#    so the render path keys on the article predicate, not on the engine.
 patterns = [
-    "(?i)^https?://(?:www\\.|mobile\\.)?(?:(?:x|twitter)\\.com/.+/status/\\d+|x\\.com/i/article/\\d+)",
+    "(?i)^https?://(?:www\\.|mobile\\.)?(?:x|twitter)\\.com/(?:.+/status/\\d+|i/article/\\d+)",
 ]
 
 [rewrite]
