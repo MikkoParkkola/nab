@@ -720,8 +720,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
-            while let Some(message) = socket.next().await {
-                let message = message.unwrap();
+            while let Some(Ok(message)) = socket.next().await {
                 let Message::Text(text) = message else {
                     continue;
                 };
@@ -755,9 +754,6 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                if method == "Target.closeTarget" {
-                    break;
-                }
             }
         });
 
@@ -780,6 +776,7 @@ mod tests {
 
     fn cdp_mock_result(method: &str) -> Value {
         match method {
+            "Target.createBrowserContext" => json!({ "browserContextId": "context-1" }),
             "Target.createTarget" => json!({ "targetId": "target-1" }),
             "Target.attachToTarget" => json!({ "sessionId": "session-1" }),
             "Runtime.evaluate" => json!({
@@ -803,6 +800,9 @@ mod tests {
     // a client that ignores the Fetch domain still finishes its render.
 
     type CommandLog = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+
+    /// Longer than the page-load deadline the render runs under.
+    const LOAD_DEADLINE_STALL: Duration = Duration::from_secs(50);
 
     fn mock_cdp_event(method: &str, params: &Value) -> Value {
         json!({ "method": method, "sessionId": "session-1", "params": params })
@@ -833,11 +833,47 @@ mod tests {
         mock_cdp_event("Fetch.requestPaused", &params)
     }
 
-    async fn spawn_scripted_cdp(after_navigate: Vec<Value>) -> (String, CommandLog) {
+    /// What the scripted peer does beyond answering every command.
+    #[derive(Clone, Default)]
+    struct Peer {
+        /// Events sent after the `Page.navigate` reply.
+        after_navigate: Vec<Value>,
+        /// Methods answered with a CDP error.
+        reject: Vec<&'static str>,
+        /// On `Page.navigate`, occupy the runtime's blocking pool for this long.
+        stall: Option<Duration>,
+    }
+
+    fn peer(after_navigate: Vec<Value>) -> Peer {
+        Peer {
+            after_navigate,
+            ..Peer::default()
+        }
+    }
+
+    /// Whether Chrome would refuse `cmd`: a method the test rejects, a
+    /// `continueRequest` for a pause at the response stage, or a
+    /// `continueResponse` that sets headers without a status code.
+    fn chrome_rejects(peer: &Peer, cmd: &Value) -> bool {
+        let method = cmd["method"].as_str().unwrap_or_default();
+        let id = &cmd["params"]["requestId"];
+        let at_response_stage = peer.after_navigate.iter().any(|event| {
+            let params = &event["params"];
+            params["requestId"] == *id && params.get("responseStatusCode").is_some()
+        });
+        peer.reject.contains(&method)
+            || (method == "Fetch.continueRequest" && at_response_stage)
+            || (method == "Fetch.continueResponse"
+                && cmd["params"].get("responseHeaders").is_some()
+                && cmd["params"].get("responseCode").is_none())
+    }
+
+    async fn spawn_scripted_cdp(script: Peer) -> (String, CommandLog) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
         let log = CommandLog::default();
         let seen = log.clone();
+        let after_navigate = script.after_navigate.clone();
         tokio::spawn(async move {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
@@ -850,9 +886,19 @@ mod tests {
                 let cmd: Value = serde_json::from_str(&body).unwrap();
                 seen.lock().unwrap().push(cmd.clone());
                 let method = cmd["method"].as_str().unwrap_or_default().to_string();
-                let reply = json!({ "id": cmd["id"], "result": cdp_mock_result(&method) });
+                let reply = if chrome_rejects(&script, &cmd) {
+                    let error = json!({ "code": -32000, "message": "rejected by the peer" });
+                    json!({ "id": cmd["id"], "error": error })
+                } else {
+                    json!({ "id": cmd["id"], "result": cdp_mock_result(&method) })
+                };
                 let mut outgoing = vec![reply];
                 if method == "Page.navigate" {
+                    if let Some(stall) = script.stall {
+                        // Queued ahead of the client's request check.
+                        let _blocker =
+                            tokio::task::spawn_blocking(move || std::thread::sleep(stall));
+                    }
                     outgoing.extend(after_navigate.iter().cloned());
                     outgoing.push(mock_cdp_event("Page.loadEventFired", &json!({})));
                 }
@@ -865,9 +911,6 @@ mod tests {
                         return;
                     }
                 }
-                if method == "Target.closeTarget" {
-                    return;
-                }
             }
         });
         (endpoint, log)
@@ -875,11 +918,8 @@ mod tests {
 
     /// Renders `url` against a scripted peer; returns the outcome (error text
     /// on failure) and every command the client sent.
-    async fn guarded_render(
-        url: &str,
-        after_navigate: Vec<Value>,
-    ) -> (Result<(), String>, Vec<Value>) {
-        let (cdp_url, log) = spawn_scripted_cdp(after_navigate).await;
+    async fn guarded_render(url: &str, script: Peer) -> (Result<(), String>, Vec<Value>) {
+        let (cdp_url, log) = spawn_scripted_cdp(script).await;
         let outcome = render_with_browser(BrowserRenderOptions {
             url: url.to_string(),
             cdp_url,
@@ -904,14 +944,14 @@ mod tests {
 
     #[tokio::test]
     async fn render_guard_control_plain_render_ok() {
-        let (outcome, sent) = guarded_render("http://1.1.1.1/page", Vec::new()).await;
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", peer(Vec::new())).await;
         assert_eq!(outcome, Ok(()));
         assert!(sent_method(&sent, "Page.navigate"));
     }
 
     #[tokio::test]
     async fn render_guard_red_loopback_target_refused_before_navigate() {
-        let (outcome, sent) = guarded_render("http://127.0.0.1:9/admin", Vec::new()).await;
+        let (outcome, sent) = guarded_render("http://127.0.0.1:9/admin", peer(Vec::new())).await;
         let error = outcome.err().unwrap_or_default();
         assert!(
             error.contains("SSRF blocked"),
@@ -932,7 +972,7 @@ mod tests {
             Some(302),
             Some("http://127.0.0.1/"),
         );
-        let (outcome, sent) = guarded_render("http://1.1.1.1/start", vec![hop]).await;
+        let (outcome, sent) = guarded_render("http://1.1.1.1/start", peer(vec![hop])).await;
         assert!(
             sent_for(&sent, "Fetch.failRequest", "doc-1"),
             "GUARD-RED-2 302 hop to loopback was not failed"
@@ -962,7 +1002,7 @@ mod tests {
                 None,
             ),
         ];
-        let (outcome, sent) = guarded_render("http://1.1.1.1/page", events).await;
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", peer(events)).await;
         assert_eq!(
             outcome,
             Ok(()),
@@ -975,6 +1015,182 @@ mod tests {
         assert!(
             sent_for(&sent, "Fetch.continueRequest", "img-public"),
             "GUARD-RED-3 public sub-request was not continued"
+        );
+    }
+
+    fn position(sent: &[Value], method: &str) -> Option<usize> {
+        sent.iter().position(|c| c["method"] == method)
+    }
+
+    fn command<'a>(sent: &'a [Value], method: &str, request_id: &str) -> Option<&'a Value> {
+        sent.iter()
+            .find(|c| c["method"] == method && c["params"]["requestId"] == request_id)
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_top_document_resumed_with_its_status_and_sandbox() {
+        let top = paused_request("top", "http://1.1.1.1/page", "Document", Some(200), None);
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", peer(vec![top])).await;
+        let resume = command(&sent, "Fetch.continueResponse", "top")
+            .expect("GUARD-RED-4 top document was not resumed with continueResponse");
+        assert_eq!(
+            resume["params"]["responseCode"],
+            200,
+            "GUARD-RED-4 continueResponse dropped the response code: {resume}"
+        );
+        assert!(
+            resume["params"]["responseHeaders"]
+                .to_string()
+                .contains("Content-Security-Policy"),
+            "GUARD-RED-4 continueResponse lost the CSP sandbox: {resume}"
+        );
+        assert_eq!(outcome, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_allowed_redirect_resumed_as_a_response() {
+        let hop = paused_request(
+            "doc-1",
+            "http://1.1.1.1/start",
+            "Document",
+            Some(302),
+            Some("http://1.1.1.1/next"),
+        );
+        let (outcome, sent) = guarded_render("http://1.1.1.1/start", peer(vec![hop])).await;
+        assert!(
+            sent_for(&sent, "Fetch.continueResponse", "doc-1"),
+            "GUARD-RED-F3 allowed 302 not resumed with continueResponse"
+        );
+        assert!(
+            !sent_for(&sent, "Fetch.continueRequest", "doc-1"),
+            "GUARD-RED-F3 continueRequest sent for a response-stage pause"
+        );
+        assert_eq!(outcome, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_rejected_settlement_fails_the_render() {
+        let image = paused_request("img-1", "http://1.1.1.1/a.png", "Image", None, None);
+        let script = Peer {
+            reject: vec!["Fetch.continueRequest"],
+            ..peer(vec![image])
+        };
+        let (outcome, _) = guarded_render("http://1.1.1.1/page", script).await;
+        let error = outcome.err().unwrap_or_default();
+        assert!(
+            error.contains("Fetch.continueRequest"),
+            "GUARD-RED-5 a rejected settlement did not fail the render: {error:?}"
+        );
+    }
+
+    // One blocking thread, held by the peer from Page.navigate, so the
+    // request check is still waiting when the page-load deadline passes.
+    #[test]
+    fn render_guard_red_pause_in_flight_at_load_deadline_still_settled() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let image = paused_request("img-1", "http://1.1.1.1/a.png", "Image", None, None);
+        let script = Peer {
+            stall: Some(LOAD_DEADLINE_STALL),
+            ..peer(vec![image])
+        };
+        let (_, sent) = runtime.block_on(guarded_render("http://1.1.1.1/page", script));
+        assert!(
+            sent_for(&sent, "Fetch.continueRequest", "img-1"),
+            "GUARD-RED-6 a pause taken before the load deadline was never settled"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_attach_failure_still_closes_the_target() {
+        let script = Peer {
+            reject: vec!["Target.attachToTarget"],
+            ..Peer::default()
+        };
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", script).await;
+        assert!(outcome.is_err());
+        assert!(
+            sent_method(&sent, "Target.closeTarget"),
+            "GUARD-RED-7 target left open after attach failed"
+        );
+        assert!(
+            sent_method(&sent, "Target.disposeBrowserContext"),
+            "GUARD-RED-7 browser context left open after attach failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_close_error_kept_with_render_error() {
+        let hop = paused_request(
+            "doc-1",
+            "http://1.1.1.1/start",
+            "Document",
+            Some(302),
+            Some("http://127.0.0.1/"),
+        );
+        let script = Peer {
+            reject: vec!["Target.closeTarget"],
+            ..peer(vec![hop])
+        };
+        let (outcome, _) = guarded_render("http://1.1.1.1/start", script).await;
+        let error = outcome.err().unwrap_or_default();
+        assert!(error.contains("SSRF blocked"), "{error:?}");
+        assert!(
+            error.contains("Target.closeTarget"),
+            "GUARD-RED-7 close error discarded: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_env_opt_out_not_used_by_test_render() {
+        // A range no other test touches. Set and never removed, so a
+        // parallel reader cannot race a removal.
+        // SAFETY: tests in this binary only read this variable.
+        unsafe { std::env::set_var(nab::ssrf::ALLOWLIST_ENV, "10.77.0.0/16") };
+        let (outcome, sent) = guarded_render("http://10.77.0.9/", peer(Vec::new())).await;
+        let error = outcome.err().unwrap_or_default();
+        assert!(
+            error.contains("SSRF blocked"),
+            "GUARD-RED-8 test render followed the env opt-out: {error:?}"
+        );
+        assert!(!sent_method(&sent, "Page.navigate"));
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_websockets_blocked_before_navigate() {
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", peer(Vec::new())).await;
+        assert_eq!(outcome, Ok(()));
+        let navigate = position(&sent, "Page.navigate").unwrap();
+        let blocked = position(&sent, "Network.setBlockedURLs")
+            .expect("GUARD-RED-b no Network.setBlockedURLs");
+        assert!(blocked < navigate, "GUARD-RED-b WebSockets blocked after navigate");
+        let patterns = sent[blocked]["params"].to_string();
+        assert!(
+            patterns.contains("ws://") && patterns.contains("wss://"),
+            "GUARD-RED-b missing ws/wss patterns: {patterns}"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_guard_red_fresh_context_and_no_service_worker() {
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", peer(Vec::new())).await;
+        assert_eq!(outcome, Ok(()));
+        let navigate = position(&sent, "Page.navigate").unwrap();
+        let bypass = position(&sent, "Network.setBypassServiceWorker")
+            .expect("GUARD-RED-c service workers not bypassed");
+        assert!(bypass < navigate);
+        assert_eq!(sent[bypass]["params"]["bypass"], true);
+        let context = position(&sent, "Target.createBrowserContext")
+            .expect("GUARD-RED-c no fresh browser context");
+        let target = position(&sent, "Target.createTarget").unwrap();
+        assert!(context < target);
+        assert_eq!(sent[target]["params"]["browserContextId"], "context-1");
+        assert!(
+            sent_method(&sent, "Target.disposeBrowserContext"),
+            "GUARD-RED-c browser context not disposed"
         );
     }
 }
