@@ -14,7 +14,6 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
-use nab::NabError;
 use nab::content::budget::{max_tokens_with_output_headroom, truncate_to_budget};
 
 use super::output::{output_body, write_stdout_line};
@@ -109,13 +108,10 @@ async fn render_with_browser(options: BrowserRenderOptions) -> Result<BrowserRen
 
 async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderResult> {
     let deadline = tokio::time::Instant::now() + options.render_timeout;
-    // Refuse a bad target before a browser is involved at all.
-    let preflight = check_off_thread(
-        options.url.clone(),
-        options.policy.clone(),
-        nab::ssrf::validate_render_target,
-    );
-    within(deadline, preflight).await??;
+    // The proxy checks the target first, under the shared lookup cap, so a
+    // bad target is refused before a browser is involved at all.
+    let starting = nab::render_proxy::RenderProxy::start(options.policy.clone(), &options.url);
+    let proxy = within(deadline, starting).await??;
     require_local_cdp(&options.cdp_url)?;
 
     let mut request = options
@@ -140,9 +136,6 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
         .await?
         .context("failed to connect to CDP WebSocket endpoint")?;
     let mut client = CdpClient::new(stream, deadline);
-    let proxy = nab::render_proxy::RenderProxy::start(options.policy.clone())
-        .await
-        .context("failed to start the render proxy")?;
 
     let mut context_id = None;
     let rendered = render_target(&mut client, &options, &proxy, &mut context_id).await;
@@ -237,6 +230,14 @@ async fn drive_render(
     let session = Some(session_id);
     client.command("Page.enable", json!({}), session).await?;
     client.command("Runtime.enable", json!({}), session).await?;
+    // Every target this page opens (a popup, a frame or a worker in its own
+    // process) is attached paused: a popup is closed before it runs, anything
+    // else resumes under the page's other guards. Scoped to this page's
+    // session, so nothing else in the user's browser is touched.
+    let children = json!({ "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true });
+    client
+        .command("Target.setAutoAttach", children, session)
+        .await?;
     // Fetch never pauses WebSocket traffic, so block it outright; a service
     // worker would serve requests from a cache the guard never sees.
     let block = |scheme: &str| json!({ "urlPattern": format!("{scheme}://*:*/*"), "block": true });
@@ -292,8 +293,11 @@ async fn drive_render(
     let navigated = client
         .command("Page.navigate", json!({ "url": options.url }), session)
         .await?;
-    // A navigation Chrome could not start has no DOM worth reading.
+    // A navigation Chrome could not start has no DOM worth reading; a proxy
+    // denial of it (or of a redirect hop) is the more precise error.
     if let Some(error) = navigated.get("errorText").and_then(Value::as_str) {
+        client.await_settlements().await?;
+        refuse_denied_main_frame(client, &options.url, proxy)?;
         bail!("browser navigation failed: {error}");
     }
 
@@ -306,43 +310,52 @@ async fn drive_render(
     client.drain_until(settle_end).await?;
     client.await_settlements().await?;
     refuse_denied_main_frame(client, &options.url, proxy)?;
-
-    let eval_result = client
-        .command(
-            "Runtime.evaluate",
-            json!({
-                "expression": r#"(() => {
-                    const root = document.documentElement;
-                    return {
-                        url: location.href,
-                        title: document.title || "",
-                        html: root ? root.outerHTML : ""
-                    };
-                })()"#,
-                "returnByValue": true,
-                "awaitPromise": true
-            }),
-            session,
-        )
-        .await?;
-    if let Some(exception) = eval_result.get("exceptionDetails") {
-        bail!("browser DOM extraction failed: {exception}");
-    }
-    // Pauses settled while the DOM was read: their replies count too.
-    client.await_settlements().await?;
-    let dom: RenderedDom = serde_json::from_value(
-        eval_result
-            .get("result")
-            .and_then(|result| result.get("value"))
-            .cloned()
-            .context("CDP Runtime.evaluate response did not include a by-value DOM result")?,
-    )
-    .context("failed to decode rendered DOM payload")?;
-    // Fail closed: if the shown document never passed the document hook,
-    // its frames were not refused either; its DOM is not returned.
-    if let Some(why) = nab::render_proxy::unhooked_page(&client.hooked_urls, &dom.url) {
+    // Fail closed: the document now shown (the main frame's last commit;
+    // fragment and history changes keep it) must have passed the document
+    // hook, or its frames were never refused. Its DOM is read under that
+    // same document only.
+    let Some((loader, shown)) = client.committed.clone() else {
+        bail!("the render page never committed a document");
+    };
+    if let Some(why) = nab::render_proxy::unhooked_page(&client.hooked_urls, &shown) {
         bail!("{why}");
     }
+
+    read_committed_dom(client, session_id, &loader, options, proxy).await
+}
+
+/// Script that snapshots the shown document for the render.
+const DOM_SNAPSHOT: &str = "(() => { const el = document.documentElement; \
+    return { url: location.href, title: document.title || '', html: el ? el.outerHTML : '' }; })()";
+
+/// Reads the DOM of the document `loader` committed, then makes sure it is
+/// still that document and that nothing was denied or overspent meanwhile.
+async fn read_committed_dom(
+    client: &mut CdpClient,
+    session_id: &str,
+    loader: &str,
+    options: &BrowserRenderOptions,
+    proxy: &nab::render_proxy::RenderProxy,
+) -> Result<RenderedDom> {
+    let snapshot = json!({ "expression": DOM_SNAPSHOT, "returnByValue": true, "awaitPromise": true });
+    let reply = client
+        .command("Runtime.evaluate", snapshot, Some(session_id))
+        .await?;
+    if let Some(thrown) = reply.get("exceptionDetails") {
+        bail!("browser DOM extraction failed: {thrown}");
+    }
+    // Pauses settled during the read count as well.
+    client.await_settlements().await?;
+    let value = reply["result"]["value"].clone();
+    if value.is_null() {
+        bail!("CDP Runtime.evaluate gave no by-value DOM result");
+    }
+    let dom: RenderedDom =
+        serde_json::from_value(value).context("failed to decode rendered DOM payload")?;
+    if client.committed.as_ref().map(|(id, _)| id.as_str()) != Some(loader) {
+        bail!("the render page changed documents while its DOM was read");
+    }
+    refuse_denied_main_frame(client, &options.url, proxy)?;
     Ok(dom)
 }
 
@@ -363,10 +376,13 @@ async fn confirm_proxy_reachable(
 ) -> Result<()> {
     let until = tokio::time::Instant::now() + CHALLENGE_TIMEOUT;
     let challenge = json!({ "url": proxy.challenge_url() });
-    // Chrome may call a 204 an aborted navigation; only the proxy's view counts.
-    client
-        .command("Page.navigate", challenge, Some(session_id))
-        .await?;
+    // Chrome may call a 204 an aborted navigation; only the proxy's view
+    // counts. The navigate reply is inside the same bound as the check.
+    let navigate = client.command("Page.navigate", challenge, Some(session_id));
+    let Ok(navigated) = tokio::time::timeout_at(until, navigate).await else {
+        bail!("the browser's network is not reachable from nab's render proxy");
+    };
+    navigated?;
     while !proxy.challenge_seen() {
         let now = tokio::time::Instant::now();
         if now >= until {
@@ -637,6 +653,10 @@ struct CdpClient {
     settlements: HashMap<u64, String>,
     /// Main-frame document URLs the document hook let through.
     hooked_urls: Vec<String>,
+    /// The main frame's last committed document: `(loaderId, url)` from
+    /// `Page.frameNavigated`, its URL without the fragment. Fragment
+    /// changes and `history` edits keep it; a new document replaces it.
+    committed: Option<(String, String)>,
     /// URLs the main frame navigated to or was asked to, from CDP events.
     main_frame_urls: Vec<String>,
     /// Reads, writes and request checks past this fail with the timeout error.
@@ -660,6 +680,7 @@ impl CdpClient {
             guard: None,
             settlements: HashMap::new(),
             hooked_urls: Vec::new(),
+            committed: None,
             main_frame_urls: Vec::new(),
             deadline,
         }
@@ -710,6 +731,10 @@ impl CdpClient {
         let response_stage = params.get("responseStatusCode").is_some()
             || params.get("responseErrorReason").is_some();
         if !response_stage {
+            // Every main-frame document request, sent or not yet committed,
+            // counts as the page for a proxy denial.
+            let url = params["request"]["url"].as_str().unwrap_or_default();
+            self.main_frame_urls.push(url.to_string());
             let go = json!({ "requestId": id });
             self.send_only("Fetch.continueRequest", go, &session)
                 .await?;
@@ -730,6 +755,30 @@ impl CdpClient {
         Ok(true)
     }
 
+    /// Handles a target the page opened, attached paused: a popup (`page`)
+    /// is closed before it runs anything; a frame or worker resumes.
+    /// `Ok(false)` for any other frame.
+    async fn gate_attached(&mut self, frame: &Value) -> Result<bool> {
+        if frame["method"] != "Target.attachedToTarget" {
+            return Ok(false);
+        }
+        let params = &frame["params"];
+        let info = &params["targetInfo"];
+        if info["type"] == "page" {
+            let close = json!({ "targetId": info["targetId"] });
+            let id = self.next_id;
+            self.next_id += 1;
+            let message = json!({ "id": id, "method": "Target.closeTarget", "params": close });
+            self.write("Target.closeTarget", &message).await?;
+            self.settlements.insert(id, "Target.closeTarget".to_string());
+        } else {
+            let child = params["sessionId"].as_str().unwrap_or_default().to_string();
+            self.send_only("Runtime.runIfWaitingForDebugger", json!({}), &child)
+                .await?;
+        }
+        Ok(true)
+    }
+
     /// Keeps the URL of a main-frame navigation event, so a proxy denial of
     /// it can be told apart from a denied sub-resource.
     fn note_main_frame_url(&mut self, frame: &Value) {
@@ -744,6 +793,9 @@ impl CdpClient {
                 params["url"].as_str()
             }
             Some("Page.frameNavigated") if params["frame"]["id"] == guard.main_frame.as_str() => {
+                let loader = params["frame"]["loaderId"].as_str().unwrap_or_default();
+                let at = params["frame"]["url"].as_str().unwrap_or_default();
+                self.committed = Some((loader.to_string(), at.to_string()));
                 params["frame"]["url"].as_str()
             }
             _ => None,
@@ -766,6 +818,9 @@ impl CdpClient {
             return Ok(None);
         }
         self.note_main_frame_url(&frame);
+        if self.gate_attached(&frame).await? {
+            return Ok(None);
+        }
         if self.settle_paused(&frame).await? {
             return Ok(None);
         }
@@ -959,20 +1014,6 @@ fn timed_out() -> anyhow::Error {
     anyhow!("browser rendering timed out")
 }
 
-/// Runs an SSRF `check` on `url` off the async workers (it may resolve DNS).
-async fn check_off_thread(
-    url: String,
-    policy: nab::ssrf::SsrfPolicy,
-    check: fn(&url::Url, &nab::ssrf::SsrfPolicy) -> Result<(), NabError>,
-) -> Result<(), NabError> {
-    tokio::task::spawn_blocking(move || {
-        let parsed = url::Url::parse(&url).map_err(|e| NabError::InvalidUrl(e.to_string()))?;
-        check(&parsed, &policy)
-    })
-    .await
-    .unwrap_or_else(|e| Err(NabError::SsrfBlocked(format!("request check failed: {e}"))))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1125,6 +1166,9 @@ mod tests {
         hold_dispose: Option<Duration>,
         /// Whether the shown document's response reaches the hook.
         top_document: TopDocument,
+        /// `location.href` the DOM read reports, when not the committed URL
+        /// (a fragment or a `history.replaceState` rewrite).
+        dom_url: Option<&'static str>,
     }
 
     /// How the document the render reads reaches the Document response hook.
@@ -1254,6 +1298,27 @@ mod tests {
     /// closes the CDP connection).
     type ScriptedCdp = (String, CommandLog, ProxyLog, tokio::task::JoinHandle<()>);
 
+    /// How the peer answers `cmd`: Chrome's refusal when `chrome_rejects`
+    /// says so, else the mock result with this script's overrides. A held
+    /// `createTarget` reply is held here.
+    async fn scripted_reply(script: &Peer, cmd: &Value) -> Value {
+        let method = cmd["method"].as_str().unwrap_or_default();
+        if let ("Target.createTarget", Some(hold)) = (method, script.create_delay) {
+            tokio::time::sleep(hold).await;
+        }
+        if chrome_rejects(script, cmd) {
+            let refusal = json!({ "code": -32000, "message": "rejected by the peer" });
+            return json!({ "id": cmd["id"], "error": refusal });
+        }
+        let mut answer = cdp_mock_result(method);
+        match (method, script.navigate_error, script.dom_url) {
+            ("Page.navigate", Some(text), _) => answer["errorText"] = json!(text),
+            ("Runtime.evaluate", _, Some(href)) => answer["result"]["value"]["url"] = json!(href),
+            _ => {}
+        }
+        json!({ "id": cmd["id"], "result": answer })
+    }
+
     async fn spawn_scripted_cdp(script: Peer) -> ScriptedCdp {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
@@ -1273,6 +1338,12 @@ mod tests {
             TopDocument::OtherFrame => after_navigate.push(shown("frame-child")),
             TopDocument::Missing => {}
         }
+        // Then Chrome commits the main frame's document (URL without the
+        // fragment), whether or not the hook saw it.
+        let commit = json!({
+            "frame": { "id": "frame-main", "loaderId": "loader-1", "url": RENDERED_URL }
+        });
+        after_navigate.push(mock_cdp_event("Page.frameNavigated", &commit));
         let peer_task = tokio::spawn(async move {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
@@ -1307,23 +1378,7 @@ mod tests {
                     }
                     continue;
                 }
-                let mut result = cdp_mock_result(&method);
-                if method == "Page.navigate"
-                    && let Some(error) = script.navigate_error
-                {
-                    result["errorText"] = json!(error);
-                }
-                if method == "Target.createTarget"
-                    && let Some(delay) = script.create_delay
-                {
-                    tokio::time::sleep(delay).await;
-                }
-                let reply = if chrome_rejects(&script, &cmd) {
-                    let error = json!({ "code": -32000, "message": "rejected by the peer" });
-                    json!({ "id": cmd["id"], "error": error })
-                } else {
-                    json!({ "id": cmd["id"], "result": result })
-                };
+                let reply = scripted_reply(&script, &cmd).await;
                 if method.starts_with("Fetch.")
                     && let Some(id) = cmd["params"]["requestId"].as_str()
                 {
@@ -1689,24 +1744,18 @@ mod tests {
 
     #[tokio::test]
     async fn render_guard_red_settlement_during_dom_read_still_checked() {
-        let late = paused_request(
-            "doc-late",
-            "http://1.1.1.1/page",
-            "Document",
-            Some(200),
-            None,
-        );
+        // A request-stage pause arriving during the read: the earlier pauses
+        // are response-stage, so only this settlement is rejected.
+        let late = paused_request("doc-late", "http://1.1.1.1/page", "Document", None, None);
         let script = Peer {
             before_dom: vec![late],
-            reject: vec!["Fetch.continueResponse"],
-            // No earlier pause: only the one during the DOM read is rejected.
-            top_document: TopDocument::Missing,
+            reject: vec!["Fetch.continueRequest"],
             ..Peer::default()
         };
         let (outcome, _) = guarded_render("http://1.1.1.1/page", script).await;
         let error = outcome.err().unwrap_or_default();
         assert!(
-            error.contains("Fetch.continueResponse"),
+            error.contains("Fetch.continueRequest"),
             "GUARD-RED-C a settlement rejected after the DOM read went unnoticed: {error:?}"
         );
     }
@@ -2207,6 +2256,70 @@ mod tests {
         ] {
             assert!(source.contains(name), "{name} left in place: {source}");
         }
+    }
+
+    #[tokio::test]
+    async fn proxy_rewritten_url_on_the_same_document_still_renders() {
+        // The committed document passed the hook; the page then changed its
+        // own URL (fragment, replaceState). That is not a new document.
+        let script = Peer {
+            dom_url: Some("https://example.test/moved?x=1#section"),
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn proxy_new_document_during_the_dom_read_fails() {
+        let commit = json!({
+            "frame": { "id": "frame-main", "loaderId": "loader-2", "url": RENDERED_URL }
+        });
+        let script = Peer {
+            before_dom: vec![mock_cdp_event("Page.frameNavigated", &commit)],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains("changed documents"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn proxy_popup_closed_paused_and_other_children_resumed() {
+        let attached = |session: &str, target: &str, kind: &str| {
+            let params = json!({
+                "sessionId": session,
+                "targetInfo": { "targetId": target, "type": kind, "openerId": "target-1" },
+                "waitingForDebugger": true,
+            });
+            mock_cdp_event("Target.attachedToTarget", &params)
+        };
+        let script = Peer {
+            after_navigate: vec![
+                attached("popup-session", "popup-1", "page"),
+                attached("worker-session", "worker-1", "worker"),
+            ],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+        // Auto-attach pauses new targets, on this page's session only.
+        let gate = index_where(&r.sent, "Target.setAutoAttach", |p| {
+            p["autoAttach"] == true && p["waitForDebuggerOnStart"] == true
+        });
+        let first_nav = index_where(&r.sent, "Page.navigate", |_| true);
+        assert!(gate.is_some() && gate < first_nav, "no paused auto-attach before navigating");
+        assert_eq!(r.sent[gate.unwrap_or_default()]["sessionId"], "session-1");
+        // The popup is closed and never resumed; the worker resumes.
+        let closed = index_where(&r.sent, "Target.closeTarget", |p| p["targetId"] == "popup-1");
+        assert!(closed.is_some(), "the popup was not closed");
+        let resumed = |session: &str| {
+            r.sent.iter().any(|c| {
+                c["method"] == "Runtime.runIfWaitingForDebugger" && c["sessionId"] == session
+            })
+        };
+        assert!(!resumed("popup-session"), "the popup was resumed");
+        assert!(resumed("worker-session"), "a paused worker was left paused");
     }
 
     #[tokio::test]

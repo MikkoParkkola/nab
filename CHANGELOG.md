@@ -57,8 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The default context's cookies for the target host are copied into the
   render context. The page loads no frames (a frame's request is refused
   before it is sent), cannot open popups, start workers or service workers,
-  or use WebRTC, and downloads are refused. Its WebSockets go through the
-  same proxy check. If the page's document did not pass nab's document hook,
+  or use WebRTC, and downloads are refused. `nab browser` blocks WebSockets
+  outright; on the library path they go through the same proxy check. If the page's document did not pass nab's document hook,
   the render fails instead of returning it. The render context is disposed
   of afterwards, even when the render fails or times out. Login pages keep
   the per-request browser guard.

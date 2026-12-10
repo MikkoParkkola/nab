@@ -51,6 +51,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longest request or response head accepted, in bytes.
 const MAX_HEAD: usize = 64 * 1024;
 
+/// Largest single chunk accepted in a chunked body: no more than the whole
+/// render may move, so a huge declared size fails at once.
+const MAX_CHUNK: u64 = RENDER_BYTE_BUDGET as u64;
+
 static LOOKUPS: Semaphore = Semaphore::const_new(MAX_LOOKUPS);
 
 /// Checks a destination and returns the one address nab may dial for it.
@@ -141,12 +145,17 @@ pub struct RenderProxy {
 }
 
 impl RenderProxy {
-    /// Starts a proxy on `127.0.0.1:0` that checks every destination against
-    /// `policy` and dials the address the check pinned.
+    /// Starts a proxy on `127.0.0.1:0` for a render of `target`: first checks
+    /// `target` as a render target, then serves, checking every destination
+    /// against `policy` and dialling the address the check pinned. The
+    /// target check runs under the same process-wide lookup cap and bound as
+    /// every other check, so a hung DNS lookup cannot hold a render.
     ///
     /// # Errors
-    /// Fails if the loopback listener cannot be bound.
-    pub async fn start(policy: SsrfPolicy) -> std::io::Result<Self> {
+    /// [`NabError::SsrfBlocked`] when `target` is refused or its check does
+    /// not finish in time; [`NabError::NetworkError`] when the loopback
+    /// listener cannot be bound.
+    pub async fn start(policy: SsrfPolicy, target: &str) -> Result<Self, NabError> {
         let check: Check = Arc::new(crate::ssrf::validate_url_with_policy);
         let dial: Dial = Arc::new(|addr| Box::pin(TcpStream::connect(addr)));
         let seams = Seams {
@@ -155,7 +164,33 @@ impl RenderProxy {
             budget: RENDER_BYTE_BUDGET,
             lookups: &LOOKUPS,
         };
-        Self::start_with(policy, seams).await
+        let proxy = Self::start_with(policy, seams)
+            .await
+            .map_err(|e| NabError::NetworkError(format!("render proxy cannot listen: {e}")))?;
+        proxy.check_target(target).await?;
+        Ok(proxy)
+    }
+
+    /// Checks the render target off the async workers, under the lookup cap
+    /// and the lookup bound.
+    async fn check_target(&self, target: &str) -> Result<(), NabError> {
+        let url = url::Url::parse(target).map_err(|e| {
+            NabError::SsrfBlocked(format!("unparseable render target {target}: {e}"))
+        })?;
+        let too_slow = || NabError::SsrfBlocked(format!("checking {target} took too long"));
+        let permit = tokio::time::timeout(LOOKUP_TIMEOUT, self.shared.lookups.acquire())
+            .await
+            .map_err(|_| too_slow())?
+            .map_err(|_| too_slow())?;
+        let policy = self.shared.policy.clone();
+        let check = tokio::task::spawn_blocking(move || {
+            let _slot = permit;
+            crate::ssrf::validate_render_target(&url, &policy)
+        });
+        tokio::time::timeout(LOOKUP_TIMEOUT, check)
+            .await
+            .map_err(|_| too_slow())?
+            .map_err(|_| too_slow())?
     }
 
     pub(crate) async fn start_with(policy: SsrfPolicy, seams: Seams) -> std::io::Result<Self> {
@@ -308,24 +343,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     }
 
     /// The next message head (without its blank line), or `None` at end of
-    /// stream or past [`MAX_HEAD`].
+    /// stream or when it would take more than [`MAX_HEAD`] bytes.
     async fn head(&mut self) -> Option<String> {
-        loop {
-            if let Some(end) = find(&self.buf, b"\r\n\r\n") {
-                let head: Vec<u8> = self.buf.drain(..end + 4).collect();
-                return String::from_utf8(head[..end].to_vec()).ok();
-            }
-            if self.buf.len() > MAX_HEAD || !self.fill().await {
-                return None;
-            }
-        }
+        let mut head = self.through(b"\r\n\r\n").await?;
+        head.truncate(head.len() - 4);
+        String::from_utf8(head).ok()
     }
 
-    /// The next CRLF-terminated line, terminator included.
+    /// The next CRLF-terminated line, terminator included, within
+    /// [`MAX_HEAD`] bytes.
     async fn line(&mut self) -> Option<Vec<u8>> {
+        self.through(b"\r\n").await
+    }
+
+    /// The bytes up to and including the next `delimiter`. The limit counts
+    /// every byte consumed, so a delimiter arriving in the same read that
+    /// crosses [`MAX_HEAD`] does not let an oversized message through.
+    async fn through(&mut self, delimiter: &[u8]) -> Option<Vec<u8>> {
         loop {
-            if let Some(end) = find(&self.buf, b"\r\n") {
-                return Some(self.buf.drain(..end + 2).collect());
+            if let Some(start) = find(&self.buf, delimiter) {
+                let end = start + delimiter.len();
+                return (end <= MAX_HEAD).then(|| self.buf.drain(..end).collect());
             }
             if self.buf.len() > MAX_HEAD || !self.fill().await {
                 return None;
@@ -517,9 +555,17 @@ where
                     }
                 }
             }
-            // The chunk and its CRLF.
-            if !copy_exact(from, to, size + 2, shared).await {
+            // The chunk, then exactly the CRLF that must end it.
+            if size > MAX_CHUNK || !copy_exact(from, to, size, shared).await {
                 return false;
+            }
+            match from.line().await {
+                Some(end) if end == b"\r\n" => {
+                    if !send(to, &end, shared).await {
+                        return false;
+                    }
+                }
+                _ => return false,
             }
         },
     }
@@ -557,20 +603,26 @@ async fn dial(shared: &Shared, addr: SocketAddr) -> Option<TcpStream> {
         .ok()
 }
 
-/// Sends the fixed denial and records `url`.
+/// Sends the fixed denial and records `url`. The recorded URL and the reply
+/// are charged to the byte budget, which bounds the denial log too: a page
+/// that floods denials runs out of budget and fails the render.
 async fn deny<S: AsyncWrite + Unpin>(client: &mut S, url: &str, shared: &Shared) {
+    if !shared.spend(url.len()) {
+        return;
+    }
     shared.deny(url);
     let response = format!(
         "HTTP/1.1 403 Forbidden\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{DENIAL_BODY}",
         DENIAL_BODY.len()
     );
-    let _ = client.write_all(response.as_bytes()).await;
+    send(client, response.as_bytes(), shared).await;
 }
 
-/// Sends a bare status (no body) that ends the connection.
-async fn refuse<S: AsyncWrite + Unpin>(client: &mut S, status: &str) {
+/// Sends a bare status (no body) that ends the connection, charged to the
+/// byte budget like every other byte the proxy writes.
+async fn refuse<S: AsyncWrite + Unpin>(client: &mut S, status: &str, shared: &Shared) {
     let response = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-    let _ = client.write_all(response.as_bytes()).await;
+    send(client, response.as_bytes(), shared).await;
 }
 
 /// The upstream connection a client connection is reusing, keyed by the
@@ -582,7 +634,7 @@ async fn serve_client(mut client: Wire<TcpStream>, shared: Arc<Shared>) {
     let mut upstream: Upstream = None;
     while let Some(raw) = client.head().await {
         let Some(head) = Head::parse(&raw) else {
-            refuse(&mut client.stream, "400 Bad Request").await;
+            refuse(&mut client.stream, "400 Bad Request", &shared).await;
             return;
         };
         if head.first[0].eq_ignore_ascii_case("CONNECT") {
@@ -598,8 +650,9 @@ async fn serve_client(mut client: Wire<TcpStream>, shared: Arc<Shared>) {
 /// CONNECT: check the authority, dial the pin, answer 200 and splice.
 async fn tunnel(mut client: Wire<TcpStream>, head: &Head, shared: &Arc<Shared>) {
     let authority = head.first[1].clone();
-    let Ok(url) = url::Url::parse(&format!("https://{authority}/")) else {
-        refuse(&mut client.stream, "400 Bad Request").await;
+    let target = format!("https://{authority}/");
+    let Some(url) = url::Url::parse(&target).ok() else {
+        refuse(&mut client.stream, "400 Bad Request", shared).await;
         return;
     };
     let Some(addr) = pinned(shared, url).await else {
@@ -607,7 +660,7 @@ async fn tunnel(mut client: Wire<TcpStream>, head: &Head, shared: &Arc<Shared>) 
         return;
     };
     let Some(upstream) = dial(shared, addr).await else {
-        refuse(&mut client.stream, "502 Bad Gateway").await;
+        refuse(&mut client.stream, "502 Bad Gateway", shared).await;
         return;
     };
     let established = b"HTTP/1.1 200 Connection Established\r\n\r\n";
@@ -660,12 +713,12 @@ async fn exchange(
         Ok(url) if url.scheme() == "http" => url,
         // Only absolute-form http targets; https arrives via CONNECT.
         _ => {
-            refuse(&mut client.stream, "400 Bad Request").await;
+            refuse(&mut client.stream, "400 Bad Request", shared).await;
             return false;
         }
     };
     let Some(body) = framing(head, true) else {
-        refuse(&mut client.stream, "400 Bad Request").await;
+        refuse(&mut client.stream, "400 Bad Request", shared).await;
         return false;
     };
     if url.host_str() == Some(CHALLENGE_HOST) {
@@ -682,7 +735,7 @@ async fn exchange(
     );
     if upstream.as_ref().is_none_or(|(open, _)| *open != key) {
         let Some(stream) = dial(shared, addr).await else {
-            refuse(&mut client.stream, "502 Bad Gateway").await;
+            refuse(&mut client.stream, "502 Bad Gateway", shared).await;
             return false;
         };
         *upstream = Some((key, Wire::new(stream)));
@@ -724,13 +777,19 @@ async fn relay_response(
             // An upgrade would turn this exchange into a tunnel.
             return None;
         }
+        // Framing is settled before anything reaches the client, so an
+        // ambiguous response is never half-forwarded.
+        let body = if (100..200).contains(&status) {
+            Framing::None
+        } else {
+            response_framing(&head, method)?
+        };
         if !send(client, &head.to_wire(first.trim_end()), shared).await {
             return None;
         }
         if (100..200).contains(&status) {
             continue;
         }
-        let body = response_framing(&head, method)?;
         if !copy_body(server, client, body, shared).await {
             return None;
         }
@@ -777,19 +836,25 @@ pub fn unhooked_page(hooked: &[String], shown: &str) -> Option<String> {
 }
 
 /// Whether a cookie stored for `cookie_domain` goes with requests to `host`
-/// (exact host, or a subdomain of a dot-scoped domain).
+/// (RFC 6265 5.4): a host-only cookie (no leading dot, as Chrome reports it)
+/// matches that exact host; a domain cookie (`.a.test`) also matches its
+/// subdomains.
 #[must_use]
 pub fn cookie_applies(host: &str, cookie_domain: &str) -> bool {
-    let bare = cookie_domain.strip_prefix('.').unwrap_or(cookie_domain);
+    let (bare, domain_cookie) = match cookie_domain.strip_prefix('.') {
+        Some(rest) => (rest, true),
+        None => (cookie_domain, false),
+    };
     if bare.is_empty() {
         return false;
     }
     let host = host.to_ascii_lowercase();
     let bare = bare.to_ascii_lowercase();
     host == bare
-        || host
-            .strip_suffix(bare.as_str())
-            .is_some_and(|rest| rest.ends_with('.'))
+        || (domain_cookie
+            && host
+                .strip_suffix(bare.as_str())
+                .is_some_and(|rest| rest.ends_with('.')))
 }
 
 /// Turns one cookie as `Storage.getCookies` reports it into the
@@ -1121,6 +1186,89 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
     }
 
+    /// Sends `bytes` raw and returns whatever the proxy answers before it
+    /// closes, bounded so a wrong implementation fails instead of hanging.
+    async fn send_raw(proxy: &RenderProxy, bytes: &[u8]) -> Vec<u8> {
+        let Ok(mut conn) = TcpStream::connect(("127.0.0.1", proxy.port)).await else {
+            // A halted proxy no longer listens.
+            return Vec::new();
+        };
+        let _ = conn.write_all(bytes).await;
+        let mut answer = Vec::new();
+        let reading = conn.read_to_end(&mut answer);
+        let _ = tokio::time::timeout(Duration::from_secs(5), reading).await;
+        answer
+    }
+
+    /// One GET for `a.test` through a proxy whose origin answers `reply`.
+    async fn exchange_with(reply: &'static str) -> Vec<u8> {
+        let (server, _) = origin(reply).await;
+        let (proxy, _) = test_proxy(server).await;
+        send_raw(&proxy, b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n").await
+    }
+
+    #[tokio::test]
+    async fn ambiguous_response_framing_forwards_nothing() {
+        let reply = "HTTP/1.1 200 OK\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n";
+        let answer = exchange_with(reply).await;
+        assert_eq!(answer, Vec::<u8>::new(), "{:?}", String::from_utf8_lossy(&answer));
+    }
+
+    #[tokio::test]
+    async fn huge_chunk_sizes_end_the_exchange() {
+        // Sizes that wrap when two is added for the CRLF.
+        for size in ["ffffffffffffffff", "fffffffffffffffe"] {
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{size}\r\nabc\r\n0\r\n\r\n"
+            );
+            let answer = exchange_with(Box::leak(reply.into_boxed_str())).await;
+            let text = String::from_utf8_lossy(&answer);
+            assert!(!text.contains("abc"), "{size}: chunk data relayed: {text:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_without_its_crlf_ends_the_exchange() {
+        let reply = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabcXY0\r\n\r\n";
+        let answer = exchange_with(reply).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(!text.contains("XY"), "bad chunk terminator relayed: {text:?}");
+    }
+
+    #[tokio::test]
+    async fn denials_are_charged_to_the_budget() {
+        let calls = Arc::new(Calls::default());
+        let check = fake_check(calls.clone());
+        let proxy = proxy_with(check, fake_dial(calls, pin(PIN_A)), 2_000).await;
+        let path = "p".repeat(100);
+        let request = format!("GET http://c.test/{path} HTTP/1.1\r\nHost: c.test\r\n\r\n");
+        for _ in 0..20 {
+            let _ = send_raw(&proxy, request.as_bytes()).await;
+        }
+        // Each denial costs its URL plus the 403; 20 of them exceed 2000 bytes.
+        assert!(proxy.budget_exhausted(), "denials were free");
+        assert!(proxy.denials().len() < 20, "denial log grew past the budget");
+        assert_eq!(
+            proxy.denials().first().map(String::as_str),
+            Some(format!("http://c.test/{path}").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn head_over_the_limit_refused_even_with_its_terminator() {
+        let (server, seen) = origin(OK_HELLO).await;
+        let (proxy, calls) = test_proxy(server).await;
+        // Over the limit by a little, terminator included: a reader that
+        // checks the limit only while still searching would accept it.
+        let pad = "x".repeat(MAX_HEAD - 30);
+        let request = format!("GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nX-Pad: {pad}\r\n\r\n");
+        let answer = send_raw(&proxy, request.as_bytes()).await;
+        assert_no_dial(&calls);
+        assert!(seen.lock().unwrap().is_empty(), "oversized head forwarded");
+        let text = String::from_utf8_lossy(&answer);
+        assert!(!text.starts_with("HTTP/1.1 200"), "{text:?}");
+    }
+
     #[tokio::test]
     async fn origin_form_request_refused() {
         let (server, _) = origin(OK_HELLO).await;
@@ -1429,8 +1577,9 @@ mod tests {
 
     #[tokio::test]
     async fn start_uses_the_process_wide_lookup_cap() {
-        let first = RenderProxy::start(SsrfPolicy::deny_all()).await.unwrap();
-        let second = RenderProxy::start(SsrfPolicy::deny_all()).await.unwrap();
+        let target = "http://1.1.1.1/";
+        let first = RenderProxy::start(SsrfPolicy::deny_all(), target).await.unwrap();
+        let second = RenderProxy::start(SsrfPolicy::deny_all(), target).await.unwrap();
         // Every render shares the one static cap; none gets its own.
         assert!(std::ptr::eq(first.shared.lookups, &raw const LOOKUPS));
         assert!(std::ptr::eq(first.shared.lookups, second.shared.lookups));
@@ -1573,6 +1722,8 @@ mod tests {
             ("a.test", ".a.test", true),
             ("www.a.test", ".a.test", true),
             ("a.test", "a.test", true),
+            // A host-only cookie (no leading dot) is for that exact host.
+            ("www.a.test", "a.test", false),
             ("WWW.A.TEST", ".a.test", true),
             ("evila.test", ".a.test", false),
             ("a.test.evil", ".a.test", false),
