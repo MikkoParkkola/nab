@@ -783,7 +783,10 @@ async fn log_document_csp(page: &chromiumoxide::Page) {
                 .filter(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"))
                 .map(|(_, value)| value.to_string())
                 .collect();
-            debug!("document {} reached the page with CSP {csp:?}", event.response.url);
+            debug!(
+                "document {} reached the page with CSP {csp:?}",
+                event.response.url
+            );
         }
     });
 }
