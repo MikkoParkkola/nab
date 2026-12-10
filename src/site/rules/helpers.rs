@@ -62,24 +62,31 @@ pub(super) async fn fetch_and_extract_json(
     let json: serde_json::Value = serde_json::from_str(&body)
         .with_context(|| format!("failed to parse JSON from additional fetch '{url}'"))?;
 
-    let fields = json_config
+    Ok(extract_json_config_fields(&json, json_config))
+}
+
+/// Extract the fields `json_config` names from `json`; array paths (`[]`)
+/// are comma-joined, and paths that match nothing are left out.
+pub(super) fn extract_json_config_fields(
+    json: &serde_json::Value,
+    json_config: &JsonConfig,
+) -> HashMap<String, String> {
+    json_config
         .0
         .iter()
         .filter_map(|(name, path)| {
             let value = if path.contains("[]") {
-                let arr = json_path::extract_array(&json, path);
+                let arr = json_path::extract_array(json, path);
                 if arr.is_empty() {
                     return None;
                 }
                 arr.join(", ")
             } else {
-                json_path::extract(&json, path)?
+                json_path::extract(json, path)?
             };
             Some((name.clone(), value))
         })
-        .collect();
-
-    Ok(fields)
+        .collect()
 }
 
 /// Fetch a list endpoint and expand items into numbered fields.
