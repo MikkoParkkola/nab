@@ -341,12 +341,18 @@ mod tests {
             "https://github.com/owner/repo/pull/2",
             "https://www.reddit.com/r/rust/comments/abc123/t/",
             "https://old.reddit.com/r/rust/comments/abc123",
+            "https://m.reddit.com/r/rust/comments/abc123/t/",
+            "https://np.reddit.com/r/rust/comments/abc123/t/",
+            "https://new.reddit.com/r/rust/comments/abc123/t/",
             "https://stackoverflow.com/questions/12345/title",
             "https://www.youtube.com/watch?v=abc",
+            "https://music.youtube.com/watch?v=abc",
             "https://youtu.be/abc",
             "https://en.wikipedia.org/wiki/Rust",
             "https://mastodon.social/@user/123456789",
             "https://www.instagram.com/p/ABC123/",
+            "https://m.instagram.com/p/ABC123/",
+            "https://m.instagram.com/reel/ABC123/",
             "https://news.ycombinator.com/item?id=12345",
             "https://x.com/user/status/123",
         ];
@@ -392,6 +398,33 @@ mod tests {
             "https://reddit.com/r/rust/comments/",
         ] {
             assert!(!providers.iter().any(|p| p.matches(url)), "{url}");
+        }
+    }
+
+    #[test]
+    fn reddit_rewrite_maps_every_host_to_the_same_json_url_with_old_reddit_fallback() {
+        let config = SiteRuleConfig::from_toml(include_str!("defaults/reddit.toml")).unwrap();
+        let rewrite = regex::Regex::new(&config.rewrite.from).unwrap();
+        let fallback = regex::Regex::new(&config.fallback[0].rewrite_from).unwrap();
+        for host in [
+            "reddit.com",
+            "www.reddit.com",
+            "old.reddit.com",
+            "m.reddit.com",
+            "np.reddit.com",
+            "new.reddit.com",
+        ] {
+            let url = format!("https://{host}/r/rust/comments/abc/some_title/?utm_source=x");
+            assert_eq!(
+                rewrite.replace(&url, config.rewrite.to.as_str()),
+                "https://www.reddit.com/r/rust/comments/abc/some_title.json",
+                "{host}"
+            );
+            assert_eq!(
+                fallback.replace(&url, config.fallback[0].rewrite_to.as_str()),
+                "https://old.reddit.com/r/rust/comments/abc/some_title",
+                "{host}"
+            );
         }
     }
 

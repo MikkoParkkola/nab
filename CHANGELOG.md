@@ -20,6 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   providers, and OAuth redirect detection. A 1Password passkey is now offered
   only on its saved host, as saved logins already were.
 
+### Fixed
+
+- `nab stream` with a scheme-less Areena input such as
+  `areena.yle.fi/1-50552121` now sends only the program ID to the Yle API,
+  for both playback and episode lists.
+- Reddit threads on `m.`, `np.` and `new.reddit.com`, YouTube Music watch links,
+  Instagram posts and reels on `m.instagram.com`, and Google Docs, Sheets and
+  Slides links with an account segment (`/document/u/0/d/<id>`) are routed to
+  their site readers again. Reddit hosts all read the same `www.reddit.com`
+  JSON URL, with `old.reddit.com` as the fallback.
+
 ## [0.14.0] - 2026-12-09
 
 ### Upgrade notes

@@ -31,15 +31,11 @@ impl YleProvider {
     }
 
     fn extract_program_id(url_or_id: &str) -> String {
-        // Handle both raw IDs and full URLs
-        if url_or_id.starts_with("http") {
-            // Extract from URL like https://areena.yle.fi/1-50552121
-            last_path_segment_without_query(url_or_id)
-                .unwrap_or(url_or_id)
-                .to_string()
-        } else {
-            url_or_id.to_string()
-        }
+        // Raw IDs, full URLs and scheme-less URLs (`areena.yle.fi/1-X`, which
+        // `nab stream` routes here) all reduce to the last path segment.
+        last_path_segment_without_query(url_or_id)
+            .unwrap_or(url_or_id)
+            .to_string()
     }
 
     fn select_ongoing(data: YlePreviewData) -> Result<(YleOngoing, bool)> {
@@ -426,6 +422,23 @@ mod tests {
         );
         assert_eq!(
             YleProvider::extract_program_id("https://areena.yle.fi/1-50552121?foo=bar"),
+            "1-50552121"
+        );
+        // Scheme-less Areena inputs reach the provider whole.
+        assert_eq!(
+            YleProvider::extract_program_id("areena.yle.fi/1-50552121"),
+            "1-50552121"
+        );
+        assert_eq!(
+            YleProvider::extract_program_id("arenan.yle.fi/1-50552121"),
+            "1-50552121"
+        );
+        assert_eq!(
+            YleProvider::extract_program_id("areena.yle.fi/1-50552121?foo=bar"),
+            "1-50552121"
+        );
+        assert_eq!(
+            YleProvider::extract_program_id("1-50552121?foo=bar"),
             "1-50552121"
         );
     }

@@ -82,19 +82,31 @@ struct GoogleDocUrl {
 /// Parse a Google Workspace URL into its components.
 fn parse_google_url(url: &str) -> Option<GoogleDocUrl> {
     let parsed = crate::util::http_url_on_host(url, &["docs.google.com"])?;
-    // `/{kind}/d/{id}`, optionally after a Workspace prefix such as `/a/{domain}`.
+    // `/{kind}/d/{id}`, optionally after a Workspace prefix such as `/a/{domain}`
+    // and optionally with a multi-account `u/{N}` between kind and `d`.
     let segments: Vec<&str> = parsed.path_segments()?.collect();
-    segments.windows(3).find_map(|w| {
-        let kind = match w[0].to_ascii_lowercase().as_str() {
+    (0..segments.len()).find_map(|i| {
+        let kind = match segments[i].to_ascii_lowercase().as_str() {
             "document" => DocKind::Doc,
             "spreadsheets" => DocKind::Sheet,
             "presentation" => DocKind::Slide,
             _ => return None,
         };
-        (w[1].eq_ignore_ascii_case("d") && !w[2].is_empty()).then(|| GoogleDocUrl {
-            id: w[2].to_string(),
-            kind,
-        })
+        let mut rest = &segments[i + 1..];
+        if let [u, n, tail @ ..] = rest
+            && u.eq_ignore_ascii_case("u")
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+        {
+            rest = tail;
+        }
+        match rest {
+            [d, id, ..] if d.eq_ignore_ascii_case("d") && !id.is_empty() => Some(GoogleDocUrl {
+                id: (*id).to_string(),
+                kind,
+            }),
+            _ => None,
+        }
     })
 }
 
@@ -409,6 +421,31 @@ mod tests {
             parse_google_url("https://docs.google.com/document/d/DOCID123/export?format=html")
                 .unwrap();
         assert_eq!(parsed.id, "DOCID123");
+    }
+
+    #[test]
+    fn parse_google_url_accepts_multi_account_u_n_links() {
+        for (url, kind) in [
+            (
+                "https://docs.google.com/document/u/0/d/DOCID9/edit",
+                DocKind::Doc,
+            ),
+            (
+                "https://docs.google.com/spreadsheets/u/12/d/DOCID9/edit#gid=0",
+                DocKind::Sheet,
+            ),
+            (
+                "https://docs.google.com/presentation/u/1/d/DOCID9/present",
+                DocKind::Slide,
+            ),
+        ] {
+            let parsed = parse_google_url(url).unwrap_or_else(|| panic!("{url}"));
+            assert_eq!(parsed.id, "DOCID9", "{url}");
+            assert_eq!(parsed.kind, kind, "{url}");
+        }
+        // `u` must be followed by a numeric account index.
+        assert!(parse_google_url("https://docs.google.com/document/u/x/d/DOCID9/edit").is_none());
+        assert!(parse_google_url("https://docs.google.com/document/u/d/DOCID9/edit").is_none());
     }
 
     #[test]
