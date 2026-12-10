@@ -4,6 +4,8 @@
 
 use crate::content::html::html_to_markdown_with_url;
 
+use super::{SpaSource, extract_spa_candidate};
+
 /// A personal blog on Next.js whose posts are MDX, captured on 2026-12-10 with a
 /// plain GET of the post named in the ticket. The page carries the whole post
 /// twice: rendered by the server, and compiled to a script module inside
@@ -100,6 +102,45 @@ fn real_store_page_returns_the_server_rendered_cards_not_the_app_store() {
         "only {found_count} of {} story titles reached the output",
         reference.len()
     );
+
+    // The app store may repeat titles, so titles alone do not show where the
+    // output came from. Summaries the store does not hold can only come from
+    // the cards, and the store must lose as a thin, generic candidate.
+    let store = extract_spa_candidate(&html).expect("the store yields a candidate");
+    assert_eq!(store.source, SpaSource::GenericAssignment);
+    let store_text = squash(&store.text);
+    let card_only: Vec<String> = reference_summaries(&html)
+        .into_iter()
+        .filter(|summary| !store_text.contains(summary.as_str()))
+        .collect();
+    assert!(!card_only.is_empty(), "no card-only summaries to check");
+    let card_found = card_only.iter().filter(|s| output.contains(s.as_str())).count();
+    assert!(
+        card_found * 100 >= card_only.len() * 90,
+        "only {card_found} of {} card-only summaries reached the output",
+        card_only.len()
+    );
+}
+
+/// Story summaries rendered by the server, as squashed text of their first words.
+fn reference_summaries(html: &str) -> Vec<String> {
+    const SPAN: usize = 8;
+    let document = scraper::Html::parse_document(html);
+    let selector = scraper::Selector::parse(".storyboard-post__text").expect("selector");
+    document
+        .select(&selector)
+        .map(|t| {
+            let text = t.text().collect::<String>();
+            squash(
+                &text
+                    .split_whitespace()
+                    .take(SPAN)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        })
+        .filter(|s| s.len() >= 20)
+        .collect()
 }
 
 #[test]
