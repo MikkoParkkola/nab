@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A site reader driven by a rule (Reddit, GitHub, Stack Overflow, ...) whose
+  site answers HTTP 401, 403 or 429 now fails with an error naming the status
+  and the remedy (log in in your browser and retry with `--cookies`, or try
+  again later), instead of "content not found". Reddit's rule logs when it
+  sends browser cookies, and identifies itself as `nab` instead of a
+  hard-coded version.
 - A page whose embedded data holds a compiled MDX module no longer returns that script as the page text: the prose in its `children` strings is recovered when there is enough of it, otherwise the extractor moves on to the next string or the HTML. `nab fetch` says "Page text not found" when nothing readable remains.
 - An embedded-data extractor that finds only metadata-only JSON-LD no longer stops the chain: the next-longest string and the later extractors are tried.
 - JSON-LD article bodies are now read from `@graph` containers and array-valued `@type` the same way in every entry point.
@@ -27,6 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer treats fields such as `referral_code` or `postcode` as an MFA
   challenge. Once a 307/308 redirect of the password submission reached
   HTTPS, the OTP is never sent over HTTP.
+
+### Removed
+
+- `nab::site::reddit::RedditProvider`, a library-only Reddit reader that the
+  router never used: Reddit threads are read by the built-in `reddit` rule,
+  which already sends browser cookies. Library users should call the rule
+  through `nab::site::rules::load_site_rules()`.
+- The unused `scrypt` dependency (and the crates only it pulled in).
 
 ### Security
 

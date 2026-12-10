@@ -9,7 +9,6 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use nab::content::ContentRouter;
 use nab::site::github::GitHubProvider;
 use nab::site::hackernews::HackerNewsProvider;
-use nab::site::reddit::RedditProvider;
 use nab::site::{SiteProvider, SiteRouter};
 use std::hint::black_box;
 
@@ -64,29 +63,6 @@ const EDGE_CASE_URLS: &[&str] = &[
 // Individual provider matching benchmarks
 // ---------------------------------------------------------------------------
 
-fn bench_reddit_match(c: &mut Criterion) {
-    let mut group = c.benchmark_group("provider_match_reddit");
-    let provider = RedditProvider;
-
-    group.bench_function("hit", |b| {
-        b.iter(|| {
-            for url in REDDIT_URLS {
-                black_box(provider.matches(black_box(url)));
-            }
-        });
-    });
-
-    group.bench_function("miss", |b| {
-        b.iter(|| {
-            for url in NON_MATCHING_URLS {
-                black_box(provider.matches(black_box(url)));
-            }
-        });
-    });
-
-    group.finish();
-}
-
 fn bench_github_match(c: &mut Criterion) {
     let mut group = c.benchmark_group("provider_match_github");
     let provider = GitHubProvider;
@@ -140,14 +116,11 @@ fn bench_hackernews_match(c: &mut Criterion) {
 fn bench_all_providers_miss(c: &mut Criterion) {
     let mut group = c.benchmark_group("all_providers");
 
-    // Remaining hardcoded providers (instagram/youtube now rule-based).
-    let providers: Vec<Box<dyn SiteProvider>> = vec![
-        Box::new(RedditProvider),
-        Box::new(HackerNewsProvider),
-        Box::new(GitHubProvider),
-    ];
+    // Remaining hardcoded providers (reddit, instagram and youtube are rule-based).
+    let providers: Vec<Box<dyn SiteProvider>> =
+        vec![Box::new(HackerNewsProvider), Box::new(GitHubProvider)];
 
-    // Worst case: URL matches no provider, all 3 checked
+    // Worst case: URL matches no provider, all of them checked
     group.bench_function("full_miss_scan", |b| {
         b.iter(|| {
             for url in NON_MATCHING_URLS {
@@ -270,7 +243,6 @@ fn bench_content_dispatch_overhead(c: &mut Criterion) {
 
 criterion_group!(
     benches,
-    bench_reddit_match,
     bench_github_match,
     bench_hackernews_match,
     bench_all_providers_miss,

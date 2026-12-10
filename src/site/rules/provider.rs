@@ -630,6 +630,32 @@ impl ApiRuleProvider {
     }
 }
 
+/// HTTP status when `err` came from a 401, 403 or 429 answer to a rule fetch.
+///
+/// These are the answers a site gives when it wants a login or is rate
+/// limiting; they get a named error instead of "content not found".
+fn refusal_status(err: &anyhow::Error) -> Option<u16> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .and_then(reqwest::Error::status)
+        .map(|status| status.as_u16())
+        .filter(|status| matches!(status, 401 | 403 | 429))
+}
+
+/// Error naming the cause of a refused fetch, so it is not mistaken for an
+/// empty page.
+fn refusal_error(rule: &str, status: u16) -> anyhow::Error {
+    let cause = if status == 429 {
+        "rate limiting this client"
+    } else {
+        "refusing anonymous access (login required)"
+    };
+    anyhow::anyhow!(
+        "'{rule}' answered HTTP {status}: the site is {cause}. \
+         Log in in your browser and retry with --cookies <browser>, or try again later."
+    )
+}
+
 #[async_trait]
 impl SiteProvider for ApiRuleProvider {
     fn name(&self) -> &'static str {
@@ -653,6 +679,12 @@ impl SiteProvider for ApiRuleProvider {
             self.config.site.name,
             api_url
         );
+        if cookies.is_some_and(|c| !c.is_empty()) {
+            tracing::debug!(
+                "ApiRuleProvider '{}': sending browser cookies",
+                self.config.site.name
+            );
+        }
 
         // Attempt primary JSON fetch; fall through to fallbacks on failure or
         // when the API returns a content-not-found envelope (success_path null).
@@ -660,6 +692,7 @@ impl SiteProvider for ApiRuleProvider {
 
         // `Ok(None)` → API-level not-found; `Err` → HTTP/parse failure.
         // Both cases trigger fallback or a bail with a clear message.
+        let mut refused: Option<u16> = None;
         let primary_fields: Option<HashMap<String, String>> = match primary_result {
             Ok(opt) => opt,
             Err(e) => {
@@ -667,6 +700,7 @@ impl SiteProvider for ApiRuleProvider {
                     "ApiRuleProvider '{}': primary fetch failed: {e}",
                     self.config.site.name
                 );
+                refused = refusal_status(&e);
                 None
             }
         };
@@ -720,6 +754,9 @@ impl SiteProvider for ApiRuleProvider {
                     .apply_fallbacks(url, client, cookies, prefetched_html)
                     .await;
                 if fb_fields.is_empty() {
+                    if let Some(status) = refused {
+                        return Err(refusal_error(&self.config.site.name, status));
+                    }
                     bail!(
                         "content not found via '{}' and no fallback succeeded for rule '{}'",
                         api_url,
@@ -729,6 +766,9 @@ impl SiteProvider for ApiRuleProvider {
                 fb_fields
             }
             None => {
+                if let Some(status) = refused {
+                    return Err(refusal_error(&self.config.site.name, status));
+                }
                 bail!(
                     "content not found via '{}' (API returned not-found envelope) for rule '{}'",
                     api_url,

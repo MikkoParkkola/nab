@@ -22,7 +22,7 @@ to = "https://www.reddit.com$1.json"
 
 [request]
 client = "standard"
-headers = { "User-Agent" = "nab/1.0 (by /u/nab-cli)" }
+headers = { "User-Agent" = "nab (by /u/nab-cli)" }
 accept = "application/json"
 
 [json]
@@ -100,6 +100,6 @@ type         = "html"
 # the first match, and comments reuse the same class names.
 title     = ".thing.link .title a.title"
 author    = ".thing.link .tagline .author"
-score     = ".thing.link .score .number"
+score     = ".thing.link .score.unvoted"
 selftext  = ".thing.link .usertext-body .md"
 subreddit = ".redditname a"

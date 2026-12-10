@@ -98,24 +98,38 @@ fn twitter_provider_does_not_match_mirror_article_hosts() {
     assert!(!p.matches("https://fixupx.com/i/article/123"));
 }
 
+/// Old-Reddit thread page, reduced to the parts the selectors care about.
+///
+/// The score, title and author markup mirrors an archived capture of a real
+/// self post (old.reddit.com/r/rust/comments/1001jiy/, Wayback Machine,
+/// 2025-07-10): the post carries three score divs (dislikes, unvoted, likes)
+/// and the sidebar shows a decoy `.score .number` before the post does.
 fn reddit_fixture(post_body: &str) -> String {
     format!(
         r#"<html><body>
-        <div class="redditname"><a href="/r/rust/">rust</a></div>
+        <div class="side"><div class="titlebox">
+          <div class="redditname"><a href="/r/rust/">rust</a></div>
+          <div class="usertext-body"><div class="md"><p>Sidebar rules text.</p></div></div>
+          <div class="linkinfo"><div class="score"><span class="number">1234</span> points</div></div>
+        </div></div>
         <div id="siteTable" class="sitetable linklisting">
-          <div class="thing link">
+          <div class="thing link" data-score="9">
+            <div class="midcol unvoted">
+              <div class="score dislikes" title="8">8</div>
+              <div class="score unvoted" title="9">9</div>
+              <div class="score likes" title="10">10</div>
+            </div>
             <div class="entry">
-              <p class="title"><a class="title" href="/x">Fixture thread title</a></p>
-              <p class="tagline">submitted by <a class="author">post_author</a></p>
-              <div class="score"><span class="number">42</span> points</div>
+              <p class="title"><a class="title may-blank" href="/x">Fixture thread title</a></p>
+              <p class="tagline">submitted by <a class="author may-blank">post_author</a></p>
               {post_body}
             </div>
           </div>
         </div>
         <div class="commentarea"><div class="sitetable nestedlisting">
           <div class="thing comment"><div class="entry">
-            <p class="tagline"><a class="author">first_commenter</a></p>
-            <div class="score"><span class="number">7</span> points</div>
+            <p class="tagline"><a class="author">first_commenter</a>
+              <span class="score unvoted" title="7">7 points</span></p>
             <div class="usertext-body"><div class="md"><p>First comment text.</p></div></div>
           </div></div>
           <div class="thing comment"><div class="entry">
@@ -160,7 +174,8 @@ fn reddit_old_frontend_fallback_reads_the_post_not_a_comment() {
         fields.get("author").map(String::as_str),
         Some("post_author")
     );
-    assert_eq!(fields.get("score").map(String::as_str), Some("42"));
+    // The post's own score, not the sidebar's `.score .number` decoy.
+    assert_eq!(fields.get("score").map(String::as_str), Some("9"));
 }
 
 #[test]
@@ -206,6 +221,81 @@ fn no_embedded_fallback_fetches_a_percent_encoded_url() {
             assert_ne!(fb.rewrite_to, "{url}", "rule '{name}'");
         }
     }
+}
+
+/// Serve every request on a local port with `status` and an empty body.
+async fn serve_status(status: u16) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let reply = format!(
+                "HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    port
+}
+
+fn refusal_fixture_provider() -> ApiRuleProvider {
+    make_provider(
+        r#"
+[site]
+name = "refusal-fixture"
+patterns = ["^http://127\\.0\\.0\\.1"]
+
+[rewrite]
+from = "^(http://127\\.0\\.0\\.1:[0-9]+)/.*"
+to = "$1/api"
+
+[request]
+client = "standard"
+accept = "application/json"
+
+[json]
+title = ".title"
+
+[template]
+format = "{title}"
+"#,
+    )
+}
+
+#[tokio::test]
+async fn refused_fetch_names_the_status_and_the_remedy() {
+    for status in [401u16, 403, 429] {
+        let port = serve_status(status).await;
+        let url = format!("http://127.0.0.1:{port}/thread");
+        let client = AcceleratedClient::new().unwrap();
+        let err = refusal_fixture_provider()
+            .extract(&url, &client, None, None)
+            .await
+            .expect_err("a refused fetch must fail");
+        let msg = err.to_string();
+        assert!(msg.contains(&format!("HTTP {status}")), "{msg}");
+        assert!(msg.contains("--cookies"), "{msg}");
+    }
+}
+
+#[tokio::test]
+async fn other_http_errors_are_not_reported_as_refusals() {
+    let port = serve_status(500).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let err = refusal_fixture_provider()
+        .extract(&url, &client, None, None)
+        .await
+        .expect_err("a server error must fail");
+    let msg = err.to_string();
+    assert!(!msg.contains("--cookies"), "{msg}");
 }
 
 #[test]

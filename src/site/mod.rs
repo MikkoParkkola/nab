@@ -14,7 +14,7 @@
 //! Provider loading order (first match wins):
 //! 1. **Rule-based providers** from `~/.config/nab/sites/*.toml` (user overrides)
 //! 2. **Rule-based providers** from embedded defaults (twitter, youtube, wikipedia, etc.)
-//! 3. **Hardcoded Rust providers** for platforms NOT covered by a rule (hackernews, github, google, lesswrong, linkedin, reddit)
+//! 3. **Hardcoded Rust providers** for platforms NOT covered by a rule (hackernews, github, google, lesswrong, linkedin, substack)
 //! 4. **CSS extractor plugins** from `~/.config/nab/plugins.toml`
 //!
 //! # Example
@@ -40,7 +40,6 @@ pub mod google;
 pub mod hackernews;
 pub mod lesswrong;
 pub mod linkedin;
-pub mod reddit;
 pub mod rules;
 pub mod substack;
 pub mod wasm_manifest;
@@ -75,7 +74,7 @@ pub struct SiteMetadata {
 
 /// Format large numbers with K/M suffixes for compact display.
 ///
-/// Shared by hardcoded providers (hackernews, reddit) and the TOML template
+/// Shared by hardcoded providers (hackernews) and the TOML template
 /// engine via its string-based `format_number` wrapper.
 ///
 /// ```
