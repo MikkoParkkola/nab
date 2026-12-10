@@ -781,12 +781,13 @@ impl SiteProvider for ApiRuleProvider {
                 if let Some(status) = refused {
                     return Err(refusal_error(&self.config.site.name, status, cookies));
                 }
-                // A failed request is not an API answer: name the failure.
+                // A failed request is not an API answer: name the failure,
+                // keeping its cause as the error's source.
                 if let Some(e) = primary_error {
-                    bail!(
-                        "primary request failed for rule '{}': {e:#}",
-                        self.config.site.name
-                    );
+                    return Err(e.context(format!(
+                        "primary request failed for rule '{}' via '{}'",
+                        self.config.site.name, api_url
+                    )));
                 }
                 bail!(
                     "content not found via '{}' (API returned not-found envelope) for rule '{}'",

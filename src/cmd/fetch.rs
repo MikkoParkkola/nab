@@ -228,24 +228,24 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // for these URLs (verified by the rule-layer agent).
     //
     // Feature split: when built WITHOUT `browser` (the default build and every
-    // release binary lack chromiumoxide), an X Article cannot be read at all:
+    // release binary lack chromiumoxide), an X Article cannot be read as text:
     // its body is filled in by the logged-in page after it loads, and the
-    // normal fetch ladder only returns a thin shell. Such a URL fails here,
-    // before any request, with the remedy. This replaces the earlier silent
-    // fall-through on purpose. `--render-dom` without the feature errors in
-    // `cmd_fetch_render_dom`.
-    let want_render_dom = cfg.render_dom
-        || (file_destination.is_none() && nab::url_class::is_x_article_url(&cfg.url));
-    #[cfg(not(feature = "browser"))]
-    if want_render_dom && !cfg.render_dom {
-        return Err(anyhow::anyhow!(
-            "X Articles are filled in by the logged-in page after it loads; this nab was \
-             built without the `browser` feature that renders them. Rebuild with \
-             `cargo install nab --features browser` and run Chrome with \
-             --remote-debugging-port=9222."
-        ));
-    }
-    if want_render_dom {
+    // normal fetch ladder only returns a thin shell. Implicit text extraction
+    // of such a URL therefore goes to `cmd_fetch_render_dom`, whose
+    // no-browser stub fails before any request, with the remedy. This
+    // replaces the earlier silent fall-through on purpose.
+    //
+    // Explicit choices win: `--render`/`--interactive` (external Chrome)
+    // take their own branch, and `--raw-html` or a non-text `-o` file ask for
+    // the wire response, which is fetched as is. A batch never renders; its
+    // article entries fail in `fetch_batch` with the same message.
+    let auto_article = !cfg.render
+        && !cfg.interactive
+        && !cfg.raw_html
+        && file_destination.is_none()
+        && cfg.batch_file.is_none()
+        && nab::url_class::is_x_article_url(&cfg.url);
+    if cfg.render_dom || auto_article {
         if cfg.batch_file.is_some() {
             return Err(anyhow::anyhow!(
                 "--render-dom cannot be combined with --batch; render one URL at a time"
@@ -731,7 +731,11 @@ fn extraction_exit_error(
 /// for X Article URLs. Requires the `browser` feature.
 #[cfg(feature = "browser")]
 async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
-    let domain = super::extract_domain(&cfg.url);
+    // An X Article lives on x.com whatever host the link names, and x.com's
+    // login cookies are the ones that count: look up, scope and navigate
+    // with the canonical URL.
+    let url = nab::url_class::canonical_x_article_url(&cfg.url).unwrap_or_else(|| cfg.url.clone());
+    let domain = super::extract_domain(&url);
     // Resolve cookies through the native extraction path (HashMap<name,value>).
     let flat = match super::resolve_browser_name(&cfg.cookies) {
         Some(browser) => super::resolve_cookie_source(&browser)
@@ -739,7 +743,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
             .unwrap_or_default(),
         None => std::collections::HashMap::new(),
     };
-    let cookies = nab::browser::cookies_for_host(&cfg.url, &flat);
+    let cookies = nab::browser::cookies_for_host(&url, &flat);
     if matches!(cfg.format, OutputFormat::Full) {
         // Count only — never the names or values.
         write_stdout_line(&format!(
@@ -751,7 +755,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     let browser = nab::BrowserLogin::connect(None).await.map_err(|e| {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
-    let markdown = browser.render_with_cookies(&cfg.url, &cookies).await?;
+    let markdown = browser.render_with_cookies(&url, &cookies).await?;
     let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
     output_body(
         &markdown,
@@ -762,17 +766,29 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     Ok(())
 }
 
+/// Why an X Article cannot be read as text in a build without the `browser`
+/// feature, and the verified remedy. One message for every path that meets
+/// one: the single-URL fetch and each batch entry.
+pub(super) const X_ARTICLE_NEEDS_BROWSER: &str = "X Articles are filled in by the logged-in page \
+     after it loads; this nab was built without the `browser` feature that renders them. \
+     Rebuild with `cargo install nab --features browser` and run Chrome with \
+     --remote-debugging-port=9222.";
+
 /// Authed DOM-render path is unavailable without the `browser` feature.
 ///
 /// The build excludes chromiumoxide, so `--render-dom` and the automatic X
-/// Article short-circuit cannot run. Surface a clear, actionable error rather
-/// than silently degrading.
+/// Article route cannot run. Surface a clear, actionable error, before any
+/// request, rather than silently degrading.
 ///
 /// `async` is required to match the `browser`-feature sibling's signature at the
 /// single `.await` call site; the stub has nothing to await.
 #[cfg(not(feature = "browser"))]
 #[allow(clippy::unused_async)]
-async fn cmd_fetch_render_dom(_cfg: &FetchConfig) -> Result<()> {
+async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
+    if !cfg.render_dom {
+        // Reached only through the automatic X Article route.
+        return Err(anyhow::anyhow!(X_ARTICLE_NEEDS_BROWSER));
+    }
     Err(anyhow::anyhow!(
         "authed DOM render requires the `browser` feature (chromiumoxide); rebuild with `--features browser`"
     ))

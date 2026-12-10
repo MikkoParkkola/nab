@@ -23,7 +23,7 @@ use std::sync::LazyLock;
 /// Compiled once. The pattern is a literal we control, so the `expect` cannot
 /// fire at runtime.
 static X_ARTICLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/i/article/\d+")
+    Regex::new(r"(?i)^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/i/article/\d+(?:[/?#]|$)")
         .expect("static X article URL regex is valid")
 });
 
@@ -55,7 +55,12 @@ pub fn is_x_article_url(url: &str) -> bool {
 /// navigates to this URL.
 #[must_use]
 pub fn canonical_x_article_url(url: &str) -> Option<String> {
-    is_x_article_url(url).then(|| url.to_string())
+    if !is_x_article_url(url) {
+        return None;
+    }
+    let mut parsed = url::Url::parse(url).ok()?;
+    parsed.set_host(Some("x.com")).ok()?;
+    Some(parsed.into())
 }
 
 #[cfg(test)]

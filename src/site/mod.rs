@@ -302,7 +302,7 @@ impl SiteRouter {
             Err(e) if e.downcast_ref::<ReaderRefused>().is_some() => Err(e),
             Err(e) => {
                 tracing::warn!(
-                    "Site provider {} failed for {}: {}",
+                    "Site provider {} failed for {}: {:#}",
                     provider.name(),
                     url,
                     e

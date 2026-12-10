@@ -123,6 +123,13 @@ struct BatchRequestParams {
 
 /// Fetch a single URL in a batch context and return a JSON result.
 async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_json::Value {
+    // A batch never renders, and an X Article's text only exists after the
+    // authed render: fail the entry with the remedy, before any request.
+    // `--raw-html` asks for the wire response, which is fetched as is.
+    if !params.raw_html && nab::url_class::is_x_article_url(&url) {
+        return serde_json::json!({"url": url, "error": x_article_batch_error()});
+    }
+
     let start = Instant::now();
 
     let client = match build_client(params.no_redirect, params.proxy.as_deref(), params.tor) {
@@ -223,6 +230,17 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
             })
         }
         Err(e) => serde_json::json!({"url": url, "error": e.to_string()}),
+    }
+}
+
+/// Why a batch cannot read an X Article: without the `browser` feature the
+/// shared remedy; with it, the render runs one URL at a time.
+fn x_article_batch_error() -> &'static str {
+    if cfg!(feature = "browser") {
+        "X Articles need the authed browser render, which runs one URL at a time; \
+         fetch this one on its own, without --batch."
+    } else {
+        super::fetch::X_ARTICLE_NEEDS_BROWSER
     }
 }
 

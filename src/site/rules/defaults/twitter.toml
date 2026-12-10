@@ -27,7 +27,7 @@ name = "twitter"
 #    [site]), engine_for_url() returns Api — NOT Browser — for article URLs too,
 #    so the render path keys on the article predicate, not on the engine.
 patterns = [
-    "(?i)^https?://(?:www\\.|mobile\\.)?(?:x|twitter)\\.com/(?:.+/status/\\d+|i/article/\\d+)",
+    "(?i)^https?://(?:www\\.|mobile\\.)?(?:x|twitter)\\.com/(?:.+/status/\\d+|i/article/\\d+(?:[/?#]|$))",
 ]
 
 [rewrite]
