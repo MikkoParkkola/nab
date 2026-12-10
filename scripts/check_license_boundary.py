@@ -18,6 +18,10 @@ EE_PATHS = (
 
 EE_FILES = (Path("examples/scan_html.rs"),)
 
+# Vendored third-party test data keeps its own licence: skipped by the EE
+# rules, but each folder must ship a LICENSE file and never the PolyForm SPDX.
+THIRD_PARTY_PATHS = (Path("crates/nab-yara-engine/tests/fixtures/spikestrip"),)
+
 COMMENTABLE_EXTENSIONS = {".rs", ".toml", ".yar"}
 NON_COMMENTABLE_EXTENSIONS = {".json"}
 
@@ -94,6 +98,8 @@ def check_ee_paths(errors: list[str]) -> None:
                 continue
 
             relative = rel(path)
+            if any(is_under(relative, third) for third in THIRD_PARTY_PATHS):
+                continue
             suffix = path.suffix
             if suffix in COMMENTABLE_EXTENSIONS:
                 if SPDX not in first_text(path):
@@ -122,10 +128,22 @@ def check_no_polyform_outside_ee(errors: list[str]) -> None:
             errors.append(f"{relative} has PolyForm SPDX outside EE path scope")
 
 
+def check_third_party_paths(errors: list[str]) -> None:
+    for third in THIRD_PARTY_PATHS:
+        folder = ROOT / third
+        if not (folder / "LICENSE.txt").is_file() and not (folder / "LICENSE").is_file():
+            errors.append(f"third-party path {third} must ship its own LICENSE file")
+            continue
+        for path in sorted(folder.rglob("*")):
+            if path.is_file() and SPDX in first_text(path):
+                errors.append(f"{rel(path)} is third-party data and must not carry {SPDX}")
+
+
 def main() -> int:
     errors: list[str] = []
     check_required_files(errors)
     check_ee_paths(errors)
+    check_third_party_paths(errors)
     check_no_polyform_outside_ee(errors)
 
     if errors:

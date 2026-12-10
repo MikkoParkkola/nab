@@ -2,7 +2,7 @@
 [site]
 name = "youtube"
 patterns = [
-    "(?i)^https?://(?:www\\.|m\\.)?youtube\\.com/watch",
+    "(?i)^https?://(?:(?:www|m|music)\\.)?youtube\\.com/watch",
     "(?i)^https?://youtu\\.be/",
 ]
 

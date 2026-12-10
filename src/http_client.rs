@@ -42,6 +42,10 @@ pub struct AcceleratedClient {
     no_redirect_client: Client,
     profile: Arc<RwLock<BrowserProfile>>,
     safe_client_config: Option<SafeClientConfig>,
+    /// The cookie store of `client`, when this type built `client` itself or
+    /// took it from a session; a client passed in alone keeps its own store,
+    /// which is opaque here.
+    cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
 }
 
 /// Returns a reqwest `ClientBuilder` with common acceleration settings applied.
@@ -102,19 +106,62 @@ fn build_http_client(
         .build()?)
 }
 
+/// The main client with a cookie jar this type can reach, so cookies given
+/// up front (`nab login --cookies`) join the jar instead of a fixed header.
+fn build_main_client(
+    headers: &reqwest::header::HeaderMap,
+    transport: TransportMode,
+    redirect_policy: reqwest::redirect::Policy,
+) -> Result<(Client, Arc<reqwest::cookie::Jar>)> {
+    let jar = Arc::new(reqwest::cookie::Jar::default());
+    let client = accelerated_builder(headers, transport)
+        .cookie_provider(Arc::clone(&jar))
+        .redirect(redirect_policy)
+        .build()?;
+    Ok((client, jar))
+}
+
 impl AcceleratedClient {
     fn from_parts(
         client: Client,
         no_redirect_client: Client,
         profile: BrowserProfile,
         safe_client_config: Option<SafeClientConfig>,
+        cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
     ) -> Self {
         Self {
             client,
             no_redirect_client,
             profile: Arc::new(RwLock::new(profile)),
             safe_client_config,
+            cookies,
         }
+    }
+
+    /// A client for a named session: its client, fingerprint and cookie
+    /// store, so cookies supplied to a login join the session's store.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the redirect-checking client cannot be built.
+    #[doc(hidden)]
+    pub fn from_session(entry: &crate::session::SessionEntry) -> Result<Self> {
+        Self::from_client_with_profile(
+            entry.client.clone(),
+            entry.profile.clone(),
+            Some(entry.jar.clone()),
+        )
+    }
+
+    /// Add the pairs of a `Cookie:` header value to this client's cookie
+    /// store for `url` (see [`crate::session::import_cookie_header`] for the
+    /// rule). Returns false, adding nothing, when the store is not reachable.
+    pub(crate) fn add_cookies(&self, cookie_header: &str, url: &Url) -> bool {
+        let Some(store) = &self.cookies else {
+            return false;
+        };
+        crate::session::import_cookie_header(store.as_ref(), cookie_header, url);
+        true
     }
 
     /// Create a new accelerated HTTP client
@@ -126,7 +173,7 @@ impl AcceleratedClient {
     pub fn with_profile(profile: BrowserProfile) -> Result<Self> {
         let headers = profile.to_headers();
 
-        let client = build_http_client(
+        let (client, jar) = build_main_client(
             &headers,
             TransportMode::Http2PriorKnowledge,
             reqwest::redirect::Policy::limited(10),
@@ -148,6 +195,7 @@ impl AcceleratedClient {
                 headers,
                 transport: TransportMode::Http2Adaptive,
             }),
+            Some(jar),
         ))
     }
 
@@ -156,7 +204,7 @@ impl AcceleratedClient {
         let profile = random_profile();
         let headers = profile.to_headers();
 
-        let client = build_http_client(
+        let (client, jar) = build_main_client(
             &headers,
             TransportMode::Http2Adaptive,
             reqwest::redirect::Policy::limited(10),
@@ -176,6 +224,7 @@ impl AcceleratedClient {
                 headers,
                 transport: TransportMode::Http2Adaptive,
             }),
+            Some(jar),
         ))
     }
 
@@ -184,7 +233,7 @@ impl AcceleratedClient {
         let profile = random_profile();
         let headers = profile.to_headers();
 
-        let client = build_http_client(
+        let (client, jar) = build_main_client(
             &headers,
             TransportMode::Http1Only,
             reqwest::redirect::Policy::limited(10),
@@ -204,12 +253,13 @@ impl AcceleratedClient {
                 headers,
                 transport: TransportMode::Http1Only,
             }),
+            Some(jar),
         ))
     }
 
     /// Create client from an existing `reqwest::Client` (for custom configurations like proxies)
     pub fn from_client(client: Client) -> Result<Self> {
-        Self::from_client_with_profile(client, random_profile())
+        Self::from_client_with_profile(client, random_profile(), None)
     }
 
     /// Create client from existing normal and no-redirect `reqwest::Client`s.
@@ -226,7 +276,13 @@ impl AcceleratedClient {
         no_redirect_client: Client,
         profile: BrowserProfile,
     ) -> Result<Self> {
-        Ok(Self::from_parts(client, no_redirect_client, profile, None))
+        Ok(Self::from_parts(
+            client,
+            no_redirect_client,
+            profile,
+            None,
+            None,
+        ))
     }
 
     /// Create a client that routes all traffic through the Tor SOCKS5 proxy.
@@ -259,18 +315,32 @@ impl AcceleratedClient {
         let no_redirect_proxy = reqwest::Proxy::all(proxy_url)?;
         let profile = random_profile();
         let headers = profile.to_headers();
+        let jar = Arc::new(reqwest::cookie::Jar::default());
         let inner = accelerated_builder(&headers, TransportMode::Http2Adaptive)
             .proxy(proxy)
+            .cookie_provider(Arc::clone(&jar))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()?;
         let no_redirect_client = accelerated_builder(&headers, TransportMode::Http2Adaptive)
             .proxy(no_redirect_proxy)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Self::from_clients_with_profile(inner, no_redirect_client, profile)
+        Ok(Self::from_parts(
+            inner,
+            no_redirect_client,
+            profile,
+            None,
+            Some(jar),
+        ))
     }
 
-    fn from_client_with_profile(client: Client, profile: BrowserProfile) -> Result<Self> {
+    /// A client around `client`, with a redirect-checking twin built for
+    /// `profile`; `cookies` is `client`'s cookie store when the caller has it.
+    fn from_client_with_profile(
+        client: Client,
+        profile: BrowserProfile,
+        cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
+    ) -> Result<Self> {
         let headers = profile.to_headers();
 
         let no_redirect_client = build_http_client(
@@ -279,7 +349,13 @@ impl AcceleratedClient {
             reqwest::redirect::Policy::none(),
         )?;
 
-        Ok(Self::from_parts(client, no_redirect_client, profile, None))
+        Ok(Self::from_parts(
+            client,
+            no_redirect_client,
+            profile,
+            None,
+            cookies,
+        ))
     }
 
     /// Create client that doesn't follow redirects (for auth flows)
@@ -287,7 +363,7 @@ impl AcceleratedClient {
         let profile = random_profile();
         let headers = profile.to_headers();
 
-        let client = build_http_client(
+        let (client, jar) = build_main_client(
             &headers,
             TransportMode::Http2Adaptive,
             reqwest::redirect::Policy::none(),
@@ -303,6 +379,7 @@ impl AcceleratedClient {
                 headers,
                 transport: TransportMode::Http2Adaptive,
             }),
+            Some(jar),
         ))
     }
 
@@ -332,6 +409,28 @@ impl AcceleratedClient {
     /// Get current browser profile
     pub async fn profile(&self) -> BrowserProfile {
         self.profile.read().await.clone()
+    }
+
+    /// A client that negotiates the HTTP version with the server (ALPN), for
+    /// sites that misbehave under HTTP/2 prior knowledge.
+    ///
+    /// A client built from the caller's own parts (`--proxy`, `--tor`,
+    /// [`Self::from_client`]) is returned as is: it carries the caller's
+    /// routing, which a fresh client would drop. Otherwise a fresh
+    /// negotiating client is built; like every nab client it honours the
+    /// `HTTP(S)_PROXY` / `ALL_PROXY` environment.
+    pub(crate) fn negotiating_client(&self) -> Result<std::borrow::Cow<'_, Client>> {
+        if self.safe_client_config.is_none() {
+            return Ok(std::borrow::Cow::Borrowed(&self.client));
+        }
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .gzip(true)
+            .brotli(true)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .build()?;
+        Ok(std::borrow::Cow::Owned(client))
     }
 
     /// Rotate to a new random browser profile.
@@ -1051,6 +1150,18 @@ mod tests {
         assert!(AcceleratedClient::new_no_redirect().is_ok());
     }
 
+    #[test]
+    fn round468_supplied_https_cookies_never_go_over_plain_http() {
+        let client = AcceleratedClient::new().unwrap();
+        let login: Url = "https://a.example/login".parse().unwrap();
+        assert!(client.add_cookies("sid=1", &login));
+        let jar = client.cookies.as_ref().unwrap();
+        let sent = |u: &str| jar.cookies(&u.parse().unwrap()).is_some();
+        assert!(sent("https://a.example/session"));
+        assert!(!sent("http://a.example/session"));
+        assert!(!sent("https://sub.a.example/session"));
+    }
+
     #[tokio::test]
     async fn from_client_with_profile_keeps_safe_fetch_headers_in_sync() {
         let profile = chrome_profile();
@@ -1080,6 +1191,7 @@ mod tests {
                 .build()
                 .unwrap(),
             profile,
+            None,
         )
         .unwrap();
 

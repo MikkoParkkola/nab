@@ -16,11 +16,11 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use regex::Regex;
 
-use super::super::{SiteContent, SiteMetadata, SiteProvider};
+use super::super::{ReaderRefused, SiteContent, SiteMetadata, SiteProvider};
 use super::config::{AuthConfig, ClientKind, FallbackType, JsonConfig, SiteRuleConfig};
 use super::helpers::{
-    build_engagement, extract_css_fields, fetch_and_expand_items, fetch_and_extract_json,
-    intern_name, parse_response_json, rewrite_url_with,
+    build_engagement, expand_items, extract_css_fields, extract_json_config_fields, intern_name,
+    parse_response_json, rewrite_url_with,
 };
 use super::json_path;
 use super::template;
@@ -152,9 +152,12 @@ impl ApiRuleProvider {
         &self,
         client: &AcceleratedClient,
         api_url: &str,
+        original_url: &str,
         cookies: Option<&str>,
     ) -> Result<Option<HashMap<String, String>>> {
-        let body = self.fetch_body(client, api_url, cookies).await?;
+        let body = self
+            .fetch_body(client, api_url, original_url, cookies)
+            .await?;
         let json = parse_response_json(&body, api_url)?;
         if let Some(path) = &self.config.request.success_path
             && !json_path::is_non_null(&json, path)
@@ -242,16 +245,17 @@ impl ApiRuleProvider {
                 api_url
             );
 
-            let extra = match fetch_and_extract_json(
-                client,
-                &api_url,
-                af.accept.as_deref(),
-                &af.json,
-                cookies,
-            )
-            .await
+            let extra = match self
+                .fetch_json(
+                    client,
+                    &api_url,
+                    original_url,
+                    af.accept.as_deref(),
+                    cookies,
+                )
+                .await
             {
-                Ok(f) => f,
+                Ok(json) => extract_json_config_fields(&json, &af.json),
                 Err(e) => {
                     tracing::warn!(
                         "Additional fetch '{}' for rule '{}' failed: {e}",
@@ -294,7 +298,17 @@ impl ApiRuleProvider {
                 list_url
             );
 
-            match fetch_and_expand_items(client, &list_url, cf, cookies).await {
+            let expanded = self
+                .fetch_json(
+                    client,
+                    &list_url,
+                    original_url,
+                    cf.accept.as_deref(),
+                    cookies,
+                )
+                .await
+                .and_then(|json| expand_items(&json, cf));
+            match expanded {
                 Ok(expanded) => {
                     for (key, value) in expanded {
                         fields.insert(key, value);
@@ -312,7 +326,9 @@ impl ApiRuleProvider {
     }
 
     /// Try each configured fallback in order, returning the fields from the
-    /// first one that produces a non-empty map.
+    /// first one that produces a non-empty map, plus each refused fallback
+    /// as `(index into config.fallback, HTTP status)` (see
+    /// [`refusal_status`]).
     ///
     /// `prefetched_html` is used for the first `type = "html"` fallback whose
     /// `rewrite_to` resolves to the original URL, avoiding a redundant fetch.
@@ -322,12 +338,14 @@ impl ApiRuleProvider {
         client: &AcceleratedClient,
         cookies: Option<&str>,
         prefetched_html: Option<&[u8]>,
-    ) -> HashMap<String, String> {
-        for (fb, rewrite_re) in self
+    ) -> (HashMap<String, String>, Vec<(usize, u16)>) {
+        let mut refusals = Vec::new();
+        for (index, (fb, rewrite_re)) in self
             .config
             .fallback
             .iter()
             .zip(self.fallback_rewrite_froms.iter())
+            .enumerate()
         {
             let fetch_url = rewrite_url_with(rewrite_re, &fb.rewrite_to, original_url);
             tracing::debug!(
@@ -337,56 +355,89 @@ impl ApiRuleProvider {
                 fetch_url
             );
 
-            let fields = match fb.fallback_type {
-                FallbackType::Json => {
-                    self.apply_json_fallback(
-                        client,
-                        &fetch_url,
-                        fb.accept.as_deref(),
-                        &fb.json,
-                        cookies,
-                    )
-                    .await
-                }
-                FallbackType::Html => {
-                    let ctx = FallbackContext {
-                        fetch_url: &fetch_url,
-                        original_url,
-                        accept: fb.accept.as_deref(),
-                        cookies,
-                        prefetched_html,
-                    };
-                    self.apply_html_fallback(client, &ctx, &fb.css).await
-                }
+            let ctx = FallbackContext {
+                fetch_url: &fetch_url,
+                original_url,
+                accept: fb.accept.as_deref(),
+                cookies,
+                prefetched_html,
+            };
+            let result = match fb.fallback_type {
+                FallbackType::Json => self.apply_json_fallback(client, &ctx, &fb.json).await,
+                FallbackType::Html => self.apply_html_fallback(client, &ctx, &fb.css).await,
             };
 
-            if !fields.is_empty() {
-                return fields;
+            match result {
+                Ok(fields) if !fields.is_empty() => return (fields, refusals),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "{} fallback failed for rule '{}' at '{}': {e}",
+                        fb.fallback_type.as_str(),
+                        self.config.site.name,
+                        fetch_url
+                    );
+                    if let Some(status) = refusal_status(&e) {
+                        refusals.push((index, status));
+                    }
+                }
             }
         }
-        HashMap::new()
+        (HashMap::new(), refusals)
     }
 
-    /// Fallback path: fetch URL, parse JSON, extract fields.
+    /// The status of the first refused fallback that was to supply a field
+    /// still missing from `fields`. A refusal whose fields all came from
+    /// elsewhere does not matter.
+    fn unrecovered_refusal(
+        &self,
+        fields: &HashMap<String, String>,
+        refusals: &[(usize, u16)],
+    ) -> Option<u16> {
+        refusals.iter().find_map(|&(index, status)| {
+            let fb = &self.config.fallback[index];
+            fb.css
+                .keys()
+                .chain(fb.json.0.keys())
+                .any(|name| !fields.contains_key(name))
+                .then_some(status)
+        })
+    }
+
+    /// Fallback path: fetch URL with the rule's request settings, parse
+    /// JSON, extract fields.
     async fn apply_json_fallback(
         &self,
         client: &AcceleratedClient,
-        url: &str,
-        accept: Option<&str>,
+        ctx: &FallbackContext<'_>,
         json_config: &JsonConfig,
+    ) -> Result<HashMap<String, String>> {
+        let json = self
+            .fetch_json(
+                client,
+                ctx.fetch_url,
+                ctx.original_url,
+                ctx.accept,
+                ctx.cookies,
+            )
+            .await?;
+        Ok(extract_json_config_fields(&json, json_config))
+    }
+
+    /// GET `url` with the rule's request settings (see
+    /// [`Self::rule_request`]) and parse the body as JSON. Used by JSON
+    /// fallbacks, additional fetches and concurrent fetches alike.
+    async fn fetch_json(
+        &self,
+        client: &AcceleratedClient,
+        url: &str,
+        original_url: &str,
+        accept: Option<&str>,
         cookies: Option<&str>,
-    ) -> HashMap<String, String> {
-        match fetch_and_extract_json(client, url, accept, json_config, cookies).await {
-            Ok(fields) => fields,
-            Err(e) => {
-                tracing::warn!(
-                    "JSON fallback failed for rule '{}' at '{}': {e}",
-                    self.config.site.name,
-                    url
-                );
-                HashMap::new()
-            }
-        }
+    ) -> Result<serde_json::Value> {
+        let request = self.rule_request(client, url, original_url, accept, cookies)?;
+        let body = send_for_text(request, url).await?;
+        parse_response_json(&body, url)
     }
 
     /// Fallback path: fetch URL (or reuse `prefetched_html`), parse HTML,
@@ -396,71 +447,24 @@ impl ApiRuleProvider {
         client: &AcceleratedClient,
         ctx: &FallbackContext<'_>,
         css_map: &HashMap<String, String>,
-    ) -> HashMap<String, String> {
+    ) -> Result<HashMap<String, String>> {
         // Reuse pre-fetched bytes when the resolved URL is the original URL.
-        let html: String = if ctx.fetch_url == ctx.original_url {
-            if let Some(bytes) = ctx.prefetched_html {
+        let html = match ctx.prefetched_html {
+            Some(bytes) if ctx.fetch_url == ctx.original_url => {
                 String::from_utf8_lossy(bytes).into_owned()
-            } else {
-                match self
-                    .fetch_html(client, ctx.fetch_url, ctx.accept, ctx.cookies)
-                    .await
-                {
-                    Ok(h) => h,
-                    Err(e) => {
-                        tracing::warn!(
-                            "HTML fallback fetch failed for rule '{}' at '{}': {e}",
-                            self.config.site.name,
-                            ctx.fetch_url
-                        );
-                        return HashMap::new();
-                    }
-                }
             }
-        } else {
-            match self
-                .fetch_html(client, ctx.fetch_url, ctx.accept, ctx.cookies)
-                .await
-            {
-                Ok(h) => h,
-                Err(e) => {
-                    tracing::warn!(
-                        "HTML fallback fetch failed for rule '{}' at '{}': {e}",
-                        self.config.site.name,
-                        ctx.fetch_url
-                    );
-                    return HashMap::new();
-                }
+            _ => {
+                let request = self.rule_request(
+                    client,
+                    ctx.fetch_url,
+                    ctx.original_url,
+                    ctx.accept,
+                    ctx.cookies,
+                )?;
+                send_for_text(request, ctx.fetch_url).await?
             }
         };
-
-        extract_css_fields(&html, css_map)
-    }
-
-    /// Fetch a URL as text, applying the optional `Accept` header.
-    async fn fetch_html(
-        &self,
-        client: &AcceleratedClient,
-        url: &str,
-        accept: Option<&str>,
-        cookies: Option<&str>,
-    ) -> Result<String> {
-        let mut request = client.inner().get(url);
-        if let Some(accept_val) = accept {
-            request = request.header(reqwest::header::ACCEPT, accept_val);
-        }
-        if let Some(cookie_val) = cookies {
-            request = request.header(reqwest::header::COOKIE, cookie_val);
-        }
-        request
-            .send()
-            .await
-            .with_context(|| format!("fallback HTML fetch failed for '{url}'"))?
-            .error_for_status()
-            .with_context(|| format!("HTTP error for fallback HTML fetch '{url}'"))?
-            .text()
-            .await
-            .with_context(|| format!("failed to read fallback HTML body from '{url}'"))
+        Ok(extract_css_fields(&html, css_map))
     }
 
     /// Build [`SiteMetadata`] from extracted fields and config.
@@ -518,86 +522,69 @@ impl ApiRuleProvider {
         }
     }
 
-    /// Fetch the raw response body from `api_url`.
-    ///
-    /// Uses a plain `reqwest::Client` when `request.client = "standard"` (e.g.
-    /// for Reddit, which returns HTML when forced to HTTP/2 without ALPN).
-    /// Falls back to the shared [`AcceleratedClient`] otherwise.
+    /// Fetch the raw response body from `api_url`, with the rule's `Accept`,
+    /// custom headers and auth.
     async fn fetch_body(
         &self,
         client: &AcceleratedClient,
         api_url: &str,
+        original_url: &str,
         cookies: Option<&str>,
     ) -> Result<String> {
-        match self.config.request.client {
-            ClientKind::Standard => self.fetch_body_standard(api_url, cookies).await,
-            ClientKind::Default => self.fetch_body_accelerated(client, api_url, cookies).await,
-        }
+        let accept = self.config.request.accept.as_deref();
+        let request =
+            self.with_auth(self.rule_request(client, api_url, original_url, accept, cookies)?);
+        send_for_text(request, api_url).await
     }
 
-    /// Fetch using a fresh standard `reqwest::Client` (ALPN negotiation).
-    async fn fetch_body_standard(&self, api_url: &str, cookies: Option<&str>) -> Result<String> {
-        let standard_client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-            .gzip(true)
-            .brotli(true)
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .build()
-            .context("failed to build standard HTTP client")?;
-
-        let mut request = self.apply_headers(standard_client.get(api_url));
-        if let Some(cookie_val) = cookies {
-            request = request.header(reqwest::header::COOKIE, cookie_val);
-        }
-
-        request
-            .send()
-            .await
-            .with_context(|| format!("request failed for '{api_url}'"))?
-            .error_for_status()
-            .with_context(|| format!("HTTP error for '{api_url}'"))?
-            .text()
-            .await
-            .with_context(|| format!("failed to read response body from '{api_url}'"))
-    }
-
-    /// Fetch using the shared `AcceleratedClient`.
-    async fn fetch_body_accelerated(
+    /// A GET to `url` for this rule, used by the primary request, every
+    /// fallback and every additional fetch alike: the client the rule asks
+    /// for (`request.client`; `"standard"` negotiates the HTTP version, which
+    /// e.g. Reddit needs), `accept`, the cookies, and the rule's custom headers.
+    ///
+    /// What may leave the page's site is scoped here, in one place:
+    /// - the browser `cookies` were read for `original_url`'s site, so they go
+    ///   only to a URL on the same registered domain (an IP host: the same
+    ///   host);
+    /// - custom headers are configured for the primary API and may carry
+    ///   credentials, so only the User-Agent goes to another origin; the rest
+    ///   go only to the primary API's origin;
+    /// - auth is added by [`Self::with_auth`] to the primary request alone.
+    fn rule_request(
         &self,
         client: &AcceleratedClient,
-        api_url: &str,
+        url: &str,
+        original_url: &str,
+        accept: Option<&str>,
         cookies: Option<&str>,
-    ) -> Result<String> {
-        let mut request = self.apply_headers(client.inner().get(api_url));
-        if let Some(cookie_val) = cookies {
+    ) -> Result<reqwest::RequestBuilder> {
+        let mut request = match self.config.request.client {
+            ClientKind::Standard => client.negotiating_client()?.get(url),
+            ClientKind::Default => client.inner().get(url),
+        };
+        if let Some(accept) = accept {
+            request = request.header(reqwest::header::ACCEPT, accept);
+        }
+        let on_primary_origin = same_origin(url, &self.rewrite_url(original_url));
+        for (key, value) in &self.config.request.headers {
+            if on_primary_origin || key.eq_ignore_ascii_case("user-agent") {
+                request = request.header(key.as_str(), value.as_str());
+            }
+        }
+        if let Some(cookie_val) = cookies
+            && same_site(url, original_url)
+        {
             request = request.header(reqwest::header::COOKIE, cookie_val);
         }
-
-        request
-            .send()
-            .await
-            .with_context(|| format!("request failed for '{api_url}'"))?
-            .error_for_status()
-            .with_context(|| format!("HTTP error for '{api_url}'"))?
-            .text()
-            .await
-            .with_context(|| format!("failed to read response body from '{api_url}'"))
+        Ok(request)
     }
 
-    /// Apply configured `Accept` header, custom headers, and optional auth to a
-    /// request builder.
+    /// Add the rule's auth header to a primary request.
     ///
     /// Auth injection is best-effort: when `request.auth` is set but the
     /// referenced env var is absent, the request proceeds without the auth
     /// header (unauthenticated access — correct for public APIs such as GitHub).
-    fn apply_headers(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(accept) = &self.config.request.accept {
-            request = request.header(reqwest::header::ACCEPT, accept.as_str());
-        }
-        for (key, value) in &self.config.request.headers {
-            request = request.header(key.as_str(), value.as_str());
-        }
+    fn with_auth(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(auth_str) = &self.config.request.auth {
             match AuthConfig::parse(auth_str) {
                 Ok(auth_cfg) => {
@@ -630,6 +617,66 @@ impl ApiRuleProvider {
     }
 }
 
+/// Whether two URLs share scheme, host and port. Unparsable URLs never do.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// Whether two URLs are on the same site: the same registered domain
+/// (eTLD+1), or for IP hosts the same address. Unparsable URLs never are.
+fn same_site(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    match (a.host(), b.host()) {
+        (Some(url::Host::Domain(a)), Some(url::Host::Domain(b))) => {
+            crate::util::registered_domain(a)
+                .is_some_and(|root| crate::util::registered_domain(b) == Some(root))
+        }
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Send `request` and return its body; an HTTP error status is an error
+/// that keeps the status (see [`refusal_status`]).
+async fn send_for_text(request: reqwest::RequestBuilder, url: &str) -> Result<String> {
+    request
+        .send()
+        .await
+        .with_context(|| format!("request failed for '{url}'"))?
+        .error_for_status()
+        .with_context(|| format!("HTTP error for '{url}'"))?
+        .text()
+        .await
+        .with_context(|| format!("failed to read response body from '{url}'"))
+}
+
+/// HTTP status when `err` came from a 401, 403 or 429 answer to a rule fetch.
+///
+/// These are the answers a site gives when it wants a login or is rate
+/// limiting; they get a named error instead of "content not found".
+fn refusal_status(err: &anyhow::Error) -> Option<u16> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+        .and_then(reqwest::Error::status)
+        .map(|status| status.as_u16())
+        .filter(|status| matches!(status, 401 | 403 | 429))
+}
+
+/// Error naming the cause of a refused fetch, so it is not mistaken for an
+/// empty page.
+fn refusal_error(rule: &str, status: u16, cookies: Option<&str>) -> anyhow::Error {
+    anyhow::Error::new(ReaderRefused {
+        reader: rule.to_string(),
+        status,
+        cookies_sent: cookies.is_some_and(|c| !c.is_empty()),
+    })
+}
+
 #[async_trait]
 impl SiteProvider for ApiRuleProvider {
     fn name(&self) -> &'static str {
@@ -653,13 +700,20 @@ impl SiteProvider for ApiRuleProvider {
             self.config.site.name,
             api_url
         );
+        if cookies.is_some_and(|c| !c.is_empty()) {
+            tracing::debug!(
+                "ApiRuleProvider '{}': sending browser cookies",
+                self.config.site.name
+            );
+        }
 
         // Attempt primary JSON fetch; fall through to fallbacks on failure or
         // when the API returns a content-not-found envelope (success_path null).
-        let primary_result = self.try_primary_json(client, &api_url, cookies).await;
+        let primary_result = self.try_primary_json(client, &api_url, url, cookies).await;
 
         // `Ok(None)` → API-level not-found; `Err` → HTTP/parse failure.
         // Both cases trigger fallback or a bail with a clear message.
+        let mut refused: Option<u16> = None;
         let primary_fields: Option<HashMap<String, String>> = match primary_result {
             Ok(opt) => opt,
             Err(e) => {
@@ -667,40 +721,51 @@ impl SiteProvider for ApiRuleProvider {
                     "ApiRuleProvider '{}': primary fetch failed: {e}",
                     self.config.site.name
                 );
+                refused = refusal_status(&e);
                 None
             }
         };
 
+        // Refused fallbacks, judged once every extraction path has run.
+        let mut fallback_refusals = Vec::new();
         let mut fields = match primary_fields {
             Some(mut f) if !f.is_empty() => {
                 // Primary succeeded — if fallbacks are configured, use them to fill
                 // any fields that the primary API didn't return (e.g., SE API returns
                 // metadata but not body without an app key).
                 if !self.config.fallback.is_empty() {
-                    let fb_fields = self
+                    let (fb_fields, refusals) = self
                         .apply_fallbacks(url, client, cookies, prefetched_html)
                         .await;
                     for (k, v) in fb_fields {
                         f.entry(k).or_insert(v);
                     }
+                    fallback_refusals = refusals;
                 }
                 f
             }
-            Some(_empty) if !self.config.fallback.is_empty() => {
-                // Extracted successfully but no paths matched — try fallbacks.
+            Some(_) | None if !self.config.fallback.is_empty() => {
+                // Primary yielded no fields, an API-level not-found or a fetch
+                // error — try fallbacks; a refusal on any path is the cause.
                 tracing::debug!(
-                    "ApiRuleProvider '{}': primary yielded no fields, trying fallbacks",
+                    "ApiRuleProvider '{}': primary yielded nothing, trying fallbacks",
                     self.config.site.name
                 );
-                let fb_fields = self
+                let (fb_fields, refusals) = self
                     .apply_fallbacks(url, client, cookies, prefetched_html)
                     .await;
                 if fb_fields.is_empty() {
+                    let fb_refused = refusals.first().map(|&(_, status)| status);
+                    if let Some(status) = refused.or(fb_refused) {
+                        return Err(refusal_error(&self.config.site.name, status, cookies));
+                    }
                     bail!(
-                        "no fields extracted from primary or fallbacks for rule '{}'",
+                        "content not found via '{}' and no fallback succeeded for rule '{}'",
+                        api_url,
                         self.config.site.name
                     );
                 }
+                fallback_refusals = refusals;
                 fb_fields
             }
             Some(_empty) => {
@@ -710,25 +775,10 @@ impl SiteProvider for ApiRuleProvider {
                     self.config.site.name
                 );
             }
-            None if !self.config.fallback.is_empty() => {
-                // API-level not-found or fetch error — try fallbacks.
-                tracing::debug!(
-                    "ApiRuleProvider '{}': primary not-found/failed, trying fallbacks",
-                    self.config.site.name
-                );
-                let fb_fields = self
-                    .apply_fallbacks(url, client, cookies, prefetched_html)
-                    .await;
-                if fb_fields.is_empty() {
-                    bail!(
-                        "content not found via '{}' and no fallback succeeded for rule '{}'",
-                        api_url,
-                        self.config.site.name
-                    );
-                }
-                fb_fields
-            }
             None => {
+                if let Some(status) = refused {
+                    return Err(refusal_error(&self.config.site.name, status, cookies));
+                }
                 bail!(
                     "content not found via '{}' (API returned not-found envelope) for rule '{}'",
                     api_url,
@@ -742,6 +792,12 @@ impl SiteProvider for ApiRuleProvider {
 
         self.apply_concurrent_fetches(url, client, cookies, &mut fields)
             .await;
+
+        // Partial content must not hide a refusal of the fallback that was
+        // to supply what is still missing (e.g. the body).
+        if let Some(status) = self.unrecovered_refusal(&fields, &fallback_refusals) {
+            return Err(refusal_error(&self.config.site.name, status, cookies));
+        }
 
         let markdown = template::render(&self.config.template.format, &fields, url);
         let metadata = self.build_metadata(&fields, url);

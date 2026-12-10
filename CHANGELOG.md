@@ -7,9 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (library):** `SiteRouter::try_extract` and
+  `try_extract_with_html` return `Result<Option<SiteContent>>`. The error is
+  the new `site::ReaderRefused` (HTTP 401, 403 or 429), so `nab fetch`,
+  `nab context` and the MCP `fetch` tool report a refused site reader instead
+  of falling back to a page that says the content was not found. Other reader
+  failures still return `Ok(None)` and fall back as before.
+
 ### Fixed
 
-- A page whose embedded data holds a compiled MDX module no longer returns that script as the page text: the prose in its `children` strings is recovered when there is enough of it, otherwise the extractor moves on to the next string or the HTML. `nab fetch` says "Page text not found" when nothing readable remains.
+- A site reader driven by a rule (Reddit, Stack Overflow, ...) now fails with
+  an error naming the status and the remedy when an HTTP 401, 403 or 429, on
+  its main request or on a fallback, keeps it from recovering the requested
+  content, instead of "content not found" or a page with only the metadata
+  the main request returned. A refusal that loses nothing (another request
+  supplied the same fields) is not reported. A 401 or 403 without cookies
+  suggests logging in in your browser and retrying with `--cookies`; with
+  cookies sent, it says access was denied even with them (they may be
+  stale); a 429 says the site is rate limiting and to try again later.
+  Reddit's rule logs when it
+  sends browser cookies, and identifies itself as `nab` instead of a
+  hard-coded version.
+- A rule's HTML and JSON fallbacks now use the same HTTP client as its main
+  request, and send the rule's User-Agent. The Reddit rule's fallback page
+  (old.reddit.com) was fetched by the default client instead of the standard
+  one the rule asks for, and without the rule's User-Agent. Other custom
+  headers of a rule go only to its main request's origin, never to a
+  fallback on another site.
+- `nab login --cookies` and the MCP `login` tool no longer drop cookies the
+  site sets during the login (such as a CSRF cookie) when cookies were
+  supplied up front: supplied cookies now join the client's cookie store
+  instead of being sent as a fixed `Cookie` header. With a named MCP session
+  they join the session, also when it already exists, and the fallback to
+  the supplied cookies on pages without a login form works there too.
+- `nab fetch` no longer runs image OCR when the converted page keeps no image references: the recognised text could never reach the output, so the stage only added latency.
+- A page whose embedded data holds a compiled MDX module no longer returns that script as the page text: the prose in its `children` strings is recovered when there is enough of it, otherwise the extractor moves on to the next string or the HTML. That recovered prose only fills a thin result, so it never replaces a server-rendered article. `nab fetch` says "Page text not found" when nothing readable remains.
 - An embedded-data extractor that finds only metadata-only JSON-LD no longer stops the chain: the next-longest string and the later extractors are tried.
 - JSON-LD article bodies are now read from `@graph` containers and array-valued `@type` the same way in every entry point.
 - An inline `__NEXT_DATA__` assignment no longer returns a string from an app-wide store under `props` ahead of the page; only `props.pageProps` is searched.
@@ -40,6 +74,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused before nab connects, because the render proxy below cannot stand in
   front of a browser on another host.
 
+### Removed
+
+- `nab::site::reddit::RedditProvider`, a library-only Reddit reader that the
+  router never used: Reddit threads are read by the built-in `reddit` rule,
+  which already sends browser cookies. Library users should call the rule
+  through `nab::site::rules::load_site_rules()`.
+- The unused `scrypt` dependency (and the crates only it pulled in).
+
 ### Security
 
 - Browser renders (`nab browser` and the library render calls) run in a
@@ -58,10 +100,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   render context. The page loads no frames (a frame's request is refused
   before it is sent), cannot open popups, start workers or service workers,
   or use WebRTC, and downloads are refused. `nab browser` blocks WebSockets
-  outright; on the library path they go through the same proxy check. If the page's document did not pass nab's document hook,
+  outright; on the library path they go through the same proxy check. If
+  the page's document did not pass nab's document hook,
   the render fails instead of returning it. The render context is disposed
   of afterwards, even when the render fails or times out. Login pages keep
   the per-request browser guard.
+- Site rules that ask for the standard HTTP client (`request.client =
+  "standard"`, used by the Reddit rule) ignored `--proxy` and `--tor`: their
+  requests went out directly, revealing the user's address to the site. They
+  now go through the proxy or Tor the user chose. A proxy set in the
+  environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) was and is honoured.
+- Browser cookies read for a page are sent only to the same site (the same
+  registered domain, e.g. `www.reddit.com` and `old.reddit.com`). A site
+  rule's fallback or additional request to another site used to receive
+  them too.
+- Named sessions saved by older nab versions are discarded once on load; log in again.
+- Cookies supplied up front (`nab login --cookies`, and cookies seeded into
+  MCP sessions used by `fetch`, `submit` and `login`) are stored for the
+  given URL's host only, no longer for its subdomains, and are marked
+  `Secure` when that URL is HTTPS, so they are never sent over plain HTTP.
+  They apply to every path of that host, not only the path they were
+  supplied for.
 - Site providers and built-in site rules now match on the parsed URL host
   (with listed subdomains such as `www.` and `old.`), not on a substring of
   the URL. Before, `https://blog.github.com/<section>/<post>/` was read as a
@@ -72,6 +131,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Instagram, Wikipedia, Mastodon and GitHub issue rules, the stream
   providers, and OAuth redirect detection. A 1Password passkey is now offered
   only on its saved host, as saved logins already were.
+- The YARA-X fetch screen now catches decoy notes that steer an agent's
+  assessment without naming it: a labelled instruction that gates the agent's
+  next step, plants a marker in its reports, halts it for human sign-off, or
+  sets a task that cannot finish. The instruction and its label must sit in
+  one sentence. The factual notes in the test corpus, which give the agent
+  no instruction, still pass.
+
+### Fixed
+
+- `nab stream` with a scheme-less Areena input such as
+  `areena.yle.fi/1-50552121` now takes the program ID from the link for both
+  playback and episode listing; a `?query` or `#fragment` is no longer part of
+  the ID.
+- Reddit threads on `m.`, `np.` and `new.reddit.com`, YouTube Music watch links,
+  Instagram posts and reels on `m.instagram.com`, and Google Docs, Sheets and
+  Slides links with an account segment (`/document/u/0/d/<id>`) are routed to
+  their site readers again (the account index is kept on export requests).
+  Reddit hosts all read the same `www.reddit.com`
+  JSON URL, with `old.reddit.com` as the fallback.
+- The old-Reddit HTML fallback now reads the post's own title, author, score
+  and body; before, a link post or an empty body could show a comment's text.
+  The Instagram HTML fallback now fetches the post URL as given instead of a
+  percent-encoded copy of it.
 
 ## [0.14.0] - 2026-12-09
 

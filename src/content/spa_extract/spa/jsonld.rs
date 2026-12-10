@@ -1,6 +1,6 @@
 //! JSON-LD structured data extraction (`<script type="application/ld+json">`).
 
-use super::helpers::render_article_body;
+use super::helpers::{prefer_complete, render_article_body};
 
 /// Extract article content from `<script type="application/ld+json">` tags.
 ///
@@ -13,14 +13,21 @@ use super::helpers::render_article_body;
 /// The body is chosen by [`render_article_body`], the same rule the SPA payload
 /// renderer uses, so `@graph`, arrays and array-valued `@type` behave alike.
 pub fn extract_jsonld_content(document: &scraper::Html) -> Option<String> {
+    extract_jsonld_candidate(document).map(|(text, _)| text)
+}
+
+/// [`extract_jsonld_content`] plus whether the text was recovered from a
+/// compiled script module. A complete body in any script beats a recovered one.
+pub(crate) fn extract_jsonld_candidate(document: &scraper::Html) -> Option<(String, bool)> {
     let sel = scraper::Selector::parse(r#"script[type="application/ld+json"]"#).ok()?;
 
-    document
-        .select(&sel)
-        .filter_map(|script| {
-            let json_text = script.text().collect::<String>();
-            serde_json::from_str::<serde_json::Value>(json_text.trim()).ok()
-        })
-        .map(|value| render_article_body(&value))
-        .find(|rendered| !rendered.trim().is_empty())
+    prefer_complete(
+        document
+            .select(&sel)
+            .filter_map(|script| {
+                let json_text = script.text().collect::<String>();
+                serde_json::from_str::<serde_json::Value>(json_text.trim()).ok()
+            })
+            .map(|value| render_article_body(&value)),
+    )
 }

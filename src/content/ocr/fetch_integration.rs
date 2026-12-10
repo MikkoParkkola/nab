@@ -274,6 +274,107 @@ fn resolve_url(src: &str, base: Option<&url::Url>) -> Option<String> {
 
 // ─── Markdown annotation ──────────────────────────────────────────────────────
 
+/// `true` when `markdown` has at least one image reference that
+/// [`FetchOcrEnricher::annotate_markdown`] could annotate: `![alt](url)` with a
+/// non-empty URL. Without one, OCR text could never reach the output. A stray
+/// `![` or a reference-style `![alt][id]` does not count.
+#[doc(hidden)]
+#[must_use]
+pub fn markdown_has_image_reference(markdown: &str) -> bool {
+    let spans = ImageSpans::new(markdown);
+    (0..spans.chars.len()).any(|start| spans.image_at(start).is_some())
+}
+
+/// Image-span finder shared by the annotator and [`markdown_has_image_reference`]
+/// so they cannot disagree. Two passes over the characters build lookup tables,
+/// after which [`ImageSpans::image_at`] is O(1): the cost stays linear in the
+/// Markdown even when it is full of unmatched `![`.
+struct ImageSpans {
+    chars: Vec<char>,
+    /// For each `[`: index of its matching `]`, or `usize::MAX` if unmatched.
+    bracket_close: Vec<usize>,
+    /// For each index `i`: first index `>= i` holding `)` or whitespace (or `n`).
+    next_url_stop: Vec<usize>,
+    /// For each index `i`: first index `>= i` holding `)` (or `n`).
+    next_paren: Vec<usize>,
+}
+
+/// An image span found by [`ImageSpans::image_at`], as char indices.
+struct ImageSpan {
+    url: std::ops::Range<usize>,
+    end: usize,
+}
+
+impl ImageSpans {
+    fn new(markdown: &str) -> Self {
+        let chars: Vec<char> = markdown.chars().collect();
+        let n = chars.len();
+
+        let mut bracket_close = vec![usize::MAX; n];
+        let mut open = Vec::new();
+        for (i, &c) in chars.iter().enumerate() {
+            match c {
+                '[' => open.push(i),
+                ']' => {
+                    if let Some(opened) = open.pop() {
+                        bracket_close[opened] = i;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut next_url_stop = vec![n; n + 1];
+        let mut next_paren = vec![n; n + 1];
+        for i in (0..n).rev() {
+            next_paren[i] = if chars[i] == ')' {
+                i
+            } else {
+                next_paren[i + 1]
+            };
+            next_url_stop[i] = if chars[i] == ')' || chars[i].is_whitespace() {
+                i
+            } else {
+                next_url_stop[i + 1]
+            };
+        }
+
+        Self {
+            chars,
+            bracket_close,
+            next_url_stop,
+            next_paren,
+        }
+    }
+
+    /// The image `![alt](url ...)` starting at char index `start`, if any.
+    ///
+    /// The alt text runs to the `]` matching the `[` after the `!`; the URL runs
+    /// to the first whitespace or `)` and must be non-empty; an optional title
+    /// is skipped up to the closing `)`.
+    fn image_at(&self, start: usize) -> Option<ImageSpan> {
+        let n = self.chars.len();
+        if start + 1 >= n || self.chars[start] != '!' || self.chars[start + 1] != '[' {
+            return None;
+        }
+        let close = *self.bracket_close.get(start + 1)?;
+        if close == usize::MAX || close + 1 >= n || self.chars[close + 1] != '(' {
+            return None;
+        }
+        let url_start = close + 2;
+        let url_end = self.next_url_stop[url_start];
+        if url_end <= url_start || url_end >= n {
+            return None;
+        }
+        let paren = self.next_paren[url_end];
+        let end = if paren < n { paren + 1 } else { n };
+        Some(ImageSpan {
+            url: url_start..url_end,
+            end,
+        })
+    }
+}
+
 /// Insert `[Image: <text>]` annotations into `markdown` for every image
 /// whose URL appears in `ocr_results`.
 ///
@@ -281,84 +382,31 @@ fn resolve_url(src: &str, base: Option<&url::Url>) -> Option<String> {
 /// - `![alt](url)` — inserts ` [Image: text]` after the closing `)`
 /// - `![alt](url "title")` — same
 fn annotate_markdown_images(markdown: &str, ocr_results: &HashMap<String, String>) -> String {
-    // We process the markdown character by character to reliably find
-    // image spans without a full parser dependency.  The pattern we look
-    // for is: `![` ... `](` <url> [optional "title"] `)`.
+    // The pattern we look for is: `![` ... `](` <url> [optional "title"] `)`,
+    // found by the same span finder the OCR guard uses.
     let mut output = String::with_capacity(markdown.len() + ocr_results.len() * 40);
-    let chars: Vec<char> = markdown.chars().collect();
-    let n = chars.len();
+    let spans = ImageSpans::new(markdown);
+    let n = spans.chars.len();
     let mut i = 0;
 
     while i < n {
-        // Look for `![`
-        if i + 1 < n
-            && chars[i] == '!'
-            && chars[i + 1] == '['
-            && let Some((end, url)) = parse_markdown_image(&chars, i)
-        {
+        if let Some(span) = spans.image_at(i) {
             // Write the original image syntax verbatim.
-            output.push_str(&markdown[char_byte_offset(&chars, i)..char_byte_offset(&chars, end)]);
+            output.extend(&spans.chars[i..span.end]);
             // Append annotation if we have OCR text for this URL.
+            let url: String = spans.chars[span.url].iter().collect();
             if let Some(text) = ocr_results.get(&url) {
                 let clean = text.replace('\n', " ");
                 let _ = write!(output, " [Image: {clean}]");
             }
-            i = end;
+            i = span.end;
             continue;
         }
-        output.push(chars[i]);
+        output.push(spans.chars[i]);
         i += 1;
     }
 
     output
-}
-
-/// Try to parse a markdown image starting at `chars[start]` (which must be `!`).
-///
-/// Returns `(end_exclusive, absolute_url)` on success.
-fn parse_markdown_image(chars: &[char], start: usize) -> Option<(usize, String)> {
-    let n = chars.len();
-    // Consume `![`
-    let mut i = start + 2;
-    // Skip alt text up to `]`
-    let mut depth = 1usize;
-    while i < n && depth > 0 {
-        match chars[i] {
-            '[' => depth += 1,
-            ']' => depth -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    // Expect `(`
-    if i >= n || chars[i] != '(' {
-        return None;
-    }
-    i += 1;
-    // Collect URL until whitespace or `)`
-    let url_start = i;
-    while i < n && chars[i] != ')' && !chars[i].is_whitespace() {
-        i += 1;
-    }
-    if i > url_start && i < n {
-        let url: String = chars[url_start..i].iter().collect();
-        // Skip optional title and closing `)`
-        while i < n && chars[i] != ')' {
-            i += 1;
-        }
-        if i < n {
-            i += 1; // consume `)`
-        }
-        return Some((i, url));
-    }
-    None
-}
-
-/// Map a character index back to a byte offset in the original string.
-///
-/// `chars` must be the `Vec<char>` collected from the same string.
-fn char_byte_offset(chars: &[char], char_idx: usize) -> usize {
-    chars[..char_idx].iter().map(|c| c.len_utf8()).sum()
 }
 
 // ─── Cache helpers ────────────────────────────────────────────────────────────
@@ -434,6 +482,47 @@ mod tests {
         let capped: Vec<_> = candidates.into_iter().take(3).collect();
         // THEN exactly 3 candidates
         assert_eq!(capped.len(), 3);
+    }
+
+    // ── markdown_has_image_reference ─────────────────────────────────────────
+
+    #[test]
+    fn markdown_has_image_reference_needs_an_annotatable_span() {
+        let with_image = ["a\n\n![](https://e.com/a.png)\n", "![alt](a.png \"title\")"];
+        let without = [
+            "No images, just a stray ![ here",
+            "![alt][ref]\n\n[ref]: /a.png",
+            "![alt]()",
+            "",
+        ];
+        for markdown in with_image {
+            assert!(markdown_has_image_reference(markdown), "{markdown}");
+        }
+        for markdown in without {
+            assert!(!markdown_has_image_reference(markdown), "{markdown}");
+        }
+    }
+
+    #[test]
+    fn markdown_has_image_reference_stays_linear_on_unmatched_markers() {
+        // Quadratic walkers never finish this; a linear one answers at once.
+        let stray = "![".repeat(200_000);
+        assert!(!markdown_has_image_reference(&stray));
+        let open_urls = "![](".repeat(100_000);
+        assert!(!markdown_has_image_reference(&open_urls));
+    }
+
+    #[test]
+    fn annotate_markdown_keeps_nested_brackets_titles_and_multibyte_text() {
+        let markdown = "é ![a [b] c](u.png \"t\") ü ![x](v.png)";
+        let mut ocr = HashMap::new();
+        ocr.insert("u.png".to_string(), "U".to_string());
+        ocr.insert("v.png".to_string(), "V".to_string());
+        let out = annotate_markdown_images(markdown, &ocr);
+        assert_eq!(
+            out,
+            "é ![a [b] c](u.png \"t\") [Image: U] ü ![x](v.png) [Image: V]"
+        );
     }
 
     // ── annotate_markdown ────────────────────────────────────────────────────

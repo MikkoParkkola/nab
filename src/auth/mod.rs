@@ -519,7 +519,7 @@ fn saved_url_match(href: &str, visited: &url::Host<String>) -> Option<HostMatch>
     // Both must share one registrable domain, so a login saved for a public
     // suffix (`github.io`) or for a provider (`amazonaws.com`) never covers
     // tenant sites registered under it (`bucket.s3.amazonaws.com`).
-    let root = |d: &str| Some(addr::parse_domain_name(d).ok()?.root()?.to_owned());
+    let root = crate::util::registered_domain;
     let same_site = root(saved).is_some_and(|r| root(visited) == Some(r));
     (below_saved && same_site).then_some(HostMatch::Parent)
 }
