@@ -46,6 +46,21 @@ pub struct AcceleratedClient {
     /// took it from a session; a client passed in alone keeps its own store,
     /// which is opaque here.
     cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
+    /// Whether nab built this client's network path itself and so can send a
+    /// password or OTP on a path it controls.
+    secret_twin: SecretTwin,
+}
+
+/// Whether a client may carry credentials. A client nab built, or a named
+/// session's, has a transport, cookie store and redirect policy nab knows;
+/// one made from reqwest clients the caller supplied does not, and so
+/// refuses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecretTwin {
+    /// Built by nab, or from a named session.
+    Built,
+    /// Made from reqwest clients the caller supplied.
+    Opaque,
 }
 
 /// Returns a reqwest `ClientBuilder` with common acceleration settings applied.
@@ -149,6 +164,7 @@ impl AcceleratedClient {
         profile: BrowserProfile,
         safe_client_config: Option<TransportSpec>,
         cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
+        secret_twin: SecretTwin,
     ) -> Self {
         Self {
             client,
@@ -156,6 +172,7 @@ impl AcceleratedClient {
             profile: Arc::new(RwLock::new(profile)),
             safe_client_config,
             cookies,
+            secret_twin,
         }
     }
 
@@ -168,10 +185,27 @@ impl AcceleratedClient {
     #[doc(hidden)]
     pub fn from_session(entry: &crate::session::SessionEntry) -> Result<Self> {
         Self::from_client_with_profile(
-            entry.client.clone(),
-            entry.profile.clone(),
-            Some(entry.jar.clone()),
+            entry.client().clone(),
+            entry.profile().clone(),
+            Some(entry.jar().clone()),
+            SecretTwin::Built,
         )
+    }
+
+    /// Fails unless this client may carry a password or OTP: one nab built
+    /// itself, or a named session's. A client made from reqwest clients the
+    /// caller supplied is refused here, before anything is sent, because nab
+    /// cannot tell where its requests go, what cookies it keeps or how it
+    /// follows redirects.
+    pub(crate) fn ensure_can_submit_credentials(&self) -> Result<()> {
+        if self.secret_twin == SecretTwin::Opaque {
+            anyhow::bail!(
+                "This client cannot submit credentials: it was made from reqwest clients \
+                 supplied by the caller. Build it with AcceleratedClient::new() (or another \
+                 nab constructor), or with AcceleratedClient::from_session for a named session"
+            );
+        }
+        Ok(())
     }
 
     /// Add the pairs of a `Cookie:` header value to this client's cookie
@@ -213,6 +247,7 @@ impl AcceleratedClient {
             profile,
             Some(twin),
             Some(jar),
+            SecretTwin::Built,
         ))
     }
 
@@ -246,23 +281,33 @@ impl AcceleratedClient {
             profile,
             Some(spec),
             Some(jar),
+            SecretTwin::Built,
         ))
     }
 
     /// Create client from an existing `reqwest::Client` (for custom configurations like proxies)
+    ///
+    /// A client made this way cannot submit credentials (see
+    /// [`crate::login`]): nab does not know the network path, cookie store or
+    /// redirect policy of the `reqwest::Client` it is given. Use
+    /// [`Self::new`] or another nab constructor for a login.
     pub fn from_client(client: Client) -> Result<Self> {
-        Self::from_client_with_profile(client, random_profile(), None)
+        Self::from_client_with_profile(client, random_profile(), None, SecretTwin::Opaque)
     }
 
     /// Create client from existing normal and no-redirect `reqwest::Client`s.
     ///
     /// Use this when transport configuration such as a proxy must apply to both
     /// the ordinary client and the manually validated redirect client.
+    ///
+    /// A client made this way cannot submit credentials: see [`Self::from_client`].
     pub fn from_clients(client: Client, no_redirect_client: Client) -> Result<Self> {
         Self::from_clients_with_profile(client, no_redirect_client, random_profile())
     }
 
     /// Create client from existing normal and no-redirect clients with a fixed profile.
+    ///
+    /// A client made this way cannot submit credentials: see [`Self::from_client`].
     pub fn from_clients_with_profile(
         client: Client,
         no_redirect_client: Client,
@@ -274,6 +319,7 @@ impl AcceleratedClient {
             profile,
             None,
             None,
+            SecretTwin::Opaque,
         ))
     }
 
@@ -319,6 +365,7 @@ impl AcceleratedClient {
             profile,
             None,
             Some(jar),
+            SecretTwin::Built,
         ))
     }
 
@@ -328,6 +375,7 @@ impl AcceleratedClient {
         client: Client,
         profile: BrowserProfile,
         cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
+        secret_twin: SecretTwin,
     ) -> Result<Self> {
         let no_redirect_client = TransportSpec::new(
             profile.to_headers(),
@@ -341,6 +389,7 @@ impl AcceleratedClient {
             profile,
             None,
             cookies,
+            secret_twin,
         ))
     }
 
@@ -364,6 +413,7 @@ impl AcceleratedClient {
             profile,
             Some(spec),
             Some(jar),
+            SecretTwin::Built,
         ))
     }
 
@@ -1177,6 +1227,7 @@ mod tests {
                 .unwrap(),
             profile,
             None,
+            SecretTwin::Opaque,
         )
         .unwrap();
 

@@ -89,6 +89,10 @@ impl LoginFlow {
             return self.browser_login(url).await;
         }
 
+        // A client nab did not build cannot carry the password: refuse before
+        // any request, so nothing is fetched or sent on an unknown path.
+        self.client.ensure_can_submit_credentials()?;
+
         info!("Starting login flow for {}", url);
         let cookie = self.manual_cookie(url);
 
@@ -741,6 +745,7 @@ pub async fn submit_secret_form(
     page_url: &str,
     form: &Form,
 ) -> Result<reqwest::Response> {
+    client.ensure_can_submit_credentials()?;
     let mut target =
         SecretTarget::for_form(login_url, page_url, form, SecretTransport::of(login_url))?;
     post_secret(client, None, &mut target, &[], &form.encode_urlencoded()).await
@@ -1603,7 +1608,7 @@ mod tests {
         let (port, server) = record_heads(cookie_routes()).await;
         let url = format!("http://127.0.0.1:{port}/login");
         let entry = crate::session::build_transient_entry(Some("seed=1"), Some(&url)).unwrap();
-        let client = AcceleratedClient::from_client(entry.client).unwrap();
+        let client = AcceleratedClient::from_session(&entry).unwrap();
 
         let result = flow_using(&url, client, None).login(&url).await;
 

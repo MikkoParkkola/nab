@@ -46,7 +46,7 @@ pub(crate) async fn resolve_session_client(
         .get_or_create(name, seed, Some(seed_url))
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
-    Ok(entry.client)
+    Ok(entry.client().clone())
 }
 
 pub(crate) async fn persist_session(name: &str) -> Result<(), CallToolError> {
@@ -68,5 +68,5 @@ pub(crate) async fn build_transient_client(
     let seed = seed_cookies.filter(|s| !s.is_empty());
     let entry = nab::session::build_transient_entry(seed, Some(seed_url))
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
-    Ok(entry.client)
+    Ok(entry.client().clone())
 }

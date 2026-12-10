@@ -29,7 +29,7 @@
 //! # async fn example() -> anyhow::Result<()> {
 //! let store = SessionStore::new();
 //! let entry = store.get_or_create("github", None, None).await?;
-//! // Use entry.client for requests — cookies persist automatically.
+//! // Use entry.client() for requests — cookies persist automatically.
 //! # Ok(())
 //! # }
 //! ```
@@ -82,15 +82,33 @@ type SessionJar = CookieStoreMutex;
 #[derive(Clone)]
 pub struct SessionEntry {
     /// HTTP client built against this session's cookie store.
-    pub client: Client,
+    client: Client,
     /// The browser fingerprint pinned at session creation.
-    pub profile: BrowserProfile,
+    profile: BrowserProfile,
     /// Shared cookie store (also owned by `client`).
-    pub jar: Arc<SessionJar>,
+    jar: Arc<SessionJar>,
     /// Monotonic timestamp of the last access (for LRU eviction).
-    pub last_used: Instant,
-    /// Monotonic timestamp of session creation.
-    pub created_at: Instant,
+    last_used: Instant,
+}
+
+impl SessionEntry {
+    /// The HTTP client built against this session's cookie store.
+    #[must_use]
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// The browser fingerprint pinned at session creation.
+    #[must_use]
+    pub fn profile(&self) -> &BrowserProfile {
+        &self.profile
+    }
+
+    /// The cookie store shared with [`Self::client`].
+    #[must_use]
+    pub fn jar(&self) -> &Arc<SessionJar> {
+        &self.jar
+    }
 }
 
 /// Thread-safe store of named [`SessionEntry`] values with LRU eviction.
@@ -579,13 +597,11 @@ fn build_session_entry(seed_cookies: Option<&str>, seed_url: Option<&str>) -> Re
     }
 
     let client = build_reqwest_client(&profile, Arc::clone(&jar), session_redirect_policy())?;
-    let now = Instant::now();
     Ok(SessionEntry {
         client,
         profile,
         jar,
-        last_used: now,
-        created_at: now,
+        last_used: Instant::now(),
     })
 }
 
@@ -722,13 +738,11 @@ fn read_session_in(name: &str, state_dir: &Path) -> Result<StoredSession> {
         Arc::clone(&jar),
         session_redirect_policy(),
     )?;
-    let now = Instant::now();
     Ok(StoredSession::Loaded(Box::new(SessionEntry {
         client,
         profile: payload.profile,
         jar,
-        last_used: now,
-        created_at: now,
+        last_used: Instant::now(),
     })))
 }
 
