@@ -467,7 +467,7 @@ async fn standard_client_requests_keep_the_callers_proxy() {
     // the fallback request go through it, never direct.
     let (proxy_port, seen) = serve_api_else_status("{}", 403).await;
     let proxied = || {
-        reqwest::Client::builder()
+        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{proxy_port}")).unwrap())
             .build()
             .unwrap()

@@ -20,14 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A site reader driven by a rule (Reddit, Stack Overflow, ...) whose site
   answers HTTP 401, 403 or 429, on its main request or on a fallback, now
-  fails with an error naming the status and the remedy (log in in your
-  browser and retry with `--cookies`, or try again later; with cookies sent,
-  that the site refused them), instead of "content not found". Reddit's rule logs when it
+  fails with an error naming the status and the remedy, instead of "content
+  not found" or a page with only the metadata the main request returned. A
+  401 or 403 to an anonymous request suggests logging in in your browser and
+  retrying with `--cookies`; with cookies sent, it says access was denied
+  even with them (they may be stale); a 429 says the site is rate limiting
+  and to try again later. Reddit's rule logs when it
   sends browser cookies, and identifies itself as `nab` instead of a
   hard-coded version.
-- A rule's HTML fallback now uses the same HTTP client as its main request.
-  Rules that set `request.client = "standard"` (Reddit) had their fallback
-  page (old.reddit.com) fetched by the default client instead.
+- A rule's HTML fallback now uses the same HTTP client and custom headers as
+  its main request. The Reddit rule's fallback page (old.reddit.com) was
+  fetched by the default client instead of the standard one the rule asks
+  for, and without the rule's User-Agent.
 - A page whose embedded data holds a compiled MDX module no longer returns that script as the page text: the prose in its `children` strings is recovered when there is enough of it, otherwise the extractor moves on to the next string or the HTML. `nab fetch` says "Page text not found" when nothing readable remains.
 - An embedded-data extractor that finds only metadata-only JSON-LD no longer stops the chain: the next-longest string and the later extractors are tried.
 - JSON-LD article bodies are now read from `@graph` containers and array-valued `@type` the same way in every entry point.
@@ -57,6 +61,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Site rules that ask for the standard HTTP client (`request.client =
+  "standard"`, used by the Reddit rule) ignored `--proxy` and `--tor`: their
+  requests went out directly, revealing the user's address to the site. They
+  now go through the proxy or Tor the user chose. A proxy set in the
+  environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) was and is honoured.
 - Browser rendering through a CDP endpoint (`--cdp-url` / `NAB_BROWSER_CDP_WS`)
   now applies the SSRF policy the HTTP path uses, including
   `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`. A denied target is refused

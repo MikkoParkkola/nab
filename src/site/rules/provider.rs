@@ -384,7 +384,7 @@ impl ApiRuleProvider {
         self.config.fallback.iter().any(|fb| {
             fb.css
                 .keys()
-                .chain(fb.json.0.iter().map(|(name, _)| name))
+                .chain(fb.json.0.keys())
                 .any(|name| !fields.contains_key(name))
         })
     }
@@ -410,10 +410,8 @@ impl ApiRuleProvider {
         Ok(extract_css_fields(&html, css_map))
     }
 
-    /// Fetch a URL as text, applying the optional `Accept` header.
-    ///
-    /// Uses the same client kind as the primary request (`request.client`),
-    /// so a site that needs ALPN negotiation gets it on the fallback too.
+    /// Fetch a fallback page as text with the rule's request settings (see
+    /// [`Self::rule_request`]) and the fallback's own `Accept`.
     async fn fetch_html(
         &self,
         client: &AcceleratedClient,
@@ -421,30 +419,7 @@ impl ApiRuleProvider {
         accept: Option<&str>,
         cookies: Option<&str>,
     ) -> Result<String> {
-        let negotiating;
-        let http = match self.config.request.client {
-            ClientKind::Standard => {
-                negotiating = client.negotiating_client()?;
-                &*negotiating
-            }
-            ClientKind::Default => client.inner(),
-        };
-        let mut request = http.get(url);
-        if let Some(accept_val) = accept {
-            request = request.header(reqwest::header::ACCEPT, accept_val);
-        }
-        if let Some(cookie_val) = cookies {
-            request = request.header(reqwest::header::COOKIE, cookie_val);
-        }
-        request
-            .send()
-            .await
-            .with_context(|| format!("fallback HTML fetch failed for '{url}'"))?
-            .error_for_status()
-            .with_context(|| format!("HTTP error for fallback HTML fetch '{url}'"))?
-            .text()
-            .await
-            .with_context(|| format!("failed to read fallback HTML body from '{url}'"))
+        send_for_text(self.rule_request(client, url, accept, cookies)?, url).await
     }
 
     /// Build [`SiteMetadata`] from extracted fields and config.
@@ -502,84 +477,52 @@ impl ApiRuleProvider {
         }
     }
 
-    /// Fetch the raw response body from `api_url`.
-    ///
-    /// Uses a plain `reqwest::Client` when `request.client = "standard"` (e.g.
-    /// for Reddit, which returns HTML when forced to HTTP/2 without ALPN).
-    /// Falls back to the shared [`AcceleratedClient`] otherwise.
+    /// Fetch the raw response body from `api_url`, with the rule's `Accept`,
+    /// custom headers and auth.
     async fn fetch_body(
         &self,
         client: &AcceleratedClient,
         api_url: &str,
         cookies: Option<&str>,
     ) -> Result<String> {
-        match self.config.request.client {
-            ClientKind::Standard => self.fetch_body_standard(client, api_url, cookies).await,
-            ClientKind::Default => self.fetch_body_accelerated(client, api_url, cookies).await,
-        }
+        let accept = self.config.request.accept.as_deref();
+        let request = self.with_auth(self.rule_request(client, api_url, accept, cookies)?);
+        send_for_text(request, api_url).await
     }
 
-    /// Fetch using a client that negotiates the HTTP version (ALPN).
-    async fn fetch_body_standard(
+    /// A GET to `url` for this rule, used by the primary request and every
+    /// HTML fallback alike: the client the rule asks for (`request.client`;
+    /// `"standard"` negotiates the HTTP version, which e.g. Reddit needs), the
+    /// rule's custom headers (e.g. its User-Agent), `accept` and the cookies.
+    fn rule_request(
         &self,
         client: &AcceleratedClient,
-        api_url: &str,
+        url: &str,
+        accept: Option<&str>,
         cookies: Option<&str>,
-    ) -> Result<String> {
-        let standard_client = client.negotiating_client()?;
-
-        let mut request = self.apply_headers(standard_client.get(api_url));
-        if let Some(cookie_val) = cookies {
-            request = request.header(reqwest::header::COOKIE, cookie_val);
-        }
-
-        request
-            .send()
-            .await
-            .with_context(|| format!("request failed for '{api_url}'"))?
-            .error_for_status()
-            .with_context(|| format!("HTTP error for '{api_url}'"))?
-            .text()
-            .await
-            .with_context(|| format!("failed to read response body from '{api_url}'"))
-    }
-
-    /// Fetch using the shared `AcceleratedClient`.
-    async fn fetch_body_accelerated(
-        &self,
-        client: &AcceleratedClient,
-        api_url: &str,
-        cookies: Option<&str>,
-    ) -> Result<String> {
-        let mut request = self.apply_headers(client.inner().get(api_url));
-        if let Some(cookie_val) = cookies {
-            request = request.header(reqwest::header::COOKIE, cookie_val);
-        }
-
-        request
-            .send()
-            .await
-            .with_context(|| format!("request failed for '{api_url}'"))?
-            .error_for_status()
-            .with_context(|| format!("HTTP error for '{api_url}'"))?
-            .text()
-            .await
-            .with_context(|| format!("failed to read response body from '{api_url}'"))
-    }
-
-    /// Apply configured `Accept` header, custom headers, and optional auth to a
-    /// request builder.
-    ///
-    /// Auth injection is best-effort: when `request.auth` is set but the
-    /// referenced env var is absent, the request proceeds without the auth
-    /// header (unauthenticated access — correct for public APIs such as GitHub).
-    fn apply_headers(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(accept) = &self.config.request.accept {
-            request = request.header(reqwest::header::ACCEPT, accept.as_str());
+    ) -> Result<reqwest::RequestBuilder> {
+        let mut request = match self.config.request.client {
+            ClientKind::Standard => client.negotiating_client()?.get(url),
+            ClientKind::Default => client.inner().get(url),
+        };
+        if let Some(accept) = accept {
+            request = request.header(reqwest::header::ACCEPT, accept);
         }
         for (key, value) in &self.config.request.headers {
             request = request.header(key.as_str(), value.as_str());
         }
+        if let Some(cookie_val) = cookies {
+            request = request.header(reqwest::header::COOKIE, cookie_val);
+        }
+        Ok(request)
+    }
+
+    /// Add the rule's auth header to a primary request.
+    ///
+    /// Auth injection is best-effort: when `request.auth` is set but the
+    /// referenced env var is absent, the request proceeds without the auth
+    /// header (unauthenticated access — correct for public APIs such as GitHub).
+    fn with_auth(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(auth_str) = &self.config.request.auth {
             match AuthConfig::parse(auth_str) {
                 Ok(auth_cfg) => {
@@ -610,6 +553,20 @@ impl ApiRuleProvider {
         }
         request
     }
+}
+
+/// Send `request` and return its body; an HTTP error status is an error
+/// that keeps the status (see [`refusal_status`]).
+async fn send_for_text(request: reqwest::RequestBuilder, url: &str) -> Result<String> {
+    request
+        .send()
+        .await
+        .with_context(|| format!("request failed for '{url}'"))?
+        .error_for_status()
+        .with_context(|| format!("HTTP error for '{url}'"))?
+        .text()
+        .await
+        .with_context(|| format!("failed to read response body from '{url}'"))
 }
 
 /// HTTP status when `err` came from a 401, 403 or 429 answer to a rule fetch.

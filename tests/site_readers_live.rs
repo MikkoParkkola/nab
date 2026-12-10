@@ -236,7 +236,7 @@ fn judge(check: &Check, (routed, log): (Routed, String)) -> Option<String> {
 /// Whether `err` is the Reddit reader's named refusal (HTTP 401, 403 or 429).
 fn is_named_refusal(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ReaderRefused>()
-        .is_some_and(|refused| refused.reader == "reddit")
+        .is_some_and(|refused| refused.reader() == "reddit")
 }
 
 /// Reddit's state as `Ok(state)` when expected, `Err(observation)` when not.

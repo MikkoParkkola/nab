@@ -111,12 +111,23 @@ pub struct SiteContent {
 /// content was not found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReaderRefused {
+    reader: String,
+    status: u16,
+    cookies_sent: bool,
+}
+
+impl ReaderRefused {
     /// Name of the reader that was refused (e.g. `reddit`).
-    pub reader: String,
-    /// HTTP status of the refusal.
-    pub status: u16,
-    /// Whether browser cookies were sent with the refused request.
-    pub cookies_sent: bool,
+    #[must_use]
+    pub fn reader(&self) -> &str {
+        &self.reader
+    }
+
+    /// HTTP status of the refusal: 401, 403 or 429.
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        self.status
+    }
 }
 
 impl std::fmt::Display for ReaderRefused {
@@ -577,6 +588,40 @@ mod tests {
             msg.contains("HTTP 403"),
             "refusal did not reach the caller: {msg:?}"
         );
+    }
+
+    /// A reader that matches one host and fails for an ordinary reason.
+    struct FailingReader;
+
+    #[async_trait]
+    impl SiteProvider for FailingReader {
+        fn name(&self) -> &'static str {
+            "failing-reader"
+        }
+        fn matches(&self, url: &str) -> bool {
+            url.starts_with("https://failing.invalid/")
+        }
+        async fn extract(
+            &self,
+            _url: &str,
+            _client: &AcceleratedClient,
+            _cookies: Option<&str>,
+            _prefetched_html: Option<&[u8]>,
+        ) -> Result<SiteContent> {
+            anyhow::bail!("upstream API changed its JSON shape")
+        }
+    }
+
+    #[tokio::test]
+    async fn router_keeps_an_ordinary_reader_failure_as_no_content() {
+        // Only a refusal changes the router's answer; any other failure
+        // still means "fetch the page the generic way".
+        let router = SiteRouter::with_extra_providers(vec![Box::new(FailingReader)]);
+        let client = AcceleratedClient::new().unwrap();
+        let routed = router
+            .try_extract("https://failing.invalid/post", &client, None)
+            .await;
+        assert!(matches!(routed, Ok(None)), "{routed:?}");
     }
 
     #[test]
