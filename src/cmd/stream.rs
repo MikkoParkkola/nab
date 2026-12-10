@@ -102,14 +102,14 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         "yle" => Box::new(YleProvider::new()?),
         "generic" | "hls" | "dash" => Box::new(GenericHlsProvider::new()),
         url if url.starts_with("http") => {
-            if url.contains("areena.yle.fi") || url.contains("arenan.yle.fi") {
+            if is_areena_url(url) {
                 Box::new(YleProvider::new()?)
             } else {
                 Box::new(GenericHlsProvider::new())
             }
         }
         _ => {
-            if cfg.id.contains("areena.yle.fi") || cfg.id.starts_with("1-") {
+            if is_areena_url(&cfg.id) || cfg.id.starts_with("1-") {
                 Box::new(YleProvider::new()?)
             } else if std::path::Path::new(cfg.id.split('?').next().unwrap_or(&cfg.id))
                 .extension()
@@ -466,12 +466,48 @@ fn parse_duration(s: &str) -> Result<u64> {
     Ok(total_secs)
 }
 
+/// `true` when `url` (scheme optional, as `--id` may omit it) is on an Areena
+/// host. Decided on the host part, never on a substring of the whole text.
+fn is_areena_url(url: &str) -> bool {
+    // A scheme is a `://` before any path, query or fragment character.
+    let has_scheme = url
+        .find("://")
+        .is_some_and(|i| !url[..i].contains(['/', '?', '#']));
+    let with_scheme = if has_scheme {
+        url.to_owned()
+    } else {
+        format!("https://{url}")
+    };
+    url::Url::parse(&with_scheme).is_ok_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https")
+            && matches!(parsed.host_str(), Some("areena.yle.fi" | "arenan.yle.fi"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{self, Write};
 
-    use super::{write_series_listing, write_stream_info};
+    use super::{is_areena_url, write_series_listing, write_stream_info};
     use nab::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo};
+
+    #[test]
+    fn is_areena_url_checks_the_host_only() {
+        assert!(is_areena_url("https://areena.yle.fi/1-50552121"));
+        assert!(is_areena_url("areena.yle.fi/1-50552121"));
+        assert!(is_areena_url("areena.yle.fi/1-1?ref=https://example.com/"));
+        assert!(is_areena_url("https://ARENAN.yle.fi/1-1"));
+        for url in [
+            "https://evil.example/areena.yle.fi/1-1",
+            "https://areena.yle.fi.evil.example/1-1",
+            "https://areena.yle.fi@evil.example/1-1",
+            "https://evil.example/?u=areena.yle.fi",
+            "evil.example/https://areena.yle.fi/1-1",
+            "evil.example/?u=https://areena.yle.fi/1-1",
+        ] {
+            assert!(!is_areena_url(url), "{url}");
+        }
+    }
 
     struct BrokenPipeWriter;
 

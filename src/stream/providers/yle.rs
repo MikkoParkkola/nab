@@ -234,7 +234,7 @@ impl StreamProvider for YleProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        url.contains("areena.yle.fi") || url.contains("arenan.yle.fi")
+        crate::util::http_url_on_host(url, &["areena.yle.fi", "arenan.yle.fi"]).is_some()
     }
 
     async fn get_stream_info(&self, id: &str) -> Result<StreamInfo> {
@@ -444,6 +444,8 @@ mod tests {
         assert!(provider.matches("https://areena.yle.fi/1-50552121"));
         assert!(provider.matches("https://arenan.yle.fi/1-50552121"));
         assert!(!provider.matches("https://example.com"));
+        assert!(!provider.matches("https://evil.example/areena.yle.fi/1-50552121"));
+        assert!(!provider.matches("https://areena.yle.fi.evil.example/1-50552121"));
     }
 
     #[test]
