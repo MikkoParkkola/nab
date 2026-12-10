@@ -124,9 +124,13 @@ struct BatchRequestParams {
 /// Fetch a single URL in a batch context and return a JSON result.
 async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_json::Value {
     // A batch never renders, and an X Article's text only exists after the
-    // authed render: fail the entry with the remedy, before any request.
-    // `--raw-html` asks for the wire response, which is fetched as is.
-    if !params.raw_html && nab::url_class::is_x_article_url(&url) {
+    // authed render: fail the entry with the remedy, before any request to
+    // the site. `--raw-html` asks for the wire response and `-X HEAD` for
+    // headers only; those are fetched as is.
+    if !params.raw_html
+        && !params.method.eq_ignore_ascii_case("HEAD")
+        && nab::url_class::is_x_article_url(&url)
+    {
         return serde_json::json!({"url": url, "error": x_article_batch_error()});
     }
 

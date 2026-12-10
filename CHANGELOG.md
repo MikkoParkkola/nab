@@ -26,18 +26,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch` of an X Article (`x.com/i/article/<id>`, and now also
   `twitter.com/i/article/<id>`) as text, to the terminal or to `-o *.md`, in
   a build without the `browser` feature (every release binary and a plain
-  `cargo install nab`) fails at once with the remedy, instead of returning
-  the thin page shell: the Article body is filled in by the logged-in page
-  after it loads, and only the `browser` render can read it. `--render`,
-  `--interactive`, `--raw-html` and `-o` to a non-text file are not affected
-  (they ask for an external Chrome render or the wire bytes). An Article in a
-  `--batch` file fails that entry with the same remedy. With the `browser`
-  feature, a `twitter.com` Article is rendered from `x.com` with `x.com`'s
-  login cookies, and an Article id must be a whole number
-  (`/i/article/123abc` is not an Article).
-- A site rule without a fallback whose request fails (a connection error or
-  an HTTP error other than a refusal) now says the request failed, where,
-  and why, instead of claiming the site answered with a not-found envelope.
+  `cargo install nab`) fails at once with the remedy, before any request to
+  the site, instead of returning the thin page shell: the Article body is
+  filled in by the logged-in page after it loads, and only the `browser`
+  render can read it. `--render`, `--interactive`, `--raw-html`, `-X HEAD`
+  and `-o` to a non-text file are not affected (they ask for an external
+  Chrome render, the wire bytes or the headers). An Article in a `--batch`
+  file fails that entry with the same remedy. With the `browser` feature, a
+  `twitter.com` Article is rendered from `https://x.com` with `x.com`'s
+  login cookies. An Article id must be a whole run of ASCII digits
+  (`/i/article/123abc` is not an Article), and an explicit port such as
+  `:443` no longer hides an Article URL.
+- The `twitter` site rule no longer claims `x.com/i/web/status/<id>` URLs,
+  which its FxTwitter rewrite never could serve: they matched, sent a JSON
+  request to x.com that could not succeed, then fell back to the normal
+  fetch. They now go to the normal fetch directly. A status URL with an
+  explicit port (`x.com:443/<user>/status/<id>`) is matched and rewritten.
+- A site rule whose main request fails (a connection error or an HTTP error
+  other than a refusal), with no fallback or none that recovers anything,
+  now says the request failed, where, and why, keeping the cause, instead of
+  claiming the site answered with a not-found envelope or that the content
+  was not found.
 - A PDF served as `application/octet-stream`, `text/plain` or with no
   content type is now converted as a PDF, not echoed back as raw bytes.
 - A PDF whose text came out far too small for the file (a large single-page

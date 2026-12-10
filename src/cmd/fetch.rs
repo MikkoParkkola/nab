@@ -223,25 +223,29 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     //
     // This runs BEFORE the site-router / api-rule provider so an X Article URL
     // — which now MATCHES the engine="api" rule — does NOT trigger a doomed
-    // JSON fetch. The match is keyed on the article-URL regex directly, not on
-    // `RuleEngine::is_browser`, because the api rule shadows the browser engine
-    // for these URLs (verified by the rule-layer agent).
+    // JSON fetch. The match is keyed on the article-URL predicate directly, not
+    // on `RuleEngine::is_browser`, because the api rule shadows the browser
+    // engine for these URLs.
     //
     // Feature split: when built WITHOUT `browser` (the default build and every
     // release binary lack chromiumoxide), an X Article cannot be read as text:
     // its body is filled in by the logged-in page after it loads, and the
     // normal fetch ladder only returns a thin shell. Implicit text extraction
     // of such a URL therefore goes to `cmd_fetch_render_dom`, whose
-    // no-browser stub fails before any request, with the remedy. This
-    // replaces the earlier silent fall-through on purpose.
+    // no-browser stub fails before any request to the site, with the remedy.
+    // This replaces the earlier silent fall-through on purpose.
     //
     // Explicit choices win: `--render`/`--interactive` (external Chrome)
-    // take their own branch, and `--raw-html` or a non-text `-o` file ask for
-    // the wire response, which is fetched as is. A batch never renders; its
-    // article entries fail in `fetch_batch` with the same message.
+    // take their own branch, `--raw-html` or a non-text `-o` file ask for the
+    // wire response, and `-X HEAD` asks for headers only; those are fetched
+    // as is. A batch never renders; its article entries fail in
+    // `fetch_batch` with the same message. nab's own daily heartbeat is a
+    // separate request, to nab's telemetry endpoint, not to the site.
+    let is_head = cfg.method.eq_ignore_ascii_case("HEAD");
     let auto_article = !cfg.render
         && !cfg.interactive
         && !cfg.raw_html
+        && !is_head
         && file_destination.is_none()
         && cfg.batch_file.is_none()
         && nab::url_class::is_x_article_url(&cfg.url);
@@ -339,7 +343,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // rules are routing directives, so they also skip API providers and fall
     // through to the lower-level fetch path. Cookies + impersonation still
     // apply via fetch_safe/manual request below.
-    if !cfg.raw_html && !force_browser_engine && file_destination.is_none() {
+    if !cfg.raw_html && !is_head && !force_browser_engine && file_destination.is_none() {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);
         if let Some(site_content) = site_router

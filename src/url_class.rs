@@ -1,38 +1,58 @@
 //! Pure URL classification predicates.
 //!
-//! These helpers are plain string/regex matching with **no** browser, network,
-//! or async dependency, so this module is always compiled regardless of the
+//! These helpers parse and compare URLs with **no** browser, network, or async
+//! dependency, so this module is always compiled regardless of the
 //! `browser` / `browser-launcher` feature flags. Keeping them here lets the CLI
 //! fetch ladder branch on URL shape (e.g. the authed DOM-render short-circuit)
 //! without pulling in — or feature-gating against — the browser stack.
 
-use regex::Regex;
-use std::sync::LazyLock;
+use url::Url;
 
-/// X (Twitter) long-form **Article** URL matcher.
-///
-/// Matches `https://x.com/i/article/<id>` and `https://twitter.com/i/article/<id>`
-/// (twitter.com serves the same Articles), with the `www.`/`mobile.` host
-/// variants, case-insensitively. Look-alike mirrors (`fxtwitter.com`,
-/// `vxtwitter.com`, …) and ordinary status / profile / home URLs must NOT
-/// match, because the authed DOM-render path is expensive and X-specific.
+/// Hosts that serve X Articles. `twitter.com` serves the same Articles (it
+/// redirects to `x.com`).
+const X_ARTICLE_HOSTS: &[&str] = &[
+    "x.com",
+    "www.x.com",
+    "mobile.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "mobile.twitter.com",
+];
+
+/// The parsed URL when `url` is an X (Twitter) long-form **Article** URL:
+/// `http(s)`, no userinfo, a host in [`X_ARTICLE_HOSTS`] (any port), and a
+/// path that starts `/i/article/<id>` (case-insensitive) where `<id>` is a
+/// whole run of ASCII digits. Parsing, not a regex on the text, so a default
+/// port (`:443`) or upper-case host is the same URL. Look-alike mirrors
+/// (`fxtwitter.com`, `vxtwitter.com`, …) and status / profile / home URLs do
+/// not match.
 ///
 /// The `twitter` site rule's article pattern (`site/rules/defaults/twitter.toml`)
-/// must agree with this one; a test in `provider_tests.rs` keeps them in step.
-///
-/// Compiled once. The pattern is a literal we control, so the `expect` cannot
-/// fire at runtime.
-static X_ARTICLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^https?://(?:www\.|mobile\.)?(?:x|twitter)\.com/i/article/\d+(?:[/?#]|$)")
-        .expect("static X article URL regex is valid")
-});
+/// must agree with this; a test in `provider_tests.rs` keeps them in step.
+fn parse_x_article_url(url: &str) -> Option<Url> {
+    let parsed = Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || !X_ARTICLE_HOSTS.contains(&parsed.host_str()?)
+    {
+        return None;
+    }
+    let mut segments = parsed.path_segments()?;
+    let is_article = segments.next()?.eq_ignore_ascii_case("i")
+        && segments.next()?.eq_ignore_ascii_case("article")
+        && segments
+            .next()
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    is_article.then_some(parsed)
+}
 
 /// Returns `true` when `url` is an X (Twitter) long-form Article URL.
 ///
 /// This predicate keys the authed DOM-render short-circuit in the CLI fetch
-/// ladder. It is intentionally **not** feature-gated: it is pure string
-/// matching with no browser dependency, so it always compiles and its unit
-/// tests run in the default build.
+/// ladder. It is intentionally **not** feature-gated: it has no browser
+/// dependency, so it always compiles and its unit tests run in the default
+/// build.
 ///
 /// # Examples
 /// ```
@@ -44,22 +64,22 @@ static X_ARTICLE_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// ```
 #[must_use]
 pub fn is_x_article_url(url: &str) -> bool {
-    X_ARTICLE_RE.is_match(url)
+    parse_x_article_url(url).is_some()
 }
 
-/// The `x.com` form of an X Article URL, or `None` when `url` is not one.
+/// The `https://x.com` form of an X Article URL, or `None` when `url` is not
+/// one.
 ///
 /// X serves Articles from `x.com`, and the login cookies that matter are
 /// `x.com`'s: a `twitter.com` (or `www.`/`mobile.`) article URL redirects
 /// there. The authed render looks up cookies for, scopes cookies to and
-/// navigates to this URL.
+/// navigates to this URL: always `https`, host `x.com`, default port.
 #[must_use]
 pub fn canonical_x_article_url(url: &str) -> Option<String> {
-    if !is_x_article_url(url) {
-        return None;
-    }
-    let mut parsed = url::Url::parse(url).ok()?;
+    let mut parsed = parse_x_article_url(url)?;
+    parsed.set_scheme("https").ok()?;
     parsed.set_host(Some("x.com")).ok()?;
+    parsed.set_port(None).ok()?;
     Some(parsed.into())
 }
 

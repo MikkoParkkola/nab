@@ -151,6 +151,21 @@ fn twitter_rule_and_article_predicate_agree_on_article_urls() {
 }
 
 #[test]
+fn twitter_rule_matches_only_status_urls_its_rewrite_can_serve() {
+    // The rewrite captures one handle segment before /status/. A URL it
+    // cannot rewrite (`/i/web/status/<id>`) used to match anyway and send a
+    // doomed JSON request to x.com; it is now left to the normal fetch.
+    let p = twitter_provider();
+    assert!(!p.matches("https://x.com/i/web/status/123"));
+    // A status URL with an explicit port is matched and rewritten.
+    assert!(p.matches("https://x.com:443/naval/status/123"));
+    assert_eq!(
+        p.rewrite_url("https://x.com:443/naval/status/123"),
+        "https://api.fxtwitter.com/naval/status/123"
+    );
+}
+
+#[test]
 fn twitter_provider_does_not_match_mirror_article_hosts() {
     // GIVEN: the twitter provider
     let p = twitter_provider();

@@ -761,6 +761,14 @@ impl SiteProvider for ApiRuleProvider {
                     if let Some(status) = refused.or(fb_refused) {
                         return Err(refusal_error(&self.config.site.name, status, cookies));
                     }
+                    // The primary's own failure is the cause worth keeping.
+                    if let Some(e) = primary_error {
+                        return Err(e.context(format!(
+                            "primary request failed for rule '{}' via '{}', and no fallback \
+                             recovered the content",
+                            self.config.site.name, api_url
+                        )));
+                    }
                     bail!(
                         "content not found via '{}' and no fallback succeeded for rule '{}'",
                         api_url,
