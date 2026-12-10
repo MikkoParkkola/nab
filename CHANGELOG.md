@@ -36,8 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not when the text exactly filled the cap, and says text beyond that point
   may be missing. A PDF whose compressed streams hit the 8 MiB decode limit
   is reported as partly decoded.
+- `nab login --cookies` and the MCP `login` tool no longer drop cookies the
+  site sets during the login (such as a CSRF cookie) when cookies were
+  supplied up front: supplied cookies now join the client's cookie store
+  instead of being sent as a fixed `Cookie` header. With a named MCP session
+  they join the session, also when it already exists, and the fallback to
+  the supplied cookies on pages without a login form works there too.
 - `nab fetch` no longer runs image OCR when the converted page keeps no image references: the recognised text could never reach the output, so the stage only added latency.
-- A page whose embedded data holds a compiled MDX module no longer returns that script as the page text: the prose in its `children` strings is recovered when there is enough of it, otherwise the extractor moves on to the next string or the HTML. `nab fetch` says "Page text not found" when nothing readable remains.
+- A page whose embedded data holds a compiled MDX module no longer returns that script as the page text: the prose in its `children` strings is recovered when there is enough of it, otherwise the extractor moves on to the next string or the HTML. That recovered prose only fills a thin result, so it never replaces a server-rendered article. `nab fetch` says "Page text not found" when nothing readable remains.
 - An embedded-data extractor that finds only metadata-only JSON-LD no longer stops the chain: the next-longest string and the later extractors are tried.
 - JSON-LD article bodies are now read from `@graph` containers and array-valued `@type` the same way in every entry point.
 - An inline `__NEXT_DATA__` assignment no longer returns a string from an app-wide store under `props` ahead of the page; only `props.pageProps` is searched.
@@ -66,6 +72,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Named sessions saved by older nab versions are discarded once on load; log in again.
+- Cookies supplied up front (`nab login --cookies`, and cookies seeded into
+  MCP sessions used by `fetch`, `submit` and `login`) are stored for the
+  given URL's host only, no longer for its subdomains, and are marked
+  `Secure` when that URL is HTTPS, so they are never sent over plain HTTP.
+  They apply to every path of that host, not only the path they were
+  supplied for.
 - Browser rendering through a CDP endpoint (`--cdp-url` / `NAB_BROWSER_CDP_WS`)
   now applies the SSRF policy the HTTP path uses, including
   `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`. A denied target is refused

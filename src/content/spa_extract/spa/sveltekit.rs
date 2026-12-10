@@ -1,6 +1,6 @@
 //! `SvelteKit` prefetch data block extraction.
 
-use super::helpers::{first_rendered, strings_longest_first};
+use super::helpers::{Rendered, first_rendered_with_origin, strings_longest_first};
 
 /// Extract content from `SvelteKit`'s prefetch data script blocks.
 ///
@@ -13,7 +13,7 @@ use super::helpers::{first_rendered, strings_longest_first};
 ///
 /// Multiple such blocks may exist on one page. We scan all of them and return
 /// the longest substantial text found.
-pub(crate) fn extract_sveltekit_data(document: &scraper::Html) -> Option<String> {
+pub(crate) fn extract_sveltekit_data(document: &scraper::Html) -> Option<Rendered> {
     const MIN_CONTENT_LEN: usize = 200;
 
     let sel =
@@ -42,7 +42,7 @@ pub(crate) fn extract_sveltekit_data(document: &scraper::Html) -> Option<String>
     }
 
     candidates.sort_by_key(|text| std::cmp::Reverse(text.len()));
-    first_rendered(candidates)
+    first_rendered_with_origin(candidates)
 }
 
 #[cfg(test)]
@@ -75,7 +75,7 @@ mod tests {
 
         // THEN: the article text is returned
         assert!(result.is_some(), "expected content, got None");
-        assert!(result.unwrap().contains("SvelteKit is a framework"));
+        assert!(result.unwrap().0.contains("SvelteKit is a framework"));
     }
 
     #[test]
@@ -103,6 +103,7 @@ mod tests {
         assert!(
             result
                 .unwrap()
+                .0
                 .contains("sometimes encodes the response body")
         );
     }

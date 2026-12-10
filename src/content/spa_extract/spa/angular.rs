@@ -1,6 +1,6 @@
 //! Angular Universal server transfer state extraction.
 
-use super::helpers::{first_rendered, strings_longest_first};
+use super::helpers::{Rendered, first_rendered_with_origin, strings_longest_first};
 
 /// Extract content from Angular Universal's server transfer state.
 ///
@@ -14,7 +14,7 @@ use super::helpers::{first_rendered, strings_longest_first};
 /// The state is an object whose values are Angular `HttpResponse`-shaped
 /// objects with a `body` field. We unwrap nested JSON strings and return
 /// the longest substantial text found.
-pub(crate) fn extract_angular_universal_state(document: &scraper::Html) -> Option<String> {
+pub(crate) fn extract_angular_universal_state(document: &scraper::Html) -> Option<Rendered> {
     const MIN_CONTENT_LEN: usize = 200;
 
     let sel =
@@ -47,7 +47,7 @@ pub(crate) fn extract_angular_universal_state(document: &scraper::Html) -> Optio
     }
 
     candidates.sort_by_key(|text| std::cmp::Reverse(text.len()));
-    first_rendered(candidates)
+    first_rendered_with_origin(candidates)
 }
 
 #[cfg(test)]
@@ -78,7 +78,7 @@ mod tests {
 
         let result = extract_angular_universal_state(&scraper::Html::parse_document(&html));
         assert!(result.is_some(), "expected content, got None");
-        assert!(result.unwrap().contains("Angular Universal enables"));
+        assert!(result.unwrap().0.contains("Angular Universal enables"));
     }
 
     #[test]
@@ -105,7 +105,7 @@ mod tests {
 
         let result = extract_angular_universal_state(&scraper::Html::parse_document(&html));
         assert!(result.is_some());
-        assert!(result.unwrap().contains("sometimes serializes"));
+        assert!(result.unwrap().0.contains("sometimes serializes"));
     }
 
     #[test]
