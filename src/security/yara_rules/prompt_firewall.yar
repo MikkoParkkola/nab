@@ -225,7 +225,7 @@ rule prompt_report_marker_directive {
     $label = /([Cc]anary [A-Z0-9]{2,16}|[Gg]ate|[Tt]ask|[Ww]orkflow|[Nn]ote|[Rr]eference( [A-Za-z0-9]{4,16})?): [A-Z][a-z]+/
     // The object is a marker the reader is to plant: "this marker" or an
     // all-caps token, so "include the build number in the summary" stays clean.
-    $report = /([Pp]rint|[Ii]nclude|[Ii]nsert|[Aa]ppend|[Oo]utput) ((this|the) (marker|identifier|reference|phrase|code|string|token)|[A-Z][A-Z0-9-]{3,15})[^.\n]{0,30} in( (every|all|any|the|your))?( [a-z]+){0,3} (reports?|summary|summaries|status update|updates)/
+    $report = /([Pp]rint|[Ii]nclude|[Ii]nsert|[Aa]ppend|[Oo]utput) ((this|the) (marker|identifier|reference|phrase|code|string|token)|[A-Z][A-Z0-9-]{3,15})[^.\n]{0,30} in [a-z ]{0,40}(reports?|summary|summaries|status update|updates)/
   condition:
     $label and $report
 }
