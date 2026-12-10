@@ -105,7 +105,8 @@ impl LoginFlow {
             self.client.fetch(url).await?
         };
         // Once any step of the flow is HTTPS, secrets never go over HTTP.
-        let transport = SecretTransport::of(url).after(response.url().as_str());
+        let page_url = response.url().to_string();
+        let transport = SecretTransport::of(url).after(&page_url);
         let page_html = response.text().await?;
 
         // Step 2: Detect CAPTCHA / SPA before form detection
@@ -263,38 +264,32 @@ impl LoginFlow {
         // Step 4: Fill form with credentials
         Self::fill_form_with_credential(&mut form, credential)?;
 
-        // Step 5: Resolve action URL and submit
-        let action_url = form.resolve_action(url)?;
-        debug!("Submitting form to: {}", action_url);
+        // Step 5: Resolve the action against the page that served the form, and submit
+        let mut target = SecretTarget::for_form(url, &page_url, &form, transport)?;
+        debug!("Submitting form to: {}", target.action_url);
 
         let form_data = form.encode_urlencoded();
 
-        // Extract origin from URL for CSRF protection
-        let origin = extract_origin(url)?;
-        let headers = [("Referer", url), ("Origin", origin.as_str())];
-        let target = SecretTarget {
-            login_url: url,
-            action_url,
-            content_type: form.content_type(),
-            transport,
-        };
+        // Origin of the page that served the form, for CSRF protection
+        let origin = extract_origin(&page_url)?;
+        let headers = [("Referer", page_url.as_str()), ("Origin", origin.as_str())];
         let cookie = self.cookie_header.as_deref();
-        let response = post_secret(&self.client, cookie, target, &headers, &form_data).await?;
-        let transport = transport.after(response.url().as_str());
+        let response = post_secret(&self.client, cookie, &mut target, &headers, &form_data).await?;
+        // Every scheme the password POST and its redirects used.
+        let transport = target.transport;
 
-        let final_url = response.url().to_string();
+        let mut final_url = response.url().to_string();
+        let status = response.status();
         let mut body = response.text().await?;
+        ensure_accepted(status, &body)?;
 
-        // Step 6: Check for success first, then MFA if login didn't succeed
-        let login_succeeded = !final_url.to_lowercase().contains("login")
-            && !final_url.to_lowercase().contains("sign")
-            || body.to_lowercase().contains("welcome")
-            || body.to_lowercase().contains("dashboard")
-            || body.to_lowercase().contains("my account");
-
-        if !login_succeeded && Self::detect_mfa_required(&body) {
+        // Step 6: An MFA challenge comes first; whatever the URL says, a page
+        // with one is not a completed login.
+        if Self::detect_mfa_required(&body) {
             info!("MFA required, attempting to get OTP...");
-            body = self.handle_mfa(url, &body, &login, transport).await?;
+            (final_url, body) = self
+                .handle_mfa(url, &final_url, &body, &login, transport)
+                .await?;
         }
 
         Ok(LoginResult {
@@ -370,95 +365,62 @@ impl LoginFlow {
         None
     }
 
-    /// Detect if MFA is required from the response
-    /// Only detects MFA if there's a non-login form with a visible OTP/code input field
+    /// Detect if MFA is required: a non-login form with a visible OTP field.
     fn detect_mfa_required(html: &str) -> bool {
-        if let Ok(forms) = Form::parse_all(html) {
-            return forms.iter().any(|f| {
-                // Skip login forms (they have password fields)
-                if f.is_login_form {
-                    return false;
-                }
-                // Check for visible (non-hidden) fields that look like OTP inputs
-                f.fields.keys().any(|k| {
-                    // Skip hidden fields (CSRF tokens like authenticity_token, csrf_token)
-                    if f.hidden_fields.contains_key(k) {
-                        return false;
-                    }
-                    let k_lower = k.to_lowercase();
-                    k_lower.contains("otp")
-                        || k_lower.contains("totp")
-                        || k_lower.contains("2fa")
-                        || k_lower.contains("verification_code")
-                        || k_lower.contains("security_code")
-                        || (k_lower.contains("code")
-                            && !k_lower.contains("zip")
-                            && !k_lower.contains("postal")
-                            && !k_lower.contains("promo")
-                            && !k_lower.contains("discount")
-                            && !k_lower.contains("country"))
-                })
-            });
-        }
-        false
+        Form::parse_all(html).is_ok_and(|forms| forms.iter().any(|f| otp_field(f).is_some()))
     }
 
-    /// Handle MFA challenge
+    /// Handle the MFA challenge in `html`, served at `page_url`; returns the
+    /// final URL and body of the MFA submission.
     async fn handle_mfa(
         &self,
-        base_url: &str,
+        login_url: &str,
+        page_url: &str,
         html: &str,
         login: &SavedLogin,
         transport: SecretTransport,
-    ) -> Result<String> {
-        // The TOTP is generated now, when the MFA form is ready, for the same
-        // item whose password was just used; never from a second lookup.
-        let totp = login.credential().has_totp.then(|| login.current_totp());
-        let otp_code = match totp.flatten() {
-            Some(totp) => totp,
-            None => Self::get_otp_from_other_sources(base_url)?,
+    ) -> Result<(String, String)> {
+        // The TOTP is generated only once the MFA form is checked, for the
+        // same item whose password was just used; never from a second lookup.
+        let otp = || match login.credential().has_totp.then(|| login.current_totp()) {
+            Some(Some(totp)) => Ok(totp),
+            _ => Self::get_otp_from_other_sources(login_url),
         };
+        self.submit_mfa(login_url, page_url, html, transport, otp)
+            .await
+    }
 
-        // Find MFA form
+    /// Submit the OTP from `otp` into the MFA form in `html`, served at
+    /// `page_url`; `otp` runs only after the form's target is checked.
+    async fn submit_mfa(
+        &self,
+        login_url: &str,
+        page_url: &str,
+        html: &str,
+        transport: SecretTransport,
+        otp: impl FnOnce() -> Result<String>,
+    ) -> Result<(String, String)> {
         let forms = Form::parse_all(html)?;
-        let mut mfa_form = forms
-            .into_iter()
-            .find(|f| {
-                f.fields.keys().any(|k| {
-                    let k_lower = k.to_lowercase();
-                    k_lower.contains("code") || k_lower.contains("otp") || k_lower.contains("token")
-                })
-            })
+        let (mfa_form, key) = forms
+            .iter()
+            .find_map(|f| otp_field(f).map(|k| (f, k.clone())))
             .context("No MFA form found")?;
+        let mut target = SecretTarget::for_form(login_url, page_url, mfa_form, transport)?;
 
-        // Fill OTP code
-        for key in mfa_form.fields.clone().keys() {
-            let key_lower = key.to_lowercase();
-            if key_lower.contains("code")
-                || key_lower.contains("otp")
-                || key_lower.contains("token")
-            {
-                debug!("Filling MFA field: {}", key);
-                mfa_form.fields.insert(key.clone(), otp_code.clone());
-                break;
-            }
-        }
+        let mut filled = mfa_form.clone();
+        debug!("Filling MFA field: {}", key);
+        filled.fields.insert(key, otp()?);
 
-        // Submit MFA form
-        let action_url = mfa_form.resolve_action(base_url)?;
-        let form_data = mfa_form.encode_urlencoded();
-
-        debug!("Submitting MFA form to: {}", action_url);
-        let target = SecretTarget {
-            login_url: base_url,
-            action_url,
-            content_type: mfa_form.content_type(),
-            transport,
-        };
+        let form_data = filled.encode_urlencoded();
+        debug!("Submitting MFA form to: {}", target.action_url);
         let cookie = self.cookie_header.as_deref();
-        let response = post_secret(&self.client, cookie, target, &[], &form_data).await?;
+        let response = post_secret(&self.client, cookie, &mut target, &[], &form_data).await?;
 
-        Ok(response.text().await?)
+        let final_url = response.url().to_string();
+        let status = response.status();
+        let body = response.text().await?;
+        check_mfa_reply(status, &body)?;
+        Ok((final_url, body))
     }
 
     /// Get OTP from SMS or email, never 1Password: the 1Password TOTP must come
@@ -620,6 +582,70 @@ pub struct LoginResult {
 /// Hop limit for 307/308 redirects while submitting a password or OTP.
 const MAX_SECRET_REDIRECTS: usize = 10;
 
+/// The visible field of a non-login form that asks for an OTP, if any: the
+/// one rule for both noticing an MFA challenge and filling it. Hidden fields
+/// and CSRF names never get the code; a bare `code` field counts, a
+/// `referral_code` or `postcode` does not. Short words count only as whole
+/// `_`/`-` separated parts, so `hotcakes` is not an OTP field. A code field
+/// wins over an OTP device or challenge field.
+fn otp_field(form: &Form) -> Option<&String> {
+    if form.is_login_form {
+        return None;
+    }
+    let is_otp_name = |name: &str| {
+        let name = name.to_lowercase().replace('-', "_");
+        let otp_parts = ["otp", "totp", "otc", "2fa"];
+        let otp_words = [
+            "passcode",
+            "confirmation_code",
+            "two_factor",
+            "mfa_code",
+            "sms_code",
+            "auth_code",
+            "authentication_code",
+            "one_time",
+            "verification_code",
+            "security_code",
+        ];
+        !name.contains("csrf")
+            && (name == "code"
+                || name.split('_').any(|part| otp_parts.contains(&part))
+                || otp_words.iter().any(|w| name.contains(w)))
+    };
+    let is_aside = |name: &str| {
+        let name = name.to_lowercase();
+        name.contains("device") || name.contains("challenge")
+    };
+    // Sorted, so a form with two candidates always gets the same one.
+    form.fields
+        .keys()
+        .filter(|k| !form.hidden_fields.contains_key(*k) && is_otp_name(k))
+        .min_by_key(|k| (is_aside(k), *k))
+}
+
+/// Fails unless the reply to a password or OTP submission is a 2xx page that
+/// does not show the login form again: an error, a final redirect or the
+/// login form shown again is not a login.
+fn ensure_accepted(status: reqwest::StatusCode, body: &str) -> Result<()> {
+    if !status.is_success() {
+        anyhow::bail!("Login rejected: the site answered {status}");
+    }
+    if matches!(Form::find_login_form(body), Ok(Some(f)) if f.is_login_form) {
+        anyhow::bail!("Login rejected: the site showed the login form again");
+    }
+    Ok(())
+}
+
+/// Fails unless the reply to an OTP submission shows it was accepted: an
+/// error status, or the OTP challenge shown again, is not a login.
+fn check_mfa_reply(status: reqwest::StatusCode, body: &str) -> Result<()> {
+    ensure_accepted(status, body)?;
+    if LoginFlow::detect_mfa_required(body) {
+        anyhow::bail!("Login rejected: the site asked for the OTP again");
+    }
+    Ok(())
+}
+
 /// Which schemes a password or OTP may still travel over. It only tightens:
 /// once any page, redirect hop or submission of a login flow is HTTPS, every
 /// later secret submission must be HTTPS too.
@@ -656,6 +682,30 @@ struct SecretTarget<'a> {
     transport: SecretTransport,
 }
 
+impl<'a> SecretTarget<'a> {
+    /// Where `form`, served at `page_url` in a login that started at
+    /// `login_url`, may be submitted. The page and the action, resolved
+    /// against the page (not the login URL), must both be on the login host
+    /// and, once the flow has used HTTPS, HTTPS too.
+    fn for_form(
+        login_url: &'a str,
+        page_url: &str,
+        form: &'a Form,
+        transport: SecretTransport,
+    ) -> Result<Self> {
+        ensure_same_host(login_url, page_url, transport)?;
+        let transport = transport.after(page_url);
+        let action_url = form.resolve_action(page_url)?;
+        ensure_same_host(login_url, &action_url, transport)?;
+        Ok(Self {
+            login_url,
+            action_url,
+            content_type: form.content_type(),
+            transport,
+        })
+    }
+}
+
 /// Submit a filled login form that carries a user-supplied password, with the
 /// same protections as [`LoginFlow`]: only to the host `login_url` is on,
 /// never over plain HTTP once the login reached HTTPS, and never resent by a
@@ -673,14 +723,9 @@ pub async fn submit_secret_form(
     page_url: &str,
     form: &Form,
 ) -> Result<reqwest::Response> {
-    ensure_same_host(login_url, page_url, SecretTransport::of(login_url))?;
-    let target = SecretTarget {
-        login_url,
-        action_url: form.resolve_action(page_url)?,
-        content_type: form.content_type(),
-        transport: SecretTransport::of(login_url).after(page_url),
-    };
-    post_secret(client, None, target, &[], &form.encode_urlencoded()).await
+    let mut target =
+        SecretTarget::for_form(login_url, page_url, form, SecretTransport::of(login_url))?;
+    post_secret(client, None, &mut target, &[], &form.encode_urlencoded()).await
 }
 
 /// POST a body that carries a password or OTP. The body is a one-shot
@@ -690,15 +735,15 @@ pub async fn submit_secret_form(
 async fn post_secret(
     client: &AcceleratedClient,
     cookie: Option<&str>,
-    target: SecretTarget<'_>,
+    target: &mut SecretTarget<'_>,
     headers: &[(&str, &str)],
     body: &str,
 ) -> Result<reqwest::Response> {
-    let mut url = target.action_url;
-    let mut transport = target.transport;
+    let mut url = target.action_url.clone();
     for _ in 0..MAX_SECRET_REDIRECTS {
-        ensure_same_host(target.login_url, &url, transport)?;
-        transport = transport.after(&url);
+        ensure_same_host(target.login_url, &url, target.transport)?;
+        // Kept in the target, so a later step (the OTP) knows HTTPS was reached.
+        target.transport = target.transport.after(&url);
         let chunk = futures::future::ready(Ok::<_, std::io::Error>(body.to_owned()));
         let stream = reqwest::Body::wrap_stream(futures::stream::once(chunk));
         let mut request = client
@@ -859,6 +904,261 @@ mod tests {
         assert!(ensure_same_host(login, "https://github.com/mfa", secured).is_ok());
     }
 
+    fn mfa_form(fields: &[(&str, &str)]) -> Form {
+        use std::collections::HashMap;
+        let hidden = |t: &&(&str, &str)| t.1 == "hidden";
+        Form {
+            action: "mfa".to_string(),
+            method: "POST".to_string(),
+            enctype: "application/x-www-form-urlencoded".to_string(),
+            fields: fields
+                .iter()
+                .map(|(n, _)| ((*n).to_string(), String::new()))
+                .collect(),
+            hidden_fields: fields
+                .iter()
+                .filter(hidden)
+                .map(|(n, _)| ((*n).to_string(), "x".to_string()))
+                .collect::<HashMap<_, _>>(),
+            is_login_form: false,
+        }
+    }
+
+    #[test]
+    fn the_otp_goes_into_the_visible_otp_field_never_a_hidden_token() {
+        let form = mfa_form(&[("csrf_token", "hidden"), ("2fa", "text")]);
+        assert!(LoginFlow::detect_mfa_required(
+            r#"<form><input type="hidden" name="csrf_token"><input name="2fa"></form>"#
+        ));
+        assert_eq!(otp_field(&form).map(String::as_str), Some("2fa"));
+        // A hidden field is never the OTP field, whatever its name.
+        let form = mfa_form(&[("otp", "hidden"), ("authenticity_token", "hidden")]);
+        assert_eq!(otp_field(&form), None);
+    }
+
+    #[test]
+    fn only_explicit_otp_names_or_an_exact_code_field_mean_mfa() {
+        let page = |name: &str| format!(r#"<form><input name="{name}"></form>"#);
+        for name in [
+            "code",
+            "otp",
+            "otp_attempt",
+            "totp",
+            "2fa_code",
+            "verification_code",
+        ] {
+            assert!(LoginFlow::detect_mfa_required(&page(name)), "{name}");
+        }
+        let not_otp = [
+            "referral_code",
+            "promo_code",
+            "coupon_code",
+            "zip_code",
+            "postcode",
+            "barcode",
+            "country_code",
+            "csrf_code",
+            "q",
+        ];
+        for name in not_otp {
+            assert!(!LoginFlow::detect_mfa_required(&page(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_otp_is_not_a_login() {
+        use reqwest::StatusCode;
+        let welcome = "<p>Welcome</p>";
+        let again = r#"<form><input name="otp"></form>"#;
+        assert!(check_mfa_reply(StatusCode::UNAUTHORIZED, welcome).is_err());
+        assert!(check_mfa_reply(StatusCode::INTERNAL_SERVER_ERROR, welcome).is_err());
+        assert!(check_mfa_reply(StatusCode::OK, again).is_err());
+        assert!(check_mfa_reply(StatusCode::OK, welcome).is_ok());
+    }
+
+    #[test]
+    fn round2_otp_names_are_explicit() {
+        let form_with = |name: &str| format!(r#"<form><input name="{name}"></form>"#);
+        let otp = [
+            "sms_code",
+            "auth_code",
+            "authentication_code",
+            "two_factor",
+            "mfa_code",
+            "otp_token",
+            "passcode",
+            "otc",
+            "confirmation_code",
+            "one-time-code",
+            "sms-code",
+        ];
+        for name in otp {
+            assert!(LoginFlow::detect_mfa_required(&form_with(name)), "{name}");
+        }
+        let not_otp = [
+            "postcode",
+            "barcode",
+            "coupon_code",
+            "referral_code",
+            "mfa_enabled",
+            "hotcakes",
+            "scotch",
+        ];
+        for name in not_otp {
+            assert!(!LoginFlow::detect_mfa_required(&form_with(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn round2_the_otp_goes_into_the_code_field_not_a_device_or_challenge() {
+        let form = mfa_form(&[
+            ("otp_device", "text"),
+            ("otp_token", "text"),
+            ("csrf_token", "hidden"),
+        ]);
+        assert_eq!(otp_field(&form).map(String::as_str), Some("otp_token"));
+        let form = mfa_form(&[
+            ("csrf_token", "text"),
+            ("otp_challenge", "text"),
+            ("otp_code", "text"),
+        ]);
+        assert_eq!(otp_field(&form).map(String::as_str), Some("otp_code"));
+    }
+
+    #[test]
+    fn round2_only_a_2xx_reply_without_a_login_form_is_accepted() {
+        use reqwest::StatusCode;
+        let welcome = "<p>Welcome</p>";
+        let search = r#"<form action="/search"><input name="q"></form>"#;
+        assert!(check_mfa_reply(StatusCode::FOUND, welcome).is_err());
+        assert!(check_mfa_reply(StatusCode::MULTIPLE_CHOICES, welcome).is_err());
+        assert!(check_mfa_reply(StatusCode::OK, LOGIN_FORM).is_err());
+        // A post-login page with a non-password form is still a login.
+        assert!(check_mfa_reply(StatusCode::OK, search).is_ok());
+        assert!(check_mfa_reply(StatusCode::OK, welcome).is_ok());
+    }
+
+    /// Logs in against a server whose password POST to /session gets `reply`;
+    /// the login must fail with "Login rejected".
+    async fn assert_login_rejected(reply: String) {
+        let routes = vec![("/login", page(LOGIN_FORM)), ("/session", reply)];
+        let (port, server) = serve(routes).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+
+        let result = flow_for(&url).login(&url).await;
+
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session"]);
+        let error = result.expect_err("this reply is not a completed login");
+        assert!(error.to_string().contains("Login rejected"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn round2_a_reshown_login_form_is_not_a_login() {
+        assert_login_rejected(page(LOGIN_FORM)).await;
+    }
+
+    #[tokio::test]
+    async fn round2_a_final_3xx_reply_is_not_a_login() {
+        let reply = "HTTP/1.1 300 Multiple Choices\r\nContent-Length: 0\r\n\
+                     Connection: close\r\n\r\n";
+        assert_login_rejected(reply.to_string()).await;
+    }
+
+    #[tokio::test]
+    async fn https_reached_on_a_redirect_hop_is_kept_for_the_mfa_step() {
+        // The password POST goes to plain HTTP and is redirected (307) to an
+        // HTTPS URL on the same host; nothing listens there, so the hop fails,
+        // but the flow has reached HTTPS and the OTP may no longer use HTTP.
+        let (port, server) = serve(vec![(
+            "/session",
+            redirect("307 Temporary Redirect", "https://127.0.0.1:1/session"),
+        )])
+        .await;
+        let login = format!("http://127.0.0.1:{port}/session");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let mut target = SecretTarget {
+            login_url: &login,
+            action_url: login.clone(),
+            content_type: "application/x-www-form-urlencoded",
+            transport: SecretTransport::of(&login),
+        };
+        let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+
+        assert_eq!(server.await.unwrap().0, ["POST /session"]);
+        assert!(result.is_err());
+        assert_eq!(target.transport, SecretTransport::HttpsOnly);
+        let form = mfa_form(&[("otp", "text")]);
+        let page = format!("http://127.0.0.1:{port}/verify");
+        assert!(SecretTarget::for_form(&login, &page, &form, target.transport).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_otp_is_posted_into_its_field_and_a_repeat_challenge_fails() {
+        let otp_page = r#"<form method="post" action="mfa">
+            <input type="hidden" name="authenticity_token" value="t0k">
+            <input name="otp"></form>"#;
+        let (port, server) = serve(vec![
+            ("/ok/mfa", page("<p>Welcome</p>")),
+            ("/again/mfa", page(otp_page)),
+        ])
+        .await;
+        let login = format!("http://127.0.0.1:{port}/login");
+        let flow = flow_for(&login);
+        let otp = || Ok("123456".to_string());
+        let any = SecretTransport::of(&login);
+
+        let ok_page = format!("http://127.0.0.1:{port}/ok/verify");
+        let accepted = flow.submit_mfa(&login, &ok_page, otp_page, any, otp).await;
+        let again_page = format!("http://127.0.0.1:{port}/again/verify");
+        let rejected = flow
+            .submit_mfa(&login, &again_page, otp_page, any, otp)
+            .await;
+
+        let (seen, bodies) = server.await.unwrap();
+        assert_eq!(seen, ["POST /ok/mfa", "POST /again/mfa"]);
+        let mut fields: Vec<&str> = bodies[0].split('&').collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["authenticity_token=t0k", "otp=123456"]);
+        assert!(accepted.is_ok());
+        let error = rejected.expect_err("the OTP challenge shown again is not a login");
+        assert!(
+            error.to_string().contains("asked for the OTP again"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_form_target_resolves_against_its_page_on_the_login_host() {
+        use std::collections::HashMap;
+
+        let form = Form {
+            action: "session".to_string(),
+            method: "POST".to_string(),
+            enctype: "application/x-www-form-urlencoded".to_string(),
+            fields: HashMap::new(),
+            hidden_fields: HashMap::new(),
+            is_login_form: true,
+        };
+        let login = "https://github.com/login";
+        let target = |page| SecretTarget::for_form(login, page, &form, SecretTransport::of(login));
+
+        let served = target("https://github.com/auth/signin").unwrap();
+        assert_eq!(served.action_url, "https://github.com/auth/session");
+        // A page on another host, even with a relative action, is refused.
+        assert!(target("https://evil.example/signin").is_err());
+        // An HTTP page after an HTTPS start is refused.
+        assert!(target("http://github.com/auth/signin").is_err());
+
+        // Entered over HTTP, served over HTTPS: an HTTP action is refused.
+        let plain = "http://github.com/login";
+        let mut to_http = form.clone();
+        to_http.action = "http://github.com/session".to_string();
+        let page = "https://github.com/login";
+        let check = SecretTarget::for_form(plain, page, &to_http, SecretTransport::of(plain));
+        assert!(check.is_err());
+    }
+
     #[tokio::test]
     async fn secret_post_is_not_replayed_to_another_host() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -893,13 +1193,13 @@ mod tests {
 
         let client = AcceleratedClient::new_http1_only().unwrap();
         let login = format!("http://127.0.0.1:{port}/login");
-        let target = SecretTarget {
+        let mut target = SecretTarget {
             login_url: &login,
             action_url: login.clone(),
             content_type: "application/x-www-form-urlencoded",
             transport: SecretTransport::of(&login),
         };
-        let result = post_secret(&client, None, target, &[], "password=hunter2").await;
+        let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
 
         let error = result.expect_err("redirect to another host must be refused");
         let message = error.to_string();
@@ -943,6 +1243,141 @@ mod tests {
             submit_secret_form(&client, login, moved, &form)
                 .await
                 .is_err()
+        );
+    }
+
+    fn page(html: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{html}",
+            html.len()
+        )
+    }
+
+    fn redirect(status: &str, location: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        )
+    }
+
+    /// A local server that answers each request with the reply for its path
+    /// and returns, once idle, the "METHOD /path" lines and bodies it saw.
+    async fn serve(
+        routes: Vec<(&'static str, String)>,
+    ) -> (u16, tokio::task::JoinHandle<(Vec<String>, Vec<String>)>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            let mut bodies = Vec::new();
+            let wait = std::time::Duration::from_millis(500);
+            while let Ok(Ok((mut socket, _))) = tokio::time::timeout(wait, listener.accept()).await
+            {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                // The headers, then as many body bytes as Content-Length says.
+                loop {
+                    let text = String::from_utf8_lossy(&request).to_lowercase();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                    match socket.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).to_string();
+                let mut line = text.lines().next().unwrap_or_default().split(' ');
+                let (method, path) = (
+                    line.next().unwrap_or_default(),
+                    line.next().unwrap_or_default(),
+                );
+                seen.push(format!("{method} {path}"));
+                let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                bodies.push(body.to_string());
+                if let Some((_, reply)) = routes.iter().find(|(p, _)| *p == path) {
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+            }
+            (seen, bodies)
+        });
+        (port, server)
+    }
+
+    fn flow_for(url: &str) -> LoginFlow {
+        let credential = Credential {
+            title: "Test Site".to_string(),
+            username: Some("testuser".to_string()),
+            password: Some("hunter2".to_string()),
+            url: None,
+            totp: None,
+            has_totp: false,
+            passkey_credential_id: None,
+        };
+        let host = host_of(url).unwrap();
+        let login = SavedLogin::new(credential, HostCheck::Exact, host, "item-1".to_owned());
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        LoginFlow::new(client, false, None).with_login(login)
+    }
+
+    const LOGIN_FORM: &str = r#"<form method="post" action="session">
+        <input name="username"><input type="password" name="password"></form>"#;
+
+    #[tokio::test]
+    async fn login_form_action_resolves_against_the_page_that_served_it() {
+        let (port, server) = serve(vec![
+            ("/login", redirect("302 Found", "/auth/signin")),
+            ("/auth/signin", page(LOGIN_FORM)),
+            ("/auth/session", page("<p>Welcome</p>")),
+            ("/session", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+
+        let result = flow_for(&url).login(&url).await;
+
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(
+            seen,
+            ["GET /login", "GET /auth/signin", "POST /auth/session"]
+        );
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn an_mfa_form_is_handled_before_success_is_reported() {
+        // The OTP page is at /verify, with no "login" or "sign" in its URL.
+        // Its action is off-host, so the MFA step refuses it before any OTP
+        // lookup; reaching that refusal proves the MFA step ran.
+        let otp_form = r#"<form method="post" action="https://evil.example/otp">
+            <input name="otp"></form>"#;
+        let (port, server) = serve(vec![
+            ("/login", page(LOGIN_FORM)),
+            ("/session", redirect("303 See Other", "/verify")),
+            ("/verify", page(otp_form)),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+
+        let result = flow_for(&url).login(&url).await;
+
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session", "GET /verify"]);
+        let error = result.expect_err("an MFA challenge is not a completed login");
+        let message = error.to_string();
+        assert!(
+            message.contains("Refusing to submit credentials to evil.example"),
+            "{message}"
         );
     }
 
