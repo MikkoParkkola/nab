@@ -1286,11 +1286,19 @@ mod tests {
     async fn serve(
         routes: Vec<(&'static str, String)>,
     ) -> (u16, tokio::task::JoinHandle<(Vec<String>, Vec<String>)>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
+        (port, serve_with(listener, routes))
+    }
+
+    /// [`serve`] on a listener bound earlier, for routes that name its port.
+    fn serve_with(
+        listener: tokio::net::TcpListener,
+        routes: Vec<(&'static str, String)>,
+    ) -> tokio::task::JoinHandle<(Vec<String>, Vec<String>)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        tokio::spawn(async move {
             let mut seen = Vec::new();
             let mut bodies = Vec::new();
             let wait = std::time::Duration::from_millis(500);
@@ -1330,8 +1338,7 @@ mod tests {
                 }
             }
             (seen, bodies)
-        });
-        (port, server)
+        })
     }
 
     fn flow_for(url: &str) -> LoginFlow {
@@ -1652,6 +1659,210 @@ mod tests {
             message.contains("Refusing to submit credentials to evil.example"),
             "{message}"
         );
+    }
+
+    /// A target that posts straight to `url` as the login page.
+    fn target_at(url: &str) -> SecretTarget<'_> {
+        SecretTarget {
+            login_url: url,
+            action_url: url.to_owned(),
+            content_type: "application/x-www-form-urlencoded",
+            transport: SecretTransport::of(url),
+        }
+    }
+
+    #[tokio::test]
+    async fn s2a2_a_redirect_off_host_after_the_password_post_is_never_followed() {
+        for status in ["301 Moved Permanently", "302 Found", "303 See Other"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let routes = vec![
+                (
+                    "/login",
+                    redirect(status, &format!("http://localhost:{port}/x")),
+                ),
+                ("/x", page("<p>elsewhere</p>")),
+            ];
+            let server = serve_with(listener, routes);
+            let login = format!("http://127.0.0.1:{port}/login");
+            let client = AcceleratedClient::new_http1_only().unwrap();
+            let mut target = target_at(&login);
+
+            let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+
+            let (seen, _) = server.await.unwrap();
+            assert_eq!(seen, ["POST /login"], "{status}: the hop was sent");
+            let error = result.expect_err("an off-host hop must be refused");
+            let message = error.to_string();
+            assert!(
+                message.contains("Refusing to submit credentials to localhost"),
+                "{status}: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn s2a2_a_307_or_308_to_another_port_of_the_host_is_refused() {
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let other_port = other.local_addr().unwrap().port();
+            let other_server = serve_with(other, vec![("/x", page("<p>other</p>"))]);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let to = format!("http://127.0.0.1:{other_port}/x");
+            let server = serve_with(listener, vec![("/login", redirect(status, &to))]);
+            let login = format!("http://127.0.0.1:{port}/login");
+            let client = AcceleratedClient::new_http1_only().unwrap();
+            let mut target = target_at(&login);
+
+            let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+
+            let (seen, _) = server.await.unwrap();
+            let (other_seen, other_bodies) = other_server.await.unwrap();
+            assert_eq!(seen, ["POST /login"], "{status}");
+            assert!(
+                other_seen.is_empty() && other_bodies.is_empty(),
+                "{status}: the password reached another port: {other_seen:?}"
+            );
+            let error = result.expect_err("another origin must be refused");
+            let message = error.to_string();
+            assert!(
+                message.contains("Refusing to submit credentials"),
+                "{status}: {message}"
+            );
+        }
+    }
+
+    fn password_form(action: &str) -> Form {
+        Form {
+            action: action.to_string(),
+            method: "POST".to_string(),
+            enctype: "application/x-www-form-urlencoded".to_string(),
+            fields: std::collections::HashMap::from([(
+                "password".to_string(),
+                "hunter2".to_string(),
+            )]),
+            hidden_fields: std::collections::HashMap::new(),
+            is_login_form: true,
+        }
+    }
+
+    /// The clients built from reqwest clients the caller supplied: nab cannot
+    /// tell what their redirect policy, proxy or cookie jar do.
+    fn caller_built_clients() -> Vec<(&'static str, AcceleratedClient)> {
+        let plain = || reqwest::Client::new();
+        vec![
+            (
+                "from_client",
+                AcceleratedClient::from_client(plain()).unwrap(),
+            ),
+            (
+                "from_clients",
+                AcceleratedClient::from_clients(plain(), plain()).unwrap(),
+            ),
+            (
+                "from_clients_with_profile",
+                AcceleratedClient::from_clients_with_profile(
+                    plain(),
+                    plain(),
+                    crate::random_profile(),
+                )
+                .unwrap(),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn s2a2_a_caller_built_client_sends_no_password() {
+        for (name, client) in caller_built_clients() {
+            let (port, server) = serve(vec![("/session", page("<p>Welcome</p>"))]).await;
+            let login = format!("http://127.0.0.1:{port}/login");
+            let form = password_form(&format!("http://127.0.0.1:{port}/session"));
+
+            let result = submit_secret_form(&client, &login, &login, &form).await;
+
+            let (seen, bodies) = server.await.unwrap();
+            assert!(
+                seen.is_empty(),
+                "{name}: the server got {seen:?} {bodies:?}"
+            );
+            assert!(result.is_err(), "{name}: the submission reported success");
+        }
+    }
+
+    #[tokio::test]
+    async fn s2a2_a_caller_built_client_with_supplied_cookies_sends_no_request() {
+        for (name, client) in caller_built_clients() {
+            let (port, server) = serve(cookie_routes()).await;
+            let url = format!("http://127.0.0.1:{port}/login");
+
+            let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
+
+            let (seen, _) = server.await.unwrap();
+            assert!(seen.is_empty(), "{name}: the server got {seen:?}");
+            assert!(result.is_err(), "{name}: the login reported success");
+        }
+    }
+
+    #[tokio::test]
+    async fn s2a2_every_followed_status_makes_one_follow_up_request() {
+        // A pin: the base already follows each of these exactly once.
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let (port, server) = serve(vec![
+                ("/login", redirect(status, "/next")),
+                ("/next", page("<p>next</p>")),
+            ])
+            .await;
+            let login = format!("http://127.0.0.1:{port}/login");
+            let client = AcceleratedClient::new_http1_only().unwrap();
+            let mut target = target_at(&login);
+
+            let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+
+            let (seen, bodies) = server.await.unwrap();
+            assert_eq!(seen.len(), 2, "{status}: {seen:?}");
+            assert_eq!(seen[0], "POST /login", "{status}");
+            let replayed = status.starts_with("307") || status.starts_with("308");
+            assert_eq!(seen[1].starts_with("POST"), replayed, "{status}: {seen:?}");
+            assert_eq!(bodies[1].is_empty(), !replayed, "{status}: {bodies:?}");
+            assert!(result.unwrap().status().is_success(), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn s2a2_a_redirect_without_a_location_is_returned_not_followed() {
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let reply =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let (port, server) = serve(vec![("/login", reply)]).await;
+            let login = format!("http://127.0.0.1:{port}/login");
+            let client = AcceleratedClient::new_http1_only().unwrap();
+            let mut target = target_at(&login);
+
+            let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+
+            let (seen, _) = server.await.unwrap();
+            assert_eq!(seen, ["POST /login"], "{status}");
+            assert!(result.is_ok(), "{status}: {:?}", result.as_ref().err());
+            let response = result.unwrap();
+            assert_eq!(
+                response.status().as_u16(),
+                status[..3].parse::<u16>().unwrap(),
+                "{status}"
+            );
+        }
     }
 
     #[test]
