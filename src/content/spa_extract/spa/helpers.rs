@@ -32,23 +32,42 @@ pub(super) fn strings_longest_first(value: &serde_json::Value, min_len: usize) -
 }
 
 /// Render `candidates` in order and return the first that is content.
-/// An empty render is a miss (see [`render_spa_content`]).
+/// An empty render is a miss (see [`render_with_origin`]).
 pub(super) fn first_rendered(candidates: impl IntoIterator<Item = String>) -> Option<String> {
     first_rendered_with_origin(candidates).map(|(text, _)| text)
 }
 
-/// Like [`first_rendered`], also saying whether the winning candidate was a
-/// compiled script module whose prose was read back out of it. That text is
-/// whatever the module's plain string literals hold, so it can be only part of
-/// the page and must not outrank a server-rendered article.
+/// Like [`first_rendered`], also saying whether the winning text was read back
+/// out of a compiled script module. That text is whatever the module's plain
+/// string literals hold, so it can be only part of the page and must not
+/// outrank a server-rendered article.
+///
+/// A complete candidate anywhere in the list beats a recovered one, however
+/// the two order; the first recovered text is the fallback when none is complete.
 pub(super) fn first_rendered_with_origin(
     candidates: impl IntoIterator<Item = String>,
 ) -> Option<(String, bool)> {
-    candidates.into_iter().find_map(|candidate| {
-        let rendered = render_spa_content(&candidate);
-        (!rendered.trim().is_empty()).then(|| (rendered, is_compiled_script(&candidate)))
-    })
+    prefer_complete(candidates.into_iter().map(|c| render_with_origin(&c)))
 }
+
+/// The first rendered `(text, recovered)` that is not recovered, else the first
+/// recovered one. An empty render is a miss and is skipped.
+pub(super) fn prefer_complete(
+    rendered: impl IntoIterator<Item = (String, bool)>,
+) -> Option<(String, bool)> {
+    let mut recovered = None;
+    for (text, was_recovered) in rendered {
+        if text.trim().is_empty() {
+            continue;
+        }
+        if !was_recovered {
+            return Some((text, false));
+        }
+        recovered.get_or_insert((text, true));
+    }
+    recovered
+}
+
 
 /// Recursively walk a JSON value tree looking for a string field named `key`.
 ///
@@ -172,26 +191,25 @@ pub(super) fn article_bodies<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a
     }
 }
 
-/// The page's own article body from a JSON-LD value, rendered: the first
-/// body, in document order, that renders to text (a compiled module gives up
-/// its prose, a whitespace-only body is skipped).
-pub(super) fn render_article_body(value: &serde_json::Value) -> String {
+/// The page's own article body from a JSON-LD value, rendered, and whether it
+/// was recovered from a compiled module: a complete body anywhere in document
+/// order beats a recovered one; a whitespace-only body is skipped.
+pub(super) fn render_article_body(value: &serde_json::Value) -> (String, bool) {
     let mut bodies = Vec::new();
     article_bodies(value, &mut bodies);
-    bodies
-        .into_iter()
-        .map(render_body)
-        .find(|rendered| !rendered.trim().is_empty())
-        .unwrap_or_default()
+    prefer_complete(bodies.into_iter().map(render_body)).unwrap_or_default()
 }
 
-/// Render one article body: compiled script yields its prose, anything else
-/// goes through the markup path.
-fn render_body(body: &str) -> String {
+/// Render one article body: compiled script yields its prose (recovered, so
+/// `true`), anything else goes through the markup path.
+fn render_body(body: &str) -> (String, bool) {
     if is_compiled_script(body) {
-        super::nextjs::extract_jsx_text_content(body).unwrap_or_default()
+        (
+            super::nextjs::extract_jsx_text_content(body).unwrap_or_default(),
+            true,
+        )
     } else {
-        render_markup(body)
+        (render_markup(body), false)
     }
 }
 
@@ -204,7 +222,10 @@ fn render_body(body: &str) -> String {
 /// recovered from its `children` literals, and a module that holds too little
 /// of it renders as an empty string. Empty is the one "not content" signal:
 /// every extractor treats it as a miss and moves on.
-pub(super) fn render_spa_content(content: &str) -> String {
+///
+/// Also says whether the text was recovered from a compiled script module,
+/// directly or as the body of serialized JSON-LD.
+pub(super) fn render_with_origin(content: &str) -> (String, bool) {
     if is_compiled_script(content) {
         // The article's text survives as `children` string literals inside the
         // module. Take it from there; a module with too little of it is a miss.
@@ -213,7 +234,7 @@ pub(super) fn render_spa_content(content: &str) -> String {
     if let Some(value) = parse_schema_org_json(content) {
         return render_article_body(&value);
     }
-    render_markup(content)
+    (render_markup(content), false)
 }
 
 /// `true` for a compiled MDX module: a script that opens with a strict-mode
@@ -295,7 +316,11 @@ pub(super) fn strip_html_comment_wrapper(s: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::render_spa_content;
+    use super::render_with_origin;
+
+    fn render_spa_content(content: &str) -> String {
+        render_with_origin(content).0
+    }
 
     const BODY: &str = "The full article text, long enough to count as a body. ";
 

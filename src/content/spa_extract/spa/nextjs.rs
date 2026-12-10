@@ -1,8 +1,6 @@
 //! Next.js SSR data extraction, JSX text extraction, and metadata detection.
 
-use super::helpers::{
-    find_all_by_key, first_rendered, first_rendered_with_origin, strings_longest_first,
-};
+use super::helpers::{find_all_by_key, first_rendered_with_origin, strings_longest_first};
 
 // Re-export webpack chunk functions so callers can use `nextjs::discover_*`.
 pub use super::webpack::{
@@ -100,11 +98,14 @@ fn content_candidates(
     (body, summaries)
 }
 
-/// Whether `pageProps` holds page content that renders (summaries and
-/// compiled-script strings do not count). Shared by [`is_nextjs_metadata_only`]
-/// and webpack chunk discovery so the two cannot disagree.
+/// Whether `pageProps` holds page content that renders (summaries do not
+/// count, and neither does prose recovered from a compiled script module: it
+/// can be only part of the page, so chunk recovery is still worth trying).
+/// Shared by [`is_nextjs_metadata_only`] and webpack chunk discovery so the two
+/// cannot disagree.
 pub(super) fn page_props_have_content(page_props: &serde_json::Value) -> bool {
-    first_rendered(content_candidates(page_props, 200).0).is_some()
+    first_rendered_with_origin(content_candidates(page_props, 200).0)
+        .is_some_and(|(_, recovered)| !recovered)
 }
 
 // ── Metadata-only detection ─────────────────────────────────────────────────

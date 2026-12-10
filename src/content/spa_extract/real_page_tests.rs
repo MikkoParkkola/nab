@@ -29,7 +29,8 @@ fn squash(text: &str) -> String {
 fn reference_paragraphs(html: &str) -> Vec<Vec<String>> {
     const MIN_WORDS: usize = 8;
     let document = scraper::Html::parse_document(html);
-    let selector = scraper::Selector::parse("article p").expect("selector");
+    // Direct children only: the prose, not the signup block nested inside it.
+    let selector = scraper::Selector::parse("article div.asciiprose > p").expect("selector");
     document
         .select(&selector)
         .map(|p| {

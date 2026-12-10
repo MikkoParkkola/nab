@@ -95,22 +95,22 @@ pub fn extract_spa_candidate(html: &str) -> Option<SpaCandidate> {
     // module is only part of the page (its plain string literals), so it ranks
     // with the catch-all scraper: it fills a thin result and never replaces a
     // server-rendered article.
+    let ranked = |text: String, recovered: bool| SpaCandidate {
+        text,
+        source: if recovered {
+            SpaSource::GenericAssignment
+        } else {
+            SpaSource::Framework
+        },
+    };
     let script_data = |selector: &str| {
         spa::nextjs::try_extract_script_candidate(&document, selector)
-            .filter(|(text, _)| !text.trim().is_empty())
-            .map(|(text, recovered)| SpaCandidate {
-                text,
-                source: if recovered {
-                    SpaSource::GenericAssignment
-                } else {
-                    SpaSource::Framework
-                },
-            })
+            .map(|(text, recovered)| ranked(text, recovered))
     };
 
     // Try __NEXT_DATA__ (Next.js, highest priority, most structured), then
-    // __NUXT_DATA__ / __nuxt-data (Nuxt.js). A recovered module is only kept as
-    // the last resort, so later extractors still get their turn.
+    // __NUXT_DATA__ / __nuxt-data (Nuxt.js). Recovered prose is held back: from
+    // here on, a later candidate replaces it only if it is a Framework hit.
     let mut recovered_fallback: Option<SpaCandidate> = None;
     for selector in [
         "script#__NEXT_DATA__",
@@ -141,13 +141,18 @@ pub fn extract_spa_candidate(html: &str) -> Option<SpaCandidate> {
     }
 
     // Try JSON-LD structured data (Schema.org — widely used by modern blogs)
-    if let Some(found) = framework(spa::jsonld::extract_jsonld_content(&document)) {
-        return Some(found);
+    if let Some((text, recovered)) = spa::jsonld::extract_jsonld_candidate(&document) {
+        let found = ranked(text, recovered);
+        if found.source == SpaSource::Framework {
+            return Some(found);
+        }
+        recovered_fallback.get_or_insert(found);
     }
 
     // Try inline script variable assignments (window.__NEXT_DATA__ = {...}, etc.)
     if let Some((text, source)) = spa::inline::extract_inline_script_json_with_source(html)
         && let Some(text) = hit(Some(text))
+        && (source == SpaSource::Framework || recovered_fallback.is_none())
     {
         return Some(SpaCandidate { text, source });
     }
