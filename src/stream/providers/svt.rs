@@ -151,7 +151,10 @@ impl StreamProvider for SvtProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        url.contains("svtplay.se") || url.contains("svt.se/play")
+        use crate::util::http_url_on_host;
+        http_url_on_host(url, &["svtplay.se", "www.svtplay.se"]).is_some()
+            || http_url_on_host(url, &["svt.se", "www.svt.se"])
+                .is_some_and(|u| u.path().starts_with("/play"))
     }
 
     async fn get_stream_info(&self, id: &str) -> Result<StreamInfo> {
@@ -340,5 +343,7 @@ mod tests {
         assert!(provider.matches("https://www.svtplay.se/video/ABC123"));
         assert!(provider.matches("https://svt.se/play/video/ABC123"));
         assert!(!provider.matches("https://example.com"));
+        assert!(!provider.matches("https://evil.example/svtplay.se/video/X"));
+        assert!(!provider.matches("https://notsvt.se/play/video/X"));
     }
 }

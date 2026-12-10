@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 [site]
 name = "instagram"
-patterns = ["(?i)instagram\\.com/(?:p|reel)/"]
+patterns = ["(?i)^https?://(?:www\\.)?instagram\\.com/(?:p|reel)/"]
 
 # Primary: Instagram's internal oEmbed endpoint.
 # Meta has restricted the public oembed.com endpoint; the internal

@@ -880,6 +880,25 @@ fn github_issues_provider_does_not_match_repo_root() {
 }
 
 #[test]
+fn www_hosts_match_and_rewrite_like_the_apex_host() {
+    let gh = make_provider(include_str!("defaults/github-issues.toml"));
+    let url = "https://www.github.com/owner/repo/pull/7";
+    assert!(gh.matches(url));
+    assert_eq!(
+        gh.rewrite_url(url),
+        "https://api.github.com/repos/owner/repo/issues/7"
+    );
+
+    let so = stackoverflow_provider();
+    let url = "https://www.stackoverflow.com/questions/26946646/how-to-do-x";
+    assert!(so.matches(url));
+    assert!(
+        so.rewrite_url(url)
+            .starts_with("https://api.stackexchange.com/2.3/questions/26946646?")
+    );
+}
+
+#[test]
 fn github_issues_rewrite_constructs_api_url() {
     let p = make_provider(include_str!("defaults/github-issues.toml"));
     let rewritten = p.rewrite_url("https://github.com/rust-lang/rust/issues/12345");

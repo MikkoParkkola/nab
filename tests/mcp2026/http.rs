@@ -88,6 +88,7 @@ impl HttpChild {
         if let Some(allowlist) = allowlist {
             command.env("NAB_SSRF_ALLOWLIST", allowlist);
         }
+        crate::harness::apply_path(&mut command);
         let mut child = command.spawn().expect("spawn nab-mcp");
         wait_accept(&mut child, addr, &stderr_path);
         Self {
