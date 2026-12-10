@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that the site refused them), instead of "content not found". Reddit's rule logs when it
   sends browser cookies, and identifies itself as `nab` instead of a
   hard-coded version.
+- A rule's HTML fallback now uses the same HTTP client as its main request.
+  Rules that set `request.client = "standard"` (Reddit) had their fallback
+  page (old.reddit.com) fetched by the default client instead.
 - A page whose embedded data holds a compiled MDX module no longer returns that script as the page text: the prose in its `children` strings is recovered when there is enough of it, otherwise the extractor moves on to the next string or the HTML. `nab fetch` says "Page text not found" when nothing readable remains.
 - An embedded-data extractor that finds only metadata-only JSON-LD no longer stops the chain: the next-longest string and the later extractors are tried.
 - JSON-LD article bodies are now read from `@graph` containers and array-valued `@type` the same way in every entry point.
