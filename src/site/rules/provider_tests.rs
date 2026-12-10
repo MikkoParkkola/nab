@@ -319,6 +319,24 @@ async fn refused_fetch_names_the_status_and_the_remedy() {
 }
 
 #[tokio::test]
+async fn failed_primary_without_fallbacks_names_the_failure() {
+    // A rule with no fallbacks whose primary request fails (here HTTP 500)
+    // must say the request failed and why, not that the API answered with a
+    // not-found envelope.
+    let port = serve_status(500).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let err = refusal_fixture_provider()
+        .extract(&url, &client, None, None)
+        .await
+        .expect_err("a failed primary request must fail");
+    let msg = err.to_string();
+    assert!(msg.contains("primary request failed"), "{msg}");
+    assert!(msg.contains("500"), "{msg}");
+    assert!(!msg.contains("not-found envelope"), "{msg}");
+}
+
+#[tokio::test]
 async fn other_http_errors_are_not_reported_as_refusals() {
     let port = serve_status(500).await;
     let url = format!("http://127.0.0.1:{port}/thread");
