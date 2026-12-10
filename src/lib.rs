@@ -65,6 +65,9 @@ pub mod mfa;
 pub mod plugin;
 pub mod prefetch;
 pub mod rate_limit;
+/// Per-render SSRF proxy for browser renders; used by nab's own CLI only.
+#[doc(hidden)]
+pub mod render_proxy;
 pub mod security;
 pub mod session;
 pub mod site;
