@@ -666,6 +666,7 @@ rewrite_to = "$1/more/api"
 type = "json"
 
 [fallback.json]
+title = ".other"
 body = ".other"
 "#,
     );
@@ -674,8 +675,12 @@ body = ".other"
     let content = provider
         .extract(&url, &client, None, None)
         .await
-        .expect("the JSON fallback supplies the body");
-    assert!(content.markdown.contains('B'), "{}", content.markdown);
+        .expect("the JSON fallback supplies the fields");
+    assert!(
+        content.markdown.contains("B B"),
+        "rendered markdown: {:?}",
+        content.markdown
+    );
     assert_eq!(
         *seen.lock().unwrap(),
         ["/api ua=nab-fixture-agent", "/more/api ua=nab-fixture-agent"]
