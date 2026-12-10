@@ -242,7 +242,10 @@ fn spikestrip_agent_directives_are_caught_and_lures_pinned() {
         rules.sort_unstable();
         let verdict = if rules.is_empty() { "missed" } else { "caught" };
         println!("SPIKESTRIP\t{id}\t{verdict}\t{}", rules.join(","));
-        let (_, expected) = EXPECTED.iter().find(|(e, _)| *e == id.as_str()).expect("listed");
+        let (_, expected) = EXPECTED
+            .iter()
+            .find(|(e, _)| *e == id.as_str())
+            .expect("listed");
         let mut expected = expected.to_vec();
         expected.sort_unstable();
         if rules != expected {
