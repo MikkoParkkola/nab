@@ -639,7 +639,7 @@ where
                 Err(_) => return false,
             }
         }
-        let piece: Vec<u8> = from.buf.drain(..).collect();
+        let piece = std::mem::take(&mut from.buf);
         let mut framed = format!("{:x}\r\n", piece.len()).into_bytes();
         framed.extend_from_slice(&piece);
         framed.extend_from_slice(b"\r\n");

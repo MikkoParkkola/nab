@@ -976,9 +976,9 @@ impl DocumentHook {
                     let loaded = event.response_error_reason.is_none();
                     // No network id means no identity: it can never pass.
                     let network = event.network_id.as_ref().map(|id| id.inner().clone());
-                    let passed = loaded && network.is_some();
+                    let admitted = loaded && network.is_some();
                     if let Ok(mut log) = record.lock() {
-                        log.push((network.unwrap_or_default(), passed));
+                        log.push((network.unwrap_or_default(), admitted));
                     }
                     resume_response(&page, &event).await
                 };
