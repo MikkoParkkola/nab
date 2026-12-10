@@ -275,17 +275,15 @@ async fn drive_render(
         session_id: session_id.to_string(),
         main_frame,
     });
-    // Document responses only: a frame's document is refused, the main
-    // frame's passes. Every SSRF decision is the proxy's.
-    let documents = json!({
-        "urlPattern": "*",
-        "resourceType": "Document",
-        "requestStage": "Response",
-    });
+    // Documents only, at both stages: a frame's document is refused before
+    // its request is sent; the main frame's request goes on, and its
+    // response is noted. Every SSRF decision is the proxy's.
+    let documents = |stage: &str| json!({ "urlPattern": "*", "resourceType": "Document", "requestStage": stage });
+    let patterns = json!([documents("Request"), documents("Response")]);
     client
         .command(
             "Fetch.enable",
-            json!({ "patterns": [documents], "handleAuthRequests": false }),
+            json!({ "patterns": patterns, "handleAuthRequests": false }),
             session,
         )
         .await?;
@@ -688,8 +686,9 @@ impl CdpClient {
         Ok(())
     }
 
-    /// Settles `event` if it is a paused document response: a subframe's is
-    /// failed, the main frame's resumed; `Ok(false)` for any other frame.
+    /// Settles `event` if it is a paused document: a subframe's is failed at
+    /// whichever stage it arrives, the main frame's continued; `Ok(false)`
+    /// for any other frame.
     async fn settle_paused(&mut self, event: &Value) -> Result<bool> {
         let Some(guard) = &self.guard else {
             return Ok(false);
@@ -700,11 +699,19 @@ impl CdpClient {
         let params = &event["params"];
         let session = guard.session_id.clone();
         let id = params["requestId"].clone();
-        // A frame's document is refused outright: a frame would run as a
-        // separate target this connection never sees.
+        // A frame's document is refused outright, before its request leaves
+        // the browser: a frame would run as a target this connection never sees.
         if params["frameId"] != guard.main_frame.as_str() {
             let refuse = json!({ "requestId": id, "errorReason": "BlockedByClient" });
             self.send_only("Fetch.failRequest", refuse, &session)
+                .await?;
+            return Ok(true);
+        }
+        let response_stage = params.get("responseStatusCode").is_some()
+            || params.get("responseErrorReason").is_some();
+        if !response_stage {
+            let go = json!({ "requestId": id });
+            self.send_only("Fetch.continueRequest", go, &session)
                 .await?;
             return Ok(true);
         }
@@ -1525,16 +1532,23 @@ mod tests {
 
     #[tokio::test]
     async fn render_guard_subframe_document_failed_main_document_untouched() {
+        // The main document at both stages; the frame's at the request stage,
+        // so refusing it means its request never leaves the browser.
+        let top_request = paused_request("top-req", "http://1.1.1.1/page", "Document", None, None);
         let top = paused_request("top", "http://1.1.1.1/page", "Document", Some(200), None);
-        let mut frame = paused_request("frame", "http://1.1.1.1/f", "Document", Some(200), None);
+        let mut frame = paused_request("frame", "http://1.1.1.1/f", "Document", None, None);
         frame["params"]["frameId"] = json!("frame-child");
-        let (outcome, sent) = guarded_render("http://1.1.1.1/page", peer(vec![top, frame])).await;
+        let events = vec![top_request, top, frame];
+        let (outcome, sent) = guarded_render("http://1.1.1.1/page", peer(events)).await;
         let failed = command(&sent, "Fetch.failRequest", "frame")
             .expect("a subframe document was not refused");
         assert_eq!(failed["params"]["errorReason"], "BlockedByClient");
-        assert!(!sent_for(&sent, "Fetch.continueResponse", "frame"));
-        // The main frame's document passes with nothing added: Chrome shows
-        // response-stage header overrides but does not enforce a CSP from them.
+        assert!(!sent_for(&sent, "Fetch.continueRequest", "frame"));
+        let go = command(&sent, "Fetch.continueRequest", "top-req")
+            .expect("the main document's request was not continued");
+        assert_eq!(go["params"], json!({ "requestId": "top-req" }));
+        // The response passes with nothing added: Chrome shows response-stage
+        // header overrides but does not enforce a CSP from them.
         let resume = command(&sent, "Fetch.continueResponse", "top")
             .expect("the main document was not resumed");
         assert_eq!(resume["params"], json!({ "requestId": "top" }));
@@ -1962,13 +1976,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_red_fetch_hook_is_document_response_only() {
+    async fn proxy_red_fetch_hook_is_documents_only_at_both_stages() {
         let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
         let enable = index_where(&r.sent, "Fetch.enable", |_| true)
             .map(|i| r.sent[i]["params"]["patterns"].clone())
             .unwrap_or_default();
-        let only =
-            json!([{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Response" }]);
+        let only = json!([
+            { "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" },
+            { "urlPattern": "*", "resourceType": "Document", "requestStage": "Response" },
+        ]);
         assert_eq!(enable, only, "PROXY-RED-9 Fetch.enable patterns");
     }
 

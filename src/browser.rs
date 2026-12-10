@@ -728,21 +728,27 @@ struct DocumentHook {
 impl DocumentHook {
     async fn arm(page: &chromiumoxide::Page) -> Result<Self> {
         use chromiumoxide::cdp::browser_protocol::fetch::{
-            EnableParams, EventRequestPaused, FailRequestParams, RequestPattern, RequestStage,
+            ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams,
+            RequestPattern, RequestStage,
         };
         use chromiumoxide::cdp::browser_protocol::network::{ErrorReason, ResourceType};
         let mut paused = page
             .event_listener::<EventRequestPaused>()
             .await
             .context("failed to listen for paused browser documents")?;
-        let documents = RequestPattern::builder()
-            .url_pattern("*")
-            .resource_type(ResourceType::Document)
-            .request_stage(RequestStage::Response)
-            .build();
+        // Documents at both stages: a frame's is refused before its request
+        // leaves the browser; the main frame's request goes on.
+        let documents = |stage| {
+            RequestPattern::builder()
+                .url_pattern("*")
+                .resource_type(ResourceType::Document)
+                .request_stage(stage)
+                .build()
+        };
         let enable = EnableParams::builder()
             .handle_auth_requests(false)
-            .pattern(documents)
+            .pattern(documents(RequestStage::Request))
+            .pattern(documents(RequestStage::Response))
             .build();
         page.execute(enable)
             .await
@@ -760,16 +766,21 @@ impl DocumentHook {
         tokio::spawn(async move {
             while let Some(event) = paused.next().await {
                 let in_main = event.frame_id == main;
-                let loaded_in_main = in_main && event.response_error_reason.is_none();
-                if let Ok(mut log) = record.lock() {
-                    log.push((event.request.url.clone(), loaded_in_main));
-                }
-                let settled = if in_main {
-                    resume_response(&page, &event).await
-                } else {
+                let at_response =
+                    event.response_status_code.is_some() || event.response_error_reason.is_some();
+                let settled = if !in_main {
                     let id = event.request_id.clone();
                     let refuse = FailRequestParams::new(id, ErrorReason::BlockedByClient);
                     page.execute(refuse).await.err().map(|e| e.to_string())
+                } else if !at_response {
+                    let go = ContinueRequestParams::new(event.request_id.clone());
+                    page.execute(go).await.err().map(|e| e.to_string())
+                } else {
+                    let loaded = event.response_error_reason.is_none();
+                    if let Ok(mut log) = record.lock() {
+                        log.push((event.request.url.clone(), loaded));
+                    }
+                    resume_response(&page, &event).await
                 };
                 if let Some(error) = settled
                     && let Ok(mut first) = slot.lock()
