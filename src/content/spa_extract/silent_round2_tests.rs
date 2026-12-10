@@ -256,9 +256,8 @@ fn complete_hidden_json_beats_recovered_inline_page_data() {
     let recovered =
         serde_json::json!({"props": {"pageProps": {"source": compiled_module(&LONG_PROSE)}}});
     let hidden = serde_json::json!({"body": "COMPLETE-SENTINEL a plain body. ".repeat(10)});
-    let html = format!(
-        "<script>window.__NEXT_DATA__ = {recovered};</script><code><!--{hidden}--></code>"
-    );
+    let html =
+        format!("<script>window.__NEXT_DATA__ = {recovered};</script><code><!--{hidden}--></code>");
     let found = extract_spa_candidate(&html).expect("the hidden body");
     assert!(found.text.contains("COMPLETE-SENTINEL"), "{}", found.text);
     assert_eq!(found.source, SpaSource::Framework);

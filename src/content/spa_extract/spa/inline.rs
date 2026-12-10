@@ -29,9 +29,7 @@ pub fn extract_inline_script_json(html: &str) -> Option<String> {
 pub(crate) fn extract_inline_script_json_with_source(html: &str) -> Option<(String, SpaSource)> {
     Some(match extract_inline_script_hit(html)? {
         InlineHit::PageData(text) => (text, SpaSource::Framework),
-        InlineHit::Recovered(text) | InlineHit::Store(text) => {
-            (text, SpaSource::GenericAssignment)
-        }
+        InlineHit::Recovered(text) | InlineHit::Store(text) => (text, SpaSource::GenericAssignment),
     })
 }
 
