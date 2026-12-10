@@ -184,8 +184,8 @@ fn fetch_render_requires_configured_cdp_endpoint() {
 
 /// An X Article's body exists only after an authenticated render, so a build
 /// without the `browser` feature must say so up front instead of returning a
-/// thin page. The dead local proxy keeps the test off the network whatever
-/// the code does.
+/// thin page, and before any request: every request would go through the
+/// local listener passed as `--proxy`, which must see no connection.
 #[cfg(not(feature = "browser"))]
 #[test]
 fn x_article_without_browser_feature_fails_fast_with_the_remedy() {
@@ -193,13 +193,22 @@ fn x_article_without_browser_feature_fails_fast_with_the_remedy() {
         "https://x.com/i/article/1234567890",
         "https://twitter.com/i/article/1234567890",
     ] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        listener
+            .set_nonblocking(true)
+            .expect("make local listener nonblocking");
+        let proxy = format!("http://{}", listener.local_addr().expect("listener address"));
         nab()
-            .args(["fetch", "--cookies", "none", "--proxy", "http://127.0.0.1:9", url])
+            .args(["fetch", "--cookies", "none", "--proxy", &proxy, url])
             .timeout(Duration::from_secs(60))
             .assert()
             .failure()
             .stderr(predicate::str::contains("--features browser"))
-            .stderr(predicate::str::contains("session"));
+            .stderr(predicate::str::contains("--remote-debugging-port"));
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "a request left before the fail-fast for {url}"
+        );
     }
 }
 
