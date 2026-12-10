@@ -41,6 +41,67 @@ fn reference_paragraphs(html: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// A news-aggregator collection page, captured whole on 2026-12-10 13:08 UTC
+/// from the page named in the SPA ticket and stored gzipped (about 2 MB raw). It
+/// has server-rendered story cards plus an app-wide store assigned to
+/// `window.__PRELOADED_STATE__` that is not Schema.org data and holds long
+/// keyword and profile strings. The store must never replace the cards.
+const STORE_PAGE_GZ: &[u8] =
+    include_bytes!("../../../tests/fixtures/real-flipboard-store-state.html.gz");
+
+const STORE_URL: &str = "https://example.test/collections/real-store";
+
+fn store_page() -> String {
+    use std::io::Read;
+    let mut html = String::new();
+    flate2::read::GzDecoder::new(STORE_PAGE_GZ)
+        .read_to_string(&mut html)
+        .expect("gunzip fixture");
+    html
+}
+
+/// Story titles rendered by the server, as squashed text of their first words.
+fn reference_titles(html: &str) -> Vec<String> {
+    const SPAN: usize = 6;
+    let document = scraper::Html::parse_document(html);
+    let selector = scraper::Selector::parse("h3.post__title").expect("selector");
+    document
+        .select(&selector)
+        .map(|t| {
+            let text = t.text().collect::<String>();
+            squash(
+                &text
+                    .split_whitespace()
+                    .take(SPAN)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        })
+        .filter(|s| s.len() >= 10)
+        .collect()
+}
+
+#[test]
+fn real_store_page_returns_the_server_rendered_cards_not_the_app_store() {
+    let html = store_page();
+    let reference = reference_titles(&html);
+    assert!(reference.len() >= 20, "fixture lost its story cards");
+
+    let output = squash(&html_to_markdown_with_url(&html, Some(STORE_URL)));
+    let found = |title: &String| output.contains(title.as_str());
+    let found_count = reference.iter().filter(|t| found(t)).count();
+    assert!(
+        found(reference.first().expect("first")),
+        "first title missing"
+    );
+    assert!(found(reference.last().expect("last")), "last title missing");
+    assert!(
+        found_count * 100 >= reference.len() * 90,
+        "only {found_count} of {} story titles reached the output",
+        reference.len()
+    );
+}
+
 #[test]
 fn real_mdx_post_returns_the_server_rendered_article_not_a_partial_module() {
     const SPAN: usize = 8;
