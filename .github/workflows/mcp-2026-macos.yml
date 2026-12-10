@@ -1,0 +1,38 @@
+name: mcp_2026 on macOS
+
+# The mcp_2026 suite runs on Linux for every pull request. On macOS it only ran
+# at release time, where a slow stdio child failed two cases. This job runs it
+# on main pushes that touch code, and on demand (gh workflow run), so a
+# macOS-only timing failure shows between releases without macOS minutes on
+# every pull request.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/mcp-2026-macos.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mcp-2026-macos:
+    name: Test (mcp-2026-macos)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: bash scripts/install-vendor-lint-cap.sh
+      - run: cargo test --locked --features task --test mcp_2026
+        env:
+          NAB_NET_TESTS: "1"
+          RUSTFLAGS: -Dwarnings

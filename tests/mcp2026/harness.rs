@@ -8,7 +8,8 @@
 //!
 //! The readiness pause is measured once, from a throwaway field-absent ping, and
 //! applied before the case message is written. The case budget starts at that
-//! write. The calibration child does not take the process lock a second time.
+//! write; the first exchange of a child also gets that pause added to its budget.
+//! The calibration child does not take the process lock a second time.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -84,6 +85,14 @@ pub struct StdioChild {
     stderr_path: std::path::PathBuf,
     _home: TempDir,
     _lock: Option<MutexGuard<'static, ()>>,
+    /// Startup allowance for the first exchange: a fresh child on a loaded runner
+    /// answers late, so the measured readiness is added once to that call's budget.
+    grace: Duration,
+}
+
+/// The budget the first exchange of a fresh child gets.
+fn first_budget(budget: Duration, grace: Duration) -> Duration {
+    budget + grace
 }
 
 impl StdioChild {
@@ -95,12 +104,14 @@ impl StdioChild {
         let guard = nab_lock();
         let pause = ensure_ready();
         let mut child = spawn_inner(Some(guard), allowlist);
+        child.grace = pause;
         thread::sleep(pause);
         child.alive_or_panic();
         child
     }
 
     pub fn exchange(&mut self, message: &Value, budget: Duration, answer: Answer) -> Exchange {
+        let budget = first_budget(budget, std::mem::take(&mut self.grace));
         self.write_message(message);
         self.collect(budget, true, answer)
     }
@@ -312,6 +323,7 @@ fn spawn_inner(lock: Option<MutexGuard<'static, ()>>, allowlist: Option<&str>) -
         stderr_path,
         _home: home,
         _lock: lock,
+        grace: Duration::ZERO,
     }
 }
 
