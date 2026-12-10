@@ -14,16 +14,20 @@
 //! generic error) is broken; if Reddit answers again, the thread title must
 //! be there.
 //!
-//! For every broken reader a report `<reader>.md` is written to the directory
-//! in `NAB_READER_REPORT_DIR` (default: the system temp dir); the workflow
-//! turns each report into one issue. After the last probe the test writes
-//! `complete` there, so a run that stopped early is never read as a clean one.
+//! For every broken reader a report `<reader>.md` is written, as soon as its
+//! probe has run, to the directory in `NAB_READER_REPORT_DIR` (default: the
+//! system temp dir); the workflow turns each report into one issue. A report
+//! for a reader that comes back empty includes the warnings logged during
+//! its probe (the router logs why a reader failed). The test first removes
+//! the previous run's files, and writes `complete` only after the last
+//! probe, so a run that stopped early is never read as a full one.
 //!
 //! Readers that need a login are listed in `MANUAL_ONLY`.
 //!
 //! Run: `cargo test --test site_readers_live -- --ignored --nocapture`
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use nab::AcceleratedClient;
 use nab::site::{ReaderRefused, SiteContent, SiteRouter};
@@ -147,15 +151,53 @@ const REDDIT_EXCERPT: &str = "highly compressable English sentences";
 /// What the router produced for one URL.
 type Routed = anyhow::Result<Option<SiteContent>>;
 
-async fn route(router: &SiteRouter, url: &str, client: &AcceleratedClient) -> Routed {
-    router.try_extract(url, client, None).await
+/// Warnings logged while a probe runs. The router logs why a reader failed
+/// and then returns no content, so this is where that cause shows up.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn take(&self) -> String {
+        String::from_utf8_lossy(&std::mem::take(&mut *self.0.lock().unwrap())).into_owned()
+    }
+}
+
+/// The router's result for `url`, and the warnings logged while it ran.
+async fn route(
+    router: &SiteRouter,
+    url: &str,
+    client: &AcceleratedClient,
+    log: &Captured,
+) -> (Routed, String) {
+    log.take();
+    let routed = router.try_extract(url, client, None).await;
+    (routed, log.take())
+}
+
+fn silent_empty(log: &str) -> String {
+    let cause = if log.trim().is_empty() {
+        "nothing was logged"
+    } else {
+        log.trim()
+    };
+    format!("no reader returned content (silent empty result). Logged:\n\n{cause}")
 }
 
 /// `Some(observation)` when the reader is broken, `None` when it passes.
-fn judge(check: &Check, routed: Routed) -> Option<String> {
+fn judge(check: &Check, (routed, log): (Routed, String)) -> Option<String> {
     let content = match routed {
         Err(e) => return Some(format!("extract failed: {e:#}")),
-        Ok(None) => return Some("no reader returned content (silent empty result)".into()),
+        Ok(None) => return Some(silent_empty(&log)),
         Ok(Some(content)) => content,
     };
     if content.metadata.platform != check.platform {
@@ -198,11 +240,11 @@ fn is_named_refusal(err: &anyhow::Error) -> bool {
 }
 
 /// Reddit's state as `Ok(state)` when expected, `Err(observation)` when not.
-fn judge_reddit(routed: Routed) -> Result<&'static str, String> {
+fn judge_reddit((routed, log): (Routed, String)) -> Result<&'static str, String> {
     match routed {
         Err(e) if is_named_refusal(&e) => Ok("blocked, named refusal (expected)"),
         Err(e) => Err(format!("a generic error, not the named refusal: {e:#}")),
-        Ok(None) => Err("no content and no refusal (silent empty result)".into()),
+        Ok(None) => Err(silent_empty(&log)),
         Ok(Some(content)) => {
             let title = content.metadata.title.unwrap_or_default();
             if content.metadata.platform == "Reddit"
@@ -233,39 +275,62 @@ fn every_rule_reader_is_probed_or_manual() {
     }
 }
 
+/// Every reader this test can write a report for.
+fn reported_readers() -> impl Iterator<Item = &'static str> {
+    CHECKS.iter().map(|c| c.reader).chain(["reddit"])
+}
+
+/// Write the report for one broken reader as soon as its probe has run.
+fn write_report(dir: &Path, reader: &str, url: &str, observed: &str) {
+    println!("BROKEN  {reader:<16} {url}");
+    let report = format!("Reader: `{reader}`\n\nURL: {url}\n\nObserved:\n\n{observed}\n");
+    std::fs::write(dir.join(format!("{reader}.md")), report).expect("write report");
+}
+
 #[tokio::test]
 #[ignore = "live network: run with --ignored (weekly workflow)"]
 async fn every_no_login_reader_reads_its_known_page() {
     let report_dir =
         std::env::var_os("NAB_READER_REPORT_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
     std::fs::create_dir_all(&report_dir).expect("report dir");
+    // A previous run's files must not pass for this run's: remove the
+    // completion record and this test's own reports (only those; the
+    // default dir is the shared temp dir).
+    let _ = std::fs::remove_file(report_dir.join("complete"));
+    for reader in reported_readers() {
+        let _ = std::fs::remove_file(report_dir.join(format!("{reader}.md")));
+    }
+
+    let log = Captured::default();
+    let writer = log.clone();
+    let _ = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_ansi(false)
+        .try_init();
     let client = AcceleratedClient::new().expect("client");
     let router = SiteRouter::new();
 
-    let mut results: Vec<(&str, &str, Option<String>)> = Vec::new();
+    let mut broken = Vec::new();
     for check in CHECKS {
-        let observed = judge(check, route(&router, check.url, &client).await);
-        results.push((check.reader, check.url, observed));
-    }
-    match judge_reddit(route(&router, REDDIT_URL, &client).await) {
-        Ok(state) => {
-            println!("ok      {:<16} {REDDIT_URL} ({state})", "reddit");
+        match judge(check, route(&router, check.url, &client, &log).await) {
+            None => println!("ok      {:<16} {}", check.reader, check.url),
+            Some(observed) => {
+                write_report(&report_dir, check.reader, check.url, &observed);
+                broken.push(check.reader);
+            }
         }
-        Err(observed) => results.push(("reddit", REDDIT_URL, Some(observed))),
+    }
+    match judge_reddit(route(&router, REDDIT_URL, &client, &log).await) {
+        Ok(state) => println!("ok      {:<16} {REDDIT_URL} ({state})", "reddit"),
+        Err(observed) => {
+            write_report(&report_dir, "reddit", REDDIT_URL, &observed);
+            broken.push("reddit");
+        }
     }
 
-    let mut broken = Vec::new();
-    for (reader, url, observed) in results {
-        let Some(observed) = observed else {
-            println!("ok      {reader:<16} {url}");
-            continue;
-        };
-        println!("BROKEN  {reader:<16} {url}");
-        let report = format!("Reader: `{reader}`\n\nURL: {url}\n\nObserved:\n\n{observed}\n");
-        std::fs::write(report_dir.join(format!("{reader}.md")), report).expect("write report");
-        broken.push(reader);
-    }
     println!("manual checks (login required): {}", MANUAL_ONLY.join(", "));
+    // Last: only a run that probed every reader writes this.
     std::fs::write(report_dir.join("complete"), "").expect("write completion record");
     assert!(broken.is_empty(), "broken readers: {}", broken.join(", "));
 }

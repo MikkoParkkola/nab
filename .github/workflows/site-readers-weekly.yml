@@ -5,6 +5,11 @@ name: site-readers-weekly
 # A broken, blocked or rate-limited reader opens one GitHub issue (or adds a
 # comment to its open one); a blocked fetch is never counted as a pass.
 #
+# Exception: anonymous Reddit is blocked on every route, so the Reddit probe
+# expects the reader's named refusal (HTTP 401, 403 or 429) and opens no issue
+# for it. An empty result or a generic error is broken; if Reddit answers
+# again, the probe requires the known thread's title and text.
+#
 # Readers that need a login (LinkedIn, Google Workspace, Instagram) are not
 # checked here: the test prints them as manual checks.
 #
