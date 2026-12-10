@@ -137,6 +137,8 @@ pub fn extract_spa_candidate(html: &str) -> Option<SpaCandidate> {
 }
 
 #[cfg(test)]
+mod real_page_tests;
+#[cfg(test)]
 mod silent_round2_tests;
 #[cfg(test)]
 mod silent_wrong_output_tests;
