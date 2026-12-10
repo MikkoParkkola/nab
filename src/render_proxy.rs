@@ -1291,6 +1291,100 @@ mod tests {
         );
     }
 
+    /// How a [`scripted_origin`] ends its one connection.
+    #[derive(Clone, Copy)]
+    enum Ending {
+        /// An ordinary close: the proxy reads a clean end of stream.
+        Close,
+        /// A TCP reset a moment after the reply, so the proxy's next read
+        /// fails rather than ending.
+        Reset,
+    }
+
+    /// An origin that takes one request head, writes `reply` byte for byte,
+    /// then ends the connection as `ending` says.
+    async fn scripted_origin(reply: &'static [u8], ending: Ending) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((conn, _)) = listener.accept().await else {
+                return;
+            };
+            let mut wire = Wire::new(conn);
+            wire.head().await;
+            let _ = wire.stream.write_all(reply).await;
+            if let Ending::Reset = ending {
+                // Long enough for the proxy to read the reply first.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = wire.stream.set_zero_linger();
+            }
+        });
+        addr
+    }
+
+    /// One GET for `a.test` through a proxy over `server`.
+    async fn get_through(server: SocketAddr) -> Vec<u8> {
+        let (proxy, _) = test_proxy(server).await;
+        send_raw(
+            &proxy,
+            b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn reset_mid_body_never_sends_the_final_chunk() {
+        let server = scripted_origin(b"HTTP/1.1 200 OK\r\n\r\npartial", Ending::Reset).await;
+        let answer = get_through(server).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
+        assert!(!answer.ends_with(b"0\r\n\r\n"), "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn clean_close_ends_the_body_with_the_final_chunk() {
+        let server = scripted_origin(b"HTTP/1.1 200 OK\r\n\r\nwhole", Ending::Close).await;
+        let answer = get_through(server).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
+        assert!(text.ends_with("\r\n\r\n5\r\nwhole\r\n0\r\n\r\n"), "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn non_utf8_header_value_relayed_unchanged() {
+        let reply: &[u8] = b"HTTP/1.1 200 OK\r\nx-raw: caf\xe9\r\ncontent-length: 5\r\n\r\nhello";
+        let answer = get_through(scripted_origin(reply, Ending::Close).await).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
+        assert!(find(&answer, b"\r\nx-raw: caf\xe9\r\n").is_some(), "{text:?}");
+        assert!(answer.ends_with(b"\r\n\r\nhello"), "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn bodiless_status_with_ambiguous_framing_forwards_nothing() {
+        let reply = "HTTP/1.1 204 No Content\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\n";
+        let answer = exchange_with(reply).await;
+        assert_eq!(answer, Vec::<u8>::new(), "{:?}", String::from_utf8_lossy(&answer));
+    }
+
+    #[tokio::test]
+    async fn bare_line_feed_splits_fields_and_their_framing_is_honoured() {
+        let (server, seen) = origin(OK_HELLO).await;
+        let (proxy, _) = test_proxy(server).await;
+        let request = b"POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nx-note: a\ncontent-length: 5\r\nconnection: close\r\n\r\nhello";
+        let answer = send_raw(&proxy, request).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.ends_with("\r\n\r\nhello"), "{text:?}");
+        let received = seen.lock().unwrap().clone();
+        assert_eq!(received.len(), 1);
+        assert!(
+            received[0].0.contains("\r\nx-note: a\r\ncontent-length: 5\r\n"),
+            "{:?}",
+            received[0].0
+        );
+        assert_eq!(received[0].1, b"hello");
+    }
+
     #[tokio::test]
     async fn huge_chunk_sizes_end_the_exchange() {
         // Sizes that wrap when two is added for the CRLF.
