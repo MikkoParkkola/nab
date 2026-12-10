@@ -399,6 +399,7 @@ impl BrowserLogin {
             .context("failed to open browser page")?;
         block_window_open(&page).await?;
         let sandbox = DocumentSandbox::arm(&page).await?;
+        log_document_csp(&page).await;
 
         // Chrome may report the challenge's 204 as an aborted navigation;
         // only whether the proxy saw it counts.
@@ -758,6 +759,33 @@ async fn block_window_open(page: &chromiumoxide::Page) -> Result<()> {
         .await
         .context("failed to disable window.open on the render page")?;
     Ok(())
+}
+
+/// Logs, at debug level, the Content-Security-Policy Chrome reports for each
+/// document response on `page`, so a live run shows whether the sandbox
+/// header reached the document. Only that header is logged, never cookies.
+#[cfg(feature = "browser")]
+async fn log_document_csp(page: &chromiumoxide::Page) {
+    use chromiumoxide::cdp::browser_protocol::network::{EventResponseReceived, ResourceType};
+    let Ok(mut responses) = page.event_listener::<EventResponseReceived>().await else {
+        return;
+    };
+    tokio::spawn(async move {
+        while let Some(event) = responses.next().await {
+            if event.r#type != ResourceType::Document {
+                continue;
+            }
+            let headers = serde_json::to_value(&event.response.headers).unwrap_or_default();
+            let csp: Vec<String> = headers
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("content-security-policy"))
+                .map(|(_, value)| value.to_string())
+                .collect();
+            debug!("document {} reached the page with CSP {csp:?}", event.response.url);
+        }
+    });
 }
 
 /// A render page's only Fetch hook. Every document response is let through,
@@ -1665,6 +1693,12 @@ mod tests {
             Ok("1"),
             "set NAB_LIVE_CHROME=1 to run the live suite"
         );
+        // Show nab's debug log (the CSP each document arrived with).
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("nab=debug")
+            .with_test_writer()
+            .try_init();
+        println!("render CSP sent: {}", crate::ssrf::RENDER_CSP_SANDBOX);
         let lan_ip = std::net::UdpSocket::bind("0.0.0.0:0")
             .and_then(|sock| sock.connect("192.0.2.1:9").map(|()| sock))
             .and_then(|sock| sock.local_addr())
