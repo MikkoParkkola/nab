@@ -99,6 +99,12 @@ struct BrowserRenderResult {
 }
 
 async fn render_with_browser(options: BrowserRenderOptions) -> Result<BrowserRenderResult> {
+    // The CDP session state makes this future large; box it once here so the
+    // CLI and test callers hold only a pointer.
+    Box::pin(render_session(options)).await
+}
+
+async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderResult> {
     let deadline = tokio::time::Instant::now() + RENDER_TIMEOUT;
     // Refuse a bad target before a browser is involved at all.
     let preflight = check_off_thread(
@@ -693,7 +699,10 @@ impl CdpClient {
             .with_context(|| format!("failed to send CDP command {method}"))?;
 
         loop {
-            let frame = self.read_before(self.deadline).await?.ok_or_else(timed_out)?;
+            let frame = self
+                .read_before(self.deadline)
+                .await?
+                .ok_or_else(timed_out)?;
             if frame.get("id").and_then(Value::as_u64) == Some(id) {
                 if let Some(error) = frame.get("error") {
                     bail!("CDP command {method} failed: {error}");
@@ -1031,7 +1040,10 @@ mod tests {
         let binary_headers = params.get("binaryResponseHeaders");
         let sets_headers = headers.is_some() || binary_headers.is_some();
         let code_missing = params.get("responseCode").is_none();
-        let unknown_param = peer.reject_params.iter().any(|key| params.get(*key).is_some());
+        let unknown_param = peer
+            .reject_params
+            .iter()
+            .any(|key| params.get(*key).is_some());
         peer.reject.contains(&method)
             || unknown_param
             || (method == "Fetch.continueResponse" && sets_headers && code_missing)
@@ -1207,8 +1219,7 @@ mod tests {
         let resume = command(&sent, "Fetch.continueResponse", "top")
             .expect("GUARD-RED-4 top document was not resumed with continueResponse");
         assert_eq!(
-            resume["params"]["responseCode"],
-            200,
+            resume["params"]["responseCode"], 200,
             "GUARD-RED-4 continueResponse dropped the response code: {resume}"
         );
         assert!(
@@ -1337,7 +1348,10 @@ mod tests {
         let navigate = position(&sent, "Page.navigate").unwrap();
         let blocked = position(&sent, "Network.setBlockedURLs")
             .expect("GUARD-RED-b no Network.setBlockedURLs");
-        assert!(blocked < navigate, "GUARD-RED-b WebSockets blocked after navigate");
+        assert!(
+            blocked < navigate,
+            "GUARD-RED-b WebSockets blocked after navigate"
+        );
         let patterns = sent[blocked]["params"].to_string();
         assert!(
             patterns.contains("ws://") && patterns.contains("wss://"),
@@ -1359,7 +1373,10 @@ mod tests {
         for entry in entries {
             let (outcome, sent) = guarded_render(entry, peer(Vec::new())).await;
             let error = outcome.err().unwrap_or_default();
-            assert!(error.contains("SSRF blocked"), "{entry} not refused: {error:?}");
+            assert!(
+                error.contains("SSRF blocked"),
+                "{entry} not refused: {error:?}"
+            );
             assert!(!sent_method(&sent, "Page.navigate"), "{entry} navigated");
         }
     }

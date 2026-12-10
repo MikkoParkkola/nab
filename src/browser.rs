@@ -662,7 +662,7 @@ async fn resume_response(
                 .await
                 .err()
             }
-        }
+        },
         ResumeAs::Unchanged => page
             .execute(ContinueResponseParams::new(event.request_id.clone()))
             .await

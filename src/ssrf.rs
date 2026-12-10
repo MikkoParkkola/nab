@@ -794,11 +794,17 @@ fn browser_request_with_resolver(
     ) {
         return Ok(());
     }
-    validate_redirect_target_with_policy(url, policy)?;
     let Some(url::Host::Domain(name)) = url.host() else {
-        // IP literal: already checked above.
-        return Ok(());
+        // IP literal (or no host): checked without DNS.
+        return validate_redirect_target_with_policy(url, policy);
     };
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(NabError::SsrfBlocked(format!(
+            "disallowed redirect scheme '{}'",
+            url.scheme()
+        )));
+    }
+    // One lookup, every answer checked: Chrome may connect to any of them.
     let port = url.port_or_known_default().unwrap_or(443);
     let answers = resolve(name, port)
         .map_err(|e| NabError::SsrfBlocked(format!("cannot resolve {name}: {e}")))?;
@@ -958,9 +964,8 @@ mod browser_request_tests {
 
     #[test]
     fn render_target_accepts_only_public_http_urls() {
-        let check = |raw: &str| {
-            validate_render_target(&Url::parse(raw).unwrap(), &SsrfPolicy::deny_all())
-        };
+        let check =
+            |raw: &str| validate_render_target(&Url::parse(raw).unwrap(), &SsrfPolicy::deny_all());
         assert!(check("https://1.1.1.1/").is_ok());
         assert!(check("http://1.1.1.1/").is_ok());
         assert!(check("about:blank").is_err());
