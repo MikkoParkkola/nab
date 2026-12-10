@@ -41,7 +41,7 @@ pub struct AcceleratedClient {
     /// Client with redirects disabled, used by `fetch_safe` for manual redirect handling.
     no_redirect_client: Client,
     profile: Arc<RwLock<BrowserProfile>>,
-    safe_client_config: Option<SafeClientConfig>,
+    safe_client_config: Option<TransportSpec>,
     /// The cookie store of `client`, when this type built `client` itself or
     /// took it from a session; a client passed in alone keeps its own store,
     /// which is opaque here.
@@ -58,10 +58,50 @@ enum TransportMode {
     Http1Only,
 }
 
+/// What it takes to build a client on one network path: the headers, the
+/// HTTP transport and an optional proxy. Every client this type builds for a
+/// path, the main one and any twin, comes from [`Self::build`], so a twin
+/// cannot differ from its main client in transport, proxy or TLS; the
+/// redirect policy, cookie jar and resolve override are the only parameters.
 #[derive(Clone)]
-struct SafeClientConfig {
+struct TransportSpec {
     headers: HeaderMap,
     transport: TransportMode,
+    proxy: Option<String>,
+}
+
+impl TransportSpec {
+    fn new(headers: HeaderMap, transport: TransportMode) -> Self {
+        Self {
+            headers,
+            transport,
+            proxy: None,
+        }
+    }
+
+    fn via_proxy(mut self, proxy_url: &str) -> Self {
+        self.proxy = Some(proxy_url.to_owned());
+        self
+    }
+
+    fn build(
+        &self,
+        redirect_policy: reqwest::redirect::Policy,
+        jar: Option<Arc<reqwest::cookie::Jar>>,
+        resolve: Option<(&str, SocketAddr)>,
+    ) -> Result<Client> {
+        let mut builder = accelerated_builder(&self.headers, self.transport);
+        if let Some(proxy_url) = &self.proxy {
+            builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+        }
+        if let Some(jar) = jar {
+            builder = builder.cookie_provider(jar);
+        }
+        if let Some((host, addr)) = resolve {
+            builder = builder.resolve(host, addr);
+        }
+        Ok(builder.redirect(redirect_policy).build()?)
+    }
 }
 
 fn accelerated_builder(
@@ -96,29 +136,10 @@ fn accelerated_builder(
     builder
 }
 
-fn build_http_client(
-    headers: &reqwest::header::HeaderMap,
-    transport: TransportMode,
-    redirect_policy: reqwest::redirect::Policy,
-) -> Result<Client> {
-    Ok(accelerated_builder(headers, transport)
-        .redirect(redirect_policy)
-        .build()?)
-}
-
-/// The main client with a cookie jar this type can reach, so cookies given
-/// up front (`nab login --cookies`) join the jar instead of a fixed header.
-fn build_main_client(
-    headers: &reqwest::header::HeaderMap,
-    transport: TransportMode,
-    redirect_policy: reqwest::redirect::Policy,
-) -> Result<(Client, Arc<reqwest::cookie::Jar>)> {
-    let jar = Arc::new(reqwest::cookie::Jar::default());
-    let client = accelerated_builder(headers, transport)
-        .cookie_provider(Arc::clone(&jar))
-        .redirect(redirect_policy)
-        .build()?;
-    Ok((client, jar))
+/// An empty cookie jar this type can reach, so cookies given up front
+/// (`nab login --cookies`) join the jar instead of a fixed header.
+fn new_jar() -> Arc<reqwest::cookie::Jar> {
+    Arc::new(reqwest::cookie::Jar::default())
 }
 
 impl AcceleratedClient {
@@ -126,7 +147,7 @@ impl AcceleratedClient {
         client: Client,
         no_redirect_client: Client,
         profile: BrowserProfile,
-        safe_client_config: Option<SafeClientConfig>,
+        safe_client_config: Option<TransportSpec>,
         cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
     ) -> Self {
         Self {
@@ -173,86 +194,57 @@ impl AcceleratedClient {
     pub fn with_profile(profile: BrowserProfile) -> Result<Self> {
         let headers = profile.to_headers();
 
-        let (client, jar) = build_main_client(
-            &headers,
-            TransportMode::Http2PriorKnowledge,
-            reqwest::redirect::Policy::limited(10),
-        )?;
+        let jar = new_jar();
+        let client = TransportSpec::new(headers.clone(), TransportMode::Http2PriorKnowledge)
+            .build(
+                reqwest::redirect::Policy::limited(10),
+                Some(Arc::clone(&jar)),
+                None,
+            )?;
 
         // The no-redirect client uses adaptive HTTP/2 for broader compatibility
         // since it handles the manual redirect chain in fetch_safe.
-        let no_redirect_client = build_http_client(
-            &headers,
-            TransportMode::Http2Adaptive,
-            reqwest::redirect::Policy::none(),
-        )?;
+        let twin = TransportSpec::new(headers, TransportMode::Http2Adaptive);
+        let no_redirect_client = twin.build(reqwest::redirect::Policy::none(), None, None)?;
 
         Ok(Self::from_parts(
             client,
             no_redirect_client,
             profile,
-            Some(SafeClientConfig {
-                headers,
-                transport: TransportMode::Http2Adaptive,
-            }),
+            Some(twin),
             Some(jar),
         ))
     }
 
     /// Create client that tries HTTP/2 with fallback to HTTP/1.1
     pub fn new_adaptive() -> Result<Self> {
-        let profile = random_profile();
-        let headers = profile.to_headers();
-
-        let (client, jar) = build_main_client(
-            &headers,
-            TransportMode::Http2Adaptive,
-            reqwest::redirect::Policy::limited(10),
-        )?;
-
-        let no_redirect_client = build_http_client(
-            &headers,
-            TransportMode::Http2Adaptive,
-            reqwest::redirect::Policy::none(),
-        )?;
-
-        Ok(Self::from_parts(
-            client,
-            no_redirect_client,
-            profile,
-            Some(SafeClientConfig {
-                headers,
-                transport: TransportMode::Http2Adaptive,
-            }),
-            Some(jar),
-        ))
+        Self::with_spec(TransportMode::Http2Adaptive)
     }
 
     /// Create a client that forces HTTP/1.1 for origin servers with HTTP/2 issues.
     pub fn new_http1_only() -> Result<Self> {
+        Self::with_spec(TransportMode::Http1Only)
+    }
+
+    /// A client whose main client and redirect-checking twin share one
+    /// transport.
+    fn with_spec(transport: TransportMode) -> Result<Self> {
         let profile = random_profile();
-        let headers = profile.to_headers();
+        let spec = TransportSpec::new(profile.to_headers(), transport);
 
-        let (client, jar) = build_main_client(
-            &headers,
-            TransportMode::Http1Only,
+        let jar = new_jar();
+        let client = spec.build(
             reqwest::redirect::Policy::limited(10),
+            Some(Arc::clone(&jar)),
+            None,
         )?;
-
-        let no_redirect_client = build_http_client(
-            &headers,
-            TransportMode::Http1Only,
-            reqwest::redirect::Policy::none(),
-        )?;
+        let no_redirect_client = spec.build(reqwest::redirect::Policy::none(), None, None)?;
 
         Ok(Self::from_parts(
             client,
             no_redirect_client,
             profile,
-            Some(SafeClientConfig {
-                headers,
-                transport: TransportMode::Http1Only,
-            }),
+            Some(spec),
             Some(jar),
         ))
     }
@@ -311,20 +303,16 @@ impl AcceleratedClient {
     }
 
     fn with_socks_proxy_url(proxy_url: &str) -> Result<Self> {
-        let proxy = reqwest::Proxy::all(proxy_url)?;
-        let no_redirect_proxy = reqwest::Proxy::all(proxy_url)?;
         let profile = random_profile();
-        let headers = profile.to_headers();
-        let jar = Arc::new(reqwest::cookie::Jar::default());
-        let inner = accelerated_builder(&headers, TransportMode::Http2Adaptive)
-            .proxy(proxy)
-            .cookie_provider(Arc::clone(&jar))
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .build()?;
-        let no_redirect_client = accelerated_builder(&headers, TransportMode::Http2Adaptive)
-            .proxy(no_redirect_proxy)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let spec = TransportSpec::new(profile.to_headers(), TransportMode::Http2Adaptive)
+            .via_proxy(proxy_url);
+        let jar = new_jar();
+        let inner = spec.build(
+            reqwest::redirect::Policy::limited(10),
+            Some(Arc::clone(&jar)),
+            None,
+        )?;
+        let no_redirect_client = spec.build(reqwest::redirect::Policy::none(), None, None)?;
         Ok(Self::from_parts(
             inner,
             no_redirect_client,
@@ -341,13 +329,11 @@ impl AcceleratedClient {
         profile: BrowserProfile,
         cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
     ) -> Result<Self> {
-        let headers = profile.to_headers();
-
-        let no_redirect_client = build_http_client(
-            &headers,
+        let no_redirect_client = TransportSpec::new(
+            profile.to_headers(),
             TransportMode::Http2Adaptive,
-            reqwest::redirect::Policy::none(),
-        )?;
+        )
+        .build(reqwest::redirect::Policy::none(), None, None)?;
 
         Ok(Self::from_parts(
             client,
@@ -361,12 +347,13 @@ impl AcceleratedClient {
     /// Create client that doesn't follow redirects (for auth flows)
     pub fn new_no_redirect() -> Result<Self> {
         let profile = random_profile();
-        let headers = profile.to_headers();
+        let spec = TransportSpec::new(profile.to_headers(), TransportMode::Http2Adaptive);
 
-        let (client, jar) = build_main_client(
-            &headers,
-            TransportMode::Http2Adaptive,
+        let jar = new_jar();
+        let client = spec.build(
             reqwest::redirect::Policy::none(),
+            Some(Arc::clone(&jar)),
+            None,
         )?;
 
         let no_redirect_client = client.clone();
@@ -375,10 +362,7 @@ impl AcceleratedClient {
             client,
             no_redirect_client,
             profile,
-            Some(SafeClientConfig {
-                headers,
-                transport: TransportMode::Http2Adaptive,
-            }),
+            Some(spec),
             Some(jar),
         ))
     }
@@ -632,10 +616,11 @@ impl AcceleratedClient {
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
 
-        Ok(accelerated_builder(&config.headers, config.transport)
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve(host, pinned_addr)
-            .build()?)
+        config.build(
+            reqwest::redirect::Policy::none(),
+            None,
+            Some((host, pinned_addr)),
+        )
     }
 }
 

@@ -523,7 +523,33 @@ fn decrypt_session_payload(
     serde_json::from_slice(&plaintext).context("Failed to deserialize decrypted session payload")
 }
 
-fn build_reqwest_client(profile: &BrowserProfile, jar: Arc<SessionJar>) -> Result<Client> {
+/// How a session's own client follows redirects: a bounded chain, each hop
+/// checked against the SSRF policy.
+fn session_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= DEFAULT_MAX_REDIRECTS as usize {
+            return attempt.error(format!(
+                "too many redirects (>{DEFAULT_MAX_REDIRECTS}) in session request"
+            ));
+        }
+        // Session redirects honour the env-level SSRF opt-out
+        // (NAB_SSRF_ALLOW_PRIVATE / NAB_SSRF_ALLOWLIST). Per-call MCP/CLI
+        // overrides do not flow through this reqwest redirect closure.
+        let ssrf_policy = crate::ssrf::SsrfPolicy::from_env();
+        if let Err(error) = validate_redirect_target_with_policy(attempt.url(), &ssrf_policy) {
+            return attempt.error(error.to_string());
+        }
+        attempt.follow()
+    })
+}
+
+/// The one place a session's reqwest client is built; `redirect` is the only
+/// thing that varies between the session's own client and any twin.
+fn build_reqwest_client(
+    profile: &BrowserProfile,
+    jar: Arc<SessionJar>,
+    redirect: reqwest::redirect::Policy,
+) -> Result<Client> {
     crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .pool_max_idle_per_host(5)
         .pool_idle_timeout(Duration::from_secs(90))
@@ -536,21 +562,7 @@ fn build_reqwest_client(profile: &BrowserProfile, jar: Arc<SessionJar>) -> Resul
         .default_headers(profile.to_headers())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= DEFAULT_MAX_REDIRECTS as usize {
-                return attempt.error(format!(
-                    "too many redirects (>{DEFAULT_MAX_REDIRECTS}) in session request"
-                ));
-            }
-            // Session redirects honour the env-level SSRF opt-out
-            // (NAB_SSRF_ALLOW_PRIVATE / NAB_SSRF_ALLOWLIST). Per-call MCP/CLI
-            // overrides do not flow through this reqwest redirect closure.
-            let ssrf_policy = crate::ssrf::SsrfPolicy::from_env();
-            if let Err(error) = validate_redirect_target_with_policy(attempt.url(), &ssrf_policy) {
-                return attempt.error(error.to_string());
-            }
-            attempt.follow()
-        }))
+        .redirect(redirect)
         .http2_adaptive_window(true)
         .cookie_provider(jar)
         .build()
@@ -566,7 +578,7 @@ fn build_session_entry(seed_cookies: Option<&str>, seed_url: Option<&str>) -> Re
         seed_jar(&jar, cookie_str, seed_url)?;
     }
 
-    let client = build_reqwest_client(&profile, Arc::clone(&jar))?;
+    let client = build_reqwest_client(&profile, Arc::clone(&jar), session_redirect_policy())?;
     let now = Instant::now();
     Ok(SessionEntry {
         client,
@@ -705,7 +717,11 @@ fn read_session_in(name: &str, state_dir: &Path) -> Result<StoredSession> {
     .context("Failed to rebuild session cookie store from persisted payload")?;
 
     let jar = Arc::new(SessionJar::new(cookie_store));
-    let client = build_reqwest_client(&payload.profile, Arc::clone(&jar))?;
+    let client = build_reqwest_client(
+        &payload.profile,
+        Arc::clone(&jar),
+        session_redirect_policy(),
+    )?;
     let now = Instant::now();
     Ok(StoredSession::Loaded(Box::new(SessionEntry {
         client,
