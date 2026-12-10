@@ -396,9 +396,12 @@ async fn serve_api_else_status(
             let api_key = header("x-api-key")
                 .map(|key| format!(" key={key}"))
                 .unwrap_or_default();
+            let cookie = header("cookie")
+                .map(|cookie| format!(" cookie={cookie}"))
+                .unwrap_or_default();
             log.lock()
                 .unwrap()
-                .push(format!("{target} ua={user_agent}{api_key}"));
+                .push(format!("{target} ua={user_agent}{api_key}{cookie}"));
             let _ = socket.write_all(reply.as_bytes()).await;
         }
     });
@@ -683,7 +686,10 @@ body = ".other"
     );
     assert_eq!(
         *seen.lock().unwrap(),
-        ["/api ua=nab-fixture-agent", "/more/api ua=nab-fixture-agent"]
+        [
+            "/api ua=nab-fixture-agent",
+            "/more/api ua=nab-fixture-agent"
+        ]
     );
 }
 
@@ -701,6 +707,69 @@ async fn refusal_without_cookies_does_not_claim_an_anonymous_request() {
     let msg = err.to_string();
     assert!(!msg.contains("anonymous"), "{msg}");
     assert!(msg.contains("--cookies"), "{msg}");
+}
+
+#[tokio::test]
+async fn browser_cookies_go_only_to_the_original_site() {
+    // The cookies were read for the page's site. A fallback on a subdomain of
+    // the same site gets them; a fallback on another site must not. A proxy
+    // fixture stands in for every host.
+    let (proxy_port, seen) = serve_api_else_status("{}", 403).await;
+    let proxied = || {
+        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{proxy_port}")).unwrap())
+            .build()
+            .unwrap()
+    };
+    let client = AcceleratedClient::from_clients(proxied(), proxied()).unwrap();
+    let provider = make_provider(
+        r#"
+[site]
+name = "cookie-fixture"
+patterns = ["^http://www\\.reddit\\.com/"]
+
+[rewrite]
+from = ".*"
+to = "http://www.reddit.com/api"
+
+[request]
+client = "standard"
+
+[json]
+title = ".title"
+body = ".body"
+
+[template]
+format = "{title} {body}"
+
+[[fallback]]
+rewrite_from = ".*"
+rewrite_to = "http://old.reddit.com/page"
+type = "html"
+
+[fallback.css]
+title = "h1"
+
+[[fallback]]
+rewrite_from = ".*"
+rewrite_to = "http://mirror.github.com/page"
+type = "html"
+
+[fallback.css]
+body = "article"
+"#,
+    );
+    let _ = provider
+        .extract("http://www.reddit.com/thread", &client, Some("session=abc"), None)
+        .await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "http://www.reddit.com/api ua= cookie=session=abc",
+            "http://old.reddit.com/page ua= cookie=session=abc",
+            "http://mirror.github.com/page ua=",
+        ]
+    );
 }
 
 #[test]
