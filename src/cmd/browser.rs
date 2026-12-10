@@ -2146,6 +2146,27 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn proxy_webrtc_constructors_removed_before_any_navigation() {
+        let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        assert_eq!(r.outcome, Ok(()));
+        let script = index_where(&r.sent, "Page.addScriptToEvaluateOnNewDocument", |_| true);
+        let first_nav = index_where(&r.sent, "Page.navigate", |_| true);
+        assert!(
+            script.is_some() && script < first_nav,
+            "render script not installed before the first navigation"
+        );
+        let source = script.map(|i| r.sent[i]["params"]["source"].to_string());
+        let source = source.unwrap_or_default();
+        for name in [
+            "RTCPeerConnection",
+            "webkitRTCPeerConnection",
+            "RTCDataChannel",
+        ] {
+            assert!(source.contains(name), "{name} left in place: {source}");
+        }
+    }
+
     #[test]
     fn require_local_cdp_accepts_only_loopback_websockets() {
         let cases = [

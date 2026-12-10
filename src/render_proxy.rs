@@ -1168,7 +1168,10 @@ mod tests {
             .await
             .unwrap();
         let mut answer = String::new();
-        let _ = conn.read_to_string(&mut answer).await;
+        // A wrong dial would leave a live tunnel open: fail, not hang.
+        let reading = conn.read_to_string(&mut answer);
+        let read = tokio::time::timeout(Duration::from_secs(5), reading);
+        assert!(read.await.is_ok(), "denied CONNECT left the tunnel open");
         assert!(answer.starts_with("HTTP/1.1 403"), "{answer:?}");
         assert!(answer.ends_with("blocked by nab SSRF policy"), "{answer:?}");
         assert_no_dial(&calls);
@@ -1413,7 +1416,7 @@ mod tests {
         let first = RenderProxy::start(SsrfPolicy::deny_all()).await.unwrap();
         let second = RenderProxy::start(SsrfPolicy::deny_all()).await.unwrap();
         // Every render shares the one static cap; none gets its own.
-        assert!(std::ptr::eq(first.shared.lookups, &LOOKUPS));
+        assert!(std::ptr::eq(first.shared.lookups, &raw const LOOKUPS));
         assert!(std::ptr::eq(first.shared.lookups, second.shared.lookups));
     }
 

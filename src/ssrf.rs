@@ -760,9 +760,14 @@ pub const RENDER_CSP_SANDBOX: &str = "sandbox allow-scripts allow-same-origin al
      frame-src 'none'; worker-src 'none'; connect-src http: https:";
 
 /// Script installed on every new render document so page code cannot open a
-/// window before the CSP sandbox applies. Both browser paths use it.
+/// window before the CSP sandbox applies. Both browser paths use it. It also
+/// removes the WebRTC constructors: their UDP traffic would leave the browser
+/// outside the render proxy, and nab cannot set Chrome's launch flag that
+/// would keep it proxied.
 #[doc(hidden)]
-pub const RENDER_BLOCK_POPUPS: &str = "window.open = () => null;";
+pub const RENDER_BLOCK_POPUPS: &str = "window.open = () => null; \
+     for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel']) { \
+     try { Object.defineProperty(window, name, { value: undefined, configurable: false }); } catch (e) {} }";
 
 /// Validates one request a browser is about to make (navigation, redirect hop
 /// or sub-resource).

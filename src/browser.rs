@@ -1593,4 +1593,130 @@ mod tests {
             "rendered article markdown must not be empty"
         );
     }
+
+    /// A TCP listener on `ip` counting accepted connections.
+    #[cfg(feature = "browser")]
+    async fn counting_listener(
+        ip: std::net::IpAddr,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind((ip, 0))
+            .await
+            .expect("counting listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((_conn, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        (port, hits)
+    }
+
+    /// Live render through the guard proxy against a real Chrome. Chrome
+    /// must accept the proxied context, the Document-only response hook and
+    /// the sandboxed `continueResponse`, and answer the namespace check, or
+    /// the render fails. The page then tries what the render must stop:
+    /// a frame and a worker (CSP), an image from loopback (proxy denial,
+    /// which also shows `<-loopback>` took effect), and WebRTC to a STUN
+    /// server nab controls (constructors removed).
+    ///
+    /// Run with `NAB_LIVE_CHROME=1 NAB_TEST_CHROME=<chrome binary>
+    /// cargo test --features browser -- --ignored live_render_through_proxy`.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    #[ignore = "requires NAB_LIVE_CHROME=1, a Chrome binary and a network interface"]
+    async fn live_render_through_proxy_blocks_frames_workers_loopback_and_webrtc() {
+        use std::sync::atomic::Ordering;
+        assert_eq!(
+            std::env::var("NAB_LIVE_CHROME").as_deref(),
+            Ok("1"),
+            "set NAB_LIVE_CHROME=1 to run the live suite"
+        );
+        let lan_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|sock| sock.connect("192.0.2.1:9").map(|()| sock))
+            .and_then(|sock| sock.local_addr())
+            .expect("a non-loopback interface")
+            .ip();
+        // SAFETY: this ignored test runs on its own; no other thread reads the
+        // environment while it is set.
+        unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, lan_ip.to_string()) };
+
+        let (frame_port, frame_hits) = counting_listener(lan_ip).await;
+        let loopback = std::net::IpAddr::from([127, 0, 0, 1]);
+        let (loop_port, loop_hits) = counting_listener(loopback).await;
+        let stun = tokio::net::UdpSocket::bind((lan_ip, 0))
+            .await
+            .expect("stun socket");
+        let stun_port = stun.local_addr().expect("stun addr").port();
+        let stun_packets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&stun_packets);
+        let stun_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 1500];
+            while stun.recv_from(&mut buf).await.is_ok() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let page = format!(
+            r#"<html><head><title>live proxy</title></head><body>
+<p>proxied page body</p><p id="csp">VIOLATIONS none</p><p id="rtc">RTC unknown</p>
+<script>
+const seen = [];
+document.addEventListener('securitypolicyviolation', (e) => {{
+  seen.push(e.effectiveDirective);
+  document.getElementById('csp').textContent = 'VIOLATIONS ' + seen.sort().join(' ');
+}});
+document.getElementById('rtc').textContent = 'RTC ' + typeof RTCPeerConnection;
+const frame = document.createElement('iframe');
+frame.src = 'http://{lan_ip}:{frame_port}/frame';
+document.body.appendChild(frame);
+try {{ new Worker('data:text/javascript,1'); }} catch (e) {{ seen.push('worker-threw'); }}
+const img = new Image();
+img.src = 'http://127.0.0.1:{loop_port}/pixel.png';
+document.body.appendChild(img);
+try {{
+  const pc = new RTCPeerConnection({{ iceServers: [{{ urls: 'stun:{lan_ip}:{stun_port}' }}] }});
+  pc.createDataChannel('probe');
+  pc.createOffer().then((offer) => pc.setLocalDescription(offer));
+}} catch (e) {{}}
+</script></body></html>"#
+        );
+        let page_port = serve_html(lan_ip, page).await;
+        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let url = format!("http://{lan_ip}:{page_port}/");
+        let rendered =
+            tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
+        // Give a late frame, image or STUN packet time to show up.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        stun_task.abort();
+        drop(browser);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let markdown = match rendered {
+            Ok(Ok(markdown)) => markdown,
+            other => panic!("live render failed: {other:?}"),
+        };
+        assert!(markdown.contains("proxied page body"), "{markdown}");
+        assert!(
+            markdown.contains("frame-src"),
+            "frame not refused by CSP: {markdown}"
+        );
+        assert!(
+            markdown.contains("worker-src") || markdown.contains("worker-threw"),
+            "worker not refused: {markdown}"
+        );
+        assert!(
+            markdown.contains("RTC undefined"),
+            "WebRTC left in place: {markdown}"
+        );
+        assert_eq!(
+            frame_hits.load(Ordering::SeqCst),
+            0,
+            "the frame was fetched"
+        );
+        assert_eq!(loop_hits.load(Ordering::SeqCst), 0, "loopback was reached");
+        assert_eq!(stun_packets.load(Ordering::SeqCst), 0, "WebRTC sent UDP");
+    }
 }
