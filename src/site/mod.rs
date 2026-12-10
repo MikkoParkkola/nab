@@ -618,10 +618,10 @@ mod tests {
         // still means "fetch the page the generic way".
         let router = SiteRouter::with_extra_providers(vec![Box::new(FailingReader)]);
         let client = AcceleratedClient::new().unwrap();
-        let routed = router
+        let outcome = router
             .try_extract("https://failing.invalid/post", &client, None)
             .await;
-        assert!(matches!(routed, Ok(None)), "{routed:?}");
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
     }
 
     #[test]

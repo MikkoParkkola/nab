@@ -180,8 +180,8 @@ async fn route(
     log: &Captured,
 ) -> (Routed, String) {
     log.take();
-    let routed = router.try_extract(url, client, None).await;
-    (routed, log.take())
+    let outcome = router.try_extract(url, client, None).await;
+    (outcome, log.take())
 }
 
 fn silent_empty(log: &str) -> String {

@@ -377,7 +377,9 @@ async fn serve_api_else_status(
                 .filter_map(|line| line.split_once(':'))
                 .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
                 .map_or("", |(_, value)| value.trim());
-            log.lock().unwrap().push(format!("{target} ua={user_agent}"));
+            log.lock()
+                .unwrap()
+                .push(format!("{target} ua={user_agent}"));
             let _ = socket.write_all(reply.as_bytes()).await;
         }
     });
