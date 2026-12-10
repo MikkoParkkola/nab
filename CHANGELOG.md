@@ -55,10 +55,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   most 16 in flight across the process. Before navigating, nab checks that the
   browser's traffic really reaches its proxy and refuses the render if not.
   The default context's cookies for the target host are copied into the
-  render context. The page loads no frames, opens no popups and runs without
-  service workers or WebSockets, and the render context is disposed of
-  afterwards, even when the render fails or times out. Login pages keep the
-  per-request browser guard.
+  render context. The page loads no frames (a frame's request is refused
+  before it is sent), cannot open popups, start workers or service workers,
+  or use WebRTC, and downloads are refused. Its WebSockets go through the
+  same proxy check. If the page's document did not pass nab's document hook,
+  the render fails instead of returning it. The render context is disposed
+  of afterwards, even when the render fails or times out. Login pages keep
+  the per-request browser guard.
 - Site providers and built-in site rules now match on the parsed URL host
   (with listed subdomains such as `www.` and `old.`), not on a substring of
   the URL. Before, `https://blog.github.com/<section>/<post>/` was read as a
