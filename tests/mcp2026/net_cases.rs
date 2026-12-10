@@ -129,6 +129,104 @@ fn c4_stdio(url: &str, allow: Option<&str>) -> Check {
     schema_stdio(&mut child, &result, "fetch", Structured::Required)
 }
 
+/// What the `fetch` tool said about a body of `len` bytes: the text summary
+/// and the `download_note` of the structured result, if any.
+struct DownloadWarning {
+    text: String,
+    note: Option<String>,
+}
+
+/// Serves `len` bytes (gzip-encoded on the wire when `gzip`) through the real
+/// `fetch` tool over stdio. `body` stays off: the warning is part of the
+/// summary, not of the page preview.
+fn download_warning_for(len: usize, gzip: bool) -> Result<DownloadWarning, String> {
+    let ip = routed_ip()?;
+    let allow = host_allowance(ip)?;
+    let body = "a".repeat(len);
+    let listener = if gzip {
+        DualListener::bind_gzip_ip(ip, &body)?
+    } else {
+        DualListener::bind_ip(ip, &body)?
+    };
+    let message = tool(
+        "fetch",
+        json!({"url": listener.url()}),
+        Field::Value(wire::V2026),
+        Caps::Empty,
+    );
+    let mut child = StdioChild::start_allow(allow.as_deref());
+    let exchange = child.exchange(&message, wire::LISTENER, Answer::Record);
+    let result = check::stdio_tool(&exchange)?.clone();
+    if check::is_error(&result) {
+        return Err("isError is true".into());
+    }
+    Ok(DownloadWarning {
+        text: check::tool_text(&result),
+        note: result["structuredContent"]["download_note"]
+            .as_str()
+            .map(str::to_owned),
+    })
+}
+
+#[test]
+fn fetch_over_the_cap_warns_in_text_and_structured_content() {
+    check::ok(download_warning_case(
+        nab::DEFAULT_MAX_BODY_SIZE + 1,
+        false,
+        true,
+    ));
+}
+
+#[test]
+fn fetch_exactly_at_the_cap_does_not_warn() {
+    check::ok(download_warning_case(
+        nab::DEFAULT_MAX_BODY_SIZE,
+        false,
+        false,
+    ));
+}
+
+#[test]
+fn fetch_over_the_cap_warns_when_the_body_is_gzip_encoded() {
+    check::ok(download_warning_case(
+        nab::DEFAULT_MAX_BODY_SIZE + 1,
+        true,
+        true,
+    ));
+}
+
+#[test]
+fn fetch_exactly_at_the_cap_does_not_warn_when_gzip_encoded() {
+    check::ok(download_warning_case(
+        nab::DEFAULT_MAX_BODY_SIZE,
+        true,
+        false,
+    ));
+}
+
+fn download_warning_case(len: usize, gzip: bool, expect_warning: bool) -> Check {
+    if !enabled() {
+        return idle();
+    }
+    let seen = download_warning_for(len, gzip)?;
+    let in_text = seen.text.contains("TRUNCATED");
+    let in_note = seen
+        .note
+        .as_deref()
+        .is_some_and(|n| n.contains("TRUNCATED"));
+    if in_text == expect_warning
+        && in_note == expect_warning
+        && seen.note.is_some() == expect_warning
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "len {len} gzip {gzip}: expected warning={expect_warning}, text has it: {in_text}, note: {:?}",
+            seen.note
+        ))
+    }
+}
+
 fn c4_body(result: &Value) -> Check {
     if check::is_error(result) {
         return Err("isError is true".into());

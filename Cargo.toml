@@ -222,6 +222,9 @@ argon2 = "0.6.0"                       # Argon2id KDF for session data keys
 base64 = "0.23"                       # Base64 encoding for WAF challenge responses
 webbrowser = { version = "1", optional = true }  # Cross-platform browser launcher for WAF escape hatch
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"                       # src/content/pdf_light.rs: kill the pdftotext process group, cap its address space on Linux
+
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = { version = "3.5", features = ["macos-12"] }  # Keychain API; SecTrustCopyCertificateChain for src/tls.rs
 objc2 = "0.6"                      # Objective-C runtime bindings

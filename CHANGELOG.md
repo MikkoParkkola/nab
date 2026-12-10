@@ -15,9 +15,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab context` and the MCP `fetch` tool report a refused site reader instead
   of falling back to a page that says the content was not found. Other reader
   failures still return `Ok(None)` and fall back as before.
+- **Breaking (library):** `nab::http_client::read_body_capped` now returns
+  `(Bytes, bool)`, the flag being `true` only when bytes past the cap were
+  discarded, and `SafeFetchResponse` has a new `truncated: bool` field.
+  Code that calls `read_body_capped` or builds a `SafeFetchResponse` must
+  be updated.
 
 ### Fixed
 
+- A PDF served as `application/octet-stream`, `text/plain` or with no
+  content type is now converted as a PDF, not echoed back as raw bytes.
+- A PDF whose text came out far too small for the file (a large single-page
+  parse with little text) now says the result looks implausible, and a PDF
+  whose text was cut at the output cap or whose file was only partly scanned
+  says so, instead of returning the partial text silently.
+- The MCP `fetch` tool now warns when the download stopped at the 10 MiB cap
+  with more still to come, and its structured result carries the warning text
+  as `download_note`. A body of exactly 10 MiB is not flagged.
+- `nab fetch` says the same on stderr in every output format, puts it in front
+  of the markdown, and adds a `truncated` field to `--format json`. A body that
+  exactly fills the cap is not flagged.
+- When the built-in PDF reader's result looks implausible, only part of the
+  file was scanned or decoded, or nothing was found, `nab` asks the system
+  `pdftotext` and uses its text only when it is longer than the built-in
+  text. The implausibility warning stays until that text is long enough to
+  clear the check that raised it, and the page count stays hidden. Without
+  `pdftotext`, the warning stays and says it is not installed. `pdftotext`
+  runs with a deadline that also covers its output, is killed together with
+  any process it started, and on Linux is limited to 1 GiB of address space.
+- `nab fetch --format json -o FILE` writes the truncation note at the top of
+  the Markdown file when the download was cut, and `--diff` and the saved
+  hebb copy carry it too.
+- The text-cap warning for PDFs now fires only when more text was left over,
+  not when the text exactly filled the cap, and says text beyond that point
+  may be missing. A PDF whose compressed streams hit the 8 MiB decode limit
+  is reported as partly decoded.
 - A site reader driven by a rule (Reddit, Stack Overflow, ...) now fails with
   an error naming the status and the remedy when an HTTP 401, 403 or 429, on
   its main request or on a fallback, keeps it from recovering the requested
@@ -126,6 +158,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Secure` when that URL is HTTPS, so they are never sent over plain HTTP.
   They apply to every path of that host, not only the path they were
   supplied for.
+- Browser rendering through a CDP endpoint (`--cdp-url` / `NAB_BROWSER_CDP_WS`)
+  now applies the SSRF policy the HTTP path uses, including
+  `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`. A denied target is refused
+  before the browser is contacted, a redirect hop to a denied address fails
+  the render, and a denied sub-request is failed while the page still renders.
+  A hostname is refused if any of its DNS answers is denied, since the browser
+  resolves the name itself. The rendered page loads no frames and cannot open
+  popups. The render runs without service workers or WebSockets, and the page
+  is always closed afterwards, even when the render fails or times out; if
+  the browser answers the page-creation request too late to tell, the error
+  says a blank tab may be left open. If the browser refuses one of nab's
+  request settlements or cannot start the navigation, the render fails
+  instead of returning a partial page.
 - Site providers and built-in site rules now match on the parsed URL host
   (with listed subdomains such as `www.` and `old.`), not on a substring of
   the URL. Before, `https://blog.github.com/<section>/<post>/` was read as a
