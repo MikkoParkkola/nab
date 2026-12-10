@@ -225,7 +225,7 @@ fn no_embedded_fallback_fetches_a_percent_encoded_url() {
 
 /// Serve every request on a local port with `status` and an empty body.
 async fn serve_status(status: u16) -> u16 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -234,8 +234,7 @@ async fn serve_status(status: u16) -> u16 {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
-            let mut buf = [0u8; 2048];
-            let _ = socket.read(&mut buf).await;
+            read_request_head(&mut socket).await;
             let reply = format!(
                 "HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
@@ -342,11 +341,27 @@ async fn rate_limit_with_cookies_makes_no_cookie_claim() {
 /// `200 api_body`, every other target `status`. Returns the port and each
 /// request seen, in order, as `"<target> ua=<User-Agent>"` (the target is an
 /// absolute URL when the server is used as a proxy).
+/// Read a request up to the end of its headers (`\r\n\r\n`), at most 16 KiB,
+/// so a request split across TCP reads is seen whole.
+async fn read_request_head(socket: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    while head.len() < 16 * 1024 && !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        match socket.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
 async fn serve_api_else_status(
     api_body: &'static str,
     status: u16,
 ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -357,9 +372,7 @@ async fn serve_api_else_status(
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
-            let mut buf = [0u8; 4096];
-            let n = socket.read(&mut buf).await.unwrap_or(0);
-            let request = String::from_utf8_lossy(&buf[..n]);
+            let request = read_request_head(&mut socket).await;
             let target = request.split(' ').nth(1).unwrap_or_default().to_string();
             let reply = if target.ends_with("/api") {
                 format!(
@@ -372,14 +385,20 @@ async fn serve_api_else_status(
                     "HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )
             };
-            let user_agent = request
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-                .map_or("", |(_, value)| value.trim());
+            let header = |wanted: &str| {
+                request
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+                    .map(|(_, value)| value.trim().to_string())
+            };
+            let user_agent = header("user-agent").unwrap_or_default();
+            let api_key = header("x-api-key")
+                .map(|key| format!(" key={key}"))
+                .unwrap_or_default();
             log.lock()
                 .unwrap()
-                .push(format!("{target} ua={user_agent}"));
+                .push(format!("{target} ua={user_agent}{api_key}"));
             let _ = socket.write_all(reply.as_bytes()).await;
         }
     });
@@ -487,6 +506,196 @@ async fn standard_client_requests_keep_the_callers_proxy() {
             "http://reader.invalid/page ua=nab-fixture-agent"
         ]
     );
+}
+
+#[tokio::test]
+async fn custom_headers_stay_on_the_primary_origin() {
+    // A secret header configured for the primary API must not reach a
+    // fallback on another origin; the User-Agent does.
+    let (api_port, api_seen) = serve_api_else_status(r#"{"title":"T"}"#, 403).await;
+    let (page_port, page_seen) = serve_api_else_status("{}", 403).await;
+    let provider = make_provider(
+        &r#"
+[site]
+name = "origin-fixture"
+patterns = ["^http://127\\.0\\.0\\.1:APIPORT/"]
+
+[rewrite]
+from = ".*"
+to = "http://127.0.0.1:APIPORT/api"
+
+[request]
+client = "standard"
+headers = { "User-Agent" = "nab-fixture-agent", "X-Api-Key" = "secret" }
+
+[json]
+title = ".title"
+body = ".body"
+
+[template]
+format = "{title} {body}"
+
+[[fallback]]
+rewrite_from = ".*"
+rewrite_to = "http://127.0.0.1:PAGEPORT/page"
+type = "html"
+
+[fallback.css]
+body = "article"
+"#
+        .replace("APIPORT", &api_port.to_string())
+        .replace("PAGEPORT", &page_port.to_string()),
+    );
+    let client = AcceleratedClient::new().unwrap();
+    let url = format!("http://127.0.0.1:{api_port}/thread");
+    let _ = provider.extract(&url, &client, None, None).await;
+    assert_eq!(
+        *api_seen.lock().unwrap(),
+        ["/api ua=nab-fixture-agent key=secret"]
+    );
+    assert_eq!(*page_seen.lock().unwrap(), ["/page ua=nab-fixture-agent"]);
+}
+
+/// A standard-client rule on `LOCAL_BASE` with `[json]` title and body,
+/// template `"{title} {body}"`, and the given `[[fallback]]` tables (`BASE`
+/// in them stands for the base regex).
+fn local_rule_with_fallbacks(fallbacks: &str) -> ApiRuleProvider {
+    let toml = format!(
+        r#"
+[site]
+name = "fallbacks-fixture"
+patterns = ["^BASE"]
+
+[rewrite]
+from = "^(BASE)/.*"
+to = "$1/api"
+
+[request]
+client = "standard"
+headers = {{ "User-Agent" = "nab-fixture-agent" }}
+
+[json]
+title = ".title"
+body = ".body"
+
+[template]
+format = "{{title}} {{body}}"
+{fallbacks}"#
+    );
+    make_provider(&toml.replace("BASE", LOCAL_BASE))
+}
+
+#[tokio::test]
+async fn a_refused_fallback_whose_fields_are_present_keeps_the_content() {
+    // Fallback 1 is refused, but the primary already supplied every field it
+    // could add; fallback 2 finds nothing. The primary's content stands.
+    let (port, _) = serve_api_else_status(r#"{"title":"T","body":"B"}"#, 403).await;
+    let provider = local_rule_with_fallbacks(
+        r#"
+[[fallback]]
+rewrite_from = "^(BASE)/.*"
+rewrite_to = "$1/page"
+type = "html"
+
+[fallback.css]
+title = "h1"
+body = "article"
+
+[[fallback]]
+rewrite_from = "^(BASE)/.*"
+rewrite_to = "$1/more/api"
+type = "html"
+
+[fallback.css]
+extra = ".extra"
+"#,
+    );
+    let client = AcceleratedClient::new().unwrap();
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let content = provider
+        .extract(&url, &client, None, None)
+        .await
+        .expect("the primary's content stands");
+    assert!(content.markdown.contains("T B"), "{}", content.markdown);
+}
+
+#[tokio::test]
+async fn fallback_metadata_does_not_hide_a_refused_body_fallback() {
+    // The primary fails (not JSON). Fallback 1, for the body, is refused;
+    // fallback 2 recovers only the title. The body is missing, so the
+    // refusal is the answer.
+    let (port, _) = serve_api_else_status("<h1>Only a title</h1>", 403).await;
+    let provider = local_rule_with_fallbacks(
+        r#"
+[[fallback]]
+rewrite_from = "^(BASE)/.*"
+rewrite_to = "$1/page"
+type = "html"
+
+[fallback.css]
+body = "article"
+
+[[fallback]]
+rewrite_from = "^(BASE)/.*"
+rewrite_to = "$1/more/api"
+type = "html"
+
+[fallback.css]
+title = "h1"
+"#,
+    );
+    let client = AcceleratedClient::new().unwrap();
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let err = provider
+        .extract(&url, &client, None, None)
+        .await
+        .expect_err("a title alone must not hide the refused body");
+    assert!(err.to_string().contains("HTTP 403"), "{err}");
+}
+
+#[tokio::test]
+async fn json_fallback_uses_the_rule_request_settings() {
+    // A JSON fallback goes out like an HTML one: the rule's client kind and
+    // User-Agent.
+    let (port, seen) = serve_api_else_status(r#"{"other":"B"}"#, 403).await;
+    let provider = local_rule_with_fallbacks(
+        r#"
+[[fallback]]
+rewrite_from = "^(BASE)/.*"
+rewrite_to = "$1/more/api"
+type = "json"
+
+[fallback.json]
+body = ".other"
+"#,
+    );
+    let client = AcceleratedClient::new().unwrap();
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let content = provider
+        .extract(&url, &client, None, None)
+        .await
+        .expect("the JSON fallback supplies the body");
+    assert!(content.markdown.contains('B'), "{}", content.markdown);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["/api ua=nab-fixture-agent", "/more/api ua=nab-fixture-agent"]
+    );
+}
+
+#[tokio::test]
+async fn refusal_without_cookies_does_not_claim_an_anonymous_request() {
+    // The rule may have sent an auth header: no cookies does not mean the
+    // request was anonymous.
+    let port = serve_status(403).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let err = refusal_fixture_provider()
+        .extract(&url, &client, None, None)
+        .await
+        .expect_err("a refused fetch must fail");
+    let msg = err.to_string();
+    assert!(!msg.contains("anonymous"), "{msg}");
+    assert!(msg.contains("--cookies"), "{msg}");
 }
 
 #[test]
