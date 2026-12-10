@@ -111,6 +111,8 @@ mod tests {
     fn x_article_url_rejects_twitter_lookalike_hosts() {
         assert!(!is_x_article_url("https://vxtwitter.com/i/article/1"));
         assert!(!is_x_article_url("https://api.fxtwitter.com/i/article/1"));
-        assert!(!is_x_article_url("https://evil.test/twitter.com/i/article/1"));
+        assert!(!is_x_article_url(
+            "https://evil.test/twitter.com/i/article/1"
+        ));
     }
 }

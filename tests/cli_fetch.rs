@@ -197,7 +197,10 @@ fn x_article_without_browser_feature_fails_fast_with_the_remedy() {
         listener
             .set_nonblocking(true)
             .expect("make local listener nonblocking");
-        let proxy = format!("http://{}", listener.local_addr().expect("listener address"));
+        let proxy = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
         nab()
             .args(["fetch", "--cookies", "none", "--proxy", &proxy, url])
             .timeout(Duration::from_secs(60))
