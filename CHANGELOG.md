@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A page whose embedded data holds a compiled MDX module no longer returns that script as the page text: the prose in its `children` strings is recovered when there is enough of it, otherwise the extractor moves on to the next string or the HTML. `nab fetch` says "Page text not found" when nothing readable remains.
+- An embedded-data extractor that finds only metadata-only JSON-LD no longer stops the chain: the next-longest string and the later extractors are tried.
+- JSON-LD article bodies are now read from `@graph` containers and array-valued `@type` the same way in every entry point.
+- An inline `__NEXT_DATA__` assignment no longer returns a string from an app-wide store under `props` ahead of the page; only `props.pageProps` is searched.
 - `nab login` checks the page after the password for an MFA form before
   reporting success, so an MFA challenge at a URL without "login" or "sign"
   in it is no longer reported as a completed login.

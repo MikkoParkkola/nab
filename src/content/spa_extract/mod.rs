@@ -26,6 +26,10 @@ mod spa;
 
 // Re-export the public API — callers use `content::spa_extract::*`.
 pub use spa::helpers::{find_content_by_key, find_longest_string};
+// Hidden: shared with the CLI diagnostics only. Carrying the signal on
+// `ConversionResult` would touch six constructors and the MCP layer.
+#[doc(hidden)]
+pub use spa::helpers::page_holds_compiled_script;
 pub use spa::inline::{
     extract_balanced_json, extract_inline_script_json, unwrap_api_response_bodies,
 };
@@ -74,56 +78,68 @@ pub fn extract_spa_data(html: &str) -> Option<String> {
 
 /// Like [`extract_spa_data`], but also reports which extractor produced the text.
 pub fn extract_spa_candidate(html: &str) -> Option<SpaCandidate> {
-    let framework = |text: String| SpaCandidate {
-        text,
-        source: SpaSource::Framework,
+    // An extractor that finds nothing, or only text that renders empty
+    // (metadata-only JSON-LD, a compiled script module), is a miss: the chain
+    // goes on to the next extractor instead of stopping on it.
+    let hit = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+    let framework = |text: Option<String>| {
+        hit(text).map(|text| SpaCandidate {
+            text,
+            source: SpaSource::Framework,
+        })
     };
     let document = scraper::Html::parse_document(html);
 
     // Try __NEXT_DATA__ (Next.js) — highest priority, most structured
-    if let Some(content) = spa::nextjs::try_extract_script_json(&document, "script#__NEXT_DATA__") {
-        return Some(framework(content));
+    if let Some(found) = framework(spa::nextjs::try_extract_script_json(
+        &document,
+        "script#__NEXT_DATA__",
+    )) {
+        return Some(found);
     }
 
     // Try __NUXT_DATA__ / __NUXT_STATE__ (Nuxt.js)
     for selector in &["script#__NUXT_DATA__", "script#__nuxt-data"] {
-        if let Some(content) = spa::nextjs::try_extract_script_json(&document, selector) {
-            return Some(framework(content));
+        if let Some(found) = framework(spa::nextjs::try_extract_script_json(&document, selector)) {
+            return Some(found);
         }
     }
 
     // Try SvelteKit fetched data blocks
-    if let Some(content) = spa::sveltekit::extract_sveltekit_data(&document) {
-        return Some(framework(content));
+    if let Some(found) = framework(spa::sveltekit::extract_sveltekit_data(&document)) {
+        return Some(found);
     }
 
     // Try Gatsby SSR data blocks
-    if let Some(content) = spa::gatsby::extract_gatsby_data(&document, html) {
-        return Some(framework(content));
+    if let Some(found) = framework(spa::gatsby::extract_gatsby_data(&document, html)) {
+        return Some(found);
     }
 
     // Try Angular Universal transfer state
-    if let Some(content) = spa::angular::extract_angular_universal_state(&document) {
-        return Some(framework(content));
+    if let Some(found) = framework(spa::angular::extract_angular_universal_state(&document)) {
+        return Some(found);
     }
 
     // Try JSON-LD structured data (Schema.org — widely used by modern blogs)
-    if let Some(content) = spa::jsonld::extract_jsonld_content(&document) {
-        return Some(framework(content));
+    if let Some(found) = framework(spa::jsonld::extract_jsonld_content(&document)) {
+        return Some(found);
     }
 
     // Try inline script variable assignments (window.__NEXT_DATA__ = {...}, etc.)
-    if let Some((text, source)) = spa::inline::extract_inline_script_json_with_source(html) {
+    if let Some((text, source)) = spa::inline::extract_inline_script_json_with_source(html)
+        && let Some(text) = hit(Some(text))
+    {
         return Some(SpaCandidate { text, source });
     }
 
     // Try hidden <code> elements with JSON (LinkedIn-style SPA hydration).
-    if let Some(content) = spa::inline::extract_hidden_code_json(&document) {
-        return Some(framework(content));
-    }
-
-    None
+    framework(spa::inline::extract_hidden_code_json(&document))
 }
+
+#[cfg(test)]
+mod silent_round2_tests;
+#[cfg(test)]
+mod silent_wrong_output_tests;
 
 #[cfg(test)]
 mod tests {
