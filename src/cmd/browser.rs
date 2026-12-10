@@ -174,7 +174,9 @@ async fn render_target(
     target_id: &mut Option<String>,
 ) -> Result<RenderedDom> {
     let create = json!({ "url": "about:blank" });
-    let create_id = client.send_command("Target.createTarget", create, None).await?;
+    let create_id = client
+        .send_command("Target.createTarget", create, None)
+        .await?;
     // If the reply misses the deadline, Chrome may still create the target:
     // cleanup keeps waiting for this reply to close it.
     client.pending_create = Some(create_id);
@@ -1119,12 +1121,12 @@ mod tests {
     fn chrome_rejects(peer: &Peer, cmd: &Value) -> bool {
         let method = cmd["method"].as_str().unwrap_or_default();
         let params = &cmd["params"];
-        let mut pauses = peer.after_navigate.iter().chain(&peer.before_dom);
-        let paused = pauses.find(|event| event["params"]["requestId"] == params["requestId"]);
+        let mut scripted = peer.after_navigate.iter().chain(&peer.before_dom);
+        let paused = scripted.find(|event| event["params"]["requestId"] == params["requestId"]);
         let at_response_stage = paused.is_some_and(|event| {
-            let paused = &event["params"];
-            let status = paused.get("responseStatusCode");
-            status.is_some() || paused.get("responseErrorReason").is_some()
+            let event_params = &event["params"];
+            let status = event_params.get("responseStatusCode");
+            status.is_some() || event_params.get("responseErrorReason").is_some()
         });
         let at_request_stage = paused.is_some() && !at_response_stage;
         let blocks_nothing = params.get("urls").is_none() && params.get("urlPatterns").is_none();
@@ -1567,7 +1569,10 @@ mod tests {
         let closed = sent
             .iter()
             .any(|c| c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "target-1");
-        assert!(closed, "GUARD-RED-D a target created after the deadline was left open");
+        assert!(
+            closed,
+            "GUARD-RED-D a target created after the deadline was left open",
+        );
     }
 
     #[tokio::test]
