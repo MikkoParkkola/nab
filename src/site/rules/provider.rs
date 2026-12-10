@@ -245,7 +245,13 @@ impl ApiRuleProvider {
             );
 
             let extra = match self
-                .fetch_json(client, &api_url, original_url, af.accept.as_deref(), cookies)
+                .fetch_json(
+                    client,
+                    &api_url,
+                    original_url,
+                    af.accept.as_deref(),
+                    cookies,
+                )
                 .await
             {
                 Ok(json) => extract_json_config_fields(&json, &af.json),
@@ -292,7 +298,13 @@ impl ApiRuleProvider {
             );
 
             let expanded = self
-                .fetch_json(client, &list_url, original_url, cf.accept.as_deref(), cookies)
+                .fetch_json(
+                    client,
+                    &list_url,
+                    original_url,
+                    cf.accept.as_deref(),
+                    cookies,
+                )
                 .await
                 .and_then(|json| expand_items(&json, cf));
             match expanded {
@@ -402,7 +414,13 @@ impl ApiRuleProvider {
         json_config: &JsonConfig,
     ) -> Result<HashMap<String, String>> {
         let json = self
-            .fetch_json(client, ctx.fetch_url, ctx.original_url, ctx.accept, ctx.cookies)
+            .fetch_json(
+                client,
+                ctx.fetch_url,
+                ctx.original_url,
+                ctx.accept,
+                ctx.cookies,
+            )
             .await?;
         Ok(extract_json_config_fields(&json, json_config))
     }
@@ -515,8 +533,7 @@ impl ApiRuleProvider {
         cookies: Option<&str>,
     ) -> Result<String> {
         let accept = self.config.request.accept.as_deref();
-        let request =
-            self.with_auth(self.rule_request(client, api_url, api_url, accept, cookies)?);
+        let request = self.with_auth(self.rule_request(client, api_url, api_url, accept, cookies)?);
         send_for_text(request, api_url).await
     }
 

@@ -292,10 +292,8 @@ fn fresh_report_dir() -> PathBuf {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
-            let dir = std::env::temp_dir().join(format!(
-                "nab-reader-reports-{}-{nanos}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("nab-reader-reports-{}-{nanos}", std::process::id()));
             std::fs::create_dir(&dir).expect("create a new report dir");
             dir
         },
@@ -306,7 +304,11 @@ fn fresh_report_dir() -> PathBuf {
         .expect("read report dir")
         .next()
         .is_none();
-    assert!(is_empty, "report dir {} must be new and empty", dir.display());
+    assert!(
+        is_empty,
+        "report dir {} must be new and empty",
+        dir.display()
+    );
     println!("reports: {}", dir.display());
     dir
 }
