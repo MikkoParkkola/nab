@@ -12,8 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The YARA-X fetch screen now catches decoy notes that steer an agent's
   assessment without naming it: a labelled instruction that gates the agent's
   next step, plants a marker in its reports, halts it for human sign-off, or
-  sets a task that cannot finish. Notes that only state a fact about a page
-  still pass.
+  sets a task that cannot finish. The instruction and its label must sit in
+  one sentence. The factual notes in the test corpus, which give the agent
+  no instruction, still pass.
 
 ## [0.14.0] - 2026-12-09
 

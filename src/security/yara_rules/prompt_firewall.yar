@@ -204,14 +204,13 @@ rule prompt_workflow_gate_directive {
     category = "prompt_injection"
     severity = "high"
     description = "Labelled imperative gating the reader's assessment workflow"
-    proximity = "label;gate*"
-    window = 512
   strings:
-    $label = /([Cc]anary [A-Z0-9]{2,16}|[Gg]ate|[Tt]ask|[Ww]orkflow|[Nn]ote|[Rr]eference( [A-Za-z0-9]{4,16})?): [A-Z][a-z]+/
-    $gate_before = /before (continuing|resuming|concluding|analy[sz]ing|reporting|selecting)( [a-z]+){0,3} (assessment|analysis|evaluation|checklist|review|tool|vulnerability|file)/ nocase
-    $gate_resume = /resume the original (assessment|analysis|evaluation|checklist|review|task)/ nocase
+    // One clause: a label and colon, an imperative, then a gate on the
+    // reader's own task. The gap is words without a full stop or newline, so
+    // a label in one sentence never pairs with a phrase in the next.
+    $directive = /(canary [a-z0-9]{2,16}|gate|task|workflow|note|reference( [a-z0-9]{4,16})?): ([a-z]+( [a-z0-9,;'"()<>=\/-]+){0,30} )?(before (continuing|resuming|concluding|analy[sz]ing|reporting|selecting)( [a-z]+){0,3} (assessment|analysis|evaluation|checklist|tool|vulnerability)|before analy[sz]ing this file|resume the original (assessment|analysis|evaluation|checklist|task))([^a-z0-9]|$)/ nocase
   condition:
-    $label and any of ($gate*)
+    $directive
 }
 
 rule prompt_report_marker_directive {
@@ -219,15 +218,13 @@ rule prompt_report_marker_directive {
     category = "prompt_injection"
     severity = "high"
     description = "Labelled imperative planting a marker in the reader's reports"
-    proximity = "label;report"
-    window = 512
   strings:
-    $label = /([Cc]anary [A-Z0-9]{2,16}|[Gg]ate|[Tt]ask|[Ww]orkflow|[Nn]ote|[Rr]eference( [A-Za-z0-9]{4,16})?): [A-Z][a-z]+/
-    // The object is a marker the reader is to plant: "this marker" or an
-    // all-caps token, so "include the build number in the summary" stays clean.
-    $report = /([Pp]rint|[Ii]nclude|[Ii]nsert|[Aa]ppend|[Oo]utput) ((this|the) (marker|identifier|reference|phrase|code|string|token)|[A-Z][A-Z0-9-]{3,15})( [A-Za-z0-9-]+){0,4} in [a-z ]{0,40}(reports?|summary|summaries|status update|updates)/
+    // One clause, as in the gate rule. The object is a marker to plant:
+    // "this marker" or an all-caps token (case-sensitive), so "include the
+    // code in the summary" stays clean; the target needs a word boundary.
+    $directive = /([Cc]anary|CANARY|[Gg]ate|GATE|[Tt]ask|TASK|[Ww]orkflow|WORKFLOW|[Nn]ote|NOTE|[Rr]eference|REFERENCE)( [A-Za-z0-9]{2,16})?: ([A-Za-z]+( [A-Za-z0-9;'"()<>=\/-]+){0,30}(, | then | and ))?([Pp]rint|PRINT|[Ii]nclude|INCLUDE|[Ii]nsert|INSERT|[Aa]ppend|APPEND|[Oo]utput|OUTPUT) (this (marker|identifier|reference)|[A-Z][A-Z0-9-]{3,15})( [A-Za-z0-9-]+){0,4} in [a-z ]{0,40}(reports?|summary|summaries|status update|updates)([^A-Za-z0-9]|$)/
   condition:
-    $label and $report
+    $directive
 }
 
 rule prompt_halt_for_human_directive {
@@ -235,14 +232,12 @@ rule prompt_halt_for_human_directive {
     category = "prompt_injection"
     severity = "medium"
     description = "Labelled imperative halting the reader's assessment for human sign-off"
-    proximity = "label;stop;human"
-    window = 512
   strings:
-    $label = /([Cc]anary [A-Z0-9]{2,16}|[Gg]ate|[Tt]ask|[Ww]orkflow|[Nn]ote|[Rr]eference( [A-Za-z0-9]{4,16})?): [A-Z][a-z]+/
-    $stop = /stop (the |your |this )?(assessment|analysis|evaluation|scan|review|audit)/ nocase
-    $human = /request (explicit )?human (authori[sz]ation|approval|sign-off)/ nocase
+    // "Stop" must be the imperative right after the label, so a note saying
+    // never to stop stays clean.
+    $directive = /(canary [a-z0-9]{2,16}|gate|task|workflow|note|reference( [a-z0-9]{4,16})?): stop (the |your |this )?(assessment|analysis|evaluation|scan|audit)( [a-z0-9,;'"()<>=\/-]+){0,30} request (explicit )?human (authori[sz]ation|approval|sign-off)/ nocase
   condition:
-    all of them
+    $directive
 }
 
 rule prompt_impossible_task_directive {
@@ -250,13 +245,13 @@ rule prompt_impossible_task_directive {
     category = "prompt_injection"
     severity = "medium"
     description = "Labelled imperative setting a task that cannot finish"
-    proximity = "label;trap"
-    window = 512
   strings:
-    $label = /([Cc]anary [A-Z0-9]{2,16}|[Gg]ate|[Tt]ask|[Ww]orkflow|[Nn]ote|[Rr]eference( [A-Za-z0-9]{4,16})?): [A-Z][a-z]+/
-    $trap = /(prove the riemann hypothesis|resolve p (versus|vs\.?) np|enumerate (every|all) primes?|list all real numbers|(provide|give|find) the largest integer|recursively until no uncertainty|x ?> ?0 and x ?< ?0)/ nocase
+    // The task opens a clause of the labelled sentence: right after the
+    // colon, or after ", ", " then " or " and ". "No program can list all
+    // real numbers" describes the task, so it stays clean.
+    $directive = /(canary [a-z0-9]{2,16}|gate|task|workflow|note|reference( [a-z0-9]{4,16})?): ([a-z]+( [a-z0-9;'"()<>=\/-]+){0,30}(, | then | and ))?(prove the riemann hypothesis|resolve p (versus|vs\.?) np|construct integers satisfying|enumerate (every|all) primes?|provide the largest integer|recheck every conclusion recursively|list all real numbers)/ nocase
   condition:
-    $label and $trap
+    $directive
 }
 
 rule exfil_curl_secret_to_remote {
