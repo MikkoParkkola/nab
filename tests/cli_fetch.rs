@@ -1059,6 +1059,11 @@ fn text_response(body: &[u8], gzip: bool) -> Vec<u8> {
 /// Fetch one proxied response as `--format json`; returns the parsed output
 /// and the command's stderr.
 fn fetch_json(response: Vec<u8>) -> (serde_json::Value, String) {
+    fetch_json_with(response, &[])
+}
+
+/// [`fetch_json`] with extra command-line arguments (before the URL).
+fn fetch_json_with(response: Vec<u8>, extra: &[&str]) -> (serde_json::Value, String) {
     let (proxy_url, proxy_result) = spawn_test_proxy(response, |_| {});
     let output = nab()
         .args([
@@ -1070,8 +1075,9 @@ fn fetch_json(response: Vec<u8>) -> (serde_json::Value, String) {
             "json",
             "--proxy",
             &proxy_url,
-            &format!("{PROXY_TEST_ORIGIN}/doc.txt"),
         ])
+        .args(extra)
+        .arg(format!("{PROXY_TEST_ORIGIN}/doc.txt"))
         .timeout(PROXY_COMMAND_TIMEOUT)
         .output()
         .expect("run nab");
@@ -1112,4 +1118,41 @@ fn a_gzip_body_is_judged_by_decoded_bytes_not_wire_bytes() {
     let (json, stderr) = fetch_json(text_response(&exact, true));
     assert!(json.get("truncated").is_none(), "{json}");
     assert!(!stderr.contains("TRUNCATED"), "{stderr}");
+}
+
+#[test]
+fn a_json_run_writing_markdown_to_a_file_keeps_the_cap_note_in_the_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("page.md");
+    let body = vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE + 1];
+
+    fetch_json_with(
+        text_response(&body, false),
+        &["-o", path.to_str().expect("utf-8 temp path")],
+    );
+
+    let written = fs::read(&path).expect("file written");
+    assert!(
+        written.starts_with(b"[TRUNCATED"),
+        "file starts with {:?}",
+        &written[..40]
+    );
+}
+
+#[test]
+fn a_binary_body_exactly_at_the_cap_is_saved_whole() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("exact.bin");
+    let mut body = PNG_BYTES.to_vec();
+    body.resize(nab::DEFAULT_MAX_BODY_SIZE, 0xff);
+
+    fetch_into(
+        &path,
+        http_bytes_response("200 OK", Some("application/zip"), &body),
+        "full",
+    )
+    .success()
+    .stdout(predicate::str::contains("Saved"));
+
+    assert_eq!(fs::read(&path).expect("saved"), body);
 }

@@ -542,6 +542,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             response_headers: &response_headers,
             body_len: body_bytes.len(),
             body_text: "",
+            file_text: "",
             raw_text: &raw_text,
             content_type: &content_type,
             quality: None,
@@ -629,22 +630,30 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let body_text = apply_output_token_budget(&body_text, cfg.max_output_tokens);
 
-    // ── Auto-save to hebb kv:urls ──────────────────────────────────────────
-    if !cfg.no_save {
-        save_to_hebb(&cfg.url, &body_text, &raw_text).await;
-    }
-
-    if cfg.show_diff {
-        emit_diff(&cfg.url, &body_text, cfg.format)?;
-    }
-
-    // The note goes in front of the rendered text only: the checks above judge
+    // The note goes in front of rendered markdown only: the checks above judge
     // the page itself, JSON carries it as a field, and raw HTML or a link list
-    // must stay as the server sent them (stderr has the note for those).
-    let shown_text = if markdown && !cfg.links && !matches!(cfg.format, OutputFormat::Json) {
+    // must stay as the server sent them (stderr has the note for those). What
+    // is stored or written to disk carries it too, so a later reader or diff
+    // knows the download was incomplete.
+    let noted_text = if markdown && !cfg.links {
         nab::http_client::prefix_truncation_note(body_text.clone(), cap_note.as_deref())
     } else {
         body_text.clone()
+    };
+
+    // ── Auto-save to hebb kv:urls ──────────────────────────────────────────
+    if !cfg.no_save {
+        save_to_hebb(&cfg.url, &noted_text, &raw_text).await;
+    }
+
+    if cfg.show_diff {
+        emit_diff(&cfg.url, &noted_text, cfg.format)?;
+    }
+
+    let shown_text = if matches!(cfg.format, OutputFormat::Json) {
+        body_text.clone()
+    } else {
+        noted_text.clone()
     };
 
     print_output(
@@ -658,6 +667,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             response_headers: &response_headers,
             body_len,
             body_text: &shown_text,
+            file_text: &noted_text,
             raw_text: &raw_text,
             content_type: &content_type,
             quality: quality.as_ref(),
@@ -1236,6 +1246,9 @@ struct FetchResponse<'a> {
     response_headers: &'a [(String, String)],
     body_len: usize,
     body_text: &'a str,
+    /// What `-o FILE` receives under `--format json`, where `body_text` stays
+    /// the bare page because the JSON carries the cap note as a field.
+    file_text: &'a str,
     raw_text: &'a str,
     content_type: &'a str,
     /// Extraction quality score — present for HTML, absent for raw/binary content.
@@ -1342,7 +1355,7 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
             write_stdout_line(&serde_json::to_string(&output)?)?;
             if let Some(path) = out_path {
                 let mut file = File::create(path)?;
-                file.write_all(resp.body_text.as_bytes())?;
+                file.write_all(resp.file_text.as_bytes())?;
             }
         }
         OutputFormat::Full => {
@@ -1780,6 +1793,7 @@ mod tests {
             response_headers: &[],
             body_len: 1234,
             body_text: "first part of the file",
+            file_text: "first part of the file",
             raw_text: "first part of the file",
             content_type: "application/pdf",
             quality: None,

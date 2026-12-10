@@ -259,7 +259,9 @@ impl FetchTool {
                 self.headers,
                 &response_headers,
             );
-            write_body_info(&mut output, body_bytes.len(), truncated);
+            let download_note =
+                truncated.then(|| nab::http_client::truncation_note(body_bytes.len()));
+            write_body_info(&mut output, body_bytes.len(), download_note.as_deref());
 
             let conversion = convert_body_async_with_options(
                 &body_bytes,
@@ -277,8 +279,7 @@ impl FetchTool {
                 conversion.quality.as_ref(),
             );
             diagnostics.emptied_sections = conversion.emptied_sections;
-            diagnostics.download_note =
-                truncated.then(|| nab::http_client::truncation_note(body_bytes.len()));
+            diagnostics.download_note = download_note;
 
             if let Some(pages) = conversion.page_count {
                 let _ = writeln!(
@@ -365,7 +366,9 @@ impl FetchTool {
                 self.headers,
                 &response_headers,
             );
-            write_body_info(&mut output, body_bytes.len(), truncated);
+            let download_note =
+                truncated.then(|| nab::http_client::truncation_note(body_bytes.len()));
+            write_body_info(&mut output, body_bytes.len(), download_note.as_deref());
 
             let conversion = convert_body_async_with_options(
                 &body_bytes,
@@ -423,8 +426,7 @@ impl FetchTool {
                 conversion.quality.as_ref(),
             );
             diagnostics.emptied_sections = emptied_sections;
-            diagnostics.download_note =
-                truncated.then(|| nab::http_client::truncation_note(body_bytes.len()));
+            diagnostics.download_note = download_note;
 
             (
                 final_markdown,
@@ -467,7 +469,13 @@ impl FetchTool {
 
         // Unified post-processing pipeline: diff → focus → budget
         let has_diff = if self.diff {
-            let (diff_output, had_diff) = apply_diff(&self.url, &markdown);
+            // The stored baseline carries the cap note, so a later diff knows
+            // this snapshot came from an incomplete download.
+            let snapshot_text = nab::http_client::prefix_truncation_note(
+                markdown.clone(),
+                diagnostics.download_note.as_deref(),
+            );
+            let (diff_output, had_diff) = apply_diff(&self.url, &snapshot_text);
             output.push('\n');
             output.push_str(&diff_output);
             had_diff

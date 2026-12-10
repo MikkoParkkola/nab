@@ -21,9 +21,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch` says the same on stderr in every output format, puts it in front
   of the markdown, and adds a `truncated` field to `--format json`. A body that
   exactly fills the cap is not flagged.
-- When the built-in PDF reader's result looks implausible, `nab` asks the
-  system `pdftotext` and uses its text when it has any. Without `pdftotext`,
-  the warning stays and says it is not installed.
+- When the built-in PDF reader's result looks implausible, only part of the
+  file was scanned or decoded, or nothing was found, `nab` asks the system
+  `pdftotext` and uses its text only when it is longer than the built-in
+  text. The implausibility warning stays until that text is long enough to
+  clear the check that raised it, and the page count stays hidden. Without
+  `pdftotext`, the warning stays and says it is not installed. `pdftotext`
+  runs with a deadline that also covers its output, is killed together with
+  any process it started, and on Linux is limited to 1 GiB of address space.
+- `nab fetch --format json -o FILE` writes the truncation note at the top of
+  the Markdown file when the download was cut, and `--diff` and the saved
+  hebb copy carry it too.
+- The text-cap warning for PDFs now fires only when more text was left over,
+  not when the text exactly filled the cap, and says text beyond that point
+  may be missing. A PDF whose compressed streams hit the 8 MiB decode limit
+  is reported as partly decoded.
 - `nab login` checks the page after the password for an MFA form before
   reporting success, so an MFA challenge at a URL without "login" or "sign"
   in it is no longer reported as a completed login.
@@ -38,6 +50,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer treats fields such as `referral_code` or `postcode` as an MFA
   challenge. Once a 307/308 redirect of the password submission reached
   HTTPS, the OTP is never sent over HTTP.
+
+### Changed
+
+- Library API: `nab::http_client::read_body_capped` now returns
+  `(Bytes, bool)`, the flag being `true` only when bytes past the cap were
+  discarded, and `SafeFetchResponse` has a new `truncated: bool` field.
+  Code that calls `read_body_capped` or builds a `SafeFetchResponse` must
+  be updated.
 
 ### Security
 

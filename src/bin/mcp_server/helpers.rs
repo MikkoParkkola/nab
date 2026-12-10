@@ -266,12 +266,13 @@ pub(crate) fn write_response_summary(
     }
 }
 
-/// Write the body size line to `output`, plus a warning when the download
-/// cap cut the body short.
-pub(crate) fn write_body_info(output: &mut String, body_len: usize, truncated: bool) {
+/// Write the body size line to `output`, plus the download-cap warning when
+/// there is one. The same note goes into the structured result, so a caller
+/// derives it once per response.
+pub(crate) fn write_body_info(output: &mut String, body_len: usize, download_note: Option<&str>) {
     let _ = writeln!(output, "\n📄 Body: {body_len} bytes");
-    if truncated {
-        let _ = writeln!(output, "⚠️ {}", nab::http_client::truncation_note(body_len));
+    if let Some(note) = download_note {
+        let _ = writeln!(output, "⚠️ {note}");
     }
 }
 
@@ -336,11 +337,12 @@ mod tests {
     #[test]
     fn body_info_warns_only_when_the_cap_cut_the_body() {
         let mut whole = String::new();
-        write_body_info(&mut whole, 100, false);
+        write_body_info(&mut whole, 100, None);
         assert!(!whole.contains("TRUNCATED"), "{whole}");
 
+        let note = nab::http_client::truncation_note(100);
         let mut cut = String::new();
-        write_body_info(&mut cut, 100, true);
+        write_body_info(&mut cut, 100, Some(&note));
         assert!(cut.contains("TRUNCATED"), "{cut}");
     }
 

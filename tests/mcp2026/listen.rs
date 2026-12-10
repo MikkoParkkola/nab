@@ -25,13 +25,21 @@ impl DualListener {
     pub fn bind_loopback(body: &str) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|error| format!("premise: listener bind: {error}"))?;
-        Self::from_listener(listener, body)
+        Self::from_listener(listener, body, false)
     }
 
     pub fn bind_ip(ip: IpAddr, body: &str) -> Result<Self, String> {
         let listener = TcpListener::bind(SocketAddr::new(ip, 0))
             .map_err(|error| format!("premise: listener bind: {error}"))?;
-        Self::from_listener(listener, body)
+        Self::from_listener(listener, body, false)
+    }
+
+    /// Like [`Self::bind_ip`], but an HTTP/1.1 reply is gzip-encoded on the wire
+    /// (`Content-Encoding: gzip`); the h2c path stays plain.
+    pub fn bind_gzip_ip(ip: IpAddr, body: &str) -> Result<Self, String> {
+        let listener = TcpListener::bind(SocketAddr::new(ip, 0))
+            .map_err(|error| format!("premise: listener bind: {error}"))?;
+        Self::from_listener(listener, body, true)
     }
 
     pub fn url(&self) -> String {
@@ -45,7 +53,7 @@ impl DualListener {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = body.to_string();
     }
 
-    fn from_listener(listener: TcpListener, body: &str) -> Result<Self, String> {
+    fn from_listener(listener: TcpListener, body: &str, gzip: bool) -> Result<Self, String> {
         listener
             .set_nonblocking(true)
             .map_err(|error| format!("premise: listener: {error}"))?;
@@ -56,7 +64,8 @@ impl DualListener {
         let stop = Arc::new(AtomicBool::new(false));
         let body_thread = Arc::clone(&body);
         let stop_thread = Arc::clone(&stop);
-        let thread = thread::spawn(move || accept_loop(&listener, &body_thread, &stop_thread));
+        let thread =
+            thread::spawn(move || accept_loop(&listener, &body_thread, &stop_thread, gzip));
         Ok(Self {
             addr,
             body,
@@ -76,7 +85,7 @@ impl Drop for DualListener {
     }
 }
 
-fn accept_loop(listener: &TcpListener, body: &Mutex<String>, stop: &AtomicBool) {
+fn accept_loop(listener: &TcpListener, body: &Mutex<String>, stop: &AtomicBool, gzip: bool) {
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((socket, _)) => {
@@ -87,7 +96,7 @@ fn accept_loop(listener: &TcpListener, body: &Mutex<String>, stop: &AtomicBool) 
                 let _ = socket.set_nonblocking(false);
                 let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
                 let _ = socket.set_write_timeout(Some(Duration::from_secs(5)));
-                serve(socket, text.as_bytes());
+                serve(socket, text.as_bytes(), gzip);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
@@ -97,7 +106,7 @@ fn accept_loop(listener: &TcpListener, body: &Mutex<String>, stop: &AtomicBool) 
     }
 }
 
-fn serve(mut socket: TcpStream, body: &[u8]) {
+fn serve(mut socket: TcpStream, body: &[u8], gzip: bool) {
     let mut buf = [0u8; 24];
     let mut filled = 0;
     while filled < PREFACE.len() {
@@ -106,7 +115,7 @@ fn serve(mut socket: TcpStream, body: &[u8]) {
             Ok(count) => {
                 filled += count;
                 if !PREFACE.starts_with(&buf[..filled]) {
-                    serve_h1(&mut socket, body);
+                    serve_h1(&mut socket, body, gzip);
                     return;
                 }
             }
@@ -117,11 +126,20 @@ fn serve(mut socket: TcpStream, body: &[u8]) {
     serve_h2(socket, body);
 }
 
-fn serve_h1(socket: &mut TcpStream, body: &[u8]) {
+fn serve_h1(socket: &mut TcpStream, body: &[u8], gzip: bool) {
     let mut buf = [0u8; 8192];
     let _ = socket.read(&mut buf);
+    let packed;
+    let (body, encoding) = if gzip {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let _ = encoder.write_all(body);
+        packed = encoder.finish().unwrap_or_default();
+        (packed.as_slice(), "Content-Encoding: gzip\r\n")
+    } else {
+        (body, "")
+    };
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\n{encoding}Connection: close\r\n\r\n",
         body.len()
     );
     let _ = socket.write_all(header.as_bytes());

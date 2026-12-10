@@ -3206,6 +3206,7 @@ dependencies = [
  "html2md",
  "http",
  "jsonschema",
+ "libc",
  "objc2",
  "objc2-core-graphics",
  "objc2-foundation",
