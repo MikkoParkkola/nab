@@ -760,7 +760,12 @@ body = "article"
 "#,
     );
     let _ = provider
-        .extract("http://www.reddit.com/thread", &client, Some("session=abc"), None)
+        .extract(
+            "http://www.reddit.com/thread",
+            &client,
+            Some("session=abc"),
+            None,
+        )
         .await;
     assert_eq!(
         *seen.lock().unwrap(),
