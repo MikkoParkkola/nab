@@ -614,7 +614,8 @@ where
 fn chunk_size(line: &[u8]) -> Option<u64> {
     let line = line.strip_suffix(b"\r\n")?;
     let digits = line.split(|&b| b == b';').next()?;
-    let valid = !digits.is_empty() && digits.len() <= 16 && digits.iter().all(u8::is_ascii_hexdigit);
+    let valid =
+        !digits.is_empty() && digits.len() <= 16 && digits.iter().all(u8::is_ascii_hexdigit);
     if !valid {
         return None;
     }
@@ -1366,10 +1367,14 @@ mod tests {
         // A plain close after the bytes would look like a whole body.
         let (head, body) = text.split_once("\r\n\r\n").unwrap_or_default();
         assert!(
-            head.to_ascii_lowercase().contains("\r\ntransfer-encoding: chunked"),
+            head.to_ascii_lowercase()
+                .contains("\r\ntransfer-encoding: chunked"),
             "{text:?}"
         );
-        assert!(body.starts_with(char::is_alphanumeric), "no chunk relayed: {text:?}");
+        assert!(
+            body.starts_with(char::is_alphanumeric),
+            "no chunk relayed: {text:?}"
+        );
         assert!(!body.ends_with("0\r\n\r\n"), "{text:?}");
     }
 
@@ -1379,7 +1384,10 @@ mod tests {
         let answer = get_through(server).await;
         let text = String::from_utf8_lossy(&answer);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
-        assert!(text.ends_with("\r\n\r\n5\r\nwhole\r\n0\r\n\r\n"), "{text:?}");
+        assert!(
+            text.ends_with("\r\n\r\n5\r\nwhole\r\n0\r\n\r\n"),
+            "{text:?}"
+        );
     }
 
     #[tokio::test]
@@ -1388,15 +1396,24 @@ mod tests {
         let answer = get_through(scripted_origin(reply, Ending::Close).await).await;
         let text = String::from_utf8_lossy(&answer);
         assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
-        assert!(find(&answer, b"\r\nx-raw: caf\xe9\r\n").is_some(), "{text:?}");
+        assert!(
+            find(&answer, b"\r\nx-raw: caf\xe9\r\n").is_some(),
+            "{text:?}"
+        );
         assert!(answer.ends_with(b"\r\n\r\nhello"), "{text:?}");
     }
 
     #[tokio::test]
     async fn bodiless_status_with_ambiguous_framing_forwards_nothing() {
-        let reply = "HTTP/1.1 204 No Content\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\n";
+        let reply =
+            "HTTP/1.1 204 No Content\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\n";
         let answer = exchange_with(reply).await;
-        assert_eq!(answer, Vec::<u8>::new(), "{:?}", String::from_utf8_lossy(&answer));
+        assert_eq!(
+            answer,
+            Vec::<u8>::new(),
+            "{:?}",
+            String::from_utf8_lossy(&answer)
+        );
     }
 
     #[tokio::test]
@@ -1410,7 +1427,9 @@ mod tests {
         let received = seen.lock().unwrap().clone();
         assert_eq!(received.len(), 1);
         assert!(
-            received[0].0.contains("\r\nx-note: a\r\ncontent-length: 5\r\n"),
+            received[0]
+                .0
+                .contains("\r\nx-note: a\r\ncontent-length: 5\r\n"),
             "{:?}",
             received[0].0
         );
@@ -1987,8 +2006,16 @@ mod tests {
     async fn page_refusal_matches_tunnel_authorities_however_written() {
         // (CONNECT authority, the page it denies, the same host on another port)
         for (authority, page, elsewhere) in [
-            ("[2001:db8::1]:443", "https://[2001:DB8::1]/x", "https://[2001:db8::1]:9/x"),
-            ("Example.TEST.:443", "https://example.test/x", "https://example.test:9/x"),
+            (
+                "[2001:db8::1]:443",
+                "https://[2001:DB8::1]/x",
+                "https://[2001:db8::1]:9/x",
+            ),
+            (
+                "Example.TEST.:443",
+                "https://example.test/x",
+                "https://example.test:9/x",
+            ),
             ("e.test:8443", "https://e.test:8443/x", "https://e.test/x"),
         ] {
             let (server, _) = origin(OK_HELLO).await;
@@ -1996,9 +2023,15 @@ mod tests {
             let _ = connect(&proxy, authority).await;
             assert_eq!(proxy.denials(), [authority]);
             let pages = [page.to_string()];
-            assert!(proxy.page_refusal(&pages).is_some(), "{authority} vs {page}");
+            assert!(
+                proxy.page_refusal(&pages).is_some(),
+                "{authority} vs {page}"
+            );
             let other = [elsewhere.to_string()];
-            assert!(proxy.page_refusal(&other).is_none(), "{authority} vs {elsewhere}");
+            assert!(
+                proxy.page_refusal(&other).is_none(),
+                "{authority} vs {elsewhere}"
+            );
         }
     }
 
@@ -2009,7 +2042,11 @@ mod tests {
         let dial = fake_dial(calls.clone(), server);
         let proxy = proxy_with(fake_check(calls), dial, 10).await;
         assert!(!proxy.budget_exhausted());
-        let _ = send_raw(&proxy, b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n").await;
+        let _ = send_raw(
+            &proxy,
+            b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        )
+        .await;
         let error = proxy.shutdown().await.map_err(|e| e.to_string());
         assert!(
             error.as_ref().is_err_and(|e| e.contains("byte budget")),

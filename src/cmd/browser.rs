@@ -2394,7 +2394,10 @@ mod tests {
         for (case, top_document) in [
             ("never paused", TopDocument::Missing),
             ("paused for another frame", TopDocument::OtherFrame),
-            ("an earlier document at the same URL", TopDocument::EarlierDocument),
+            (
+                "an earlier document at the same URL",
+                TopDocument::EarlierDocument,
+            ),
         ] {
             let script = Peer {
                 top_document,

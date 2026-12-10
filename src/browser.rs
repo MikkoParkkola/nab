@@ -1317,7 +1317,11 @@ mod tests {
     #[test]
     fn dom_read_accepted_only_for_the_committed_unrejected_document() {
         // The control: the committed document passed and nothing was refused.
-        assert!(hook_after("loader-1", &["loader-1"]).accept_read("loader-1").is_ok());
+        assert!(
+            hook_after("loader-1", &["loader-1"])
+                .accept_read("loader-1")
+                .is_ok()
+        );
         // A settlement Chrome refused while the DOM was being read.
         let hook = hook_after("loader-1", &["loader-1"]);
         *hook.rejected.lock().unwrap() = Some("No resource with given id".to_string());
