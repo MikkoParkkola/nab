@@ -129,6 +129,54 @@ fn c4_stdio(url: &str, allow: Option<&str>) -> Check {
     schema_stdio(&mut child, &result, "fetch", Structured::Required)
 }
 
+/// Serves `len` bytes through the real `fetch` tool over stdio and reports
+/// the `download_note` the structured result carries, if any.
+fn download_note_for(len: usize) -> Result<Option<String>, String> {
+    let (listener, allow) = {
+        let ip = routed_ip()?;
+        let allow = host_allowance(ip)?;
+        (DualListener::bind_ip(ip, &"a".repeat(len))?, allow)
+    };
+    let message = tool(
+        "fetch",
+        json!({"url": listener.url(), "body": true}),
+        Field::Value(wire::V2026),
+        Caps::Empty,
+    );
+    let mut child = StdioChild::start_allow(allow.as_deref());
+    let exchange = child.exchange(&message, wire::LISTENER, Answer::Record);
+    let result = check::stdio_tool(&exchange)?.clone();
+    if check::is_error(&result) {
+        return Err("isError is true".into());
+    }
+    Ok(result["structuredContent"]["download_note"]
+        .as_str()
+        .map(str::to_owned))
+}
+
+#[test]
+fn fetch_over_the_cap_carries_a_download_note() {
+    check::ok(download_note_case(nab::DEFAULT_MAX_BODY_SIZE + 1, true));
+}
+
+#[test]
+fn fetch_exactly_at_the_cap_carries_no_download_note() {
+    check::ok(download_note_case(nab::DEFAULT_MAX_BODY_SIZE, false));
+}
+
+fn download_note_case(len: usize, expect_note: bool) -> Check {
+    if !enabled() {
+        return idle();
+    }
+    match (download_note_for(len)?, expect_note) {
+        (Some(note), true) if note.contains("TRUNCATED") => Ok(()),
+        (None, false) => Ok(()),
+        (found, _) => Err(format!(
+            "len {len}: expected note={expect_note}, found {found:?}"
+        )),
+    }
+}
+
 fn c4_body(result: &Value) -> Check {
     if check::is_error(result) {
         return Err("isError is true".into());

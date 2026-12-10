@@ -183,6 +183,17 @@ impl ContentRouter {
             .trim()
             .to_lowercase();
 
+        // A PDF is a PDF whatever the server called it (octet-stream and even
+        // text/html are common), so the magic bytes decide before the header.
+        if pdf_light::is_pdf(bytes)
+            && let Some(handler) = self
+                .handlers
+                .iter()
+                .find(|h| h.supported_types().contains(&"application/pdf"))
+        {
+            return handler.to_markdown(bytes, "application/pdf");
+        }
+
         // Route HTML through the URL-aware path
         if mime == "text/html" || mime == "application/xhtml+xml" {
             return html::HtmlHandler.to_markdown_with_url_and_options(
@@ -191,16 +202,6 @@ impl ContentRouter {
                 url,
                 self.html_options,
             );
-        }
-
-        // A PDF is a PDF whatever the server called it (octet-stream is common).
-        if bytes.starts_with(b"%PDF-")
-            && let Some(handler) = self
-                .handlers
-                .iter()
-                .find(|h| h.supported_types().contains(&"application/pdf"))
-        {
-            return handler.to_markdown(bytes, "application/pdf");
         }
 
         for handler in &self.handlers {
@@ -234,11 +235,54 @@ impl Default for ContentRouter {
 mod tests {
     use super::*;
 
+    /// A small valid PDF (real xref offsets) whose one page says `text`.
+    fn minimal_pdf(text: &str) -> Vec<u8> {
+        use std::fmt::Write as _;
+
+        let content = format!("BT /F1 12 Tf 10 100 Td ({text}) Tj ET");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            let _ = write!(pdf, "{} 0 obj\n{object}\nendobj\n", index + 1);
+        }
+        let xref_at = pdf.len();
+        let _ = write!(pdf, "xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for offset in offsets {
+            let _ = writeln!(pdf, "{offset:010} 00000 n ");
+        }
+        let _ = write!(
+            pdf,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n",
+            objects.len() + 1
+        );
+        pdf.into_bytes()
+    }
+
     #[test]
-    fn router_detects_pdf_by_magic_bytes_when_served_as_octet_stream() {
-        let pdf = b"%PDF-1.4\n/Type /Page\nBT\n(Magic byte text) Tj\nET\n%%EOF";
-        for ct in ["application/octet-stream", "text/plain", ""] {
-            let md = ContentRouter::new().convert(pdf, ct).unwrap().markdown;
+    fn router_detects_pdf_by_magic_bytes_whatever_the_content_type_says() {
+        let pdf = minimal_pdf("Magic byte text");
+        let served_as = [
+            "application/octet-stream",
+            "text/plain",
+            "",
+            "text/html",
+            "application/xhtml+xml; charset=utf-8",
+        ];
+        for ct in served_as {
+            let md = ContentRouter::new().convert(&pdf, ct).unwrap().markdown;
             assert!(md.contains("Magic byte text"), "{ct}: {md}");
             assert!(
                 !md.contains("%PDF-"),

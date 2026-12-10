@@ -504,7 +504,7 @@ impl AcceleratedClient {
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
                 .collect();
 
-            let body = read_body_capped(response, config.max_body_size).await?;
+            let (body, truncated) = read_body_capped(response, config.max_body_size).await?;
 
             return Ok(SafeFetchResponse {
                 status,
@@ -513,6 +513,7 @@ impl AcceleratedClient {
                 content_type,
                 headers,
                 body,
+                truncated,
                 redirect_count,
             });
         }
@@ -651,6 +652,9 @@ pub struct SafeFetchResponse {
     pub headers: Vec<(String, String)>,
     /// Response body (capped at `max_body_size`).
     pub body: Bytes,
+    /// `true` when bytes beyond `max_body_size` were read and discarded, so
+    /// `body` is incomplete. A body that ends exactly at the cap is `false`.
+    pub truncated: bool,
     /// Number of redirects followed.
     pub redirect_count: u32,
 }
@@ -673,40 +677,31 @@ impl SafeFetchResponse {
     }
 }
 
-/// Warning for a body that stopped at the download cap, or `None` when the
-/// whole body arrived. `content_length` is the server's claim, when given.
+/// Warning text for a body that stopped at the download cap after `received`
+/// bytes; callers show it only when the reader reported a truncation.
 #[must_use]
-pub fn body_cap_note(received: usize, content_length: Option<u64>, cap: usize) -> Option<String> {
-    let cut = received >= cap && content_length.is_none_or(|n| n > received as u64);
-    cut.then(|| {
-        let total = content_length.map_or("unknown".to_string(), |n| n.to_string());
-        format!(
-            "TRUNCATED: received {received} bytes of {total} (download cap {cap} bytes); \
-             the content below is incomplete"
-        )
-    })
+pub fn truncation_note(received: usize) -> String {
+    format!(
+        "TRUNCATED: the download stopped at the {received}-byte cap; \
+         the content below is incomplete"
+    )
 }
 
-/// [`body_cap_note`] for a response's header list; finds `content-length`
-/// case-insensitively and treats an unparsable value as absent.
+/// Puts a truncation warning, when there is one, ahead of the text a reader
+/// will see; without a note the text passes through untouched.
 #[must_use]
-pub fn body_cap_note_for(
-    headers: &[(String, String)],
-    received: usize,
-    cap: usize,
-) -> Option<String> {
-    let declared = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse::<u64>().ok());
-    body_cap_note(received, declared, cap)
+pub fn prefix_truncation_note(text: String, note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("[{note}]\n\n{text}"),
+        None => text,
+    }
 }
 
 impl SafeFetchResponse {
-    /// Warning when the body stopped at `cap` bytes with more still to come.
+    /// Warning for a body cut at the download cap, or `None` when it is whole.
     #[must_use]
-    pub fn cap_note(&self, cap: usize) -> Option<String> {
-        body_cap_note_for(&self.headers, self.body.len(), cap)
+    pub fn cap_note(&self) -> Option<String> {
+        self.truncated.then(|| truncation_note(self.body.len()))
     }
 }
 
@@ -714,8 +709,11 @@ impl SafeFetchResponse {
 ///
 /// Reads the body in chunks via streaming to avoid allocating the entire
 /// response in memory before checking the size. If the body exceeds
-/// `max_size`, it is truncated and a warning is logged.
-pub async fn read_body_capped(response: Response, max_size: usize) -> Result<Bytes> {
+/// `max_size`, it is truncated and a warning is logged. The flag is `true`
+/// only when data beyond `max_size` actually arrived, so a body that ends
+/// exactly at the cap is whole, and the answer does not depend on
+/// `Content-Length` (encoded bytes) while the bytes read are decoded.
+pub async fn read_body_capped(response: Response, max_size: usize) -> Result<(Bytes, bool)> {
     // Use content-length hint for early rejection if available
     // Truncation acceptable: content_length is used only as a size hint for logging
     #[allow(clippy::cast_possible_truncation)]
@@ -730,18 +728,19 @@ pub async fn read_body_capped(response: Response, max_size: usize) -> Result<Byt
 
     // Read body in chunks to avoid OOM on huge responses
     let mut body = Vec::with_capacity(max_size.min(1024 * 1024)); // Pre-alloc max 1MB
+    let mut truncated = false;
     let mut stream = response;
     while let Some(chunk) = stream.chunk().await? {
-        let remaining = max_size.saturating_sub(body.len());
-        if remaining == 0 {
+        let take = chunk.len().min(max_size - body.len());
+        body.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
             warn!(max_size, "Response body truncated at size cap");
+            truncated = true;
             break;
         }
-        let take = chunk.len().min(remaining);
-        body.extend_from_slice(&chunk[..take]);
     }
 
-    Ok(Bytes::from(body))
+    Ok((Bytes::from(body), truncated))
 }
 
 impl Default for AcceleratedClient {
@@ -755,59 +754,109 @@ mod tests {
     use super::*;
 
     #[test]
-    fn body_cap_note_fires_only_for_a_cut_body() {
-        assert!(body_cap_note(10, Some(10), 10).is_none());
-        assert!(body_cap_note(5, None, 10).is_none());
-        let note = body_cap_note(10, Some(25), 10).unwrap();
-        assert!(
-            note.contains("TRUNCATED") && note.contains("10 bytes of 25"),
-            "{note}"
+    fn prefix_truncation_note_brackets_the_note_or_leaves_text_alone() {
+        assert_eq!(
+            prefix_truncation_note("body".to_string(), Some("cut")),
+            "[cut]\n\nbody"
         );
-        assert!(body_cap_note(10, None, 10).unwrap().contains("of unknown"));
+        assert_eq!(prefix_truncation_note("body".to_string(), None), "body");
     }
 
     #[test]
-    fn cap_note_reads_content_length_from_the_response_headers() {
-        let headers = |len: &str| vec![("Content-Length".to_string(), len.to_string())];
-        // Exactly the cap, and the server said so: nothing was cut.
-        assert!(body_cap_note_for(&headers("10"), 10, 10).is_none());
-        // Cap reached while the server announced more: cut.
-        let note = body_cap_note_for(&headers("25"), 10, 10).unwrap();
-        assert!(note.contains("10 bytes of 25"), "{note}");
-        // No header: a body at the cap is reported as possibly cut.
-        assert!(body_cap_note_for(&[], 10, 10).is_some());
-    }
-
-    #[test]
-    fn cap_note_edge_cases() {
-        let h = |name: &str, len: &str| vec![(name.to_string(), len.to_string())];
-        // content-length == cap == received: not flagged, any header case.
-        assert!(body_cap_note_for(&h("content-length", "10"), 10, 10).is_none());
-        // Absent header, received == cap: flagged.
-        assert!(
-            body_cap_note_for(&[], 10, 10)
-                .unwrap()
-                .contains("of unknown")
-        );
-        // Declared more than received: flagged.
-        assert!(body_cap_note_for(&h("CONTENT-LENGTH", "11"), 10, 10).is_some());
-        // Below the cap: never flagged.
-        assert!(body_cap_note_for(&[], 5, 10).is_none());
-    }
-
-    #[test]
-    fn safe_response_cap_note_delegates() {
-        let response = SafeFetchResponse {
+    fn cap_note_follows_the_truncated_flag_not_the_length() {
+        let response = |truncated: bool| SafeFetchResponse {
             status: StatusCode::OK,
             version: reqwest::Version::HTTP_11,
             url: "http://example.test/".parse().unwrap(),
             content_type: "application/pdf".to_string(),
-            headers: vec![("Content-Length".to_string(), "25".to_string())],
+            headers: vec![],
             body: Bytes::from_static(b"0123456789"),
+            truncated,
             redirect_count: 0,
         };
-        assert!(response.cap_note(10).unwrap().contains("10 bytes of 25"));
-        assert!(response.cap_note(20).is_none());
+        let note = response(true).cap_note().unwrap();
+        assert!(
+            note.contains("TRUNCATED") && note.contains("10-byte cap"),
+            "{note}"
+        );
+        assert!(response(false).cap_note().is_none());
+    }
+
+    /// Serves `body` (already encoded, with `extra` headers) and fetches it
+    /// through `request_safe` with the given body cap.
+    async fn fetch_capped(body: Vec<u8>, extra: &[(&str, &str)], cap: usize) -> SafeFetchResponse {
+        let mut headers = vec![("Content-Type".to_string(), "text/plain".to_string())];
+        headers.extend(
+            extra
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
+        );
+        let (base_url, server) = spawn_test_server(1, move |_| TestResponse {
+            status_line: "HTTP/1.1 200 OK",
+            headers: headers.clone(),
+            body: body.clone(),
+        })
+        .await;
+        let options = SafeRequestOptions {
+            config: SafeFetchConfig {
+                max_body_size: cap,
+                ..SafeFetchConfig::default()
+            },
+            ..SafeRequestOptions::default()
+        };
+        let response = AcceleratedClient::new_http1_only()
+            .unwrap()
+            .request_safe_with_validators(
+                &format!("{base_url}/body"),
+                options,
+                loopback_url_allowed_for_tests,
+                loopback_redirect_allowed_for_tests,
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        response
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_body_that_ends_exactly_at_the_cap_is_not_truncated() {
+        let response = fetch_capped(b"0123456789".to_vec(), &[], 10).await;
+        assert_eq!(response.body.len(), 10);
+        assert!(!response.truncated);
+        assert!(response.cap_note().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_cut_and_flagged() {
+        let response = fetch_capped(b"0123456789ABCDEF".to_vec(), &[], 10).await;
+        assert_eq!(&response.body[..], b"0123456789");
+        assert!(response.truncated);
+        assert!(response.cap_note().unwrap().contains("TRUNCATED"));
+    }
+
+    #[tokio::test]
+    async fn a_compressed_body_is_judged_by_its_decoded_size() {
+        let text = vec![b'a'; 4096];
+        let wire = gzip(&text);
+        assert!(wire.len() < 200, "test needs a small encoded body");
+
+        // Decoded size exceeds the cap although Content-Length (encoded) is
+        // far below it: still truncated.
+        let cut = fetch_capped(wire.clone(), &[("Content-Encoding", "gzip")], 200).await;
+        assert_eq!(cut.body.len(), 200);
+        assert!(cut.truncated);
+
+        // Decoded size equals the cap: whole body, not truncated.
+        let exact = fetch_capped(wire, &[("Content-Encoding", "gzip")], 4096).await;
+        assert_eq!(exact.body.len(), 4096);
+        assert!(!exact.truncated);
     }
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::{Arc, Mutex};
@@ -1065,6 +1114,7 @@ mod tests {
             content_type: "text/html".to_string(),
             headers: vec![],
             body: Bytes::from("Hello world"),
+            truncated: false,
             redirect_count: 0,
         };
         assert_eq!(resp.text_lossy(), "Hello world");
@@ -1079,6 +1129,7 @@ mod tests {
             content_type: "text/html".to_string(),
             headers: vec![],
             body: Bytes::from_static(&[0xff, 0xfe, b'H', b'i']),
+            truncated: false,
             redirect_count: 0,
         };
         let text = resp.text_lossy();
@@ -1094,6 +1145,7 @@ mod tests {
             content_type: "text/markdown".to_string(),
             headers: vec![],
             body: Bytes::from("# Hello"),
+            truncated: false,
             redirect_count: 0,
         };
         assert!(resp.is_markdown());
@@ -1108,6 +1160,7 @@ mod tests {
             content_type: "text/markdown; charset=utf-8".to_string(),
             headers: vec![],
             body: Bytes::from("# Hello"),
+            truncated: false,
             redirect_count: 0,
         };
         assert!(resp.is_markdown());
@@ -1122,6 +1175,7 @@ mod tests {
             content_type: "text/html".to_string(),
             headers: vec![],
             body: Bytes::from("<h1>Hello</h1>"),
+            truncated: false,
             redirect_count: 0,
         };
         assert!(!resp.is_markdown());

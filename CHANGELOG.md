@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose text was cut at the output cap or whose file was only partly scanned
   says so, instead of returning the partial text silently.
 - The MCP `fetch` tool now warns when the download stopped at the 10 MiB cap
-  with more still to come. A body of exactly 10 MiB, where the server's
-  content-length agrees, is not flagged.
+  with more still to come, and its structured result carries the warning text
+  as `download_note`. A body of exactly 10 MiB is not flagged.
 - `nab fetch` says the same on stderr in every output format, puts it in front
   of the markdown, and adds a `truncated` field to `--format json`. A body that
   exactly fills the cap, with a matching content-length, is not flagged.

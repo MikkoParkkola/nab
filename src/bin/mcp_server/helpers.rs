@@ -57,9 +57,27 @@ pub(crate) fn validate_tool_url(url: &str) -> Result<Url, CallToolError> {
 pub(crate) async fn read_response_capped(
     response: reqwest::Response,
 ) -> Result<bytes::Bytes, CallToolError> {
+    Ok(read_response_flagged(response).await?.0)
+}
+
+/// Like `read_response_capped`, and also says whether the cap cut the body.
+async fn read_response_flagged(
+    response: reqwest::Response,
+) -> Result<(bytes::Bytes, bool), CallToolError> {
     nab::http_client::read_body_capped(response, nab::DEFAULT_MAX_BODY_SIZE)
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))
+}
+
+/// One fetched response, as the fetch tools consume it.
+pub(crate) struct FetchedPage {
+    pub status: reqwest::StatusCode,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: bytes::Bytes,
+    pub elapsed: std::time::Duration,
+    /// The download cap discarded part of the body.
+    pub truncated: bool,
 }
 
 /// Fetch via `request_safe` (no cookies) and return the response components.
@@ -73,16 +91,7 @@ pub(crate) async fn fetch_safe_response(
     config: &SafeFetchConfig,
     ssrf_policy: &nab::SsrfPolicy,
     start: Instant,
-) -> Result<
-    (
-        reqwest::StatusCode,
-        String,
-        Vec<(String, String)>,
-        bytes::Bytes,
-        std::time::Duration,
-    ),
-    CallToolError,
-> {
+) -> Result<FetchedPage, CallToolError> {
     let safe_resp = client
         .request_safe(
             url,
@@ -95,13 +104,14 @@ pub(crate) async fn fetch_safe_response(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
-    Ok((
-        safe_resp.status,
-        safe_resp.content_type.clone(),
-        safe_resp.headers.clone(),
-        safe_resp.body,
+    Ok(FetchedPage {
+        status: safe_resp.status,
+        content_type: safe_resp.content_type,
+        headers: safe_resp.headers,
+        body: safe_resp.body,
         elapsed,
-    ))
+        truncated: safe_resp.truncated,
+    })
 }
 
 /// Fetch with a cookie header and return the response components.
@@ -114,16 +124,7 @@ pub(crate) async fn fetch_with_cookies(
     profile: &nab::fingerprint::BrowserProfile,
     ssrf_policy: &nab::SsrfPolicy,
     start: Instant,
-) -> Result<
-    (
-        reqwest::StatusCode,
-        String,
-        Vec<(String, String)>,
-        bytes::Bytes,
-        std::time::Duration,
-    ),
-    CallToolError,
-> {
+) -> Result<FetchedPage, CallToolError> {
     let mut headers = profile.to_headers();
     if !cookie_header.is_empty() {
         let cookie_value = HeaderValue::from_str(cookie_header)
@@ -144,13 +145,14 @@ pub(crate) async fn fetch_with_cookies(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
-    Ok((
-        safe_resp.status,
-        safe_resp.content_type,
-        safe_resp.headers,
-        safe_resp.body,
+    Ok(FetchedPage {
+        status: safe_resp.status,
+        content_type: safe_resp.content_type,
+        headers: safe_resp.headers,
+        body: safe_resp.body,
         elapsed,
-    ))
+        truncated: safe_resp.truncated,
+    })
 }
 
 /// Fetch a URL using a session-owned `reqwest::Client` whose cookie jar
@@ -162,16 +164,7 @@ pub(crate) async fn fetch_with_session_response(
     session_client: &reqwest::Client,
     url: &str,
     start: Instant,
-) -> Result<
-    (
-        reqwest::StatusCode,
-        String,
-        Vec<(String, String)>,
-        bytes::Bytes,
-        std::time::Duration,
-    ),
-    CallToolError,
-> {
+) -> Result<FetchedPage, CallToolError> {
     validate_tool_url(url)?;
     let response = session_client
         .get(url)
@@ -191,8 +184,15 @@ pub(crate) async fn fetch_with_session_response(
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
         .collect();
-    let bytes = read_response_capped(response).await?;
-    Ok((status, ct, hdrs, bytes, elapsed))
+    let (bytes, truncated) = read_response_flagged(response).await?;
+    Ok(FetchedPage {
+        status,
+        content_type: ct,
+        headers: hdrs,
+        body: bytes,
+        elapsed,
+        truncated,
+    })
 }
 
 /// Convert body bytes to markdown asynchronously via `spawn_blocking`.
@@ -267,17 +267,11 @@ pub(crate) fn write_response_summary(
 }
 
 /// Write the body size line to `output`, plus a warning when the download
-/// stopped at the body cap.
-pub(crate) fn write_body_info(
-    output: &mut String,
-    body_len: usize,
-    response_headers: &[(String, String)],
-) {
+/// cap cut the body short.
+pub(crate) fn write_body_info(output: &mut String, body_len: usize, truncated: bool) {
     let _ = writeln!(output, "\n📄 Body: {body_len} bytes");
-    if let Some(note) =
-        nab::http_client::body_cap_note_for(response_headers, body_len, nab::DEFAULT_MAX_BODY_SIZE)
-    {
-        let _ = writeln!(output, "⚠️ {note}");
+    if truncated {
+        let _ = writeln!(output, "⚠️ {}", nab::http_client::truncation_note(body_len));
     }
 }
 
@@ -341,15 +335,12 @@ mod tests {
 
     #[test]
     fn body_info_warns_only_when_the_cap_cut_the_body() {
-        let cap = nab::DEFAULT_MAX_BODY_SIZE;
-        let length = |n: usize| vec![("content-length".to_string(), n.to_string())];
-
-        let mut exact = String::new();
-        write_body_info(&mut exact, cap, &length(cap));
-        assert!(!exact.contains("TRUNCATED"), "{exact}");
+        let mut whole = String::new();
+        write_body_info(&mut whole, 100, false);
+        assert!(!whole.contains("TRUNCATED"), "{whole}");
 
         let mut cut = String::new();
-        write_body_info(&mut cut, cap, &length(cap + 1));
+        write_body_info(&mut cut, 100, true);
         assert!(cut.contains("TRUNCATED"), "{cut}");
     }
 
