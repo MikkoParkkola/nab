@@ -612,4 +612,4 @@ fn native_chain_check(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

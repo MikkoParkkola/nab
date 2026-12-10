@@ -612,6 +612,64 @@ async fn get_via(verifier: EnforcedVerifier, port: u16) -> Result<String, String
     response.text().await.map_err(|e| e.to_string())
 }
 
+/// An HTTPS login server on 127.0.0.1 for the test leaf. It reads the first
+/// request up to the password in its body, answers it with `reply`, and the
+/// handle returns what it read. The factory builds a reqwest builder (through
+/// nab's enforced verifier) that trusts the test CA and maps `localhost` to
+/// the server, so a login client can reach it.
+pub(crate) async fn https_login_server(
+    reply: String,
+) -> (
+    u16,
+    impl Fn() -> reqwest::ClientBuilder,
+    tokio::task::JoinHandle<String>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let pki = test_pki();
+    let mut config = rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![pki.leaf.clone(), pki.ca.clone()], pki.key.clone_key())
+        .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        let Ok((tcp, _)) = listener.accept().await else {
+            return String::new();
+        };
+        let Ok(mut tls) = acceptor.accept(tcp).await else {
+            return String::new();
+        };
+        let mut buf = [0_u8; 2048];
+        while !String::from_utf8_lossy(&seen).contains("hunter2") {
+            match tls.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+        let _ = tls.write_all(reply.as_bytes()).await;
+        let _ = tls.shutdown().await;
+        String::from_utf8_lossy(&seen).into_owned()
+    });
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let ca = pki.ca;
+    let builder = move || {
+        let verifier = EnforcedVerifier::new(
+            store(std::slice::from_ref(&ca)),
+            os_trusting(&ca),
+            NativeChainCheck::Enabled,
+        )
+        .unwrap();
+        builder_with(Arc::new(verifier), Alpn::Http1).resolve("localhost", addr)
+    };
+    (port, builder, handle)
+}
+
 fn os_trusting(ca: &CertificateDer<'static>) -> Arc<dyn ServerCertVerifier> {
     Arc::new(
         rustls_platform_verifier::Verifier::new_with_extra_roots([ca.clone()], provider()).unwrap(),

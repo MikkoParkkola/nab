@@ -1865,6 +1865,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn s2a2_an_https_password_post_is_never_followed_to_plain_http() {
+        let (plain_port, plain_server) = serve(vec![("/verify", page("<p>plain</p>"))]).await;
+        let to = format!("http://localhost:{plain_port}/verify");
+        let (port, builder, https_server) =
+            crate::tls::tests::https_login_server(redirect("303 See Other", &to)).await;
+        let client = AcceleratedClient::from_client(builder().build().unwrap()).unwrap();
+        let login = format!("https://localhost:{port}/login");
+        let mut target = target_at(&login);
+
+        let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+
+        // Control: the TLS handshake worked and the password POST arrived.
+        let https_seen = https_server.await.unwrap();
+        assert!(https_seen.starts_with("POST /login"), "{https_seen}");
+        assert!(https_seen.contains("hunter2"), "{https_seen}");
+        let (plain_seen, _) = plain_server.await.unwrap();
+        assert!(
+            plain_seen.is_empty(),
+            "the hop reached plain HTTP: {plain_seen:?}"
+        );
+        let error = result.expect_err("an HTTPS to HTTP hop must be refused");
+        let message = error.to_string();
+        assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
     #[test]
     fn test_has_inline_scripts() {
         // HTML with inline script
