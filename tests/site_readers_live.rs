@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! Live check of every site reader that works without a login (ignored by
 //! default; the weekly `site-readers-weekly` workflow runs it).
 //!

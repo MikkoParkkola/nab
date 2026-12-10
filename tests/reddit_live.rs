@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! Live probe of the anonymous Reddit path (ignored by default).
 //!
 //! Reddit is moving to logged-in access only. This test reads one thread

@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! A rule with `request.client = "standard"` honours a proxy set only in the
 //! environment (`HTTP_PROXY`), on its main request and its fallback, the
 //! same as nab's default client.
