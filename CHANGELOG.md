@@ -49,6 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their site readers again (the account index is kept on export requests).
   Reddit hosts all read the same `www.reddit.com`
   JSON URL, with `old.reddit.com` as the fallback.
+- The old-Reddit HTML fallback now reads the post's own title, author, score
+  and body; before, a link post or an empty body could show a comment's text.
+  The Instagram HTML fallback now fetches the post URL as given instead of a
+  percent-encoded copy of it.
 
 ## [0.14.0] - 2026-12-09
 

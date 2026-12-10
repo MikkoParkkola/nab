@@ -96,8 +96,10 @@ rewrite_to   = "https://old.reddit.com$1"
 type         = "html"
 
 [fallback.css]
-title     = ".title a.title"
-author    = ".tagline .author"
-score     = ".score .number"
-selftext  = ".usertext-body .md"
+# Every selector is scoped to the post (`.thing.link`): the extractor takes
+# the first match, and comments reuse the same class names.
+title     = ".thing.link .title a.title"
+author    = ".thing.link .tagline .author"
+score     = ".thing.link .score .number"
+selftext  = ".thing.link .usertext-body .md"
 subreddit = ".redditname a"

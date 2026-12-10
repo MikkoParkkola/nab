@@ -39,8 +39,8 @@ media_urls_field = "thumbnail_url"
 # Used when the oEmbed API returns a non-JSON error (HTTP 4xx/5xx or
 # HTML response), which Meta increasingly does.
 [[fallback]]
-rewrite_from = ".*"
-rewrite_to   = "{url}"
+rewrite_from = "^(.*)$"
+rewrite_to   = "$1"
 type         = "html"
 
 [fallback.css]
