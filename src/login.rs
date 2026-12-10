@@ -1750,7 +1750,11 @@ mod tests {
     /// The clients built from reqwest clients the caller supplied: nab cannot
     /// tell what their redirect policy, proxy or cookie jar do.
     fn caller_built_clients() -> Vec<(&'static str, AcceleratedClient)> {
-        let plain = || reqwest::Client::new();
+        let plain = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+                .build()
+                .unwrap()
+        };
         vec![
             (
                 "from_client",
