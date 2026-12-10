@@ -94,21 +94,11 @@ impl LoginFlow {
         self.client.ensure_can_submit_credentials()?;
 
         info!("Starting login flow for {}", url);
-        let cookie = self.manual_cookie(url);
+        self.join_supplied_cookies(url);
 
         // Step 1: Fetch the login page
         debug!("Fetching login page...");
-        let response = if let Some(cookie) = cookie {
-            // Fetch with cookies using raw client
-            self.client
-                .inner()
-                .get(url)
-                .header("Cookie", cookie)
-                .send()
-                .await?
-        } else {
-            self.client.fetch(url).await?
-        };
+        let response = self.client.fetch(url).await?;
         // Once any step of the flow is HTTPS, secrets never go over HTTP.
         let page_url = response.url().to_string();
         let transport = SecretTransport::of(url).after(&page_url);
@@ -155,7 +145,7 @@ impl LoginFlow {
                                     // Try cookie-based auth as fallback
                                     if self.cookie_header.is_some() {
                                         info!("Attempting cookie-based authentication instead...");
-                                        return self.cookie_auth_fallback(url, cookie).await;
+                                        return self.cookie_auth_fallback(url).await;
                                     }
 
                                     #[cfg(feature = "browser")]
@@ -177,7 +167,7 @@ impl LoginFlow {
                                 // Try cookie-based auth as fallback
                                 if self.cookie_header.is_some() {
                                     info!("Attempting cookie-based authentication instead...");
-                                    return self.cookie_auth_fallback(url, cookie).await;
+                                    return self.cookie_auth_fallback(url).await;
                                 }
 
                                 #[cfg(feature = "browser")]
@@ -200,7 +190,7 @@ impl LoginFlow {
                         // Try cookie-based auth as fallback
                         if self.cookie_header.is_some() {
                             info!("Attempting cookie-based authentication instead...");
-                            return self.cookie_auth_fallback(url, cookie).await;
+                            return self.cookie_auth_fallback(url).await;
                         }
 
                         anyhow::bail!(
@@ -219,7 +209,7 @@ impl LoginFlow {
                 // Try cookie-based auth as fallback
                 if self.cookie_header.is_some() {
                     info!("Attempting cookie-based authentication instead...");
-                    return self.cookie_auth_fallback(url, cookie).await;
+                    return self.cookie_auth_fallback(url).await;
                 }
 
                 if is_spa {
@@ -245,7 +235,7 @@ impl LoginFlow {
             warn!("{} detected on login form", captcha_type);
             if self.cookie_header.is_some() {
                 info!("Falling back to browser cookie authentication...");
-                return self.cookie_auth_fallback(url, cookie).await;
+                return self.cookie_auth_fallback(url).await;
             }
             #[cfg(feature = "browser")]
             warn!("💡 CAPTCHA detected. Try browser-based login: nab login <url> --browser");
@@ -278,7 +268,7 @@ impl LoginFlow {
         // Origin of the page that served the form, for CSRF protection
         let origin = extract_origin(&page_url)?;
         let headers = [("Referer", page_url.as_str()), ("Origin", origin.as_str())];
-        let response = post_secret(&self.client, cookie, &mut target, &headers, &form_data).await?;
+        let response = post_secret(&self.client, &mut target, &headers, &form_data).await?;
         // Every scheme the password POST and its redirects used.
         let transport = target.transport;
 
@@ -292,7 +282,7 @@ impl LoginFlow {
         if Self::detect_mfa_required(&body) {
             info!("MFA required, attempting to get OTP...");
             (final_url, body) = self
-                .handle_mfa(url, &final_url, &body, &login, transport, cookie)
+                .handle_mfa(url, &final_url, &body, &login, transport)
                 .await?;
         }
 
@@ -374,20 +364,21 @@ impl LoginFlow {
         Form::parse_all(html).is_ok_and(|forms| forms.iter().any(|f| otp_field(f).is_some()))
     }
 
-    /// The supplied cookies as a fixed `Cookie` header, only when the client's
-    /// jar cannot take them (a client passed in from outside). Otherwise they
-    /// join the jar for `url`'s site, so cookies the site sets during the
-    /// login (a CSRF cookie) are sent with them; a fixed header would hide
-    /// those, as the HTTP client adds jar cookies only when none is set.
-    fn manual_cookie(&self, url: &str) -> Option<&str> {
-        let cookies = self.cookie_header.as_deref()?;
-        let joined = url::Url::parse(url).is_ok_and(|u| self.client.add_cookies(cookies, &u));
-        (!joined).then_some(cookies)
+    /// Put the supplied cookies in the client's cookie store for `url`'s
+    /// site, so cookies the site sets during the login (a CSRF cookie) are
+    /// sent along with them. A client that can reach no store was already
+    /// refused by [`AcceleratedClient::ensure_can_submit_credentials`].
+    fn join_supplied_cookies(&self, url: &str) {
+        let Some(cookies) = self.cookie_header.as_deref() else {
+            return;
+        };
+        if let Ok(parsed) = url::Url::parse(url) {
+            self.client.add_cookies(cookies, &parsed);
+        }
     }
 
     /// Handle the MFA challenge in `html`, served at `page_url`; returns the
-    /// final URL and body of the MFA submission. `cookie` is the fixed
-    /// `Cookie` header, if any, from [`Self::manual_cookie`].
+    /// final URL and body of the MFA submission.
     async fn handle_mfa(
         &self,
         login_url: &str,
@@ -395,7 +386,6 @@ impl LoginFlow {
         html: &str,
         login: &SavedLogin,
         transport: SecretTransport,
-        cookie: Option<&str>,
     ) -> Result<(String, String)> {
         // The TOTP is generated only once the MFA form is checked, for the
         // same item whose password was just used; never from a second lookup.
@@ -403,7 +393,7 @@ impl LoginFlow {
             Some(Some(totp)) => Ok(totp),
             _ => Self::get_otp_from_other_sources(login_url),
         };
-        self.submit_mfa(login_url, page_url, html, transport, cookie, otp)
+        self.submit_mfa(login_url, page_url, html, transport, otp)
             .await
     }
 
@@ -415,7 +405,6 @@ impl LoginFlow {
         page_url: &str,
         html: &str,
         transport: SecretTransport,
-        cookie: Option<&str>,
         otp: impl FnOnce() -> Result<String>,
     ) -> Result<(String, String)> {
         let forms = Form::parse_all(html)?;
@@ -431,7 +420,7 @@ impl LoginFlow {
 
         let form_data = filled.encode_urlencoded();
         debug!("Submitting MFA form to: {}", target.action_url);
-        let response = post_secret(&self.client, cookie, &mut target, &[], &form_data).await?;
+        let response = post_secret(&self.client, &mut target, &[], &form_data).await?;
 
         let final_url = response.url().to_string();
         let status = response.status();
@@ -495,19 +484,15 @@ impl LoginFlow {
     }
 
     /// Fallback: use the supplied cookies to access the target URL directly.
-    /// `cookie` is the fixed header from [`Self::manual_cookie`]; when the
-    /// cookies are in the client's store it is `None`, and the store sends
-    /// them along with any cookie the site set on the first request.
-    async fn cookie_auth_fallback(&self, url: &str, cookie: Option<&str>) -> Result<LoginResult> {
+    /// They are in the client's cookie store (see
+    /// [`Self::join_supplied_cookies`]), which sends them along with any
+    /// cookie the site set on the first request.
+    async fn cookie_auth_fallback(&self, url: &str) -> Result<LoginResult> {
         self.cookie_header
             .as_ref()
             .context("No browser cookies available for fallback")?;
 
-        let mut request = self.client.inner().get(url);
-        if let Some(cookie) = cookie {
-            request = request.header("Cookie", cookie);
-        }
-        let response = request.send().await?;
+        let response = self.client.inner().get(url).send().await?;
 
         let final_url = response.url().to_string();
         let status = response.status();
@@ -748,7 +733,7 @@ pub async fn submit_secret_form(
     client.ensure_can_submit_credentials()?;
     let mut target =
         SecretTarget::for_form(login_url, page_url, form, SecretTransport::of(login_url))?;
-    post_secret(client, None, &mut target, &[], &form.encode_urlencoded()).await
+    post_secret(client, &mut target, &[], &form.encode_urlencoded()).await
 }
 
 /// POST a body that carries a password or OTP. The body is a one-shot
@@ -757,7 +742,6 @@ pub async fn submit_secret_form(
 /// 307/308 is followed here only after the same host and scheme check.
 async fn post_secret(
     client: &AcceleratedClient,
-    cookie: Option<&str>,
     target: &mut SecretTarget<'_>,
     headers: &[(&str, &str)],
     body: &str,
@@ -777,9 +761,6 @@ async fn post_secret(
             .body(stream);
         for (name, value) in headers {
             request = request.header(*name, *value);
-        }
-        if let Some(cookie) = cookie {
-            request = request.header("Cookie", cookie);
         }
 
         let response = request.send().await?;
@@ -1106,7 +1087,7 @@ mod tests {
             content_type: "application/x-www-form-urlencoded",
             transport: SecretTransport::of(&login),
         };
-        let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+        let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
         assert_eq!(server.await.unwrap().0, ["POST /session"]);
         assert!(result.is_err());
@@ -1132,12 +1113,10 @@ mod tests {
         let any = SecretTransport::of(&login);
 
         let ok_page = format!("http://127.0.0.1:{port}/ok/verify");
-        let accepted = flow
-            .submit_mfa(&login, &ok_page, otp_page, any, None, otp)
-            .await;
+        let accepted = flow.submit_mfa(&login, &ok_page, otp_page, any, otp).await;
         let again_page = format!("http://127.0.0.1:{port}/again/verify");
         let rejected = flow
-            .submit_mfa(&login, &again_page, otp_page, any, None, otp)
+            .submit_mfa(&login, &again_page, otp_page, any, otp)
             .await;
 
         let (seen, bodies) = server.await.unwrap();
@@ -1224,7 +1203,7 @@ mod tests {
             content_type: "application/x-www-form-urlencoded",
             transport: SecretTransport::of(&login),
         };
-        let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+        let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
         let error = result.expect_err("redirect to another host must be refused");
         let message = error.to_string();
@@ -1693,7 +1672,7 @@ mod tests {
             let client = AcceleratedClient::new_http1_only().unwrap();
             let mut target = target_at(&login);
 
-            let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+            let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
             let (seen, _) = server.await.unwrap();
             assert_eq!(seen, ["POST /login"], "{status}: the hop was sent");
@@ -1720,7 +1699,7 @@ mod tests {
             let client = AcceleratedClient::new_http1_only().unwrap();
             let mut target = target_at(&login);
 
-            let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+            let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
             let (seen, _) = server.await.unwrap();
             let (other_seen, other_bodies) = other_server.await.unwrap();
@@ -1832,7 +1811,7 @@ mod tests {
             let client = AcceleratedClient::new_http1_only().unwrap();
             let mut target = target_at(&login);
 
-            let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+            let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
             let (seen, bodies) = server.await.unwrap();
             assert_eq!(seen.len(), 2, "{status}: {seen:?}");
@@ -1860,7 +1839,7 @@ mod tests {
             let client = AcceleratedClient::new_http1_only().unwrap();
             let mut target = target_at(&login);
 
-            let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+            let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
             let (seen, _) = server.await.unwrap();
             assert_eq!(seen, ["POST /login"], "{status}");
@@ -1884,7 +1863,7 @@ mod tests {
         let login = format!("https://localhost:{port}/login");
         let mut target = target_at(&login);
 
-        let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+        let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
         // Control: the TLS handshake worked and the password POST arrived.
         let https_seen = https_server.await.unwrap();
