@@ -7,7 +7,7 @@
 
 [site]
 name = "hackernews-item"
-patterns = ["news\\.ycombinator\\.com/item\\?id=\\d+"]
+patterns = ["(?i)^https?://news\\.ycombinator\\.com/item\\?id=\\d+"]
 
 [rewrite]
 from = "(?i)https?://news\\.ycombinator\\.com/item\\?id=(\\d+).*"
