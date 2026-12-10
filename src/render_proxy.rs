@@ -1204,14 +1204,24 @@ mod tests {
     async fn exchange_with(reply: &'static str) -> Vec<u8> {
         let (server, _) = origin(reply).await;
         let (proxy, _) = test_proxy(server).await;
-        send_raw(&proxy, b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n").await
+        send_raw(
+            &proxy,
+            b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n",
+        )
+        .await
     }
 
     #[tokio::test]
     async fn ambiguous_response_framing_forwards_nothing() {
-        let reply = "HTTP/1.1 200 OK\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n";
+        let reply =
+            "HTTP/1.1 200 OK\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n";
         let answer = exchange_with(reply).await;
-        assert_eq!(answer, Vec::<u8>::new(), "{:?}", String::from_utf8_lossy(&answer));
+        assert_eq!(
+            answer,
+            Vec::<u8>::new(),
+            "{:?}",
+            String::from_utf8_lossy(&answer)
+        );
     }
 
     #[tokio::test]
@@ -1223,7 +1233,10 @@ mod tests {
             );
             let answer = exchange_with(Box::leak(reply.into_boxed_str())).await;
             let text = String::from_utf8_lossy(&answer);
-            assert!(!text.contains("abc"), "{size}: chunk data relayed: {text:?}");
+            assert!(
+                !text.contains("abc"),
+                "{size}: chunk data relayed: {text:?}"
+            );
         }
     }
 
@@ -1232,7 +1245,10 @@ mod tests {
         let reply = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabcXY0\r\n\r\n";
         let answer = exchange_with(reply).await;
         let text = String::from_utf8_lossy(&answer);
-        assert!(!text.contains("XY"), "bad chunk terminator relayed: {text:?}");
+        assert!(
+            !text.contains("XY"),
+            "bad chunk terminator relayed: {text:?}"
+        );
     }
 
     #[tokio::test]
@@ -1247,7 +1263,10 @@ mod tests {
         }
         // Each denial costs its URL plus the 403; 20 of them exceed 2000 bytes.
         assert!(proxy.budget_exhausted(), "denials were free");
-        assert!(proxy.denials().len() < 20, "denial log grew past the budget");
+        assert!(
+            proxy.denials().len() < 20,
+            "denial log grew past the budget"
+        );
         assert_eq!(
             proxy.denials().first().map(String::as_str),
             Some(format!("http://c.test/{path}").as_str())
@@ -1261,7 +1280,8 @@ mod tests {
         // Over the limit by a little, terminator included: a reader that
         // checks the limit only while still searching would accept it.
         let pad = "x".repeat(MAX_HEAD - 30);
-        let request = format!("GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nX-Pad: {pad}\r\n\r\n");
+        let request =
+            format!("GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nX-Pad: {pad}\r\n\r\n");
         let answer = send_raw(&proxy, request.as_bytes()).await;
         assert_no_dial(&calls);
         assert!(seen.lock().unwrap().is_empty(), "oversized head forwarded");
@@ -1578,8 +1598,12 @@ mod tests {
     #[tokio::test]
     async fn start_uses_the_process_wide_lookup_cap() {
         let target = "http://1.1.1.1/";
-        let first = RenderProxy::start(SsrfPolicy::deny_all(), target).await.unwrap();
-        let second = RenderProxy::start(SsrfPolicy::deny_all(), target).await.unwrap();
+        let first = RenderProxy::start(SsrfPolicy::deny_all(), target)
+            .await
+            .unwrap();
+        let second = RenderProxy::start(SsrfPolicy::deny_all(), target)
+            .await
+            .unwrap();
         // Every render shares the one static cap; none gets its own.
         assert!(std::ptr::eq(first.shared.lookups, &raw const LOOKUPS));
         assert!(std::ptr::eq(first.shared.lookups, second.shared.lookups));

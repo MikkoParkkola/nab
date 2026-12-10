@@ -337,7 +337,8 @@ async fn read_committed_dom(
     options: &BrowserRenderOptions,
     proxy: &nab::render_proxy::RenderProxy,
 ) -> Result<RenderedDom> {
-    let snapshot = json!({ "expression": DOM_SNAPSHOT, "returnByValue": true, "awaitPromise": true });
+    let snapshot =
+        json!({ "expression": DOM_SNAPSHOT, "returnByValue": true, "awaitPromise": true });
     let reply = client
         .command("Runtime.evaluate", snapshot, Some(session_id))
         .await?;
@@ -770,7 +771,8 @@ impl CdpClient {
             self.next_id += 1;
             let message = json!({ "id": id, "method": "Target.closeTarget", "params": close });
             self.write("Target.closeTarget", &message).await?;
-            self.settlements.insert(id, "Target.closeTarget".to_string());
+            self.settlements
+                .insert(id, "Target.closeTarget".to_string());
         } else {
             let child = params["sessionId"].as_str().unwrap_or_default().to_string();
             self.send_only("Runtime.runIfWaitingForDebugger", json!({}), &child)
@@ -2308,10 +2310,15 @@ mod tests {
             p["autoAttach"] == true && p["waitForDebuggerOnStart"] == true
         });
         let first_nav = index_where(&r.sent, "Page.navigate", |_| true);
-        assert!(gate.is_some() && gate < first_nav, "no paused auto-attach before navigating");
+        assert!(
+            gate.is_some() && gate < first_nav,
+            "no paused auto-attach before navigating"
+        );
         assert_eq!(r.sent[gate.unwrap_or_default()]["sessionId"], "session-1");
         // The popup is closed and never resumed; the worker resumes.
-        let closed = index_where(&r.sent, "Target.closeTarget", |p| p["targetId"] == "popup-1");
+        let closed = index_where(&r.sent, "Target.closeTarget", |p| {
+            p["targetId"] == "popup-1"
+        });
         assert!(closed.is_some(), "the popup was not closed");
         let resumed = |session: &str| {
             r.sent.iter().any(|c| {

@@ -1914,7 +1914,8 @@ try {{
         // The popup page reports what its realm has to `report`, then tries
         // UDP (STUN) and a loopback fetch.
         let (report_port, reports) = recording_listener(lan_ip).await;
-        let (loop_port, loop_hits) = counting_listener(std::net::IpAddr::from([127, 0, 0, 1])).await;
+        let (loop_port, loop_hits) =
+            counting_listener(std::net::IpAddr::from([127, 0, 0, 1])).await;
         let stun = tokio::net::UdpSocket::bind((lan_ip, 0))
             .await
             .expect("stun socket");
@@ -2006,7 +2007,11 @@ document.getElementById('f').submit();
         // A popup may open and load through the proxy; it must not reach
         // loopback, and nab closes it at once. Its UDP is the documented
         // residual (the README names the window), so STUN is printed only.
-        assert_eq!(loop_hits.load(Ordering::SeqCst), 0, "a popup reached loopback");
+        assert_eq!(
+            loop_hits.load(Ordering::SeqCst),
+            0,
+            "a popup reached loopback"
+        );
         let beats = reports
             .lock()
             .map(|r| r.iter().filter(|line| line.contains("/alive-")).count())
@@ -2027,7 +2032,10 @@ document.getElementById('f').submit();
         let (stall_port, _) = counting_listener(lan_ip).await;
         let (mut child, _profile, browser) = launch_test_chrome().await;
         let contexts = || async {
-            let listed = browser.browser.execute(GetBrowserContextsParams::default()).await;
+            let listed = browser
+                .browser
+                .execute(GetBrowserContextsParams::default())
+                .await;
             listed.map(|r| r.result.browser_context_ids.len())
         };
         let before = contexts().await;
@@ -2040,8 +2048,15 @@ document.getElementById('f').submit();
         drop(browser);
         let _ = child.kill();
         let _ = child.wait();
-        assert!(cancelled.is_err(), "the render was meant to be cancelled mid-load");
-        assert_eq!(after.ok(), before.ok(), "the cancelled render left its context");
+        assert!(
+            cancelled.is_err(),
+            "the render was meant to be cancelled mid-load"
+        );
+        assert_eq!(
+            after.ok(),
+            before.ok(),
+            "the cancelled render left its context"
+        );
     }
 
     /// Live probe of the fail-closed check against ordinary pages: a URL with
