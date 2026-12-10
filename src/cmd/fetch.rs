@@ -1505,7 +1505,22 @@ fn build_fetch_diagnostics(
         }
     }
 
-    if let Some(thin) = classify_thin_content(content_type, html_len, markdown_len, quality) {
+    let thin = classify_thin_content(content_type, html_len, markdown_len, quality);
+
+    // The extractors skip a compiled script module as page text. When nothing
+    // readable came back, say so instead of returning a silent empty page.
+    let holds_module = nab::content::spa_extract::page_holds_compiled_script(raw_text);
+    if body_text.trim().is_empty() && holds_module {
+        warnings.push(
+            "Page text not found: the page's body is a compiled script module (MDX), not \
+             readable text, so it was left out.\nTry:\n1. nab browser <url>  (explicit \
+             external-CDP browser rendering)\n2. nab fetch --remote-fallback <url>  (public \
+             URLs only; sends the URL to r.jina.ai)"
+                .to_string(),
+        );
+    }
+
+    if let Some(thin) = thin {
         warnings.push(thin_content_message(thin));
         if !allow_jina_fallback {
             warnings.push(
@@ -1991,6 +2006,65 @@ mod tests {
     }
 
     // ── Tor / proxy routing tests ─────────────────────────────────────────────
+
+    /// A page whose script holds a compiled MDX module (strict-mode, reads
+    /// its runtime from `arguments[0]`).
+    const COMPILED_PAGE: &str = "<html><body><script>\"use strict\"; const {jsx: _jsx} = \
+        arguments[0]; function _createMdxContent(props) {}</script></body></html>";
+
+    #[test]
+    fn diagnostics_say_so_when_the_only_body_is_a_compiled_mdx_module() {
+        let raw = COMPILED_PAGE;
+        let warnings =
+            build_fetch_diagnostics(200, raw, Some("text/html"), 25_000, "", None, false);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("Page text not found")),
+            "expected a compiled-module warning, got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_stay_quiet_when_readable_text_was_found_beside_a_compiled_module() {
+        let raw = COMPILED_PAGE;
+        let article = "A readable paragraph of the article. ".repeat(40);
+        let warnings = build_fetch_diagnostics(
+            200,
+            raw,
+            Some("text/html"),
+            raw.len(),
+            &article,
+            None,
+            false,
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("Page text not found")),
+            "got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn diagnostics_stay_quiet_for_a_short_real_article_beside_a_compiled_module() {
+        let raw = COMPILED_PAGE;
+        let warnings = build_fetch_diagnostics(
+            200,
+            raw,
+            Some("text/html"),
+            25_000,
+            "A short but real article body.",
+            None,
+            false,
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("Page text not found")),
+            "got: {warnings:?}"
+        );
+    }
 
     #[test]
     fn tor_proxy_url_uses_socks5h_scheme() {

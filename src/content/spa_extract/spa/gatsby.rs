@@ -1,6 +1,6 @@
 //! Gatsby SSR data block extraction.
 
-use super::helpers::{find_longest_string, render_spa_content};
+use super::helpers::{first_rendered, strings_longest_first};
 
 /// Extract content from Gatsby's SSR data script blocks.
 ///
@@ -33,7 +33,7 @@ fn extract_gatsby_ssr_tags(document: &scraper::Html, min_len: usize) -> Option<S
     let sel =
         scraper::Selector::parse(r#"script[type="application/json"][data-gatsby-ssr]"#).ok()?;
 
-    let mut best: Option<String> = None;
+    let mut candidates: Vec<String> = Vec::new();
 
     for script in document.select(&sel) {
         let json_text = script.text().collect::<String>();
@@ -44,15 +44,11 @@ fn extract_gatsby_ssr_tags(document: &scraper::Html, min_len: usize) -> Option<S
         // Gatsby nests content under result.data or result.pageContext
         let search_root = value.get("result").unwrap_or(&value);
 
-        if let Some(text) = find_longest_string(search_root, min_len) {
-            let current_best_len = best.as_deref().map_or(0, str::len);
-            if text.len() > current_best_len {
-                best = Some(text);
-            }
-        }
+        candidates.extend(strings_longest_first(search_root, min_len));
     }
 
-    best.map(|content| render_spa_content(&content))
+    candidates.sort_by_key(|text| std::cmp::Reverse(text.len()));
+    first_rendered(candidates)
 }
 
 #[cfg(test)]

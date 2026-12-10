@@ -2365,12 +2365,9 @@ mod tests {
         // Trimmed from a saved medium.muz.li article, MIK-8673; full page not committed.
         const FIXTURE: &str = r#"<html><head><title>Product design with AI: Building It Was Never the Hard Part</title></head><body><script>window.__APOLLO_STATE__ = {"Post:05159682106d":{"__typename":"Post","seoMetaTags":{"__typename":"SEOMetaTags","jsonLd":"{\"@context\":\"https://schema.org\",\"@type\":\"SocialMediaPosting\",\"headline\":\"Product design with AI: Building It Was Never the Hard Part\",\"description\":\"Product design with AI: Building It Was Never the Hard Part TL;DR: Making things with AI became easy, but building an app that other people can use is a different story. Small details matter more\",\"author\":{\"@type\":\"Person\",\"name\":\"Yudit Lynn Lee\"},\"datePublished\":\"2026-09-27T18:54:04Z\",\"dateModified\":\"2026-10-19T06:43:10Z\"}"}}};</script><article><h1>Product design with AI: Building It Was Never the Hard Part</h1><p class="pw-post-body-paragraph">I have been having a lot of fun building my own applications using AI lately. An iOS app, a few small web apps that run locally, a few half-finished things, mostly so I can learn a new way of working.</p><p class="pw-post-body-paragraph">And honestly, it is exciting. Building an application is so easy now, and adding features is even easier, especially for someone like me who doesn't come from a development background.</p><p class="pw-post-body-paragraph">One of them is a small design inspiration library I made for myself, somewhere to keep design references and design systems together. I built it the way I build most things now: ideate the feature with AI, then build it.</p><p class="pw-post-body-paragraph">But I realised the more I added, the more the usability quietly slipped. It kept gaining features, but they started to feel bolted onto each other.</p></article></body></html>"#;
 
-        let spa = super::spa_extract::extract_spa_data(FIXTURE)
-            .expect("fixture must trigger the SPA extractor");
-        assert!(
-            spa.trim().is_empty(),
-            "metadata-only JSON-LD must yield no SPA content: {spa}"
-        );
+        // The chain treats metadata-only JSON-LD as a miss (MIK-8696), so the
+        // SPA extractor yields nothing here and readability takes over.
+        assert_eq!(super::spa_extract::extract_spa_data(FIXTURE), None);
 
         let markdown = html_to_markdown_with_url(
             FIXTURE,
@@ -2400,12 +2397,7 @@ mod tests {
     fn html_to_markdown_falls_through_when_json_ld_metadata_contains_html() {
         const FIXTURE: &str = r#"<html><head><title>Product design with AI: Building It Was Never the Hard Part</title></head><body><script>window.__APOLLO_STATE__ = {"Post:05159682106d":{"__typename":"Post","seoMetaTags":{"__typename":"SEOMetaTags","jsonLd":"{\"@context\":\"https://schema.org\",\"@type\":\"SocialMediaPosting\",\"headline\":\"Product design with AI: Building It Was Never the Hard Part\",\"description\":\"Product design with AI: Building It Was Never the Hard Part TL;DR: Making things with AI became easy, but building an app that other people can use is a <b>bold</b> claim and a different story. Small details matter more\",\"author\":{\"@type\":\"Person\",\"name\":\"Yudit Lynn Lee\"},\"datePublished\":\"2026-09-27T18:54:04Z\",\"dateModified\":\"2026-10-19T06:43:10Z\"}"}}};</script><article><h1>Product design with AI: Building It Was Never the Hard Part</h1><p class="pw-post-body-paragraph">I have been having a lot of fun building my own applications using AI lately. An iOS app, a few small web apps that run locally, a few half-finished things, mostly so I can learn a new way of working.</p><p class="pw-post-body-paragraph">And honestly, it is exciting. Building an application is so easy now, and adding features is even easier, especially for someone like me who doesn't come from a development background.</p><p class="pw-post-body-paragraph">One of them is a small design inspiration library I made for myself, somewhere to keep design references and design systems together. I built it the way I build most things now: ideate the feature with AI, then build it.</p><p class="pw-post-body-paragraph">But I realised the more I added, the more the usability quietly slipped. It kept gaining features, but they started to feel bolted onto each other.</p></article></body></html>"#;
 
-        let spa = super::spa_extract::extract_spa_data(FIXTURE)
-            .expect("fixture must trigger the SPA extractor");
-        assert!(
-            spa.trim().is_empty(),
-            "metadata-only JSON-LD must yield no SPA content: {spa}"
-        );
+        assert_eq!(super::spa_extract::extract_spa_data(FIXTURE), None);
 
         let markdown = html_to_markdown_with_url(
             FIXTURE,

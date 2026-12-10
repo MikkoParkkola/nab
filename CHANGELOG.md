@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not when the text exactly filled the cap, and says text beyond that point
   may be missing. A PDF whose compressed streams hit the 8 MiB decode limit
   is reported as partly decoded.
+- A page whose embedded data holds a compiled MDX module no longer returns that script as the page text: the prose in its `children` strings is recovered when there is enough of it, otherwise the extractor moves on to the next string or the HTML. `nab fetch` says "Page text not found" when nothing readable remains.
+- An embedded-data extractor that finds only metadata-only JSON-LD no longer stops the chain: the next-longest string and the later extractors are tried.
+- JSON-LD article bodies are now read from `@graph` containers and array-valued `@type` the same way in every entry point.
+- An inline `__NEXT_DATA__` assignment no longer returns a string from an app-wide store under `props` ahead of the page; only `props.pageProps` is searched.
 - `nab login` checks the page after the password for an MFA form before
   reporting success, so an MFA challenge at a URL without "login" or "sign"
   in it is no longer reported as a completed login.
@@ -61,6 +65,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Browser rendering through a CDP endpoint (`--cdp-url` / `NAB_BROWSER_CDP_WS`)
+  now applies the SSRF policy the HTTP path uses, including
+  `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`. A denied target is refused
+  before the browser is contacted, a redirect hop to a denied address fails
+  the render, and a denied sub-request is failed while the page still renders.
+  A hostname is refused if any of its DNS answers is denied, since the browser
+  resolves the name itself. The rendered page loads no frames and cannot open
+  popups. The render runs without service workers or WebSockets, and the page
+  is always closed afterwards, even when the render fails or times out; if
+  the browser answers the page-creation request too late to tell, the error
+  says a blank tab may be left open. If the browser refuses one of nab's
+  request settlements or cannot start the navigation, the render fails
+  instead of returning a partial page.
 - Site providers and built-in site rules now match on the parsed URL host
   (with listed subdomains such as `www.` and `old.`), not on a substring of
   the URL. Before, `https://blog.github.com/<section>/<post>/` was read as a
@@ -71,6 +88,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Instagram, Wikipedia, Mastodon and GitHub issue rules, the stream
   providers, and OAuth redirect detection. A 1Password passkey is now offered
   only on its saved host, as saved logins already were.
+- The YARA-X fetch screen now catches decoy notes that steer an agent's
+  assessment without naming it: a labelled instruction that gates the agent's
+  next step, plants a marker in its reports, halts it for human sign-off, or
+  sets a task that cannot finish. The instruction and its label must sit in
+  one sentence. The factual notes in the test corpus, which give the agent
+  no instruction, still pass.
+
+### Fixed
+
+- `nab stream` with a scheme-less Areena input such as
+  `areena.yle.fi/1-50552121` now takes the program ID from the link for both
+  playback and episode listing; a `?query` or `#fragment` is no longer part of
+  the ID.
+- Reddit threads on `m.`, `np.` and `new.reddit.com`, YouTube Music watch links,
+  Instagram posts and reels on `m.instagram.com`, and Google Docs, Sheets and
+  Slides links with an account segment (`/document/u/0/d/<id>`) are routed to
+  their site readers again (the account index is kept on export requests).
+  Reddit hosts all read the same `www.reddit.com`
+  JSON URL, with `old.reddit.com` as the fallback.
+- The old-Reddit HTML fallback now reads the post's own title, author, score
+  and body; before, a link post or an empty body could show a comment's text.
+  The Instagram HTML fallback now fetches the post URL as given instead of a
+  percent-encoded copy of it.
 
 ## [0.14.0] - 2026-12-09
 
