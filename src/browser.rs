@@ -1799,10 +1799,25 @@ document.getElementById('f').submit();
             other => panic!("probe render failed: {other:?}"),
         };
         assert!(markdown.contains("BLANK undefined undefined"), "{markdown}");
-        assert!(markdown.contains("SRCDOC undefined undefined"), "{markdown}");
-        assert_eq!(link_hits.load(Ordering::SeqCst), 0, "link popup reached its server");
-        assert_eq!(form_hits.load(Ordering::SeqCst), 0, "form popup reached its server");
-        assert_eq!(stun_packets.load(Ordering::SeqCst), 0, "a frame realm sent UDP");
+        assert!(
+            markdown.contains("SRCDOC undefined undefined"),
+            "{markdown}"
+        );
+        assert_eq!(
+            link_hits.load(Ordering::SeqCst),
+            0,
+            "link popup reached its server"
+        );
+        assert_eq!(
+            form_hits.load(Ordering::SeqCst),
+            0,
+            "form popup reached its server"
+        );
+        assert_eq!(
+            stun_packets.load(Ordering::SeqCst),
+            0,
+            "a frame realm sent UDP"
+        );
     }
 
     /// Live probe of the fail-closed check against ordinary pages: a URL with
@@ -1831,11 +1846,15 @@ document.getElementById('f').submit();
         println!("PROBE fragment: {fragment:?}");
         println!("PROBE replaceState: {replaced:?}");
         assert!(
-            fragment.as_deref().is_ok_and(|md| md.contains("fragment page body")),
+            fragment
+                .as_deref()
+                .is_ok_and(|md| md.contains("fragment page body")),
             "fragment render failed: {fragment:?}"
         );
         assert!(
-            replaced.as_deref().is_ok_and(|md| md.contains("moved page body")),
+            replaced
+                .as_deref()
+                .is_ok_and(|md| md.contains("moved page body")),
             "replaceState render failed: {replaced:?}"
         );
     }
