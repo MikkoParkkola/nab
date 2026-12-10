@@ -2,9 +2,10 @@
 //! extraction, and balanced-JSON parser.
 
 use super::helpers::{
-    collect_text_from_json, first_rendered, strings_longest_first, strip_html_comment_wrapper,
+    Ranking, Rendered, collect_text_from_json, first_rendered_with_origin, strings_longest_first,
+    strip_html_comment_wrapper,
 };
-use super::nextjs::extract_nextjs_content;
+use super::nextjs::extract_nextjs_candidate;
 use crate::content::spa_extract::SpaSource;
 
 /// Extract content from inline `<script>` variable assignments.
@@ -22,9 +23,27 @@ pub fn extract_inline_script_json(html: &str) -> Option<String> {
 }
 
 /// Like [`extract_inline_script_json`], but also reports whether page data
-/// ([`SpaSource::Framework`]) or an app-wide store or the catch-all scraper
-/// ([`SpaSource::GenericAssignment`]) produced the text.
+/// ([`SpaSource::Framework`]) or an app-wide store, the catch-all scraper or
+/// prose recovered from a compiled module ([`SpaSource::GenericAssignment`])
+/// produced the text.
 pub(crate) fn extract_inline_script_json_with_source(html: &str) -> Option<(String, SpaSource)> {
+    Some(match extract_inline_script_hit(html)? {
+        InlineHit::PageData(text) => (text, SpaSource::Framework),
+        InlineHit::Recovered(text) | InlineHit::Store(text) => (text, SpaSource::GenericAssignment),
+    })
+}
+
+/// What an inline assignment yielded, ranked by how far it can be trusted.
+pub(crate) enum InlineHit {
+    /// Complete page data: trusted to beat server-rendered HTML.
+    PageData(String),
+    /// Page data whose only text was recovered from a compiled module.
+    Recovered(String),
+    /// An app-wide store or the catch-all scraper.
+    Store(String),
+}
+
+pub(crate) fn extract_inline_script_hit(html: &str) -> Option<InlineHit> {
     // The current page's own props: trusted to beat server-rendered HTML.
     const PAGE_DATA_PATTERNS: &[&str] = &[
         "window.__NEXT_DATA__",
@@ -58,26 +77,24 @@ pub(crate) fn extract_inline_script_json_with_source(html: &str) -> Option<(Stri
         .collect();
 
     // Each tier searches every script before the next tier starts, so script
-    // order cannot let a store outrank page data.
-    let first_named = |patterns: &[&str], scope: Scope| {
-        scripts.iter().find_map(|script_text| {
-            patterns.iter().find_map(|pattern| {
-                extract_content_from_named_inline_assignment(
-                    script_text,
-                    pattern,
-                    MIN_CONTENT_LEN,
-                    scope,
-                )
-            })
-        })
-    };
-    if let Some(content) = first_named(PAGE_DATA_PATTERNS, Scope::PageDataOnly) {
-        return Some((content, SpaSource::Framework));
+    // order cannot let a store outrank page data. Within the page-data tier
+    // every assignment is ranked, so a complete one anywhere beats a recovered one.
+    let mut ranking = Ranking::default();
+    for found in named_hits(&scripts, PAGE_DATA_PATTERNS, Scope::PageDataOnly) {
+        if let Some(text) = ranking.offer(found) {
+            return Some(InlineHit::PageData(text));
+        }
+    }
+    if let Some(text) = ranking.into_held() {
+        return Some(InlineHit::Recovered(text));
     }
     // A store still outranks the catch-all scraper, and skipping the scraper
     // here keeps it from rescanning a multi-megabyte store at every `=`.
-    if let Some(content) = first_named(STORE_PATTERNS, Scope::Any) {
-        return Some((content, SpaSource::GenericAssignment));
+    if let Some((text, _)) = named_hits(&scripts, STORE_PATTERNS, Scope::Any)
+        .flatten()
+        .next()
+    {
+        return Some(InlineHit::Store(text));
     }
 
     // Only fills thin pages now, so take the longest hit on the page rather
@@ -91,8 +108,28 @@ pub(crate) fn extract_inline_script_json_with_source(html: &str) -> Option<(Stri
                 PAGE_DATA_PATTERNS,
             )
         })
-        .max_by_key(String::len)
-        .map(|content| (content, SpaSource::GenericAssignment))
+        .max_by_key(|(text, _)| text.len())
+        .map(|(text, _)| InlineHit::Store(text))
+}
+
+/// Every `pattern = {...}` result, script by script and pattern by pattern, as
+/// the iterator is consumed (a caller that stops early skips the rest).
+fn named_hits<'a>(
+    scripts: &'a [String],
+    patterns: &'a [&'a str],
+    scope: Scope,
+) -> impl Iterator<Item = Option<Rendered>> + 'a {
+    const MIN_CONTENT_LEN: usize = 200;
+    scripts.iter().flat_map(move |script_text| {
+        patterns.iter().map(move |pattern| {
+            extract_content_from_named_inline_assignment(
+                script_text,
+                pattern,
+                MIN_CONTENT_LEN,
+                scope,
+            )
+        })
+    })
 }
 
 /// The first assignment `pattern = {...}` in the script that yields content.
@@ -103,7 +140,7 @@ fn extract_content_from_named_inline_assignment(
     pattern: &str,
     min_content_len: usize,
     scope: Scope,
-) -> Option<String> {
+) -> Option<Rendered> {
     script_text
         .match_indices(pattern)
         .find_map(|(start_idx, _)| {
@@ -123,8 +160,8 @@ fn extract_content_from_generic_inline_assignments(
     script_text: &str,
     min_content_len: usize,
     page_data_targets: &[&str],
-) -> Option<String> {
-    let mut best: Option<String> = None;
+) -> Option<Rendered> {
+    let mut best: Option<Rendered> = None;
     let mut search_from = 0;
 
     while let Some(eq_offset) = script_text[search_from..].find('=') {
@@ -152,8 +189,8 @@ fn extract_content_from_generic_inline_assignments(
             .iter()
             .any(|target| assigned_to.ends_with(target));
         if let Some(content) = content.filter(|_| !is_page_data) {
-            let current_best_len = best.as_deref().map_or(0, str::len);
-            if content.len() > current_best_len {
+            let current_best_len = best.as_ref().map_or(0, |(text, _)| text.len());
+            if content.0.len() > current_best_len {
                 best = Some(content);
             }
         }
@@ -184,7 +221,7 @@ fn extract_content_from_json_slice(
     json_start: &str,
     min_content_len: usize,
     scope: Scope,
-) -> (Option<String>, usize) {
+) -> (Option<Rendered>, usize) {
     let Some(json_str) = extract_balanced_json(json_start) else {
         return (None, 0);
     };
@@ -201,11 +238,11 @@ fn extract_content_from_json_slice(
         .get("props")
         .is_some_and(|props| props.get("pageProps").is_some());
     if is_next_envelope || scope == Scope::PageDataOnly {
-        return (extract_nextjs_content(&data), consumed);
+        return (extract_nextjs_candidate(&data), consumed);
     }
 
-    let content = extract_nextjs_content(&data)
-        .or_else(|| first_rendered(strings_longest_first(&data, min_content_len)));
+    let content = extract_nextjs_candidate(&data)
+        .or_else(|| first_rendered_with_origin(strings_longest_first(&data, min_content_len)));
     (content, consumed)
 }
 
@@ -263,7 +300,7 @@ pub fn extract_balanced_json(s: &str) -> Option<&str> {
 /// HTML comment wrappers (`<!--` / `-->`), and searches recursively for
 /// text content. Also handles pre-fetched API response envelopes where the
 /// `body` field contains a nested JSON string.
-pub(crate) fn extract_hidden_code_json(document: &scraper::Html) -> Option<String> {
+pub(crate) fn extract_hidden_code_json(document: &scraper::Html) -> Option<Rendered> {
     const MIN_CONTENT_LEN: usize = 200;
 
     let selector = scraper::Selector::parse("code").ok()?;
@@ -293,7 +330,7 @@ pub(crate) fn extract_hidden_code_json(document: &scraper::Html) -> Option<Strin
         .filter(|s| s.len() >= MIN_CONTENT_LEN)
         .collect();
     candidates.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    first_rendered(candidates)
+    first_rendered_with_origin(candidates)
 }
 
 /// Unwrap pre-fetched API response envelopes from a JSON value.
@@ -439,7 +476,7 @@ mod tests {
         let document = scraper::Html::parse_document(html);
         let result = extract_hidden_code_json(&document);
         assert!(result.is_some());
-        let content = result.unwrap();
+        let content = result.unwrap().0;
         assert!(
             content.contains("substantial article body"),
             "got: {content}"
@@ -462,7 +499,7 @@ mod tests {
         let document = scraper::Html::parse_document(&html);
         let result = extract_hidden_code_json(&document);
         assert!(result.is_some());
-        assert!(result.unwrap().contains("marketplace fraud"));
+        assert!(result.unwrap().0.contains("marketplace fraud"));
     }
 
     #[test]
