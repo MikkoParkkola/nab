@@ -1345,6 +1345,25 @@ mod tests {
         );
     }
 
+    // An inline document never reaches a response-stage pause, so it would
+    // run without the CSP sandbox: only http(s) may start a render.
+    #[tokio::test]
+    async fn render_guard_non_http_entry_urls_refused_before_navigate() {
+        let entries = [
+            "data:text/html,<p>hi</p>",
+            "file:///etc/passwd",
+            "blob:https://1.1.1.1/0b1c",
+            "javascript:alert(1)",
+            "about:blank",
+        ];
+        for entry in entries {
+            let (outcome, sent) = guarded_render(entry, peer(Vec::new())).await;
+            let error = outcome.err().unwrap_or_default();
+            assert!(error.contains("SSRF blocked"), "{entry} not refused: {error:?}");
+            assert!(!sent_method(&sent, "Page.navigate"), "{entry} navigated");
+        }
+    }
+
     #[tokio::test]
     async fn websocket_block_falls_back_to_urls_when_patterns_rejected() {
         let script = Peer {

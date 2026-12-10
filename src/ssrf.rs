@@ -965,6 +965,9 @@ mod browser_request_tests {
         assert!(check("http://1.1.1.1/").is_ok());
         assert!(check("about:blank").is_err());
         assert!(check("data:text/html,hi").is_err());
+        assert!(check("file:///etc/passwd").is_err());
+        assert!(check("blob:https://1.1.1.1/0b1c").is_err());
+        assert!(check("javascript:alert(1)").is_err());
         assert!(check("http://127.0.0.1/").is_err());
     }
 
