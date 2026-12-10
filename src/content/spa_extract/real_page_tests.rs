@@ -225,6 +225,28 @@ fn real_mdx_post_returns_the_server_rendered_article_not_a_partial_module() {
     // generic candidate.
     let module = extract_spa_candidate(MDX_POST).expect("the module yields prose");
     assert_eq!(module.source, SpaSource::GenericAssignment);
+    // Its text is prose read out of the page's own module, not module code.
+    assert!(!module.text.contains("_createMdxContent"), "{}", module.text);
+    let head: String = module
+        .text
+        .lines()
+        .map(squash)
+        .find(|line| line.len() >= 30)
+        .expect("a paragraph of prose")
+        .chars()
+        .take(30)
+        .collect();
+    let document = scraper::Html::parse_document(MDX_POST);
+    let next_data = scraper::Selector::parse("script#__NEXT_DATA__").expect("selector");
+    let next_data_text = document
+        .select(&next_data)
+        .next()
+        .map(|script| script.text().collect::<String>())
+        .expect("the page's __NEXT_DATA__");
+    assert!(
+        squash(&next_data_text).contains(&head),
+        "the generic candidate is not prose from the module in __NEXT_DATA__"
+    );
 
     let markdown = html_to_markdown_with_url(MDX_POST, Some(POST_URL));
     let output = squash(&markdown);

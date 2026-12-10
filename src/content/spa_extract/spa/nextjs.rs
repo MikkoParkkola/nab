@@ -28,9 +28,11 @@ pub(crate) fn try_extract_script_candidate(
 ///
 /// Next.js stores page data under `props.pageProps`. Candidates are tried
 /// longest first, each skipped when it renders empty (metadata-only JSON-LD,
-/// a compiled script module with too little prose): named body fields, then
-/// any other long string (sites with proprietary key names such as Stripe's
-/// `richContent`), and only then a summary field.
+/// a compiled script module with too little prose): named body fields first,
+/// and only when none renders, any other long string (sites with proprietary
+/// key names such as Stripe's `richContent`), and only then a summary field.
+/// Prose recovered from a module in a named field is superseded only by a
+/// complete named field or an explicit complete Schema.org article body.
 pub fn extract_nextjs_content(data: &serde_json::Value) -> Option<String> {
     extract_nextjs_candidate(data).map(|(text, _)| text)
 }
