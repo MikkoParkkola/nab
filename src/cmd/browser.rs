@@ -796,7 +796,7 @@ mod tests {
 
     type CommandLog = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
 
-    fn mock_cdp_event(method: &str, params: Value) -> Value {
+    fn mock_cdp_event(method: &str, params: &Value) -> Value {
         json!({ "method": method, "sessionId": "session-1", "params": params })
     }
 
@@ -817,11 +817,12 @@ mod tests {
         });
         if let Some(code) = status {
             params["responseStatusCode"] = json!(code);
-            params["responseHeaders"] = location
-                .map(|to| json!([{ "name": "Location", "value": to }]))
-                .unwrap_or_else(|| json!([]));
+            params["responseHeaders"] = location.map_or_else(
+                || json!([]),
+                |to| json!([{ "name": "Location", "value": to }]),
+            );
         }
-        mock_cdp_event("Fetch.requestPaused", params)
+        mock_cdp_event("Fetch.requestPaused", &params)
     }
 
     async fn spawn_scripted_cdp(after_navigate: Vec<Value>) -> (String, CommandLog) {
@@ -845,7 +846,7 @@ mod tests {
                 let mut outgoing = vec![reply];
                 if method == "Page.navigate" {
                     outgoing.extend(after_navigate.iter().cloned());
-                    outgoing.push(mock_cdp_event("Page.loadEventFired", json!({})));
+                    outgoing.push(mock_cdp_event("Page.loadEventFired", &json!({})));
                 }
                 for value in outgoing {
                     if ws.send(Message::Text(value.to_string().into())).await.is_err() {
