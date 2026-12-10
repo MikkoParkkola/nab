@@ -60,7 +60,7 @@ fn strip_link_targets(markdown: &str) -> String {
     let mut out = String::new();
     let mut rest = markdown;
     while let Some(open) = rest.find("](") {
-        out.push_str(&rest[..open + 1]);
+        out.push_str(&rest[..=open]);
         let target = &rest[open + 2..];
         rest = target.find(')').map_or("", |close| &target[close + 1..]);
     }
