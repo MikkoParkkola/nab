@@ -509,9 +509,14 @@ impl LoginFlow {
         let status = response.status();
         let body = response.text().await?;
 
-        let success = status.is_success()
-            && !final_url.to_lowercase().contains("login")
-            && !final_url.to_lowercase().contains("signin");
+        // The same checks as a form login: a 2xx page that shows no login
+        // form, CAPTCHA or MFA challenge, at a URL that is not a login page.
+        let lower_url = final_url.to_lowercase();
+        let success = ensure_accepted(status, &body).is_ok()
+            && Self::detect_captcha(&body).is_none()
+            && !Self::detect_mfa_required(&body)
+            && !lower_url.contains("login")
+            && !lower_url.contains("signin");
 
         Ok(LoginResult {
             success,
@@ -1516,6 +1521,30 @@ mod tests {
         let entry = crate::session::reloaded_for_test("round468-reloaded", &saved, state.path());
 
         assert_session_login_keeps_every_cookie(entry, port, server).await;
+    }
+
+    /// The cookie fallback on a page served at `/auth` (no "login" in the
+    /// URL) must not report a login when the page still asks for one.
+    async fn fallback_reports_no_login_for(page_html: &str) {
+        let (port, server) = record_heads(vec![("/auth", page(page_html))]).await;
+        let url = format!("http://127.0.0.1:{port}/auth");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
+
+        assert_eq!(server.await.unwrap().len(), 2);
+        assert!(!result.unwrap().success, "{page_html}");
+    }
+
+    #[tokio::test]
+    async fn r2_the_cookie_fallback_on_a_captcha_login_page_is_not_a_login() {
+        let captcha = format!(r#"{LOGIN_FORM}<div class="g-recaptcha"></div>"#);
+        fallback_reports_no_login_for(&captcha).await;
+    }
+
+    #[tokio::test]
+    async fn r2_the_cookie_fallback_on_an_mfa_page_is_not_a_login() {
+        fallback_reports_no_login_for(r#"<form><input name="otp"></form>"#).await;
     }
 
     #[tokio::test]

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Named sessions saved by older nab versions are discarded once on load; log in again.
+
 ### Fixed
 
 - `nab login --cookies` and the MCP `login` tool no longer drop cookies the

@@ -146,19 +146,11 @@ impl AcceleratedClient {
     /// Fails when the redirect-checking client cannot be built.
     #[doc(hidden)]
     pub fn from_session(entry: &crate::session::SessionEntry) -> Result<Self> {
-        let headers = entry.profile.to_headers();
-        let no_redirect_client = build_http_client(
-            &headers,
-            TransportMode::Http2Adaptive,
-            reqwest::redirect::Policy::none(),
-        )?;
-        Ok(Self::from_parts(
+        Self::from_client_with_profile(
             entry.client.clone(),
-            no_redirect_client,
             entry.profile.clone(),
-            None,
             Some(entry.jar.clone()),
-        ))
+        )
     }
 
     /// Add the pairs of a `Cookie:` header value to this client's cookie
@@ -267,7 +259,7 @@ impl AcceleratedClient {
 
     /// Create client from an existing `reqwest::Client` (for custom configurations like proxies)
     pub fn from_client(client: Client) -> Result<Self> {
-        Self::from_client_with_profile(client, random_profile())
+        Self::from_client_with_profile(client, random_profile(), None)
     }
 
     /// Create client from existing normal and no-redirect `reqwest::Client`s.
@@ -342,7 +334,13 @@ impl AcceleratedClient {
         ))
     }
 
-    fn from_client_with_profile(client: Client, profile: BrowserProfile) -> Result<Self> {
+    /// A client around `client`, with a redirect-checking twin built for
+    /// `profile`; `cookies` is `client`'s cookie store when the caller has it.
+    fn from_client_with_profile(
+        client: Client,
+        profile: BrowserProfile,
+        cookies: Option<Arc<dyn reqwest::cookie::CookieStore>>,
+    ) -> Result<Self> {
         let headers = profile.to_headers();
 
         let no_redirect_client = build_http_client(
@@ -356,7 +354,7 @@ impl AcceleratedClient {
             no_redirect_client,
             profile,
             None,
-            None,
+            cookies,
         ))
     }
 
@@ -1171,6 +1169,7 @@ mod tests {
                 .build()
                 .unwrap(),
             profile,
+            None,
         )
         .unwrap();
 
