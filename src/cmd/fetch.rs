@@ -1806,7 +1806,11 @@ mod tests {
 
     #[tokio::test]
     async fn ocr_engine_is_not_created_for_a_stray_or_reference_style_image_marker() {
-        for markdown in ["Wow! [not an image] and a stray ![ here", "![alt][ref]\n\n[ref]: /a.png"] {
+        let cases = [
+            "Wow! [not an image] and a stray ![ here",
+            "![alt][ref]\n\n[ref]: /a.png",
+        ];
+        for markdown in cases {
             let (_, created) = run_ocr_stage(markdown, "<img src=\"/a.png\" alt=\"\">").await;
             assert_eq!(created, 0, "annotated nothing, so no OCR: {markdown}");
         }

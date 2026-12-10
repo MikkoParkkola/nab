@@ -281,8 +281,10 @@ fn resolve_url(src: &str, base: Option<&url::Url>) -> Option<String> {
 #[must_use]
 pub fn markdown_has_image_reference(markdown: &str) -> bool {
     let chars: Vec<char> = markdown.chars().collect();
-    (0..chars.len().saturating_sub(1))
-        .any(|i| chars[i] == '!' && chars[i + 1] == '[' && parse_markdown_image(&chars, i).is_some())
+    let starts_image = |i: usize| {
+        chars[i] == '!' && chars[i + 1] == '[' && parse_markdown_image(&chars, i).is_some()
+    };
+    (0..chars.len().saturating_sub(1)).any(starts_image)
 }
 
 /// Insert `[Image: <text>]` annotations into `markdown` for every image
@@ -451,12 +453,19 @@ mod tests {
 
     #[test]
     fn markdown_has_image_reference_needs_an_annotatable_span() {
-        assert!(markdown_has_image_reference("a\n\n![](https://e.com/a.png)\n"));
-        assert!(markdown_has_image_reference("![alt](a.png \"title\")"));
-        assert!(!markdown_has_image_reference("No images, just a stray ![ here"));
-        assert!(!markdown_has_image_reference("![alt][ref]\n\n[ref]: /a.png"));
-        assert!(!markdown_has_image_reference("![alt]()"));
-        assert!(!markdown_has_image_reference(""));
+        let with_image = ["a\n\n![](https://e.com/a.png)\n", "![alt](a.png \"title\")"];
+        let without = [
+            "No images, just a stray ![ here",
+            "![alt][ref]\n\n[ref]: /a.png",
+            "![alt]()",
+            "",
+        ];
+        for markdown in with_image {
+            assert!(markdown_has_image_reference(markdown), "{markdown}");
+        }
+        for markdown in without {
+            assert!(!markdown_has_image_reference(markdown), "{markdown}");
+        }
     }
 
     // ── annotate_markdown ────────────────────────────────────────────────────
