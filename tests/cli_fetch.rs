@@ -245,7 +245,13 @@ fn x_article_wire_response_routes_are_not_blocked() {
     let file = dir.path().join("article.png");
     let file = file.to_str().expect("utf-8 path");
     for extra in [vec!["--raw-html"], vec!["-o", file]] {
-        let mut args = vec!["fetch", "--cookies", "none", "--proxy", "http://127.0.0.1:9"];
+        let mut args = vec![
+            "fetch",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+        ];
         args.extend(extra);
         args.push("https://x.com/i/article/1");
         nab()
@@ -268,7 +274,10 @@ fn x_article_in_a_batch_fails_that_entry_with_the_remedy() {
     listener
         .set_nonblocking(true)
         .expect("make local listener nonblocking");
-    let proxy = format!("http://{}", listener.local_addr().expect("listener address"));
+    let proxy = format!(
+        "http://{}",
+        listener.local_addr().expect("listener address")
+    );
     nab()
         .args([
             "fetch",

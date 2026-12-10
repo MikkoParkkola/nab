@@ -360,7 +360,10 @@ async fn failed_primary_without_fallbacks_names_the_failure() {
         .expect_err("a failed primary request must fail");
     let top = err.to_string();
     assert!(top.contains("primary request failed"), "{top}");
-    assert!(top.contains("/api"), "the top line names the request: {top}");
+    assert!(
+        top.contains("/api"),
+        "the top line names the request: {top}"
+    );
     let full = format!("{err:#}");
     assert!(full.contains("500"), "{full}");
     assert!(!full.contains("not-found envelope"), "{full}");
