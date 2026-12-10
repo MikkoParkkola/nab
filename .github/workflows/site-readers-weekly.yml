@@ -1,0 +1,78 @@
+name: site-readers-weekly
+
+# Weekly live check of every site reader that works without a login. Each
+# reader has one known public URL and an expected shape (tests/site_readers_live.rs).
+# A broken, blocked or rate-limited reader opens one GitHub issue (or adds a
+# comment to its open one); a blocked fetch is never counted as a pass.
+#
+# Readers that need a login (LinkedIn, Google Workspace, Instagram) are not
+# checked here: the test prints them as manual checks.
+#
+# The token holds only `issues: write`. The repository is public, so checkout
+# needs no `contents` scope. Run it by hand with "Run workflow".
+
+on:
+  schedule:
+    # Every Monday at 07:00 UTC.
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    name: Live check of the no-login site readers
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check every no-login reader against its known page
+        id: check
+        run: |
+          mkdir -p "$RUNNER_TEMP/reader-reports"
+          status=0
+          NAB_READER_REPORT_DIR="$RUNNER_TEMP/reader-reports" \
+            cargo test --locked --test site_readers_live -- --ignored --nocapture || status=$?
+          echo "test_status=$status" >> "$GITHUB_OUTPUT"
+
+      - name: One issue per broken reader
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TEST_STATUS: ${{ steps.check.outputs.test_status }}
+        run: |
+          set -euo pipefail
+          reports="$RUNNER_TEMP/reader-reports"
+          count=0
+          for report in "$reports"/*.md; do
+            [ -e "$report" ] || continue
+            count=$((count + 1))
+            reader="$(basename "$report" .md)"
+            title="Site reader broken: ${reader}"
+            # Observed output goes in through a file, cut to a safe length.
+            body_file="$RUNNER_TEMP/body-${reader}.md"
+            {
+              head -c 6000 "$report"
+              printf '\n\nFound by the weekly site-readers check (%s).\n' "$GITHUB_RUN_ID"
+            } > "$body_file"
+            existing="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+              --jq "[.[] | select(.pull_request == null and .title == \"${title}\")][0].number // empty")"
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body_file"
+            fi
+          done
+          echo "broken readers reported: ${count}"
+          # A failed run with no report means the check itself broke (build
+          # error, crash): fail the job so it is not mistaken for a clean week.
+          if [ "$TEST_STATUS" != "0" ] && [ "$count" = "0" ]; then
+            echo "::error::the live check failed without producing a report"
+            exit 1
+          fi
