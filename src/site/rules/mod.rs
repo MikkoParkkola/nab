@@ -429,6 +429,43 @@ mod tests {
     }
 
     #[test]
+    fn reddit_comment_permalink_keeps_its_comment_id() {
+        let config = SiteRuleConfig::from_toml(include_str!("defaults/reddit.toml")).unwrap();
+        let rewrite = regex::Regex::new(&config.rewrite.from).unwrap();
+        assert_eq!(
+            rewrite.replace(
+                "https://np.reddit.com/r/rust/comments/abc/some_title/def456/?context=3",
+                config.rewrite.to.as_str()
+            ),
+            "https://www.reddit.com/r/rust/comments/abc/some_title/def456.json"
+        );
+    }
+
+    #[test]
+    fn new_hosts_are_claimed_by_the_expected_rule() {
+        let providers: Vec<_> = embedded_rules()
+            .into_iter()
+            .map(|(_, toml)| parse_and_build(toml).unwrap())
+            .collect();
+        for (url, rule) in [
+            ("https://m.reddit.com/r/rust/comments/abc/t/", "reddit"),
+            ("https://np.reddit.com/r/rust/comments/abc/t/", "reddit"),
+            ("https://new.reddit.com/r/rust/comments/abc/t/", "reddit"),
+            ("https://music.youtube.com/watch?v=abc", "youtube"),
+            ("https://m.instagram.com/p/ABC123/", "instagram"),
+            ("https://m.instagram.com/reel/ABC123/", "instagram"),
+            ("https://www.instagram.com/reels/ABC123/", "instagram"),
+        ] {
+            let claimed: Vec<&str> = providers
+                .iter()
+                .filter(|p| p.matches(url))
+                .map(|p| p.name())
+                .collect();
+            assert_eq!(claimed, vec![rule], "{url}");
+        }
+    }
+
+    #[test]
     fn load_site_rules_returns_all_providers_no_user_overrides() {
         // Without any user config files, we get all embedded rules.
         let providers = load_site_rules();

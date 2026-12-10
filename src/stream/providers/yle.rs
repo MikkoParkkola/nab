@@ -32,9 +32,11 @@ impl YleProvider {
 
     fn extract_program_id(url_or_id: &str) -> String {
         // Raw IDs, full URLs and scheme-less URLs (`areena.yle.fi/1-X`, which
-        // `nab stream` routes here) all reduce to the last path segment.
-        last_path_segment_without_query(url_or_id)
-            .unwrap_or(url_or_id)
+        // `nab stream` routes here) all reduce to the last path segment; a
+        // `#fragment` or `?query` never belongs to the ID.
+        let without_fragment = url_or_id.split('#').next().unwrap_or(url_or_id);
+        last_path_segment_without_query(without_fragment)
+            .unwrap_or(without_fragment)
             .to_string()
     }
 
@@ -439,6 +441,14 @@ mod tests {
         );
         assert_eq!(
             YleProvider::extract_program_id("1-50552121?foo=bar"),
+            "1-50552121"
+        );
+        assert_eq!(
+            YleProvider::extract_program_id("https://areena.yle.fi/1-50552121#jakso"),
+            "1-50552121"
+        );
+        assert_eq!(
+            YleProvider::extract_program_id("areena.yle.fi/1-50552121?a=b#c/d"),
             "1-50552121"
         );
     }

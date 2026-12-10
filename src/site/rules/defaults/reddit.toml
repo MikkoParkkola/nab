@@ -17,7 +17,7 @@ patterns = [
 [rewrite]
 # Strip query string and add .json suffix. Every listed host maps to the same
 # www.reddit.com JSON URL.
-from = "(?i)^https?://(?:(?:www|old|m|np|new)\\.)?reddit\\.com(/r/[^/]+/comments/[^/?#]+(?:/[^/?#]+)?)[?#]?.*"
+from = "(?i)^https?://(?:(?:www|old|m|np|new)\\.)?reddit\\.com(/r/[^/]+/comments/[^/?#]+(?:/[^/?#]+){0,2})[?#]?.*"
 to = "https://www.reddit.com$1.json"
 
 [request]
@@ -91,7 +91,7 @@ replies = "comments"
 # Reddit now blocks unauthenticated .json requests; old.reddit.com still
 # renders server-side HTML that we can extract with CSS selectors.
 [[fallback]]
-rewrite_from = "(?i)^https?://(?:(?:www|old|m|np|new)\\.)?reddit\\.com(/r/[^/]+/comments/[^/?#]+(?:/[^/?#]+)?)[?#]?.*"
+rewrite_from = "(?i)^https?://(?:(?:www|old|m|np|new)\\.)?reddit\\.com(/r/[^/]+/comments/[^/?#]+(?:/[^/?#]+){0,2})[?#]?.*"
 rewrite_to   = "https://old.reddit.com$1"
 type         = "html"
 

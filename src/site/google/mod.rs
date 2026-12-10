@@ -63,6 +63,14 @@ enum DocKind {
 }
 
 impl DocKind {
+    fn path_segment(self) -> &'static str {
+        match self {
+            Self::Doc => "document",
+            Self::Sheet => "spreadsheets",
+            Self::Slide => "presentation",
+        }
+    }
+
     fn platform_label(self) -> &'static str {
         match self {
             Self::Doc => "Google Docs",
@@ -77,14 +85,36 @@ impl DocKind {
 struct GoogleDocUrl {
     id: String,
     kind: DocKind,
+    /// Multi-account index N from a `u/{N}` path segment; export requests keep
+    /// it so the cookie session reads the document as the same account.
+    account: Option<String>,
+}
+
+impl GoogleDocUrl {
+    /// Export URL for this document: `https://docs.google.com/{kind}[/u/{N}]/d/{id}/export?{query}`.
+    fn export_url(&self, query: &str) -> String {
+        let kind = self.kind.path_segment();
+        let id = &self.id;
+        match &self.account {
+            Some(n) => format!("https://docs.google.com/{kind}/u/{n}/d/{id}/export?{query}"),
+            None => format!("https://docs.google.com/{kind}/d/{id}/export?{query}"),
+        }
+    }
 }
 
 /// Parse a Google Workspace URL into its components.
 fn parse_google_url(url: &str) -> Option<GoogleDocUrl> {
     let parsed = crate::util::http_url_on_host(url, &["docs.google.com"])?;
     // `/{kind}/d/{id}`, optionally after a Workspace prefix such as `/a/{domain}`
-    // and optionally with a multi-account `u/{N}` between kind and `d`.
+    // and with a multi-account `u/{N}` either between kind and `d` or just
+    // before the kind.
     let segments: Vec<&str> = parsed.path_segments()?.collect();
+    let account_at = |s: &[&str]| match s {
+        [u, n, ..] if u.eq_ignore_ascii_case("u") && n.bytes().all(|b| b.is_ascii_digit()) => {
+            (!n.is_empty()).then(|| (*n).to_string())
+        }
+        _ => None,
+    };
     (0..segments.len()).find_map(|i| {
         let kind = match segments[i].to_ascii_lowercase().as_str() {
             "document" => DocKind::Doc,
@@ -93,17 +123,18 @@ fn parse_google_url(url: &str) -> Option<GoogleDocUrl> {
             _ => return None,
         };
         let mut rest = &segments[i + 1..];
-        if let [u, n, tail @ ..] = rest
-            && u.eq_ignore_ascii_case("u")
-            && !n.is_empty()
-            && n.bytes().all(|b| b.is_ascii_digit())
-        {
-            rest = tail;
+        let mut account = None;
+        if let Some(n) = account_at(rest) {
+            account = Some(n);
+            rest = &rest[2..];
+        } else if i >= 2 {
+            account = account_at(&segments[i - 2..i]);
         }
         match rest {
             [d, id, ..] if d.eq_ignore_ascii_case("d") && !id.is_empty() => Some(GoogleDocUrl {
                 id: (*id).to_string(),
                 kind,
+                account,
             }),
             _ => None,
         }
@@ -143,9 +174,9 @@ impl SiteProvider for GoogleWorkspaceProvider {
         let parsed = parse_google_url(url).context("Failed to parse Google Workspace URL")?;
 
         match parsed.kind {
-            DocKind::Doc => extract_doc(&parsed.id, url, cookie_header).await,
-            DocKind::Sheet => extract_sheet(&parsed.id, url, cookie_header).await,
-            DocKind::Slide => extract_slide(&parsed.id, url, cookie_header).await,
+            DocKind::Doc => extract_doc(&parsed, url, cookie_header).await,
+            DocKind::Sheet => extract_sheet(&parsed, url, cookie_header).await,
+            DocKind::Slide => extract_slide(&parsed, url, cookie_header).await,
         }
     }
 }
@@ -204,10 +235,14 @@ async fn fetch_export(export_url: &str, cookie_header: &str) -> Result<bytes::By
 
 // ─── Google Docs ──────────────────────────────────────────────────────────────
 
-async fn extract_doc(id: &str, canonical_url: &str, cookie_header: &str) -> Result<SiteContent> {
-    let (markdown_content, title) = export_doc_single(id, cookie_header).await?;
+async fn extract_doc(
+    doc: &GoogleDocUrl,
+    canonical_url: &str,
+    cookie_header: &str,
+) -> Result<SiteContent> {
+    let (markdown_content, title) = export_doc_single(doc, cookie_header).await?;
     let mut markdown = markdown_content;
-    append_doc_comments(id, cookie_header, &mut markdown).await;
+    append_doc_comments(doc, cookie_header, &mut markdown).await;
 
     Ok(SiteContent {
         markdown,
@@ -224,8 +259,11 @@ async fn extract_doc(id: &str, canonical_url: &str, cookie_header: &str) -> Resu
 }
 
 /// Export a single-tab Google Doc as HTML markdown. Returns `(markdown, title)`.
-async fn export_doc_single(id: &str, cookie_header: &str) -> Result<(String, Option<String>)> {
-    let html_url = format!("https://docs.google.com/document/d/{id}/export?format=html");
+async fn export_doc_single(
+    doc: &GoogleDocUrl,
+    cookie_header: &str,
+) -> Result<(String, Option<String>)> {
+    let html_url = doc.export_url("format=html");
     let html_bytes = fetch_export(&html_url, cookie_header).await?;
     let html = String::from_utf8_lossy(&html_bytes);
     let title = extract_html_title(&html);
@@ -239,8 +277,8 @@ async fn export_doc_single(id: &str, cookie_header: &str) -> Result<(String, Opt
 }
 
 /// Fetch `.docx` and append parsed comments/suggestions to `markdown`.
-async fn append_doc_comments(id: &str, cookie_header: &str, markdown: &mut String) {
-    let docx_url = format!("https://docs.google.com/document/d/{id}/export?format=docx");
+async fn append_doc_comments(doc: &GoogleDocUrl, cookie_header: &str, markdown: &mut String) {
+    let docx_url = doc.export_url("format=docx");
     match fetch_export(&docx_url, cookie_header).await {
         Ok(docx_bytes) => match parse_docx_comments(&docx_bytes) {
             Ok(annotations) if !annotations.is_empty() => {
@@ -268,15 +306,19 @@ fn extract_html_title(html: &str) -> Option<String> {
 
 // ─── Google Sheets ────────────────────────────────────────────────────────────
 
-async fn extract_sheet(id: &str, canonical_url: &str, cookie_header: &str) -> Result<SiteContent> {
-    let xlsx_url = format!("https://docs.google.com/spreadsheets/d/{id}/export?format=xlsx");
+async fn extract_sheet(
+    doc: &GoogleDocUrl,
+    canonical_url: &str,
+    cookie_header: &str,
+) -> Result<SiteContent> {
+    let xlsx_url = doc.export_url("format=xlsx");
     let xlsx_bytes = fetch_export(&xlsx_url, cookie_header).await?;
 
     let markdown_content = match xlsx_to_all_sheets_markdown(&xlsx_bytes) {
         Ok(md) if !md.is_empty() => md,
         Ok(_) | Err(_) => {
             tracing::debug!("xlsx parsing produced no content, falling back to CSV");
-            let csv_url = format!("https://docs.google.com/spreadsheets/d/{id}/export?format=csv");
+            let csv_url = doc.export_url("format=csv");
             let csv_bytes = fetch_export(&csv_url, cookie_header).await?;
             csv_to_markdown(&String::from_utf8_lossy(&csv_bytes))
         }
@@ -301,14 +343,18 @@ async fn extract_sheet(id: &str, canonical_url: &str, cookie_header: &str) -> Re
 
 // ─── Google Slides ────────────────────────────────────────────────────────────
 
-async fn extract_slide(id: &str, canonical_url: &str, cookie_header: &str) -> Result<SiteContent> {
-    let txt_url = format!("https://docs.google.com/presentation/d/{id}/export?format=txt");
+async fn extract_slide(
+    doc: &GoogleDocUrl,
+    canonical_url: &str,
+    cookie_header: &str,
+) -> Result<SiteContent> {
+    let txt_url = doc.export_url("format=txt");
     let txt_bytes = fetch_export(&txt_url, cookie_header).await?;
     let slide_text = String::from_utf8_lossy(&txt_bytes).into_owned();
 
     let mut markdown = format!("## Presentation Notes\n\n{slide_text}");
 
-    let pptx_url = format!("https://docs.google.com/presentation/d/{id}/export?format=pptx");
+    let pptx_url = doc.export_url("format=pptx");
     match fetch_export(&pptx_url, cookie_header).await {
         Ok(pptx_bytes) => match parse_pptx_comments(&pptx_bytes) {
             Ok(comments) if !comments.is_empty() => {
@@ -446,6 +492,38 @@ mod tests {
         // `u` must be followed by a numeric account index.
         assert!(parse_google_url("https://docs.google.com/document/u/x/d/DOCID9/edit").is_none());
         assert!(parse_google_url("https://docs.google.com/document/u/d/DOCID9/edit").is_none());
+    }
+
+    #[test]
+    fn export_urls_keep_the_account_index() {
+        for (url, expected) in [
+            (
+                "https://docs.google.com/document/u/0/d/DOCID9/edit",
+                "https://docs.google.com/document/u/0/d/DOCID9/export?format=html",
+            ),
+            (
+                "https://docs.google.com/spreadsheets/u/12/d/DOCID9/edit",
+                "https://docs.google.com/spreadsheets/u/12/d/DOCID9/export?format=html",
+            ),
+            // Workspace prefix together with the account index.
+            (
+                "https://docs.google.com/a/example.com/presentation/u/2/d/DOCID9/edit",
+                "https://docs.google.com/presentation/u/2/d/DOCID9/export?format=html",
+            ),
+            // Account index before the kind.
+            (
+                "https://docs.google.com/u/3/document/d/DOCID9/edit",
+                "https://docs.google.com/document/u/3/d/DOCID9/export?format=html",
+            ),
+            // No account index: unchanged shape.
+            (
+                "https://docs.google.com/document/d/DOCID9/edit",
+                "https://docs.google.com/document/d/DOCID9/export?format=html",
+            ),
+        ] {
+            let parsed = parse_google_url(url).unwrap_or_else(|| panic!("{url}"));
+            assert_eq!(parsed.export_url("format=html"), expected, "{url}");
+        }
     }
 
     #[test]

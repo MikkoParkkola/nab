@@ -99,6 +99,34 @@ fn twitter_provider_does_not_match_mirror_article_hosts() {
 }
 
 #[test]
+fn reddit_old_frontend_html_fixture_yields_the_post_fields() {
+    // When the JSON endpoint refuses us, the rule falls back to the
+    // server-rendered old.reddit.com page; its selectors must still read a
+    // thread layout like the one old Reddit serves.
+    let cfg = SiteRuleConfig::from_toml(include_str!("defaults/reddit.toml")).unwrap();
+    let html = r#"<html><body>
+        <div class="redditname"><a href="/r/rust/">rust</a></div>
+        <div class="entry">
+          <p class="title"><a class="title" href="/x">Fixture thread title</a></p>
+          <p class="tagline">submitted by <a class="author">fixture_user</a></p>
+          <div class="score"><span class="number">42</span> points</div>
+          <div class="usertext-body"><div class="md"><p>Fixture self text.</p></div></div>
+        </div></body></html>"#;
+    let fields = extract_css_fields(html, &cfg.fallback[0].css);
+    assert_eq!(
+        fields.get("title").map(String::as_str),
+        Some("Fixture thread title")
+    );
+    assert_eq!(
+        fields.get("author").map(String::as_str),
+        Some("fixture_user")
+    );
+    assert_eq!(fields.get("subreddit").map(String::as_str), Some("rust"));
+    let selftext = fields.get("selftext").cloned().unwrap_or_default();
+    assert!(selftext.contains("Fixture self text"), "{selftext}");
+}
+
+#[test]
 fn youtube_provider_matches_watch_and_short_urls() {
     let p = youtube_provider();
     assert!(p.matches("https://youtube.com/watch?v=abc123"));
