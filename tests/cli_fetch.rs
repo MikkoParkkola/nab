@@ -1151,3 +1151,126 @@ fn render_flags_with_a_file_destination_are_refused() {
 
     assert!(!path.exists(), "nothing may be written");
 }
+
+/// Plain-text response of `body`, optionally gzip-encoded on the wire.
+fn text_response(body: &[u8], gzip: bool) -> Vec<u8> {
+    let (payload, encoding) = if gzip {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(body).expect("gzip body");
+        (
+            encoder.finish().expect("finish gzip"),
+            "Content-Encoding: gzip\r\n",
+        )
+    } else {
+        (body.to_vec(), "")
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n{encoding}Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        payload.len()
+    );
+    let mut response = head.into_bytes();
+    response.extend_from_slice(&payload);
+    response
+}
+
+/// Fetch one proxied response as `--format json`; returns the parsed output
+/// and the command's stderr.
+fn fetch_json(response: Vec<u8>) -> (serde_json::Value, String) {
+    fetch_json_with(response, &[])
+}
+
+/// [`fetch_json`] with extra command-line arguments (before the URL).
+fn fetch_json_with(response: Vec<u8>, extra: &[&str]) -> (serde_json::Value, String) {
+    let (proxy_url, proxy_result) = spawn_test_proxy(response, |_| {});
+    let output = nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--format",
+            "json",
+            "--proxy",
+            &proxy_url,
+        ])
+        .args(extra)
+        .arg(format!("{PROXY_TEST_ORIGIN}/doc.txt"))
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .output()
+        .expect("run nab");
+    wait_for_test_proxy(&proxy_result);
+    assert!(output.status.success(), "{output:?}");
+    let json = serde_json::from_slice(&output.stdout).expect("json output");
+    (json, String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+#[test]
+fn a_body_exactly_at_the_cap_is_not_flagged_truncated() {
+    let body = vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE];
+    let (json, stderr) = fetch_json(text_response(&body, false));
+    assert!(json.get("truncated").is_none(), "{json}");
+    assert!(!stderr.contains("TRUNCATED"), "{stderr}");
+}
+
+#[test]
+fn an_oversized_body_is_flagged_truncated_in_json_and_on_stderr() {
+    let body = vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE + 1];
+    let (json, stderr) = fetch_json(text_response(&body, false));
+    assert!(
+        json["truncated"]
+            .as_str()
+            .is_some_and(|n| n.contains("TRUNCATED"))
+    );
+    assert!(stderr.contains("TRUNCATED"), "{stderr}");
+}
+
+#[test]
+fn a_gzip_body_is_judged_by_decoded_bytes_not_wire_bytes() {
+    // The wire body is tiny; only the decoded size can cross the cap.
+    let over = vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE + 1];
+    let (json, _) = fetch_json(text_response(&over, true));
+    assert!(json.get("truncated").is_some(), "{json}");
+
+    let exact = vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE];
+    let (json, stderr) = fetch_json(text_response(&exact, true));
+    assert!(json.get("truncated").is_none(), "{json}");
+    assert!(!stderr.contains("TRUNCATED"), "{stderr}");
+}
+
+#[test]
+fn a_json_run_writing_markdown_to_a_file_keeps_the_cap_note_in_the_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("page.md");
+    let body = vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE + 1];
+
+    fetch_json_with(
+        text_response(&body, false),
+        &["-o", path.to_str().expect("utf-8 temp path")],
+    );
+
+    let written = fs::read(&path).expect("file written");
+    assert!(
+        written.starts_with(b"[TRUNCATED"),
+        "file starts with {:?}",
+        &written[..40]
+    );
+}
+
+#[test]
+fn a_binary_body_exactly_at_the_cap_is_saved_whole() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("exact.bin");
+    let mut body = PNG_BYTES.to_vec();
+    body.resize(nab::DEFAULT_MAX_BODY_SIZE, 0xff);
+
+    fetch_into(
+        &path,
+        http_bytes_response("200 OK", Some("application/zip"), &body),
+        "full",
+    )
+    .success()
+    .stdout(predicate::str::contains("Saved"));
+
+    assert_eq!(fs::read(&path).expect("saved"), body);
+}
