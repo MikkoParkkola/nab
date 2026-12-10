@@ -2,9 +2,10 @@
 //! extraction, and balanced-JSON parser.
 
 use super::helpers::{
-    collect_text_from_json, first_rendered, strings_longest_first, strip_html_comment_wrapper,
+    Rendered, collect_text_from_json, first_rendered_with_origin, strings_longest_first,
+    strip_html_comment_wrapper,
 };
-use super::nextjs::extract_nextjs_content;
+use super::nextjs::extract_nextjs_candidate;
 use crate::content::spa_extract::SpaSource;
 
 /// Extract content from inline `<script>` variable assignments.
@@ -71,13 +72,19 @@ pub(crate) fn extract_inline_script_json_with_source(html: &str) -> Option<(Stri
             })
         })
     };
-    if let Some(content) = first_named(PAGE_DATA_PATTERNS, Scope::PageDataOnly) {
-        return Some((content, SpaSource::Framework));
+    if let Some((text, recovered)) = first_named(PAGE_DATA_PATTERNS, Scope::PageDataOnly) {
+        // Prose recovered from a compiled module is only part of the page.
+        let source = if recovered {
+            SpaSource::GenericAssignment
+        } else {
+            SpaSource::Framework
+        };
+        return Some((text, source));
     }
     // A store still outranks the catch-all scraper, and skipping the scraper
     // here keeps it from rescanning a multi-megabyte store at every `=`.
-    if let Some(content) = first_named(STORE_PATTERNS, Scope::Any) {
-        return Some((content, SpaSource::GenericAssignment));
+    if let Some((text, _)) = first_named(STORE_PATTERNS, Scope::Any) {
+        return Some((text, SpaSource::GenericAssignment));
     }
 
     // Only fills thin pages now, so take the longest hit on the page rather
@@ -91,8 +98,8 @@ pub(crate) fn extract_inline_script_json_with_source(html: &str) -> Option<(Stri
                 PAGE_DATA_PATTERNS,
             )
         })
-        .max_by_key(String::len)
-        .map(|content| (content, SpaSource::GenericAssignment))
+        .max_by_key(|(text, _)| text.len())
+        .map(|(text, _)| (text, SpaSource::GenericAssignment))
 }
 
 /// The first assignment `pattern = {...}` in the script that yields content.
@@ -103,7 +110,7 @@ fn extract_content_from_named_inline_assignment(
     pattern: &str,
     min_content_len: usize,
     scope: Scope,
-) -> Option<String> {
+) -> Option<Rendered> {
     script_text
         .match_indices(pattern)
         .find_map(|(start_idx, _)| {
@@ -123,8 +130,8 @@ fn extract_content_from_generic_inline_assignments(
     script_text: &str,
     min_content_len: usize,
     page_data_targets: &[&str],
-) -> Option<String> {
-    let mut best: Option<String> = None;
+) -> Option<Rendered> {
+    let mut best: Option<Rendered> = None;
     let mut search_from = 0;
 
     while let Some(eq_offset) = script_text[search_from..].find('=') {
@@ -152,8 +159,8 @@ fn extract_content_from_generic_inline_assignments(
             .iter()
             .any(|target| assigned_to.ends_with(target));
         if let Some(content) = content.filter(|_| !is_page_data) {
-            let current_best_len = best.as_deref().map_or(0, str::len);
-            if content.len() > current_best_len {
+            let current_best_len = best.as_ref().map_or(0, |(text, _)| text.len());
+            if content.0.len() > current_best_len {
                 best = Some(content);
             }
         }
@@ -184,7 +191,7 @@ fn extract_content_from_json_slice(
     json_start: &str,
     min_content_len: usize,
     scope: Scope,
-) -> (Option<String>, usize) {
+) -> (Option<Rendered>, usize) {
     let Some(json_str) = extract_balanced_json(json_start) else {
         return (None, 0);
     };
@@ -201,11 +208,11 @@ fn extract_content_from_json_slice(
         .get("props")
         .is_some_and(|props| props.get("pageProps").is_some());
     if is_next_envelope || scope == Scope::PageDataOnly {
-        return (extract_nextjs_content(&data), consumed);
+        return (extract_nextjs_candidate(&data), consumed);
     }
 
-    let content = extract_nextjs_content(&data)
-        .or_else(|| first_rendered(strings_longest_first(&data, min_content_len)));
+    let content = extract_nextjs_candidate(&data)
+        .or_else(|| first_rendered_with_origin(strings_longest_first(&data, min_content_len)));
     (content, consumed)
 }
 
@@ -263,7 +270,7 @@ pub fn extract_balanced_json(s: &str) -> Option<&str> {
 /// HTML comment wrappers (`<!--` / `-->`), and searches recursively for
 /// text content. Also handles pre-fetched API response envelopes where the
 /// `body` field contains a nested JSON string.
-pub(crate) fn extract_hidden_code_json(document: &scraper::Html) -> Option<String> {
+pub(crate) fn extract_hidden_code_json(document: &scraper::Html) -> Option<Rendered> {
     const MIN_CONTENT_LEN: usize = 200;
 
     let selector = scraper::Selector::parse("code").ok()?;
@@ -293,7 +300,7 @@ pub(crate) fn extract_hidden_code_json(document: &scraper::Html) -> Option<Strin
         .filter(|s| s.len() >= MIN_CONTENT_LEN)
         .collect();
     candidates.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    first_rendered(candidates)
+    first_rendered_with_origin(candidates)
 }
 
 /// Unwrap pre-fetched API response envelopes from a JSON value.
@@ -439,7 +446,7 @@ mod tests {
         let document = scraper::Html::parse_document(html);
         let result = extract_hidden_code_json(&document);
         assert!(result.is_some());
-        let content = result.unwrap();
+        let content = result.unwrap().0;
         assert!(
             content.contains("substantial article body"),
             "got: {content}"
@@ -462,7 +469,7 @@ mod tests {
         let document = scraper::Html::parse_document(&html);
         let result = extract_hidden_code_json(&document);
         assert!(result.is_some());
-        assert!(result.unwrap().contains("marketplace fraud"));
+        assert!(result.unwrap().0.contains("marketplace fraud"));
     }
 
     #[test]

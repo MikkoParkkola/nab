@@ -81,84 +81,81 @@ pub fn extract_spa_data(html: &str) -> Option<String> {
 pub fn extract_spa_candidate(html: &str) -> Option<SpaCandidate> {
     // An extractor that finds nothing, or only text that renders empty
     // (metadata-only JSON-LD, a compiled script module), is a miss: the chain
-    // goes on to the next extractor instead of stopping on it.
-    let hit = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
-    let framework = |text: Option<String>| {
-        hit(text).map(|text| SpaCandidate {
-            text,
-            source: SpaSource::Framework,
-        })
-    };
+    // goes on to the next extractor instead of stopping on it. Text read back
+    // out of a compiled script module is only part of the page (its plain
+    // string literals), so every extractor's result goes through `rank`: such
+    // prose is held, ranks with the catch-all scraper, fills a thin result and
+    // never replaces a server-rendered article.
     let document = scraper::Html::parse_document(html);
 
-    // Page data from a script tag. Text read back out of a compiled script
-    // module is only part of the page (its plain string literals), so it ranks
-    // with the catch-all scraper: it fills a thin result and never replaces a
-    // server-rendered article.
-    let ranked = |text: String, recovered: bool| SpaCandidate {
-        text,
-        source: if recovered {
-            SpaSource::GenericAssignment
-        } else {
-            SpaSource::Framework
-        },
-    };
-    let script_data = |selector: &str| {
-        spa::nextjs::try_extract_script_candidate(&document, selector)
-            .map(|(text, recovered)| ranked(text, recovered))
-    };
-
     // Try __NEXT_DATA__ (Next.js, highest priority, most structured), then
-    // __NUXT_DATA__ / __nuxt-data (Nuxt.js). Recovered prose is held back: from
-    // here on, a later candidate replaces it only if it is a Framework hit.
-    let mut recovered_fallback: Option<SpaCandidate> = None;
+    // __NUXT_DATA__ / __nuxt-data (Nuxt.js). From the first held recovery on, a
+    // later candidate replaces it only if it is a Framework hit.
+    let mut held: Option<SpaCandidate> = None;
     for selector in [
         "script#__NEXT_DATA__",
         "script#__NUXT_DATA__",
         "script#__nuxt-data",
     ] {
-        if let Some(found) = script_data(selector) {
-            if found.source == SpaSource::Framework {
-                return Some(found);
-            }
-            recovered_fallback.get_or_insert(found);
+        let found = spa::nextjs::try_extract_script_candidate(&document, selector);
+        if let Some(found) = rank(found, &mut held) {
+            return Some(found);
         }
     }
 
     // Try SvelteKit fetched data blocks
-    if let Some(found) = framework(spa::sveltekit::extract_sveltekit_data(&document)) {
+    let found = spa::sveltekit::extract_sveltekit_data(&document);
+    if let Some(found) = rank(found, &mut held) {
         return Some(found);
     }
 
     // Try Gatsby SSR data blocks
-    if let Some(found) = framework(spa::gatsby::extract_gatsby_data(&document, html)) {
+    let found = spa::gatsby::extract_gatsby_data(&document, html);
+    if let Some(found) = rank(found, &mut held) {
         return Some(found);
     }
 
     // Try Angular Universal transfer state
-    if let Some(found) = framework(spa::angular::extract_angular_universal_state(&document)) {
+    let found = spa::angular::extract_angular_universal_state(&document);
+    if let Some(found) = rank(found, &mut held) {
         return Some(found);
     }
 
     // Try JSON-LD structured data (Schema.org — widely used by modern blogs)
-    if let Some((text, recovered)) = spa::jsonld::extract_jsonld_candidate(&document) {
-        let found = ranked(text, recovered);
-        if found.source == SpaSource::Framework {
-            return Some(found);
-        }
-        recovered_fallback.get_or_insert(found);
+    let found = spa::jsonld::extract_jsonld_candidate(&document);
+    if let Some(found) = rank(found, &mut held) {
+        return Some(found);
     }
 
     // Try inline script variable assignments (window.__NEXT_DATA__ = {...}, etc.)
     if let Some((text, source)) = spa::inline::extract_inline_script_json_with_source(html)
-        && let Some(text) = hit(Some(text))
-        && (source == SpaSource::Framework || recovered_fallback.is_none())
+        && (source == SpaSource::Framework || held.is_none())
     {
         return Some(SpaCandidate { text, source });
     }
 
     // Try hidden <code> elements with JSON (LinkedIn-style SPA hydration).
-    framework(spa::inline::extract_hidden_code_json(&document)).or(recovered_fallback)
+    let found = spa::inline::extract_hidden_code_json(&document);
+    rank(found, &mut held).or(held)
+}
+
+/// The one ranking rule for an extractor's result: complete text is a
+/// [`SpaSource::Framework`] hit and ends the chain; text recovered from a
+/// compiled script module is held (the first one kept) as a
+/// [`SpaSource::GenericAssignment`] fallback and the chain goes on.
+fn rank(found: Option<spa::helpers::Rendered>, held: &mut Option<SpaCandidate>) -> Option<SpaCandidate> {
+    let (text, recovered) = found?;
+    if !recovered {
+        return Some(SpaCandidate {
+            text,
+            source: SpaSource::Framework,
+        });
+    }
+    held.get_or_insert(SpaCandidate {
+        text,
+        source: SpaSource::GenericAssignment,
+    });
+    None
 }
 
 #[cfg(test)]

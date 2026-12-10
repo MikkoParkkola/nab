@@ -31,19 +31,17 @@ pub(super) fn strings_longest_first(value: &serde_json::Value, min_len: usize) -
     out
 }
 
-/// Render `candidates` in order and return the first that is content.
-/// An empty render is a miss (see [`render_with_origin`]).
-pub(super) fn first_rendered(candidates: impl IntoIterator<Item = String>) -> Option<String> {
-    first_rendered_with_origin(candidates).map(|(text, _)| text)
-}
+/// Rendered text and whether it was recovered from a compiled script module
+/// (see [`first_rendered_with_origin`]). Every extractor that uses the shared
+/// renderer returns this, so the chain ranks recovered prose by one rule.
+pub(crate) type Rendered = (String, bool);
 
-/// Like [`first_rendered`], also saying whether the winning text was read back
-/// out of a compiled script module. That text is whatever the module's plain
+/// Render `candidates` and return the first complete one, and whether the text
+/// was read back out of a compiled script module. An empty render is a miss
+/// (see [`render_with_origin`]). Recovered text is whatever the module's plain
 /// string literals hold, so it can be only part of the page and must not
-/// outrank a server-rendered article.
-///
-/// A complete candidate anywhere in the list beats a recovered one, however
-/// the two order; the first recovered text is the fallback when none is complete.
+/// outrank a server-rendered article: it is held back as a fallback that wins
+/// only when no candidate renders complete, however the candidates are ordered.
 pub(super) fn first_rendered_with_origin(
     candidates: impl IntoIterator<Item = String>,
 ) -> Option<(String, bool)> {

@@ -35,25 +35,29 @@ pub fn extract_nextjs_content(data: &serde_json::Value) -> Option<String> {
 
 /// [`extract_nextjs_content`] plus whether the text came from a compiled script
 /// module (see `first_rendered_with_origin`).
-fn extract_nextjs_candidate(data: &serde_json::Value) -> Option<(String, bool)> {
+pub(super) fn extract_nextjs_candidate(data: &serde_json::Value) -> Option<(String, bool)> {
     const MIN_CONTENT_LEN: usize = 200;
 
     let page_props = data.get("props")?.get("pageProps")?;
-    let (body, summaries) = content_candidates(page_props, MIN_CONTENT_LEN);
+    let candidates = content_candidates(page_props, MIN_CONTENT_LEN);
+    let summaries = candidates.summaries.clone();
 
     // Page content first; a summary only when nothing else renders.
-    first_rendered_with_origin(body).or_else(|| first_rendered_with_origin(summaries))
+    best_body(candidates).or_else(|| first_rendered_with_origin(summaries))
 }
 
-/// Candidate strings of a `pageProps` tree, as `(body, summaries)`, each longest
-/// first. `body` is every named body field occurrence, then every other long
-/// string (unknown CMS shapes, a compiled module's `compiledSource`).
-/// `summaries` are the `excerpt`/`description`/`summary` values: shorter
-/// teasers that must neither beat the body nor count as it.
-fn content_candidates(
-    page_props: &serde_json::Value,
-    min_len: usize,
-) -> (Vec<String>, Vec<String>) {
+/// Candidate strings of a `pageProps` tree, each list longest first. `body` is
+/// every named body field occurrence; `others` is every other long string
+/// (unknown CMS shapes, a compiled module's `compiledSource`). `summaries` are
+/// the `excerpt`/`description`/`summary` values: shorter teasers that must
+/// neither beat the body nor count as it.
+struct Candidates {
+    body: Vec<String>,
+    others: Vec<String>,
+    summaries: Vec<String>,
+}
+
+fn content_candidates(page_props: &serde_json::Value, min_len: usize) -> Candidates {
     const BODY_KEYS: &[&str] = &[
         "body",
         "bodyText",
@@ -88,14 +92,26 @@ fn content_candidates(
         found.sort_by_key(|text| std::cmp::Reverse(text.len()));
         found
     };
-    let mut body = by_keys(BODY_KEYS);
+    let body = by_keys(BODY_KEYS);
     let summaries = by_keys(SUMMARY_KEYS);
     let others: Vec<String> = strings_longest_first(page_props, min_len)
         .into_iter()
         .filter(|text| !body.contains(text) && !summaries.contains(text))
         .collect();
-    body.extend(others);
-    (body, summaries)
+    Candidates {
+        body,
+        others,
+        summaries,
+    }
+}
+
+/// The page's body content: a named body field, and only when none renders,
+/// any other long string. Prose recovered from a compiled module in a named
+/// field is not superseded by an unrecognised field (a long keyword list, say),
+/// so `others` are never tried once a named field yields text.
+fn best_body(candidates: Candidates) -> Option<(String, bool)> {
+    first_rendered_with_origin(candidates.body)
+        .or_else(|| first_rendered_with_origin(candidates.others))
 }
 
 /// Whether `pageProps` holds page content that renders (summaries do not
@@ -104,8 +120,7 @@ fn content_candidates(
 /// Shared by [`is_nextjs_metadata_only`] and webpack chunk discovery so the two
 /// cannot disagree.
 pub(super) fn page_props_have_content(page_props: &serde_json::Value) -> bool {
-    first_rendered_with_origin(content_candidates(page_props, 200).0)
-        .is_some_and(|(_, recovered)| !recovered)
+    best_body(content_candidates(page_props, 200)).is_some_and(|(_, recovered)| !recovered)
 }
 
 // ── Metadata-only detection ─────────────────────────────────────────────────

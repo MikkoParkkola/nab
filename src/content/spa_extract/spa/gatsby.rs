@@ -1,6 +1,6 @@
 //! Gatsby SSR data block extraction.
 
-use super::helpers::{first_rendered, strings_longest_first};
+use super::helpers::{Rendered, first_rendered_with_origin, strings_longest_first};
 
 /// Extract content from Gatsby's SSR data script blocks.
 ///
@@ -13,7 +13,7 @@ use super::helpers::{first_rendered, strings_longest_first};
 /// ```json
 /// {"componentChunkName":"...","result":{"pageContext":{...},"data":{...}}}
 /// ```
-pub(crate) fn extract_gatsby_data(document: &scraper::Html, html: &str) -> Option<String> {
+pub(crate) fn extract_gatsby_data(document: &scraper::Html, html: &str) -> Option<Rendered> {
     const MIN_CONTENT_LEN: usize = 200;
 
     if let Some(content) = extract_gatsby_ssr_tags(document, MIN_CONTENT_LEN) {
@@ -29,7 +29,7 @@ pub(crate) fn extract_gatsby_data(document: &scraper::Html, html: &str) -> Optio
 }
 
 /// Scan `<script type="application/json" data-gatsby-ssr>` tags for content.
-fn extract_gatsby_ssr_tags(document: &scraper::Html, min_len: usize) -> Option<String> {
+fn extract_gatsby_ssr_tags(document: &scraper::Html, min_len: usize) -> Option<Rendered> {
     let sel =
         scraper::Selector::parse(r#"script[type="application/json"][data-gatsby-ssr]"#).ok()?;
 
@@ -48,7 +48,7 @@ fn extract_gatsby_ssr_tags(document: &scraper::Html, min_len: usize) -> Option<S
     }
 
     candidates.sort_by_key(|text| std::cmp::Reverse(text.len()));
-    first_rendered(candidates)
+    first_rendered_with_origin(candidates)
 }
 
 #[cfg(test)]
@@ -82,7 +82,7 @@ mod tests {
 
         let result = extract_gatsby_data(&scraper::Html::parse_document(&html), &html);
         assert!(result.is_some(), "expected content, got None");
-        let content = result.unwrap();
+        let content = result.unwrap().0;
         assert!(content.contains("Gatsby is a React-based"));
     }
 

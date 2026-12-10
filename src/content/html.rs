@@ -242,7 +242,7 @@ where
 {
     // Try SPA data extraction first (Next.js, Nuxt, etc.)
     let spa_candidate = if options.allow_spa_extraction {
-        // An empty candidate is metadata-only JSON-LD (see `render_spa_content`).
+        // An empty candidate is metadata-only JSON-LD (see `render_with_origin`).
         spa_extractor(html).filter(|candidate| !candidate.text.trim().is_empty())
     } else {
         None
