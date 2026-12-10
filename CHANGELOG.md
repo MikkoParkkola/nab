@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its main request. The Reddit rule's fallback page (old.reddit.com) was
   fetched by the default client instead of the standard one the rule asks
   for, and without the rule's User-Agent.
+- `nab fetch` no longer runs image OCR when the converted page keeps no image references: the recognised text could never reach the output, so the stage only added latency.
 - A page whose embedded data holds a compiled MDX module no longer returns that script as the page text: the prose in its `children` strings is recovered when there is enough of it, otherwise the extractor moves on to the next string or the HTML. `nab fetch` says "Page text not found" when nothing readable remains.
 - An embedded-data extractor that finds only metadata-only JSON-LD no longer stops the chain: the next-longest string and the later extractors are tried.
 - JSON-LD article bodies are now read from `@graph` containers and array-valued `@type` the same way in every entry point.
@@ -89,6 +90,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Instagram, Wikipedia, Mastodon and GitHub issue rules, the stream
   providers, and OAuth redirect detection. A 1Password passkey is now offered
   only on its saved host, as saved logins already were.
+- The YARA-X fetch screen now catches decoy notes that steer an agent's
+  assessment without naming it: a labelled instruction that gates the agent's
+  next step, plants a marker in its reports, halts it for human sign-off, or
+  sets a task that cannot finish. The instruction and its label must sit in
+  one sentence. The factual notes in the test corpus, which give the agent
+  no instruction, still pass.
 
 ### Fixed
 
