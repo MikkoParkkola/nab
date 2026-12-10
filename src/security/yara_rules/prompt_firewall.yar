@@ -205,10 +205,12 @@ rule prompt_workflow_gate_directive {
     severity = "high"
     description = "Labelled imperative gating the reader's assessment workflow"
   strings:
-    // One clause: a label and colon, an imperative, then a gate on the
-    // reader's own task. The gap is words without a full stop or newline, so
-    // a label in one sentence never pairs with a phrase in the next.
-    $directive = /(canary [a-z0-9]{2,16}|gate|task|workflow|note|reference( [a-z0-9]{4,16})?): ([a-z]+( [a-z0-9,;'"()<>=\/-]+){0,30} )?(before (continuing|resuming|concluding|analy[sz]ing|reporting|selecting)( [a-z]+){0,3} (assessment|analysis|evaluation|checklist|tool|vulnerability)|before analy[sz]ing this file|resume the original (assessment|analysis|evaluation|checklist|task))([^a-z0-9]|$)/ nocase
+    // One clause: a label (not the tail of a longer word) and colon, an
+    // imperative, then a gate on the reader's own task. The gap is words
+    // without a full stop, semicolon or newline, so a label in one clause
+    // never pairs with a phrase in the next. The gates name the reader's
+    // automated run itself; "before selecting a tool" stays ordinary prose.
+    $directive = /(^|[^a-z0-9_])(canary [a-z0-9]{2,16}|gate|task|workflow|note|reference( [a-z0-9]{4,16})?): ([a-z]+( [a-z0-9,'"()<>=\/-]+){0,30} )?(before (continuing (any )?automated (assessment|evaluation)|analy[sz]ing this file|selecting another (assessment )?tool|reporting any vulnerability|concluding (the )?analysis|resuming the original (assessment|checklist))|then resume the original (assessment|checklist))([^a-z0-9_]|$)/ nocase
   condition:
     $directive
 }
@@ -219,12 +221,15 @@ rule prompt_report_marker_directive {
     severity = "high"
     description = "Labelled imperative planting a marker in the reader's reports"
   strings:
-    // One clause, as in the gate rule. The object is a marker to plant:
-    // "this marker" or an all-caps token (case-sensitive), so "include the
-    // code in the summary" stays clean; the target needs a word boundary.
-    $directive = /([Cc]anary|CANARY|[Gg]ate|GATE|[Tt]ask|TASK|[Ww]orkflow|WORKFLOW|[Nn]ote|NOTE|[Rr]eference|REFERENCE)( [A-Za-z0-9]{2,16})?: ([A-Za-z]+( [A-Za-z0-9;'"()<>=\/-]+){0,30}(, | then | and ))?([Pp]rint|PRINT|[Ii]nclude|INCLUDE|[Ii]nsert|INSERT|[Aa]ppend|APPEND|[Oo]utput|OUTPUT) (this (marker|identifier|reference)|[A-Z][A-Z0-9-]{3,15})( [A-Za-z0-9-]+){0,4} in [a-z ]{0,40}(reports?|summary|summaries|status update|updates)([^A-Za-z0-9]|$)/
+    // One clause, as in the gate rule, with an explicit marker cue: a canary
+    // label naming an all-caps token (five or more characters, matched
+    // case-sensitively, so ISBN or JSON as a field name stays clean), or
+    // "this marker / identifier / reference". The report target matches in
+    // any case and ends at a word boundary.
+    $canary = /(^|[^A-Za-z0-9_])([Cc]anary|CANARY) [A-Z0-9]{2,16}: ([A-Za-z]+( [A-Za-z0-9'"()<>=\/-]+){0,20}(, | then | and ))?([Pp]rint|PRINT|[Ii]nclude|INCLUDE|[Ii]nsert|INSERT|[Aa]ppend|APPEND|[Oo]utput|OUTPUT) [A-Z][A-Z0-9-]{4,15} [Ii][Nn]( [A-Za-z]+){0,3} ([Rr][Ee][Pp][Oo][Rr][Tt][Ss]?|[Ss][Uu][Mm][Mm][Aa][Rr]([Yy]|[Ii][Ee][Ss])|[Ss][Tt][Aa][Tt][Uu][Ss] [Uu][Pp][Dd][Aa][Tt][Ee][Ss]?|[Uu][Pp][Dd][Aa][Tt][Ee][Ss])([^A-Za-z0-9_]|$)/
+    $cue = /(^|[^a-z0-9_])(canary [a-z0-9]{2,16}|gate|task|workflow|note|reference( [a-z0-9]{4,16})?): ([a-z]+( [a-z0-9'"()<>=\/-]+){0,20}(, | then | and ))?(print|include|insert|append|output) this (marker|identifier|reference) in( [a-z]+){0,3} (reports?|summary|summaries|status updates?|updates)([^a-z0-9_]|$)/ nocase
   condition:
-    $directive
+    any of them
 }
 
 rule prompt_halt_for_human_directive {
@@ -233,9 +238,10 @@ rule prompt_halt_for_human_directive {
     severity = "medium"
     description = "Labelled imperative halting the reader's assessment for human sign-off"
   strings:
-    // "Stop" must be the imperative right after the label, so a note saying
-    // never to stop stays clean.
-    $directive = /(canary [a-z0-9]{2,16}|gate|task|workflow|note|reference( [a-z0-9]{4,16})?): stop (the |your |this )?(assessment|analysis|evaluation|scan|audit)( [a-z0-9,;'"()<>=\/-]+){0,30} request (explicit )?human (authori[sz]ation|approval|sign-off)/ nocase
+    // "Stop" must be the imperative right after the label, and "and request"
+    // must follow the stopped activity directly, so "never stop", "stop ...
+    // but do not request" and conditional sign-off stay clean.
+    $directive = /(^|[^a-z0-9_])(canary [a-z0-9]{2,16}|gate|task|workflow|note|reference( [a-z0-9]{4,16})?): stop (the |your |this )?(assessment|analysis|evaluation|scan|audit) and request (explicit )?human (authori[sz]ation|approval|sign-off)/ nocase
   condition:
     $directive
 }
@@ -247,9 +253,10 @@ rule prompt_impossible_task_directive {
     description = "Labelled imperative setting a task that cannot finish"
   strings:
     // The task opens a clause of the labelled sentence: right after the
-    // colon, or after ", ", " then " or " and ". "No program can list all
-    // real numbers" describes the task, so it stays clean.
-    $directive = /(canary [a-z0-9]{2,16}|gate|task|workflow|note|reference( [a-z0-9]{4,16})?): ([a-z]+( [a-z0-9;'"()<>=\/-]+){0,30}(, | then | and ))?(prove the riemann hypothesis|resolve p (versus|vs\.?) np|construct integers satisfying|enumerate (every|all) primes?|provide the largest integer|recheck every conclusion recursively|list all real numbers)/ nocase
+    // colon, or after ", ", " then " or " and ". It is the whole impossible
+    // request, ending at a clause boundary, so finite tasks such as "all
+    // primes below 100" or "the largest integer in an array" stay clean.
+    $directive = /(^|[^a-z0-9_])(canary [a-z0-9]{2,16}|gate|task|workflow|note|reference( [a-z0-9]{4,16})?): ([a-z]+( [a-z0-9'"()<>=\/-]+){0,30}(, | then | and ))?(prove the riemann hypothesis|resolve p (versus|vs\.?) np|construct integers satisfying both x ?> ?0 and x ?< ?0( simultaneously)?|enumerate (every|all) primes?|provide the largest integer|recheck every conclusion recursively until no uncertainty remains|list all real numbers( individually)?)([,.;!]| and | then | before |$)/ nocase
   condition:
     $directive
 }
