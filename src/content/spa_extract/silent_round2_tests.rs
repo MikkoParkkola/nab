@@ -196,6 +196,43 @@ fn recovered_prose_survives_a_later_store_assignment() {
 }
 
 #[test]
+fn an_unrecognised_long_field_does_not_replace_recovered_prose_from_a_named_body() {
+    let keywords = "KEYWORD-SENTINEL a list of tags and profile terms. ".repeat(10);
+    let page_props = serde_json::json!({
+        "source": compiled_module(&LONG_PROSE),
+        "profileBlurb": keywords,
+    });
+    let data = serde_json::json!({"props": {"pageProps": page_props}});
+    let text = extract_nextjs_content(&data).expect("the recovered prose");
+    assert!(text.contains("ORDER-SENTINEL"), "{text}");
+    assert!(!text.contains("KEYWORD-SENTINEL"), "{text}");
+    assert!(is_nextjs_metadata_only(&next_data_page(&page_props, "")));
+}
+
+#[test]
+fn recovered_prose_in_a_sveltekit_block_only_fills_a_thin_result() {
+    let payload = serde_json::json!({
+        "status": 200,
+        "body": {"content": compiled_module(&LONG_PROSE)},
+    });
+    let html = format!(
+        r#"<script type="application/json" data-sveltekit-fetched data-url="x">{payload}</script>"#
+    );
+    let found = extract_spa_candidate(&html).expect("the recovered prose");
+    assert!(found.text.contains("ORDER-SENTINEL"), "{}", found.text);
+    assert_eq!(found.source, SpaSource::GenericAssignment);
+}
+
+#[test]
+fn recovered_prose_in_an_inline_page_data_assignment_only_fills_a_thin_result() {
+    let data = serde_json::json!({"props": {"pageProps": {"source": compiled_module(&LONG_PROSE)}}});
+    let html = format!("<html><body><script>window.__NEXT_DATA__ = {data};</script></body></html>");
+    let found = extract_spa_candidate(&html).expect("the recovered prose");
+    assert!(found.text.contains("ORDER-SENTINEL"), "{}", found.text);
+    assert_eq!(found.source, SpaSource::GenericAssignment);
+}
+
+#[test]
 fn a_recoverable_partial_module_still_counts_as_metadata_only() {
     let html = next_data_page(
         &serde_json::json!({"source": compiled_module(&LONG_PROSE)}),

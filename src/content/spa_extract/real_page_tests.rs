@@ -1,6 +1,10 @@
-//! Tests over real pages. Each fixture is an unmodified capture kept under
+//! Tests over real pages. Each fixture is a sanitized capture kept under
 //! `tests/fixtures/`; the comment on each constant says where it came from.
-//! Expected content is derived from the fixture at test time, never quoted.
+//! Sanitizing replaced every text node and every JSON string value with
+//! same-length filler (equal text gets equal filler) and kept the markup, class
+//! names, JSON keys and structure, and the compiled module's code, so the
+//! extractors meet the same shapes and sizes as on the live page. Expected
+//! content is derived from the fixture at test time, never quoted.
 
 use crate::content::html::html_to_markdown_with_url;
 
@@ -68,6 +72,28 @@ fn strip_link_targets(markdown: &str) -> String {
     out
 }
 
+/// Every string in the JSON object assigned to `window.__PRELOADED_STATE__`.
+fn preloaded_state_strings(html: &str) -> Vec<String> {
+    fn collect(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| collect(v, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|v| collect(v, out)),
+            _ => {}
+        }
+    }
+    let at = html.find("__PRELOADED_STATE__").expect("store assignment");
+    let json = &html[at + html[at..].find('{').expect("store object")..];
+    let state: serde_json::Value = serde_json::Deserializer::from_str(json)
+        .into_iter()
+        .next()
+        .expect("a value")
+        .expect("valid store JSON");
+    let mut out = Vec::new();
+    collect(&state, &mut out);
+    out
+}
+
 fn store_page() -> String {
     use std::io::Read;
     let mut html = String::new();
@@ -127,6 +153,13 @@ fn real_store_page_returns_the_server_rendered_cards_not_the_app_store() {
     let store = extract_spa_candidate(&html).expect("the store yields a candidate");
     assert_eq!(store.source, SpaSource::GenericAssignment);
     let store_text = squash(&store.text);
+    // The competitor is the named store assignment, not something else.
+    assert!(
+        preloaded_state_strings(&html)
+            .iter()
+            .any(|s| squash(s).contains(&store_text)),
+        "the generic candidate does not come from the preloaded state"
+    );
     let card_only: Vec<String> = reference_summaries(&html)
         .into_iter()
         .filter(|summary| !store_text.contains(summary.as_str()))
@@ -187,6 +220,11 @@ fn real_mdx_post_returns_the_server_rendered_article_not_a_partial_module() {
     const SPAN: usize = 8;
     let reference = reference_paragraphs(MDX_POST);
     assert!(reference.len() >= 10, "fixture lost its article body");
+
+    // The competitor exists: the module still yields prose, and only as a thin,
+    // generic candidate.
+    let module = extract_spa_candidate(MDX_POST).expect("the module yields prose");
+    assert_eq!(module.source, SpaSource::GenericAssignment);
 
     let markdown = html_to_markdown_with_url(MDX_POST, Some(POST_URL));
     let output = squash(&markdown);
