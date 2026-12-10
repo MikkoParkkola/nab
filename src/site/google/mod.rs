@@ -81,31 +81,21 @@ struct GoogleDocUrl {
 
 /// Parse a Google Workspace URL into its components.
 fn parse_google_url(url: &str) -> Option<GoogleDocUrl> {
-    let lower = url.to_lowercase();
-    let base = lower.split('?').next().unwrap_or(&lower);
-
-    if !base.contains("docs.google.com/") {
-        return None;
-    }
-
-    let (kind, segment) = if base.contains("/document/d/") {
-        (DocKind::Doc, "/document/d/")
-    } else if base.contains("/spreadsheets/d/") {
-        (DocKind::Sheet, "/spreadsheets/d/")
-    } else if base.contains("/presentation/d/") {
-        (DocKind::Slide, "/presentation/d/")
-    } else {
-        return None;
-    };
-
-    let after_d = url.split(segment).nth(1)?;
-    let id = after_d
-        .split('/')
-        .next()
-        .filter(|s| !s.is_empty())?
-        .to_string();
-
-    Some(GoogleDocUrl { id, kind })
+    let parsed = crate::util::http_url_on_host(url, &["docs.google.com"])?;
+    // `/{kind}/d/{id}`, optionally after a Workspace prefix such as `/a/{domain}`.
+    let segments: Vec<&str> = parsed.path_segments()?.collect();
+    segments.windows(3).find_map(|w| {
+        let kind = match w[0].to_ascii_lowercase().as_str() {
+            "document" => DocKind::Doc,
+            "spreadsheets" => DocKind::Sheet,
+            "presentation" => DocKind::Slide,
+            _ => return None,
+        };
+        (w[1].eq_ignore_ascii_case("d") && !w[2].is_empty()).then(|| GoogleDocUrl {
+            id: w[2].to_string(),
+            kind,
+        })
+    })
 }
 
 // ─── Provider ─────────────────────────────────────────────────────────────────
@@ -120,11 +110,7 @@ impl SiteProvider for GoogleWorkspaceProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        let lower = url.to_lowercase();
-        lower.contains("docs.google.com/")
-            && (lower.contains("/document/d/")
-                || lower.contains("/spreadsheets/d/")
-                || lower.contains("/presentation/d/"))
+        parse_google_url(url).is_some()
     }
 
     async fn extract(
@@ -375,6 +361,20 @@ mod tests {
         assert!(!p.matches("https://drive.google.com/file/d/1ABC"));
         assert!(!p.matches("https://docs.google.com/forms/d/1ABC"));
         assert!(!p.matches("https://example.com/document/d/1ABC"));
+    }
+
+    #[test]
+    fn does_not_match_other_hosts_that_contain_docs_google_com() {
+        let p = GoogleWorkspaceProvider;
+        for url in [
+            "https://docs.google.com.evil.example/document/d/1ABC/edit",
+            "https://evil.example/docs.google.com/document/d/1ABC/edit",
+            "https://evil.example/?u=docs.google.com/document/d/1ABC",
+            "https://notdocs.google.com/document/d/1ABC/edit",
+        ] {
+            assert!(!p.matches(url), "{url}");
+            assert!(parse_google_url(url).is_none(), "{url}");
+        }
     }
 
     #[test]
