@@ -278,6 +278,7 @@ fn resolve_url(src: &str, base: Option<&url::Url>) -> Option<String> {
 /// [`FetchOcrEnricher::annotate_markdown`] could annotate: `![alt](url)` with a
 /// non-empty URL. Without one, OCR text could never reach the output. A stray
 /// `![` or a reference-style `![alt][id]` does not count.
+#[doc(hidden)]
 #[must_use]
 pub fn markdown_has_image_reference(markdown: &str) -> bool {
     let chars: Vec<char> = markdown.chars().collect();
