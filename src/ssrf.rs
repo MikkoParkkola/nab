@@ -753,10 +753,11 @@ pub fn validate_redirect_target_with_policy(
 /// `Content-Security-Policy` value added to a rendered top-level document.
 /// No `allow-popups`, so the page cannot open a window (a separate target a
 /// request guard cannot see); frames of any scheme and workers are refused for
-/// the same reason. Scripts still run, since SPAs need them.
+/// the same reason. Scripts still run, since SPAs need them. `connect-src`
+/// keeps script connections on http(s): Fetch does not pause WebSockets.
 #[doc(hidden)]
-pub const RENDER_CSP_SANDBOX: &str =
-    "sandbox allow-scripts allow-same-origin allow-forms; frame-src 'none'; worker-src 'none'";
+pub const RENDER_CSP_SANDBOX: &str = "sandbox allow-scripts allow-same-origin allow-forms; \
+     frame-src 'none'; worker-src 'none'; connect-src http: https:";
 
 /// Validates one request a browser is about to make (navigation, redirect hop
 /// or sub-resource).
@@ -775,6 +776,18 @@ pub const RENDER_CSP_SANDBOX: &str =
 /// Returns [`NabError::SsrfBlocked`] for a disallowed scheme, a denied address,
 /// or a name with at least one denied answer.
 pub fn validate_browser_request(url: &Url, policy: &SsrfPolicy) -> Result<(), NabError> {
+    browser_request_with_resolver(url, policy, |name, port| {
+        (name, port).to_socket_addrs().map(Iterator::collect)
+    })
+}
+
+/// [`validate_browser_request`] with the DNS lookup passed in, so tests can
+/// supply answers.
+fn browser_request_with_resolver(
+    url: &Url,
+    policy: &SsrfPolicy,
+    resolve: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+) -> Result<(), NabError> {
     if matches!(
         url.scheme(),
         "about" | "data" | "blob" | "chrome" | "chrome-extension" | "devtools"
@@ -787,11 +800,29 @@ pub fn validate_browser_request(url: &Url, policy: &SsrfPolicy) -> Result<(), Na
         return Ok(());
     };
     let port = url.port_or_known_default().unwrap_or(443);
-    let answers: Vec<SocketAddr> = (name, port)
-        .to_socket_addrs()
-        .map_err(|e| NabError::SsrfBlocked(format!("cannot resolve {name}: {e}")))?
-        .collect();
+    let answers = resolve(name, port)
+        .map_err(|e| NabError::SsrfBlocked(format!("cannot resolve {name}: {e}")))?;
     check_every_answer(name, &answers, policy)
+}
+
+/// Validates the first URL a browser render opens. Only `http`/`https` start a
+/// render: the local page schemes [`validate_browser_request`] lets through
+/// for sub-requests are refused here. Both browser paths call this before
+/// navigating.
+///
+/// # Errors
+///
+/// Returns [`NabError::SsrfBlocked`] for a non-http(s) scheme or any refusal
+/// from [`validate_browser_request`].
+#[doc(hidden)]
+pub fn validate_render_target(url: &Url, policy: &SsrfPolicy) -> Result<(), NabError> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(NabError::SsrfBlocked(format!(
+            "render target scheme '{}' is not http(s)",
+            url.scheme()
+        )));
+    }
+    validate_browser_request(url, policy)
 }
 
 /// Fails unless every answer passes `policy`; an empty answer set fails too.
@@ -827,6 +858,61 @@ pub fn redirect_location(request_url: &str, status: u16, location: Option<&str>)
         base.join(location)
             .map_or_else(|_| location.to_string(), String::from),
     )
+}
+
+/// Which frame a paused request belongs to, as far as the guard cares.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PausedFrame {
+    /// The main frame of a render page.
+    RenderTop,
+    /// Any other frame of a render page; render pages load no subframe document.
+    RenderChild,
+    /// A login page, which keeps its frames for sign-in flows.
+    Login,
+}
+
+/// How a browser path settles one `Fetch.requestPaused` event. Both browser
+/// paths take this decision from [`paused_step`], so they cannot drift apart.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PausedStep {
+    /// Fail the request (`BlockedByClient`) without a check.
+    Refuse,
+    /// Request stage: check this URL, then `Fetch.continueRequest` or fail.
+    CheckRequest(String),
+    /// Response stage of a 3xx: check the redirect target, then
+    /// `Fetch.continueResponse` or fail.
+    CheckRedirect(String),
+    /// A response with nothing to check: resume it unchanged.
+    Resume,
+    /// The render page's top document: resume it with [`RENDER_CSP_SANDBOX`]
+    /// added to its headers, keeping its status code.
+    ResumeSandboxed,
+}
+
+/// Decides how to settle a paused request. `status` is `None` at the request
+/// stage; `location` is the response's `Location` header, if any.
+#[doc(hidden)]
+#[must_use]
+pub fn paused_step(
+    request_url: &str,
+    is_document: bool,
+    frame: PausedFrame,
+    status: Option<u16>,
+    location: Option<&str>,
+) -> PausedStep {
+    let Some(code) = status else {
+        if is_document && frame == PausedFrame::RenderChild {
+            return PausedStep::Refuse;
+        }
+        return PausedStep::CheckRequest(request_url.to_string());
+    };
+    match redirect_location(request_url, code, location) {
+        Some(target) => PausedStep::CheckRedirect(target),
+        None if is_document && frame == PausedFrame::RenderTop => PausedStep::ResumeSandboxed,
+        None => PausedStep::Resume,
+    }
 }
 
 #[cfg(test)]
@@ -868,6 +954,65 @@ mod browser_request_tests {
         assert!(browser_check("http://10.0.0.5/").is_err());
         assert!(browser_check("file:///etc/passwd").is_err());
         assert!(browser_check("http://localhost/").is_err());
+    }
+
+    #[test]
+    fn render_target_accepts_only_public_http_urls() {
+        let check = |raw: &str| {
+            validate_render_target(&Url::parse(raw).unwrap(), &SsrfPolicy::deny_all())
+        };
+        assert!(check("https://1.1.1.1/").is_ok());
+        assert!(check("http://1.1.1.1/").is_ok());
+        assert!(check("about:blank").is_err());
+        assert!(check("data:text/html,hi").is_err());
+        assert!(check("http://127.0.0.1/").is_err());
+    }
+
+    #[test]
+    fn browser_request_refuses_a_name_with_one_loopback_answer() {
+        let url = Url::parse("https://mixed.test/").unwrap();
+        let mixed = |_: &str, _: u16| Ok(vec![answer("1.1.1.1"), answer("127.0.0.1")]);
+        let public = |_: &str, _: u16| Ok(vec![answer("1.1.1.1")]);
+        let policy = SsrfPolicy::deny_all();
+        assert!(matches!(
+            browser_request_with_resolver(&url, &policy, mixed),
+            Err(NabError::SsrfBlocked(_))
+        ));
+        assert!(browser_request_with_resolver(&url, &policy, public).is_ok());
+    }
+
+    #[test]
+    fn paused_step_covers_each_stage_and_frame() {
+        use PausedFrame::{Login, RenderChild, RenderTop};
+        let page = "https://1.1.1.1/a";
+        assert_eq!(
+            paused_step(page, true, RenderChild, None, None),
+            PausedStep::Refuse
+        );
+        assert_eq!(
+            paused_step(page, true, Login, None, None),
+            PausedStep::CheckRequest(page.to_string())
+        );
+        assert_eq!(
+            paused_step(page, false, RenderChild, None, None),
+            PausedStep::CheckRequest(page.to_string())
+        );
+        assert_eq!(
+            paused_step(page, true, RenderTop, Some(302), Some("/b")),
+            PausedStep::CheckRedirect("https://1.1.1.1/b".to_string())
+        );
+        assert_eq!(
+            paused_step(page, true, RenderTop, Some(200), None),
+            PausedStep::ResumeSandboxed
+        );
+        assert_eq!(
+            paused_step(page, true, Login, Some(200), None),
+            PausedStep::Resume
+        );
+        assert_eq!(
+            paused_step(page, false, RenderTop, Some(200), None),
+            PausedStep::Resume
+        );
     }
 
     #[test]

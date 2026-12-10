@@ -478,8 +478,8 @@ impl SsrfFetchGuard {
     /// and worker traffic is not intercepted.
     async fn arm(page: &chromiumoxide::Page, page_use: PageUse) -> Result<Self> {
         use chromiumoxide::cdp::browser_protocol::fetch::{
-            ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams,
-            RequestPattern, RequestStage,
+            ContinueRequestParams, ContinueResponseParams, EnableParams, EventRequestPaused,
+            FailRequestParams, RequestPattern, RequestStage,
         };
         use chromiumoxide::cdp::browser_protocol::network::{ErrorReason, ResourceType};
 
@@ -511,36 +511,46 @@ impl SsrfFetchGuard {
         let page = page.clone();
         let task_guard = guard.clone();
         tokio::spawn(async move {
+            use crate::ssrf::{PausedFrame, PausedStep};
             while let Some(event) = events.next().await {
-                // A render page loads no subframe document: a frame from
-                // another site would run as a child target this guard cannot
-                // see, and the render reads only the top document.
-                let subframe = event.response_status_code.is_none()
-                    && event.resource_type == ResourceType::Document
-                    && main_frame
-                        .as_ref()
-                        .is_some_and(|main| *main != event.frame_id);
-                if subframe {
-                    debug!(
-                        "refusing a subframe on a render page: {}",
-                        event.request.url
-                    );
-                    if let Err(err) = page
-                        .execute(FailRequestParams::new(
-                            event.request_id.clone(),
-                            ErrorReason::BlockedByClient,
-                        ))
-                        .await
-                    {
-                        debug!("ssrf fetch guard could not fail a subframe: {err}");
+                let frame = match main_frame.as_ref() {
+                    None => PausedFrame::Login,
+                    Some(main) if *main == event.frame_id => PausedFrame::RenderTop,
+                    Some(_) => PausedFrame::RenderChild,
+                };
+                let status = event
+                    .response_status_code
+                    .map(|code| u16::try_from(code).unwrap_or_default());
+                let location = paused_location(&event);
+                let document = event.resource_type == ResourceType::Document;
+                let step =
+                    crate::ssrf::paused_step(&event.request.url, document, frame, status, location);
+                let request_id = event.request_id.clone();
+                let (url, stage) = match step {
+                    PausedStep::Refuse => {
+                        // A frame from another site would run as a child
+                        // target this guard cannot see.
+                        debug!(
+                            "refusing a subframe on a render page: {}",
+                            event.request.url
+                        );
+                        let reason = ErrorReason::BlockedByClient;
+                        let refuse = FailRequestParams::new(request_id, reason);
+                        if let Err(err) = page.execute(refuse).await {
+                            debug!("ssrf fetch guard could not fail a subframe: {err}");
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                // Request stage: the request's own URL. Response stage: the
-                // redirect target of a 3xx, or nothing to check.
-                let Some(url) = paused_target(&event) else {
-                    continue_response(&page, &event, main_frame.as_ref()).await;
-                    continue;
+                    PausedStep::Resume => {
+                        resume_response(&page, &event, ResumeAs::Unchanged).await;
+                        continue;
+                    }
+                    PausedStep::ResumeSandboxed => {
+                        resume_response(&page, &event, ResumeAs::Sandboxed).await;
+                        continue;
+                    }
+                    PausedStep::CheckRequest(url) => (url, RequestStage::Request),
+                    PausedStep::CheckRedirect(url) => (url, RequestStage::Response),
                 };
                 let policy = task_guard.policy.clone();
                 let check_url = url.clone();
@@ -550,16 +560,9 @@ impl SsrfFetchGuard {
                 })
                 .await
                 .unwrap_or(false);
-                let request_id = event.request_id.clone();
-                let settled = if allowed {
-                    page.execute(ContinueRequestParams::new(request_id))
-                        .await
-                        .err()
-                } else {
+                let settled = if !allowed {
                     debug!("refusing browser request: {url}");
-                    if event.resource_type == ResourceType::Document
-                        && let Ok(mut slot) = task_guard.blocked.lock()
-                    {
+                    if document && let Ok(mut slot) = task_guard.blocked.lock() {
                         slot.get_or_insert(url);
                     }
                     page.execute(FailRequestParams::new(
@@ -568,6 +571,14 @@ impl SsrfFetchGuard {
                     ))
                     .await
                     .err()
+                } else if matches!(stage, RequestStage::Response) {
+                    page.execute(ContinueResponseParams::new(request_id))
+                        .await
+                        .err()
+                } else {
+                    page.execute(ContinueRequestParams::new(request_id))
+                        .await
+                        .err()
                 };
                 if let Some(err) = settled {
                     debug!("ssrf fetch guard could not settle a paused request: {err}");
@@ -581,14 +592,10 @@ impl SsrfFetchGuard {
     /// pages are rendered: a `data:` or `blob:` document would skip the
     /// response-stage sandbox that keeps render pages from opening popups.
     fn check(&self, url: &str) -> Result<()> {
-        let scheme = url::Url::parse(url).map(|u| u.scheme().to_string());
-        if !matches!(scheme.as_deref(), Ok("http" | "https")) {
-            return Err(crate::error::NabError::SsrfBlocked(format!(
-                "browser target must be http or https: {url}"
-            ))
-            .into());
-        }
-        browser_request_check(url, &self.policy)?;
+        let parsed = url::Url::parse(url).map_err(|e| {
+            crate::error::NabError::SsrfBlocked(format!("unparseable browser target {url}: {e}"))
+        })?;
+        crate::ssrf::validate_render_target(&parsed, &self.policy)?;
         Ok(())
     }
 
@@ -621,23 +628,29 @@ async fn render_main_frame(
     }
 }
 
-/// Continue a paused response that needs no SSRF check. The top document of
+/// How [`resume_response`] lets a paused response through.
+#[cfg(feature = "browser")]
+#[derive(Clone, Copy)]
+enum ResumeAs {
+    Unchanged,
+    /// The render page's top document: with a CSP `sandbox`.
+    Sandboxed,
+}
+
+/// Resume a paused response that needs no SSRF check. The top document of
 /// a render page gets a CSP `sandbox` without `allow-popups`, so its links,
 /// forms and scripts cannot open a window (a separate target the guard cannot
-/// see), even when the connected Chrome allows popups. Everything else is
-/// continued unchanged.
+/// see), even when the connected Chrome allows popups.
 #[cfg(feature = "browser")]
-async fn continue_response(
+async fn resume_response(
     page: &chromiumoxide::Page,
     event: &chromiumoxide::cdp::browser_protocol::fetch::EventRequestPaused,
-    main_frame: Option<&chromiumoxide::cdp::browser_protocol::page::FrameId>,
+    resume_as: ResumeAs,
 ) {
-    use chromiumoxide::cdp::browser_protocol::fetch::{ContinueRequestParams, FailRequestParams};
-    use chromiumoxide::cdp::browser_protocol::network::{ErrorReason, ResourceType};
-    let top_document = event.resource_type == ResourceType::Document
-        && main_frame.is_some_and(|main| *main == event.frame_id);
-    let settled = if top_document {
-        match fulfill_sandboxed(page, event).await {
+    use chromiumoxide::cdp::browser_protocol::fetch::{ContinueResponseParams, FailRequestParams};
+    use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
+    let settled = match resume_as {
+        ResumeAs::Sandboxed => match fulfill_sandboxed(page, event).await {
             Ok(()) => None,
             // Fail closed: an unsandboxed top document could open popups.
             Err(err) => {
@@ -650,10 +663,10 @@ async fn continue_response(
                 .err()
             }
         }
-    } else {
-        page.execute(ContinueRequestParams::new(event.request_id.clone()))
+        ResumeAs::Unchanged => page
+            .execute(ContinueResponseParams::new(event.request_id.clone()))
             .await
-            .err()
+            .err(),
     };
     if let Some(err) = settled {
         debug!("ssrf fetch guard could not continue a response: {err}");
@@ -708,24 +721,17 @@ async fn fulfill_sandboxed(
     Ok(())
 }
 
-/// The URL a paused Fetch event asks to reach: the request URL at the request
-/// stage, the resolved `Location` of a 3xx at the response stage, `None` for
-/// any other response.
+/// The `Location` header of a paused response, if any.
 #[cfg(feature = "browser")]
-fn paused_target(
+fn paused_location(
     event: &chromiumoxide::cdp::browser_protocol::fetch::EventRequestPaused,
-) -> Option<String> {
-    let Some(status) = event.response_status_code else {
-        return Some(event.request.url.clone());
-    };
-    let location = event
+) -> Option<&str> {
+    event
         .response_headers
         .as_deref()?
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("location"))
-        .map(|h| h.value.as_str());
-    let status = u16::try_from(status).ok()?;
-    crate::ssrf::redirect_location(&event.request.url, status, location)
+        .map(|h| h.value.as_str())
 }
 
 /// Stop a rendered page from opening windows: a popup is a separate browser
