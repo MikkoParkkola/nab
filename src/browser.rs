@@ -50,7 +50,17 @@ const RENDER_SETTLE: Duration = Duration::from_millis(800);
 #[cfg(feature = "browser")]
 pub struct BrowserLogin {
     browser: chromiumoxide::Browser,
+    /// Contexts of cancelled renders, left for the next render to dispose
+    /// of: Chrome allows that only on this browser-level handle. Dropping
+    /// the connection disposes of any still listed (`disposeOnDetach`).
+    pending_disposals: PendingDisposals,
 }
+
+/// Render contexts waiting to be disposed of; see [`BrowserLogin`].
+#[cfg(feature = "browser")]
+type PendingDisposals = std::sync::Arc<
+    std::sync::Mutex<Vec<chromiumoxide::cdp::browser_protocol::browser::BrowserContextId>>,
+>;
 
 #[cfg(feature = "browser")]
 impl BrowserLogin {
@@ -90,7 +100,10 @@ impl BrowserLogin {
         });
 
         info!("Connected to Chrome on port {}", port);
-        Ok(Self { browser })
+        Ok(Self {
+            browser,
+            pending_disposals: PendingDisposals::default(),
+        })
     }
 
     /// Automated login flow with browser interaction
@@ -340,6 +353,18 @@ impl BrowserLogin {
             CreateBrowserContextParams, DisposeBrowserContextParams,
         };
         let policy = crate::ssrf::SsrfPolicy::from_env();
+        // Contexts a cancelled render left behind go first.
+        let leftover: Vec<_> = self
+            .pending_disposals
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default();
+        for stale in leftover {
+            let dispose = self.browser.execute(DisposeBrowserContextParams::new(stale));
+            if !matches!(tokio::time::timeout(CLEANUP_TIMEOUT, dispose).await, Ok(Ok(_))) {
+                warn!("could not dispose of a cancelled render's context");
+            }
+        }
         // The proxy checks the target first, under the shared lookup cap and
         // bound, before any browser state is created.
         let proxy = RenderProxy::start(policy, url).await?;
@@ -359,10 +384,11 @@ impl BrowserLogin {
             .result
             .browser_context_id;
         // If this render is dropped mid-way (its caller gave up), the guard
-        // still disposes of the context through the render page's session.
+        // closes its page and leaves the context for the next render.
         let mut guard = ContextGuard {
             page: std::sync::Arc::default(),
             context: context.clone(),
+            pending: std::sync::Arc::clone(&self.pending_disposals),
         };
         let render = self.render_in_context(url, cookies, settle, &proxy, &context, &guard.page);
         let rendered = tokio::time::timeout(RENDER_TIMEOUT, render)
@@ -736,14 +762,17 @@ fn refuse_denied_page(target: &str, hook: &DocumentHook, proxy: &RenderProxy) ->
     Ok(())
 }
 
-/// Disposes of a render's browser context if the render future is dropped
-/// before its own cleanup ran (a caller that gave up on it): the shared CDP
-/// connection stays open, so `disposeOnDetach` would not fire. Uses the
-/// render page's session, the one owned handle there is.
+/// Cleans up after a render whose future was dropped before its own cleanup
+/// ran (a caller that gave up on it). The shared CDP connection stays open,
+/// so `disposeOnDetach` does not fire, and Chrome refuses to dispose of a
+/// context from a page session ("Not allowed", live run on Chrome 159). So
+/// the guard closes the page and queues the context; the next render on the
+/// same connection disposes of it through the browser-level handle.
 #[cfg(feature = "browser")]
 struct ContextGuard {
     page: std::sync::Arc<std::sync::Mutex<Option<chromiumoxide::Page>>>,
     context: chromiumoxide::cdp::browser_protocol::browser::BrowserContextId,
+    pending: PendingDisposals,
 }
 
 #[cfg(feature = "browser")]
@@ -753,24 +782,25 @@ impl ContextGuard {
         if let Ok(mut slot) = self.page.lock() {
             *slot = None;
         }
+        self.pending = PendingDisposals::default();
     }
 }
 
 #[cfg(feature = "browser")]
 impl Drop for ContextGuard {
     fn drop(&mut self) {
-        use chromiumoxide::cdp::browser_protocol::target::DisposeBrowserContextParams;
+        if let Ok(mut queue) = self.pending.lock() {
+            queue.push(self.context.clone());
+        }
         let page = self.page.lock().ok().and_then(|mut slot| slot.take());
         let (Some(page), Ok(runtime)) = (page, tokio::runtime::Handle::try_current()) else {
             return;
         };
-        let context = self.context.clone();
         runtime.spawn(async move {
-            let dispose = page.execute(DisposeBrowserContextParams::new(context));
-            match tokio::time::timeout(CLEANUP_TIMEOUT, dispose).await {
-                Ok(Ok(_)) => debug!("disposed the context of a cancelled render"),
-                Ok(Err(err)) => warn!("disposing a cancelled render's context failed: {err}"),
-                Err(_) => warn!("disposing a cancelled render's context timed out"),
+            match tokio::time::timeout(CLEANUP_TIMEOUT, page.close()).await {
+                Ok(Ok(())) => debug!("closed the page of a cancelled render"),
+                Ok(Err(err)) => warn!("closing a cancelled render's page failed: {err}"),
+                Err(_) => warn!("closing a cancelled render's page timed out"),
             }
         });
     }
@@ -2045,56 +2075,65 @@ document.getElementById('f').submit();
         assert!(beats <= 10, "popups lived {beats} heartbeats (50 ms each)");
     }
 
-    /// Live check that a render dropped by its caller mid-load still has its
-    /// browser context disposed: the CDP connection stays open, so Chrome's
-    /// `disposeOnDetach` does not fire.
+    /// Live check of the cleanup after a render dropped by its caller
+    /// mid-load (the CDP connection stays open, so `disposeOnDetach` does
+    /// not fire): its page is closed at once, and the next render disposes
+    /// of its context.
     #[cfg(feature = "browser")]
     #[tokio::test]
     #[ignore = "requires NAB_LIVE_CHROME=1, a Chrome binary and a network interface"]
     async fn live_probe_cancelled_render_disposes_its_context() {
-        use chromiumoxide::cdp::browser_protocol::target::GetBrowserContextsParams;
+        use chromiumoxide::cdp::browser_protocol::target::{
+            GetBrowserContextsParams, GetTargetsParams,
+        };
         let lan_ip = live_lan_ip();
         // Accepts and never answers, so the render is still loading.
         let (stall_port, _) = counting_listener(lan_ip).await;
+        let quick = serve_html(lan_ip, "<p>quick page</p>".to_string()).await;
         let (mut child, _profile, browser) = launch_test_chrome().await;
         let contexts = || async {
-            let listed = browser
-                .browser
-                .execute(GetBrowserContextsParams::default())
-                .await;
-            listed.map(|r| r.result.browser_context_ids.len())
+            let listed = browser.browser.execute(GetBrowserContextsParams::default());
+            listed.await.map(|r| r.result.browser_context_ids.len())
         };
-        let before = contexts().await;
-        // Show nab's own account of the disposal (debug and warn lines).
+        let pages = || async {
+            let listed = browser.browser.execute(GetTargetsParams::default()).await;
+            listed.map(|r| r.result.target_infos.iter().filter(|t| t.r#type == "page").count())
+        };
+        let (contexts_before, pages_before) = (contexts().await, pages().await);
         show_nab_log();
         let url = format!("http://{lan_ip}:{stall_port}/");
         let cancelled =
             tokio::time::timeout(Duration::from_secs(4), browser.render_markdown(&url)).await;
-        // The guard disposes in a spawned task bounded at 5 s: poll for 6 s.
+        // The guard closes the page in a task bounded at 5 s: poll for 6 s.
         let cancelled_at = std::time::Instant::now();
-        let mut after = contexts().await;
-        while after.as_ref().ok() != before.as_ref().ok()
+        let mut pages_after = pages().await;
+        while pages_after.as_ref().ok() != pages_before.as_ref().ok()
             && cancelled_at.elapsed() < Duration::from_secs(6)
         {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            after = contexts().await;
+            pages_after = pages().await;
         }
-        let waited = cancelled_at.elapsed();
+        let page_closed_in = cancelled_at.elapsed();
+        let next = browser
+            .render_markdown(&format!("http://{lan_ip}:{quick}/"))
+            .await;
+        let contexts_after = contexts().await;
         println!(
-            "PROBE cancel: render {cancelled:?}; contexts before {before:?} after {after:?} \
-             (after {waited:?})"
+            "PROBE cancel: render {cancelled:?}; pages {pages_before:?} -> {pages_after:?} \
+             in {page_closed_in:?}; next render ok {}; contexts {contexts_before:?} -> \
+             {contexts_after:?}",
+            next.is_ok()
         );
         drop(browser);
         let _ = child.kill();
         let _ = child.wait();
-        assert!(
-            cancelled.is_err(),
-            "the render was meant to be cancelled mid-load"
-        );
+        assert!(cancelled.is_err(), "the render was meant to be cancelled mid-load");
+        assert_eq!(pages_after.ok(), pages_before.ok(), "the cancelled render's page stayed open");
+        assert!(next.is_ok(), "the next render failed: {next:?}");
         assert_eq!(
-            after.ok(),
-            before.ok(),
-            "the cancelled render left its context"
+            contexts_after.ok(),
+            contexts_before.ok(),
+            "the next render did not dispose of the cancelled render's context"
         );
     }
 
