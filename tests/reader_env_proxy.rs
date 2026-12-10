@@ -45,7 +45,7 @@ title = "h1"
 "#;
 
 /// Answer every request on `listener` with 403 and record its target.
-fn serve_refusing_proxy(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>) {
+fn serve_refusing_proxy(listener: &TcpListener, seen: &Mutex<Vec<String>>) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { return };
         let mut buf = [0u8; 4096];
@@ -69,7 +69,7 @@ fn standard_client_rule_honours_the_environment_proxy() {
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
-    std::thread::spawn(move || serve_refusing_proxy(listener, log));
+    std::thread::spawn(move || serve_refusing_proxy(&listener, &log));
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
