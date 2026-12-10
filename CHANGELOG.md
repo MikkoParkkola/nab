@@ -20,10 +20,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as `download_note`. A body of exactly 10 MiB is not flagged.
 - `nab fetch` says the same on stderr in every output format, puts it in front
   of the markdown, and adds a `truncated` field to `--format json`. A body that
-  exactly fills the cap, with a matching content-length, is not flagged.
+  exactly fills the cap is not flagged.
 - When the built-in PDF reader's result looks implausible, `nab` asks the
   system `pdftotext` and uses its text when it has any. Without `pdftotext`,
   the warning stays and says it is not installed.
+- `nab login` checks the page after the password for an MFA form before
+  reporting success, so an MFA challenge at a URL without "login" or "sign"
+  in it is no longer reported as a completed login.
+- `nab login` resolves the login and MFA form actions against the page that
+  served each form, so login works when the login page was reached through a
+  redirect. That page must be on the login host, like the form action.
+- `nab login` reports failure when the site does not accept the password or
+  OTP: a reply that is not 2xx, the login form shown again, or the OTP form
+  shown again. It types the OTP only into a visible OTP field (never a hidden
+  or CSRF field), prefers a code field over an OTP device or challenge field,
+  recognises names such as `sms_code`, `passcode` or `one-time-code`, and no
+  longer treats fields such as `referral_code` or `postcode` as an MFA
+  challenge. Once a 307/308 redirect of the password submission reached
+  HTTPS, the OTP is never sent over HTTP.
+
+### Security
+
+- Site providers and built-in site rules now match on the parsed URL host
+  (with listed subdomains such as `www.` and `old.`), not on a substring of
+  the URL. Before, `https://blog.github.com/<section>/<post>/` was read as a
+  repository and returned a "Not Found" README, and any page whose URL merely
+  contained a provider's host (`https://evil.example/linkedin.com/posts/...`,
+  `https://github.com.evil.example/a/b`) was routed to that provider. The same
+  applies to the Reddit, Hacker News, Google Docs, Stack Overflow, YouTube,
+  Instagram, Wikipedia, Mastodon and GitHub issue rules, the stream
+  providers, and OAuth redirect detection. A 1Password passkey is now offered
+  only on its saved host, as saved logins already were.
 
 ## [0.14.0] - 2026-12-09
 

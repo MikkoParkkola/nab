@@ -36,27 +36,6 @@ use async_trait::async_trait;
 use super::{SiteContent, SiteMetadata, SiteProvider};
 use crate::http_client::AcceleratedClient;
 
-/// Deep path segments that indicate this is NOT a repo root URL.
-///
-/// Repo root: `github.com/{owner}/{repo}` or `github.com/{owner}/{repo}/tree/{branch}`.
-/// Any other segment (issues, pull, blob, commits, etc.) is excluded from repo-root matching.
-const DEEP_PATH_SEGMENTS: &[&str] = &[
-    "issues",
-    "pull",
-    "blob",
-    "commits",
-    "commit",
-    "releases",
-    "actions",
-    "discussions",
-    "security",
-    "insights",
-    "settings",
-    "packages",
-    "wiki",
-    "compare",
-];
-
 /// GitHub repository README content provider using GitHub API.
 ///
 /// Issues and pull requests are handled by the `github-issues` TOML rule;
@@ -70,16 +49,9 @@ impl SiteProvider for GitHubProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        let normalized = url.to_lowercase();
-        let normalized = normalized.split('?').next().unwrap_or(&normalized);
-
-        if !normalized.contains("github.com/") {
-            return false;
-        }
-
         // Issues and PRs are handled by the `github-issues` TOML rule.
         // This hardcoded provider only handles repo root URLs (README extraction).
-        is_repo_root_url(normalized)
+        repo_path_segments(url).is_some_and(|segments| is_repo_root_path(&segments))
     }
 
     async fn extract(
@@ -97,53 +69,40 @@ impl SiteProvider for GitHubProvider {
 // URL helpers
 // ============================================================================
 
-/// Return `true` for `github.com/{owner}/{repo}` and
-/// `github.com/{owner}/{repo}/tree/{branch}` URLs.
-///
-/// Requires exactly two path segments after `github.com/` (owner + repo),
-/// optionally followed by `/tree/` and a branch name.
-fn is_repo_root_url(normalized: &str) -> bool {
-    // Strip scheme prefix to get to the path.
-    let after_host = normalized
-        .split_once("github.com/")
-        .map_or("", |(_, rest)| rest);
+/// Hosts that serve repositories. Every other `*.github.com` host (blog, gist,
+/// docs) has its own path layout and must not be read as `{owner}/{repo}`.
+const GITHUB_HOSTS: &[&str] = &["github.com", "www.github.com"];
 
-    let segments: Vec<&str> = after_host.split('/').filter(|s| !s.is_empty()).collect();
+/// Non-empty path segments of a URL on a [`GITHUB_HOSTS`] host, else `None`.
+fn repo_path_segments(url: &str) -> Option<Vec<String>> {
+    let parsed = crate::util::http_url_on_host(url, GITHUB_HOSTS)?;
+    Some(
+        parsed
+            .path_segments()?
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
 
+/// `true` for `{owner}/{repo}` and `{owner}/{repo}/tree/{branch...}` paths.
+fn is_repo_root_path(segments: &[String]) -> bool {
     match segments.len() {
-        // `github.com/{owner}/{repo}`
         2 => true,
-        // `github.com/{owner}/{repo}/tree/{branch}` — any length >=3 starting with /tree/
-        n if n >= 3 => {
-            let third = segments[2];
-            third == "tree" && !DEEP_PATH_SEGMENTS.contains(&segments[2])
-        }
+        n if n >= 3 => segments[2].eq_ignore_ascii_case("tree"),
         _ => false,
     }
 }
 
 /// Parse `github.com/{owner}/{repo}` from a URL, stripping query/fragment.
 fn parse_repo_url(url: &str) -> Result<(String, String)> {
-    let url = url.split('?').next().unwrap_or(url);
-    let parts: Vec<&str> = url.split('/').collect();
-
-    let gh_idx = parts
-        .iter()
-        .position(|p| p.to_lowercase().contains("github.com"))
-        .context("URL does not contain github.com")?;
-
-    let owner = parts
-        .get(gh_idx + 1)
-        .filter(|s| !s.is_empty())
-        .context("Could not extract owner from URL")?
-        .to_string();
-
-    let repo = parts
-        .get(gh_idx + 2)
-        .filter(|s| !s.is_empty())
-        .context("Could not extract repo from URL")?
-        .to_string();
-
+    let mut segments = repo_path_segments(url)
+        .context("URL is not on github.com")?
+        .into_iter();
+    let owner = segments
+        .next()
+        .context("Could not extract owner from URL")?;
+    let repo = segments.next().context("Could not extract repo from URL")?;
     Ok((owner, repo))
 }
 
@@ -246,6 +205,24 @@ mod tests {
     }
 
     #[test]
+    fn does_not_match_other_hosts_that_contain_github_com() {
+        let provider = GitHubProvider;
+        for url in [
+            "https://blog.github.com/security/some-post/",
+            "https://blog.github.com/a/b",
+            "https://gist.github.com/a/b",
+            "https://notgithub.com/a/b",
+            "https://github.com.evil.example/a/b",
+            "https://evil.example/github.com/a/b",
+            "https://evil.example/?u=https://github.com/a/b",
+            "https://github.com@evil.example/a/b",
+        ] {
+            assert!(!provider.matches(url), "{url}");
+        }
+        assert!(provider.matches("https://www.github.com/owner/repo"));
+    }
+
+    #[test]
     fn does_not_match_github_user_profile_urls() {
         let provider = GitHubProvider;
         // User profile: only one segment after github.com
@@ -253,27 +230,36 @@ mod tests {
         assert!(!provider.matches("https://github.com/"));
     }
 
-    // ---- is_repo_root_url() tests ----------------------------------------------
+    // ---- repo_path_segments() / is_repo_root_path() tests ----------------------
 
-    #[test]
-    fn is_repo_root_url_recognises_owner_repo() {
-        assert!(is_repo_root_url("github.com/owner/repo"));
-        assert!(is_repo_root_url("github.com/owner/repo/"));
+    fn is_repo_root(url: &str) -> bool {
+        repo_path_segments(url).is_some_and(|s| is_repo_root_path(&s))
     }
 
     #[test]
-    fn is_repo_root_url_accepts_tree_path() {
-        assert!(is_repo_root_url("github.com/owner/repo/tree/main"));
-        assert!(is_repo_root_url("github.com/owner/repo/tree/v1.0.0"));
+    fn repo_root_recognises_owner_repo() {
+        assert!(is_repo_root("https://github.com/owner/repo"));
+        assert!(is_repo_root("https://github.com/owner/repo/"));
     }
 
     #[test]
-    fn is_repo_root_url_rejects_deep_segments() {
-        assert!(!is_repo_root_url("github.com/owner/repo/issues/1"));
-        assert!(!is_repo_root_url(
-            "github.com/owner/repo/blob/main/Cargo.toml"
+    fn repo_root_accepts_tree_path() {
+        assert!(is_repo_root("https://github.com/owner/repo/tree/main"));
+        assert!(is_repo_root("https://github.com/owner/repo/tree/v1.0.0"));
+    }
+
+    #[test]
+    fn repo_root_rejects_deep_segments() {
+        assert!(!is_repo_root("https://github.com/owner/repo/issues/1"));
+        assert!(!is_repo_root(
+            "https://github.com/owner/repo/blob/main/Cargo.toml"
         ));
-        assert!(!is_repo_root_url("github.com/owner"));
+        assert!(!is_repo_root("https://github.com/owner"));
+    }
+
+    #[test]
+    fn parse_repo_url_rejects_other_hosts() {
+        assert!(parse_repo_url("https://blog.github.com/security/post").is_err());
     }
 
     // ---- parse_repo_url() tests ------------------------------------------------
