@@ -39,7 +39,14 @@ use crate::http_client::AcceleratedClient;
 pub struct RedditProvider;
 
 /// Hosts that serve `/r/{sub}/comments/` threads.
-const REDDIT_HOSTS: &[&str] = &["reddit.com", "www.reddit.com", "old.reddit.com"];
+const REDDIT_HOSTS: &[&str] = &[
+    "reddit.com",
+    "www.reddit.com",
+    "old.reddit.com",
+    "m.reddit.com",
+    "np.reddit.com",
+    "new.reddit.com",
+];
 
 #[async_trait]
 impl SiteProvider for RedditProvider {
@@ -309,6 +316,18 @@ mod tests {
         let provider = RedditProvider;
         assert!(provider.matches("https://old.reddit.com/r/rust/comments/abc123"));
         assert!(provider.matches("https://OLD.REDDIT.COM/r/rust/COMMENTS/123"));
+    }
+
+    #[test]
+    fn matches_mobile_and_alternate_frontend_hosts() {
+        let provider = RedditProvider;
+        for host in ["m.reddit.com", "np.reddit.com", "new.reddit.com"] {
+            assert!(
+                provider.matches(&format!("https://{host}/r/rust/comments/abc123/t/")),
+                "{host}"
+            );
+        }
+        assert!(!provider.matches("https://x.reddit.com/r/rust/comments/abc123/t/"));
     }
 
     #[test]
