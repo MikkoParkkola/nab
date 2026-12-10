@@ -339,8 +339,9 @@ async fn rate_limit_with_cookies_makes_no_cookie_claim() {
 }
 
 /// Serve every request on a local port: a target ending in `/api` gets
-/// `200 api_body`, every other target `status`. Returns the port and the
-/// request targets seen, in order (absolute URLs when used as a proxy).
+/// `200 api_body`, every other target `status`. Returns the port and each
+/// request seen, in order, as `"<target> ua=<User-Agent>"` (the target is an
+/// absolute URL when the server is used as a proxy).
 async fn serve_api_else_status(
     api_body: &'static str,
     status: u16,
@@ -371,7 +372,12 @@ async fn serve_api_else_status(
                     "HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )
             };
-            log.lock().unwrap().push(target);
+            let user_agent = request
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map_or("", |(_, value)| value.trim());
+            log.lock().unwrap().push(format!("{target} ua={user_agent}"));
             let _ = socket.write_all(reply.as_bytes()).await;
         }
     });
@@ -395,6 +401,7 @@ to = "$1/api"
 [request]
 client = "standard"
 accept = "application/json"
+headers = { "User-Agent" = "nab-fixture-agent" }
 
 [json]
 title = ".title"
@@ -432,8 +439,12 @@ async fn fallback_refusal_is_named_when_primary_yields_no_fields() {
     let msg = err.to_string();
     assert!(msg.contains("HTTP 403"), "{msg}");
     assert!(msg.contains("--cookies"), "{msg}");
-    // The 200 came from the primary, the 403 from the fallback.
-    assert_eq!(*seen.lock().unwrap(), ["/api", "/page"]);
+    // The 200 came from the primary, the 403 from the fallback, and both
+    // carried the rule's User-Agent.
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["/api ua=nab-fixture-agent", "/page ua=nab-fixture-agent"]
+    );
 }
 
 #[tokio::test]
@@ -469,7 +480,10 @@ async fn standard_client_requests_keep_the_callers_proxy() {
     assert!(err.to_string().contains("HTTP 403"), "{err}");
     assert_eq!(
         *seen.lock().unwrap(),
-        ["http://reader.invalid/api", "http://reader.invalid/page"]
+        [
+            "http://reader.invalid/api ua=nab-fixture-agent",
+            "http://reader.invalid/page ua=nab-fixture-agent"
+        ]
     );
 }
 
