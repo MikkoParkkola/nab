@@ -8,7 +8,8 @@
 //!
 //! The readiness pause is measured once, from a throwaway field-absent ping, and
 //! applied before the case message is written. The case budget starts at that
-//! write. The calibration child does not take the process lock a second time.
+//! write; the first exchange of a child also gets that pause added to its budget.
+//! The calibration child does not take the process lock a second time.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
