@@ -3,7 +3,7 @@
 //! Empty `HOME` does not isolate the watch store. On macOS `dirs` ignores
 //! `XDG_DATA_HOME` and an empty `HOME` falls through to the passwd home, which
 //! would read the operator's watches. Each child gets a fresh directory on both
-//! `HOME` and `XDG_DATA_HOME`. `PATH` stays so `op` detection is the real one.
+//! `HOME` and `XDG_DATA_HOME`. `PATH` stays, except in cases that call `hide_op`.
 //! Both SSRF opt-outs are removed unless a case sets the allowlist.
 //!
 //! The readiness pause is measured once, from a throwaway field-absent ping, and
@@ -36,6 +36,23 @@ pub(crate) fn server_bin() -> std::path::PathBuf {
     // included. Guessing the path from the test executable broke on Rust 1.100,
     // which builds test executables outside `target/<profile>/deps`.
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_nab-mcp"))
+}
+
+thread_local! {
+    // libtest runs each case on its own thread, so this reaches only that case.
+    static HIDE_OP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Children started later by this case get a `PATH` that holds no `op`.
+pub(crate) fn hide_op() {
+    HIDE_OP.with(|flag| flag.set(true));
+}
+
+/// Neither case needs any other `PATH` entry, so the child gets a missing directory.
+pub(crate) fn apply_path(command: &mut Command) {
+    if HIDE_OP.with(std::cell::Cell::get) {
+        command.env("PATH", "/nonexistent-nab-test-path");
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -275,6 +292,10 @@ fn spawn_inner(lock: Option<MutexGuard<'static, ()>>, allowlist: Option<&str>) -
         .stderr(Stdio::from(stderr));
     if let Some(allowlist) = allowlist {
         command.env("NAB_SSRF_ALLOWLIST", allowlist);
+    }
+    // The readiness probe has no lock and must time the unchanged environment.
+    if lock.is_some() {
+        apply_path(&mut command);
     }
     let mut child = command.spawn().unwrap_or_else(|error| {
         panic!("harness: failed to spawn nab-mcp: {error}");
