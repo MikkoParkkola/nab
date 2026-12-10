@@ -30,8 +30,6 @@ use crate::http_client::AcceleratedClient;
 struct FallbackContext<'a> {
     fetch_url: &'a str,
     original_url: &'a str,
-    /// The primary API URL: custom headers go only to its origin.
-    primary_url: &'a str,
     accept: Option<&'a str>,
     cookies: Option<&'a str>,
     prefetched_html: Option<&'a [u8]>,
@@ -154,9 +152,12 @@ impl ApiRuleProvider {
         &self,
         client: &AcceleratedClient,
         api_url: &str,
+        original_url: &str,
         cookies: Option<&str>,
     ) -> Result<Option<HashMap<String, String>>> {
-        let body = self.fetch_body(client, api_url, cookies).await?;
+        let body = self
+            .fetch_body(client, api_url, original_url, cookies)
+            .await?;
         let json = parse_response_json(&body, api_url)?;
         if let Some(path) = &self.config.request.success_path
             && !json_path::is_non_null(&json, path)
@@ -338,7 +339,6 @@ impl ApiRuleProvider {
         cookies: Option<&str>,
         prefetched_html: Option<&[u8]>,
     ) -> (HashMap<String, String>, Vec<(usize, u16)>) {
-        let primary_url = self.rewrite_url(original_url);
         let mut refusals = Vec::new();
         for (index, (fb, rewrite_re)) in self
             .config
@@ -358,7 +358,6 @@ impl ApiRuleProvider {
             let ctx = FallbackContext {
                 fetch_url: &fetch_url,
                 original_url,
-                primary_url: &primary_url,
                 accept: fb.accept.as_deref(),
                 cookies,
                 prefetched_html,
@@ -436,8 +435,7 @@ impl ApiRuleProvider {
         accept: Option<&str>,
         cookies: Option<&str>,
     ) -> Result<serde_json::Value> {
-        let primary_url = self.rewrite_url(original_url);
-        let request = self.rule_request(client, url, &primary_url, accept, cookies)?;
+        let request = self.rule_request(client, url, original_url, accept, cookies)?;
         let body = send_for_text(request, url).await?;
         parse_response_json(&body, url)
     }
@@ -459,7 +457,7 @@ impl ApiRuleProvider {
                 let request = self.rule_request(
                     client,
                     ctx.fetch_url,
-                    ctx.primary_url,
+                    ctx.original_url,
                     ctx.accept,
                     ctx.cookies,
                 )?;
@@ -530,27 +528,33 @@ impl ApiRuleProvider {
         &self,
         client: &AcceleratedClient,
         api_url: &str,
+        original_url: &str,
         cookies: Option<&str>,
     ) -> Result<String> {
         let accept = self.config.request.accept.as_deref();
-        let request = self.with_auth(self.rule_request(client, api_url, api_url, accept, cookies)?);
+        let request =
+            self.with_auth(self.rule_request(client, api_url, original_url, accept, cookies)?);
         send_for_text(request, api_url).await
     }
 
-    /// A GET to `url` for this rule, used by the primary request and every
-    /// fallback alike: the client the rule asks for (`request.client`;
-    /// `"standard"` negotiates the HTTP version, which e.g. Reddit needs),
-    /// `accept`, the cookies, and the rule's custom headers.
+    /// A GET to `url` for this rule, used by the primary request, every
+    /// fallback and every additional fetch alike: the client the rule asks
+    /// for (`request.client`; `"standard"` negotiates the HTTP version, which
+    /// e.g. Reddit needs), `accept`, the cookies, and the rule's custom headers.
     ///
-    /// Custom headers are configured for the primary API and may carry
-    /// credentials, so only the User-Agent goes to another origin; the rest
-    /// go only to `primary_url`'s origin. Auth is added by [`Self::with_auth`]
-    /// to the primary request alone.
+    /// What may leave the page's site is scoped here, in one place:
+    /// - the browser `cookies` were read for `original_url`'s site, so they go
+    ///   only to a URL on the same registered domain (an IP host: the same
+    ///   host);
+    /// - custom headers are configured for the primary API and may carry
+    ///   credentials, so only the User-Agent goes to another origin; the rest
+    ///   go only to the primary API's origin;
+    /// - auth is added by [`Self::with_auth`] to the primary request alone.
     fn rule_request(
         &self,
         client: &AcceleratedClient,
         url: &str,
-        primary_url: &str,
+        original_url: &str,
         accept: Option<&str>,
         cookies: Option<&str>,
     ) -> Result<reqwest::RequestBuilder> {
@@ -561,13 +565,15 @@ impl ApiRuleProvider {
         if let Some(accept) = accept {
             request = request.header(reqwest::header::ACCEPT, accept);
         }
-        let on_primary_origin = same_origin(url, primary_url);
+        let on_primary_origin = same_origin(url, &self.rewrite_url(original_url));
         for (key, value) in &self.config.request.headers {
             if on_primary_origin || key.eq_ignore_ascii_case("user-agent") {
                 request = request.header(key.as_str(), value.as_str());
             }
         }
-        if let Some(cookie_val) = cookies {
+        if let Some(cookie_val) = cookies
+            && same_site(url, original_url)
+        {
             request = request.header(reqwest::header::COOKIE, cookie_val);
         }
         Ok(request)
@@ -615,6 +621,22 @@ impl ApiRuleProvider {
 fn same_origin(a: &str, b: &str) -> bool {
     match (url::Url::parse(a), url::Url::parse(b)) {
         (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// Whether two URLs are on the same site: the same registered domain
+/// (eTLD+1), or for IP hosts the same address. Unparsable URLs never are.
+fn same_site(a: &str, b: &str) -> bool {
+    let (Ok(a), Ok(b)) = (url::Url::parse(a), url::Url::parse(b)) else {
+        return false;
+    };
+    match (a.host(), b.host()) {
+        (Some(url::Host::Domain(a)), Some(url::Host::Domain(b))) => {
+            crate::util::registered_domain(a)
+                .is_some_and(|root| crate::util::registered_domain(b) == Some(root))
+        }
+        (Some(a), Some(b)) => a == b,
         _ => false,
     }
 }
@@ -687,7 +709,7 @@ impl SiteProvider for ApiRuleProvider {
 
         // Attempt primary JSON fetch; fall through to fallbacks on failure or
         // when the API returns a content-not-found envelope (success_path null).
-        let primary_result = self.try_primary_json(client, &api_url, cookies).await;
+        let primary_result = self.try_primary_json(client, &api_url, url, cookies).await;
 
         // `Ok(None)` → API-level not-found; `Err` → HTTP/parse failure.
         // Both cases trigger fallback or a bail with a clear message.

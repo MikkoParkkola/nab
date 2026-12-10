@@ -71,6 +71,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requests went out directly, revealing the user's address to the site. They
   now go through the proxy or Tor the user chose. A proxy set in the
   environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) was and is honoured.
+- Browser cookies read for a page are sent only to the same site (the same
+  registered domain, e.g. `www.reddit.com` and `old.reddit.com`). A site
+  rule's fallback or additional request to another site used to receive
+  them too.
 - Browser rendering through a CDP endpoint (`--cdp-url` / `NAB_BROWSER_CDP_WS`)
   now applies the SSRF policy the HTTP path uses, including
   `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`. A denied target is refused
