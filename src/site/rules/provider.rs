@@ -19,8 +19,8 @@ use regex::Regex;
 use super::super::{ReaderRefused, SiteContent, SiteMetadata, SiteProvider};
 use super::config::{AuthConfig, ClientKind, FallbackType, JsonConfig, SiteRuleConfig};
 use super::helpers::{
-    build_engagement, extract_css_fields, extract_json_config_fields, fetch_and_expand_items,
-    fetch_and_extract_json, intern_name, parse_response_json, rewrite_url_with,
+    build_engagement, expand_items, extract_css_fields, extract_json_config_fields, intern_name,
+    parse_response_json, rewrite_url_with,
 };
 use super::json_path;
 use super::template;
@@ -244,16 +244,11 @@ impl ApiRuleProvider {
                 api_url
             );
 
-            let extra = match fetch_and_extract_json(
-                client,
-                &api_url,
-                af.accept.as_deref(),
-                &af.json,
-                cookies,
-            )
-            .await
+            let extra = match self
+                .fetch_json(client, &api_url, original_url, af.accept.as_deref(), cookies)
+                .await
             {
-                Ok(f) => f,
+                Ok(json) => extract_json_config_fields(&json, &af.json),
                 Err(e) => {
                     tracing::warn!(
                         "Additional fetch '{}' for rule '{}' failed: {e}",
@@ -296,7 +291,11 @@ impl ApiRuleProvider {
                 list_url
             );
 
-            match fetch_and_expand_items(client, &list_url, cf, cookies).await {
+            let expanded = self
+                .fetch_json(client, &list_url, original_url, cf.accept.as_deref(), cookies)
+                .await
+                .and_then(|json| expand_items(&json, cf));
+            match expanded {
                 Ok(expanded) => {
                     for (key, value) in expanded {
                         fields.insert(key, value);
@@ -402,11 +401,27 @@ impl ApiRuleProvider {
         ctx: &FallbackContext<'_>,
         json_config: &JsonConfig,
     ) -> Result<HashMap<String, String>> {
-        let request =
-            self.rule_request(client, ctx.fetch_url, ctx.primary_url, ctx.accept, ctx.cookies)?;
-        let body = send_for_text(request, ctx.fetch_url).await?;
-        let json = parse_response_json(&body, ctx.fetch_url)?;
+        let json = self
+            .fetch_json(client, ctx.fetch_url, ctx.original_url, ctx.accept, ctx.cookies)
+            .await?;
         Ok(extract_json_config_fields(&json, json_config))
+    }
+
+    /// GET `url` with the rule's request settings (see
+    /// [`Self::rule_request`]) and parse the body as JSON. Used by JSON
+    /// fallbacks, additional fetches and concurrent fetches alike.
+    async fn fetch_json(
+        &self,
+        client: &AcceleratedClient,
+        url: &str,
+        original_url: &str,
+        accept: Option<&str>,
+        cookies: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let primary_url = self.rewrite_url(original_url);
+        let request = self.rule_request(client, url, &primary_url, accept, cookies)?;
+        let body = send_for_text(request, url).await?;
+        parse_response_json(&body, url)
     }
 
     /// Fallback path: fetch URL (or reuse `prefetched_html`), parse HTML,

@@ -179,8 +179,13 @@ async fn route(
     router: &SiteRouter,
     url: &str,
     client: &AcceleratedClient,
-    log: &Captured,
+    log: Option<&Captured>,
 ) -> (Routed, String) {
+    let Some(log) = log else {
+        let outcome = router.try_extract(url, client, None).await;
+        let note = "(warnings not captured: another tracing subscriber was already installed)";
+        return (outcome, note.to_string());
+    };
     log.take();
     let outcome = router.try_extract(url, client, None).await;
     (outcome, log.take())
@@ -320,17 +325,20 @@ async fn every_no_login_reader_reads_its_known_page() {
 
     let log = Captured::default();
     let writer = log.clone();
-    let _ = tracing_subscriber::fmt()
+    let captured = tracing_subscriber::fmt()
         .with_writer(move || writer.clone())
         .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
         .with_ansi(false)
-        .try_init();
+        .try_init()
+        .is_ok();
+    // Without capture, reports say so instead of showing an empty log.
+    let log = captured.then_some(&log);
     let client = AcceleratedClient::new().expect("client");
     let router = SiteRouter::new();
 
     let mut broken = Vec::new();
     for check in CHECKS {
-        match judge(check, route(&router, check.url, &client, &log).await) {
+        match judge(check, route(&router, check.url, &client, log).await) {
             None => println!("ok      {:<16} {}", check.reader, check.url),
             Some(observed) => {
                 write_report(&report_dir, check.reader, check.url, &observed);
@@ -338,7 +346,7 @@ async fn every_no_login_reader_reads_its_known_page() {
             }
         }
     }
-    match judge_reddit(route(&router, REDDIT_URL, &client, &log).await) {
+    match judge_reddit(route(&router, REDDIT_URL, &client, log).await) {
         Ok(state) => println!("ok      {:<16} {REDDIT_URL} ({state})", "reddit"),
         Err(observed) => {
             write_report(&report_dir, "reddit", REDDIT_URL, &observed);
