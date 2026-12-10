@@ -68,7 +68,6 @@ pub(super) fn prefer_complete(
     recovered
 }
 
-
 /// Recursively walk a JSON value tree looking for a string field named `key`.
 ///
 /// Returns the first string value found using depth-first search (object fields

@@ -33,7 +33,10 @@ fn prose_from_a_module_fills_a_page_whose_html_has_no_article() {
     assert!(markdown.contains("RECOVER-SENTINEL"), "{markdown}");
     // The sentinel is also in the raw module, so check the output is prose and
     // not the module itself.
-    assert!(!markdown.contains("_jsx(") && !markdown.contains("arguments[0]"), "{markdown}");
+    assert!(
+        !markdown.contains("_jsx(") && !markdown.contains("arguments[0]"),
+        "{markdown}"
+    );
 }
 
 #[test]
@@ -194,6 +197,9 @@ fn recovered_prose_survives_a_later_store_assignment() {
 
 #[test]
 fn a_recoverable_partial_module_still_counts_as_metadata_only() {
-    let html = next_data_page(&serde_json::json!({"source": compiled_module(&LONG_PROSE)}), "");
+    let html = next_data_page(
+        &serde_json::json!({"source": compiled_module(&LONG_PROSE)}),
+        "",
+    );
     assert!(is_nextjs_metadata_only(&html));
 }

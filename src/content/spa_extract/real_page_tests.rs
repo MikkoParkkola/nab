@@ -132,7 +132,10 @@ fn real_store_page_returns_the_server_rendered_cards_not_the_app_store() {
         .filter(|summary| !store_text.contains(summary.as_str()))
         .collect();
     assert!(!card_only.is_empty(), "no card-only summaries to check");
-    let card_found = card_only.iter().filter(|s| output.contains(s.as_str())).count();
+    let card_found = card_only
+        .iter()
+        .filter(|s| output.contains(s.as_str()))
+        .count();
     assert!(
         card_found * 100 >= card_only.len() * 90,
         "only {card_found} of {} card-only summaries reached the output",
