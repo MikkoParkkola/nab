@@ -125,6 +125,13 @@ jobs:
             command: cargo test --locked --features task --test mcp_2026
             net_tests: "1"
             rustflags: -Dwarnings
+          # macOS saw this suite only at release time, where a slow stdio child
+          # failed two cases. Running it on every PR finds that on the PR.
+          - name: mcp-2026-macos
+            os: macos-15
+            command: cargo test --locked --features task --test mcp_2026
+            net_tests: "1"
+            rustflags: -Dwarnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
