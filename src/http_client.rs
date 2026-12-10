@@ -42,6 +42,9 @@ pub struct AcceleratedClient {
     no_redirect_client: Client,
     profile: Arc<RwLock<BrowserProfile>>,
     safe_client_config: Option<SafeClientConfig>,
+    /// The cookie jar of `client`, when this type built `client` itself; a
+    /// client passed in from outside keeps its own store, which is opaque here.
+    cookies: Option<Arc<reqwest::cookie::Jar>>,
 }
 
 /// Returns a reqwest `ClientBuilder` with common acceleration settings applied.
@@ -102,19 +105,51 @@ fn build_http_client(
         .build()?)
 }
 
+/// The main client with a cookie jar this type can reach, so cookies given
+/// up front (`nab login --cookies`) join the jar instead of a fixed header.
+fn build_main_client(
+    headers: &reqwest::header::HeaderMap,
+    transport: TransportMode,
+    redirect_policy: reqwest::redirect::Policy,
+) -> Result<(Client, Arc<reqwest::cookie::Jar>)> {
+    let jar = Arc::new(reqwest::cookie::Jar::default());
+    let client = accelerated_builder(headers, transport)
+        .cookie_provider(Arc::clone(&jar))
+        .redirect(redirect_policy)
+        .build()?;
+    Ok((client, jar))
+}
+
 impl AcceleratedClient {
     fn from_parts(
         client: Client,
         no_redirect_client: Client,
         profile: BrowserProfile,
         safe_client_config: Option<SafeClientConfig>,
+        cookies: Option<Arc<reqwest::cookie::Jar>>,
     ) -> Self {
         Self {
             client,
             no_redirect_client,
             profile: Arc::new(RwLock::new(profile)),
             safe_client_config,
+            cookies,
         }
+    }
+
+    /// Add the pairs of a `Cookie:` header value for `url`'s site to this
+    /// client's jar, each with `Path=/`. Returns false, adding nothing, for a
+    /// client passed in from outside, whose cookie store is not reachable.
+    pub(crate) fn add_cookies(&self, cookie_header: &str, url: &Url) -> bool {
+        let Some(jar) = &self.cookies else {
+            return false;
+        };
+        for pair in cookie_header.split(';').map(str::trim) {
+            if pair.contains('=') {
+                jar.add_cookie_str(&format!("{pair}; Path=/"), url);
+            }
+        }
+        true
     }
 
     /// Create a new accelerated HTTP client
@@ -126,7 +161,7 @@ impl AcceleratedClient {
     pub fn with_profile(profile: BrowserProfile) -> Result<Self> {
         let headers = profile.to_headers();
 
-        let client = build_http_client(
+        let (client, jar) = build_main_client(
             &headers,
             TransportMode::Http2PriorKnowledge,
             reqwest::redirect::Policy::limited(10),
@@ -148,6 +183,7 @@ impl AcceleratedClient {
                 headers,
                 transport: TransportMode::Http2Adaptive,
             }),
+            Some(jar),
         ))
     }
 
@@ -156,7 +192,7 @@ impl AcceleratedClient {
         let profile = random_profile();
         let headers = profile.to_headers();
 
-        let client = build_http_client(
+        let (client, jar) = build_main_client(
             &headers,
             TransportMode::Http2Adaptive,
             reqwest::redirect::Policy::limited(10),
@@ -176,6 +212,7 @@ impl AcceleratedClient {
                 headers,
                 transport: TransportMode::Http2Adaptive,
             }),
+            Some(jar),
         ))
     }
 
@@ -184,7 +221,7 @@ impl AcceleratedClient {
         let profile = random_profile();
         let headers = profile.to_headers();
 
-        let client = build_http_client(
+        let (client, jar) = build_main_client(
             &headers,
             TransportMode::Http1Only,
             reqwest::redirect::Policy::limited(10),
@@ -204,6 +241,7 @@ impl AcceleratedClient {
                 headers,
                 transport: TransportMode::Http1Only,
             }),
+            Some(jar),
         ))
     }
 
@@ -226,7 +264,13 @@ impl AcceleratedClient {
         no_redirect_client: Client,
         profile: BrowserProfile,
     ) -> Result<Self> {
-        Ok(Self::from_parts(client, no_redirect_client, profile, None))
+        Ok(Self::from_parts(
+            client,
+            no_redirect_client,
+            profile,
+            None,
+            None,
+        ))
     }
 
     /// Create a client that routes all traffic through the Tor SOCKS5 proxy.
@@ -259,15 +303,23 @@ impl AcceleratedClient {
         let no_redirect_proxy = reqwest::Proxy::all(proxy_url)?;
         let profile = random_profile();
         let headers = profile.to_headers();
+        let jar = Arc::new(reqwest::cookie::Jar::default());
         let inner = accelerated_builder(&headers, TransportMode::Http2Adaptive)
             .proxy(proxy)
+            .cookie_provider(Arc::clone(&jar))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()?;
         let no_redirect_client = accelerated_builder(&headers, TransportMode::Http2Adaptive)
             .proxy(no_redirect_proxy)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Self::from_clients_with_profile(inner, no_redirect_client, profile)
+        Ok(Self::from_parts(
+            inner,
+            no_redirect_client,
+            profile,
+            None,
+            Some(jar),
+        ))
     }
 
     fn from_client_with_profile(client: Client, profile: BrowserProfile) -> Result<Self> {
@@ -279,7 +331,13 @@ impl AcceleratedClient {
             reqwest::redirect::Policy::none(),
         )?;
 
-        Ok(Self::from_parts(client, no_redirect_client, profile, None))
+        Ok(Self::from_parts(
+            client,
+            no_redirect_client,
+            profile,
+            None,
+            None,
+        ))
     }
 
     /// Create client that doesn't follow redirects (for auth flows)
@@ -287,7 +345,7 @@ impl AcceleratedClient {
         let profile = random_profile();
         let headers = profile.to_headers();
 
-        let client = build_http_client(
+        let (client, jar) = build_main_client(
             &headers,
             TransportMode::Http2Adaptive,
             reqwest::redirect::Policy::none(),
@@ -303,6 +361,7 @@ impl AcceleratedClient {
                 headers,
                 transport: TransportMode::Http2Adaptive,
             }),
+            Some(jar),
         ))
     }
 

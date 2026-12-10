@@ -19,7 +19,7 @@ use crate::elicitation::{
     oauth_service_name, resolve_login_cookies, run_login_with_credentials,
 };
 use crate::structured::{TOOL_TRUNCATION_LIMIT, truncate_markdown};
-use crate::tools::client::{persist_session, resolve_session_client};
+use crate::tools::client::{login_session_client, persist_session};
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
 
@@ -146,18 +146,22 @@ impl LoginTool {
         // When a session is named, wrap the session's dedicated reqwest::Client
         // so that all Set-Cookie headers from the login flow are stored in the
         // session's cookie jar and available to subsequent fetch/submit calls.
-        let client = if let Some(ref session_name) = self.session {
+        // The supplied cookies go into that jar too, never a fixed Cookie
+        // header, which would hide the cookies the site sets during the login.
+        let (client, flow_cookies) = if let Some(ref session_name) = self.session {
             let session_client =
-                resolve_session_client(session_name, resolved_cookies.as_deref(), &self.url)
-                    .await?;
+                login_session_client(session_name, resolved_cookies.as_deref(), &self.url).await?;
             let _ = writeln!(output, "   Session: {session_name}");
-            AcceleratedClient::from_client(session_client)
-                .map_err(|e| CallToolError::from_message(e.to_string()))?
+            let client = AcceleratedClient::from_client(session_client)
+                .map_err(|e| CallToolError::from_message(e.to_string()))?;
+            (client, None)
         } else {
-            AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?
+            let client =
+                AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?;
+            (client, resolved_cookies)
         };
         // The flow submits exactly the login checked or chosen above.
-        let login_flow = LoginFlow::new(client, true, resolved_cookies).with_login(login);
+        let login_flow = LoginFlow::new(client, true, flow_cookies).with_login(login);
 
         let result = login_flow
             .login(&self.url)

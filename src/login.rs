@@ -90,10 +90,11 @@ impl LoginFlow {
         }
 
         info!("Starting login flow for {}", url);
+        let cookie = self.manual_cookie(url);
 
         // Step 1: Fetch the login page
         debug!("Fetching login page...");
-        let response = if let Some(ref cookie) = self.cookie_header {
+        let response = if let Some(cookie) = cookie {
             // Fetch with cookies using raw client
             self.client
                 .inner()
@@ -273,7 +274,6 @@ impl LoginFlow {
         // Origin of the page that served the form, for CSRF protection
         let origin = extract_origin(&page_url)?;
         let headers = [("Referer", page_url.as_str()), ("Origin", origin.as_str())];
-        let cookie = self.cookie_header.as_deref();
         let response = post_secret(&self.client, cookie, &mut target, &headers, &form_data).await?;
         // Every scheme the password POST and its redirects used.
         let transport = target.transport;
@@ -288,7 +288,7 @@ impl LoginFlow {
         if Self::detect_mfa_required(&body) {
             info!("MFA required, attempting to get OTP...");
             (final_url, body) = self
-                .handle_mfa(url, &final_url, &body, &login, transport)
+                .handle_mfa(url, &final_url, &body, &login, transport, cookie)
                 .await?;
         }
 
@@ -370,8 +370,20 @@ impl LoginFlow {
         Form::parse_all(html).is_ok_and(|forms| forms.iter().any(|f| otp_field(f).is_some()))
     }
 
+    /// The supplied cookies as a fixed `Cookie` header, only when the client's
+    /// jar cannot take them (a client passed in from outside). Otherwise they
+    /// join the jar for `url`'s site, so cookies the site sets during the
+    /// login (a CSRF cookie) are sent with them; a fixed header would hide
+    /// those, as the HTTP client adds jar cookies only when none is set.
+    fn manual_cookie(&self, url: &str) -> Option<&str> {
+        let cookies = self.cookie_header.as_deref()?;
+        let joined = url::Url::parse(url).is_ok_and(|u| self.client.add_cookies(cookies, &u));
+        (!joined).then_some(cookies)
+    }
+
     /// Handle the MFA challenge in `html`, served at `page_url`; returns the
-    /// final URL and body of the MFA submission.
+    /// final URL and body of the MFA submission. `cookie` is the fixed
+    /// `Cookie` header, if any, from [`Self::manual_cookie`].
     async fn handle_mfa(
         &self,
         login_url: &str,
@@ -379,6 +391,7 @@ impl LoginFlow {
         html: &str,
         login: &SavedLogin,
         transport: SecretTransport,
+        cookie: Option<&str>,
     ) -> Result<(String, String)> {
         // The TOTP is generated only once the MFA form is checked, for the
         // same item whose password was just used; never from a second lookup.
@@ -386,7 +399,7 @@ impl LoginFlow {
             Some(Some(totp)) => Ok(totp),
             _ => Self::get_otp_from_other_sources(login_url),
         };
-        self.submit_mfa(login_url, page_url, html, transport, otp)
+        self.submit_mfa(login_url, page_url, html, transport, cookie, otp)
             .await
     }
 
@@ -398,6 +411,7 @@ impl LoginFlow {
         page_url: &str,
         html: &str,
         transport: SecretTransport,
+        cookie: Option<&str>,
         otp: impl FnOnce() -> Result<String>,
     ) -> Result<(String, String)> {
         let forms = Form::parse_all(html)?;
@@ -413,7 +427,6 @@ impl LoginFlow {
 
         let form_data = filled.encode_urlencoded();
         debug!("Submitting MFA form to: {}", target.action_url);
-        let cookie = self.cookie_header.as_deref();
         let response = post_secret(&self.client, cookie, &mut target, &[], &form_data).await?;
 
         let final_url = response.url().to_string();
@@ -1109,10 +1122,12 @@ mod tests {
         let any = SecretTransport::of(&login);
 
         let ok_page = format!("http://127.0.0.1:{port}/ok/verify");
-        let accepted = flow.submit_mfa(&login, &ok_page, otp_page, any, otp).await;
+        let accepted = flow
+            .submit_mfa(&login, &ok_page, otp_page, any, None, otp)
+            .await;
         let again_page = format!("http://127.0.0.1:{port}/again/verify");
         let rejected = flow
-            .submit_mfa(&login, &again_page, otp_page, any, otp)
+            .submit_mfa(&login, &again_page, otp_page, any, None, otp)
             .await;
 
         let (seen, bodies) = server.await.unwrap();
@@ -1332,6 +1347,142 @@ mod tests {
 
     const LOGIN_FORM: &str = r#"<form method="post" action="session">
         <input name="username"><input type="password" name="password"></form>"#;
+
+    /// Records the head (request line and headers) of every request it gets
+    /// and answers each from `routes` by path; gives up after 500 ms idle.
+    async fn record_heads(
+        routes: Vec<(&'static str, String)>,
+    ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let port = socket.local_addr().expect("local address").port();
+        let task = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            let idle = std::time::Duration::from_millis(500);
+            loop {
+                let Ok(Ok((stream, _))) = tokio::time::timeout(idle, socket.accept()).await else {
+                    return heads;
+                };
+                let mut reader = BufReader::new(stream);
+                let mut head = String::new();
+                let mut line = String::new();
+                // A blank line ("\r\n") ends the head.
+                while reader.read_line(&mut line).await.unwrap_or(0) > 2 {
+                    head.push_str(&line);
+                    line.clear();
+                }
+                let length: usize = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body).await;
+                let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                heads.push(head);
+                if let Some((_, reply)) = routes.iter().find(|(p, _)| *p == path) {
+                    let _ = reader.get_mut().write_all(reply.as_bytes()).await;
+                }
+            }
+        });
+        (port, task)
+    }
+
+    /// Every cookie a request head carries, across all Cookie headers, sorted.
+    fn sent_cookies(head: &str) -> Vec<String> {
+        let mut cookies: Vec<String> = head
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("cookie"))
+            .flat_map(|(_, v)| {
+                v.split(';')
+                    .map(|c| c.trim().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        cookies.sort();
+        cookies
+    }
+
+    fn page_setting_cookie(cookie: &str, html: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nSet-Cookie: {cookie}\r\nContent-Type: text/html\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        )
+    }
+
+    /// A flow on `client` with the test login for `url` and `cookies` supplied
+    /// the way `nab login --cookies` supplies them.
+    fn flow_using(url: &str, client: AcceleratedClient, cookies: Option<&str>) -> LoginFlow {
+        let credential = Credential {
+            title: "Cookie test".to_string(),
+            username: Some("testuser".to_string()),
+            password: Some("hunter2".to_string()),
+            url: None,
+            totp: None,
+            has_totp: false,
+            passkey_credential_id: None,
+        };
+        let host = host_of(url).unwrap();
+        let saved = SavedLogin::new(credential, HostCheck::Exact, host, "item-2".to_owned());
+        LoginFlow::new(client, false, cookies.map(str::to_owned)).with_login(saved)
+    }
+
+    fn cookie_routes() -> Vec<(&'static str, String)> {
+        vec![
+            ("/login", page_setting_cookie("csrf=t1; Path=/", LOGIN_FORM)),
+            ("/session", page("<p>Welcome</p>")),
+        ]
+    }
+
+    #[tokio::test]
+    async fn cookie2a1_control_the_site_cookie_alone_reaches_the_post() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = flow_using(&url, client, None).login(&url).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(sent_cookies(&heads[1]), ["csrf=t1"]);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn cookie2a1_supplied_cookies_do_not_hide_cookies_the_site_sets() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(sent_cookies(&heads[1]), ["csrf=t1", "seed=1"]);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn cookie2a1_session_cookies_seeded_at_the_login_page_reach_the_post() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let entry = crate::session::build_transient_entry(Some("seed=1"), Some(&url)).unwrap();
+        let client = AcceleratedClient::from_client(entry.client).unwrap();
+
+        let result = flow_using(&url, client, None).login(&url).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(sent_cookies(&heads[1]), ["csrf=t1", "seed=1"]);
+        assert!(result.unwrap().success);
+    }
 
     #[tokio::test]
     async fn login_form_action_resolves_against_the_page_that_served_it() {

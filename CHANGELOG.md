@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab login --cookies` and the MCP `login` tool no longer drop cookies the
+  site sets during the login (such as a CSRF cookie) when cookies were
+  supplied up front: supplied cookies now join the client's cookie jar
+  instead of being sent as a fixed `Cookie` header. With a named MCP session
+  they are added to the session even when it already exists, and cookies
+  seeded into a session apply to the whole site, not only the path of the
+  page they were seeded from.
 - `nab login` checks the page after the password for an MFA form before
   reporting success, so an MFA challenge at a URL without "login" or "sign"
   in it is no longer reported as a completed login.

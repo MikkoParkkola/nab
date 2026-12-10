@@ -642,10 +642,13 @@ fn load_session_entry_in(_name: &str, _state_dir: &Path) -> Result<Option<Sessio
     Ok(None)
 }
 
-/// Parse a `Cookie:` header string and add each pair to `jar` scoped to `seed_url`.
+/// Parse a `Cookie:` header string and add each pair to `jar` for the seed
+/// URL's host.
 ///
-/// `Cookie:` format: `"name1=value1; name2=value2"`.
-/// The pairs are translated into response cookies scoped to the seed URL.
+/// `Cookie:` format: `"name1=value1; name2=value2"`. A `Cookie:` header says
+/// nothing about paths, and seeded cookies come from a browser session for
+/// the whole site, so each pair gets `Path=/`: a cookie seeded from a login
+/// page must still reach the form's action on another path.
 fn seed_jar(jar: &SessionJar, cookie_str: &str, seed_url: Option<&str>) -> Result<()> {
     let url_str = seed_url.unwrap_or("https://localhost/");
     let Ok(url) = url_str.parse::<url::Url>() else {
@@ -653,11 +656,6 @@ fn seed_jar(jar: &SessionJar, cookie_str: &str, seed_url: Option<&str>) -> Resul
     };
 
     let domain = url.host_str().unwrap_or("localhost");
-    let path = if url.path().is_empty() {
-        "/"
-    } else {
-        url.path()
-    };
 
     let mut store = jar
         .lock()
@@ -668,7 +666,7 @@ fn seed_jar(jar: &SessionJar, cookie_str: &str, seed_url: Option<&str>) -> Resul
             continue;
         }
 
-        let set_cookie = format!("{pair}; Domain={domain}; Path={path}");
+        let set_cookie = format!("{pair}; Domain={domain}; Path=/");
         let Ok(cookie) = RawCookie::parse(set_cookie).map(cookie_store::RawCookie::into_owned)
         else {
             continue;
