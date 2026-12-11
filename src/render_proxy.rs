@@ -1025,24 +1025,6 @@ async fn answer_challenge(
     send(&mut client.stream, answer, shared).await && !head.closes(&head.first[2])
 }
 
-/// Why a render must fail because the page it shows never passed the
-/// render's document hook, the hook that refuses every subframe document:
-/// `hooked` are the network request ids of the main-frame documents the hook
-/// resumed, `loader` is the loader id of the document the render read.
-/// Chrome gives a navigation the same id in both roles, so this is identity,
-/// not a URL match: an earlier response at the same URL does not count.
-/// `None` when that document passed. Both render paths fail closed on
-/// `Some`, so a hook that never fired cannot pass silently.
-#[must_use]
-pub fn unhooked_page(hooked: &[String], loader: &str) -> Option<String> {
-    if !loader.is_empty() && hooked.iter().any(|id| id == loader) {
-        return None;
-    }
-    Some(format!(
-        "the render page's document did not pass the document hook (committed loader: {loader}; hooked: {hooked:?})"
-    ))
-}
-
 /// Whether a cookie stored for `cookie_domain` goes with requests to `host`
 /// (RFC 6265 5.4): a host-only cookie (no leading dot, as Chrome reports it)
 /// matches that exact host; a domain cookie (`.a.test`) also matches its
@@ -2214,19 +2196,6 @@ mod tests {
         let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         keys
-    }
-
-    #[test]
-    fn unhooked_page_only_passes_the_committed_loader() {
-        let hooked = vec!["loader-0".to_string(), "loader-1".to_string()];
-        assert_eq!(unhooked_page(&hooked, "loader-1"), None);
-        // Another document's pass does not cover the committed one.
-        let other = vec!["loader-0".to_string()];
-        let why = unhooked_page(&other, "loader-1").unwrap_or_default();
-        assert!(why.contains("did not pass the document hook"), "{why:?}");
-        assert!(unhooked_page(&[], "loader-1").is_some());
-        // A response with no network id is never an identity.
-        assert!(unhooked_page(&[String::new()], "").is_some());
     }
 
     #[test]
