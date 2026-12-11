@@ -813,6 +813,44 @@ mod tests {
         assert_eq!(serde_json::Value::from(options.cookies), expected);
     }
 
+    /// The library's options drive the shared routine end to end against the
+    /// scripted CDP peer: the caller's cookie lands in the render context
+    /// only, and the DOM comes back.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn lib_render_runs_the_shared_routine_through_the_scripted_peer() {
+        use crate::render_session::tests::{Peer, spawn_scripted_cdp};
+        let (cdp_url, log, _, peer_task) = spawn_scripted_cdp(Peer::default()).await;
+        let cookie = Cookie {
+            name: "auth".to_string(),
+            value: "v".to_string(),
+            domain: "1.1.1.1".to_string(),
+            path: "/".to_string(),
+            secure: false,
+            http_only: true,
+        };
+        let url = "http://1.1.1.1/page";
+        let mut options = render_options(&cdp_url, url, &[cookie], Duration::from_millis(50));
+        // Never the caller's environment: a test opt-out must not leak in.
+        options.policy = crate::ssrf::SsrfPolicy::deny_all();
+        let rendered = crate::render_session::render(options).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), peer_task).await;
+        let rendered = rendered.expect("the lib render through the peer failed");
+        assert!(rendered.html.contains("Hello rendered DOM"));
+        let sent = log.lock().unwrap().clone();
+        let caller = sent
+            .iter()
+            .filter(|c| c["method"] == "Storage.setCookies")
+            .find(|c| c["params"]["cookies"][0]["name"] == "auth")
+            .expect("the caller's cookie was not set");
+        assert_eq!(caller["params"]["browserContextId"], "ctx-1");
+        assert_eq!(caller["params"]["cookies"][0]["url"], url);
+        assert!(
+            !sent.iter().any(|c| c["method"] == "Network.setCookies"),
+            "a cookie was set outside the render context"
+        );
+    }
+
     #[test]
     fn scope_domain_collapses_subdomain_to_dot_parent() {
         // GIVEN a host with a leading subdomain

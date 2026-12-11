@@ -36,6 +36,9 @@ pub struct BrowserRenderOptions {
     pub render_timeout: Duration,
     /// The caller's own cookies, as CDP `Network.CookieParam` objects, set in
     /// the render context only (after the default context's are copied).
+    /// Raw JSON rather than chromiumoxide's `CookieParam`: chromiumoxide is
+    /// behind the optional `browser` feature, and this module serves the CLI
+    /// without it.
     pub cookies: Vec<Value>,
 }
 
@@ -897,7 +900,7 @@ fn timed_out() -> anyhow::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[tokio::test]
@@ -951,7 +954,7 @@ mod tests {
     // followed by `Page.loadEventFired`. Commands never wait on the script, so
     // a client that ignores the Fetch domain still finishes its render.
 
-    type CommandLog = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+    pub(crate) type CommandLog = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
 
     /// Page-load deadline for test renders.
     const TEST_LOAD_TIMEOUT: Duration = Duration::from_millis(200);
@@ -991,7 +994,7 @@ mod tests {
 
     /// What the scripted peer does beyond answering every command.
     #[derive(Clone, Default)]
-    struct Peer {
+    pub(crate) struct Peer {
         /// Events sent after the `Page.navigate` reply.
         after_navigate: Vec<Value>,
         /// Methods answered with a CDP error.
@@ -1094,7 +1097,7 @@ mod tests {
 
     /// One request the peer sent through nab's proxy: the URL and the raw
     /// response (status line, headers and body), empty if the proxy closed.
-    type ProxyLog = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+    pub(crate) type ProxyLog = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
     /// Sends `GET <url>` in absolute form to the proxy at `proxy` (the
     /// `proxyServer` value nab gave Chrome) and returns the raw response.
@@ -1162,7 +1165,7 @@ mod tests {
 
     /// The scripted peer's endpoint, logs, and its task (which ends once nab
     /// closes the CDP connection).
-    type ScriptedCdp = (String, CommandLog, ProxyLog, tokio::task::JoinHandle<()>);
+    pub(crate) type ScriptedCdp = (String, CommandLog, ProxyLog, tokio::task::JoinHandle<()>);
 
     /// How the peer answers `cmd`: Chrome's refusal when `chrome_rejects`
     /// says so, else the mock result with this script's overrides. A held
@@ -1188,7 +1191,7 @@ mod tests {
         json!({ "id": cmd["id"], "result": answer })
     }
 
-    async fn spawn_scripted_cdp(script: Peer) -> ScriptedCdp {
+    pub(crate) async fn spawn_scripted_cdp(script: Peer) -> ScriptedCdp {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
         let log = CommandLog::default();
