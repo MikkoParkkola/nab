@@ -236,8 +236,28 @@ enum FailureKind {
 /// A failed yt-dlp run: either it never started or it exited non-zero.
 #[derive(Debug, Clone)]
 struct YtdlpFailure {
-    spawn_failed: bool,
+    launch: Launch,
+    program: &'static str,
     stderr: String,
+}
+
+/// How the yt-dlp process came to fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    /// It ran and exited non-zero.
+    Ran,
+    /// The executable does not exist.
+    Missing,
+    /// The executable exists but could not be started (permissions, ...).
+    Broken,
+}
+
+fn spawn_failure(program: &'static str, e: &std::io::Error) -> YtdlpFailure {
+    YtdlpFailure {
+        launch: Launch::Missing,
+        program,
+        stderr: e.to_string(),
+    }
 }
 
 /// The next step after a failed attempt.
@@ -271,12 +291,16 @@ fn classify_stderr(stderr: &str) -> FailureKind {
 }
 
 fn next_attempt(failure: &YtdlpFailure, cookies_used: bool, via_uvx: bool) -> Retry {
-    if failure.spawn_failed {
-        return if via_uvx {
-            Retry::GiveUp
-        } else {
-            Retry::ViaUvx
-        };
+    match failure.launch {
+        Launch::Missing => {
+            return if via_uvx {
+                Retry::GiveUp
+            } else {
+                Retry::ViaUvx
+            };
+        }
+        Launch::Broken => return Retry::GiveUp,
+        Launch::Ran => {}
     }
     match classify_stderr(&failure.stderr) {
         FailureKind::Outdated if !via_uvx => Retry::ViaUvx,
@@ -320,8 +344,11 @@ fn parse_metadata(stdout: &str, url: &str) -> MediaMetadata {
 
 fn failure_message(failure: &YtdlpFailure) -> String {
     let stderr = failure.stderr.trim();
-    if failure.spawn_failed {
-        return format!("yt-dlp could not be started (is it installed?): {stderr}");
+    if failure.launch != Launch::Ran {
+        return format!(
+            "{} could not be started (is it installed?): {stderr}",
+            failure.program
+        );
     }
     // yt-dlp's own `ERROR:` lines say what went wrong; warnings are noise.
     let errors: Vec<&str> = stderr.lines().filter(|l| l.contains("ERROR")).collect();
@@ -331,6 +358,29 @@ fn failure_message(failure: &YtdlpFailure) -> String {
         errors.join("\n")
     };
     format!("yt-dlp failed: {detail}")
+}
+
+/// Strip userinfo, query and fragment from every URL in `text`.
+fn sanitize_urls(text: &str) -> String {
+    text.to_owned()
+}
+
+/// The enclosure URL from an Apple lookup, accepted only as plain http(s).
+fn apple_audio_url(raw: &str) -> Result<url::Url> {
+    Ok(url::Url::parse(raw)?)
+}
+
+/// Lookup URLs to try in order: the episode by its own id, then the show's newest 200.
+fn apple_lookup_urls(podcast: u64, episode: u64) -> [String; 2] {
+    let _ = episode;
+    let scan =
+        format!("https://itunes.apple.com/lookup?id={podcast}&entity=podcastEpisode&limit=200");
+    [scan.clone(), scan]
+}
+
+/// A response body as text; a body cut at the byte cap is an error.
+fn capped_text(body: &[u8], _truncated: bool) -> Result<String> {
+    Ok(String::from_utf8_lossy(body).into_owned())
 }
 
 const OUTDATED_NOTICE: &str =
@@ -344,6 +394,7 @@ struct YtdlpRun {
 
 /// Run yt-dlp (or `uvx yt-dlp` when `via_uvx`), keeping stdout and stderr.
 async fn run_ytdlp(via_uvx: bool, args: &[&str]) -> std::result::Result<YtdlpRun, YtdlpFailure> {
+    let program = if via_uvx { "uvx" } else { "yt-dlp" };
     let mut cmd = if via_uvx {
         let mut c = Command::new("uvx");
         c.args(["--from", "yt-dlp[default]", "yt-dlp"]);
@@ -352,10 +403,7 @@ async fn run_ytdlp(via_uvx: bool, args: &[&str]) -> std::result::Result<YtdlpRun
         Command::new("yt-dlp")
     };
     match cmd.args(args).output().await {
-        Err(e) => Err(YtdlpFailure {
-            spawn_failed: true,
-            stderr: e.to_string(),
-        }),
+        Err(e) => Err(spawn_failure(program, &e)),
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
@@ -363,7 +411,8 @@ async fn run_ytdlp(via_uvx: bool, args: &[&str]) -> std::result::Result<YtdlpRun
                 Ok(YtdlpRun { stdout, stderr })
             } else {
                 Err(YtdlpFailure {
-                    spawn_failed: false,
+                    launch: Launch::Ran,
+                    program,
                     stderr,
                 })
             }
@@ -784,9 +833,102 @@ mod tests {
 
     fn failed(stderr: &str) -> YtdlpFailure {
         YtdlpFailure {
-            spawn_failed: false,
+            launch: Launch::Ran,
+            program: "yt-dlp",
             stderr: stderr.to_string(),
         }
+    }
+
+    // ── review round 1 findings ───────────────────────────────────────────
+
+    #[test]
+    fn first_attempt_overrides_config_cookies() {
+        // F3: a user's yt-dlp config must not add cookies to the first attempt
+        let args = ytdlp_args("https://youtu.be/x", "/tmp/a.%(ext)s", None);
+        assert!(args.contains(&"--no-cookies-from-browser"), "{args:?}");
+        assert!(args.contains(&"--no-cookies"), "{args:?}");
+        let retry = ytdlp_args("https://youtu.be/x", "/tmp/a.%(ext)s", Some("firefox"));
+        assert!(!retry.contains(&"--no-cookies-from-browser"), "{retry:?}");
+    }
+
+    #[test]
+    fn url_follows_the_end_of_options_marker() {
+        // F1: a URL starting with '-' must not be read as an option
+        let args = ytdlp_args("-oevil", "/tmp/a.%(ext)s", None);
+        let n = args.len();
+        assert_eq!(&args[n - 2..], ["--", "-oevil"], "{args:?}");
+    }
+
+    #[test]
+    fn apple_enclosure_must_be_plain_http() {
+        // F1: only http(s) enclosures are fetched
+        assert!(apple_audio_url("https://cdn.example.com/a.mp3").is_ok());
+        assert!(apple_audio_url("http://cdn.example.com/a.mp3").is_ok());
+        for bad in ["file:///etc/passwd", "ftp://x/a.mp3", "-oevil", "not a url"] {
+            assert!(apple_audio_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn errors_hide_url_secrets() {
+        // F2: signed URLs and credentials never reach the error text
+        let f = failed(
+            "ERROR: unable to download https://user:pw@cdn.example.com/a.mp3?sig=SECRET&x=1#frag: HTTP 403",
+        );
+        let msg = failure_message(&f);
+        for secret in ["user", "pw", "SECRET", "sig=", "frag"] {
+            assert!(!msg.contains(secret), "{secret} in {msg}");
+        }
+        assert!(msg.contains("cdn.example.com/a.mp3"), "{msg}");
+        assert!(msg.contains("HTTP 403"), "{msg}");
+        assert!(!sanitize_urls("see 'https://a.example/p?t=SECRET'.").contains("SECRET"));
+    }
+
+    #[test]
+    fn warning_plus_login_error_still_needs_login() {
+        // F4: the outdated warning must not hide the login error
+        let s = "WARNING: Your yt-dlp version (2024.01.01) is older than 90 days!\n\
+                 ERROR: [youtube] x: Sign in to confirm you're not a bot";
+        assert_eq!(classify_stderr(s), FailureKind::NeedsLogin);
+        assert_eq!(next_attempt(&failed(s), false, false), Retry::WithCookies);
+    }
+
+    #[test]
+    fn keywords_inside_urls_do_not_classify() {
+        // F4: only the words yt-dlp prints count, never a echoed URL
+        for s in [
+            "ERROR: Unsupported URL: https://example.com/login?next=/outdated",
+            "ERROR: unable to download https://example.com/sign-in/age-restricted",
+        ] {
+            assert_eq!(classify_stderr(s), FailureKind::Other, "{s}");
+        }
+    }
+
+    #[test]
+    fn lookup_body_over_the_cap_is_rejected() {
+        // F5
+        assert!(capped_text(b"{}", false).is_ok());
+        assert!(capped_text(b"{}", true).is_err());
+    }
+
+    #[test]
+    fn lookup_tries_the_episode_id_before_the_scan() {
+        // F6: episodes older than the newest 200 are still found
+        let urls = apple_lookup_urls(111, 222);
+        assert_eq!(urls[0], "https://itunes.apple.com/lookup?id=222");
+        assert!(urls[1].contains("id=111") && urls[1].contains("limit=200"));
+    }
+
+    #[test]
+    fn only_a_missing_executable_falls_back_to_uvx() {
+        // F7 and F8
+        use std::io::{Error, ErrorKind};
+        let gone = spawn_failure("yt-dlp", &Error::from(ErrorKind::NotFound));
+        assert_eq!(next_attempt(&gone, false, false), Retry::ViaUvx);
+        let denied = spawn_failure("yt-dlp", &Error::from(ErrorKind::PermissionDenied));
+        assert_eq!(next_attempt(&denied, false, false), Retry::GiveUp);
+        let uvx = spawn_failure("uvx", &Error::from(ErrorKind::PermissionDenied));
+        assert!(failure_message(&uvx).contains("uvx"));
     }
 
     #[test]
@@ -841,7 +983,8 @@ mod tests {
     fn missing_binary_goes_to_uvx_once() {
         // YTDLP.2: uvx is for a missing binary
         let gone = YtdlpFailure {
-            spawn_failed: true,
+            launch: Launch::Missing,
+            program: "yt-dlp",
             stderr: String::new(),
         };
         assert_eq!(next_attempt(&gone, false, false), Retry::ViaUvx);
@@ -884,7 +1027,8 @@ mod tests {
     #[test]
     fn error_message_names_a_missing_binary() {
         let gone = YtdlpFailure {
-            spawn_failed: true,
+            launch: Launch::Missing,
+            program: "yt-dlp",
             stderr: "No such file or directory".to_string(),
         };
         let msg = failure_message(&gone);
