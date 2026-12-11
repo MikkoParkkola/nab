@@ -218,11 +218,13 @@ fn redacted_report(
 ) -> Result<CallToolResult, CallToolError> {
     let result = nab::LoginResult {
         success: result.success,
-        final_url: redact.apply(&result.final_url),
+        final_url: result.final_url.clone(),
         body: redact.apply(&result.body),
-        message: redact.apply(&result.message),
+        message: result.message.clone(),
     };
-    login_report(&redact.apply(url), &result, redact.apply(output))
+    login_report(&redact.apply(url), &result, redact.apply(output), &|text| {
+        redact.apply(text)
+    })
 }
 
 /// Hides the password a login used from everything the tool returns: its
@@ -238,22 +240,83 @@ impl Redactor {
         if password.is_empty() {
             return Self(Vec::new());
         }
+        // The plain password and the ways a site commonly echoes it back:
+        // URL-encoded (either case of the hex digits), HTML-escaped, and as a
+        // JSON string. Longest first, so an encoded form is replaced whole.
+        let form_encoded: String =
+            ::url::form_urlencoded::byte_serialize(password.as_bytes()).collect();
+        let percent_encoded = urlencoding::encode(password).into_owned();
         let mut forms = vec![
             password.to_owned(),
-            ::url::form_urlencoded::byte_serialize(password.as_bytes()).collect(),
-            urlencoding::encode(password).into_owned(),
+            lower_hex_escapes(&form_encoded),
+            lower_hex_escapes(&percent_encoded),
+            form_encoded,
+            percent_encoded,
+            html_escaped(password),
+            serde_json::to_string(password)
+                .map(|json| json.trim_matches('"').to_owned())
+                .unwrap_or_default(),
         ];
-        // Longest first, so an encoded form is replaced whole.
+        forms.retain(|form| !form.is_empty());
         forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
         forms.dedup();
         Self(forms.into_iter().map(zeroize::Zeroizing::new).collect())
     }
 
     fn apply(&self, text: &str) -> String {
-        self.0.iter().fold(text.to_owned(), |text, form| {
+        let replaced = self.0.iter().fold(text.to_owned(), |text, form| {
             text.replace(form.as_str(), "[redacted]")
-        })
+        });
+        let Some(plain) = self.0.last() else {
+            return replaced;
+        };
+        // Any other spelling of the same bytes (odd percent-encoding of
+        // characters that need none, for instance) is caught by comparing
+        // decoded values: a line that decodes to contain the password goes.
+        let hides_password = |line: &str| {
+            let spaced = line.replace('+', " ");
+            [line, spaced.as_str()].into_iter().any(|candidate| {
+                urlencoding::decode(candidate).is_ok_and(|d| d.contains(plain.as_str()))
+            })
+        };
+        replaced
+            .split_inclusive('\n')
+            .map(|line| {
+                if hides_password(line) {
+                    "[redacted: this line contained the login password]\n".to_owned()
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect()
     }
+}
+
+/// `text` with the two hex digits after every `%` in lower case.
+fn lower_hex_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut after_percent = 0;
+    for c in text.chars() {
+        if after_percent > 0 {
+            out.push(c.to_ascii_lowercase());
+            after_percent -= 1;
+        } else {
+            out.push(c);
+            if c == '%' {
+                after_percent = 2;
+            }
+        }
+    }
+    out
+}
+
+/// `text` as it appears inside HTML text or an attribute.
+fn html_escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 /// The password a login uses.
@@ -268,17 +331,23 @@ enum Secret {
 }
 
 /// The tool result for a finished login: its outcome (from
-/// `LoginResult::success`, with its message), final URL and page.
+/// `LoginResult::success`, with its message), final URL and page, with
+/// `scrub` applied to every text the site supplied, as it is finally shown:
+/// after the page is converted, which can decode entities that hid a
+/// password before.
 fn login_report(
     url: &str,
     result: &nab::LoginResult,
     mut output: String,
+    scrub: &dyn Fn(&str) -> String,
 ) -> Result<CallToolResult, CallToolError> {
-    let _ = writeln!(output, "   Final URL: {}", result.final_url);
+    let final_url = scrub(&result.final_url);
+    let message = scrub(&result.message);
+    let _ = writeln!(output, "   Final URL: {final_url}");
     if result.success {
         output.push_str("   Status: ✅ Login successful\n\n");
     } else {
-        let _ = writeln!(output, "   Status: ❌ Not logged in: {}\n", result.message);
+        let _ = writeln!(output, "   Status: ❌ Not logged in: {message}\n");
     }
 
     let router = ContentRouter::new();
@@ -290,28 +359,20 @@ fn login_report(
     let conversion = router
         .convert(result.body.as_bytes(), content_type)
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
-
-    output.push_str(&truncate_markdown(
+    let markdown = scrub(&truncate_markdown(
         &conversion.markdown,
         TOOL_TRUNCATION_LIMIT,
     ));
 
+    output.push_str(&markdown);
+
     let status = if result.success { "success" } else { "failed" };
     let structured = crate::structured::build_structured([
         ("url", serde_json::Value::String(url.to_owned())),
-        (
-            "final_url",
-            serde_json::Value::String(result.final_url.clone()),
-        ),
+        ("final_url", serde_json::Value::String(final_url)),
         ("status", serde_json::Value::String(status.to_owned())),
-        ("message", serde_json::Value::String(result.message.clone())),
-        (
-            "content",
-            serde_json::Value::String(truncate_markdown(
-                &conversion.markdown,
-                TOOL_TRUNCATION_LIMIT,
-            )),
-        ),
+        ("message", serde_json::Value::String(message)),
+        ("content", serde_json::Value::String(markdown)),
     ]);
     let mut call_result = CallToolResult::text_content(vec![TextContent::from(output)]);
     call_result.structured_content = Some(structured);
@@ -357,7 +418,7 @@ mod tests {
     use crate::elicitation::parse_choice;
     use nab::auth::{Credential, HostCheck};
 
-    use super::{Redactor, Secret, confirm_text, label_text, login_report, redacted_report};
+    use super::{Redactor, Secret, confirm_text, label_text, redacted_report};
 
     fn parent() -> HostCheck {
         HostCheck::Confirm {
@@ -388,8 +449,13 @@ mod tests {
             body: "<p>page</p>".to_owned(),
             message: message.to_owned(),
         };
-        let call = login_report("https://example.com/login", &result, String::new())
-            .expect("report builds");
+        let call = redacted_report(
+            "https://example.com/login",
+            &result,
+            "",
+            &Redactor(Vec::new()),
+        )
+        .expect("report builds");
         let text = serde_json::to_string(&call.content).expect("content serialises");
         (text, call.structured_content.expect("structured content"))
     }
@@ -421,11 +487,18 @@ mod tests {
             password: zeroize::Zeroizing::new(password.to_owned()),
         };
         let redact = Redactor::for_secret(&secret);
-        // The site echoes it plain, form-encoded and percent-encoded.
+        // The site echoes it plain, form-encoded, percent-encoded (either
+        // case of the hex digits) and HTML-escaped.
         let result = nab::LoginResult {
             success: false,
-            final_url: "https://example.com/login?password=p%40ss+w%26rd%2F1".to_owned(),
-            body: format!("<p>Wrong password {password}</p><a href=\"/x?p=p%40ss%20w%26rd%2F1\">"),
+            final_url:
+                "https://example.com/login?password=p%40ss+w%26rd%2F1&again=p%40%73s%20w%26rd%2F1"
+                    .to_owned(),
+            body: format!(
+                "<p>Wrong password {password}</p><a href=\"/x?p=p%40ss%20w%26rd%2F1\">\
+                 <a href=\"/y?p=p%40ss%20w%26rd%2f1\"><i>p@ss w&amp;rd/1</i>\
+                 <p>numeric: p&#64;ss w&amp;rd/1</p>"
+            ),
             message: format!("the site said {password}"),
         };
         let call = redacted_report(
@@ -438,7 +511,15 @@ mod tests {
         let text = serde_json::to_string(&call.content).expect("content serialises");
         let structured = serde_json::to_string(&call.structured_content).expect("structured");
         for shown in [&text, &structured] {
-            for form in [password, "p%40ss+w%26rd%2F1", "p%40ss%20w%26rd%2F1"] {
+            for form in [
+                password,
+                "p%40ss+w%26rd%2F1",
+                "p%40ss%20w%26rd%2F1",
+                "p%40ss%20w%26rd%2f1",
+                "p@ss w&amp;rd/1",
+                "p%40%73s",
+                "p&#64;ss",
+            ] {
                 assert!(!shown.contains(form), "{form} leaked: {shown}");
             }
             assert!(shown.contains("[redacted]"), "{shown}");
@@ -449,6 +530,34 @@ mod tests {
             !error.contains(password) && error.contains("[redacted]"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_short_or_common_password_still_leaves_the_outcome_visible() {
+        for password in ["a", "abc", "password"] {
+            let secret = Secret::Entered {
+                username: "ann".to_owned(),
+                password: zeroize::Zeroizing::new(password.to_owned()),
+            };
+            let redact = Redactor::for_secret(&secret);
+            for (success, shown, status) in [
+                (true, "Login successful", "success"),
+                (false, "Not logged in", "failed"),
+            ] {
+                let result = nab::LoginResult {
+                    success,
+                    final_url: "https://example.com/account".to_owned(),
+                    body: "<p>welcome back, your password is safe</p>".to_owned(),
+                    message: "the account page says abc".to_owned(),
+                };
+                let call = redacted_report("https://example.com/login", &result, "", &redact)
+                    .expect("report builds");
+                let text = serde_json::to_string(&call.content).expect("content serialises");
+                assert!(text.contains(shown), "{password}: {text}");
+                let structured = call.structured_content.expect("structured content");
+                assert_eq!(structured["status"], status, "{password}");
+            }
+        }
     }
 
     #[test]

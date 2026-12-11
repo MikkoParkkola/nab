@@ -49,8 +49,14 @@ pub(crate) async fn elicit_credentials_within(
     let runtime = runtime.ok_or_else(|| CallToolError::from_message("MCP runtime required"))?;
     // Before anything is asked, know that the password can be collected.
     require_password_page(runtime)?;
+    // Name the host the password goes to as the browser will resolve it, not
+    // the caller's raw string (`https://bank.example@evil.test/` goes to
+    // evil.test); with no such host, nothing is asked.
+    let site = login_origin(url).ok_or_else(|| {
+        CallToolError::from_message("The login URL is not a valid http or https address.")
+    })?;
     let username = elicit_username(runtime, url).await?;
-    let password = collect_password(runtime, url, &username, deadline).await?;
+    let password = collect_password(runtime, &site, &username, deadline).await?;
     Ok((username, password))
 }
 
@@ -125,15 +131,14 @@ async fn elicit_username(runtime: &Arc<dyn McpServer>, url: &str) -> Result<Stri
 
 /// The scheme, host and port a login at `url` sends its password to, as a
 /// browser resolves them (an IDN host shows as punycode, userinfo is dropped).
-fn login_origin(url: &str) -> String {
-    ::url::Url::parse(url)
-        .ok()
-        .and_then(|u| {
-            let host = u.host_str()?;
-            let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-            Some(format!("{}://{host}{port}", u.scheme()))
-        })
-        .unwrap_or_else(|| "the requested site".to_owned())
+fn login_origin(url: &str) -> Option<String> {
+    let parsed = ::url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!("{}://{host}{port}", parsed.scheme()))
 }
 
 /// Serve the one-shot password page and wait, within `deadline`, for the
@@ -143,14 +148,11 @@ fn login_origin(url: &str) -> String {
 /// including this future being dropped.
 async fn collect_password(
     runtime: &Arc<dyn McpServer>,
-    url: &str,
+    site: &str,
     username: &str,
     deadline: std::time::Duration,
 ) -> Result<Zeroizing<String>, CallToolError> {
-    // Name the host the password goes to as the browser will resolve it, not
-    // the caller's raw string (`https://bank.example@evil.test/` goes to evil.test).
-    let site = login_origin(url);
-    let (page, mut submitted) = PasswordPage::start(&site, username).await.map_err(|e| {
+    let (page, mut submitted) = PasswordPage::start(site, username).await.map_err(|e| {
         CallToolError::from_message(format!(
             "nab could not start its local password page (listener error: {:?}). {OTHER_ROUTES}",
             e.kind()
@@ -541,18 +543,20 @@ mod tests {
     #[test]
     fn the_password_page_names_the_host_the_password_goes_to() {
         assert_eq!(
-            login_origin("https://bank.example.com@evil.test/login?x=1"),
-            "https://evil.test"
+            login_origin("https://bank.example.com@evil.test/login?x=1").as_deref(),
+            Some("https://evil.test")
         );
         assert_eq!(
-            login_origin("http://localhost:8080/a"),
-            "http://localhost:8080"
+            login_origin("http://localhost:8080/a").as_deref(),
+            Some("http://localhost:8080")
         );
         assert_eq!(
-            login_origin("https://bücher.example/"),
-            "https://xn--bcher-kva.example"
+            login_origin("https://bücher.example/").as_deref(),
+            Some("https://xn--bcher-kva.example")
         );
-        assert_eq!(login_origin("not a url"), "the requested site");
+        assert_eq!(login_origin("not a url"), None);
+        assert_eq!(login_origin("file:///etc/passwd"), None);
+        assert_eq!(login_origin("ftp://example.com/"), None);
     }
 
     #[test]

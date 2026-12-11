@@ -360,6 +360,23 @@ async fn a_client_that_only_opens_urls_is_refused_before_any_prompt() {
 }
 
 #[tokio::test]
+async fn a_login_url_without_a_web_origin_is_refused_before_any_prompt() {
+    let client = FakeClient::new(true, false, Browser::Types("hunter2"));
+    let runtime: Arc<dyn McpServer> = client.clone();
+    for url in ["not a url", "file:///etc/passwd", "ftp://example.com/"] {
+        let error = elicit_credentials_within(Some(&runtime), url, Duration::from_secs(5))
+            .await
+            .expect_err("refused");
+        assert!(error.to_string().contains("http or https"), "{error}");
+    }
+    assert!(
+        client.seen().is_empty(),
+        "nothing was asked: {:?}",
+        client.seen()
+    );
+}
+
+#[tokio::test]
 async fn declining_the_page_ends_the_login_and_closes_the_listener() {
     let client = FakeClient::new(true, false, Browser::Declines);
     let error = collect(&client, Duration::from_secs(5))

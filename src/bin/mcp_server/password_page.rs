@@ -497,6 +497,19 @@ mod tests {
         assert!(rx.await.expect("password").starts_with('p'));
     }
 
+    /// Owns the throwaway Chrome: killed and reaped on every exit, a failed
+    /// assertion included.
+    #[cfg(feature = "browser")]
+    struct Reaped(std::process::Child);
+
+    #[cfg(feature = "browser")]
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     /// A real Chrome submits the form: it sends the real `Origin` and
     /// `Sec-Fetch-Site` headers, which a fake client cannot. Run with
     /// `NAB_TEST_CHROME=<chrome binary> cargo test --features browser --bin nab-mcp
@@ -512,18 +525,20 @@ mod tests {
             .expect("free port")
             .port();
         let profile = tempfile::tempdir().expect("chrome profile dir");
-        let mut child = std::process::Command::new(chrome)
-            .arg("--headless=new")
-            .arg(format!("--remote-debugging-port={debug_port}"))
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
-            // Chrome for Testing on Linux does not start its sandbox in a test box.
-            .arg("--no-sandbox")
-            .arg("about:blank")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("launch chrome");
+        let _child = Reaped(
+            std::process::Command::new(chrome)
+                .arg("--headless=new")
+                .arg(format!("--remote-debugging-port={debug_port}"))
+                .arg(format!("--user-data-dir={}", profile.path().display()))
+                .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
+                // Chrome for Testing on Linux does not start its sandbox in a test box.
+                .arg("--no-sandbox")
+                .arg("about:blank")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("launch chrome"),
+        );
 
         let mut connected = None;
         for _ in 0..50 {
@@ -567,8 +582,6 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let _ = child.kill();
-        let _ = child.wait();
         assert!(
             shown.contains("Login details received"),
             "the browser shows the success page, not: {shown:?}"
