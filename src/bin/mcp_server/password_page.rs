@@ -9,10 +9,12 @@ use std::io;
 use tokio::sync::oneshot;
 
 /// A running password page. Dropping it shuts the listener down.
+#[allow(dead_code, reason = "red stage: wired into the login in the fix")]
 pub(crate) struct PasswordPage {
     url: String,
 }
 
+#[allow(dead_code, reason = "red stage: wired into the login in the fix")]
 impl PasswordPage {
     /// Bind a loopback listener and serve the form for `site` and `username`.
     /// The returned receiver yields the password the first valid POST carries.
@@ -53,7 +55,11 @@ mod tests {
 
     fn host_of(url: &str) -> String {
         let u = reqwest::Url::parse(url).expect("page url");
-        format!("{}:{}", u.host_str().expect("host"), u.port().expect("port"))
+        format!(
+            "{}:{}",
+            u.host_str().expect("host"),
+            u.port().expect("port")
+        )
     }
 
     async fn post(url: &str, body: &str) -> reqwest::Response {
@@ -94,7 +100,10 @@ mod tests {
         assert_eq!(h["x-content-type-options"], "nosniff");
         let body = res.text().await.expect("body");
         assert!(body.contains("&lt;b&gt;login&lt;/b&gt;"), "site escaped");
-        assert!(body.contains("&lt;i&gt;ann&lt;/i&gt;&amp;co"), "user escaped");
+        assert!(
+            body.contains("&lt;i&gt;ann&lt;/i&gt;&amp;co"),
+            "user escaped"
+        );
         assert!(!body.contains("<b>login"), "no raw markup");
         assert!(body.contains("type=\"password\""));
         let token = page.url().rsplit('/').next().expect("token");
@@ -104,10 +113,16 @@ mod tests {
     #[tokio::test]
     async fn a_wrong_token_a_wrong_method_and_a_wrong_host_are_refused() {
         let (page, mut rx) = page().await;
-        let wrong = page.url().rsplit_once('/').expect("split").0.to_owned() + "/" + &"0".repeat(64);
+        let wrong =
+            page.url().rsplit_once('/').expect("split").0.to_owned() + "/" + &"0".repeat(64);
         assert_eq!(http().get(&wrong).send().await.expect("get").status(), 404);
         assert_eq!(post(&wrong, "password=x").await.status(), 404);
-        let put = http().put(page.url()).body("password=x").send().await.expect("put");
+        let put = http()
+            .put(page.url())
+            .body("password=x")
+            .send()
+            .await
+            .expect("put");
         assert_eq!(put.status(), 405);
         let rebinding = http()
             .get(page.url())
@@ -124,7 +139,10 @@ mod tests {
             .send()
             .await
             .expect("post");
-        assert!(cross_origin.status().is_client_error(), "wrong Origin refused");
+        assert!(
+            cross_origin.status().is_client_error(),
+            "wrong Origin refused"
+        );
         let cross_site = http()
             .post(page.url())
             .header("content-type", "application/x-www-form-urlencoded")
@@ -172,7 +190,13 @@ mod tests {
         let (page, rx) = page().await;
         let empty = post(page.url(), "password=").await;
         assert_eq!(empty.status(), 200);
-        assert!(empty.text().await.expect("body").contains("type=\"password\""));
+        assert!(
+            empty
+                .text()
+                .await
+                .expect("body")
+                .contains("type=\"password\"")
+        );
         assert_eq!(post(page.url(), "password=hunter2").await.status(), 200);
         assert_eq!(rx.await.expect("password"), "hunter2");
     }

@@ -108,7 +108,10 @@ fn username_answer() -> ClientMessage {
 fn type_into_page_later(target: String, password: &'static str) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let browser = reqwest::Client::builder().no_proxy().build().expect("client");
+        let browser = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
         let _ = browser
             .post(target)
             .header("content-type", "application/x-www-form-urlencoded")
@@ -218,10 +221,7 @@ impl McpServer for FakeClient {
 
 const SITE: &str = "https://example.com/login";
 
-async fn collect(
-    client: &Arc<FakeClient>,
-    deadline: Duration,
-) -> Result<(String, String), String> {
+async fn collect(client: &Arc<FakeClient>, deadline: Duration) -> Result<(String, String), String> {
     let runtime: Arc<dyn McpServer> = client.clone();
     elicit_credentials_within(Some(&runtime), SITE, deadline)
         .await
@@ -242,7 +242,11 @@ fn only_url(seen: &[Seen]) -> (String, String) {
 
 async fn listener_is_closed(url: &str) -> bool {
     let u = reqwest::Url::parse(url).expect("url");
-    let addr = format!("{}:{}", u.host_str().expect("host"), u.port().expect("port"));
+    let addr = format!(
+        "{}:{}",
+        u.host_str().expect("host"),
+        u.port().expect("port")
+    );
     tokio::time::sleep(Duration::from_millis(300)).await;
     tokio::net::TcpStream::connect(addr).await.is_err()
 }
@@ -253,7 +257,10 @@ async fn a_typed_password_is_collected_on_a_url_mode_page_never_in_a_form() {
     let (username, password) = collect(&client, Duration::from_secs(10))
         .await
         .expect("the login details");
-    assert_eq!((username.as_str(), password.as_str()), ("ann@example.com", "hunter2"));
+    assert_eq!(
+        (username.as_str(), password.as_str()),
+        ("ann@example.com", "hunter2")
+    );
 
     let seen = client.seen();
     for s in &seen {
@@ -270,38 +277,60 @@ async fn a_typed_password_is_collected_on_a_url_mode_page_never_in_a_form() {
     assert!(seen.contains(&Seen::Form(vec!["username".to_owned()])));
     // One completion notice, carrying the elicitation id, not the token.
     assert_eq!(
-        seen.iter().filter(|s| matches!(s, Seen::Complete(_))).count(),
+        seen.iter()
+            .filter(|s| matches!(s, Seen::Complete(_)))
+            .count(),
         1
     );
     assert!(seen.contains(&Seen::Complete(id.clone())));
     let token = url.rsplit('/').next().expect("token");
-    assert!(!id.contains(token), "the elicitation id must not leak the token");
-    assert!(listener_is_closed(&url).await, "the page is gone after the login");
+    assert!(
+        !id.contains(token),
+        "the elicitation id must not leak the token"
+    );
+    assert!(
+        listener_is_closed(&url).await,
+        "the page is gone after the login"
+    );
 }
 
 #[tokio::test]
 async fn a_client_without_url_mode_gets_a_clear_error_and_no_prompt_at_all() {
     let client = FakeClient::new(false, false, Browser::Types("hunter2"));
-    let error = collect(&client, Duration::from_secs(5)).await.expect_err("refused");
+    let error = collect(&client, Duration::from_secs(5))
+        .await
+        .expect_err("refused");
     assert!(error.contains("1Password"), "{error}");
     assert!(error.to_lowercase().contains("cookies"), "{error}");
     assert!(error.contains("URL-mode"), "{error}");
-    assert!(client.seen().is_empty(), "nothing was asked: {:?}", client.seen());
+    assert!(
+        client.seen().is_empty(),
+        "nothing was asked: {:?}",
+        client.seen()
+    );
 }
 
 #[tokio::test]
 async fn a_streamable_http_session_is_refused_before_any_listener_or_prompt() {
     let client = FakeClient::new(true, true, Browser::Types("hunter2"));
-    let error = collect(&client, Duration::from_secs(5)).await.expect_err("refused");
+    let error = collect(&client, Duration::from_secs(5))
+        .await
+        .expect_err("refused");
     assert!(error.contains("stdio"), "{error}");
     assert!(error.contains("1Password"), "{error}");
-    assert!(client.seen().is_empty(), "nothing was asked: {:?}", client.seen());
+    assert!(
+        client.seen().is_empty(),
+        "nothing was asked: {:?}",
+        client.seen()
+    );
 }
 
 #[tokio::test]
 async fn declining_the_page_ends_the_login_and_closes_the_listener() {
     let client = FakeClient::new(true, false, Browser::Declines);
-    let error = collect(&client, Duration::from_secs(5)).await.expect_err("declined");
+    let error = collect(&client, Duration::from_secs(5))
+        .await
+        .expect_err("declined");
     assert!(error.to_lowercase().contains("cancel"), "{error}");
     let (_, url) = only_url(&client.seen());
     assert!(listener_is_closed(&url).await);
@@ -311,7 +340,9 @@ async fn declining_the_page_ends_the_login_and_closes_the_listener() {
 #[tokio::test]
 async fn an_unanswered_prompt_times_out_and_closes_the_listener() {
     let client = FakeClient::new(true, false, Browser::Hangs);
-    let error = collect(&client, Duration::from_millis(400)).await.expect_err("timed out");
+    let error = collect(&client, Duration::from_millis(400))
+        .await
+        .expect_err("timed out");
     assert!(error.to_lowercase().contains("timed out"), "{error}");
     let (_, url) = only_url(&client.seen());
     assert!(listener_is_closed(&url).await);
@@ -321,8 +352,13 @@ async fn an_unanswered_prompt_times_out_and_closes_the_listener() {
 async fn an_accepted_prompt_keeps_waiting_for_the_password_until_the_deadline() {
     let client = FakeClient::new(true, false, Browser::OpensButNeverSubmits);
     let started = std::time::Instant::now();
-    let error = collect(&client, Duration::from_millis(600)).await.expect_err("timed out");
-    assert!(started.elapsed() >= Duration::from_millis(550), "gave up early");
+    let error = collect(&client, Duration::from_millis(600))
+        .await
+        .expect_err("timed out");
+    assert!(
+        started.elapsed() >= Duration::from_millis(550),
+        "gave up early"
+    );
     assert!(error.to_lowercase().contains("timed out"), "{error}");
     let (_, url) = only_url(&client.seen());
     assert!(listener_is_closed(&url).await);
@@ -337,7 +373,10 @@ async fn dropping_the_login_future_closes_the_listener() {
         elicit_credentials_within(Some(&runtime), SITE, Duration::from_secs(30)),
     )
     .await;
-    assert!(attempt.is_err(), "the login was still waiting when it was dropped");
+    assert!(
+        attempt.is_err(),
+        "the login was still waiting when it was dropped"
+    );
     let (_, url) = only_url(&client.seen());
     assert!(listener_is_closed(&url).await);
 }
