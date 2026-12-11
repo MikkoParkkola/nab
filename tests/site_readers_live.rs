@@ -162,6 +162,30 @@ const CHECKS: &[Check] = &[
         min_chars: 100,
         needs_title: true,
     },
+    Check {
+        reader: "nrk-seasons",
+        url: "https://tv.nrk.no/serie/skam",
+        platform: "NRK TV",
+        marker: Some("## Episodes"),
+        min_chars: 100,
+        needs_title: true,
+    },
+    Check {
+        reader: "yle-seasons",
+        url: "https://areena.yle.fi/1-4254834",
+        platform: "Yle Areena",
+        marker: Some("## Episodes"),
+        min_chars: 100,
+        needs_title: true,
+    },
+    Check {
+        reader: "yle-arenan",
+        url: "https://arenan.yle.fi/1-50552121",
+        platform: "Yle Areena",
+        marker: Some("## Episodes"),
+        min_chars: 100,
+        needs_title: true,
+    },
 ];
 
 /// A self post whose text is known (verified from an archived capture), on

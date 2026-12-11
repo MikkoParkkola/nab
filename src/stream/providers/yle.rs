@@ -15,6 +15,8 @@ const YLE_API_BASE: &str = "https://player.api.yle.fi/v1/preview";
 /// The only origin the app id and key are sent to when following a list URL
 /// from a page.
 const YLE_LIST_BASE: &str = "https://areena.api.yle.fi/v1/ui/content/list?";
+/// Seasons fetched for one series before the rest are left out.
+const MAX_SEASONS: usize = 20;
 
 /// What Yle's preview API says about playing a programme from here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,18 +127,92 @@ impl YleProvider {
         Self::availability_from_json(&self.fetch_preview_text(&id).await?)
     }
 
-    /// The episode-list API URL that a series page's `__NEXT_DATA__` points at
-    /// (the list that carries a `path.season` parameter).
-    pub(crate) fn episode_list_uri(next_data: &serde_json::Value) -> Option<String> {
+    /// The list in a series page's `__NEXT_DATA__` that carries the episodes:
+    /// its source is an Areena list URL with a `path.season` parameter.
+    fn episode_list(next_data: &serde_json::Value) -> Option<&serde_json::Value> {
         next_data
             .pointer("/props/pageProps/view/tabs")?
             .as_array()?
             .iter()
             .filter_map(|tab| tab.get("content")?.as_array())
             .flatten()
-            .filter_map(|item| item.pointer("/source/uri")?.as_str())
-            .find(|uri| uri.starts_with(YLE_LIST_BASE) && uri.contains("path.season="))
-            .map(str::to_string)
+            .find(|item| {
+                item.pointer("/source/uri")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|uri| {
+                        uri.starts_with(YLE_LIST_BASE) && uri.contains("path.season=")
+                    })
+            })
+    }
+
+    /// The episode-list API URL that a series page's `__NEXT_DATA__` points at.
+    pub(crate) fn episode_list_uri(next_data: &serde_json::Value) -> Option<String> {
+        Some(
+            Self::episode_list(next_data)?
+                .pointer("/source/uri")?
+                .as_str()?
+                .to_string(),
+        )
+    }
+
+    /// Season ids offered by the episode list's season dropdown, in page
+    /// order, each once.
+    pub(crate) fn season_ids(next_data: &serde_json::Value) -> Vec<String> {
+        let mut ids: Vec<String> = Self::episode_list(next_data)
+            .and_then(|list| list.get("filters")?.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|filter| filter.get("options")?.as_array())
+            .flatten()
+            .filter_map(|option| {
+                Some(
+                    option
+                        .pointer("/parameters/path.season")?
+                        .as_str()?
+                        .to_string(),
+                )
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        ids
+    }
+
+    /// `uri` with its `path.season` parameter set to `season` (added when
+    /// the URL has none).
+    pub(crate) fn list_uri_for_season(uri: &str, season: &str) -> Option<String> {
+        let url = url::Url::parse(uri).ok()?;
+        let mut replaced = false;
+        let mut pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(key, value)| {
+                let value = if key == "path.season" {
+                    replaced = true;
+                    season.to_string()
+                } else {
+                    value.into_owned()
+                };
+                (key.into_owned(), value)
+            })
+            .collect();
+        if !replaced {
+            pairs.push(("path.season".to_string(), season.to_string()));
+        }
+        let mut swapped = url.clone();
+        swapped.query_pairs_mut().clear().extend_pairs(pairs);
+        Some(swapped.into())
+    }
+
+    /// The page to read for a program id or URL: the Swedish Arenan host
+    /// when the caller named it, else Areena.
+    fn page_url(series_id: &str) -> String {
+        let id = Self::extract_program_id(series_id);
+        let host = if crate::util::http_url_on_host(series_id, &["arenan.yle.fi"]).is_some() {
+            "arenan.yle.fi"
+        } else {
+            "areena.yle.fi"
+        };
+        format!("https://{host}/{id}")
     }
 
     /// Episodes from an Areena list API response (`data[]` cards). Cards
@@ -283,7 +359,7 @@ impl StreamProvider for YleProvider {
 
     async fn list_series(&self, series_id: &str) -> Result<SeriesInfo> {
         let id = Self::extract_program_id(series_id);
-        let page_url = format!("https://areena.yle.fi/{id}");
+        let page_url = Self::page_url(series_id);
         let html = self
             .client
             .get(&page_url)
@@ -310,8 +386,44 @@ impl StreamProvider for YleProvider {
                 episodes: vec![],
             });
         };
-        // The page's URL carries a short-lived token; the app id and key are
-        // the same static pair the preview API takes.
+        // The page's URL carries a short-lived token; one token serves every
+        // season, by swapping `path.season`.
+        // ponytail: capped at MAX_SEASONS requests, so a series with more
+        // seasons lists only the first ones.
+        let seasons = Self::season_ids(&next_data);
+        let mut episodes = Vec::new();
+        if seasons.is_empty() {
+            episodes = self.fetch_list(&uri, &id).await?;
+        } else {
+            for (index, season) in seasons.iter().take(MAX_SEASONS).enumerate() {
+                let season_uri = Self::list_uri_for_season(&uri, season)
+                    .ok_or_else(|| anyhow!("Yle season list URL for {id} could not be built"))?;
+                let number = u32::try_from(index + 1).ok();
+                for mut episode in self.fetch_list(&season_uri, &id).await? {
+                    episode.season_number = number;
+                    episodes.push(episode);
+                }
+            }
+            // Newest first: the seasons and their episodes come oldest first.
+            episodes.reverse();
+        }
+        Ok(SeriesInfo {
+            id,
+            title,
+            episodes,
+        })
+    }
+}
+
+impl YleProvider {
+    /// One page of an Areena list API response, with the static app id and key.
+    async fn fetch_list(&self, uri: &str, id: &str) -> Result<Vec<EpisodeInfo>> {
+        // The app id and key go only to the Areena list API.
+        if !uri.starts_with(YLE_LIST_BASE) {
+            return Err(anyhow!(
+                "Yle episode list URL for {id} is not an Areena list URL"
+            ));
+        }
         let url = format!("{uri}&app_id={YLE_APP_ID}&app_key={YLE_APP_KEY}");
         // The URL carries the page's short-lived token, so request errors drop it.
         let resp = self
@@ -333,13 +445,7 @@ impl StreamProvider for YleProvider {
             .await
             .map_err(reqwest::Error::without_url)
             .context("Failed to read Yle episode list response")?;
-        let episodes = Self::episodes_from_list_json(&body)?;
-
-        Ok(SeriesInfo {
-            id,
-            title,
-            episodes,
-        })
+        Self::episodes_from_list_json(&body)
     }
 }
 
@@ -484,6 +590,52 @@ mod tests {
             episodes
                 .iter()
                 .all(|e| !e.title.is_empty() && e.title != "Episode")
+        );
+    }
+
+    #[test]
+    fn multi_season_page_lists_every_season_id_in_order() {
+        let next: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/nordic/yle-next-multiseason.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            YleProvider::season_ids(&next),
+            ["1-3995049", "1-4565061", "1-50366517"]
+        );
+    }
+
+    #[test]
+    fn list_uri_swaps_only_the_season() {
+        let uri = "https://areena.api.yle.fi/v1/ui/content/list?token=T&path.season=1-3995049&language=fi&v=10";
+        let swapped = YleProvider::list_uri_for_season(uri, "1-4565061").unwrap();
+        assert!(swapped.contains("path.season=1-4565061"), "{swapped}");
+        assert!(!swapped.contains("1-3995049"), "{swapped}");
+        assert!(swapped.contains("token=T"), "{swapped}");
+        assert!(swapped.contains("language=fi"), "{swapped}");
+    }
+
+    #[test]
+    fn list_uri_without_a_season_gets_one() {
+        let uri = "https://areena.api.yle.fi/v1/ui/content/list?token=T&language=fi";
+        let swapped = YleProvider::list_uri_for_season(uri, "1-4565061").unwrap();
+        assert!(swapped.contains("path.season=1-4565061"), "{swapped}");
+        assert!(swapped.contains("token=T"), "{swapped}");
+    }
+
+    #[test]
+    fn arenan_urls_stay_on_arenan() {
+        assert_eq!(
+            YleProvider::page_url("https://arenan.yle.fi/1-50552121"),
+            "https://arenan.yle.fi/1-50552121"
+        );
+        assert_eq!(
+            YleProvider::page_url("https://areena.yle.fi/1-50552121?autoplay=true"),
+            "https://areena.yle.fi/1-50552121"
+        );
+        assert_eq!(
+            YleProvider::page_url("1-50552121"),
+            "https://areena.yle.fi/1-50552121"
         );
     }
 
