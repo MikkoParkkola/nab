@@ -258,9 +258,8 @@ fn lookup(service: Service, url: &str) -> Lookup {
     match (service, segments.as_slice()) {
         (Service::Dr, _) if DrProvider::page_path(url).is_ok() => Lookup::DrPage,
         (Service::Svt, ["video", ..]) => Lookup::SvtVideo,
-        (Service::Svt, [_]) => Lookup::SeriesList,
+        (Service::Svt, [_]) | (Service::Nrk, ["serie", _]) => Lookup::SeriesList,
         (Service::Nrk, ["program", ..]) => Lookup::NrkProgramme,
-        (Service::Nrk, ["serie", _]) => Lookup::SeriesList,
         (Service::Yle, [_]) => Lookup::YleProgramme,
         _ => Lookup::Nothing,
     }
