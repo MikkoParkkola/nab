@@ -323,7 +323,7 @@ where
     };
 
     // Post-process: strip markdown noise from html2md output
-    let (markdown, dropped) = clean_page_markdown(&markdown, html);
+    let (markdown, cut) = clean_page_markdown(&markdown, html);
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -358,12 +358,7 @@ where
         }
 
         // Remote fallback either wasn't enabled, had no URL, or failed.
-        warn_thin_output(
-            small_pick_len.is_some(),
-            thin_check_len,
-            html.len(),
-            dropped,
-        );
+        warn_thin_output(small_pick_len.is_some(), thin_check_len, html.len(), cut);
     }
 
     // Nothing at all from the page body: fall back to its article summary,
