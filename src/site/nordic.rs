@@ -69,7 +69,7 @@ fn service_for(url: &str) -> Option<Service> {
     } else if http_url_on_host(url, &["tv.nrk.no"]).is_some() {
         Some(Service::Nrk)
     } else if http_url_on_host(url, &["dr.dk", "www.dr.dk"])
-        .is_some_and(|u| u.path().starts_with("/drtv"))
+        .is_some_and(|u| u.path() == "/drtv" || u.path().starts_with("/drtv/"))
     {
         Some(Service::Dr)
     } else {
@@ -105,19 +105,23 @@ fn table_text(text: &str) -> String {
     text.replace(['\n', '\r'], " ").replace('|', "\\|")
 }
 
-/// Build the markdown for one page from its HTML head, an optional Yle
-/// availability answer and an optional episode list.
-pub(crate) fn render(
+/// Build the markdown for one page from its HTML head, an optional playback
+/// answer and an optional episode list. `api_title` is used when the head has
+/// no title.
+pub(crate) fn render_with(
     service: Service,
     url: &str,
     html: &str,
     availability: Option<Access>,
     series: Option<&SeriesInfo>,
+    api_title: Option<&str>,
 ) -> Result<SiteContent> {
     let doc = Html::parse_document(html);
     let Some(raw_title) = og(&doc, "og:title")
         .or_else(|| page_title(&doc))
-        .or_else(|| series.map(|s| s.title.clone()).filter(|t| !t.is_empty()))
+        .or_else(|| api_title.map(str::to_string))
+        .or_else(|| series.map(|s| s.title.clone()))
+        .filter(|t| !t.is_empty())
     else {
         bail!("{} page has no title in its head", service.platform());
     };
@@ -144,11 +148,11 @@ pub(crate) fn render(
             let _ = writeln!(md, "- Availability: expired ({source})");
         }
         Some(Access::Streamable) => md.push_str("- Availability: streamable\n"),
+        Some(Access::NotPlayable(reason)) => {
+            let _ = writeln!(md, "- Availability: not playable now ({reason})");
+        }
         Some(Access::Unknown(reason)) => {
-            let _ = writeln!(
-                md,
-                "- Availability: unknown (metadata request failed: {reason})"
-            );
+            let _ = writeln!(md, "- Availability: unknown ({reason})");
         }
         None => {}
     }
@@ -212,41 +216,55 @@ async fn yle_access(url: &str) -> Access {
         Ok(p) => p.availability(url).await.map(Access::from),
         Err(e) => Err(e),
     }
-    .unwrap_or_else(|e| Access::Unknown(format!("{e:#}")))
+    .unwrap_or_else(|e| Access::Unknown(format!("metadata request failed: {e:#}")))
+}
+
+/// What the service's metadata API said about one page.
+#[derive(Default)]
+struct Meta {
+    access: Option<Access>,
+    series: Option<SeriesInfo>,
+    /// The page's own title, for heads that have none.
+    title: Option<String>,
+    /// Why the episode list is missing, when its call failed.
+    episode_error: Option<String>,
 }
 
 /// Playability and episode list from the service's metadata API. A failed
 /// call becomes `Access::Unknown` so the output says so instead of looking
 /// thin. URLs with no per-page call (DR home and category pages, SVT and NRK
 /// pages that are neither a video nor a series) give no access line.
-async fn metadata(service: Service, url: &str) -> (Option<Access>, Option<SeriesInfo>) {
+async fn metadata(service: Service, url: &str) -> Meta {
     let path = url::Url::parse(url)
         .map(|u| u.path().to_string())
         .unwrap_or_default();
-    let unknown = |e: anyhow::Error| Access::Unknown(format!("{e:#}"));
+    let unknown = |e: anyhow::Error| Access::Unknown(format!("metadata request failed: {e:#}"));
+    let access_only = |access| Meta {
+        access: Some(access),
+        ..Meta::default()
+    };
     match service {
-        Service::Dr if DrProvider::page_path(url).is_err() => (None, None),
+        Service::Dr if DrProvider::page_path(url).is_err() => Meta::default(),
         Service::Dr => match DrProvider::new() {
             Ok(p) => match p.page(url).await {
-                Ok(page) => (Some(page.access), page.series),
-                Err(e) => (Some(unknown(e)), None),
+                Ok(page) => Meta {
+                    access: Some(page.access),
+                    series: page.series,
+                    title: page.title,
+                    episode_error: None,
+                },
+                Err(e) => access_only(unknown(e)),
             },
-            Err(e) => (Some(unknown(e)), None),
+            Err(e) => access_only(unknown(e)),
         },
-        Service::Svt if path.starts_with("/video/") => {
-            let access = match SvtProvider::new() {
-                Ok(p) => p.access(url).await.unwrap_or_else(unknown),
-                Err(e) => unknown(e),
-            };
-            (Some(access), None)
-        }
-        Service::Nrk if path.starts_with("/program/") => {
-            let access = match NrkProvider::new() {
-                Ok(p) => p.access(url).await.unwrap_or_else(unknown),
-                Err(e) => unknown(e),
-            };
-            (Some(access), None)
-        }
+        Service::Svt if path.starts_with("/video/") => access_only(match SvtProvider::new() {
+            Ok(p) => p.access(url).await.unwrap_or_else(unknown),
+            Err(e) => unknown(e),
+        }),
+        Service::Nrk if path.starts_with("/program/") => access_only(match NrkProvider::new() {
+            Ok(p) => p.access(url).await.unwrap_or_else(unknown),
+            Err(e) => unknown(e),
+        }),
         _ => {
             let access = if service == Service::Yle {
                 Some(yle_access(url).await)
@@ -254,11 +272,16 @@ async fn metadata(service: Service, url: &str) -> (Option<Access>, Option<Series
                 None
             };
             match episodes(service, url).await {
-                Ok(series) => (access, series),
-                Err(e) => (
-                    access.or_else(|| Some(unknown(e.context("episode list")))),
-                    None,
-                ),
+                Ok(series) => Meta {
+                    access,
+                    series,
+                    ..Meta::default()
+                },
+                Err(e) => Meta {
+                    access,
+                    episode_error: Some(format!("{e:#}")),
+                    ..Meta::default()
+                },
             }
         }
     }
@@ -307,8 +330,19 @@ impl SiteProvider for NordicTvProvider {
             Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
             None => fetch_html(client, url).await?,
         };
-        let (access, series) = metadata(service, url).await;
-        render(service, url, &html, access, series.as_ref())
+        let meta = metadata(service, url).await;
+        let mut content = render_with(
+            service,
+            url,
+            &html,
+            meta.access,
+            meta.series.as_ref(),
+            meta.title.as_deref(),
+        )?;
+        if let Some(error) = meta.episode_error {
+            let _ = writeln!(content.markdown, "\n- Episode list: unavailable ({error})");
+        }
+        Ok(content)
     }
 }
 
@@ -328,6 +362,17 @@ mod tests {
     const DR_HEAD: &str = include_str!("../../tests/fixtures/nordic/dr-head.html");
     const NRK_GEO: &str = include_str!("../../tests/fixtures/nordic/nrk-metadata-geoblocked.json");
     const SVT_GEO: &str = include_str!("../../tests/fixtures/nordic/svt-video-geoblocked.json");
+
+    /// `render_with` without an API title.
+    fn render(
+        service: Service,
+        url: &str,
+        html: &str,
+        availability: Option<Access>,
+        series: Option<&SeriesInfo>,
+    ) -> Result<SiteContent> {
+        render_with(service, url, html, availability, series, None)
+    }
 
     fn episode(id: &str, title: &str, season: u32, number: u32) -> EpisodeInfo {
         EpisodeInfo {
@@ -467,7 +512,9 @@ mod tests {
             Service::Svt,
             "https://www.svtplay.se/rapport",
             SVT_HEAD,
-            Some(Access::Unknown("SVT API error: 401".to_string())),
+            Some(Access::Unknown(
+                "metadata request failed: SVT API error: 401".to_string(),
+            )),
             None,
         )
         .unwrap();
@@ -574,7 +621,12 @@ mod tests {
         let nrk = r#"{"availability":{"isGeoBlocked":false},"playability":"nonPlayable","nonPlayable":{"endUserMessage":"Utløpt"}}"#;
         assert!(matches!(
             NrkProvider::access_from_json(nrk).unwrap(),
-            Access::Unknown(m) if m.contains("Utløpt")
+            Access::NotPlayable(m) if m.contains("Utløpt")
+        ));
+        let nrk = r#"{"availability":{"isGeoBlocked":false}}"#;
+        assert!(matches!(
+            NrkProvider::access_from_json(nrk).unwrap(),
+            Access::Unknown(_)
         ));
         let nrk = r#"{"availability":{"isGeoBlocked":false},"playability":"playable"}"#;
         assert_eq!(
@@ -586,10 +638,58 @@ mod tests {
             SvtProvider::access_from_json(svt).unwrap(),
             Access::Expired { .. }
         ));
-        let svt = r#"{"rights":{"geoBlockedSweden":false,"validTo":"2999-01-01T00:00:00+01:00"}}"#;
+        let svt = r#"{"rights":{"geoBlockedSweden":false,"validFrom":"2999-01-01T00:00:00+01:00"},"videoReferences":[{"format":"hls"}]}"#;
+        assert!(matches!(
+            SvtProvider::access_from_json(svt).unwrap(),
+            Access::NotPlayable(_)
+        ));
+        let svt = r#"{"rights":{"geoBlockedSweden":false,"validTo":"2999-01-01T00:00:00+01:00"},"videoReferences":[]}"#;
+        assert!(matches!(
+            SvtProvider::access_from_json(svt).unwrap(),
+            Access::NotPlayable(m) if m.contains("no hls")
+        ));
+        let svt = r#"{"rights":{"geoBlockedSweden":false,"validTo":"2999-01-01T00:00:00+01:00"},"videoReferences":[{"format":"hls"}]}"#;
         assert_eq!(
             SvtProvider::access_from_json(svt).unwrap(),
             Access::Streamable
+        );
+    }
+
+    #[test]
+    fn dr_future_start_is_not_playable_and_aliases_map_to_page_paths() {
+        let json = r#"{"entries":[{"item":{"id":"1","type":"episode","customFields":{"IsGeoRestricted":"False","AvailableFrom":"2999-01-01T00:00:00.0000000Z"}}}]}"#;
+        let page = DrProvider::page_from_json(json).unwrap();
+        assert!(
+            matches!(page.access, Access::NotPlayable(_)),
+            "{:?}",
+            page.access
+        );
+        assert_eq!(
+            DrProvider::page_path("https://www.dr.dk/drtv/se/a-b_580972").unwrap(),
+            "/episode/a-b_580972"
+        );
+        assert_eq!(
+            DrProvider::page_path("https://www.dr.dk/tv/serie/a-b_12").unwrap(),
+            "/serie/a-b_12"
+        );
+        assert!(service_for("https://www.dr.dk/drtvx/serie/a_1").is_none());
+    }
+
+    #[test]
+    fn api_title_fills_in_for_a_head_without_one() {
+        let out = render_with(
+            Service::Dr,
+            "https://www.dr.dk/drtv/episode/a_1",
+            "<html><head></head></html>",
+            Some(Access::Streamable),
+            None,
+            Some("Ramasjang Nyt"),
+        )
+        .unwrap();
+        assert!(
+            out.markdown.starts_with("# Ramasjang Nyt\n"),
+            "{}",
+            out.markdown
         );
     }
 

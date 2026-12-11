@@ -74,16 +74,21 @@ impl DrProvider {
             .context("Failed to parse DR program card response")
     }
 
-    /// Page-API path for a programme URL (`/drtv/serie/x_1` → `/serie/x_1`;
-    /// `/drtv/x_1` and a bare `x_1` are read as series) or a bare id. Errors
-    /// for URLs that name no programme (home, category pages).
+    /// Page-API path for a programme URL (`/drtv/serie/x_1` → `/serie/x_1`,
+    /// `/drtv/se/x_1` → `/episode/x_1`; the older `/tv/...` prefix is read the
+    /// same way; `/drtv/x_1` and a bare `x_1` are read as series). Errors for
+    /// URLs that name no programme (home, category pages).
     pub(crate) fn page_path(url_or_id: &str) -> Result<String> {
         let path = if url_or_id.starts_with("http") {
             let url = url::Url::parse(url_or_id).context("not a DR URL")?;
-            url.path()
-                .strip_prefix("/drtv")
+            let full = url.path().trim_end_matches('/');
+            ["/drtv", "/tv"]
+                .iter()
+                .find_map(|p| {
+                    full.strip_prefix(p)
+                        .filter(|r| r.is_empty() || r.starts_with('/'))
+                })
                 .unwrap_or_default()
-                .trim_end_matches('/')
                 .to_string()
         } else {
             format!("/serie/{url_or_id}")
@@ -92,8 +97,12 @@ impl DrProvider {
         if (!last.contains('_') && !last.bytes().all(|b| b.is_ascii_digit())) || last.is_empty() {
             return Err(anyhow!("DR URL has no programme path: {url_or_id}"));
         }
-        let known = ["/serie/", "/episode/", "/program/"];
-        Ok(if known.iter().any(|k| path.starts_with(k)) {
+        Ok(if let Some(rest) = path.strip_prefix("/se/") {
+            format!("/episode/{rest}")
+        } else if ["/serie/", "/episode/", "/program/"]
+            .iter()
+            .any(|k| path.starts_with(k))
+        {
             path
         } else {
             format!("/serie/{last}")
@@ -141,11 +150,20 @@ impl DrProvider {
                     _ => None,
                 })
         });
+        let from = item
+            .pointer("/customFields/AvailableFrom")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|d| {
+                time::OffsetDateTime::parse(d, &time::format_description::well_known::Rfc3339).ok()
+            });
         let access = match restricted {
             Some(true) => Access::GeoBlocked {
                 country: "Denmark",
                 source: "DR marked it IsGeoRestricted",
             },
+            Some(false) if from.is_some_and(|f| f > time::OffsetDateTime::now_utc()) => {
+                Access::NotPlayable("DR AvailableFrom is in the future".to_string())
+            }
             Some(false) => Access::Streamable,
             None => Access::Unknown("DR page has no usable IsGeoRestricted flag".to_string()),
         };
@@ -163,7 +181,11 @@ impl DrProvider {
             title: text(item, "title").unwrap_or_default().to_string(),
             episodes,
         });
-        Ok(DrPage { series, access })
+        Ok(DrPage {
+            title: text(item, "title").map(str::to_string),
+            series,
+            access,
+        })
     }
 
     async fn fetch_manifest(&self, program_id: &str) -> Result<DrManifestResponse> {
@@ -316,6 +338,8 @@ struct DrLink {
 /// Metadata of a DR TV page: its episode list (show pages only) and whether
 /// DR limits it to Denmark.
 pub(crate) struct DrPage {
+    /// The page's own title (show or episode), for pages whose HTML has none.
+    pub(crate) title: Option<String>,
     pub(crate) series: Option<SeriesInfo>,
     pub(crate) access: Access,
 }

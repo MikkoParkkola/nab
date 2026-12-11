@@ -77,17 +77,11 @@ impl NrkProvider {
     /// no manifest is read.
     pub(crate) async fn access(&self, url: &str) -> Result<Access> {
         let id = segment_after(url, "program").ok_or_else(|| anyhow!("not a NRK programme URL"))?;
-        let resp = self
-            .client
-            .get(format!("{NRK_PLAYBACK_BASE}/metadata/{id}"))
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .with_context(|| format!("NRK metadata request failed for {id}"))?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("NRK metadata error: {} for {id}", resp.status()));
-        }
-        Self::access_from_json(&resp.text().await.context("Failed to read NRK metadata")?)
+        Self::access_from_json(
+            &self
+                .fetch_psapi_text(&format!("/playback/metadata/{id}"))
+                .await?,
+        )
     }
 
     pub(crate) fn access_from_json(json: &str) -> Result<Access> {
@@ -97,6 +91,7 @@ impl NrkProvider {
             .pointer("/availability/isGeoBlocked")
             .and_then(serde_json::Value::as_bool)
             .ok_or_else(|| anyhow!("NRK metadata has no availability.isGeoBlocked"))?;
+        let playability = value.get("playability").and_then(serde_json::Value::as_str);
         Ok(if blocked {
             // NRK's own endUserMessage says "kun tilgjengelig innenfor EØS"
             // (only available inside the EEA); the data carries no country.
@@ -104,14 +99,16 @@ impl NrkProvider {
                 country: "Norway/EEA",
                 source: "NRK answered isGeoBlocked",
             }
-        } else if value.get("playability").and_then(serde_json::Value::as_str) == Some("playable") {
+        } else if playability == Some("playable") {
             Access::Streamable
-        } else {
+        } else if let Some(state) = playability {
             let why = value
                 .pointer("/nonPlayable/endUserMessage")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("no playability in the answer");
-            Access::Unknown(format!("NRK says not playable: {why}"))
+                .unwrap_or(state);
+            Access::NotPlayable(format!("NRK says {state}: {why}"))
+        } else {
+            Access::Unknown("NRK metadata has no playability".to_string())
         })
     }
 

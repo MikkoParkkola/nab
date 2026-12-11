@@ -91,7 +91,11 @@ pub(crate) enum Access {
     },
     /// No longer offered; `source` names the answer.
     Expired { source: &'static str },
-    /// The metadata call failed (login wall, block, network); the reason.
+    /// The service answered, and says it is not playable now (not started,
+    /// no stream listed); the reason.
+    NotPlayable(String),
+    /// No usable answer: the metadata call failed (login wall, block,
+    /// network) or the answer lacks the field; the reason.
     Unknown(String),
 }
 
