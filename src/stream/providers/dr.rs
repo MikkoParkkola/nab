@@ -97,16 +97,19 @@ impl DrProvider {
         if (!last.contains('_') && !last.bytes().all(|b| b.is_ascii_digit())) || last.is_empty() {
             return Err(anyhow!("DR URL has no programme path: {url_or_id}"));
         }
-        Ok(if let Some(rest) = path.strip_prefix("/se/") {
-            format!("/episode/{rest}")
+        if let Some(rest) = path.strip_prefix("/se/") {
+            Ok(format!("/episode/{rest}"))
         } else if ["/serie/", "/episode/", "/program/"]
             .iter()
             .any(|k| path.starts_with(k))
         {
-            path
+            Ok(path)
+        } else if path.matches('/').count() == 1 {
+            // The flat `/drtv/<slug_id>` form is a series.
+            Ok(format!("/serie/{last}"))
         } else {
-            format!("/serie/{last}")
-        })
+            Err(anyhow!("DR URL is not a programme page: {url_or_id}"))
+        }
     }
 
     /// Title, episodes and geo restriction of a DR TV page, from the page API

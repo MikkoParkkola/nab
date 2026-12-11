@@ -230,22 +230,55 @@ struct Meta {
     episode_error: Option<String>,
 }
 
+/// Which metadata calls a page gets, from its service and URL path alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    /// DR page API: title, episodes, availability.
+    DrPage,
+    /// SVT video API availability.
+    SvtVideo,
+    /// NRK playback metadata availability.
+    NrkProgramme,
+    /// Yle preview availability and episode list.
+    YleProgramme,
+    /// Episode list only (SVT `/<slug>`, NRK `/serie/<id>`).
+    SeriesList,
+    /// No per-page call: home and category pages.
+    Nothing,
+}
+
+fn lookup(service: Service, url: &str) -> Lookup {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Lookup::Nothing;
+    };
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    match (service, segments.as_slice()) {
+        (Service::Dr, _) if DrProvider::page_path(url).is_ok() => Lookup::DrPage,
+        (Service::Svt, ["video", ..]) => Lookup::SvtVideo,
+        (Service::Svt, [_]) => Lookup::SeriesList,
+        (Service::Nrk, ["program", ..]) => Lookup::NrkProgramme,
+        (Service::Nrk, ["serie", _]) => Lookup::SeriesList,
+        (Service::Yle, [_]) => Lookup::YleProgramme,
+        _ => Lookup::Nothing,
+    }
+}
+
 /// Playability and episode list from the service's metadata API. A failed
 /// call becomes `Access::Unknown` so the output says so instead of looking
-/// thin. URLs with no per-page call (DR home and category pages, SVT and NRK
-/// pages that are neither a video nor a series) give no access line.
+/// thin. Pages with no per-page call give no access line.
 async fn metadata(service: Service, url: &str) -> Meta {
-    let path = url::Url::parse(url)
-        .map(|u| u.path().to_string())
-        .unwrap_or_default();
     let unknown = |e: anyhow::Error| Access::Unknown(format!("metadata request failed: {e:#}"));
     let access_only = |access| Meta {
         access: Some(access),
         ..Meta::default()
     };
-    match service {
-        Service::Dr if DrProvider::page_path(url).is_err() => Meta::default(),
-        Service::Dr => match DrProvider::new() {
+    let lookup = lookup(service, url);
+    match lookup {
+        Lookup::Nothing => Meta::default(),
+        Lookup::DrPage => match DrProvider::new() {
             Ok(p) => match p.page(url).await {
                 Ok(page) => Meta {
                     access: Some(page.access),
@@ -257,16 +290,16 @@ async fn metadata(service: Service, url: &str) -> Meta {
             },
             Err(e) => access_only(unknown(e)),
         },
-        Service::Svt if path.starts_with("/video/") => access_only(match SvtProvider::new() {
+        Lookup::SvtVideo => access_only(match SvtProvider::new() {
             Ok(p) => p.access(url).await.unwrap_or_else(unknown),
             Err(e) => unknown(e),
         }),
-        Service::Nrk if path.starts_with("/program/") => access_only(match NrkProvider::new() {
+        Lookup::NrkProgramme => access_only(match NrkProvider::new() {
             Ok(p) => p.access(url).await.unwrap_or_else(unknown),
             Err(e) => unknown(e),
         }),
-        _ => {
-            let access = if service == Service::Yle {
+        Lookup::YleProgramme | Lookup::SeriesList => {
+            let access = if lookup == Lookup::YleProgramme {
                 Some(yle_access(url).await)
             } else {
                 None
@@ -287,23 +320,14 @@ async fn metadata(service: Service, url: &str) -> Meta {
     }
 }
 
-/// Episode list from the existing stream provider, for pages that are a
-/// series (Yle `/<id>`, SVT `/<slug>`, NRK `/serie/<id>`). `Ok(None)` for
-/// pages that are not a series; a provider failure is an error the caller
-/// reports.
+/// Episode list from the existing stream provider for a page that is (or may
+/// be) a series; a provider failure is an error the caller reports.
 async fn episodes(service: Service, url: &str) -> Result<Option<SeriesInfo>> {
-    let Ok(parsed) = url::Url::parse(url) else {
-        return Ok(None);
-    };
-    let segments: Vec<&str> = parsed
-        .path_segments()
-        .map(|s| s.filter(|s| !s.is_empty()).collect())
-        .unwrap_or_default();
-    let series = match (service, segments.as_slice()) {
-        (Service::Yle, [_]) => YleProvider::new()?.list_series(url).await?,
-        (Service::Svt, [slug]) if *slug != "video" => SvtProvider::new()?.list_series(url).await?,
-        (Service::Nrk, ["serie", _]) => NrkProvider::new()?.list_series(url).await?,
-        _ => return Ok(None),
+    let series = match service {
+        Service::Yle => YleProvider::new()?.list_series(url).await?,
+        Service::Svt => SvtProvider::new()?.list_series(url).await?,
+        Service::Nrk => NrkProvider::new()?.list_series(url).await?,
+        Service::Dr => return Ok(None),
     };
     Ok(Some(series))
 }
@@ -653,6 +677,43 @@ mod tests {
             SvtProvider::access_from_json(svt).unwrap(),
             Access::Streamable
         );
+    }
+
+    #[test]
+    fn lookup_picks_calls_from_service_and_path_alone() {
+        let l = lookup;
+        assert_eq!(
+            l(Service::Svt, "https://www.svtplay.se/video/eQn5PMk/x"),
+            Lookup::SvtVideo
+        );
+        assert_eq!(
+            l(Service::Svt, "https://www.svtplay.se/rapport"),
+            Lookup::SeriesList
+        );
+        assert_eq!(l(Service::Svt, "https://www.svtplay.se/"), Lookup::Nothing);
+        assert_eq!(
+            l(Service::Nrk, "https://tv.nrk.no/program/NNFA19121226"),
+            Lookup::NrkProgramme
+        );
+        assert_eq!(
+            l(Service::Nrk, "https://tv.nrk.no/serie/dagsrevyen"),
+            Lookup::SeriesList
+        );
+        assert_eq!(l(Service::Nrk, "https://tv.nrk.no/"), Lookup::Nothing);
+        assert_eq!(
+            l(Service::Yle, "https://areena.yle.fi/1-50552121"),
+            Lookup::YleProgramme
+        );
+        assert_eq!(l(Service::Yle, "https://areena.yle.fi/"), Lookup::Nothing);
+        assert_eq!(
+            l(Service::Dr, "https://www.dr.dk/drtv/serie/a_1"),
+            Lookup::DrPage
+        );
+        assert_eq!(
+            l(Service::Dr, "https://www.dr.dk/drtv/kategori/krimi_2"),
+            Lookup::Nothing
+        );
+        assert_eq!(l(Service::Dr, "https://www.dr.dk/drtv/"), Lookup::Nothing);
     }
 
     #[test]
