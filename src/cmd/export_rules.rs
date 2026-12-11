@@ -164,7 +164,9 @@ fn print_table(rows: &[RuleRow]) {
     for row in rows {
         outln!(
             "{:<w_name$}  {:<w_src$}  {}",
-            row.name, row.source, row.status
+            row.name,
+            row.source,
+            row.status
         );
     }
 

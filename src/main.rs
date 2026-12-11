@@ -1510,14 +1510,20 @@ async fn run_cli() -> Result<()> {
     match (result, stdout_failure) {
         (Ok(()), None) => Ok(()),
         (Ok(()), Some(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        (Ok(()), Some(error)) => Err(anyhow::Error::new(error).context("Failed to write to stdout")),
+        (Ok(()), Some(error)) => {
+            Err(anyhow::Error::new(error).context("Failed to write to stdout"))
+        }
         (Err(err), failure) => {
             if let Some(error) = failure
                 && error.kind() != std::io::ErrorKind::BrokenPipe
             {
                 diag!("Failed to write to stdout: {error}");
             }
-            if is_broken_pipe(&err) { Ok(()) } else { Err(err) }
+            if is_broken_pipe(&err) {
+                Ok(())
+            } else {
+                Err(err)
+            }
         }
     }
 }

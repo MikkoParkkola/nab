@@ -312,7 +312,8 @@ fn print_provider_table(providers: &[InstalledProvider]) {
         let patterns = p.manifest.url_patterns.join(", ");
         outln!(
             "{:<w_name$}  {:<w_ver$}  {patterns}",
-            p.manifest.name, p.manifest.version
+            p.manifest.name,
+            p.manifest.version
         );
     }
 
