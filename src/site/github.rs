@@ -179,11 +179,11 @@ fn readme_from_response(status: u16, body: &str) -> Result<String> {
     let (clean, _report) = crate::security::sanitize(body);
     let mut tree = Html::parse_fragment(&clean);
     let doomed: Vec<_> = tree.select(&README_CHROME).map(|el| el.id()).collect();
-    doomed.into_iter().for_each(|id| {
+    for id in doomed {
         if let Some(mut node) = tree.tree.get_mut(id) {
             node.detach();
         }
-    });
+    }
     Ok(html2md_parse(&tree.html()))
 }
 
