@@ -12,11 +12,28 @@ const YLE_APP_ID: &str = "player_static_prod";
 const YLE_APP_KEY: &str = "8930d72170e48303cf5f3867780d549b";
 const YLE_API_BASE: &str = "https://player.api.yle.fi/v1/preview";
 
+/// What Yle's preview API says about playing a programme from here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum YleAvailability {
+    /// An on-demand, channel or event stream is playable.
+    Streamable,
+    /// Yle answered `not_allowed`: the programme is not playable from this
+    /// network (it is limited to Finland).
+    NotAllowed,
+    /// Yle answered `gone`: the programme has expired.
+    Gone,
+}
+
 pub struct YleProvider {
     client: Client,
 }
 
 impl YleProvider {
+    /// Classify a preview API body.
+    pub(crate) fn availability_from_json(_json: &str) -> Result<YleAvailability> {
+        Err(anyhow!("not implemented"))
+    }
+
     pub fn new() -> Result<Self> {
         let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .user_agent("nab/1.0")

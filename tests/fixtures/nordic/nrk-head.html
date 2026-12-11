@@ -1,0 +1,186 @@
+<!doctype html>
+    <html
+      lang="nb-NO"
+      class="age-segment-voksen"
+      data-browser-cache-key="1e5e7946"
+    >
+      <head>
+        <meta charset="utf-8" />
+        <meta
+          name="viewport"
+          content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+        />
+        <title>Dagsrevyen - NRK TV</title>
+        <meta name="description" content="Siste nytt fra NRKs nyhetsredaksjon med utenriksmagasin, sport og vær." />
+        
+        <link rel="preload" as="style" href="/assets/src-client-CBRDl-xO.css" /><link rel="preload" as="style" href="/assets/client-BPpQXK9a.css" /><link rel="preload" as="style" href="/assets/TvPlayerContainer-CJeUio7q.css" /><link rel="preload" as="style" href="/assets/player-B3bs0Ona.css" /><link rel="preload" as="style" href="/assets/get-trailer-button-icon-CETuU5LC.css" /><link rel="preload" as="style" href="/assets/HorizontalList-DVmN0Omg.css" /><link rel="preload" as="style" href="/assets/NavigationLinksVertical-4HNDz3rq.css" /><link rel="preload" as="style" href="/assets/SimplePlug-DATY2fNX.css" /><link rel="preload" as="style" href="/assets/user-action-tracker-DBaFPASQ.css" />
+        <link
+                rel="modulepreload"
+                as="script"
+                crossorigin="anonymous"
+                href="/assets/src-client-DvC33t4K.js"
+              /><link
+                rel="modulepreload"
+                as="script"
+                crossorigin="anonymous"
+                href="/assets/src-pages-film-and-series-series-client-DO742t3C.js"
+              />
+        
+        <link rel="icon" type="image/x-icon" href="https://tv.nrk.no/favicon.ico" />
+        <link
+          rel="icon"
+          type="image/png"
+          sizes="32x32"
+          href="https://tv.nrk.no/favicon-32x32.png"
+        />
+        <link
+          rel="icon"
+          type="image/png"
+          sizes="16x16"
+          href="https://tv.nrk.no/favicon-16x16.png"
+        />
+        <link
+          rel="apple-touch-icon"
+          href="https://tv.nrk.no/apple-touch-icon.png"
+        />
+        <link
+          rel="mask-icon"
+          href="https://tv.nrk.no/safari-pinned-tab.svg"
+          color="#2d505a"
+        />
+
+        
+        <link rel="manifest" href="https://tv.nrk.no/site.webmanifest" />
+
+        <link
+                rel="canonical"
+                href="https://tv.nrk.no/serie/dagsrevyen"
+              />
+        
+        <script>
+          if (typeof globalThis === 'undefined') {
+            window.globalThis = window;
+          }
+
+          "use strict";var inlineBundleBootstrapErrors=(()=>{function c(r){return typeof r=="string"?r:typeof r=="object"&&r!==null&&"message"in r&&typeof r.message=="string"?r.message:String(r)}function i(r){return r instanceof Error?r:new Error(c(r))}var t=[],o="capture";function n(r){let e,p="error";if(r.constructor.name==="ErrorEvent"){let E=r;e=i(E.error??E.message)}else r.constructor.name==="PromiseRejectionEvent"?(p="rejection",e=i(r.reason)):e=i(r);let a={level:s,tags:{bootstrapErrorType:p}};o==="capture"?t.push({error:e,context:a}):window.Sentry.captureException(e,a)}function l(r,e){e??={},e.level??=s,e.tags={...e.tags,bootstrapErrorType:"error"},o==="capture"?t.push({error:r,context:e}):window.Sentry.captureException(r,e)}function u(){if(!window.Sentry){console.error(new Error("Sentry is not initialized; please review your code"));return}if(o==="capture")for(o="send",window.removeEventListener("error",n),window.removeEventListener("unhandledrejection",n);t.length>0;){let r=t.shift();window.Sentry.captureException(r.error,r.context)}}var s="error";function w(r){s=r}window.addEventListener("error",n);window.addEventListener("unhandledrejection",n);window.captureBootstrapError=l;window.processBootstrapErrors=u;window.setDefaultBootstrapErrorSeverityLevel=w;})();
+inlineBundleBootstrapErrors&&inlineBundleBootstrapErrors.runInline&&inlineBundleBootstrapErrors.runInline();
+;
+          "use strict";var inlineBundleCacheBuster=(()=>{function m(e,r){let n={};if(e===void 0||e==="")return n;let t=a=>r.includes(a);for(let a of e.split(";")){let f=a.indexOf("="),u=a.substring(0,f).trim();if(t(u)&&!(u in n)){let g=a.substring(f+1).trim();g!==""&&(n[u]=g)}}return n}function S(e){let n=m(e,["nrk-features"])["nrk-features"];return n?n.split(",").map(t=>t.trim()):[]}var s={SmaaBarn:"SmaaBarn",MellomBarn:"MellomBarn",StoreBarn:"StoreBarn",Ung:"Ung",Voksen:"Voksen"};var W={[s.SmaaBarn]:"age-segment-smaa-barn",[s.MellomBarn]:"age-segment-mellom-barn",[s.StoreBarn]:"age-segment-store-barn",[s.Ung]:"age-segment-ung",[s.Voksen]:"age-segment-voksen"};var d={InitialLoggedIn:"initial-logged-in",LoggedIn:"logged-in",LoggedOut:"logged-out"};function U(){return{state:d.LoggedOut,contentGroup:"adults",ageSegment:s.Voksen}}function y(e){switch(e){case"smaa-barn":return s.SmaaBarn;case"mellom-barn":return s.MellomBarn;case"store-barn":return s.StoreBarn;case"ung":return s.Ung;case"voksen":return s.Voksen;default:return}}var c={ContentGroup:"nrk-content-group",AgeSegment:"nrk-age-segment",RegionId:"nrk-region-id"};function C(e){let r=m(e,Object.values(c)),n=b(r[c.ContentGroup]),t=v(r[c.AgeSegment]),a=M(r[c.RegionId]);return{contentGroup:n,ageSegment:t,regionId:a}}function b(e){if(e!==void 0&&["adults","children"].includes(e))return e}function v(e){if(e!==void 0){let r=y(e);if(r!==void 0)return r}}function M(e){if(typeof e=="string"&&/^[A-Z]{2}-\d+$/.exec(e)!==null)return e}function A(e){return e?.includes("nrk-auth-flag=1")??!1}var k="adults";function h(e){return A(e)?O(e):U()}function O(e){let r=C(e),n=r.contentGroup??k,t=r.ageSegment??V(n),a=n==="adults"?r.regionId:void 0;return{state:d.InitialLoggedIn,contentGroup:n,ageSegment:t,regionId:a}}var V=e=>e===k?s.Voksen:s.Ung;function x(e){let{length:r}=e,n=0,t=r;for(let a=r>>2;a>0;a--)t=t+(e[n++]|e[n++]<<8)>>>0,t^=t<<16>>>0^(e[n++]|e[n++]<<8)<<11,t=t+(t>>>11)>>>0;switch(r&3){case 3:t=t+(e[n++]|e[n++]<<8)>>>0,t^=t<<16>>>0,t^=e[n++]<<18,t=t+(t>>>11)>>>0;break;case 2:t=t+(e[n++]|e[n++]<<8)>>>0,t^=t<<11>>>0,t=t+(t>>>17)>>>0;break;case 1:t=t+e[n++]>>>0,t^=t<<10>>>0,t=t+(t>>>1)>>>0}return t^=t<<3>>>0,t=t+(t>>>5)>>>0,t^=t<<4>>>0,t=t+(t>>>17)>>>0,t^=t<<25>>>0,t=t+(t>>>6)>>>0,t|0}function P(e,r){let n=JSON.stringify({s:e.state!=="logged-out",cg:e.contentGroup,as:e.ageSegment,rid:e.regionId,f:r});return(x(Uint8Array.from(n))>>>0).toString(16)}function w(){return document.documentElement.dataset.browserCacheKey}var o={CacheKey:"cache-key",LoopBuster:"loop-buster",SyncUser:"sync-user",SplashScreen:"splash-screen",Message:"message",LoginPitch:"pitch",AddFavourite:"add-favourite"};function l(){return window.hiddenUrlParameters??={}}function i(e){return l()[e]}function L(e){let r=new URL(window.location.href);r.searchParams.set(o.CacheKey,e);let n=i(o.Message);n&&r.searchParams.set(o.Message,n);let t=i(o.LoginPitch);t&&r.searchParams.set(o.LoginPitch,t);let a=i(o.AddFavourite);if(a&&r.searchParams.set(o.AddFavourite,a),i(o.CacheKey)===e){let u=i(o.LoopBuster),g=0;if(u!==void 0&&(g=Number.parseInt(u.charAt(0),10)||0,g>2))throw new Error("Bad reload loop detected. Refusing to reload.");g++,r.searchParams.set(o.LoopBuster,`${g}-${Math.floor(Math.random()*1e9)}`)}window.location.href=r.href}function I(){let e=new URL(window.location.href),r=e.searchParams,n=l();n[o.CacheKey]=r.get(o.CacheKey)??void 0,n[o.LoopBuster]=r.get(o.LoopBuster)??void 0,n[o.SyncUser]=r.has(o.SyncUser)??void 0,n[o.SplashScreen]=F(r.get(o.SplashScreen)),n[o.Message]=r.get(o.Message)??void 0,n[o.LoginPitch]=r.get(o.LoginPitch)??void 0,n[o.AddFavourite]=r.get(o.AddFavourite)??void 0,r.delete(o.CacheKey),r.delete(o.LoopBuster),r.delete(o.SyncUser),r.delete(o.SplashScreen),r.delete(o.Message),r.delete(o.LoginPitch),r.delete(o.AddFavourite),window.history.replaceState(null,"",e.href)}var F=e=>e==="nrktv"||e==="nrksuper"?e:void 0;I();var p=P(h(document.cookie),S(document.cookie));function G(){let e=i(o.CacheKey),r=w(),n=i(o.LoopBuster),t=a=>window.captureBootstrapError(a,{extra:{urlCacheKey:e,documentCacheKey:r,initialUserCacheKey:p,initialUser:h(document.cookie),features:S(document.cookie),loopBuster:n}});if(e&&e!==r&&t(new Error("Browser cache key mismatch in URL and document.")),r!==p)try{L(p)}catch(a){t(a)}n!==void 0&&t(new Error("Page loaded with loop buster."))}function K(e){if(e.defaultPrevented)return;let n=e.target?.closest("a");if(!n)return;let t=n.href?.trim();if(!t)return;let a=new URL(t);a.origin===window.location.origin&&(a.searchParams.set(o.CacheKey,p),n.href=a.href)}i(o.SyncUser)||G();window.addEventListener("click",K,!1);})();
+inlineBundleCacheBuster&&inlineBundleCacheBuster.runInline&&inlineBundleCacheBuster.runInline();
+;
+          globalThis.initialConfig = {"app":{"name":"tv-web","environment":"prod","loginPitchFrontPageEnabled":false},"api":{"avatar":{"origin":"https:\u002F\u002Favatars.nrk.no"},"fargerik":{"origin":"https:\u002F\u002Ffargerik-psapi.nrk.no"},"loginPrompt":{"origin":"https:\u002F\u002Floginprompt.nrk.no"},"profil":{"origin":"https:\u002F\u002Fprofil.nrk.no"},"profileSettings":{"origin":"https:\u002F\u002Fprofilesettings.nrk.no"},"pages":{"origin":"https:\u002F\u002Fpages.tv.api.nrk.no"},"ps":{"origin":"https:\u002F\u002Fpsapi.nrk.no"},"psRecommendations":{"origin":"https:\u002F\u002Fanbefaling-psapi.nrk.no"},"search":{"origin":"https:\u002F\u002Fsearch.tv.api.nrk.no"},"nrkno":{"origin":"https:\u002F\u002Fwww.nrk.no"},"delta":{"origin":"https:\u002F\u002Fdelta.nrk.no"}},"player":{"family":"player-core-web","name":"tv-player","chromecastReceiverId":"3AEDF8D1"},"analytics":{"sentry":{"dsn":"https:\u002F\u002Fc9e384939b1c4c6386a09656ab06b0d2@o124059.ingest.sentry.io\u002F5179934","environment":"production","dryRun":false,"traceSampleRate":0.001,"errorSampleRate":0.005},"snowplow":{"appId":"no.nrk.tv.web","endpointUrl":"https:\u002F\u002Fdata.nrk.no","trackerId":"nrktvweb"},"npaw":{"accountCode":"nrk"}},"server":{"version":"20261210.22"},"env":"production"};;
+          globalThis.clientAssetsMap = {"sentry":"/assets/src-utils-tracking-sentry-initialize-sentry-DCfFN4QI.js","urlpattern-polyfill":"/assets/urlpattern-polyfill-FQZ2KYFO.js"};;
+          window.avatars = [{"id":"/child/12","description":"Humlefigur med gult og svart stripet kropp, glitrete solbriller og mørkeblå paljettlue med antenner.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/12/focus_bb5248e.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/12/figure_24e9869.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/12/birthday_6193e0a.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/12/head_deea6a5.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/12/hands_6a18b51.png"}},{"id":"/child/13","description":"Skjelettfigur med hvitt hodeskalle-hode, røde glødende øyne, brun piratkapteinhatt med hodeskalle-symbol og blå fløyeljakke med gullkant.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/13/focus_bb5248e.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/13/figure_7b2987e.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/13/birthday_a25d2a9.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/13/head_b364ccd.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/13/hands_6a18b51.png"}},{"id":"/child/14","description":"Rosa og lilla ekorn med store blå øyne og stjerne i øret, som holder en mikrofon og er kledd i blå skinnende jakke med rosa edelstein.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/14/focus_bb5248e.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/14/figure_8ef5626.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/14/birthday_20584b4.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/14/head_4db154b.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/14/hands_6a18b51.png"}},{"id":"/child/15","description":"Brun pinnsvinfigur med grønne øyne, grønn snekkerbukse med solsikkedetaljer, brun hatt og en stokk med rødprikket byltepose.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/15/focus_bb5248e.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/15/figure_796c3f2.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/15/birthday_1d2777e.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/15/head_eb939ba.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/15/hands_6a18b51.png"}},{"id":"/child/16","description":"Gyllen løvefigur med grønne øyne og krone, stor hvit fjærman og røde fjær, kledd i kongelig gullfarget og rødt kostyme.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/16/focus_bb5248e.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/16/figure_00e9982.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/16/birthday_ef65134.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/16/head_f54c312.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/16/hands_6a18b51.png"}},{"id":"/child/17","description":"Bæsj med utsmykket høy hatt pyntet med en flue, monokkel med gullkjede og prikket sløyfe.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/17/focus_bb5248e.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/17/figure_9182750.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/17/birthday_bed4001.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/17/head_7846b32.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/17/hands_6a18b51.png"}},{"id":"/child/18","description":"Blå pingvinfigur med oransje nebb, store mørke øyne og blå glittercaps med stjerne, kledd i lys blå pelskåpe og gullkjeder rundt halsen.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/18/focus_bb5248e.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/18/figure_6e9ad1c.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/18/birthday_51fd405.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/18/head_737b480.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/18/hands_6a18b51.png"}},{"id":"/child/19","description":"Mørkebrun vulkanfigur med oransje lavastriper og glødende røde øyne.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/19/focus_bb5248e.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/19/figure_c7cc545.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/19/birthday_05a1be6.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/19/head_dd1f55a.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/19/hands_6a18b51.png"}},{"id":"/child/1","description":"Figur med blå, rufsete pels og horn som en elg, som smiler lurt.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/1/focus_49d0c68.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/1/figure_6e5e42c.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/1/birthday_9027e2e.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/1/head_931f16a.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/1/hands_141e092.png"}},{"id":"/child/2","description":"Grønn figur i en beige onepiece med store fortenner med mellomrom, brune øyne og store, spisse ører.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/2/focus_b05268e.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/2/figure_fcde0b7.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/2/birthday_df23462.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/2/head_f44ca85.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/2/hands_7a00613.png"}},{"id":"/child/3","description":"Bamsefigur med gul, ullete pels, rutete ører i rosa og store, bedende øyne.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/3/focus_181929f.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/3/figure_5427718.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/3/birthday_ca07be2.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/3/head_c6aee52.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/3/hands_0e524f1.png"}},{"id":"/child/4","description":"Lodden, lyselilla figur med korte, blå horn og en hvit og rød genser som kappe.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/4/focus_4773ff4.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/4/figure_3119234.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/4/birthday_a580777.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/4/head_2be2d7e.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/4/hands_c8aad15.png"}},{"id":"/child/5","description":"Turkis figur i mørkeblå hettegenser og metallskjerm foran ansiktet med ordene «Ikke snakk til meg» skrevet i panna.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/5/focus_1f2427f.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/5/figure_e579a6c.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/5/birthday_f38d37f.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/5/head_069d4d2.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/5/hands_7f6f308.png"}},{"id":"/child/6","description":"Beige figur med pels, en blå lapp festet i øret og en dyreskalle som maske.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/6/focus_f563886.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/6/figure_dd11f3a.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/6/birthday_1ecaac1.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/6/head_b0b7d91.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/6/hands_37b1ce8.png"}},{"id":"/child/7","description":"Hundefigur med rufsete, blå pels, surret inn i bandasjer, som holder en bandasje med tunga.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/7/focus_8766bd1.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/7/figure_d976cde.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/7/birthday_638651c.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/7/head_15f6510.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/7/hands_3fefb04.png"}},{"id":"/child/8","description":"Svart figur med glødende, rosa øyne og fire armer.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/8/focus_bd4a384.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/8/figure_85cdb86.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/8/birthday_fdea208.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/8/head_7da7b4c.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/8/hands_e51cad0.png"}},{"id":"/child/9","description":"Hvit, kaninfigur med lange ører, dekket av grønt slim.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/9/focus_0dba718.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/9/figure_67c4f41.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/9/birthday_c593bbf.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/9/head_06ba64b.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/9/hands_0ceaf22.png"}},{"id":"/child/10","description":"Lilla figur med et hvitt spøkelseslaken over hele seg, og store, lysende øyne.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/10/focus_948606d.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/10/figure_1473487.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/10/birthday_779e937.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/10/head_1bcadbf.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/10/hands_d2a5946.png"}},{"id":"/child/11","description":"Brun, robotfigur med to lysantenner stikkende ut på toppen av hodet og en mørkegrå ninjamaske over øynene.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/11/focus_9e503ce.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/11/figure_245eb5a.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/11/birthday_c3d2d4f.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/11/head_6b23135.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/11/hands_401d995.png"}},{"id":"/child/placeholder","description":"Lyseblå figur med et rundt øye og et stjerne-øye, og armene ut til sidene.","audioSource":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/placeholder/focus_0dba718.mp3","images":{"figure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/placeholder/figure_68541d8.png","birthdayFigure":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/placeholder/birthday_5081a0b.png","head":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/placeholder/head_4baed4e.png","hands":"https://static.nrk.no/tv-profile-apis/avatars/assets/child/placeholder/hands_454ce82.png"}}];;
+          "use strict";var inlineBundleRestoreAvatarUrls=(()=>{for(let a of window.avatars)for(let e of Object.keys(a.images))a.images[e]=new URL(a.images[e]);})();
+inlineBundleRestoreAvatarUrls&&inlineBundleRestoreAvatarUrls.runInline&&inlineBundleRestoreAvatarUrls.runInline();
+;
+          globalThis.pageAssets = ["/assets/src-client-DvC33t4K.js","/assets/src-pages-film-and-series-series-client-DO742t3C.js"];;
+          "use strict";var inlineBundleScriptLoading=(()=>{var s=t=>window.captureBootstrapError(t instanceof Error?t:new Error(String(t)));async function a(){typeof URLPattern>"u"&&await import(globalThis.clientAssetsMap["urlpattern-polyfill"]);for(let t of globalThis.pageAssets)await import(t)}async function e(){try{await a()}catch(t){s(t)}await import(globalThis.clientAssetsMap.sentry)}e().catch(s);})();
+inlineBundleScriptLoading&&inlineBundleScriptLoading.runInline&&inlineBundleScriptLoading.runInline();
+;
+        </script>
+        <script>
+          /*
+            Add transition on body after the page is loaded, so
+            the background color is not animated from
+            default(white) to theme color, but after initial load it is.
+          */
+          window.addEventListener('DOMContentLoaded', () => {
+            document.body.classList.add('transition-background-color');
+          });
+        </script>
+        
+        <link rel="stylesheet" href="/assets/src-client-CBRDl-xO.css" /><link rel="stylesheet" href="/assets/client-BPpQXK9a.css" /><link rel="stylesheet" href="/assets/TvPlayerContainer-CJeUio7q.css" /><link rel="stylesheet" href="/assets/player-B3bs0Ona.css" /><link rel="stylesheet" href="/assets/get-trailer-button-icon-CETuU5LC.css" /><link rel="stylesheet" href="/assets/HorizontalList-DVmN0Omg.css" /><link rel="stylesheet" href="/assets/NavigationLinksVertical-4HNDz3rq.css" /><link rel="stylesheet" href="/assets/SimplePlug-DATY2fNX.css" /><link rel="stylesheet" href="/assets/user-action-tracker-DBaFPASQ.css" />
+        <style>
+    :root {
+      --color-theme-dark: 4, 18, 37;
+--color-theme-dark-75: 4, 18, 37, 0.75;
+--color-theme-dark-black-50: 2, 9, 19;
+--color-theme-disabled-on-dark: 115, 126, 140;
+--color-theme-disabled-on-medium: 136, 149, 166;
+--color-theme-light: 144, 186, 241;
+--color-theme-medium: 13, 38, 70;
+--color-theme-medium-75: 13, 38, 70, 0.75;
+--color-theme-medium-dark-40: 9, 30, 57;
+--color-theme-medium-light-10: 26, 53, 87;
+--color-theme-medium-light-20: 39, 68, 104;
+--color-theme-medium-light-5: 20, 45, 79;
+--color-theme-white: 240, 240, 240;
+--color-theme-white-dark-30: 180, 184, 190;
+--color-theme-white-medium-30: 182, 190, 200;
+    }
+  </style>
+
+        <meta name="msapplication-TileColor" content="#2d505a" />
+        <meta name="theme-color" content="#0d2646" />
+        
+    <meta property="description" content="Siste nytt fra NRKs nyhetsredaksjon med utenriksmagasin, sport og vær." />
+
+    <meta property="og:title" content="Dagsrevyen - NRK TV" />
+    <meta property="og:type" content="video.tv_show" />
+    <meta property="og:url" content="https://tv.nrk.no/serie/dagsrevyen" />
+    <meta property="og:description" content="Siste nytt fra NRKs nyhetsredaksjon med utenriksmagasin, sport og vær." />
+    <meta property="og:site_name" content="NRK TV" />
+    <meta property="og:image" content="https://gfx.nrk.no/unisXO1tfq-jZQlCWXdlagvXbGucGMuv5D4TtYcvIRhg" />
+  
+        
+        <script type="speculationrules">
+          {
+            "prefetch": [
+              {
+                "where": {
+                  "href_matches": "/"
+                },
+                "eagerness": "moderate"
+              }
+            ]
+          }
+        </script>
+        
+        
+        <script>
+          // SPECIFIC VIEW TRANSITIONS FOR SERIES LOGO
+          // Old page logic
+          window.addEventListener('pageswap', async (e) => {
+            if (e.viewTransition && window.navigation) {
+              const toUrl = e.activation.entry.url;
+              const navigatingToSeriesPage =
+                toUrl.includes('/serie/') && !toUrl.includes('/episode/');
+
+              if (navigatingToSeriesPage) {
+                const cinematic = document.querySelector(
+                  '[data-cinematic-clicked]',
+                );
+                if (cinematic) {
+                  const seriesLogo = cinematic.querySelector('content-logo');
+                  cinematic.removeAttribute('data-cinematic-clicked');
+                  if (seriesLogo) {
+                    seriesLogo.style.viewTransitionName = 'content-logo';
+                    await e.viewTransition.finished;
+                    seriesLogo.style.viewTransitionName = 'none';
+                  }
+                }
+              }
+            }
+          });
+          // New page logic
+          window.addEventListener('pagereveal', async (e) => {
+            if (e.viewTransition && window.navigation) {
+              const newUrl = window.navigation.activation.entry.url;
+              const isSeriesPage =
+                newUrl.includes('/serie/') && !newUrl.includes('/episode/');
+
+              if (isSeriesPage) {
+                const seriesLogo = document.querySelector('content-logo');
+                if (seriesLogo) {
+                  seriesLogo.style.viewTransitionName = 'content-logo';
+                  await e.viewTransition.ready;
+                  seriesLogo.style.viewTransitionName = 'none';
+                }
+              }
+            }
+          });
+        </script>
+      
+<script>(window.BOOMR_mq=window.BOOMR_mq||[]).push(["addVar",{"rua.upush":"false","rua.cpush":"false","rua.upre":"false","rua.cpre":"false","rua.uprl":"false","rua.cprl":"false","rua.cprf":"false","rua.trans":"","rua.cook":"false","rua.ims":"false","rua.ufprl":"false","rua.cfprl":"false","rua.isuxp":"false","rua.texp":"norulematch","rua.ceh":"false","rua.ueh":"false","rua.ieh.st":"0"}]);</script>
+                                <script>!function(e){var n="https://s.go-mpulse.net/boomerang/";if("False"=="True")e.BOOMR_config=e.BOOMR_config||{},e.BOOMR_config.PageParams=e.BOOMR_config.PageParams||{},e.BOOMR_config.PageParams.pci=!0,n="https://s2.go-mpulse.net/boomerang/";if(window.BOOMR_API_key="9WUTH-LMJQA-MN29J-W7U3D-HZDNZ",function(){function e(){if(!r){var e=document.createElement("script");e.id="boomr-scr-as",e.src=window.BOOMR.url,e.async=!0,o.appendChild(e),r=!0}}function t(e){r=!0;var n,t,a,i,d=document,O=window;if(window.BOOMR.snippetMethod=e?"if":"i",t=function(e,n){var t=d.createElement("script");t.id=n||"boomr-if-as",t.src=window.BOOMR.url,BOOMR_lstart=(new Date).getTime(),e=e||d.body,e.appendChild(t)},!window.addEventListener&&window.attachEvent&&navigator.userAgent.match(/MSIE [67]\./))return window.BOOMR.snippetMethod="s",void t(o,"boomr-async");a=document.createElement("IFRAME"),a.src="about:blank",a.title="",a.role="presentation",a.loading="eager",i=(a.frameElement||a).style,i.width=0,i.height=0,i.border=0,i.display="none",o.appendChild(a);try{O=a.contentWindow,d=O.document.open()}catch(_){n=document.domain,a.src="javascript:var d=document.open();d.domain='"+n+"';void 0;",O=a.contentWindow,d=O.document.open()}if(n)d._boomrl=function(){this.domain=n,t()},d.write("<bo"+"dy onload='document._boomrl();'>");else if(O._boomrl=function(){t()},O.addEventListener)O.addEventListener("load",O._boomrl,!1);else if(O.attachEvent)O.attachEvent("onload",O._boomrl);d.close()}function a(e){window.BOOMR_onload=e&&e.timeStamp||(new Date).getTime()}if(!window.BOOMR||!window.BOOMR.version&&!window.BOOMR.snippetExecuted){window.BOOMR=window.BOOMR||{},window.BOOMR.snippetStart=(new Date).getTime(),window.BOOMR.snippetExecuted=!0,window.BOOMR.snippetVersion=14,window.BOOMR.url=n+"9WUTH-LMJQA-MN29J-W7U3D-HZDNZ";var i=document.currentScript||document.getElementsByTagName("script")[0],o=i.parentNode,r=!1,d=document.createElement("link");if(d.relList&&"function"==typeof d.relList.supports&&d.relList.supports("preload")&&"as"in d)window.BOOMR.snippetMethod="p",d.href=window.BOOMR.url,d.rel="preload",d.as="script",d.addEventListener("load",e),d.addEventListener("error",function(){t(!0)}),setTimeout(function(){if(!r)t(!0)},3e3),BOOMR_lstart=(new Date).getTime(),o.appendChild(d);else t(!1);if(window.addEventListener)window.addEventListener("load",a,!1);else if(window.attachEvent)window.attachEvent("onload",a)}}(),"".length>0)if(e&&"performance"in e&&e.performance&&"function"==typeof e.performance.setResourceTimingBufferSize)e.performance.setResourceTimingBufferSize();!function(){if(BOOMR=e.BOOMR||{},BOOMR.plugins=BOOMR.plugins||{},!BOOMR.plugins.AK){var n=""=="true"?1:0,t="",a="xgrq6qicccvtw2y4hjma-f-217d8b952-clientnsv4-s.akamaihd.net",i="false"=="true"?2:1,o={"ak.v":"41","ak.cp":"1759235","ak.ai":parseInt("977739",10),"ak.ol":"0","ak.cr":4,"ak.ipv":4,"ak.proto":"h2","ak.rid":"1a58b1fc","ak.r":38335,"ak.a2":n,"ak.m":"dscr","ak.n":"ff","ak.cport":51999,"ak.gh":"2.16.171.55","ak.quicv":"","ak.tlsv":"tls1.3","ak.0rtt":"","ak.0rtt.ed":"","ak.csrc":"-","ak.acc":"","ak.t":"1797012056","ak.ak":"hOBiQwZUYzCg5VSAfCLimQ==ylM8V/rtElsxB3GOO1KNo1Qr88XkvN+UQEoDQWlsI9ekqmYYTy7YnUrdIh5TomQXxGttHZXez+GKm5cqp9XVT4if6xUPDgzwEJqjTC3AKMzRC4s8Wqhss1+NBTm7+5tdv5jJcTVs9azZSG/kFeoHmieIJPzIbOXdpZavC/jtynJdUfjUDI2gzIAacPn5mzP0k63L+7/16S/p7DnwV4BNhGi0ZYUqqIV8g4Mmiy4wjZLvR+Zpv5o7lxNI7qyfnicFFewVkeeFhoe9Vxa2mWA9jvwL9ghoWBHc9VgJZgg/V12ApekPKwJTztDOgIEf5tDUGpLKY5JG3J+yaJ5RQUjHsrfGTaBMZOfOdSp4tnNEvM2danmp4v7HxU6UpSv8lc1+DZc0K1BpcA2UcruQtQmJ7kbsQS6nAWHvSjI6PUk1ZIs=","ak.pv":"34","ak.dpoabenc":"","ak.tf":i};if(""!==t)o["ak.ruds"]=t;var r={i:!1,av:function(n){var t="http.initiator";if(n&&(!n[t]||"spa_hard"===n[t]))o["ak.feo"]=void 0!==e.aFeoApplied?1:0,BOOMR.addVar(o)},rv:function(){var e=["ak.cport","ak.cr","ak.csrc","ak.gh","ak.ipv","ak.m","ak.n","ak.ol","ak.proto","ak.quicv","ak.tlsv","ak.0rtt","ak.0rtt.ed","ak.r","ak.acc","ak.t","ak.tf"];BOOMR.removeVar(e)}};BOOMR.plugins.AK={akVars:o,akDNSPreFetchDomain:a,init:function(){if(!r.i){var e=BOOMR.subscribe;e("before_beacon",r.av,null,null),e("onbeacon",r.rv,null,null),r.i=!0}return this},is_complete:function(){return!0}}}}()}(window);</script></head>
