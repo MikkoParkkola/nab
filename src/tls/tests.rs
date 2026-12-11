@@ -694,17 +694,16 @@ async fn shipped_client_config_refuses_an_untrusted_server() {
 
 // ── The main client negotiates ALPN (MIK-11308) ─────────────────────────────
 
-/// Accept one TCP connection, read the ClientHello and return the ALPN
+/// Accept one TCP connection, read the `ClientHello` and return the ALPN
 /// protocols it offered; the handshake is then dropped.
 async fn offered_alpn() -> (u16, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
-        let start =
-            tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp)
-                .await
-                .unwrap();
+        let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp)
+            .await
+            .unwrap();
         start
             .client_hello()
             .alpn()

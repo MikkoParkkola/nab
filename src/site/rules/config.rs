@@ -306,7 +306,7 @@ pub struct RewriteConfig {
 /// HTTP client selection for `[request] client`.
 ///
 /// - `Default` (or omitted): use the shared [`AcceleratedClient`] which forces
-///   HTTP/2 via `http2_prior_knowledge`.  Works for most modern APIs.
+///   HTTP/2 or HTTP/1.1 via TLS ALPN with adaptive HTTP/2 windows.
 /// - `Standard`: build a fresh `reqwest::Client` that negotiates HTTP version
 ///   via TLS ALPN.  Required for servers that return unexpected content (e.g.
 ///   HTML instead of JSON) when forced to HTTP/2 without ALPN, such as Reddit.

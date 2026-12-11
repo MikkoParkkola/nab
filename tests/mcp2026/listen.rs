@@ -1,7 +1,8 @@
 //! Loopback listener that answers both HTTP/1.1 and an h2c prior-knowledge preface.
 //!
-//! Watch's initial fetch is HTTP/1.1. `fetch_batch` and `benchmark` use
-//! `http2_prior_knowledge` and do not send HTTP/1.1. Both responses are HTTP 200
+//! Watch's initial fetch and the main client (`fetch_batch`, `benchmark`) speak
+//! HTTP/1.1 over plain TCP; the h2c prior-knowledge preface is still answered
+//! for clients that send it. Both responses are HTTP 200
 //! with no `ETag` and no `Last-Modified`. The body can change while the listener runs.
 
 use std::io::{Read, Write};
