@@ -686,12 +686,14 @@ fn fetch_piped_to_head_exits_without_broken_pipe_panic() {
         return;
     }
 
-    let nab = Command::cargo_bin("nab").expect("binary 'nab' should be built");
-    let output = StdCommand::new("sh")
+    let profile = tempfile::tempdir().expect("profile dir");
+    let mut shell = StdCommand::new("sh");
+    common::use_profile(&mut shell, profile.path());
+    let output = shell
         .arg("-c")
         .arg(r#""$1" fetch --cookies none https://example.com | head -n 5 > /dev/null"#)
         .arg("sh")
-        .arg(nab.get_program())
+        .arg(env!("CARGO_BIN_EXE_nab"))
         .output()
         .expect("shell pipeline should execute");
 
@@ -1136,6 +1138,9 @@ fn an_automatic_upgrade_notice_goes_to_stderr_not_into_json() {
     assert!(stderr.contains("nab upgraded v0.0.1"), "stderr: {stderr}");
     let written = fs::read_to_string(&stamp).expect("stamp kept");
     assert_eq!(written.trim(), env!("CARGO_PKG_VERSION"));
+
+    let again = json_fetch_in(&profile);
+    assert!(!again.contains("nab upgraded"), "shown twice: {again}");
 }
 
 #[cfg(not(windows))]
@@ -1148,6 +1153,9 @@ fn the_first_run_welcome_goes_to_stderr_not_into_json() {
     assert!(stderr.contains("Welcome to nab"), "stderr: {stderr}");
     let written = fs::read_to_string(&stamp).expect("stamp created");
     assert_eq!(written.trim(), env!("CARGO_PKG_VERSION"));
+
+    let again = json_fetch_in(&profile);
+    assert!(!again.contains("Welcome to nab"), "shown twice: {again}");
 }
 
 #[cfg(not(windows))]
@@ -1161,6 +1169,76 @@ fn an_explicit_upgrade_dry_run_reports_on_stdout_and_keeps_the_stamp() {
         .success()
         .stdout(predicate::str::contains("nab upgraded v0.0.1"));
 
+    let kept = fs::read_to_string(&stamp).expect("stamp kept");
+    assert_eq!(kept.trim(), "0.0.1");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_explicit_upgrade_on_a_fresh_install_reports_on_stdout_and_creates_the_stamp() {
+    let (profile, stamp) = profile_with_stamp(None);
+
+    common::nab_in(&profile)
+        .arg("upgrade")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("fresh install, stamp created"));
+
+    let written = fs::read_to_string(&stamp).expect("stamp created");
+    assert_eq!(written.trim(), env!("CARGO_PKG_VERSION"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_explicit_upgrade_dry_run_on_a_fresh_install_says_what_a_real_run_would_do() {
+    let (profile, stamp) = profile_with_stamp(None);
+
+    common::nab_in(&profile)
+        .args(["upgrade", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("a real run creates the stamp"))
+        .stdout(predicate::str::contains("stamp created").not());
+
+    assert!(!stamp.exists(), "a dry run writes no stamp");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_explicit_upgrade_when_current_reports_up_to_date_on_stdout() {
+    let (profile, _stamp) = profile_with_stamp(Some(env!("CARGO_PKG_VERSION")));
+
+    common::nab_in(&profile)
+        .arg("upgrade")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("already up to date"));
+}
+
+/// A failed report write fails `nab upgrade` and leaves the stamp alone.
+/// `/dev/full` refuses every write, so it stands in for a broken stdout.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_explicit_upgrade_whose_report_cannot_be_written_fails_and_keeps_the_stamp() {
+    let (profile, stamp) = profile_with_stamp(Some("0.0.1"));
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+
+    let mut command = StdCommand::new(env!("CARGO_BIN_EXE_nab"));
+    common::use_profile(&mut command, profile.path());
+    let output = command
+        .arg("upgrade")
+        .stdout(full)
+        .output()
+        .expect("run nab");
+
+    assert!(
+        !output.status.success(),
+        "a failed report must fail the command; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let kept = fs::read_to_string(&stamp).expect("stamp kept");
     assert_eq!(kept.trim(), "0.0.1");
 }
