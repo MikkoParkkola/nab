@@ -1348,8 +1348,9 @@ mod tests {
             let reply = json!({ "id": cmd["id"], "result": { "frameId": "frame-main" } });
             let mut early = Vec::new();
             if script.challenge_commit {
+                let at = &cmd["params"]["url"];
                 let frame = json!({
-                    "frame": { "id": "frame-main", "loaderId": "loader-challenge", "url": url }
+                    "frame": { "id": "frame-main", "loaderId": "loader-challenge", "url": at }
                 });
                 early.push(mock_cdp_event("Page.frameNavigated", &frame));
             }
