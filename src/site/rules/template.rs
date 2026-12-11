@@ -42,10 +42,24 @@ pub fn render<S: BuildHasher>(
     fields: &HashMap<String, String, S>,
     original_url: &str,
 ) -> String {
-    let lines: Vec<String> = template
-        .lines()
-        .filter_map(|line| render_line(line, fields, original_url))
-        .collect();
+    let mut lines: Vec<String> = Vec::new();
+    // Set when a line was dropped for a missing field since the last kept line.
+    let mut dropped = false;
+    for line in template.lines() {
+        let Some(rendered) = render_line(line, fields, original_url) else {
+            dropped = true;
+            continue;
+        };
+        // A dropped line leaves its blank separators behind; keep one of them.
+        // Blank lines in a template whose fields all resolved are untouched.
+        let repeats_blank = dropped
+            && rendered.trim().is_empty()
+            && lines.last().is_some_and(|prev| prev.trim().is_empty());
+        dropped = false;
+        if !repeats_blank {
+            lines.push(rendered);
+        }
+    }
 
     trim_blank_edges(&lines)
 }
@@ -112,66 +126,23 @@ fn resolve_placeholder<S: BuildHasher>(
     }
 }
 
-/// Strip HTML tags and decode common entities.
+/// Strip HTML tags and decode entities the way a browser does (named, decimal
+/// and hex references, decoded once: `&amp;lt;` becomes the text `&lt;`).
+/// `scraper`'s HTML5 parser does both in linear time; no-break spaces become
+/// plain spaces. Control characters other than tab and newline (an `&#27;`
+/// ESC would reach the terminal as an escape sequence) become U+FFFD.
 fn strip_html(html: &str) -> String {
-    let mut result = String::with_capacity(html.len());
-    let mut in_tag = false;
-
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => result.push(ch),
-            _ => {}
-        }
-    }
-
-    decode_entities(&result)
-}
-
-/// Decode HTML entities in one pass: named (`&amp;` `&lt;` `&gt;` `&quot;`
-/// `&apos;` `&nbsp;`), decimal (`&#34;`) and hex (`&#x2F;`). One pass keeps
-/// `&amp;lt;` as the literal text `&lt;` instead of decoding it twice.
-fn decode_entities(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let tail = &rest[amp + 1..];
-        let decoded = tail
-            .find(';')
-            .filter(|&semi| semi <= 8)
-            .and_then(|semi| decode_entity(&tail[..semi]).map(|ch| (ch, semi)));
-        if let Some((ch, semi)) = decoded {
-            out.push(ch);
-            rest = &tail[semi + 1..];
-        } else {
-            out.push('&');
-            rest = tail;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// The character named by an entity body (the text between `&` and `;`).
-fn decode_entity(body: &str) -> Option<char> {
-    match body {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        "nbsp" => Some(' '),
-        _ => {
-            let digits = body.strip_prefix('#')?;
-            let code = match digits.strip_prefix(['x', 'X']) {
-                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-                None => digits.parse().ok()?,
-            };
-            char::from_u32(code)
-        }
-    }
+    scraper::Html::parse_fragment(html)
+        .root_element()
+        .text()
+        .flat_map(str::chars)
+        .map(|c| match c {
+            '\u{a0}' => ' ',
+            '\t' | '\n' => c,
+            _ if c.is_control() => '\u{fffd}',
+            _ => c,
+        })
+        .collect()
 }
 
 /// Truncate a string to at most `max_chars` characters, cutting at a word
@@ -234,9 +205,7 @@ fn has_unresolved_placeholder(s: &str) -> bool {
     false
 }
 
-/// Remove leading and trailing blank lines, and collapse runs of blank lines
-/// to one (a template line dropped for a missing field leaves its blank
-/// separators behind).
+/// Remove leading and trailing blank lines from a rendered line list.
 fn trim_blank_edges(lines: &[String]) -> String {
     let start = lines.iter().position(|l| !l.trim().is_empty()).unwrap_or(0);
     let end = lines
@@ -248,14 +217,7 @@ fn trim_blank_edges(lines: &[String]) -> String {
         return String::new();
     }
 
-    let mut kept: Vec<&str> = Vec::with_capacity(end - start);
-    for line in &lines[start..end] {
-        let blank = line.trim().is_empty();
-        if !(blank && kept.last().is_some_and(|prev| prev.trim().is_empty())) {
-            kept.push(line);
-        }
-    }
-    kept.join("\n")
+    lines[start..end].join("\n")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -286,10 +248,35 @@ mod tests {
     }
 
     #[test]
+    fn strip_html_replaces_decoded_control_characters() {
+        // HTML5 maps &#x9b; to U+203A (printable); a raw U+009B (CSI) is a control.
+        assert_eq!(
+            strip_html("a&#27;[31mb&#0;c&#x9b;d\u{9b}e\tf\u{1b}g\nh"),
+            "a\u{fffd}[31mb\u{fffd}c\u{203a}d\u{fffd}e\tf\u{fffd}g\nh"
+        );
+    }
+
+    #[test]
+    fn strip_html_survives_hostile_ampersands() {
+        let hostile = "&".repeat(200_000);
+        assert_eq!(strip_html(&hostile).len(), hostile.len());
+    }
+
+    #[test]
     fn dropped_lines_leave_no_run_of_blank_lines() {
         let f = fields(&[("a", "one")]);
         let out = render("{a}\n\n### {b}\n\n{b}\n\n---\n\nend", &f, "u");
         assert_eq!(out, "one\n\n---\n\nend");
+    }
+
+    #[test]
+    fn intentional_blank_lines_and_code_fences_are_unchanged() {
+        let f = fields(&[("a", "one")]);
+        let template = "{a}\n\n\n```\nx\n\n\ny\n```\n\n\nend";
+        assert_eq!(
+            render(template, &f, "u"),
+            "one\n\n\n```\nx\n\n\ny\n```\n\n\nend"
+        );
     }
 
     #[test]
