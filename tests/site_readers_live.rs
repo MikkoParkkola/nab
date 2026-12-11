@@ -256,6 +256,9 @@ fn judge(check: &Check, (routed, log): (Routed, String)) -> Option<String> {
     if body.starts_with('{') && body.contains("\"error\"") {
         return Some(format!("the body is an error document:\n\n{shown}"));
     }
+    if body.contains("<picture") || body.contains("<source") {
+        return Some(format!("raw HTML left in the markdown:\n\n{shown}"));
+    }
     if check.needs_title && title.is_empty() {
         return Some("no title was extracted".to_string());
     }
