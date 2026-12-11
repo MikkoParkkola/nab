@@ -26,7 +26,10 @@ pub fn net_tests_enabled_for(value: Option<&OsStr>) -> bool {
 /// A `nab` command that owns its private profile directory.
 ///
 /// The directory lives as long as the command, so one test cannot see another
-/// test's state and neither sees the machine's real `~/.nab`. It derefs to
+/// test's state and, off Windows, neither sees the machine's real `~/.nab`.
+/// On Windows `dirs::home_dir` asks the known-folder API and ignores
+/// `USERPROFILE`, so there the command still uses the real profile; nab has no
+/// setting that moves `~/.nab`, and none is added just for tests. It derefs to
 /// [`Command`], so callers chain on it as before.
 pub struct Nab {
     command: Command,
@@ -62,7 +65,14 @@ pub fn nab_in(profile: &TempDir) -> Command {
 }
 
 fn nab_with_profile(profile: &Path) -> Command {
-    let mut command = Command::cargo_bin("nab").expect("binary 'nab' should be built");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nab"));
+    use_profile(&mut command, profile);
+    Command::from_std(command)
+}
+
+/// Point `command`, and any `nab` it starts, at `profile` instead of the
+/// real home directory. For tests that start `nab` through a shell.
+pub fn use_profile(command: &mut std::process::Command, profile: &Path) {
     // Inherited NAB_* values would change what the child does; a test that
     // needs one sets it after this call.
     for (key, _) in std::env::vars_os() {
@@ -76,5 +86,4 @@ fn nab_with_profile(profile: &Path) -> Command {
         .env("XDG_CONFIG_HOME", profile.join(".config"))
         .env("XDG_DATA_HOME", profile.join(".local/share"))
         .env("XDG_CACHE_HOME", profile.join(".cache"));
-    command
 }

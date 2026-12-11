@@ -50,12 +50,13 @@ fn stream_help_shows_all_options() {
 #[cfg(unix)]
 #[test]
 fn stream_info_piped_to_closed_stdout_exits_cleanly() {
-    let nab_bin = assert_cmd::cargo::cargo_bin("nab");
+    let profile = tempfile::tempdir().expect("profile dir");
     let mut shell = std::process::Command::new("bash");
+    common::use_profile(&mut shell, profile.path());
     shell
         .arg("-lc")
         .arg("set -o pipefail; \"$NAB_BIN\" stream generic https://example.com/stream.m3u8 --info | true")
-        .env("NAB_BIN", nab_bin);
+        .env("NAB_BIN", env!("CARGO_BIN_EXE_nab"));
 
     Command::from_std(shell)
         .assert()
