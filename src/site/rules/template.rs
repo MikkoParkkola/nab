@@ -50,128 +50,66 @@ pub fn render<S: BuildHasher>(
     trim_blank_edges(&lines)
 }
 
-/// Render a single template line, returning `None` if any placeholder remains
-/// unresolved after substitution.
+/// Render a single template line, returning `None` if any placeholder cannot
+/// be resolved.
+///
+/// One pass over the template: each placeholder is resolved and its value
+/// appended to the output, which is never scanned again, so a value (page
+/// text) that contains `{...}` stays literal.
 fn render_line<S: BuildHasher>(
     line: &str,
     fields: &HashMap<String, String, S>,
     original_url: &str,
 ) -> Option<String> {
-    // Collect template placeholders BEFORE substitution so we can check
-    // only those — not curly braces that appear inside substituted content
-    // (e.g., code examples containing `{variable}`).
-    let template_placeholders = collect_placeholders(line);
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
 
-    let mut result = line.to_string();
-
-    // Substitute filtered placeholders first (more specific before generic).
-    result = substitute_filtered_placeholders(&result, fields);
-
-    // Substitute {original_url}.
-    result = result.replace("{original_url}", original_url);
-
-    // Substitute {field} for each known field.
-    for (name, value) in fields {
-        result = result.replace(&format!("{{{name}}}"), value);
-    }
-
-    // If any ORIGINAL template placeholder remains unresolved, omit this line.
-    // We check against the original placeholders, not arbitrary `{...}` in content.
-    let has_unresolved = template_placeholders.iter().any(|p| result.contains(p));
-
-    if has_unresolved { None } else { Some(result) }
-}
-
-/// Extract all `{...}` placeholder strings from a template line.
-/// Returns them as-is (e.g., `"{field}"`, `"{field|number}"`).
-fn collect_placeholders(line: &str) -> Vec<String> {
-    let mut placeholders = Vec::new();
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'{'
-            && let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b'}')
-            && rel > 0
-        {
-            let placeholder = &line[i..=i + 1 + rel];
-            placeholders.push(placeholder.to_string());
-            i += 2 + rel;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        // `{` with no closing brace, or the empty `{}`, is literal text.
+        let Some(close) = after.find('}').filter(|&c| c > 0) else {
+            out.push('{');
+            rest = after;
             continue;
-        }
-        i += 1;
-    }
-    placeholders
-}
-
-/// Replace `{field|number}` and `{field|strip_html}` placeholders.
-fn substitute_filtered_placeholders<S: BuildHasher>(
-    line: &str,
-    fields: &HashMap<String, String, S>,
-) -> String {
-    let mut result = line.to_string();
-    let mut search_from = 0;
-
-    while let Some(rel_open) = result[search_from..].find('{') {
-        let open = rel_open + search_from;
-
-        let Some(close) = result[open..].find('}') else {
-            break;
         };
-        let close = close + open;
-
-        let placeholder_inner = &result[open + 1..close];
-
-        if let Some(field_name) = placeholder_inner.strip_suffix("|number")
-            && let Some(value) = fields.get(field_name)
-        {
-            let formatted = format_number(value);
-            let placeholder = format!("{{{placeholder_inner}}}");
-            result = result.replacen(&placeholder, &formatted, 1);
-            continue;
-        }
-
-        if let Some(field_name) = placeholder_inner.strip_suffix("|strip_html")
-            && let Some(value) = fields.get(field_name)
-        {
-            let stripped = strip_html(value);
-            let placeholder = format!("{{{placeholder_inner}}}");
-            result = result.replacen(&placeholder, &stripped, 1);
-            continue;
-        }
-
-        // {field|truncate:N} — truncate to N characters at a word boundary.
-        if let Some((rest, len_str)) = placeholder_inner
-            .rsplit_once("|truncate:")
-            .and_then(|(r, l)| l.parse::<usize>().ok().map(|n| (r, n)))
-            && let Some(value) = fields.get(rest)
-        {
-            let truncated = truncate_at_word(value, len_str);
-            let placeholder = format!("{{{placeholder_inner}}}");
-            result = result.replacen(&placeholder, &truncated, 1);
-            continue;
-        }
-
-        // {field|uppercase} / {field|lowercase} — case conversion.
-        if let Some(field_name) = placeholder_inner.strip_suffix("|uppercase")
-            && let Some(value) = fields.get(field_name)
-        {
-            let placeholder = format!("{{{placeholder_inner}}}");
-            result = result.replacen(&placeholder, &value.to_uppercase(), 1);
-            continue;
-        }
-
-        if let Some(field_name) = placeholder_inner.strip_suffix("|lowercase")
-            && let Some(value) = fields.get(field_name)
-        {
-            let placeholder = format!("{{{placeholder_inner}}}");
-            result = result.replacen(&placeholder, &value.to_lowercase(), 1);
-            continue;
-        }
-
-        search_from = close + 1;
+        out.push_str(&resolve_placeholder(&after[..close], fields, original_url)?);
+        rest = &after[close + 1..];
     }
+    out.push_str(rest);
 
-    result
+    Some(out)
+}
+
+/// The text a placeholder (`field`, `field|filter`, `original_url`) stands
+/// for, or `None` when its field is missing or the filter is unknown.
+fn resolve_placeholder<S: BuildHasher>(
+    inner: &str,
+    fields: &HashMap<String, String, S>,
+    original_url: &str,
+) -> Option<String> {
+    if inner == "original_url" {
+        return Some(original_url.to_string());
+    }
+    if let Some(value) = fields.get(inner) {
+        return Some(value.clone());
+    }
+    // {field|truncate:N} — truncate to N characters at a word boundary.
+    if let Some((name, len)) = inner
+        .rsplit_once("|truncate:")
+        .and_then(|(r, l)| l.parse::<usize>().ok().map(|n| (r, n)))
+    {
+        return fields.get(name).map(|v| truncate_at_word(v, len));
+    }
+    let (name, filter) = inner.rsplit_once('|')?;
+    let value = fields.get(name)?;
+    match filter {
+        "number" => Some(format_number(value)),
+        "strip_html" => Some(strip_html(value)),
+        "uppercase" => Some(value.to_uppercase()),
+        "lowercase" => Some(value.to_lowercase()),
+        _ => None,
+    }
 }
 
 /// Strip HTML tags and decode common entities.
