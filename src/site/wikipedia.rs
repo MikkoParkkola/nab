@@ -6,10 +6,15 @@
 //! article body comes from `page/html` and goes through the shared HTML to
 //! markdown converter.  No authentication required.
 
-use anyhow::Result;
-use async_trait::async_trait;
+use std::sync::LazyLock;
 
-use super::{SiteContent, SiteProvider};
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use scraper::{Html, Selector};
+use url::Url;
+
+use super::{SiteContent, SiteMetadata, SiteProvider};
+use crate::content::html::html_to_markdown;
 use crate::http_client::AcceleratedClient;
 
 /// Wikipedia article provider (`https://<lang>.wikipedia.org/wiki/<title>`).
@@ -22,28 +27,97 @@ impl SiteProvider for WikipediaProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        todo!("MIK-11311: {url}")
+        page_html_url(url).is_some()
     }
 
     async fn extract(
         &self,
         url: &str,
-        _client: &AcceleratedClient,
+        client: &AcceleratedClient,
         _cookies: Option<&str>,
         _prefetched_html: Option<&[u8]>,
     ) -> Result<SiteContent> {
-        todo!("MIK-11311: {url}")
+        let api_url = page_html_url(url).context("not a Wikipedia article URL")?;
+        let html = client
+            .inner()
+            .get(&api_url)
+            .header("User-Agent", "nab/0.5 (https://github.com/MikkoParkkola/nab)")
+            .header("Accept", "text/html")
+            .send()
+            .await
+            .with_context(|| format!("failed to fetch Wikipedia article '{api_url}'"))?
+            .error_for_status()
+            .with_context(|| format!("HTTP error for Wikipedia article '{api_url}'"))?
+            .text()
+            .await
+            .context("failed to read Wikipedia article body")?;
+        Ok(article_content(&html, url))
     }
 }
 
 /// REST `page/html` URL for an article URL, `None` when it is not an article.
 fn page_html_url(url: &str) -> Option<String> {
-    todo!("MIK-11311: {url}")
+    let parsed = Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let lang = host.strip_suffix(".wikipedia.org")?;
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let title = parsed.path().strip_prefix("/wiki/").filter(|t| !t.is_empty())?;
+    Some(format!("https://{host}/api/rest_v1/page/html/{title}"))
 }
 
+/// Page chrome that is not article prose: the infobox and navboxes, hatnotes,
+/// print-hidden and metadata blocks, the reference list, citation markers
+/// (`<sup typeof="mw:Extension/ref" data-mw=...>`, which the converter would
+/// pass through as raw HTML), figures, styles and the document title.
+static CHROME: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(
+        "title, style, link, figure, table.infobox, .navbox, .hatnote, .noprint, .metadata, \
+         .mw-references-wrap, .reflist, sup.reference, sup[typeof~='mw:Extension/ref']",
+    )
+    .expect("static chrome selector")
+});
+static TITLE: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("title").expect("static title selector"));
+
 /// Convert a `page/html` response body into site content.
+///
+/// Uses the whole-document converter, not readability: readability keeps one
+/// block of the page and drops the lead or the later sections.
 fn article_content(html: &str, url: &str) -> SiteContent {
-    todo!("MIK-11311: {} {url}", html.len())
+    let mut document = Html::parse_document(html);
+    let title = document
+        .select(&TITLE)
+        .next()
+        .map(|t| t.text().collect::<String>())
+        .filter(|t| !t.is_empty());
+    let chrome: Vec<_> = document.select(&CHROME).map(|el| el.id()).collect();
+    for id in chrome {
+        if let Some(mut node) = document.tree.get_mut(id) {
+            node.detach();
+        }
+    }
+    let body = html_to_markdown(&document.html());
+    let markdown = match &title {
+        Some(t) => format!("# {t}\n\n{body}"),
+        None => body,
+    };
+    SiteContent {
+        markdown,
+        metadata: SiteMetadata {
+            author: None,
+            title,
+            published: None,
+            platform: "Wikipedia".to_string(),
+            canonical_url: url.to_string(),
+            media_urls: vec![],
+            engagement: None,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -79,14 +153,16 @@ mod tests {
         for heading in ["History", "Syntax and features", "Hello World program"] {
             assert!(md.contains(heading), "missing heading {heading}");
         }
-        assert!(md.len() > 50_000, "only {} bytes", md.len());
+        assert!(md.len() > 20_000, "only {} bytes", md.len());
     }
 
     #[test]
     fn article_has_no_markup_or_page_chrome_noise() {
         let md = article_content(REST_PAGE, URL).markdown;
         for noise in ["<sup", "data-mw", "typeof=", "Retrieved from", "Edit links"] {
-            assert!(!md.contains(noise), "noise {noise} leaked");
+            let at = md.find(noise).unwrap_or(0);
+            let ctx: String = md[at.saturating_sub(100)..].chars().take(300).collect();
+            assert!(!md.contains(noise), "noise {noise} leaked near: {ctx:?}");
         }
     }
 

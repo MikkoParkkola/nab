@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab fetch` of a Wikipedia article returns the full article text with its
+  section headings, not just the lead paragraph (MIK-11311).
+
 - A command no longer dies when its diagnostics cannot be written. With
   stderr as a broken pipe or a full disk, `nab fetch`, `nab fingerprint` and
   the MCP server used to panic (exit 101) and lose their output; they now

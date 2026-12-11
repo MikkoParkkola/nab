@@ -48,7 +48,6 @@ pub fn embedded_rules() -> Vec<(&'static str, &'static str)> {
     vec![
         ("twitter", include_str!("defaults/twitter.toml")),
         ("youtube", include_str!("defaults/youtube.toml")),
-        ("wikipedia", include_str!("defaults/wikipedia.toml")),
         ("mastodon", include_str!("defaults/mastodon.toml")),
         ("reddit", include_str!("defaults/reddit.toml")),
         ("stackoverflow", include_str!("defaults/stackoverflow.toml")),
@@ -291,13 +290,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_rules_returns_nine_entries() {
+    fn embedded_rules_returns_eight_entries() {
         let rules = embedded_rules();
-        assert_eq!(rules.len(), 9);
+        assert_eq!(rules.len(), 8);
         let names: Vec<&str> = rules.iter().map(|(n, _)| *n).collect();
         assert!(names.contains(&"twitter"));
         assert!(names.contains(&"youtube"));
-        assert!(names.contains(&"wikipedia"));
         assert!(names.contains(&"mastodon"));
         assert!(names.contains(&"reddit"));
         assert!(names.contains(&"stackoverflow"));
@@ -348,7 +346,6 @@ mod tests {
             "https://www.youtube.com/watch?v=abc",
             "https://music.youtube.com/watch?v=abc",
             "https://youtu.be/abc",
-            "https://en.wikipedia.org/wiki/Rust",
             "https://mastodon.social/@user/123456789",
             "https://www.instagram.com/p/ABC123/",
             "https://m.instagram.com/p/ABC123/",
@@ -471,7 +468,7 @@ mod tests {
         let providers = load_site_rules();
         // At minimum we get the 8 embedded defaults (user may have overrides, but
         // the test env should not have them).
-        assert!(providers.len() >= 9);
+        assert!(providers.len() >= 8);
     }
 
     #[test]
@@ -480,19 +477,12 @@ mod tests {
 
         let twitter = providers.iter().find(|p| p.name() == "twitter");
         let youtube = providers.iter().find(|p| p.name() == "youtube");
-        let wikipedia = providers.iter().find(|p| p.name() == "wikipedia");
 
         assert!(twitter.is_some(), "twitter provider should be loaded");
         assert!(youtube.is_some(), "youtube provider should be loaded");
-        assert!(wikipedia.is_some(), "wikipedia provider should be loaded");
 
         assert!(twitter.unwrap().matches("https://x.com/user/status/123"));
         assert!(youtube.unwrap().matches("https://youtube.com/watch?v=abc"));
-        assert!(
-            wikipedia
-                .unwrap()
-                .matches("https://en.wikipedia.org/wiki/Rust")
-        );
 
         let mastodon = providers.iter().find(|p| p.name() == "mastodon");
         assert!(mastodon.is_some(), "mastodon provider should be loaded");
@@ -549,7 +539,6 @@ mod tests {
         let names = rule_overridden_names();
         assert!(names.contains("twitter"));
         assert!(names.contains("youtube"));
-        assert!(names.contains("wikipedia"));
         assert!(names.contains("mastodon"));
         assert!(names.contains("reddit"));
         assert!(names.contains("stackoverflow"));
@@ -566,9 +555,8 @@ mod tests {
 
         let defaults = load_embedded_defaults(&overridden);
         assert!(!defaults.iter().any(|p| p.name() == "twitter"));
-        // Other eight still present.
+        // Other seven still present.
         assert!(defaults.iter().any(|p| p.name() == "youtube"));
-        assert!(defaults.iter().any(|p| p.name() == "wikipedia"));
         assert!(defaults.iter().any(|p| p.name() == "mastodon"));
         assert!(defaults.iter().any(|p| p.name() == "reddit"));
         assert!(defaults.iter().any(|p| p.name() == "stackoverflow"));

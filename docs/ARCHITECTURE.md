@@ -228,10 +228,9 @@ site/
     ├── provider_tests.rs# Provider integration tests
     ├── template.rs      # Mustache-style template engine for output formatting
     ├── json_path.rs     # Minimal JSON path extraction
-    └── defaults/        # 9 embedded rule configs
+    └── defaults/        # 8 embedded rule configs
         ├── twitter.toml
         ├── youtube.toml
-        ├── wikipedia.toml
         ├── mastodon.toml
         ├── reddit.toml
         ├── stackoverflow.toml
