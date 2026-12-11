@@ -466,13 +466,19 @@ mod tests {
     #[test]
     fn self_referencing_value_terminates_and_stays_literal() {
         let f = fields(&[("text", "{text|strip_html}")]);
-        assert_eq!(render_within_2s("{text|strip_html}", f), "{text|strip_html}");
+        assert_eq!(
+            render_within_2s("{text|strip_html}", f),
+            "{text|strip_html}"
+        );
     }
 
     #[test]
     fn filter_placeholder_inside_a_value_is_not_expanded() {
         let f = fields(&[("text", "{secret|strip_html}"), ("secret", "S")]);
-        assert_eq!(render_within_2s("{text|strip_html}", f), "{secret|strip_html}");
+        assert_eq!(
+            render_within_2s("{text|strip_html}", f),
+            "{secret|strip_html}"
+        );
     }
 
     #[test]
