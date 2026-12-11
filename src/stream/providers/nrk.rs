@@ -10,6 +10,8 @@ use crate::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo, StreamProvide
 
 const NRK_PSAPI_BASE: &str = "https://psapi.nrk.no";
 const NRK_PLAYBACK_BASE: &str = "https://psapi.nrk.no/playback";
+/// Seasons fetched for one series before the rest are left out.
+const MAX_SEASONS: usize = 20;
 
 pub struct NrkProvider {
     client: Client,
@@ -120,7 +122,13 @@ impl NrkProvider {
     }
 
     async fn fetch_series_text(&self, series_id: &str) -> Result<String> {
-        let url = format!("{NRK_PSAPI_BASE}/tv/catalog/series/{series_id}");
+        self.fetch_psapi_text(&format!("/tv/catalog/series/{series_id}"))
+            .await
+    }
+
+    /// GET a `psapi` catalogue path and return the body.
+    async fn fetch_psapi_text(&self, path: &str) -> Result<String> {
+        let url = format!("{NRK_PSAPI_BASE}{path}");
 
         let resp = self
             .client
@@ -128,19 +136,13 @@ impl NrkProvider {
             .header("Accept", "application/json")
             .send()
             .await
-            .with_context(|| format!("NRK series API request failed for {series_id}"))?;
+            .with_context(|| format!("NRK API request failed for {path}"))?;
 
         if !resp.status().is_success() {
-            return Err(anyhow!(
-                "NRK Series API error: {} for series {}",
-                resp.status(),
-                series_id
-            ));
+            return Err(anyhow!("NRK API error: {} for {}", resp.status(), path));
         }
 
-        resp.text()
-            .await
-            .context("Failed to read NRK series API response")
+        resp.text().await.context("Failed to read NRK API response")
     }
 }
 
@@ -222,7 +224,28 @@ impl StreamProvider for NrkProvider {
 
     async fn list_series(&self, series_id: &str) -> Result<SeriesInfo> {
         let id = Self::extract_series_id(series_id);
-        series_from_json(&id, &self.fetch_series_text(&id).await?)
+        let text = self.fetch_series_text(&id).await?;
+        let mut series = series_from_json(&id, &text)?;
+        if series.episodes.is_empty() {
+            // A season-shaped series: one request per season.
+            // ponytail: capped at MAX_SEASONS requests, so a series with more
+            // seasons lists only the first ones.
+            let now = time::OffsetDateTime::now_utc();
+            for link in season_links(&text).into_iter().take(MAX_SEASONS) {
+                if !link.starts_with("/tv/catalog/") {
+                    continue;
+                }
+                let body = self.fetch_psapi_text(&link).await?;
+                series
+                    .episodes
+                    .extend(episodes_from_season_json(&body, now)?);
+            }
+            // Newest season and episode first.
+            series
+                .episodes
+                .sort_by_key(|e| std::cmp::Reverse((e.season_number, e.episode_number)));
+        }
+        Ok(series)
     }
 }
 
@@ -251,13 +274,69 @@ pub(super) fn parse_iso8601_duration(duration: &str) -> Option<u64> {
 }
 
 /// Relative `psapi` links of a series' seasons, in the order listed.
-fn season_links(_series_json: &str) -> Vec<String> {
-    vec![]
+fn season_links(series_json: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(series_json)
+        .ok()
+        .and_then(|v| v.pointer("/_embedded/seasons")?.as_array().cloned())
+        .into_iter()
+        .flatten()
+        .filter_map(|season| Some(season.pointer("/_links/self/href")?.as_str()?.to_string()))
+        .collect()
+}
+
+/// One episode object; `None` when it has no playable id or title, or its
+/// rights ended before `now`. A missing or null end date means no expiry.
+fn episode_from_json(
+    item: &serde_json::Value,
+    season_number: Option<u32>,
+    now: time::OffsetDateTime,
+) -> Option<EpisodeInfo> {
+    let text = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(str::to_string);
+    let ended = text(item.pointer("/usageRights/to/date"))
+        .and_then(|date| {
+            time::OffsetDateTime::parse(&date, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .is_some_and(|end| end < now);
+    if ended {
+        return None;
+    }
+    Some(EpisodeInfo {
+        // The `prfId` is what the playback API takes (`id` is a catalogue
+        // hash it cannot resolve), so a row without one is left out.
+        id: text(item.get("prfId"))?,
+        title: text(item.pointer("/titles/title"))?,
+        episode_number: item
+            .get("sequenceNumber")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok()),
+        season_number,
+        duration_seconds: item
+            .get("durationInSeconds")
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| {
+                item.get("duration")
+                    .and_then(|d| d.as_str())
+                    .and_then(parse_iso8601_duration)
+            }),
+        publish_date: text(item.get("releaseDateOnDemand")),
+    })
 }
 
 /// Watchable episodes of one season response, tagged with its season number.
-fn episodes_from_season_json(_json: &str, _now: time::OffsetDateTime) -> Result<Vec<EpisodeInfo>> {
-    Err(anyhow!("not implemented"))
+fn episodes_from_season_json(json: &str, now: time::OffsetDateTime) -> Result<Vec<EpisodeInfo>> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).context("Failed to parse NRK season API response")?;
+    let season = value
+        .get("sequenceNumber")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    Ok(value
+        .pointer("/_embedded/episodes")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| episode_from_json(item, season, now))
+        .collect())
 }
 
 /// Series title and latest episodes from a `psapi` series response.
@@ -277,30 +356,13 @@ fn series_from_json(series_id: &str, json: &str) -> Result<SeriesInfo> {
         .or_else(|| text(value.pointer("/titles/title")))
         .unwrap_or_else(|| series_id.to_string());
 
+    let now = time::OffsetDateTime::now_utc();
     let episodes = value
         .pointer("/_embedded/instalments/_embedded/instalments")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|item| {
-            Some(EpisodeInfo {
-                // The `prfId` is what the playback API takes (`id` is a catalogue
-                // hash it cannot resolve), so a row without one is left out.
-                id: text(item.get("prfId"))?,
-                title: text(item.pointer("/titles/title"))?,
-                episode_number: None,
-                season_number: None,
-                duration_seconds: item
-                    .get("durationInSeconds")
-                    .and_then(serde_json::Value::as_u64)
-                    .or_else(|| {
-                        item.get("duration")
-                            .and_then(|d| d.as_str())
-                            .and_then(parse_iso8601_duration)
-                    }),
-                publish_date: text(item.get("releaseDateOnDemand")),
-            })
-        })
+        .filter_map(|item| episode_from_json(item, None, now))
         .collect();
 
     Ok(SeriesInfo {
