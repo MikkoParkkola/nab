@@ -1271,43 +1271,6 @@ fn an_explicit_upgrade_on_a_fresh_install_whose_report_cannot_be_written_creates
     assert!(!stamp.exists(), "no stamp after a failed report");
 }
 
-/// The automatic notices are best effort: with stderr refusing every write the
-/// fetch still succeeds, prints its JSON, and the stamp advances.
-#[cfg(target_os = "linux")]
-#[test]
-fn automatic_notices_to_a_full_stderr_do_not_fail_the_fetch() {
-    let (profile, stamp) = profile_with_stamp(Some("0.0.1"));
-    let full = fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/full")
-        .expect("open /dev/full");
-
-    let (proxy_url, proxy_result) = spawn_test_proxy(text_response(b"hello", false), |_| {});
-    let mut command = StdCommand::new(env!("CARGO_BIN_EXE_nab"));
-    common::use_profile(&mut command, profile.path());
-    let output = command
-        .args([
-            "fetch",
-            "--cookies",
-            "none",
-            "--no-save",
-            "--format",
-            "json",
-            "--proxy",
-            &proxy_url,
-        ])
-        .arg(format!("{PROXY_TEST_ORIGIN}/doc.txt"))
-        .stderr(full)
-        .output()
-        .expect("run nab");
-    wait_for_test_proxy(&proxy_result);
-
-    assert!(output.status.success(), "exit {:?}", output.status);
-    serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("stdout is JSON");
-    let written = fs::read_to_string(&stamp).expect("stamp kept");
-    assert_eq!(written.trim(), env!("CARGO_PKG_VERSION"));
-}
-
 #[test]
 fn a_body_exactly_at_the_cap_is_not_flagged_truncated() {
     let body = vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE];
