@@ -5,33 +5,239 @@
 //! browser and the password goes from the page straight to nab.
 
 use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::sync::oneshot;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use subtle::ConstantTimeEq;
+use tokio::sync::{oneshot, watch};
+use zeroize::Zeroizing;
+
+/// The largest form body the page accepts.
+const BODY_LIMIT: usize = 4 * 1024;
+/// How long a finished page may take to flush its last reply.
+const DRAIN: Duration = Duration::from_secs(2);
 
 /// A running password page. Dropping it shuts the listener down.
-#[allow(dead_code, reason = "red stage: wired into the login in the fix")]
 pub(crate) struct PasswordPage {
     url: String,
+    stop: Arc<watch::Sender<bool>>,
 }
 
-#[allow(dead_code, reason = "red stage: wired into the login in the fix")]
+impl Drop for PasswordPage {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+    }
+}
+
+struct Page {
+    token: String,
+    host: String,
+    origin: String,
+    form: String,
+    slot: Mutex<Option<oneshot::Sender<Zeroizing<String>>>>,
+    stop: Arc<watch::Sender<bool>>,
+}
+
 impl PasswordPage {
     /// Bind a loopback listener and serve the form for `site` and `username`.
     /// The returned receiver yields the password the first valid POST carries.
     pub(crate) async fn start(
-        _site: &str,
-        _username: &str,
-    ) -> io::Result<(Self, oneshot::Receiver<String>)> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "password page not implemented",
-        ))
+        site: &str,
+        username: &str,
+    ) -> io::Result<(Self, oneshot::Receiver<Zeroizing<String>>)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let token: String = rand::random::<[u8; 32]>()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let (tx, rx) = oneshot::channel();
+        let (stop, mut stopped) = watch::channel(false);
+        let stop = Arc::new(stop);
+        let page = Arc::new(Page {
+            host: format!("127.0.0.1:{port}"),
+            origin: format!("http://127.0.0.1:{port}"),
+            form: form_html(site, username),
+            slot: Mutex::new(Some(tx)),
+            stop: Arc::clone(&stop),
+            token: token.clone(),
+        });
+        let app = Router::new()
+            .route("/login/{token}", get(show).post(submit))
+            .fallback(|| async { reply(StatusCode::NOT_FOUND, String::new()) })
+            .layer(DefaultBodyLimit::max(BODY_LIMIT))
+            .with_state(page);
+
+        let mut done = stopped.clone();
+        tokio::spawn(async move {
+            let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+                let _ = stopped.wait_for(|v| *v).await;
+            });
+            // A drain bound: a stuck connection must not keep the port bound.
+            tokio::select! {
+                _ = serve => {}
+                _ = async {
+                    let _ = done.wait_for(|v| *v).await;
+                    tokio::time::sleep(DRAIN).await;
+                } => {}
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/login/{token}");
+        Ok((Self { url, stop }, rx))
     }
 
     /// The URL the user opens, token included.
     pub(crate) fn url(&self) -> &str {
         &self.url
     }
+}
+
+/// HTML-escape a value for element text and attribute context.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn form_html(site: &str, username: &str) -> String {
+    let (site, username) = (escape(site), escape(username));
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <title>nab: sign in to {site}</title>\
+         <style>body{{font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto}}</style>\
+         </head><body><h1>Sign in to {site}</h1>\
+         <p>Account: <strong>{username}</strong></p>\
+         <form method=\"post\"><label>Password \
+         <input type=\"password\" name=\"password\" required autofocus \
+         autocomplete=\"current-password\"></label> <button type=\"submit\">Sign in</button>\
+         </form></body></html>"
+    )
+}
+
+const DONE_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+    <title>nab: done</title></head><body><p>Login details received. \
+    You can close this tab.</p></body></html>";
+
+/// Every reply carries the same hardening headers.
+fn reply(status: StatusCode, body: String) -> Response {
+    let mut res = (status, body).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
+             frame-ancestors 'none'",
+        ),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    res
+}
+
+fn same_host(page: &Page, headers: &HeaderMap) -> bool {
+    headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| h == page.host)
+}
+
+fn right_token(page: &Page, token: &str) -> bool {
+    page.token.as_bytes().ct_eq(token.as_bytes()).into()
+}
+
+async fn show(
+    State(page): State<Arc<Page>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !same_host(&page, &headers) {
+        return reply(StatusCode::FORBIDDEN, String::new());
+    }
+    if !right_token(&page, &token) {
+        return reply(StatusCode::NOT_FOUND, String::new());
+    }
+    reply(StatusCode::OK, page.form.clone())
+}
+
+async fn submit(
+    State(page): State<Arc<Page>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !same_host(&page, &headers) {
+        return reply(StatusCode::FORBIDDEN, String::new());
+    }
+    if !right_token(&page, &token) {
+        return reply(StatusCode::NOT_FOUND, String::new());
+    }
+    let header_is = |name: &str, ok: &dyn Fn(&str) -> bool| {
+        headers.get(name).is_none_or(|v| v.to_str().is_ok_and(ok))
+    };
+    if !header_is("origin", &|v| v == page.origin)
+        || !header_is("sec-fetch-site", &|v| v == "same-origin")
+    {
+        return reply(StatusCode::FORBIDDEN, String::new());
+    }
+    let is_form = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| {
+            m.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+    if !is_form {
+        return reply(StatusCode::UNSUPPORTED_MEDIA_TYPE, String::new());
+    }
+    let password = url::form_urlencoded::parse(&body)
+        .find(|(name, _)| name == "password")
+        .map(|(_, value)| Zeroizing::new(value.into_owned()))
+        .unwrap_or_default();
+    if password.is_empty() {
+        let retry = form_html_retry(&page);
+        return reply(StatusCode::OK, retry);
+    }
+    let sender = page.slot.lock().expect("password slot").take();
+    match sender {
+        Some(tx) if tx.send(password).is_ok() => {
+            page.stop.send_replace(true);
+            reply(StatusCode::OK, DONE_HTML.to_owned())
+        }
+        _ => reply(StatusCode::GONE, String::new()),
+    }
+}
+
+/// The form again, with a note, after an empty submission.
+fn form_html_retry(page: &Page) -> String {
+    page.form
+        .replacen("<form", "<p>Enter your password to continue.</p><form", 1)
 }
 
 #[cfg(test)]
@@ -47,7 +253,7 @@ mod tests {
             .expect("test client")
     }
 
-    async fn page() -> (PasswordPage, oneshot::Receiver<String>) {
+    async fn page() -> (PasswordPage, oneshot::Receiver<Zeroizing<String>>) {
         PasswordPage::start("https://example.com/login", "ann@example.com")
             .await
             .expect("the page starts")
@@ -155,7 +361,7 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing was submitted");
         // None of that consumed the slot.
         assert_eq!(post(page.url(), "password=right").await.status(), 200);
-        assert_eq!(rx.await.expect("password"), "right");
+        assert_eq!(rx.await.expect("password").as_str(), "right");
     }
 
     #[tokio::test]
@@ -182,7 +388,7 @@ mod tests {
             .await
             .expect("post");
         assert_eq!(charset.status(), 200, "a charset parameter is fine");
-        assert_eq!(rx.await.expect("password"), "p@ss word");
+        assert_eq!(rx.await.expect("password").as_str(), "p@ss word");
     }
 
     #[tokio::test]
@@ -198,7 +404,7 @@ mod tests {
                 .contains("type=\"password\"")
         );
         assert_eq!(post(page.url(), "password=hunter2").await.status(), 200);
-        assert_eq!(rx.await.expect("password"), "hunter2");
+        assert_eq!(rx.await.expect("password").as_str(), "hunter2");
     }
 
     #[tokio::test]
@@ -213,7 +419,7 @@ mod tests {
             );
         }
         assert!(!ok.text().await.expect("body").contains("s3cretvalue"));
-        assert_eq!(rx.await.expect("password"), "s3cretvalue");
+        assert_eq!(rx.await.expect("password").as_str(), "s3cretvalue");
         // Use the same host header the listener expects; the listener may be
         // closed by now, which is also "gone".
         if let Ok(again) = http()
@@ -234,7 +440,16 @@ mod tests {
         let url = page.url().to_owned();
         let posts = (0..8).map(|i| {
             let url = url.clone();
-            tokio::spawn(async move { post(&url, &format!("password=p{i}")).await.status() })
+            tokio::spawn(async move {
+                // A loser may find the listener already closed; that is not a win.
+                let sent = http()
+                    .post(&url)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(format!("password=p{i}"))
+                    .send()
+                    .await;
+                sent.map_or(0, |res| res.status().as_u16())
+            })
         });
         let mut ok = 0;
         for p in posts {

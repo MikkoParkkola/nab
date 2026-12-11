@@ -41,6 +41,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The MCP `login` tool no longer asks for a typed password in a form-mode
+  elicitation, which the MCP specification forbids for secrets and which
+  showed the password to the client. The username is still asked in a form;
+  the password is typed on a one-shot page nab serves on 127.0.0.1, opened
+  through URL-mode elicitation, and goes straight into the login. A client
+  without URL-mode support, or a streamable-http session, gets an error that
+  names 1Password and browser cookies instead.
 - A command no longer dies when its diagnostics cannot be written. With
   stderr as a broken pipe or a full disk, `nab fetch`, `nab fingerprint` and
   the MCP server used to panic (exit 101) and lose their output; they now

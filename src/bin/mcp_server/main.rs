@@ -31,9 +31,9 @@ pub mod sampling;
 pub mod structured;
 #[cfg(test)]
 mod tests;
+pub mod tools;
 #[cfg(test)]
 mod typed_login_tests;
-pub mod tools;
 
 mod ask;
 #[cfg(nab_sdk_patch)]

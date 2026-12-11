@@ -1,7 +1,7 @@
 //! Elicitation helpers for `nab-mcp`.
 //!
 //! Contains all interactive prompts sent to the MCP client:
-//! - Credential form (username + password)
+//! - Username form and loopback password page (the password is never asked in a form)
 //! - Credential choice (when multiple 1Password entries match)
 //! - OAuth/SSO URL elicitation
 //! - Browser cookie-source multi-select
@@ -12,22 +12,29 @@ use std::sync::Arc;
 
 use rust_mcp_sdk::McpServer;
 use rust_mcp_sdk::schema::{
-    ElicitFormSchema, ElicitRequestFormParams, ElicitRequestParams, ElicitRequestUrlParams,
-    ElicitResultAction, ElicitResultContent, ElicitResultContentPrimitive, LegacyTitledEnumSchema,
-    PrimitiveSchemaDefinition, StringSchema, TitledMultiSelectEnumSchema,
+    ElicitCompleteParams, ElicitFormSchema, ElicitRequestFormParams, ElicitRequestParams,
+    ElicitRequestUrlParams, ElicitResultAction, ElicitResultContent, ElicitResultContentPrimitive,
+    LegacyTitledEnumSchema, PrimitiveSchemaDefinition, StringSchema, TitledMultiSelectEnumSchema,
     TitledMultiSelectEnumSchemaItems, TitledMultiSelectEnumSchemaItemsAnyOfItem,
     schema_utils::CallToolError,
 };
+use zeroize::Zeroizing;
 
+use crate::password_page::PasswordPage;
 use nab::CookieSource;
 
 // ─── Elicitation helpers ──────────────────────────────────────────────────────
 
 /// Ask the user to provide a username and password when no stored credential exists.
+///
+/// The username is not secret and is asked in a form. The password never
+/// travels through the MCP client (the spec forbids form-mode elicitation for
+/// secrets): the client opens a one-shot loopback page and the password goes
+/// from that page straight to nab.
 pub(crate) async fn elicit_credentials(
     runtime: Option<&Arc<dyn McpServer>>,
     url: &str,
-) -> Result<(String, String), CallToolError> {
+) -> Result<(String, Zeroizing<String>), CallToolError> {
     elicit_credentials_within(runtime, url, std::time::Duration::from_secs(120)).await
 }
 
@@ -35,10 +42,42 @@ pub(crate) async fn elicit_credentials(
 pub(crate) async fn elicit_credentials_within(
     runtime: Option<&Arc<dyn McpServer>>,
     url: &str,
-    _deadline: std::time::Duration,
-) -> Result<(String, String), CallToolError> {
+    deadline: std::time::Duration,
+) -> Result<(String, Zeroizing<String>), CallToolError> {
     crate::ask::refuse_wait()?;
     let runtime = runtime.ok_or_else(|| CallToolError::from_message("MCP runtime required"))?;
+    // Before anything is asked, know that the password can be collected.
+    require_password_page(runtime)?;
+    let username = elicit_username(runtime, url).await?;
+    let password = collect_password(runtime, url, &username, deadline).await?;
+    Ok((username, password))
+}
+
+const OTHER_ROUTES: &str = "Use a 1Password item, or browser cookies, instead.";
+
+/// A typed password needs a client that can open a URL, in a session where
+/// the client's browser and nab share one machine (stdio).
+fn require_password_page(runtime: &Arc<dyn McpServer>) -> Result<(), CallToolError> {
+    if runtime.session_id().is_some() {
+        return Err(CallToolError::from_message(format!(
+            "Typed passwords can only be requested in a local stdio session. {OTHER_ROUTES}"
+        )));
+    }
+    let url_mode = runtime
+        .client_info()
+        .and_then(|info| info.capabilities.elicitation)
+        .is_some_and(|e| e.url.is_some());
+    if !url_mode {
+        return Err(CallToolError::from_message(format!(
+            "Typed passwords cannot be requested through this client: it does not support \
+             URL-mode elicitation. {OTHER_ROUTES}"
+        )));
+    }
+    Ok(())
+}
+
+/// Ask for the (non-secret) username in a form.
+async fn elicit_username(runtime: &Arc<dyn McpServer>, url: &str) -> Result<String, CallToolError> {
     let mut properties = BTreeMap::new();
     properties.insert(
         "username".into(),
@@ -51,25 +90,12 @@ pub(crate) async fn elicit_credentials_within(
             Some("Username".into()),
         )),
     );
-    properties.insert(
-        "password".into(),
-        PrimitiveSchemaDefinition::StringSchema(StringSchema::new(
-            None,
-            Some("Your password".into()),
-            None,
-            None,
-            None,
-            Some("Password".into()),
-        )),
-    );
-
-    let schema =
-        ElicitFormSchema::new(properties, vec!["username".into(), "password".into()], None);
+    let schema = ElicitFormSchema::new(properties, vec!["username".into()], None);
 
     let result = runtime
         .request_elicitation(ElicitRequestParams::FormParams(
             ElicitRequestFormParams::new(
-                format!("No stored credentials found for {url}. Please enter your login details:"),
+                format!("No stored credentials found for {url}. Please enter your username:"),
                 schema,
                 None,
                 None,
@@ -81,12 +107,69 @@ pub(crate) async fn elicit_credentials_within(
     match result.action {
         ElicitResultAction::Accept => {
             let content = result.content.unwrap_or_default();
-            let username = extract_string_field(&content, "username")?;
-            let password = extract_string_field(&content, "password")?;
-            Ok((username, password))
+            extract_string_field(&content, "username")
         }
         ElicitResultAction::Decline | ElicitResultAction::Cancel => {
             Err(CallToolError::from_message("Login cancelled by user"))
+        }
+    }
+}
+
+/// Serve the one-shot password page and wait, within `deadline`, for the
+/// password. An `accept` from the client only means the page was opened, so
+/// the wait goes on until the password arrives, the user declines or cancels,
+/// the client fails, or the deadline passes. The page closes on every exit,
+/// including this future being dropped.
+async fn collect_password(
+    runtime: &Arc<dyn McpServer>,
+    url: &str,
+    username: &str,
+    deadline: std::time::Duration,
+) -> Result<Zeroizing<String>, CallToolError> {
+    let (page, mut submitted) = PasswordPage::start(url, username).await.map_err(|e| {
+        CallToolError::from_message(format!(
+            "nab could not start its local password page (listener error: {:?}). {OTHER_ROUTES}",
+            e.kind()
+        ))
+    })?;
+    // Independent of the page token, so the completion notice cannot leak it.
+    let id = format!("password-{:016x}", rand::random::<u64>());
+    let ask =
+        runtime.request_elicitation(ElicitRequestParams::UrlParams(ElicitRequestUrlParams::new(
+            id.clone(),
+            format!(
+                "Enter the password for {username} at {url} on the page that opens. \
+                 It goes to nab directly and never through this chat."
+            ),
+            page.url().to_owned(),
+            None,
+            None,
+        )));
+    tokio::pin!(ask);
+    let timeout = tokio::time::sleep(deadline);
+    tokio::pin!(timeout);
+    let mut page_opened = false;
+    loop {
+        tokio::select! {
+            reply = &mut ask, if !page_opened => match reply {
+                Ok(r) if matches!(r.action, ElicitResultAction::Accept) => page_opened = true,
+                Ok(_) => return Err(CallToolError::from_message("Login cancelled by user")),
+                Err(e) => return Err(CallToolError::from_message(e.to_string())),
+            },
+            password = &mut submitted => {
+                let password = password.map_err(|_| {
+                    CallToolError::from_message("The password page closed before a password arrived")
+                })?;
+                let _ = runtime
+                    .notify_elicitation_completed(ElicitCompleteParams { elicitation_id: id })
+                    .await;
+                return Ok(password);
+            }
+            () = &mut timeout => {
+                return Err(CallToolError::from_message(
+                    "Login timed out waiting for the password page",
+                ));
+            }
         }
     }
 }

@@ -211,7 +211,10 @@ enum Secret {
     /// A 1Password login, checked or chosen by the user.
     Saved(SavedLogin),
     /// A username and password the user entered.
-    Entered { username: String, password: String },
+    Entered {
+        username: String,
+        password: zeroize::Zeroizing<String>,
+    },
 }
 
 /// The tool result for a finished login: its outcome (from
