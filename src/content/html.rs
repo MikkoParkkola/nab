@@ -323,6 +323,7 @@ where
 
     // Post-process: strip markdown noise from html2md output
     let markdown = clean_markdown_noise(&markdown);
+    let (markdown, _chrome_dropped) = strip_leading_chrome(&markdown);
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -1150,6 +1151,13 @@ fn clean_markdown_noise(md: &str) -> String {
         .join("\n")
 }
 
+/// Drop the run of navigation chrome before a page's first heading: tag rows,
+/// nav labels and link fragments (MIK-11319). Returns the markdown and how
+/// many lines were dropped. Stub: the real rule follows the RED run.
+fn strip_leading_chrome(md: &str) -> (String, usize) {
+    (md.to_string(), 0)
+}
+
 /// `html2md::parse_html` with the two overrides every caller needs (MIK-9752).
 /// html2md copies an `<img>` carrying `width`, `height` or `align` out as raw
 /// HTML, and prints the text inside `<script>` and `<style>`; neither belongs
@@ -1769,12 +1777,57 @@ mod table_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        HtmlConversionOptions, HtmlPick, HtmlSelection, detect_empty_spa_shell, html_to_markdown,
-        html_to_markdown_with_url, html_to_markdown_with_url_and_fetcher,
-        html_to_markdown_with_url_and_sources, is_thin_content, looks_like_client_spa_shell,
-        merge_spa_candidate, pick_html_result, pick_html_result_for_page,
-        strip_embedded_data_sections, strip_hidden_sections, strip_noise_sections,
+        HtmlConversionOptions, HtmlPick, HtmlSelection, clean_markdown_noise,
+        detect_empty_spa_shell, html_to_markdown, html_to_markdown_with_url,
+        html_to_markdown_with_url_and_fetcher, html_to_markdown_with_url_and_sources,
+        is_thin_content, looks_like_client_spa_shell, merge_spa_candidate, pick_html_result,
+        pick_html_result_for_page, strip_embedded_data_sections, strip_hidden_sections,
+        strip_leading_chrome, strip_noise_sections,
     };
+
+    // Trimmed to the pattern of a Medium article head (MIK-11319): tag rows,
+    // then the title; written by hand, not copied from the page.
+    #[test]
+    fn leading_tag_link_rows_before_the_title_are_dropped() {
+        let md = "[Machine Learning](https://medium.com/tag/ml?source=post_page-----x)\n\
+                  [Programming](https://medium.com/tag/programming?source=post_page-----x)\n\
+                  [Future](https://medium.com/tag/future?source=post_page-----x)\n\
+                  Software 2.0\n==========\nBody paragraph that is long enough to be prose.";
+        let (out, dropped) = strip_leading_chrome(md);
+        assert_eq!(dropped, 3);
+        assert!(out.starts_with("Software 2.0\n"), "{out}");
+        assert!(out.ends_with("Body paragraph that is long enough to be prose."));
+    }
+
+    // Trimmed to the pattern of a Threads profile head: short nav labels and
+    // link fragments before the first heading.
+    #[test]
+    fn leading_nav_labels_and_link_fragments_before_the_heading_are_dropped() {
+        let md = "Profile (@x) • Threads\n](/)\nHome\n](/)\nSearch\n](/search)\nCreate\n\
+                  Notifications\nMore\nLog in\n](/login)\nBack\nzuck\n==========\nBio text.";
+        let (out, dropped) = strip_leading_chrome(md);
+        assert_eq!(dropped, 12);
+        assert!(out.starts_with("zuck\n"), "{out}");
+    }
+
+    #[test]
+    fn leading_prose_or_unlinked_short_lines_are_kept() {
+        let prose = "A long introductory sentence that is plainly prose and not navigation.\n\
+                     [A](u)\n[B](u)\n[C](u)\n# Heading\nBody";
+        assert_eq!(strip_leading_chrome(prose), (prose.to_string(), 0));
+        let no_links = "One\nTwo\nThree\nFour\n# Heading\nBody";
+        assert_eq!(strip_leading_chrome(no_links), (no_links.to_string(), 0));
+        let no_heading = "[A](u)\n[B](u)\n[C](u)\nBody text without any heading at all.";
+        assert_eq!(strip_leading_chrome(no_heading), (no_heading.to_string(), 0));
+    }
+
+    #[test]
+    fn icon_only_links_split_over_lines_are_dropped() {
+        let md = "before\n[\n](https://medium.com/m/signin?actionUrl=x&operation=register)\nafter";
+        let out = clean_markdown_noise(md);
+        assert!(!out.contains("signin"), "{out}");
+        assert!(out.contains("before") && out.contains("after"));
+    }
 
     #[test]
     fn is_thin_content_returns_false_for_small_html_below_threshold() {
