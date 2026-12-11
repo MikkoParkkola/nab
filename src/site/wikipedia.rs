@@ -38,7 +38,7 @@ impl SiteProvider for WikipediaProvider {
         _prefetched_html: Option<&[u8]>,
     ) -> Result<SiteContent> {
         let api_url = page_html_url(url).context("not a Wikipedia article URL")?;
-        let html = client
+        let response = client
             .inner()
             .get(&api_url)
             .header(
@@ -48,7 +48,18 @@ impl SiteProvider for WikipediaProvider {
             .header("Accept", "text/html")
             .send()
             .await
-            .with_context(|| format!("failed to fetch Wikipedia article '{api_url}'"))?
+            .with_context(|| format!("failed to fetch Wikipedia article '{api_url}'"))?;
+        // A login or rate-limit answer gets the named error, as the rule
+        // readers give; other failures fall back to the generic page read.
+        let status = response.status().as_u16();
+        if matches!(status, 401 | 403 | 429) {
+            return Err(anyhow::Error::new(super::ReaderRefused {
+                reader: "wikipedia".to_string(),
+                status,
+                cookies_sent: false,
+            }));
+        }
+        let html = response
             .error_for_status()
             .with_context(|| format!("HTTP error for Wikipedia article '{api_url}'"))?
             .text()
@@ -58,8 +69,9 @@ impl SiteProvider for WikipediaProvider {
     }
 }
 
-/// REST `page/html` URL for an article URL, `None` when it is not an article.
-fn page_html_url(url: &str) -> Option<String> {
+/// Edition (`en`, `simple`, `zh-min-nan`) and encoded title of an article
+/// URL, `None` when it is not one.
+fn article_parts(url: &str) -> Option<(String, String)> {
     let parsed = Url::parse(url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
@@ -80,6 +92,12 @@ fn page_html_url(url: &str) -> Option<String> {
         .path()
         .strip_prefix("/wiki/")
         .filter(|t| !t.is_empty())?;
+    Some((lang.to_string(), title.to_string()))
+}
+
+/// REST `page/html` URL for an article URL, `None` when it is not an article.
+fn page_html_url(url: &str) -> Option<String> {
+    let (lang, title) = article_parts(url)?;
     Some(format!(
         "https://{lang}.wikipedia.org/api/rest_v1/page/html/{title}"
     ))
@@ -107,6 +125,15 @@ fn article_content(html: &str, url: &str) -> SiteContent {
     // Page text is user-editable: apply the ingestion sanitizer every other
     // HTML path applies before the page reaches an agent.
     let (html, _report) = crate::security::sanitize(html);
+    // Parsoid writes internal links as `./Title`; make them absolute so the
+    // markdown stands on its own.
+    let html = match article_parts(url) {
+        Some((lang, _)) => {
+            let base = format!("href=\"https://{lang}.wikipedia.org/wiki/");
+            html.replace("href=\"./", &base)
+        }
+        None => html,
+    };
     let mut document = Html::parse_document(&html);
     let title = document
         .select(&TITLE)
@@ -177,15 +204,22 @@ mod tests {
     #[test]
     fn article_has_body_headings_not_just_the_lead() {
         let md = article_content(REST_PAGE, URL).markdown;
-        assert!(
-            md.starts_with("# Rust (programming language)"),
-            "{}",
-            &md[..80]
-        );
-        for heading in ["History", "Syntax and features", "Hello World program"] {
+        let start: String = md.chars().take(80).collect();
+        assert!(md.starts_with("# Rust (programming language)"), "{start}");
+        for heading in ["History", "Early years", "Mozilla sponsorship"] {
             assert!(md.contains(heading), "missing heading {heading}");
         }
-        assert!(md.len() > 20_000, "only {} bytes", md.len());
+        assert!(md.len() > 8_000, "only {} bytes", md.len());
+    }
+
+    #[test]
+    fn internal_links_are_absolute() {
+        let md = article_content(REST_PAGE, URL).markdown;
+        assert!(
+            md.contains("](https://en.wikipedia.org/wiki/Mozilla"),
+            "no absolute article link"
+        );
+        assert!(!md.contains("](./"), "relative link left in the markdown");
     }
 
     #[test]

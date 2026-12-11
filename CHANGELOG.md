@@ -24,7 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `nab fetch` of a Wikipedia article returns the full article text with its
-  section headings, not just the lead paragraph (MIK-11311).
+  section headings, not just the lead paragraph (MIK-11311). If you ran
+  `nab rules export`, delete or re-export `wikipedia.toml` in your sites
+  directory: an exported copy of the old rule still overrides the new reader
+  and returns only the lead.
 
 - A command no longer dies when its diagnostics cannot be written. With
   stderr as a broken pipe or a full disk, `nab fetch`, `nab fingerprint` and
