@@ -26,6 +26,14 @@ use super::json_path;
 use super::template;
 use crate::http_client::AcceleratedClient;
 
+/// Whether the primary request produced any fields; decides how loudly a
+/// failing fallback is reported.
+#[derive(Clone, Copy)]
+enum PrimaryAnswer {
+    Content,
+    Empty,
+}
+
 /// Shared context for HTML/JSON fallback extraction.
 struct FallbackContext<'a> {
     fetch_url: &'a str,
@@ -338,6 +346,7 @@ impl ApiRuleProvider {
         client: &AcceleratedClient,
         cookies: Option<&str>,
         prefetched_html: Option<&[u8]>,
+        primary: PrimaryAnswer,
     ) -> (HashMap<String, String>, Vec<(usize, u16)>) {
         let mut refusals = Vec::new();
         for (index, (fb, rewrite_re)) in self
@@ -371,12 +380,22 @@ impl ApiRuleProvider {
                 Ok(fields) if !fields.is_empty() => return (fields, refusals),
                 Ok(_) => {}
                 Err(e) => {
-                    tracing::warn!(
-                        "{} fallback failed for rule '{}' at '{}': {e}",
-                        fb.fallback_type.as_str(),
-                        self.config.site.name,
-                        fetch_url
-                    );
+                    // A fallback that only tops up a primary answer failing is
+                    // not worth a warning; one that was the only source is.
+                    match primary {
+                        PrimaryAnswer::Content => tracing::debug!(
+                            "{} fallback failed for rule '{}' at '{}': {e}",
+                            fb.fallback_type.as_str(),
+                            self.config.site.name,
+                            fetch_url
+                        ),
+                        PrimaryAnswer::Empty => tracing::warn!(
+                            "{} fallback failed for rule '{}' at '{}': {e}",
+                            fb.fallback_type.as_str(),
+                            self.config.site.name,
+                            fetch_url
+                        ),
+                    }
                     if let Some(status) = refusal_status(&e) {
                         refusals.push((index, status));
                     }
@@ -386,16 +405,14 @@ impl ApiRuleProvider {
         (HashMap::new(), refusals)
     }
 
-    /// Whether a fallback has work to do: a field the template uses is missing
-    /// or empty and some fallback is configured to supply it.
+    /// Whether a fallback has work to do: a field some fallback supplies is
+    /// missing or empty after the primary.
     fn fallback_needed(&self, fields: &HashMap<String, String>) -> bool {
-        template::placeholder_names(&self.config.template.format).any(|name| {
-            fields.get(name).is_none_or(String::is_empty)
-                && self
-                    .config
-                    .fallback
-                    .iter()
-                    .any(|fb| fb.css.contains_key(name) || fb.json.0.contains_key(name))
+        self.config.fallback.iter().any(|fb| {
+            fb.css
+                .keys()
+                .chain(fb.json.0.keys())
+                .any(|name| fields.get(name).is_none_or(String::is_empty))
         })
     }
 
@@ -766,13 +783,28 @@ impl SiteProvider for ApiRuleProvider {
 
         // Refused fallbacks, judged once every extraction path has run.
         let mut fallback_refusals = Vec::new();
-        let mut primary_complete = false;
         let mut fields = match primary_fields {
-            Some(f) if !f.is_empty() => {
-                // Primary succeeded; any fallback runs after the additional
-                // fetches, and only if a field it can supply is still missing
-                // (e.g., SE API returns metadata but not body without an app key).
-                primary_complete = true;
+            Some(mut f) if !f.is_empty() => {
+                // Primary succeeded — use the fallbacks only for fields they
+                // supply that the primary left missing or empty (e.g., SE API
+                // returns metadata but not body without an app key).
+                if self.fallback_needed(&f) {
+                    let (fb_fields, refusals) = self
+                        .apply_fallbacks(
+                            url,
+                            client,
+                            cookies,
+                            prefetched_html,
+                            PrimaryAnswer::Content,
+                        )
+                        .await;
+                    for (k, v) in fb_fields {
+                        if f.get(&k).is_none_or(String::is_empty) {
+                            f.insert(k, v);
+                        }
+                    }
+                    fallback_refusals = refusals;
+                }
                 f
             }
             Some(_) | None if !self.config.fallback.is_empty() => {
@@ -783,7 +815,7 @@ impl SiteProvider for ApiRuleProvider {
                     self.config.site.name
                 );
                 let (fb_fields, refusals) = self
-                    .apply_fallbacks(url, client, cookies, prefetched_html)
+                    .apply_fallbacks(url, client, cookies, prefetched_html, PrimaryAnswer::Empty)
                     .await;
                 if fb_fields.is_empty() {
                     let refused = refused.or(refusals.first().map(|&(_, status)| status));
@@ -825,16 +857,6 @@ impl SiteProvider for ApiRuleProvider {
 
         self.apply_concurrent_fetches(url, client, cookies, &mut fields)
             .await;
-
-        if primary_complete && self.fallback_needed(&fields) {
-            let (fb_fields, refusals) = self
-                .apply_fallbacks(url, client, cookies, prefetched_html)
-                .await;
-            for (k, v) in fb_fields {
-                fields.entry(k).or_insert(v);
-            }
-            fallback_refusals = refusals;
-        }
 
         // Partial content must not hide a refusal of the fallback that was
         // to supply what is still missing (e.g. the body).

@@ -644,13 +644,59 @@ async fn incomplete_primary_still_requests_the_fallback() {
     let (port, seen) = serve_api_else_status(r#"{"title":"Only a title"}"#, 403).await;
     let url = format!("http://127.0.0.1:{port}/thread");
     let client = AcceleratedClient::new().unwrap();
-    let _ = fallback_fixture_provider(LOCAL_BASE)
+    let result = fallback_fixture_provider(LOCAL_BASE)
         .extract(&url, &client, None, None)
         .await;
+    assert!(result.is_err(), "the refused fallback must still surface");
     assert_eq!(
         *seen.lock().unwrap(),
         ["/api ua=nab-fixture-agent", "/page ua=nab-fixture-agent"]
     );
+}
+
+/// Serve `api_body` at `/api` and `page_body` (HTML) at every other path.
+async fn serve_api_and_page(api_body: &'static str, page_body: &'static str) -> u16 {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let request = read_request_head(&mut socket).await;
+            let (content_type, body) = if request.split(' ').nth(1).unwrap_or("").ends_with("/api")
+            {
+                ("application/json", api_body)
+            } else {
+                ("text/html", page_body)
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn fallback_fills_a_field_the_primary_returned_empty() {
+    let port = serve_api_and_page(
+        r#"{"title":"T","body":""}"#,
+        "<html><body><h1>Other</h1><article>Recovered</article></body></html>",
+    )
+    .await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let content = fallback_fixture_provider(LOCAL_BASE)
+        .extract(&url, &client, None, None)
+        .await
+        .expect("the fallback recovers the empty body");
+    assert_eq!(content.markdown, "T Recovered");
 }
 
 #[tokio::test]
