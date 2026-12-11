@@ -268,12 +268,8 @@ where
     }
 
     // Pre-strip noise before readability to prevent non-article content
-    // from dominating the scoring. Order: hidden elements → embedded code → noise sections → comments.
-    let cleaned_html = strip_hidden_sections(html);
-    let cleaned_html = strip_embedded_data_sections(&cleaned_html);
-    let cleaned_html = strip_noise_sections(&cleaned_html);
-    let cleaned_html = strip_comment_sections(&cleaned_html);
-    let cleaned_html = strip_page_chrome(&cleaned_html);
+    // from dominating the scoring.
+    let cleaned_html = strip_page_noise(html);
 
     // Try readability extraction with real URL (or fallback placeholder)
     let effective_url = url.unwrap_or("https://example.com");
@@ -1265,6 +1261,16 @@ fn strip_leading_chrome(md: &str) -> (String, usize) {
         return (md.to_string(), 0);
     }
     (lines[first..].join("\n"), lead.len())
+}
+
+/// Every HTML-level strip, in order: hidden elements → embedded code → noise
+/// sections → comments → structural page chrome.
+fn strip_page_noise(html: &str) -> String {
+    let cleaned = strip_hidden_sections(html);
+    let cleaned = strip_embedded_data_sections(&cleaned);
+    let cleaned = strip_noise_sections(&cleaned);
+    let cleaned = strip_comment_sections(&cleaned);
+    strip_page_chrome(&cleaned)
 }
 
 /// Medium's byline controls, by the `data-testid` markers its page template
