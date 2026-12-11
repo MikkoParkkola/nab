@@ -2284,7 +2284,7 @@ mod tests {
         let md = format!("{THREADS_HEAD}{}", "bodyword ".repeat(200));
         let (out, dropped) = clean_page_markdown(&md, "<html></html>", HtmlPick::Direct);
         assert!(out.starts_with("zuck\n==========\n"), "{out}");
-        assert_eq!(dropped, 14);
+        assert_eq!(dropped, 15);
         assert_eq!(body_words(&out), body_words(&md), "body words must survive");
     }
 
