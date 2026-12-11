@@ -296,13 +296,34 @@ const DOM_SNAPSHOT: &str = "(() => { const el = document.documentElement; \
 
 /// Reads the shown document's DOM, then makes sure every document the main
 /// frame showed meanwhile was admitted too and that nothing was denied or
-/// overspent.
+/// overspent. The DOM returned must be the latest committed document's: when
+/// another document commits during the read, it is read once more, and a
+/// second change fails the render.
 async fn read_committed_dom(
     client: &mut CdpClient,
     session_id: &str,
     options: &BrowserRenderOptions,
     proxy: &crate::render_proxy::RenderProxy,
 ) -> Result<RenderedDom> {
+    let latest = |client: &CdpClient| client.commits.last().map(|(loader, _)| loader.clone());
+    let mut target = latest(client);
+    for _ in 0..2 {
+        let dom = read_dom(client, session_id).await?;
+        if let Some(why) = unadmitted_commit(&client.commits, &client.documents) {
+            bail!("{why}");
+        }
+        refuse_denied_main_frame(client, &options.url, proxy)?;
+        let now = latest(client);
+        if now == target {
+            return Ok(dom);
+        }
+        target = now;
+    }
+    bail!("the render page changed documents while its DOM was read");
+}
+
+/// One DOM snapshot of the page, with the pauses settled during it.
+async fn read_dom(client: &mut CdpClient, session_id: &str) -> Result<RenderedDom> {
     let snapshot =
         json!({ "expression": DOM_SNAPSHOT, "returnByValue": true, "awaitPromise": true });
     let reply = client
@@ -317,13 +338,7 @@ async fn read_committed_dom(
     if value.is_null() {
         bail!("CDP Runtime.evaluate gave no by-value DOM result");
     }
-    let dom: RenderedDom =
-        serde_json::from_value(value).context("failed to decode rendered DOM payload")?;
-    if let Some(why) = unadmitted_commit(&client.commits, &client.documents) {
-        bail!("{why}");
-    }
-    refuse_denied_main_frame(client, &options.url, proxy)?;
-    Ok(dom)
+    serde_json::from_value(value).context("failed to decode rendered DOM payload")
 }
 
 /// Whether a paused response is a redirect hop Chrome will follow: a 301,
