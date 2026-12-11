@@ -765,6 +765,27 @@ mod tests {
         assert_eq!(id.len(), 32);
     }
 
+    /// A copy of the claim's file handle shares its open file description,
+    /// as a child forked by another thread does until its exec (MIK-11298).
+    fn shared_handle(claim: &std::fs::File) -> std::fs::File {
+        claim.try_clone().unwrap()
+    }
+
+    #[test]
+    fn a_finished_claim_frees_the_day_even_while_its_handle_is_shared() {
+        let home = TempHome::new();
+        let dir = state_dir(&home.0);
+        let now = at(2026, 10, 2, 8);
+        let claim = claim_day(&dir, now).expect("first claim of the day");
+        let inherited = shared_handle(&claim);
+        drop(claim);
+        assert!(
+            claim_day(&dir, now + time::Duration::hours(24)).is_some(),
+            "the next day's claim must not be blocked by a shared handle"
+        );
+        drop(inherited);
+    }
+
     #[test]
     fn an_existing_install_date_is_kept() {
         let home = TempHome::new();
