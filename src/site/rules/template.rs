@@ -50,6 +50,15 @@ pub fn render<S: BuildHasher>(
     trim_blank_edges(&lines)
 }
 
+/// Field names a template refers to (`{field}` and `{field|filter}`), in order.
+pub(super) fn placeholder_names(template: &str) -> impl Iterator<Item = &str> {
+    template.split('{').skip(1).filter_map(|after| {
+        let inner = after.split_once('}')?.0;
+        let name = inner.split('|').next()?;
+        (!name.is_empty()).then_some(name)
+    })
+}
+
 /// Render a single template line, returning `None` if any placeholder cannot
 /// be resolved.
 ///

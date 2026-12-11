@@ -386,6 +386,19 @@ impl ApiRuleProvider {
         (HashMap::new(), refusals)
     }
 
+    /// Whether a fallback has work to do: a field the template uses is missing
+    /// or empty and some fallback is configured to supply it.
+    fn fallback_needed(&self, fields: &HashMap<String, String>) -> bool {
+        template::placeholder_names(&self.config.template.format).any(|name| {
+            fields.get(name).is_none_or(String::is_empty)
+                && self
+                    .config
+                    .fallback
+                    .iter()
+                    .any(|fb| fb.css.contains_key(name) || fb.json.0.contains_key(name))
+        })
+    }
+
     /// The error when the primary request recovered nothing and no fallback
     /// made up for it: a refusal (`refused`) gets its named error; otherwise a
     /// failed request is not an API answer, so it is named as a failure with
@@ -753,20 +766,13 @@ impl SiteProvider for ApiRuleProvider {
 
         // Refused fallbacks, judged once every extraction path has run.
         let mut fallback_refusals = Vec::new();
+        let mut primary_complete = false;
         let mut fields = match primary_fields {
-            Some(mut f) if !f.is_empty() => {
-                // Primary succeeded — if fallbacks are configured, use them to fill
-                // any fields that the primary API didn't return (e.g., SE API returns
-                // metadata but not body without an app key).
-                if !self.config.fallback.is_empty() {
-                    let (fb_fields, refusals) = self
-                        .apply_fallbacks(url, client, cookies, prefetched_html)
-                        .await;
-                    for (k, v) in fb_fields {
-                        f.entry(k).or_insert(v);
-                    }
-                    fallback_refusals = refusals;
-                }
+            Some(f) if !f.is_empty() => {
+                // Primary succeeded; any fallback runs after the additional
+                // fetches, and only if a field it can supply is still missing
+                // (e.g., SE API returns metadata but not body without an app key).
+                primary_complete = true;
                 f
             }
             Some(_) | None if !self.config.fallback.is_empty() => {
@@ -819,6 +825,16 @@ impl SiteProvider for ApiRuleProvider {
 
         self.apply_concurrent_fetches(url, client, cookies, &mut fields)
             .await;
+
+        if primary_complete && self.fallback_needed(&fields) {
+            let (fb_fields, refusals) = self
+                .apply_fallbacks(url, client, cookies, prefetched_html)
+                .await;
+            for (k, v) in fb_fields {
+                fields.entry(k).or_insert(v);
+            }
+            fallback_refusals = refusals;
+        }
 
         // Partial content must not hide a refusal of the fallback that was
         // to supply what is still missing (e.g. the body).
