@@ -94,6 +94,11 @@ fn minutes(seconds: u64) -> String {
     format!("{} min", seconds.div_ceil(60))
 }
 
+/// Text for one markdown table cell: line breaks become spaces, `|` is escaped.
+fn table_text(text: &str) -> String {
+    text.replace(['\n', '\r'], " ").replace('|', "\\|")
+}
+
 /// Build the markdown for one page from its HTML head, an optional Yle
 /// availability answer and an optional episode list.
 pub(crate) fn render(
@@ -146,9 +151,9 @@ pub(crate) fn render(
                 "| {} | {} | {} | {} | {} |",
                 cell(ep.season_number),
                 cell(ep.episode_number),
-                ep.title.replace('|', "/"),
+                table_text(&ep.title),
                 ep.duration_seconds.map_or_else(String::new, minutes),
-                ep.publish_date.as_deref().unwrap_or("")
+                table_text(ep.publish_date.as_deref().unwrap_or(""))
             );
         }
         if total > MAX_EPISODES {
@@ -183,6 +188,17 @@ async fn fetch_html(client: &AcceleratedClient, url: &str) -> Result<String> {
         .await
         .with_context(|| format!("failed to fetch '{url}'"))?;
     Ok(String::from_utf8_lossy(&response.body).into_owned())
+}
+
+/// Yle's playability answer for `url`; `None` when it cannot be had (the page
+/// metadata is still returned).
+async fn yle_availability(url: &str) -> Option<YleAvailability> {
+    YleProvider::new()
+        .ok()?
+        .availability(url)
+        .await
+        .inspect_err(|e| tracing::debug!("Yle availability unknown for {url}: {e:#}"))
+        .ok()
 }
 
 /// Episode list from the existing stream provider, for pages that are a
@@ -226,11 +242,7 @@ impl SiteProvider for NordicTvProvider {
             None => fetch_html(client, url).await?,
         };
         let availability = if service == Service::Yle {
-            YleProvider::new()?
-                .availability(url)
-                .await
-                .inspect_err(|e| tracing::debug!("Yle availability unknown for {url}: {e:#}"))
-                .ok()
+            yle_availability(url).await
         } else {
             None
         };
@@ -359,5 +371,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("no title"), "{err}");
+    }
+
+    #[test]
+    fn episode_table_cells_cannot_break_their_row() {
+        let list = series("Rapport", vec![episode("a", "one | two\nthree", 1, 1)]);
+        let out = render(
+            Service::Svt,
+            "https://www.svtplay.se/rapport",
+            SVT_HEAD,
+            None,
+            Some(&list),
+        )
+        .unwrap();
+        assert!(
+            out.markdown.contains("| one \\| two three |"),
+            "{}",
+            out.markdown
+        );
     }
 }
