@@ -802,7 +802,7 @@ async fn spawn_partial_pdf_proxy() -> (String, tokio::task::JoinHandle<()>) {
 #[tokio::test]
 async fn a_session_fetch_of_a_partial_206_below_the_cap_warns() {
     let (proxy, server) = spawn_partial_pdf_proxy().await;
-    let client = reqwest::Client::builder()
+    let client = nab::tls::reqwest_builder(nab::tls::Alpn::Http1)
         .proxy(reqwest::Proxy::http(&proxy).unwrap())
         .build()
         .unwrap();
