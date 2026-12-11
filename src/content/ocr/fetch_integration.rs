@@ -1123,4 +1123,64 @@ mod tests {
         // THEN content is returned
         assert_eq!(result.as_deref(), Some("recognized text"));
     }
+
+    // ── real Vision engine (MIK-11285) ───────────────────────────────────────
+
+    /// The real Apple Vision engine turns a text image, served over HTTP and
+    /// found through the enrich path, into an `[Image: ...]` annotation.
+    #[cfg(target_os = "macos")]
+    #[ignore = "live: real Apple Vision engine"]
+    #[tokio::test]
+    async fn real_vision_text_image_reaches_markdown_annotation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let png = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/ocr/release-notes.png"
+        ))
+        .expect("fixture");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let png = png.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&png).await;
+                });
+            }
+        });
+
+        let cache = tempfile::tempdir().expect("tempdir");
+        let enricher = FetchOcrEnricher::with_engine_and_cache(
+            Arc::new(crate::content::ocr::AppleVisionEngine::new()),
+            cache.path().to_path_buf(),
+            MAX_IMAGES_PER_PAGE,
+        );
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .no_proxy()
+            .build()
+            .expect("client");
+        let base = format!("http://{addr}/");
+        let html = r#"<p>News</p><img src="/banner.png">"#;
+        let markdown = format!("News\n\n![]({base}banner.png)\n");
+
+        let started = std::time::Instant::now();
+        let ocr = enricher.enrich_images(html, &base, &client).await;
+        let annotated = enricher.annotate_markdown(&markdown, &ocr);
+        println!("vision call took {:?}; output: {annotated}", started.elapsed());
+
+        let lower = annotated.to_lowercase();
+        assert!(
+            lower.contains("[image:") && lower.contains("curl 8.20"),
+            "no [Image: ...] annotation with the banner text: {annotated}"
+        );
+    }
 }
