@@ -1341,7 +1341,10 @@ fn is_byline_line(t: &str, author: &str, date_label: &str) -> bool {
         .and_then(|b| b.split_once("]("))
         .filter(|_| is_link_token(t))
         .map(|(text, _)| text);
-    ["listen", "share", "follow", "sign in", "sign up", "·", "\\--"].contains(&lower.as_str())
+    [
+        "listen", "share", "follow", "sign in", "sign up", "·", "\\--",
+    ]
+    .contains(&lower.as_str())
         || all_digits(t)
         || (!date_label.is_empty() && t == date_label)
         || lower.strip_suffix(" min read").is_some_and(all_digits)
@@ -2229,9 +2232,18 @@ mod tests {
     #[test]
     fn split_link_repair_leaves_ordinary_blocks_alone() {
         for (md, want) in [
-            ("Paragraph one.\n\nParagraph two.", "Paragraph one.\nParagraph two."),
-            ("- item\n\nA paragraph after the list.", "- item\nA paragraph after the list."),
-            ("see [\n\ntext without a closing half", "see [\ntext without a closing half"),
+            (
+                "Paragraph one.\n\nParagraph two.",
+                "Paragraph one.\nParagraph two.",
+            ),
+            (
+                "- item\n\nA paragraph after the list.",
+                "- item\nA paragraph after the list.",
+            ),
+            (
+                "see [\n\ntext without a closing half",
+                "see [\ntext without a closing half",
+            ),
             ("see [\n\n\n](https://x/y)", "see [\n](https://x/y)"),
         ] {
             assert_eq!(clean_markdown_noise(md), want, "{md:?}");
@@ -2254,7 +2266,10 @@ mod tests {
             <script type="application/ld+json">{"datePublished":"2017-11-11T22:18:53Z"}</script>
             </head></html>"#;
         let (out, dropped) = clean_page_markdown(&md, html, HtmlPick::Readability);
-        assert_eq!(out, format!("Software 2.0\n==========\nAndrej Karpathy · 2017-11-11\n{prose}"));
+        assert_eq!(
+            out,
+            format!("Software 2.0\n==========\nAndrej Karpathy · 2017-11-11\n{prose}")
+        );
         assert_eq!(dropped, 11);
         assert_eq!(body_words(&out), body_words(&md), "body words must survive");
     }
@@ -2278,7 +2293,11 @@ mod tests {
         let md = format!("{THREADS_HEAD}{}", "bodyword ".repeat(200));
         let article = clean_page_markdown(&md, "<html></html>", HtmlPick::Readability);
         assert_eq!(article, (md.clone(), 0));
-        let prose = md.replacen("Pin\n", "Pin\nPlease log in to see what your friends post.\n", 1);
+        let prose = md.replacen(
+            "Pin\n",
+            "Pin\nPlease log in to see what your friends post.\n",
+            1,
+        );
         let whole = clean_page_markdown(&prose, "<html></html>", HtmlPick::Direct);
         assert_eq!(whole, (prose.clone(), 0));
     }
