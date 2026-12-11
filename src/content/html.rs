@@ -1158,6 +1158,13 @@ fn strip_leading_chrome(md: &str) -> (String, usize) {
     (md.to_string(), 0)
 }
 
+/// Replace the byline chrome after the first heading with one `author · date`
+/// line from the page metadata (MIK-11319). Stub for the RED run.
+#[cfg(test)]
+fn byline_header(md: &str, _html: &str) -> (String, usize) {
+    (md.to_string(), 0)
+}
+
 /// `html2md::parse_html` with the two overrides every caller needs (MIK-9752).
 /// html2md copies an `<img>` carrying `width`, `height` or `align` out as raw
 /// HTML, and prints the text inside `<script>` and `<style>`; neither belongs
@@ -1777,7 +1784,7 @@ mod table_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        HtmlConversionOptions, HtmlPick, HtmlSelection, clean_markdown_noise,
+        HtmlConversionOptions, HtmlPick, HtmlSelection, byline_header, clean_markdown_noise,
         detect_empty_spa_shell, html_to_markdown, html_to_markdown_with_url,
         html_to_markdown_with_url_and_fetcher, html_to_markdown_with_url_and_sources,
         is_thin_content, looks_like_client_spa_shell, merge_spa_candidate, pick_html_result,
@@ -1787,6 +1794,33 @@ mod tests {
 
     // Trimmed to the pattern of a Medium article head (MIK-11319): tag rows,
     // then the title; written by hand, not copied from the page.
+    #[test]
+    fn byline_chrome_after_the_title_becomes_one_author_date_line() {
+        let html = r#"<html><head>
+            <meta property="og:title" content="Software 2.0"/>
+            <meta name="author" content="Andrej Karpathy"/>
+            <meta property="article:published_time" content="2017-11-11T22:18:53Z"/>
+            </head><body></body></html>"#;
+        let md = "Software 2.0\n==========\n[\n![Andrej](https://img.example/a.jpeg)\n](/?source=byline)\n\
+                  [Andrej Karpathy](/?source=byline)\n9 min read\n·\nNov 11, 2017\n\\--\n195\nListen\nShare\n\
+                  First paragraph of the article, long enough to count as prose and stay.";
+        let (out, dropped) = byline_header(md, html);
+        assert!(dropped >= 8, "{dropped}: {out}");
+        assert!(out.starts_with("Software 2.0\n==========\nAndrej Karpathy · 2017-11-11\n"), "{out}");
+        assert!(out.ends_with("First paragraph of the article, long enough to count as prose and stay."));
+    }
+
+    #[test]
+    fn byline_chrome_stays_without_matching_metadata() {
+        let md = "Software 2.0\n==========\n9 min read\n·\nListen\nShare\nProse paragraph that is clearly long enough to be body text.";
+        let no_meta = "<html><head></head><body></body></html>";
+        assert_eq!(byline_header(md, no_meta), (md.to_string(), 0));
+        let other_title = r#"<html><head><meta property="og:title" content="Other"/>
+            <meta name="author" content="A"/>
+            <meta property="article:published_time" content="2017-11-11"/></head></html>"#;
+        assert_eq!(byline_header(md, other_title), (md.to_string(), 0));
+    }
+
     #[test]
     fn leading_tag_link_rows_before_the_title_are_dropped() {
         let md = "[Machine Learning](https://medium.com/tag/ml?source=post_page-----x)\n\
