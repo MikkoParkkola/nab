@@ -517,6 +517,8 @@ mod tests {
             .arg(format!("--remote-debugging-port={debug_port}"))
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
+            // Chrome for Testing on Linux does not start its sandbox in a test box.
+            .arg("--no-sandbox")
             .arg("about:blank")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
