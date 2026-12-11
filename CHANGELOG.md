@@ -135,12 +135,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the network is refused before its request is sent; frames with no request
   of their own (`about:blank`, `srcdoc`) still exist but fetch through the
   same proxy. The page cannot start workers or service workers or create
-  WebRTC connections, and downloads are refused. `nab browser` closes a popup
-  before it runs anything; on the library path a popup is closed as soon as
-  Chrome reports it, so it can run briefly first. `nab browser` blocks
-  WebSockets outright; on the library path they go through the same proxy
-  check. The render fails unless the document it reads is the one that
-  passed nab's document hook. A refused settlement or a navigation Chrome
+  WebRTC connections, and downloads are refused. A popup is closed before it
+  runs anything, and WebSockets are blocked outright. Library renders use
+  the same CDP render path as `nab browser`, through a second local CDP
+  connection to the same Chrome, so a cancelled library render takes its
+  context with it. The render fails unless every document the page showed
+  after the target navigation passed nab's document hook, even if a later
+  one did. A refused settlement or a navigation Chrome
   could not start fails the render too, so no partial page comes back.
   The render context is disposed of afterwards,
   even when the render fails or times out. UDP (QUIC, WebRTC) does not go
