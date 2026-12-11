@@ -2016,7 +2016,8 @@ mod tests {
         let body = "bodyword ".repeat(300);
         format!(
             r#"<html><head><title>Software 2.0</title></head><body><article>
-            <div><a href="/tag/ml">Machine Learning</a> <a href="/tag/ai">AI</a> <a href="/tag/sw">Software</a></div>
+            <div><a href="/tag/ml">Machine Learning</a></div><div><a href="/tag/ai">AI</a></div>
+            <div><a href="/tag/sw">Software</a></div>
             <h1 data-testid="storyTitle">Software 2.0</h1>
             <div><a href="/@ann"><img data-testid="authorPhoto" alt="Ann" src="https://i.example/a.jpg"></a>
             <a data-testid="authorName" href="/@ann">Ann</a>
@@ -2067,7 +2068,7 @@ mod tests {
         for kept in ["x.example/share", "x.example/photo", "Part of the story"] {
             assert!(out.contains(kept), "{kept} was dropped: {out}");
         }
-        assert_eq!(body_words(&out), 3, "{out}");
+        assert_eq!(out.matches("bodyword").count(), 3, "{out}");
     }
 
     // Threads marks its nav with role="link" divs only, so nothing identifies
