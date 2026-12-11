@@ -185,6 +185,9 @@ impl LoginTool {
             )
         };
 
+        // Whatever the site sends back (a page, a redirect URL, an error) may
+        // echo the password; none of it may reach the MCP client with it.
+        let redact = Redactor::for_secret(&secret);
         let result = match secret {
             // The flow submits exactly the login checked or chosen above.
             Secret::Saved(login) => {
@@ -197,12 +200,59 @@ impl LoginTool {
                 login_with_password(client, &self.url, &username, &password, resolved_cookies).await
             }
         }
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        .map_err(|e| CallToolError::from_message(redact.apply(&e.to_string())))?;
         if let Some(ref session_name) = self.session {
             save_login_session(session_name, &mut output).await;
         }
 
-        login_report(&self.url, &result, output)
+        redacted_report(&self.url, &result, output, &redact)
+    }
+}
+
+/// [`login_report`] with the password removed from every part of it.
+fn redacted_report(
+    url: &str,
+    result: &nab::LoginResult,
+    output: String,
+    redact: &Redactor,
+) -> Result<CallToolResult, CallToolError> {
+    let result = nab::LoginResult {
+        success: result.success,
+        final_url: redact.apply(&result.final_url),
+        body: redact.apply(&result.body),
+        message: redact.apply(&result.message),
+    };
+    login_report(&redact.apply(url), &result, redact.apply(&output))
+}
+
+/// Hides the password a login used from everything the tool returns: its
+/// plain form and its URL-encoded forms.
+struct Redactor(Vec<zeroize::Zeroizing<String>>);
+
+impl Redactor {
+    fn for_secret(secret: &Secret) -> Self {
+        let password: &str = match secret {
+            Secret::Saved(login) => login.credential().password.as_deref().unwrap_or(""),
+            Secret::Entered { password, .. } => password,
+        };
+        if password.is_empty() {
+            return Self(Vec::new());
+        }
+        let mut forms = vec![
+            password.to_owned(),
+            ::url::form_urlencoded::byte_serialize(password.as_bytes()).collect(),
+            urlencoding::encode(password).into_owned(),
+        ];
+        // Longest first, so an encoded form is replaced whole.
+        forms.sort_by_key(|form| std::cmp::Reverse(form.len()));
+        forms.dedup();
+        Self(forms.into_iter().map(zeroize::Zeroizing::new).collect())
+    }
+
+    fn apply(&self, text: &str) -> String {
+        self.0.iter().fold(text.to_owned(), |text, form| {
+            text.replace(form.as_str(), "[redacted]")
+        })
     }
 }
 
@@ -307,7 +357,7 @@ mod tests {
     use crate::elicitation::parse_choice;
     use nab::auth::{Credential, HostCheck};
 
-    use super::{confirm_text, label_text, login_report};
+    use super::{Redactor, Secret, confirm_text, label_text, login_report, redacted_report};
 
     fn parent() -> HostCheck {
         HostCheck::Confirm {
@@ -361,6 +411,44 @@ mod tests {
         assert!(!text.contains("Login successful"), "{text}");
         assert_eq!(structured["status"], "failed");
         assert_eq!(structured["message"], "login form still present");
+    }
+
+    #[test]
+    fn a_password_the_site_reflects_never_reaches_the_client() {
+        let password = "p@ss w&rd/1";
+        let secret = Secret::Entered {
+            username: "ann".to_owned(),
+            password: zeroize::Zeroizing::new(password.to_owned()),
+        };
+        let redact = Redactor::for_secret(&secret);
+        // The site echoes it plain, form-encoded and percent-encoded.
+        let result = nab::LoginResult {
+            success: false,
+            final_url: "https://example.com/login?password=p%40ss+w%26rd%2F1".to_owned(),
+            body: format!("<p>Wrong password {password}</p><a href=\"/x?p=p%40ss%20w%26rd%2F1\">"),
+            message: format!("the site said {password}"),
+        };
+        let call = redacted_report(
+            "https://example.com/login",
+            &result,
+            format!("typed {password}\n"),
+            &redact,
+        )
+        .expect("report builds");
+        let text = serde_json::to_string(&call.content).expect("content serialises");
+        let structured = serde_json::to_string(&call.structured_content).expect("structured");
+        for shown in [&text, &structured] {
+            for form in [password, "p%40ss+w%26rd%2F1", "p%40ss%20w%26rd%2F1"] {
+                assert!(!shown.contains(form), "{form} leaked: {shown}");
+            }
+            assert!(shown.contains("[redacted]"), "{shown}");
+        }
+        // And an error text.
+        let error = redact.apply(&format!("POST failed: body was password={password}"));
+        assert!(
+            !error.contains(password) && error.contains("[redacted]"),
+            "{error}"
+        );
     }
 
     #[test]
