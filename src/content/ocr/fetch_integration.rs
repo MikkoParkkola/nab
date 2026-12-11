@@ -142,7 +142,9 @@ impl FetchOcrEnricher {
     /// Errors for individual images are logged as debug warnings and skipped —
     /// the returned map simply omits entries for failed images.
     ///
-    /// `base_url` is used to resolve relative image `src` values.
+    /// `base_url` is used to resolve relative image `src` values. An image
+    /// whose URL has a fresh pointer in the cache is answered without any
+    /// HTTP request.
     pub async fn enrich_images(
         &self,
         html: &str,
@@ -210,6 +212,8 @@ impl FetchOcrEnricher {
             .send()
             .await
             .with_context(|| format!("fetch image {url}"))?
+            .error_for_status()
+            .with_context(|| format!("image status {url}"))?
             .bytes()
             .await
             .with_context(|| format!("read image bytes {url}"))?;
@@ -255,15 +259,20 @@ impl FetchOcrEnricher {
     /// then takes the normal download path.
     fn read_url_ref(&self, url: &str) -> Option<String> {
         let path = self.url_ref_path(url);
+        let meta = std::fs::metadata(&path).ok()?;
+        // A ref is exactly 64 bytes; check before reading anything.
+        if !meta.is_file() || meta.len() != 64 {
+            return None;
+        }
         let age = SystemTime::now()
-            .duration_since(std::fs::metadata(&path).ok()?.modified().ok()?)
+            .duration_since(meta.modified().ok()?)
             .ok()?;
         if age > URL_REF_TTL {
             return None;
         }
         let hash = std::fs::read_to_string(&path).ok()?;
-        // The hash becomes a file name: accept exactly 64 hex characters.
-        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // The hash becomes a file name: accept only hex characters.
+        if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         read_cache(&self.cache_dir.join(format!("{hash}.txt")))
@@ -280,11 +289,14 @@ impl FetchOcrEnricher {
 /// Write `bytes` to `path` through a same-directory temp file and a rename, so
 /// a concurrent reader never sees a half-written file.
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
+    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-    })
+    }
+    result
 }
 
 // ─── Image candidate extraction ───────────────────────────────────────────────
@@ -965,6 +977,7 @@ mod tests {
         let r = rig("never", true).await;
         let got = r.fetch().await;
         assert!(got.is_empty());
+        assert_eq!(count(&r.engine_calls), 1, "engine was never reached");
         let files = std::fs::read_dir(r.cache.path()).expect("dir").count();
         assert_eq!(files, 0, "a timed-out call wrote cache files");
         r.fetch().await;
@@ -1013,6 +1026,7 @@ mod tests {
             MAX_IMAGES_PER_PAGE,
         );
         assert!(r.fetch().await.is_empty());
+        assert_eq!(count(&r.http_hits), 1, "engine was never reached");
         assert_eq!(std::fs::read_dir(r.cache.path()).expect("dir").count(), 0);
     }
 
@@ -1036,8 +1050,21 @@ mod tests {
     #[tokio::test]
     async fn non_utf8_url_ref_falls_through() {
         let r = rig("hello", false).await;
-        std::fs::write(r.ref_path(), [0xff_u8, 0xfe, 0x00]).expect("write");
+        std::fs::write(r.ref_path(), [0xff_u8; 64]).expect("write");
         assert_eq!(r.fetch().await.len(), 1);
+        assert_eq!(count(&r.http_hits), 1);
+    }
+
+    /// A 64-byte ref that is not hex falls through even when a file of that
+    /// name exists (the check, not the length, must reject it).
+    #[tokio::test]
+    async fn non_hex_64_byte_url_ref_falls_through() {
+        let r = rig("hello", false).await;
+        let bad = "g".repeat(64);
+        std::fs::write(r.ref_path(), &bad).expect("write ref");
+        std::fs::write(r.cache.path().join(format!("{bad}.txt")), "poison").expect("seed");
+        let got = r.fetch().await;
+        assert_eq!(got.get(&r.url).map(String::as_str), Some("hello"));
         assert_eq!(count(&r.http_hits), 1);
     }
 
