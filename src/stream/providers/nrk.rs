@@ -119,7 +119,7 @@ impl NrkProvider {
             .context("Failed to parse NRK program metadata response")
     }
 
-    async fn fetch_series(&self, series_id: &str) -> Result<NrkSeriesResponse> {
+    async fn fetch_series_text(&self, series_id: &str) -> Result<String> {
         let url = format!("{NRK_PSAPI_BASE}/tv/catalog/series/{series_id}");
 
         let resp = self
@@ -138,9 +138,9 @@ impl NrkProvider {
             ));
         }
 
-        resp.json()
+        resp.text()
             .await
-            .context("Failed to parse NRK series API response")
+            .context("Failed to read NRK series API response")
     }
 }
 
@@ -222,37 +222,12 @@ impl StreamProvider for NrkProvider {
 
     async fn list_series(&self, series_id: &str) -> Result<SeriesInfo> {
         let id = Self::extract_series_id(series_id);
-        let series = self.fetch_series(&id).await?;
-
-        let mut episodes = Vec::new();
-
-        // NRK organizes by seasons
-        for season in series.seasons.unwrap_or_default() {
-            for episode in season.episodes.unwrap_or_default() {
-                episodes.push(EpisodeInfo {
-                    id: episode.id,
-                    title: episode.titles.title,
-                    // Sign loss acceptable: episode/season numbers are non-negative
-                    #[allow(clippy::cast_sign_loss)]
-                    episode_number: episode.episode_number.map(|n| n as u32),
-                    #[allow(clippy::cast_sign_loss)]
-                    season_number: Some(season.season_number as u32),
-                    duration_seconds: episode.duration.and_then(|d| parse_iso8601_duration(&d)),
-                    publish_date: episode.availability.and_then(|a| a.published),
-                });
-            }
-        }
-
-        Ok(SeriesInfo {
-            id,
-            title: series.titles.title,
-            episodes,
-        })
+        series_from_json(&id, &self.fetch_series_text(&id).await?)
     }
 }
 
 /// Parse ISO 8601 duration format (PT1H30M45S) to seconds
-fn parse_iso8601_duration(duration: &str) -> Option<u64> {
+pub(super) fn parse_iso8601_duration(duration: &str) -> Option<u64> {
     let duration = duration.trim_start_matches("PT");
     let mut seconds: u64 = 0;
     let mut current_num = String::new();
@@ -275,9 +250,53 @@ fn parse_iso8601_duration(duration: &str) -> Option<u64> {
     if seconds > 0 { Some(seconds) } else { None }
 }
 
-/// Series metadata and episodes from a `psapi` series response.
-fn series_from_json(_series_id: &str, _json: &str) -> Result<SeriesInfo> {
-    Err(anyhow!("not implemented"))
+/// Series title and latest episodes from a `psapi` series response.
+///
+/// The series type (`news`, `standard`, …) names the key that holds the
+/// series' own `titles`; the latest episodes are the `instalments`.
+fn series_from_json(series_id: &str, json: &str) -> Result<SeriesInfo> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).context("Failed to parse NRK series API response")?;
+    let text = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(str::to_string);
+
+    let own_titles = value
+        .get("seriesType")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|kind| value.pointer(&format!("/{kind}/titles/title")));
+    let title = text(own_titles)
+        .or_else(|| text(value.pointer("/titles/title")))
+        .unwrap_or_else(|| series_id.to_string());
+
+    let episodes = value
+        .pointer("/_embedded/instalments/_embedded/instalments")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            Some(EpisodeInfo {
+                // The `prfId` is what the playback API takes; `id` is a catalogue hash.
+                id: text(item.get("prfId")).or_else(|| text(item.get("id")))?,
+                title: text(item.pointer("/titles/title"))?,
+                episode_number: None,
+                season_number: None,
+                duration_seconds: item
+                    .get("durationInSeconds")
+                    .and_then(serde_json::Value::as_u64)
+                    .or_else(|| {
+                        item.get("duration")
+                            .and_then(|d| d.as_str())
+                            .and_then(parse_iso8601_duration)
+                    }),
+                publish_date: text(item.get("releaseDateOnDemand")),
+            })
+        })
+        .collect();
+
+    Ok(SeriesInfo {
+        id: series_id.to_string(),
+        title,
+        episodes,
+    })
 }
 
 // Serde structures for NRK API responses
@@ -330,36 +349,6 @@ struct NrkImage {
 struct NrkWebImage {
     image_url: String,
     pixel_width: u32,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NrkSeriesResponse {
-    titles: NrkTitles,
-    seasons: Option<Vec<NrkSeason>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NrkSeason {
-    season_number: i32,
-    episodes: Option<Vec<NrkEpisode>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NrkEpisode {
-    id: String,
-    titles: NrkTitles,
-    episode_number: Option<i32>,
-    duration: Option<String>,
-    availability: Option<NrkAvailability>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NrkAvailability {
-    published: Option<String>,
 }
 
 #[cfg(test)]
