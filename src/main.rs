@@ -4,9 +4,9 @@
 
 // Test code may print with `eprintln!`/`println!`; command code uses `diag!`
 // for diagnostics and `outln!`/`out!` for output.
-#![cfg_attr(test, allow(clippy::disallowed_macros, clippy::print_stdout))]
+#![cfg_attr(test, allow(clippy::disallowed_macros))]
 // `println!` panics when stdout cannot be written; see `out!` below.
-#![deny(clippy::print_stdout)]
+#![cfg_attr(not(test), deny(clippy::print_stdout))]
 
 use std::path::PathBuf;
 
@@ -1503,28 +1503,27 @@ async fn run_cli() -> Result<()> {
     .await;
 
     // Output written with `out!`/`outln!` that failed was dropped, not fatal:
-    // report it now that the command has done its work. A closed reader
-    // (`| head`) is a quiet success; any other failure is an error, unless the
-    // command already failed for its own reason.
-    let stdout_failure = cmd::output::finish_stdout();
+    // report it now that the command has done its work.
+    settle(result, cmd::output::finish_stdout())
+}
+
+/// Combine the command's result with the recorded stdout failure. A closed
+/// reader (`| head`) is a quiet success; any other stdout failure is an error;
+/// the command's own error wins, and a command's own `BrokenPipe` (a socket,
+/// a child) never hides a stdout failure that is not one.
+fn settle(result: Result<()>, stdout_failure: Option<std::io::Error>) -> Result<()> {
     match (result, stdout_failure) {
         (Ok(()), None) => Ok(()),
         (Ok(()), Some(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
         (Ok(()), Some(error)) => {
             Err(anyhow::Error::new(error).context("Failed to write to stdout"))
         }
-        (Err(err), failure) => {
-            if let Some(error) = failure
-                && error.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                diag!("Failed to write to stdout: {error}");
-            }
-            if is_broken_pipe(&err) {
-                Ok(())
-            } else {
-                Err(err)
-            }
+        (Err(err), Some(error)) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+            diag!("Failed to write to stdout: {error}");
+            Err(err)
         }
+        (Err(err), _) if is_broken_pipe(&err) => Ok(()),
+        (Err(err), _) => Err(err),
     }
 }
 
@@ -1534,4 +1533,46 @@ fn is_broken_pipe(err: &anyhow::Error) -> bool {
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::BrokenPipe)
     })
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::settle;
+    use std::io::{Error, ErrorKind};
+
+    fn broken_pipe() -> Error {
+        Error::from(ErrorKind::BrokenPipe)
+    }
+
+    fn disk_full() -> Error {
+        Error::other("No space left on device")
+    }
+
+    #[test]
+    fn a_closed_reader_is_a_quiet_success() {
+        assert!(settle(Ok(()), Some(broken_pipe())).is_ok());
+    }
+
+    #[test]
+    fn another_stdout_failure_is_an_error() {
+        let err = settle(Ok(()), Some(disk_full())).expect_err("must fail");
+        assert!(format!("{err:?}").contains("Failed to write to stdout"));
+    }
+
+    #[test]
+    fn a_command_error_wins_over_a_stdout_failure() {
+        let err = settle(Err(anyhow::anyhow!("the command failed")), Some(disk_full()))
+            .expect_err("must fail");
+        assert!(err.to_string().contains("the command failed"));
+    }
+
+    /// A command's own BrokenPipe (a socket, a child) is a quiet exit 0 only
+    /// while stdout itself is fine.
+    #[test]
+    fn a_command_broken_pipe_does_not_hide_a_full_disk() {
+        let own = || anyhow::Error::new(broken_pipe()).context("sending the request");
+        assert!(settle(Err(own()), None).is_ok());
+        assert!(settle(Err(own()), Some(broken_pipe())).is_ok());
+        assert!(settle(Err(own()), Some(disk_full())).is_err());
+    }
 }
