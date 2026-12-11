@@ -129,14 +129,21 @@ pub async fn fetch_media_as_markdown(
     language: Option<&str>,
     diarize: bool,
 ) -> Result<MediaFetchResult> {
-    let metadata = extract_metadata(url).await;
+    // yt-dlp has no Apple Podcasts extractor; the iTunes lookup gives the audio URL.
+    let apple = resolve_apple_episode(url).await?;
+    let source = apple.as_ref().map_or(url, |e| e.audio_url.as_str());
 
     let temp_dir = tempfile::tempdir().context("create temp dir")?;
     let wav_path = temp_dir.path().join("audio.wav");
 
-    download_audio(url, &wav_path)
+    let mut metadata = download_audio(source, &wav_path)
         .await
         .context("audio download via yt-dlp/ffmpeg")?;
+    metadata.url = url.to_owned();
+    if let Some(ep) = apple {
+        metadata.title = Some(ep.title);
+        metadata.uploader = ep.uploader;
+    }
 
     let backend = default_backend();
     if !backend.is_available() {
@@ -169,130 +176,6 @@ pub async fn fetch_media_as_markdown(
 }
 
 // ─── Internals ─────────────────────────────────────────────────────────────────
-
-/// Attempt to extract title, uploader, and duration from `url` via yt-dlp.
-///
-/// All fields are `None` on failure — metadata extraction is best-effort.
-async fn extract_metadata(url: &str) -> MediaMetadata {
-    let output = Command::new("yt-dlp")
-        .args([
-            "--no-playlist",
-            "--skip-download",
-            "--print",
-            "%(title)s\n%(uploader)s\n%(duration_string)s",
-            url,
-        ])
-        .output()
-        .await;
-
-    let stdout = match output {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        Ok(o) => {
-            warn!(
-                "yt-dlp metadata failed: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
-            return MediaMetadata {
-                title: None,
-                uploader: None,
-                duration_string: None,
-                url: url.to_owned(),
-            };
-        }
-        Err(e) => {
-            warn!("yt-dlp not found or spawn failed: {e}");
-            return MediaMetadata {
-                title: None,
-                uploader: None,
-                duration_string: None,
-                url: url.to_owned(),
-            };
-        }
-    };
-
-    let mut lines = stdout.lines();
-    let title = lines
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "NA")
-        .map(String::from);
-    let uploader = lines
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "NA")
-        .map(String::from);
-    let duration_string = lines
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "NA")
-        .map(String::from);
-
-    MediaMetadata {
-        title,
-        uploader,
-        duration_string,
-        url: url.to_owned(),
-    }
-}
-
-/// Download audio from `url` to `wav_path` (16 kHz mono WAV).
-///
-/// Tries `yt-dlp` first with browser cookies for sites that require auth
-/// (`YouTube` `PO` token, `Spotify`, etc.). Falls back to
-/// `uvx --from "yt-dlp[default]" yt-dlp` when the system `yt-dlp` binary is absent.
-async fn download_audio(url: &str, wav_path: &Path) -> Result<()> {
-    let temp_base = wav_path
-        .parent()
-        .context("wav_path has no parent directory")?;
-    let temp_audio = temp_base.join("audio_raw.%(ext)s");
-
-    // Build base yt-dlp args: best audio, save as temp_audio.
-    let common_args: &[&str] = &[
-        "--no-playlist",
-        "-f",
-        "bestaudio",
-        "--cookies-from-browser",
-        "brave",
-        "-o",
-        temp_audio.to_str().context("non-UTF-8 temp path")?,
-        url,
-    ];
-
-    let ytdlp_status = run_ytdlp("yt-dlp", common_args).await;
-
-    if ytdlp_status.is_err() {
-        info!("system yt-dlp failed, retrying via uvx");
-        // uvx wraps: uvx --from "yt-dlp[default]" yt-dlp <args>
-        let mut uvx_args = vec!["--from", "yt-dlp[default]", "yt-dlp"];
-        uvx_args.extend(common_args);
-        run_ytdlp("uvx", &uvx_args)
-            .await
-            .context("yt-dlp via uvx also failed")?;
-    }
-
-    // Find the file yt-dlp produced (extension is unknown ahead of time).
-    let downloaded = find_downloaded_audio(temp_base)
-        .context("no audio file produced by yt-dlp — check URL and yt-dlp installation")?;
-
-    convert_to_wav(&downloaded, wav_path).await
-}
-
-/// Invoke `binary` with `args` and return `Ok(())` if it exits successfully.
-async fn run_ytdlp(binary: &str, args: &[&str]) -> Result<()> {
-    let status = Command::new(binary)
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .with_context(|| format!("spawn {binary}"))?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("{binary} exited with {status}"))
-    }
-}
 
 /// Find the audio file written by yt-dlp in `dir` (skips `audio.wav` itself).
 fn find_downloaded_audio(dir: &Path) -> Option<std::path::PathBuf> {
@@ -365,25 +248,188 @@ enum Retry {
     GiveUp,
 }
 
-fn classify_stderr(_stderr: &str) -> FailureKind {
-    unimplemented!()
+fn classify_stderr(stderr: &str) -> FailureKind {
+    let s = stderr.to_lowercase();
+    if s.contains("is older than") || s.contains("outdated") {
+        FailureKind::Outdated
+    } else if [
+        "sign in",
+        "log in",
+        "login",
+        "age-restricted",
+        "your age",
+        "not a bot",
+        "--cookies",
+    ]
+    .iter()
+    .any(|m| s.contains(m))
+    {
+        FailureKind::NeedsLogin
+    } else {
+        FailureKind::Other
+    }
 }
 
-fn next_attempt(_failure: &YtdlpFailure, _cookies_used: bool, _via_uvx: bool) -> Retry {
-    unimplemented!()
+fn next_attempt(failure: &YtdlpFailure, cookies_used: bool, via_uvx: bool) -> Retry {
+    if failure.spawn_failed {
+        return if via_uvx {
+            Retry::GiveUp
+        } else {
+            Retry::ViaUvx
+        };
+    }
+    match classify_stderr(&failure.stderr) {
+        FailureKind::Outdated if !via_uvx => Retry::ViaUvx,
+        FailureKind::NeedsLogin if !cookies_used => Retry::WithCookies,
+        _ => Retry::GiveUp,
+    }
 }
 
 /// Arguments for the single yt-dlp call that prints metadata and downloads audio.
-fn ytdlp_args<'a>(_url: &'a str, _out: &'a str, _cookies: Option<&'a str>) -> Vec<&'a str> {
-    unimplemented!()
+fn ytdlp_args<'a>(url: &'a str, out: &'a str, cookies: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = vec![
+        "--no-playlist",
+        "-f",
+        "bestaudio",
+        "--print",
+        "%(title)s\n%(uploader)s\n%(duration_string)s",
+        "--no-simulate",
+    ];
+    if let Some(browser) = cookies {
+        args.extend(["--cookies-from-browser", browser]);
+    }
+    args.extend(["-o", out, url]);
+    args
 }
 
-fn parse_metadata(_stdout: &str, _url: &str) -> MediaMetadata {
-    unimplemented!()
+fn parse_metadata(stdout: &str, url: &str) -> MediaMetadata {
+    let mut lines = stdout.lines().map(str::trim);
+    let mut field = || {
+        lines
+            .next()
+            .filter(|s| !s.is_empty() && *s != "NA")
+            .map(String::from)
+    };
+    MediaMetadata {
+        title: field(),
+        uploader: field(),
+        duration_string: field(),
+        url: url.to_owned(),
+    }
 }
 
-fn failure_message(_failure: &YtdlpFailure) -> String {
-    unimplemented!()
+fn failure_message(failure: &YtdlpFailure) -> String {
+    let stderr = failure.stderr.trim();
+    if failure.spawn_failed {
+        return format!("yt-dlp could not be started (is it installed?): {stderr}");
+    }
+    // yt-dlp's own `ERROR:` lines say what went wrong; warnings are noise.
+    let errors: Vec<&str> = stderr.lines().filter(|l| l.contains("ERROR")).collect();
+    let detail = if errors.is_empty() {
+        stderr.to_owned()
+    } else {
+        errors.join("\n")
+    };
+    format!("yt-dlp failed: {detail}")
+}
+
+const OUTDATED_NOTICE: &str =
+    "yt-dlp is outdated; update it with `yt-dlp -U` (or `brew upgrade yt-dlp`)";
+
+/// Result of one successful yt-dlp run.
+struct YtdlpRun {
+    stdout: String,
+    stderr: String,
+}
+
+/// Run yt-dlp (or `uvx yt-dlp` when `via_uvx`), keeping stdout and stderr.
+async fn run_ytdlp(via_uvx: bool, args: &[&str]) -> std::result::Result<YtdlpRun, YtdlpFailure> {
+    let mut cmd = if via_uvx {
+        let mut c = Command::new("uvx");
+        c.args(["--from", "yt-dlp[default]", "yt-dlp"]);
+        c
+    } else {
+        Command::new("yt-dlp")
+    };
+    match cmd.args(args).output().await {
+        Err(e) => Err(YtdlpFailure {
+            spawn_failed: true,
+            stderr: e.to_string(),
+        }),
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+            if o.status.success() {
+                Ok(YtdlpRun { stdout, stderr })
+            } else {
+                Err(YtdlpFailure {
+                    spawn_failed: false,
+                    stderr,
+                })
+            }
+        }
+    }
+}
+
+/// Download audio from `url` to `wav_path` (16 kHz mono WAV) and return the
+/// metadata yt-dlp printed during the same call.
+///
+/// Public URLs go out without cookies. Only a login, age or bot-check failure
+/// adds the cookies of the user's default browser; only a missing or outdated
+/// system `yt-dlp` falls back to `uvx --from "yt-dlp[default]" yt-dlp`.
+async fn download_audio(url: &str, wav_path: &Path) -> Result<MediaMetadata> {
+    let temp_base = wav_path
+        .parent()
+        .context("wav_path has no parent directory")?;
+    let temp_audio = temp_base.join("audio_raw.%(ext)s");
+    let out = temp_audio.to_str().context("non-UTF-8 temp path")?;
+
+    let mut cookies: Option<&'static str> = None;
+    let mut via_uvx = false;
+    let mut outdated_noted = false;
+    let run = loop {
+        let args = ytdlp_args(url, out, cookies);
+        let failure = match run_ytdlp(via_uvx, &args).await {
+            Ok(run) => {
+                if !outdated_noted && classify_stderr(&run.stderr) == FailureKind::Outdated {
+                    warn!("{OUTDATED_NOTICE}");
+                }
+                break run;
+            }
+            Err(f) => f,
+        };
+        if !outdated_noted && classify_stderr(&failure.stderr) == FailureKind::Outdated {
+            warn!("{OUTDATED_NOTICE}");
+            outdated_noted = true;
+        }
+        match next_attempt(&failure, cookies.is_some(), via_uvx) {
+            Retry::ViaUvx => {
+                info!("system yt-dlp unusable, retrying via uvx");
+                via_uvx = true;
+            }
+            Retry::WithCookies => {
+                let Ok(browser) = crate::browser_detect::detect_default_browser() else {
+                    anyhow::bail!(
+                        "{} (a login is needed and no default browser was found for cookies)",
+                        failure_message(&failure)
+                    );
+                };
+                info!(
+                    browser = browser.as_str(),
+                    "login needed, retrying with browser cookies"
+                );
+                cookies = Some(browser.as_str());
+            }
+            Retry::GiveUp => anyhow::bail!("{}", failure_message(&failure)),
+        }
+    };
+
+    // Find the file yt-dlp produced (extension is unknown ahead of time).
+    let downloaded = find_downloaded_audio(temp_base)
+        .context("no audio file produced by yt-dlp — check URL and yt-dlp installation")?;
+
+    convert_to_wav(&downloaded, wav_path).await?;
+    Ok(parse_metadata(&run.stdout, url))
 }
 
 /// An Apple Podcasts episode resolved through the iTunes lookup API.
@@ -395,12 +441,67 @@ struct AppleEpisode {
 }
 
 /// `(podcast id, episode id)` from a `podcasts.apple.com/.../id<N>?i=<M>` URL.
-fn parse_apple_ids(_url: &str) -> Option<(u64, u64)> {
-    unimplemented!()
+fn parse_apple_ids(url: &str) -> Option<(u64, u64)> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.host_str()? != "podcasts.apple.com" {
+        return None;
+    }
+    let podcast = parsed
+        .path_segments()?
+        .find_map(|seg| seg.strip_prefix("id")?.parse::<u64>().ok())?;
+    let episode = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "i")?
+        .1
+        .parse::<u64>()
+        .ok()?;
+    Some((podcast, episode))
 }
 
-fn pick_apple_episode(_lookup_json: &str, _episode_id: u64) -> Option<AppleEpisode> {
-    unimplemented!()
+fn pick_apple_episode(lookup_json: &str, episode_id: u64) -> Option<AppleEpisode> {
+    let json: serde_json::Value = serde_json::from_str(lookup_json).ok()?;
+    let ep = json
+        .get("results")?
+        .as_array()?
+        .iter()
+        .find(|r| r.get("trackId").and_then(serde_json::Value::as_u64) == Some(episode_id))?;
+    let text = |key: &str| ep.get(key).and_then(|v| v.as_str()).map(String::from);
+    Some(AppleEpisode {
+        audio_url: text("episodeUrl")?,
+        title: text("trackName")?,
+        uploader: text("collectionName"),
+    })
+}
+
+/// Resolve a `podcasts.apple.com` URL to its audio enclosure through the
+/// iTunes lookup API. `Ok(None)` for every other host.
+async fn resolve_apple_episode(url: &str) -> Result<Option<AppleEpisode>> {
+    let is_apple = url::Url::parse(url)
+        .ok()
+        .is_some_and(|u| u.host_str() == Some("podcasts.apple.com"));
+    if !is_apple {
+        return Ok(None);
+    }
+    let (podcast, episode) = parse_apple_ids(url).context(
+        "Apple Podcasts show pages have no single audio file; \
+         use an episode URL (it ends in ?i=<episode id>)",
+    )?;
+    let lookup =
+        format!("https://itunes.apple.com/lookup?id={podcast}&entity=podcastEpisode&limit=200");
+    let body = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?
+        .get(&lookup)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .context("iTunes lookup for the Apple Podcasts episode failed")?
+        .text()
+        .await
+        .context("read iTunes lookup response")?;
+    pick_apple_episode(&body, episode)
+        .map(Some)
+        .context("episode not in the show's 200 newest episodes in the iTunes lookup")
 }
 
 // ─── Markdown formatting ───────────────────────────────────────────────────────
