@@ -307,30 +307,6 @@ fn browser_cookie_host(url: &str) -> Option<String> {
     url.host_str().map(str::to_owned)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{browser_cookie_host, resolve_login_cookies};
-
-    #[test]
-    fn browser_cookies_are_offered_only_for_an_https_login() {
-        assert_eq!(
-            browser_cookie_host("https://example.com/login").as_deref(),
-            Some("example.com")
-        );
-        assert_eq!(browser_cookie_host("http://example.com/login"), None);
-        assert_eq!(browser_cookie_host("not a url"), None);
-    }
-
-    #[tokio::test]
-    async fn a_plain_http_login_is_not_asked_for_browser_cookies() {
-        // No runtime: asking would fail, so Ok(None) shows nothing was asked.
-        let cookies = resolve_login_cookies("http://example.com/login", None, None).await;
-        assert!(matches!(cookies, Ok(None)));
-        let asked = resolve_login_cookies("https://example.com/login", None, None).await;
-        assert!(asked.is_err(), "an HTTPS login still asks");
-    }
-}
-
 // ─── Multi-select cookie source elicitation ───────────────────────────────────
 
 /// Ask the user which browser cookie stores to use for the login, allowing
@@ -433,5 +409,29 @@ pub(crate) fn extract_multiselect_field(
                 .collect()
         }
         Some(_) | None => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{browser_cookie_host, resolve_login_cookies};
+
+    #[test]
+    fn browser_cookies_are_offered_only_for_an_https_login() {
+        assert_eq!(
+            browser_cookie_host("https://example.com/login").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(browser_cookie_host("http://example.com/login"), None);
+        assert_eq!(browser_cookie_host("not a url"), None);
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_login_is_not_asked_for_browser_cookies() {
+        // No runtime: asking would fail, so Ok(None) shows nothing was asked.
+        let cookies = resolve_login_cookies("http://example.com/login", None, None).await;
+        assert!(matches!(cookies, Ok(None)));
+        let asked = resolve_login_cookies("https://example.com/login", None, None).await;
+        assert!(asked.is_err(), "an HTTPS login still asks");
     }
 }
