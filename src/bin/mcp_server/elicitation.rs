@@ -197,14 +197,11 @@ async fn submit_credentials(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
 
-    let mut forms =
-        nab::Form::parse_all(&page_html).map_err(|e| CallToolError::from_message(e.to_string()))?;
-
-    if forms.is_empty() {
-        return Err(CallToolError::from_message("No login form found on page"));
-    }
-
-    let mut form = forms.remove(0);
+    // The login form, picked as the 1Password login flow picks it: a search
+    // or newsletter form earlier on the page never gets the password.
+    let mut form = nab::Form::find_login_form(&page_html)
+        .map_err(|e| CallToolError::from_message(e.to_string()))?
+        .ok_or_else(|| CallToolError::from_message("No login form found on page"))?;
     let _ = writeln!(output, "   Form: {} {}", form.method, form.action);
 
     // Best-effort field injection: typical login forms use username/email + password.
@@ -554,6 +551,13 @@ mod tests {
     /// as a plain page, until no connection comes for a second; returns each
     /// request it read.
     async fn serve() -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        serve_login_page(LOGIN_PAGE).await
+    }
+
+    /// [`serve`] with `login_page` as the page at `/login`.
+    async fn serve_login_page(
+        login_page: &'static str,
+    ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
@@ -563,7 +567,7 @@ mod tests {
             {
                 let request = read_request(&mut stream, idle).await;
                 let (cookie, body) = if request.starts_with("GET /login ") {
-                    ("Set-Cookie: csrf=t1; Path=/\r\n", LOGIN_PAGE)
+                    ("Set-Cookie: csrf=t1; Path=/\r\n", login_page)
                 } else {
                     ("", "<p>Welcome</p>")
                 };
@@ -630,5 +634,21 @@ mod tests {
         assert_eq!(request_lines(&requests), ["GET /login", "POST /session"]);
         let body = requests[1].split_once("\r\n\r\n").map_or("", |(_, b)| b);
         assert!(body.split('&').any(|f| f == "password=hunter2"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn g5_an_elicited_login_skips_a_search_form_before_the_login_form() {
+        const PAGE: &str = r#"<form method="post" action="/search"><input name="q"></form>
+            <form method="post" action="/session"><input name="username">
+            <input type="password" name="password"></form>"#;
+        let (port, server) = serve_login_page(PAGE).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = submit_credentials(&client, &url, "me", "hunter2", &mut String::new()).await;
+
+        let requests = server.await.unwrap();
+        assert_eq!(request_lines(&requests), ["GET /login", "POST /session"]);
+        assert!(result.is_ok());
     }
 }
