@@ -251,6 +251,9 @@ async fn drive_render(
         let params = json!({ "cookies": options.cookies, "browserContextId": context_id });
         client.command("Storage.setCookies", params, None).await?;
     }
+    // Admission covers the target navigation on: the challenge's own
+    // navigation is not the page.
+    client.commits.clear();
     let navigated = client
         .command("Page.navigate", json!({ "url": options.url }), session)
         .await?;
@@ -271,30 +274,29 @@ async fn drive_render(
     client.drain_until(settle_end).await?;
     client.await_settlements().await?;
     refuse_denied_main_frame(client, &options.url, proxy)?;
-    // Fail closed: the document now shown (the main frame's last commit;
-    // fragment and history changes keep it) must have passed the document
-    // hook, or its frames were never refused. Its DOM is read under that
-    // same document only.
-    let Some((loader, _)) = client.committed.clone() else {
+    // Fail closed: every document the main frame has shown since the target
+    // navigation must have been admitted by the document hook, or its
+    // frames were never refused. Checked again after the DOM read.
+    if client.commits.is_empty() {
         bail!("the render page never committed a document");
-    };
-    if let Some(why) = crate::render_proxy::unhooked_page(&client.hooked_loaders, &loader) {
+    }
+    if let Some(why) = unadmitted_commit(&client.commits, &client.documents) {
         bail!("{why}");
     }
 
-    read_committed_dom(client, session_id, &loader, options, proxy).await
+    read_committed_dom(client, session_id, options, proxy).await
 }
 
 /// Script that snapshots the shown document for the render.
 const DOM_SNAPSHOT: &str = "(() => { const el = document.documentElement; \
     return { url: location.href, title: document.title || '', html: el ? el.outerHTML : '' }; })()";
 
-/// Reads the DOM of the document `loader` committed, then makes sure it is
-/// still that document and that nothing was denied or overspent meanwhile.
+/// Reads the shown document's DOM, then makes sure every document the main
+/// frame showed meanwhile was admitted too and that nothing was denied or
+/// overspent.
 async fn read_committed_dom(
     client: &mut CdpClient,
     session_id: &str,
-    loader: &str,
     options: &BrowserRenderOptions,
     proxy: &crate::render_proxy::RenderProxy,
 ) -> Result<RenderedDom> {
@@ -314,11 +316,56 @@ async fn read_committed_dom(
     }
     let dom: RenderedDom =
         serde_json::from_value(value).context("failed to decode rendered DOM payload")?;
-    if client.committed.as_ref().map(|(id, _)| id.as_str()) != Some(loader) {
-        bail!("the render page changed documents while its DOM was read");
+    if let Some(why) = unadmitted_commit(&client.commits, &client.documents) {
+        bail!("{why}");
     }
     refuse_denied_main_frame(client, &options.url, proxy)?;
     Ok(dom)
+}
+
+/// A paused main-frame document response, keyed by its network id (Chrome
+/// gives a navigation's response its loader id).
+struct DocumentRecord {
+    loader: String,
+    /// The paused response's request URL.
+    url: String,
+    state: Admission,
+}
+
+/// Where a document stands with the hook.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Admission {
+    /// Resumed, Chrome's reply not seen yet: never admits.
+    Pending,
+    /// Loaded with a non-3xx status and Chrome accepted its resume.
+    Admitted,
+    /// A redirect or a failed load: resumed, never admitted.
+    Refused,
+}
+
+/// The SET rule: every main-frame commit must carry a loader id with an
+/// admitted record whose URL (without the fragment) is the commit's. One
+/// unadmitted commit fails the render, whatever commits after it, so a
+/// loader id that comes back after another document cannot hide it. The
+/// reason for the first offending commit; `None` when all were admitted.
+fn unadmitted_commit(
+    commits: &[(String, String)],
+    documents: &[DocumentRecord],
+) -> Option<String> {
+    let bare = |url: &str| url.split('#').next().unwrap_or_default().to_string();
+    commits.iter().find_map(|(loader, url)| {
+        let admitted = !loader.is_empty()
+            && documents.iter().any(|doc| {
+                doc.state == Admission::Admitted
+                    && doc.loader == *loader
+                    && bare(&doc.url) == bare(url)
+            });
+        (!admitted).then(|| {
+            format!(
+                "the render page showed a document that did not pass the document hook (loader {loader})"
+            )
+        })
+    })
 }
 
 /// How long the browser gets to show its traffic really reaches the proxy.
@@ -445,15 +492,16 @@ struct CdpClient {
     buffered_events: Vec<Value>,
     guard: Option<RequestGuard>,
     /// Settlement commands sent without waiting, by id, until their replies
-    /// arrive; a rejected one fails the render.
-    settlements: HashMap<u64, String>,
-    /// Network ids of the main-frame documents the document hook let
-    /// through; Chrome uses a navigation's loader id as its network id.
-    hooked_loaders: Vec<String>,
-    /// The main frame's last committed document: `(loaderId, url)` from
-    /// `Page.frameNavigated`, its URL without the fragment. Fragment
-    /// changes and `history` edits keep it; a new document replaces it.
-    committed: Option<(String, String)>,
+    /// arrive; a rejected one fails the render. A main-frame document's
+    /// `continueResponse` names its record in `documents`, admitted only
+    /// once Chrome's reply to that call is a result.
+    settlements: HashMap<u64, (String, Option<usize>)>,
+    /// Every main-frame document response the hook paused, in order.
+    documents: Vec<DocumentRecord>,
+    /// The main frame's commits from the target navigation on, in order:
+    /// `(loaderId, url)` from `Page.frameNavigated`, the URL without the
+    /// fragment. Fragment changes and `history` edits add none.
+    commits: Vec<(String, String)>,
     /// URLs the main frame navigated to or was asked to, from CDP events.
     main_frame_urls: Vec<String>,
     /// Reads, writes and request checks past this fail with the timeout error.
@@ -476,8 +524,8 @@ impl CdpClient {
             buffered_events: Vec::new(),
             guard: None,
             settlements: HashMap::new(),
-            hooked_loaders: Vec::new(),
-            committed: None,
+            documents: Vec::new(),
+            commits: Vec::new(),
             main_frame_urls: Vec::new(),
             deadline,
         }
@@ -492,16 +540,23 @@ impl CdpClient {
             .with_context(|| format!("failed to send CDP command {method}"))
     }
 
-    /// Sends a settlement command without waiting; its reply is checked by
-    /// whichever read meets it (see [`Self::handle_frame`]).
-    async fn send_only(&mut self, method: &str, params: Value, session_id: &str) -> Result<()> {
+    /// Sends a settlement command without waiting and returns its call id;
+    /// its reply is checked by whichever read meets it (see
+    /// [`Self::handle_frame`]). `record` is the document it admits, if any.
+    async fn send_only(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: &str,
+        record: Option<usize>,
+    ) -> Result<u64> {
         let id = self.next_id;
         self.next_id += 1;
         let frame =
             json!({ "id": id, "method": method, "params": params, "sessionId": session_id });
         self.write(method, &frame).await?;
-        self.settlements.insert(id, method.to_string());
-        Ok(())
+        self.settlements.insert(id, (method.to_string(), record));
+        Ok(id)
     }
 
     /// Settles `event` if it is a paused document: a subframe's is failed at
@@ -521,7 +576,7 @@ impl CdpClient {
         // the browser: a frame would run as a target this connection never sees.
         if params["frameId"] != guard.main_frame.as_str() {
             let refuse = json!({ "requestId": id, "errorReason": "BlockedByClient" });
-            self.send_only("Fetch.failRequest", refuse, &session)
+            self.send_only("Fetch.failRequest", refuse, &session, None)
                 .await?;
             return Ok(true);
         }
@@ -533,22 +588,35 @@ impl CdpClient {
             let url = params["request"]["url"].as_str().unwrap_or_default();
             self.main_frame_urls.push(url.to_string());
             let go = json!({ "requestId": id });
-            self.send_only("Fetch.continueRequest", go, &session)
+            self.send_only("Fetch.continueRequest", go, &session, None)
                 .await?;
             return Ok(true);
         }
-        // The main frame's document passes untouched; one that loaded is
-        // noted, by its network id (a navigation's loader id), for the
-        // fail-closed check before the DOM is returned.
-        if params.get("responseErrorReason").is_none()
-            && let Some(network) = params["networkId"].as_str()
-        {
-            self.hooked_loaders.push(network.to_string());
-        }
+        // The main frame's document passes untouched. Its record, keyed by
+        // its network id (a navigation's loader id), is admitted only when
+        // it loaded with a non-3xx status and Chrome accepts the resume; a
+        // redirect is resumed so Chrome follows it, but never admitted.
+        let status = params["responseStatusCode"].as_u64();
+        let admissible = params.get("responseErrorReason").is_none()
+            && status.is_some_and(|code| !(300..400).contains(&code));
+        let record = params["networkId"].as_str().map(|network| {
+            self.documents.push(DocumentRecord {
+                loader: network.to_string(),
+                url: params["request"]["url"].as_str().unwrap_or_default().to_string(),
+                state: if admissible {
+                    Admission::Pending
+                } else {
+                    Admission::Refused
+                },
+            });
+            self.documents.len() - 1
+        });
+        let record = record.filter(|_| admissible);
         self.send_only(
             "Fetch.continueResponse",
             json!({ "requestId": id }),
             &session,
+            record,
         )
         .await?;
         Ok(true)
@@ -578,10 +646,10 @@ impl CdpClient {
             let message = json!({ "id": id, "method": "Target.closeTarget", "params": close });
             self.write("Target.closeTarget", &message).await?;
             self.settlements
-                .insert(id, "Target.closeTarget".to_string());
+                .insert(id, ("Target.closeTarget".to_string(), None));
         } else {
             let child = params["sessionId"].as_str().unwrap_or_default().to_string();
-            self.send_only("Runtime.runIfWaitingForDebugger", json!({}), &child)
+            self.send_only("Runtime.runIfWaitingForDebugger", json!({}), &child, None)
                 .await?;
         }
         Ok(true)
@@ -603,7 +671,7 @@ impl CdpClient {
             Some("Page.frameNavigated") if params["frame"]["id"] == guard.main_frame.as_str() => {
                 let loader = params["frame"]["loaderId"].as_str().unwrap_or_default();
                 let at = params["frame"]["url"].as_str().unwrap_or_default();
-                self.committed = Some((loader.to_string(), at.to_string()));
+                self.commits.push((loader.to_string(), at.to_string()));
                 params["frame"]["url"].as_str()
             }
             _ => None,
@@ -618,10 +686,16 @@ impl CdpClient {
     /// settled. Returns the frame when it is neither.
     async fn handle_frame(&mut self, frame: Value) -> Result<Option<Value>> {
         if let Some(id) = frame.get("id").and_then(Value::as_u64)
-            && let Some(method) = self.settlements.remove(&id)
+            && let Some((method, record)) = self.settlements.remove(&id)
         {
             if let Some(error) = frame.get("error") {
                 bail!("CDP command {method} failed: {error}");
+            }
+            // Chrome accepted the resume: only now is the document admitted.
+            if frame.get("result").is_some()
+                && let Some(document) = record.and_then(|i| self.documents.get_mut(i))
+            {
+                document.state = Admission::Admitted;
             }
             return Ok(None);
         }
@@ -947,6 +1021,10 @@ mod tests {
         /// `location.href` the DOM read reports, when not the committed URL
         /// (a fragment or a `history.replaceState` rewrite).
         dom_url: Option<&'static str>,
+        /// Hold every `Fetch.continueResponse` reply this long.
+        hold_continue_response: Option<Duration>,
+        /// Commit a main-frame document during the namespace challenge.
+        challenge_commit: bool,
     }
 
     /// How the document the render reads reaches the Document response hook.
@@ -966,6 +1044,9 @@ mod tests {
         /// final document then commits with (Chrome keeps one id across a
         /// navigation's redirects); the final response never pauses.
         RedirectOnly,
+        /// As `RedirectOnly`, then the final hop's own 200 response pauses
+        /// too, under the same network id, as Chrome does.
+        RedirectThenFinal,
     }
 
     /// The URL the mock DOM read reports (`cdp_mock_result`).
@@ -1091,6 +1172,9 @@ mod tests {
         if let ("Target.createTarget", Some(hold)) = (method, script.create_delay) {
             tokio::time::sleep(hold).await;
         }
+        if let ("Fetch.continueResponse", Some(hold)) = (method, script.hold_continue_response) {
+            tokio::time::sleep(hold).await;
+        }
         if chrome_rejects(script, cmd) {
             let refusal = json!({ "code": -32000, "message": "rejected by the peer" });
             return json!({ "id": cmd["id"], "error": refusal });
@@ -1124,7 +1208,7 @@ mod tests {
             TopDocument::Paused => after_navigate.push(shown("frame-main", "loader-1")),
             TopDocument::OtherFrame => after_navigate.push(shown("frame-child", "loader-1")),
             TopDocument::EarlierDocument => after_navigate.push(shown("frame-main", "loader-0")),
-            TopDocument::RedirectOnly => {
+            TopDocument::RedirectOnly | TopDocument::RedirectThenFinal => {
                 let mut hop = paused_request(
                     "doc-hop",
                     "http://1.1.1.1/page",
@@ -1134,6 +1218,9 @@ mod tests {
                 );
                 hop["params"]["networkId"] = json!("loader-1");
                 after_navigate.push(hop);
+                if script.top_document == TopDocument::RedirectThenFinal {
+                    after_navigate.push(shown("frame-main", "loader-1"));
+                }
             }
             TopDocument::Missing => {}
         }
@@ -1168,12 +1255,15 @@ mod tests {
                 let (mut outgoing, own_reply) =
                     page_traffic(&script, &cmd, &proxy_server, &proxied_by_peer).await;
                 if let Some(reply) = own_reply {
-                    if ws
-                        .send(Message::Text(reply.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        return;
+                    outgoing.push(reply);
+                    for value in outgoing {
+                        if ws
+                            .send(Message::Text(value.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
                     continue;
                 }
@@ -1256,7 +1346,14 @@ mod tests {
                 Challenge::Ignore => {}
             }
             let reply = json!({ "id": cmd["id"], "result": { "frameId": "frame-main" } });
-            return (Vec::new(), Some(reply));
+            let mut early = Vec::new();
+            if script.challenge_commit {
+                let frame = json!({
+                    "frame": { "id": "frame-main", "loaderId": "loader-challenge", "url": url }
+                });
+                early.push(mock_cdp_event("Page.frameNavigated", &frame));
+            }
+            return (early, Some(reply));
         }
         for target in &script.via_proxy {
             fetch((*target).to_string()).await;
@@ -2082,7 +2179,128 @@ mod tests {
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
         let error = r.outcome.err().unwrap_or_default();
-        assert!(error.contains("changed documents"), "{error:?}");
+        // loader-2 never passed the hook, so the SET rule refuses it.
+        assert!(error.contains("did not pass the document hook"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn proxy_returning_loader_after_unadmitted_commit_fails() {
+        // loader-1 is admitted; loader-2 (never paused) commits, then
+        // loader-1 comes back before the DOM reply. The latest commit equals
+        // the checked one, but an unadmitted document was shown in between.
+        let commit = |loader: &str| {
+            let frame = json!({
+                "frame": { "id": "frame-main", "loaderId": loader, "url": RENDERED_URL }
+            });
+            mock_cdp_event("Page.frameNavigated", &frame)
+        };
+        let script = Peer {
+            before_dom: vec![commit("loader-2"), commit("loader-1")],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains("did not pass the document hook"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn proxy_redirect_with_paused_final_response_renders() {
+        // The control for the redirect RED: the final hop's own response
+        // pauses under the same network id, so the commit is admitted.
+        let script = Peer {
+            top_document: TopDocument::RedirectThenFinal,
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn proxy_admission_waits_for_the_settlement_reply() {
+        // The shown document's resume is answered late, and with an error:
+        // the DOM is never read on the strength of the pause alone.
+        let script = Peer {
+            hold_continue_response: Some(Duration::from_secs(1)),
+            reject: vec!["Fetch.continueResponse"],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains("Fetch.continueResponse"), "{error:?}");
+        assert!(
+            !sent_method(&r.sent, "Runtime.evaluate"),
+            "DOM read before the reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_challenge_commit_is_not_the_page() {
+        // A commit during the namespace challenge is not checked: admission
+        // covers the target navigation on.
+        let script = Peer {
+            challenge_commit: true,
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+    }
+
+    /// A paused main-frame document record for the SET rule rows.
+    fn record(loader: &str, url: &str, state: Admission) -> DocumentRecord {
+        DocumentRecord {
+            loader: loader.to_string(),
+            url: url.to_string(),
+            state,
+        }
+    }
+
+    #[test]
+    fn unadmitted_commit_is_a_set_rule() {
+        let page = "https://a.test/p";
+        let w = |url: &str| ("W".to_string(), url.to_string());
+        let x = ("X".to_string(), page.to_string());
+        let y = ("Y".to_string(), page.to_string());
+        let admitted_w = record("W", "https://a.test/p#top", Admission::Admitted);
+        let rows: [(&str, Vec<(String, String)>, Vec<DocumentRecord>, bool); 6] = [
+            ("W only", vec![w(page)], vec![admitted_w], true),
+            (
+                "W, unadmitted X, W again",
+                vec![w(page), x, w(page)],
+                vec![record("W", page, Admission::Admitted)],
+                false,
+            ),
+            (
+                "W, admitted Y",
+                vec![w(page), y],
+                vec![
+                    record("W", page, Admission::Admitted),
+                    record("Y", page, Admission::Admitted),
+                ],
+                true,
+            ),
+            (
+                "3xx-only loader",
+                vec![w(page)],
+                vec![record("W", page, Admission::Refused)],
+                false,
+            ),
+            (
+                "pending loader",
+                vec![w(page)],
+                vec![record("W", page, Admission::Pending)],
+                false,
+            ),
+            (
+                "URL mismatch",
+                vec![w("https://a.test/other")],
+                vec![record("W", page, Admission::Admitted)],
+                false,
+            ),
+        ];
+        for (case, commits, documents, passes) in rows {
+            let verdict = unadmitted_commit(&commits, &documents);
+            assert_eq!(verdict.is_none(), passes, "{case}: {verdict:?}");
+        }
     }
 
     #[tokio::test]
