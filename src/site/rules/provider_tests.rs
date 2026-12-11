@@ -2139,7 +2139,12 @@ async fn hackernews_item_renders_up_to_three_top_comments() {
     .await;
     let client = AcceleratedClient::new().unwrap();
     let out = hackernews_item_on(port)
-        .extract("https://news.ycombinator.com/item?id=1", &client, None, None)
+        .extract(
+            "https://news.ycombinator.com/item?id=1",
+            &client,
+            None,
+            None,
+        )
         .await
         .unwrap()
         .markdown;
@@ -2166,7 +2171,12 @@ async fn hackernews_item_without_comments_has_no_comment_heading() {
     .await;
     let client = AcceleratedClient::new().unwrap();
     let out = hackernews_item_on(port)
-        .extract("https://news.ycombinator.com/item?id=1", &client, None, None)
+        .extract(
+            "https://news.ycombinator.com/item?id=1",
+            &client,
+            None,
+            None,
+        )
         .await
         .unwrap()
         .markdown;
