@@ -5,6 +5,8 @@
 //! Named sessions additionally persist their cookie jars to encrypted files
 //! under `~/.nab/sessions/` on non-Windows platforms.
 
+use std::fmt::Write as _;
+
 use rust_mcp_sdk::schema::schema_utils::CallToolError;
 use tokio::sync::OnceCell;
 
@@ -55,6 +57,30 @@ pub(crate) async fn persist_session(name: &str) -> Result<(), CallToolError> {
         .persist(name)
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))
+}
+
+/// The client a login through the named session `name` uses: the session's
+/// own client and cookie store, so cookies the login sets land in the session,
+/// and the checked credential transport of [`AcceleratedClient::from_session`].
+/// Notes the session, and a discarded older-format session file, in `output`.
+pub(crate) async fn session_login_client(
+    name: &str,
+    url: &str,
+    output: &mut String,
+) -> Result<AcceleratedClient, CallToolError> {
+    let store = get_session_store().await;
+    let entry = store
+        .get_or_create(name, None, Some(url))
+        .await
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+    let _ = writeln!(output, "   Session: {name}");
+    if store.take_discarded(name) {
+        output.push_str(
+            "   Note: this session was saved by an older nab and was discarded; \
+             logging in again\n",
+        );
+    }
+    AcceleratedClient::from_session(&entry).map_err(|e| CallToolError::from_message(e.to_string()))
 }
 
 /// Build a temporary per-call client with its own cookie jar.

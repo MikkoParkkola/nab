@@ -19,7 +19,7 @@ use crate::elicitation::{
     oauth_service_name, resolve_login_cookies, run_login_with_credentials,
 };
 use crate::structured::{TOOL_TRUNCATION_LIMIT, truncate_markdown};
-use crate::tools::client::{get_session_store, persist_session};
+use crate::tools::client::{persist_session, session_login_client};
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
 
@@ -91,7 +91,14 @@ impl LoginTool {
         if !OnePasswordAuth::is_available() {
             // Elicit manual credentials when 1Password is unavailable.
             let (username, password) = elicit_credentials(runtime.as_ref(), &self.url).await?;
-            return run_login_with_credentials(&self.url, &username, &password, output).await;
+            return run_login_with_credentials(
+                &self.url,
+                &username,
+                &password,
+                self.session.as_deref(),
+                output,
+            )
+            .await;
         }
 
         // Collect all matching logins to detect ambiguity.
@@ -104,7 +111,14 @@ impl LoginTool {
             0 => {
                 // No stored credentials — elicit from user.
                 let (username, password) = elicit_credentials(runtime.as_ref(), &self.url).await?;
-                return run_login_with_credentials(&self.url, &username, &password, output).await;
+                return run_login_with_credentials(
+                    &self.url,
+                    &username,
+                    &password,
+                    self.session.as_deref(),
+                    output,
+                )
+                .await;
             }
             1 => 0,
             _ => {
@@ -149,20 +163,7 @@ impl LoginTool {
         // the flow adds the supplied cookies to the client's store, never as a
         // fixed Cookie header that would hide cookies the site sets.
         let client = if let Some(ref session_name) = self.session {
-            let store = get_session_store().await;
-            let entry = store
-                .get_or_create(session_name, None, Some(&self.url))
-                .await
-                .map_err(|e| CallToolError::from_message(e.to_string()))?;
-            let _ = writeln!(output, "   Session: {session_name}");
-            if store.take_discarded(session_name) {
-                output.push_str(
-                    "   Note: this session was saved by an older nab and was discarded; \
-                     logging in again\n",
-                );
-            }
-            AcceleratedClient::from_session(&entry)
-                .map_err(|e| CallToolError::from_message(e.to_string()))?
+            session_login_client(session_name, &self.url, &mut output).await?
         } else {
             AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?
         };
