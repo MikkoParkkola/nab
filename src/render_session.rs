@@ -1048,6 +1048,25 @@ pub(crate) mod tests {
         hold_continue_response: Option<Duration>,
         /// Commit a main-frame document during the namespace challenge.
         challenge_commit: bool,
+        /// Before every DOM read reply, admit and commit a new document.
+        new_document_each_read: bool,
+    }
+
+    /// A new main-frame document that passes the hook: its 200 response
+    /// pauses under `loader`, then it commits.
+    fn admitted_document(loader: &str) -> Vec<Value> {
+        let mut pause = paused_request(
+            &format!("doc-{loader}"),
+            RENDERED_URL,
+            "Document",
+            Some(200),
+            None,
+        );
+        pause["params"]["networkId"] = json!(loader);
+        let commit = json!({
+            "frame": { "id": "frame-main", "loaderId": loader, "url": RENDERED_URL }
+        });
+        vec![pause, mock_cdp_event("Page.frameNavigated", &commit)]
     }
 
     /// How the document the render reads reaches the Document response hook.
@@ -1304,6 +1323,11 @@ pub(crate) mod tests {
                     }
                     if method == "Runtime.evaluate" {
                         outgoing.extend(script.before_dom.iter().cloned());
+                        if script.new_document_each_read {
+                            let log = seen.lock().unwrap();
+                            let reads = log.iter().filter(|c| c["method"] == method).count();
+                            outgoing.extend(admitted_document(&format!("loader-read-{reads}")));
+                        }
                     }
                     outgoing.push(reply);
                     if method == "Page.navigate" {
@@ -2260,6 +2284,38 @@ pub(crate) mod tests {
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
         assert_eq!(r.outcome, Ok(()));
+    }
+
+    /// How many DOM reads nab made.
+    fn dom_reads(sent: &[Value]) -> usize {
+        sent.iter()
+            .filter(|c| c["method"] == "Runtime.evaluate")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn proxy_admitted_document_during_the_read_is_read_again() {
+        // loader-2 passes the hook and commits while the DOM is read: the
+        // DOM returned must be the latest document's, so it is read again.
+        let script = Peer {
+            before_dom: admitted_document("loader-2"),
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+        assert_eq!(dom_reads(&r.sent), 2, "the new document was not read");
+    }
+
+    #[tokio::test]
+    async fn proxy_document_changing_on_every_read_fails() {
+        let script = Peer {
+            new_document_each_read: true,
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains("changed documents"), "{error:?}");
+        assert_eq!(dom_reads(&r.sent), 2, "more than one re-read");
     }
 
     #[tokio::test]
