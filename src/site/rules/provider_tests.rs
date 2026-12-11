@@ -89,6 +89,83 @@ fn twitter_provider_matches_direct_article_urls() {
 }
 
 #[test]
+fn twitter_rule_and_article_predicate_agree_on_article_urls() {
+    // The twitter rule claims article URLs so they are classified as X, and
+    // `url_class::is_x_article_url` routes them to the authed render. The
+    // two must agree on every article-shaped URL (the TOML cannot call the
+    // Rust predicate, so this test is what keeps them in step).
+    let p = twitter_provider();
+    // Every candidate host, scheme and article-shaped path, crossed: a host
+    // or path form added to only one side shows up as a disagreement.
+    let hosts = [
+        "x.com",
+        "twitter.com",
+        "www.x.com",
+        "www.twitter.com",
+        "mobile.x.com",
+        "mobile.twitter.com",
+        "m.x.com",
+        "m.twitter.com",
+        "api.x.com",
+        "api.twitter.com",
+        "X.COM",
+        "TWITTER.COM",
+        "fxtwitter.com",
+        "api.fxtwitter.com",
+        "vxtwitter.com",
+        "fixupx.com",
+        "nitter.net",
+        "xtwitter.com",
+        "evil.test/x.com",
+        "evil.test/twitter.com",
+        "x.com:443",
+        "twitter.com:80",
+        "www.x.com:8443",
+        "evil.test@x.com",
+    ];
+    let paths = [
+        "/i/article/1",
+        "/i/article/123?s=20",
+        "/i/article/123#top",
+        "/i/article/123/",
+        "/i/article/123abc",
+        "/i/article/123abc?next=/status/456",
+        "/i/article/١٢٣",
+        "/i/article/abc",
+        "/i/article/",
+        "/i/articles/1",
+        "/I/ARTICLE/1",
+    ];
+    for scheme in ["https", "http", "HTTPS", "ftp"] {
+        for host in hosts {
+            for path in paths {
+                let url = format!("{scheme}://{host}{path}");
+                assert_eq!(
+                    p.matches(&url),
+                    crate::url_class::is_x_article_url(&url),
+                    "rule and predicate disagree on {url}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn twitter_rule_matches_only_status_urls_its_rewrite_can_serve() {
+    // The rewrite captures one handle segment before /status/. A URL it
+    // cannot rewrite (`/i/web/status/<id>`) used to match anyway and send a
+    // doomed JSON request to x.com; it is now left to the normal fetch.
+    let p = twitter_provider();
+    assert!(!p.matches("https://x.com/i/web/status/123"));
+    // A status URL with an explicit port is matched and rewritten.
+    assert!(p.matches("https://x.com:443/naval/status/123"));
+    assert_eq!(
+        p.rewrite_url("https://x.com:443/naval/status/123"),
+        "https://api.fxtwitter.com/naval/status/123"
+    );
+}
+
+#[test]
 fn twitter_provider_does_not_match_mirror_article_hosts() {
     // GIVEN: the twitter provider
     let p = twitter_provider();
@@ -288,6 +365,68 @@ async fn refused_fetch_names_the_status_and_the_remedy() {
             assert!(msg.contains("--cookies"), "{msg}");
         }
     }
+}
+
+#[tokio::test]
+async fn failed_primary_without_fallbacks_names_the_failure() {
+    // A rule with no fallbacks whose primary request fails (here HTTP 500)
+    // must say the request failed and why, not that the API answered with a
+    // not-found envelope.
+    let port = serve_status(500).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let err = refusal_fixture_provider()
+        .extract(&url, &client, None, None)
+        .await
+        .expect_err("a failed primary request must fail");
+    let top = err.to_string();
+    assert!(top.contains("primary request failed"), "{top}");
+    assert!(
+        top.contains("/api"),
+        "the top line names the request: {top}"
+    );
+    let full = format!("{err:#}");
+    assert!(full.contains("500"), "{full}");
+    assert!(!full.contains("not-found envelope"), "{full}");
+    // The cause stays a typed source, not just text.
+    assert!(
+        err.chain()
+            .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some()),
+        "source chain lost: {full}"
+    );
+}
+
+#[tokio::test]
+async fn failed_primary_with_empty_fallbacks_keeps_the_primary_cause() {
+    // The primary fails (HTTP 500) and the fallback recovers nothing without
+    // a refusal: the error still names the failed primary request and keeps
+    // its cause as a typed source.
+    let port = serve_status(500).await;
+    let provider = local_rule_with_fallbacks(
+        r#"
+[[fallback]]
+rewrite_from = "^(BASE)/.*"
+rewrite_to = "$1/page"
+type = "html"
+
+[fallback.css]
+body = "article"
+"#,
+    );
+    let client = AcceleratedClient::new().unwrap();
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let err = provider
+        .extract(&url, &client, None, None)
+        .await
+        .expect_err("nothing was recovered");
+    let full = format!("{err:#}");
+    assert!(full.contains("primary request failed"), "{full}");
+    assert!(full.contains("500"), "{full}");
+    assert!(
+        err.chain()
+            .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some()),
+        "primary cause lost: {full}"
+    );
 }
 
 #[tokio::test]

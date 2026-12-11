@@ -170,9 +170,11 @@ enum Commands {
         /// navigation, wait for the post-hydration XHR to paint, then convert the
         /// rendered DOM to markdown.
         ///
-        /// X long-form Article URLs (`x.com/i/article/<id>`) take this path
-        /// automatically. Requires a build with the `browser` feature and a Chrome
-        /// running on `--remote-debugging-port=9222`.
+        /// X long-form Article URLs (`x.com/i/article/<id>`, and the same path on
+        /// `twitter.com`) take this path automatically when their text is asked
+        /// for. Requires a build with the `browser` feature and a Chrome running
+        /// on `--remote-debugging-port=9222`; without the feature, fetching an
+        /// Article as text fails at once with that remedy.
         #[arg(long)]
         render_dom: bool,
 

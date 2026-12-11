@@ -386,6 +386,29 @@ impl ApiRuleProvider {
         (HashMap::new(), refusals)
     }
 
+    /// The error when the primary request recovered nothing and no fallback
+    /// made up for it: a refusal (`refused`) gets its named error; otherwise a
+    /// failed request is not an API answer, so it is named as a failure with
+    /// its cause kept as the error's source. `None` when the primary did not
+    /// fail (an empty or not-found answer), for the caller to word.
+    fn primary_failure(
+        &self,
+        api_url: &str,
+        cookies: Option<&str>,
+        refused: Option<u16>,
+        primary_error: Option<anyhow::Error>,
+    ) -> Option<anyhow::Error> {
+        if let Some(status) = refused {
+            return Some(refusal_error(&self.config.site.name, status, cookies));
+        }
+        primary_error.map(|e| {
+            e.context(format!(
+                "primary request failed for rule '{}' via '{api_url}'",
+                self.config.site.name
+            ))
+        })
+    }
+
     /// The status of the first refused fallback that was to supply a field
     /// still missing from `fields`. A refusal whose fields all came from
     /// elsewhere does not matter.
@@ -714,6 +737,7 @@ impl SiteProvider for ApiRuleProvider {
         // `Ok(None)` → API-level not-found; `Err` → HTTP/parse failure.
         // Both cases trigger fallback or a bail with a clear message.
         let mut refused: Option<u16> = None;
+        let mut primary_error: Option<anyhow::Error> = None;
         let primary_fields: Option<HashMap<String, String>> = match primary_result {
             Ok(opt) => opt,
             Err(e) => {
@@ -722,6 +746,7 @@ impl SiteProvider for ApiRuleProvider {
                     self.config.site.name
                 );
                 refused = refusal_status(&e);
+                primary_error = Some(e);
                 None
             }
         };
@@ -755,9 +780,11 @@ impl SiteProvider for ApiRuleProvider {
                     .apply_fallbacks(url, client, cookies, prefetched_html)
                     .await;
                 if fb_fields.is_empty() {
-                    let fb_refused = refusals.first().map(|&(_, status)| status);
-                    if let Some(status) = refused.or(fb_refused) {
-                        return Err(refusal_error(&self.config.site.name, status, cookies));
+                    let refused = refused.or(refusals.first().map(|&(_, status)| status));
+                    if let Some(err) =
+                        self.primary_failure(&api_url, cookies, refused, primary_error)
+                    {
+                        return Err(err);
                     }
                     bail!(
                         "content not found via '{}' and no fallback succeeded for rule '{}'",
@@ -776,8 +803,8 @@ impl SiteProvider for ApiRuleProvider {
                 );
             }
             None => {
-                if let Some(status) = refused {
-                    return Err(refusal_error(&self.config.site.name, status, cookies));
+                if let Some(err) = self.primary_failure(&api_url, cookies, refused, primary_error) {
+                    return Err(err);
                 }
                 bail!(
                     "content not found via '{}' (API returned not-found envelope) for rule '{}'",

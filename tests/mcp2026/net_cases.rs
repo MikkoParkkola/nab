@@ -155,7 +155,7 @@ fn download_warning_for(len: usize, gzip: bool) -> Result<DownloadWarning, Strin
         Caps::Empty,
     );
     let mut child = StdioChild::start_allow(allow.as_deref());
-    let exchange = child.exchange(&message, wire::LISTENER, Answer::Record);
+    let exchange = child.exchange(&message, wire::SLOW, Answer::Record);
     let result = check::stdio_tool(&exchange)?.clone();
     if check::is_error(&result) {
         return Err("isError is true".into());
@@ -406,7 +406,7 @@ fn c7_http(message: &Value) -> Check {
         Proto::Value(wire::V2026),
         None,
         Accept::JsonAndSse,
-        wire::REMOTE,
+        wire::SLOW,
     );
     let result = check::http_tool(&observed)?;
     check::text_has(result, "MicroFetch Validation Suite")?;
@@ -416,7 +416,7 @@ fn c7_http(message: &Value) -> Check {
 
 fn c7_stdio(message: &Value) -> Check {
     let mut child = StdioChild::start();
-    let exchange = child.exchange(message, wire::REMOTE, Answer::Record);
+    let exchange = child.exchange(message, wire::SLOW, Answer::Record);
     let result = check::stdio_tool(&exchange)?;
     check::text_has(result, "MicroFetch Validation Suite")?;
     check::validate_pinned("CallToolResult", result)?;
