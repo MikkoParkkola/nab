@@ -27,9 +27,34 @@ pub struct Form {
     pub is_login_form: bool,
 }
 
+/// A `type="password"` input of a form: its name and `autocomplete` value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PasswordInput {
+    pub(crate) name: String,
+    pub(crate) autocomplete: Option<String>,
+}
+
 impl Form {
     /// Parse all forms from HTML
     pub fn parse_all(html: &str) -> Result<Vec<Self>> {
+        Ok(Self::parse_with_passwords(html)?
+            .into_iter()
+            .map(|(form, _)| form)
+            .collect())
+    }
+
+    /// The first login form in `html` with its password inputs, in document
+    /// order, so a login can tell which field takes the password.
+    pub(crate) fn find_login_form_with_passwords(
+        html: &str,
+    ) -> Result<Option<(Self, Vec<PasswordInput>)>> {
+        Ok(Self::parse_with_passwords(html)?
+            .into_iter()
+            .find(|(form, _)| form.is_login_form))
+    }
+
+    /// Every form in `html`, each with its password inputs.
+    fn parse_with_passwords(html: &str) -> Result<Vec<(Self, Vec<PasswordInput>)>> {
         let document = Html::parse_document(html);
         let form_selector = Selector::parse("form").map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let input_selector = Selector::parse("input").map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -55,7 +80,7 @@ impl Form {
 
             let mut fields = HashMap::new();
             let mut hidden_fields = HashMap::new();
-            let mut has_password_field = false;
+            let mut passwords = Vec::new();
 
             // Extract input fields
             for input in form_elem.select(&input_selector) {
@@ -70,8 +95,11 @@ impl Form {
                         hidden_fields.insert(name.to_string(), value.to_string());
                     }
 
-                    if input_type == "password" {
-                        has_password_field = true;
+                    if input_type.eq_ignore_ascii_case("password") {
+                        passwords.push(PasswordInput {
+                            name: name.to_string(),
+                            autocomplete: input.value().attr("autocomplete").map(str::to_owned),
+                        });
                     }
                 }
             }
@@ -104,14 +132,17 @@ impl Form {
                 }
             }
 
-            forms.push(Form {
-                action,
-                method,
-                enctype,
-                fields,
-                hidden_fields,
-                is_login_form: has_password_field,
-            });
+            forms.push((
+                Form {
+                    action,
+                    method,
+                    enctype,
+                    fields,
+                    hidden_fields,
+                    is_login_form: !passwords.is_empty(),
+                },
+                passwords,
+            ));
         }
 
         Ok(forms)

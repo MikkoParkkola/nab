@@ -254,9 +254,12 @@ pub(crate) async fn elicit_oauth_url(
 /// Resolve the cookie header to use for login.
 ///
 /// When `explicit_cookies` is provided (the tool's `cookies` parameter), use it
-/// directly.  Otherwise, offer multi-select elicitation so the user can choose
-/// one or more browser cookie stores; cookies from all selected stores are
-/// concatenated with `"; "` as separator.
+/// directly.  Otherwise, for an HTTPS login URL, offer multi-select
+/// elicitation so the user can choose one or more browser cookie stores;
+/// cookies from all selected stores are concatenated with `"; "` as
+/// separator. A plain-HTTP login gets no browser cookies, and is not asked
+/// for them: they are picked by host name, and over HTTP they would go out
+/// in cleartext.
 ///
 /// # Errors
 ///
@@ -269,16 +272,14 @@ pub(crate) async fn resolve_login_cookies(
     if let Some(cookie) = explicit_cookies {
         return Ok(Some(cookie.to_string()));
     }
+    let Some(domain) = browser_cookie_host(url) else {
+        return Ok(None);
+    };
 
     let sources = elicit_cookie_sources(runtime, url).await?;
     if sources.is_empty() {
         return Ok(None);
     }
-
-    let domain = url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(std::string::ToString::to_string))
-        .unwrap_or_default();
 
     let combined = sources
         .iter()
@@ -294,6 +295,40 @@ pub(crate) async fn resolve_login_cookies(
     } else {
         Some(combined)
     })
+}
+
+/// The host whose browser cookies a login at `url` may use: only an HTTPS
+/// URL's, so cookies picked by host name never go out over plain HTTP.
+fn browser_cookie_host(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    url.host_str().map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{browser_cookie_host, resolve_login_cookies};
+
+    #[test]
+    fn browser_cookies_are_offered_only_for_an_https_login() {
+        assert_eq!(
+            browser_cookie_host("https://example.com/login").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(browser_cookie_host("http://example.com/login"), None);
+        assert_eq!(browser_cookie_host("not a url"), None);
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_login_is_not_asked_for_browser_cookies() {
+        // No runtime: asking would fail, so Ok(None) shows nothing was asked.
+        let cookies = resolve_login_cookies("http://example.com/login", None, None).await;
+        assert!(matches!(cookies, Ok(None)));
+        let asked = resolve_login_cookies("https://example.com/login", None, None).await;
+        assert!(asked.is_err(), "an HTTPS login still asks");
+    }
 }
 
 // ─── Multi-select cookie source elicitation ───────────────────────────────────

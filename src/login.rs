@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
 use crate::auth::{Credential, HostCheck, OnePasswordAuth, OtpRetriever, SavedLogin, host_of};
-use crate::form::Form;
+use crate::form::{Form, PasswordInput};
 use crate::http_client::AcceleratedClient;
 use crate::js_engine::JsEngine;
 
@@ -109,11 +109,12 @@ impl LoginFlow {
 
         // Step 3: Detect login form
         debug!("Detecting login form...");
-        let form_result = Form::find_login_form(&page_html).context("Failed to parse forms")?;
+        let form_result =
+            Form::find_login_form_with_passwords(&page_html).context("Failed to parse forms")?;
 
         // If no form found, try QuickJS execution for SPA forms
-        let mut form = if let Some(f) = form_result {
-            f
+        let (mut form, passwords) = if let Some(found) = form_result {
+            found
         } else {
             // Check if page has inline scripts that might render forms
             let has_inline_scripts = Self::has_inline_scripts(&page_html);
@@ -131,11 +132,11 @@ impl LoginFlow {
                                 debug!("QuickJS execution completed, re-parsing for forms...");
 
                                 // Try to find form in rendered HTML
-                                if let Ok(Some(rendered_form)) =
-                                    Form::find_login_form(&rendered_html)
+                                if let Ok(Some(rendered)) =
+                                    Form::find_login_form_with_passwords(&rendered_html)
                                 {
                                     info!("✓ Found login form after JavaScript execution");
-                                    rendered_form
+                                    rendered
                                 } else {
                                     warn!(
                                         "JavaScript executed but no login form found in rendered output"
@@ -255,8 +256,9 @@ impl LoginFlow {
 
         info!("Found credential: {}", credential.title);
 
-        // Step 4: Fill form with credentials
-        Self::fill_form_with_credential(&mut form, credential)?;
+        // Step 4: Fill form with credentials; refused before anything is sent
+        // when the form has no single field for the password.
+        Self::fill_form_with_credential(&mut form, &passwords, credential)?;
 
         // Step 5: Resolve the action against the page that served the form, and submit
         let mut target = SecretTarget::for_form(url, &page_url, &form, transport)?;
@@ -293,13 +295,24 @@ impl LoginFlow {
         })
     }
 
-    /// Fill form fields with credential data
+    /// Fill the login form: the password goes into the form's one
+    /// `type="password"` input (of several, the single one marked
+    /// `autocomplete="current-password"`), the username into a field
+    /// matched by name among the other visible fields.
     ///
-    /// Supports both exact field names (`email`) and nested/namespaced names
-    /// like Rails (`user_session[email]`), Django (`auth-email`), or
-    /// generic patterns (`login_email`).
-    #[allow(clippy::unnecessary_wraps)] // API consistency: callers use ? operator
-    fn fill_form_with_credential(form: &mut Form, credential: &Credential) -> Result<()> {
+    /// Username names may be exact (`email`) or nested/namespaced, like Rails
+    /// (`user_session[email]`), Django (`auth-email`), or generic patterns
+    /// (`login_email`).
+    ///
+    /// # Errors
+    ///
+    /// Fails, before anything is sent, when the credential has a password
+    /// and the form has no single password input to take it.
+    fn fill_form_with_credential(
+        form: &mut Form,
+        passwords: &[PasswordInput],
+        credential: &Credential,
+    ) -> Result<()> {
         // Common username field name patterns
         let username_patterns = [
             "username",
@@ -311,23 +324,28 @@ impl LoginFlow {
             "user_email",
             "email_address",
         ];
-        // Common password field name patterns
-        let password_patterns = ["password", "pass", "passwd", "pwd"];
 
-        // Find and fill username field
-        if let Some(ref username) = credential.username
-            && let Some(key) = Self::find_matching_field(&form.fields, &username_patterns)
-        {
-            debug!("Filling username field: {}", key);
-            form.fields.insert(key, username.clone());
-        }
-
-        // Find and fill password field
-        if let Some(ref password) = credential.password
-            && let Some(key) = Self::find_matching_field(&form.fields, &password_patterns)
-        {
+        if let Some(ref password) = credential.password {
+            let key = password_field(passwords)?.to_owned();
             debug!("Filling password field: {}", key);
             form.fields.insert(key, password.clone());
+        }
+
+        // The username goes into a visible field that does not take a password.
+        if let Some(ref username) = credential.username {
+            let candidates: std::collections::HashMap<String, String> = form
+                .fields
+                .iter()
+                .filter(|(name, _)| {
+                    !form.hidden_fields.contains_key(*name)
+                        && !passwords.iter().any(|p| &p.name == *name)
+                })
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            if let Some(key) = Self::find_matching_field(&candidates, &username_patterns) {
+                debug!("Filling username field: {}", key);
+                form.fields.insert(key, username.clone());
+            }
         }
 
         Ok(())
@@ -583,6 +601,34 @@ pub struct LoginResult {
     pub final_url: String,
     pub body: String,
     pub message: String,
+}
+
+/// The input that takes the password: the form's only `type="password"`
+/// input, or, of several, the single one marked
+/// `autocomplete="current-password"` (a sign-up or change-password form has
+/// a new and a confirm field). Anything else is ambiguous and refused.
+fn password_field(passwords: &[PasswordInput]) -> Result<&str> {
+    let is_current = |p: &&PasswordInput| {
+        p.autocomplete.as_deref().is_some_and(|a| {
+            a.split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("current-password"))
+        })
+    };
+    match passwords {
+        [] => anyhow::bail!("Refusing to log in: the login form has no password field"),
+        [only] => Ok(&only.name),
+        several => {
+            let mut current = several.iter().filter(is_current);
+            match (current.next(), current.next()) {
+                (Some(input), None) => Ok(&input.name),
+                _ => anyhow::bail!(
+                    "Refusing to log in: the login form has {} password fields and no single \
+                     one is marked as the current password",
+                    several.len()
+                ),
+            }
+        }
+    }
 }
 
 /// Hop limit for a login page fetch, and for the redirects of a password or
@@ -858,7 +904,11 @@ mod tests {
             passkey_credential_id: None,
         };
 
-        LoginFlow::fill_form_with_credential(&mut form, &credential).unwrap();
+        let passwords = [PasswordInput {
+            name: "password".to_owned(),
+            autocomplete: None,
+        }];
+        LoginFlow::fill_form_with_credential(&mut form, &passwords, &credential).unwrap();
 
         assert_eq!(form.fields.get("username"), Some(&"testuser".to_string()));
         assert_eq!(form.fields.get("password"), Some(&"testpass".to_string()));
@@ -1998,6 +2048,77 @@ mod tests {
         let expected = [
             ("auth-email".to_owned(), "me@example.com".to_owned()),
             ("auth-password".to_owned(), "hunter2".to_owned()),
+        ];
+        assert_eq!(form_pairs(&bodies[1]), expected);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn typed_r2b_the_password_goes_to_the_password_input_whatever_its_name() {
+        const FORM: &str = r#"<form method="post" action="session">
+            <input name="login"><input type="password" name="secret_value"></form>"#;
+        let (port, server) = serve(vec![
+            ("/login", page(FORM)),
+            ("/session", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let (seen, bodies) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session"]);
+        let expected = [
+            ("login".to_owned(), "me".to_owned()),
+            ("secret_value".to_owned(), "hunter2".to_owned()),
+        ];
+        assert_eq!(form_pairs(&bodies[1]), expected);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn typed_r2b_two_unmarked_password_inputs_are_refused_before_sending() {
+        const FORM: &str = r#"<form method="post" action="session">
+            <input name="username"><input type="password" name="password">
+            <input type="password" name="password_confirm"></form>"#;
+        let (port, server) = serve(vec![
+            ("/login", page(FORM)),
+            ("/session", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login"], "nothing is submitted");
+        let message = result.expect_err("ambiguous password field").to_string();
+        assert!(message.contains("2 password fields"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn typed_r2b_of_two_password_inputs_the_current_password_one_is_used() {
+        const FORM: &str = r#"<form method="post" action="session">
+            <input name="username">
+            <input type="password" name="new_pw" autocomplete="new-password">
+            <input type="password" name="pw" autocomplete="current-password"></form>"#;
+        let (port, server) = serve(vec![
+            ("/login", page(FORM)),
+            ("/session", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let (_, bodies) = server.await.unwrap();
+        let expected = [
+            ("new_pw".to_owned(), String::new()),
+            ("pw".to_owned(), "hunter2".to_owned()),
+            ("username".to_owned(), "me".to_owned()),
         ];
         assert_eq!(form_pairs(&bodies[1]), expected);
         assert!(result.unwrap().success);
