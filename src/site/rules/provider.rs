@@ -386,6 +386,38 @@ impl ApiRuleProvider {
         (HashMap::new(), refusals)
     }
 
+    /// Fill the fields the primary left missing or empty from the fallbacks,
+    /// returning the fallbacks that were refused.
+    async fn top_up_from_fallbacks(
+        &self,
+        fields: &mut HashMap<String, String>,
+        original_url: &str,
+        client: &AcceleratedClient,
+        cookies: Option<&str>,
+        prefetched_html: Option<&[u8]>,
+    ) -> Vec<(usize, u16)> {
+        let (fb_fields, refusals) = self
+            .apply_fallbacks(original_url, client, cookies, prefetched_html)
+            .await;
+        for (k, v) in fb_fields {
+            if fields.get(&k).is_none_or(String::is_empty) {
+                fields.insert(k, v);
+            }
+        }
+        refusals
+    }
+
+    /// Whether a fallback has work to do: a field some fallback supplies is
+    /// missing or empty after the primary.
+    fn fallback_needed(&self, fields: &HashMap<String, String>) -> bool {
+        self.config.fallback.iter().any(|fb| {
+            fb.css
+                .keys()
+                .chain(fb.json.0.keys())
+                .any(|name| fields.get(name).is_none_or(String::is_empty))
+        })
+    }
+
     /// The error when the primary request recovered nothing and no fallback
     /// made up for it: a refusal (`refused`) gets its named error; otherwise a
     /// failed request is not an API answer, so it is named as a failure with
@@ -753,20 +785,12 @@ impl SiteProvider for ApiRuleProvider {
 
         // Refused fallbacks, judged once every extraction path has run.
         let mut fallback_refusals = Vec::new();
+        let mut primary_nonempty = false;
         let mut fields = match primary_fields {
-            Some(mut f) if !f.is_empty() => {
-                // Primary succeeded — if fallbacks are configured, use them to fill
-                // any fields that the primary API didn't return (e.g., SE API returns
-                // metadata but not body without an app key).
-                if !self.config.fallback.is_empty() {
-                    let (fb_fields, refusals) = self
-                        .apply_fallbacks(url, client, cookies, prefetched_html)
-                        .await;
-                    for (k, v) in fb_fields {
-                        f.entry(k).or_insert(v);
-                    }
-                    fallback_refusals = refusals;
-                }
+            Some(f) if !f.is_empty() => {
+                // Primary succeeded: fallbacks only top up what is still
+                // missing once the additional fetches have run (below).
+                primary_nonempty = true;
                 f
             }
             Some(_) | None if !self.config.fallback.is_empty() => {
@@ -819,6 +843,17 @@ impl SiteProvider for ApiRuleProvider {
 
         self.apply_concurrent_fetches(url, client, cookies, &mut fields)
             .await;
+
+        // Ordering matters: the additional and concurrent fetches read only the
+        // original URL, never `fields`, and may themselves supply fields a
+        // fallback also lists (Stack Overflow's `ans_body`). Running the
+        // fallbacks last means a field the API already filled costs no request
+        // (MIK-11313). If a fetch ever consumes `fields`, revisit this order.
+        if primary_nonempty && self.fallback_needed(&fields) {
+            fallback_refusals = self
+                .top_up_from_fallbacks(&mut fields, url, client, cookies, prefetched_html)
+                .await;
+        }
 
         // Partial content must not hide a refusal of the fallback that was
         // to supply what is still missing (e.g. the body).

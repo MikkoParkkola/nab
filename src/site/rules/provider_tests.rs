@@ -621,6 +621,139 @@ async fn fallback_refusal_is_named_when_primary_lacks_the_body() {
 }
 
 #[tokio::test]
+async fn complete_primary_does_not_request_the_fallback() {
+    // The primary supplies every field the template uses: the HTML fallback
+    // must not be requested (a wasted round trip and a false warning).
+    let (port, seen) = serve_api_else_status(r#"{"title":"T","body":"B"}"#, 403).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let content = fallback_fixture_provider(LOCAL_BASE)
+        .extract(&url, &client, None, None)
+        .await
+        .expect("a complete primary succeeds");
+    assert_eq!(content.markdown, "T B");
+    assert_eq!(*seen.lock().unwrap(), ["/api ua=nab-fixture-agent"]);
+}
+
+#[tokio::test]
+async fn incomplete_primary_still_requests_the_fallback() {
+    let (port, seen) = serve_api_else_status(r#"{"title":"Only a title"}"#, 403).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let result = fallback_fixture_provider(LOCAL_BASE)
+        .extract(&url, &client, None, None)
+        .await;
+    assert!(result.is_err(), "the refused fallback must still surface");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["/api ua=nab-fixture-agent", "/page ua=nab-fixture-agent"]
+    );
+}
+
+/// Serve `api_body` at `/api` and `page_body` (HTML) at every other path.
+async fn serve_api_and_page(api_body: &'static str, page_body: &'static str) -> u16 {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let request = read_request_head(&mut socket).await;
+            let (content_type, body) = if request.split(' ').nth(1).unwrap_or("").ends_with("/api")
+            {
+                ("application/json", api_body)
+            } else {
+                ("text/html", page_body)
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn fallback_fills_a_field_the_primary_returned_empty() {
+    let port = serve_api_and_page(
+        r#"{"title":"T","body":""}"#,
+        "<html><body><h1>Other</h1><article>Recovered</article></body></html>",
+    )
+    .await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let content = fallback_fixture_provider(LOCAL_BASE)
+        .extract(&url, &client, None, None)
+        .await
+        .expect("the fallback recovers the empty body");
+    assert_eq!(content.markdown, "T Recovered");
+}
+
+#[tokio::test]
+async fn additional_fetch_that_fills_the_field_makes_no_fallback_request() {
+    // The fallback lists `ans_body`, which the additional fetch supplies:
+    // nothing is missing after it, so the fallback is never requested.
+    let (port, seen) = serve_api_else_status(r#"{"title":"T","body":"B"}"#, 403).await;
+    let provider = make_provider(
+        &r#"
+[site]
+name = "additional-fixture"
+patterns = ["^BASE"]
+
+[rewrite]
+from = "^(BASE)/.*"
+to = "$1/api"
+
+[request]
+client = "standard"
+headers = { "User-Agent" = "nab-fixture-agent" }
+
+[json]
+title = ".title"
+body = ".body"
+
+[template]
+format = "{title} {body} {ans_body}"
+
+[[fallback]]
+rewrite_from = "^(BASE)/.*"
+rewrite_to = "$1/page"
+type = "html"
+
+[fallback.css]
+ans_body = "article"
+
+[[fetch_additional]]
+prefix = "ans"
+rewrite_from = "^(BASE)/.*"
+rewrite_to = "$1/api"
+
+[fetch_additional.json]
+body = ".body"
+"#
+        .replace("BASE", LOCAL_BASE),
+    );
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let content = provider
+        .extract(&url, &client, None, None)
+        .await
+        .expect("the additional fetch supplies ans_body");
+    assert_eq!(content.markdown, "T B B");
+    assert!(
+        seen.lock().unwrap().iter().all(|r| r.starts_with("/api ")),
+        "no fallback page request: {:?}",
+        seen.lock().unwrap()
+    );
+}
+
+#[tokio::test]
 async fn standard_client_requests_keep_the_callers_proxy() {
     // A caller that routes through a proxy (or Tor) must have the primary and
     // the fallback request go through it, never direct.
