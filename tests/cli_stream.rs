@@ -54,7 +54,7 @@ fn stream_info_piped_to_closed_stdout_exits_cleanly() {
     let mut shell = std::process::Command::new("bash");
     common::use_profile(&mut shell, profile.path());
     shell
-        .arg("-lc")
+        .arg("-c")
         .arg("set -o pipefail; \"$NAB_BIN\" stream generic https://example.com/stream.m3u8 --info | true")
         .env("NAB_BIN", env!("CARGO_BIN_EXE_nab"));
 

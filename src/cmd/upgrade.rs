@@ -243,10 +243,11 @@ pub fn check_upgrade() -> Result<()> {
         }
         Some(stamp) if stamp < current => run_upgrade_inner(out, &stamp, &current, false, false),
         Some(stamp) if stamp > current => {
-            eprintln!(
+            writeln!(
+                out,
                 "warning: nab {stamp} stamp is newer than this binary ({current}); \
                  you may be running a downgraded binary"
-            );
+            )?;
             Ok(())
         }
         _ => Ok(()), // stamp == current
@@ -367,7 +368,11 @@ fn run_upgrade_inner(
     print_model_hints(out, to, quiet)?;
 
     if !quiet {
-        writeln!(out, "nab upgraded v{from} → v{to}")?;
+        if dry_run {
+            writeln!(out, "nab would upgrade v{from} → v{to}")?;
+        } else {
+            writeln!(out, "nab upgraded v{from} → v{to}")?;
+        }
     }
     out.flush()?;
 
@@ -674,7 +679,11 @@ mod tests {
 
         // THEN the notices land in the buffer
         let text = String::from_utf8(buf).unwrap();
-        assert!(text.contains("nab upgraded v0.0.1 → v0.7.1"), "got: {text}");
+        assert!(
+            text.contains("nab would upgrade v0.0.1 → v0.7.1"),
+            "got: {text}"
+        );
+        assert!(!text.contains("nab upgraded"), "got: {text}");
         assert!(text.contains("What's new since v0.0.1:"), "got: {text}");
         assert!(text.contains("(dry-run: stamp not updated)"), "got: {text}");
     }
@@ -702,6 +711,32 @@ mod tests {
         let result = run_upgrade_inner(&mut FailingWriter, &from, &to, true, false);
 
         assert!(result.is_err(), "a failed report write must be an error");
+    }
+
+    /// A writer that accepts every write but whose flush fails, like a pipe
+    /// that errors only when its buffer is drained.
+    struct FlushFails;
+
+    impl Write for FlushFails {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush refused"))
+        }
+    }
+
+    /// A failed flush fails the real run before the stamp is written, so this
+    /// never touches the home directory.
+    #[test]
+    fn run_upgrade_inner_propagates_a_failed_flush_before_the_stamp() {
+        let from = Version::parse("0.0.1").unwrap();
+        let to = Version::parse("0.7.1").unwrap();
+
+        let result = run_upgrade_inner(&mut FlushFails, &from, &to, false, false);
+
+        assert!(result.is_err(), "a failed flush must be an error");
     }
 
     /// The automatic notices go through `BestEffort`, which drops write errors.
