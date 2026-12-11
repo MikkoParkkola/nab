@@ -1002,9 +1002,9 @@ mod tests {
 
     #[test]
     fn classify_http_response_login_form_after_script_block_is_detected_on_200() {
-        let body = r#"<html><body><script>var a = 1;</script >
+        let body = r"<html><body><script>var a = 1;</script >
             <h1>Sign in to continue</h1>
-            <form><input class=pw type=password></form></body></html>"#;
+            <form><input class=pw type=password></form></body></html>";
         let diagnostic = classify_http_response(200, body).expect("login wall classification");
         assert_eq!(diagnostic.code(), "login_required");
     }
