@@ -739,6 +739,44 @@ pub async fn submit_secret_form(
     post_secret(client, &mut target, &[], &form.encode_urlencoded()).await
 }
 
+/// Log in at `url` with a username and password the user typed in.
+///
+/// RED stand-in: today's elicited-login behaviour, so the tests below show
+/// what the checked login flow must change.
+///
+/// # Errors
+///
+/// Fails when the page has no login form or the submission is refused.
+pub async fn login_with_password(
+    client: AcceleratedClient,
+    url: &str,
+    username: &str,
+    password: &str,
+    _cookies: Option<String>,
+) -> Result<LoginResult> {
+    let page = client.fetch(url).await?;
+    let page_url = page.url().to_string();
+    let page_html = page.text().await?;
+    let mut form = Form::find_login_form(&page_html)?.context("No login form found on page")?;
+    form.fields
+        .entry("username".into())
+        .or_insert_with(|| username.to_string());
+    form.fields
+        .entry("email".into())
+        .or_insert_with(|| username.to_string());
+    form.fields.insert("password".into(), password.to_string());
+    let response = submit_secret_form(&client, url, &page_url, &form).await?;
+    let final_url = response.url().to_string();
+    let success = response.status().is_success();
+    let body = response.text().await?;
+    Ok(LoginResult {
+        success,
+        final_url,
+        body,
+        message: String::new(),
+    })
+}
+
 mod secret_post;
 use secret_post::{fetch_login_page, post_secret};
 
@@ -1874,6 +1912,134 @@ mod tests {
         assert_eq!(seen, ["POST /session", "GET /step", "GET /final"]);
         assert_eq!(bodies, ["password=hunter2", "", ""]);
         assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    // ── login_with_password: a typed username and password ──────────────
+
+    /// The name/value pairs of a form body, sorted.
+    fn form_pairs(body: &str) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    #[tokio::test]
+    async fn typed_g1_a_named_session_login_page_is_approved_before_it_is_fetched() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
+        let client = AcceleratedClient::from_session(&entry).unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        // Loopback is denied for a named session, the first GET included.
+        assert_eq!(server.await.unwrap(), Vec::<String>::new());
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn typed_g2_an_https_hop_between_two_http_pages_keeps_the_password_on_https() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let back = format!("http://127.0.0.1:{port}/form");
+        let (https_port, builder, https_server) =
+            crate::tls::tests::https_login_server(redirect("302 Found", &back)).await;
+        let hop = format!("https://localhost:{https_port}/hop");
+        let plain_server = serve_with(
+            listener,
+            vec![
+                ("/login", redirect("302 Found", &hop)),
+                ("/form", page(LOGIN_FORM)),
+                ("/session", page("<p>Welcome</p>")),
+            ],
+        );
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let (https_head, _) = https_server.await.unwrap();
+        assert!(https_head.starts_with("GET /hop "), "{https_head}");
+        let (seen, _) = plain_server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "GET /form"]);
+        let message = result.expect_err("no password over HTTP").to_string();
+        assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn typed_g6_the_credentials_fill_the_form_s_own_fields_only() {
+        const FORM: &str = r#"<form method="post" action="session">
+            <input name="auth-email"><input type="password" name="auth-password"></form>"#;
+        let (port, server) = serve(vec![
+            ("/login", page(FORM)),
+            ("/session", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = login_with_password(client, &url, "me@example.com", "hunter2", None).await;
+
+        let (seen, bodies) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session"]);
+        let expected = [
+            ("auth-email".to_owned(), "me@example.com".to_owned()),
+            ("auth-password".to_owned(), "hunter2".to_owned()),
+        ];
+        assert_eq!(form_pairs(&bodies[1]), expected);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn typed_g7_supplied_cookies_reach_the_login_page_and_the_post() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result =
+            login_with_password(client, &url, "me", "hunter2", Some("seed=1".to_owned())).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(sent_cookies(&heads[0]), ["seed=1"]);
+        assert_eq!(sent_cookies(&heads[1]), ["csrf=t1", "seed=1"]);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn typed_a_login_form_shown_again_is_a_rejected_login() {
+        let (port, server) = serve(vec![
+            ("/login", page(LOGIN_FORM)),
+            ("/session", page(LOGIN_FORM)),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session"]);
+        let message = result.expect_err("not a login").to_string();
+        assert!(message.contains("Login rejected"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn typed_a_named_session_login_sends_the_session_and_site_cookies() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let entry = crate::session::build_transient_entry(Some("old=0"), Some(&url)).unwrap();
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let client = AcceleratedClient::from_test_session(&entry, server_addr).unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(sent_cookies(&heads[1]), ["csrf=t1", "old=0"]);
+        assert!(result.unwrap().success);
     }
 
     #[test]
