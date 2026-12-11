@@ -43,9 +43,9 @@ pub mod linkedin;
 pub mod rules;
 pub mod substack;
 pub mod wasm_manifest;
-mod wikipedia;
 #[cfg(feature = "wasm-providers")]
 pub mod wasm_provider;
+mod wikipedia;
 
 use anyhow::Result;
 use async_trait::async_trait;

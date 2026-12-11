@@ -41,7 +41,10 @@ impl SiteProvider for WikipediaProvider {
         let html = client
             .inner()
             .get(&api_url)
-            .header("User-Agent", "nab/0.5 (https://github.com/MikkoParkkola/nab)")
+            .header(
+                "User-Agent",
+                "nab/0.5 (https://github.com/MikkoParkkola/nab)",
+            )
             .header("Accept", "text/html")
             .send()
             .await
@@ -66,7 +69,10 @@ fn page_html_url(url: &str) -> Option<String> {
     if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_lowercase()) {
         return None;
     }
-    let title = parsed.path().strip_prefix("/wiki/").filter(|t| !t.is_empty())?;
+    let title = parsed
+        .path()
+        .strip_prefix("/wiki/")
+        .filter(|t| !t.is_empty())?;
     Some(format!("https://{host}/api/rest_v1/page/html/{title}"))
 }
 
@@ -149,7 +155,11 @@ mod tests {
     #[test]
     fn article_has_body_headings_not_just_the_lead() {
         let md = article_content(REST_PAGE, URL).markdown;
-        assert!(md.starts_with("# Rust (programming language)"), "{}", &md[..80]);
+        assert!(
+            md.starts_with("# Rust (programming language)"),
+            "{}",
+            &md[..80]
+        );
         for heading in ["History", "Syntax and features", "Hello World program"] {
             assert!(md.contains(heading), "missing heading {heading}");
         }
@@ -171,6 +181,9 @@ mod tests {
         let c = article_content(REST_PAGE, URL);
         assert_eq!(c.metadata.platform, "Wikipedia");
         assert_eq!(c.metadata.canonical_url, URL);
-        assert_eq!(c.metadata.title.as_deref(), Some("Rust (programming language)"));
+        assert_eq!(
+            c.metadata.title.as_deref(),
+            Some("Rust (programming language)")
+        );
     }
 }

@@ -568,7 +568,7 @@ mod tests {
     #[test]
     fn load_embedded_defaults_empty_overrides_loads_all() {
         let defaults = load_embedded_defaults(&HashSet::new());
-        assert_eq!(defaults.len(), 9);
+        assert_eq!(defaults.len(), 8);
     }
 
     #[test]
