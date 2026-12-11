@@ -26,6 +26,7 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::analyze::{TranscribeOptions, TranscriptionResult, default_backend};
+use crate::http_client::{AcceleratedClient, SafeFetchConfig};
 
 // ─── URL detection ─────────────────────────────────────────────────────────────
 
@@ -131,19 +132,28 @@ pub async fn fetch_media_as_markdown(
 ) -> Result<MediaFetchResult> {
     // yt-dlp has no Apple Podcasts extractor; the iTunes lookup gives the audio URL.
     let apple = resolve_apple_episode(url).await?;
-    let source = apple.as_ref().map_or(url, |e| e.audio_url.as_str());
 
     let temp_dir = tempfile::tempdir().context("create temp dir")?;
     let wav_path = temp_dir.path().join("audio.wav");
 
-    let mut metadata = download_audio(source, &wav_path)
-        .await
-        .context("audio download via yt-dlp/ffmpeg")?;
-    metadata.url = url.to_owned();
-    if let Some(ep) = apple {
-        metadata.title = Some(ep.title);
-        metadata.uploader = ep.uploader;
-    }
+    let metadata = if let Some(ep) = apple {
+        // yt-dlp never sees the enclosure URL: nab downloads it itself.
+        let raw = temp_dir.path().join("audio_raw.bin");
+        download_apple_audio(&ep.audio_url, &raw).await?;
+        convert_to_wav(&raw, &wav_path).await?;
+        MediaMetadata {
+            title: Some(ep.title),
+            uploader: ep.uploader,
+            duration_string: None,
+            url: url.to_owned(),
+        }
+    } else {
+        let mut m = download_audio(url, &wav_path)
+            .await
+            .context("audio download via yt-dlp/ffmpeg")?;
+        m.url = url.to_owned();
+        m
+    };
 
     let backend = default_backend();
     if !backend.is_available() {
@@ -253,8 +263,13 @@ enum Launch {
 }
 
 fn spawn_failure(program: &'static str, e: &std::io::Error) -> YtdlpFailure {
+    let launch = if e.kind() == std::io::ErrorKind::NotFound {
+        Launch::Missing
+    } else {
+        Launch::Broken
+    };
     YtdlpFailure {
-        launch: Launch::Missing,
+        launch,
         program,
         stderr: e.to_string(),
     }
@@ -268,23 +283,46 @@ enum Retry {
     GiveUp,
 }
 
+/// yt-dlp's words for a login, age or bot check, matched in `ERROR` lines only.
+const LOGIN_PHRASES: &[&str] = &[
+    "sign in to confirm",
+    "requires login",
+    "login required",
+    "log in",
+    "age-restricted",
+    "confirm your age",
+    "not a bot",
+    "use --cookies",
+];
+
+/// Lowercased `stderr` with every URL token removed, so a keyword inside an
+/// echoed URL never classifies a failure.
+fn lines_without_urls(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .map(|l| {
+            l.split_whitespace()
+                .filter(|t| !t.contains("://"))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        })
+        .collect()
+}
+
 fn classify_stderr(stderr: &str) -> FailureKind {
-    let s = stderr.to_lowercase();
-    if s.contains("is older than") || s.contains("outdated") {
-        FailureKind::Outdated
-    } else if [
-        "sign in",
-        "log in",
-        "login",
-        "age-restricted",
-        "your age",
-        "not a bot",
-        "--cookies",
-    ]
-    .iter()
-    .any(|m| s.contains(m))
-    {
+    let lines = lines_without_urls(stderr);
+    let login = lines
+        .iter()
+        .filter(|l| l.starts_with("error"))
+        .any(|l| LOGIN_PHRASES.iter().any(|p| l.contains(p)));
+    if login {
         FailureKind::NeedsLogin
+    } else if lines
+        .iter()
+        .any(|l| l.contains("is older than") || l.contains("outdated"))
+    {
+        FailureKind::Outdated
     } else {
         FailureKind::Other
     }
@@ -319,10 +357,12 @@ fn ytdlp_args<'a>(url: &'a str, out: &'a str, cookies: Option<&'a str>) -> Vec<&
         "%(title)s\n%(uploader)s\n%(duration_string)s",
         "--no-simulate",
     ];
-    if let Some(browser) = cookies {
-        args.extend(["--cookies-from-browser", browser]);
+    // The user's yt-dlp config may set cookie options; only the auth retry uses them.
+    match cookies {
+        Some(browser) => args.extend(["--cookies-from-browser", browser]),
+        None => args.extend(["--no-cookies-from-browser", "--no-cookies"]),
     }
-    args.extend(["-o", out, url]);
+    args.extend(["-o", out, "--", url]);
     args
 }
 
@@ -343,7 +383,7 @@ fn parse_metadata(stdout: &str, url: &str) -> MediaMetadata {
 }
 
 fn failure_message(failure: &YtdlpFailure) -> String {
-    let stderr = failure.stderr.trim();
+    let stderr = sanitize_urls(failure.stderr.trim());
     if failure.launch != Launch::Ran {
         return format!(
             "{} could not be started (is it installed?): {stderr}",
@@ -353,33 +393,72 @@ fn failure_message(failure: &YtdlpFailure) -> String {
     // yt-dlp's own `ERROR:` lines say what went wrong; warnings are noise.
     let errors: Vec<&str> = stderr.lines().filter(|l| l.contains("ERROR")).collect();
     let detail = if errors.is_empty() {
-        stderr.to_owned()
+        stderr.clone()
     } else {
         errors.join("\n")
     };
-    format!("yt-dlp failed: {detail}")
+    format!("{} failed: {detail}", failure.program)
 }
 
-/// Strip userinfo, query and fragment from every URL in `text`.
+/// Strip userinfo, query and fragment from every URL in `text`; a URL that
+/// does not parse is replaced outright.
 fn sanitize_urls(text: &str) -> String {
-    text.to_owned()
+    fn token(t: &str) -> String {
+        let Some(at) = t.find("://") else {
+            return t.to_owned();
+        };
+        let start = t[..at]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |i| i + 1);
+        let rest = &t[start..];
+        let core = rest.trim_end_matches(|c: char| "'\")>],.;:".contains(c));
+        let clean = match url::Url::parse(core) {
+            Ok(mut u) => {
+                let _ = u.set_username("");
+                let _ = u.set_password(None);
+                u.set_query(None);
+                u.set_fragment(None);
+                u.to_string()
+            }
+            Err(_) => "<url>".to_owned(),
+        };
+        format!("{}{clean}{}", &t[..start], &rest[core.len()..])
+    }
+    text.lines()
+        .map(|l| l.split(' ').map(token).collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
+
+/// Largest Apple podcast enclosure nab will download (bytes).
+const APPLE_AUDIO_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Largest iTunes lookup response nab will read (bytes).
+const LOOKUP_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// The enclosure URL from an Apple lookup, accepted only as plain http(s).
 fn apple_audio_url(raw: &str) -> Result<url::Url> {
-    Ok(url::Url::parse(raw)?)
+    let u = url::Url::parse(raw).context("Apple episode audio URL is not a valid URL")?;
+    anyhow::ensure!(
+        matches!(u.scheme(), "http" | "https"),
+        "Apple episode audio URL must be http or https"
+    );
+    Ok(u)
 }
 
 /// Lookup URLs to try in order: the episode by its own id, then the show's newest 200.
 fn apple_lookup_urls(podcast: u64, episode: u64) -> [String; 2] {
-    let _ = episode;
-    let scan =
-        format!("https://itunes.apple.com/lookup?id={podcast}&entity=podcastEpisode&limit=200");
-    [scan.clone(), scan]
+    [
+        format!("https://itunes.apple.com/lookup?id={episode}"),
+        format!("https://itunes.apple.com/lookup?id={podcast}&entity=podcastEpisode&limit=200"),
+    ]
 }
 
 /// A response body as text; a body cut at the byte cap is an error.
-fn capped_text(body: &[u8], _truncated: bool) -> Result<String> {
+fn capped_text(body: &[u8], truncated: bool) -> Result<String> {
+    anyhow::ensure!(
+        !truncated,
+        "response exceeds the {LOOKUP_MAX_BYTES} byte cap"
+    );
     Ok(String::from_utf8_lossy(body).into_owned())
 }
 
@@ -436,6 +515,7 @@ async fn download_audio(url: &str, wav_path: &Path) -> Result<MediaMetadata> {
     let mut cookies: Option<&'static str> = None;
     let mut via_uvx = false;
     let mut outdated_noted = false;
+    let mut earlier: Option<String> = None;
     let run = loop {
         let args = ytdlp_args(url, out, cookies);
         let failure = match run_ytdlp(via_uvx, &args).await {
@@ -453,7 +533,9 @@ async fn download_audio(url: &str, wav_path: &Path) -> Result<MediaMetadata> {
         }
         match next_attempt(&failure, cookies.is_some(), via_uvx) {
             Retry::ViaUvx => {
-                info!("system yt-dlp unusable, retrying via uvx");
+                let why = failure_message(&failure);
+                info!("{why}; retrying via uvx");
+                earlier = Some(why);
                 via_uvx = true;
             }
             Retry::WithCookies => {
@@ -469,7 +551,10 @@ async fn download_audio(url: &str, wav_path: &Path) -> Result<MediaMetadata> {
                 );
                 cookies = Some(browser.as_str());
             }
-            Retry::GiveUp => anyhow::bail!("{}", failure_message(&failure)),
+            Retry::GiveUp => match earlier {
+                Some(why) => anyhow::bail!("{} (earlier: {why})", failure_message(&failure)),
+                None => anyhow::bail!("{}", failure_message(&failure)),
+            },
         }
     };
 
@@ -533,22 +618,59 @@ async fn resolve_apple_episode(url: &str) -> Result<Option<AppleEpisode>> {
         "Apple Podcasts show pages have no single audio file; \
          use an episode URL (it ends in ?i=<episode id>)",
     )?;
-    let lookup =
-        format!("https://itunes.apple.com/lookup?id={podcast}&entity=podcastEpisode&limit=200");
-    let body = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-        .timeout(Duration::from_secs(15))
-        .build()?
-        .get(&lookup)
-        .send()
+    let client = AcceleratedClient::new()?;
+    let cfg = SafeFetchConfig {
+        max_body_size: LOOKUP_MAX_BYTES,
+        prefer_markdown: false,
+        ..SafeFetchConfig::default()
+    };
+    let mut last_err = None;
+    for lookup in apple_lookup_urls(podcast, episode) {
+        let body = match client.fetch_safe(&lookup, &cfg).await {
+            Ok(r) if r.status.is_success() => capped_text(&r.body, r.truncated),
+            Ok(r) => Err(anyhow::anyhow!("HTTP {}", r.status)),
+            Err(e) => Err(e),
+        };
+        match body {
+            Ok(body) => {
+                if let Some(ep) = pick_apple_episode(&body, episode) {
+                    return Ok(Some(ep));
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match last_err {
+        Some(e) => Err(e.context("iTunes lookup for the Apple Podcasts episode failed")),
+        None => anyhow::bail!("episode not found in the iTunes lookup"),
+    }
+}
+
+/// Download an Apple enclosure through nab's SSRF-checked fetch (address
+/// pinned per hop, every redirect validated, size capped) into `dest`.
+async fn download_apple_audio(audio_url: &str, dest: &Path) -> Result<()> {
+    let url = apple_audio_url(audio_url)?;
+    let cfg = SafeFetchConfig {
+        max_body_size: APPLE_AUDIO_MAX_BYTES,
+        prefer_markdown: false,
+        ..SafeFetchConfig::default()
+    };
+    let resp = AcceleratedClient::new()?
+        .fetch_safe(url.as_str(), &cfg)
         .await
-        .and_then(reqwest::Response::error_for_status)
-        .context("iTunes lookup for the Apple Podcasts episode failed")?
-        .text()
+        .context("download Apple episode audio")?;
+    anyhow::ensure!(
+        resp.status.is_success(),
+        "Apple episode audio download returned HTTP {}",
+        resp.status
+    );
+    anyhow::ensure!(
+        !resp.truncated,
+        "Apple episode audio exceeds the {APPLE_AUDIO_MAX_BYTES} byte cap"
+    );
+    tokio::fs::write(dest, &resp.body)
         .await
-        .context("read iTunes lookup response")?;
-    pick_apple_episode(&body, episode)
-        .map(Some)
-        .context("episode not in the show's 200 newest episodes in the iTunes lookup")
+        .context("write Apple episode audio")
 }
 
 // ─── Markdown formatting ───────────────────────────────────────────────────────
