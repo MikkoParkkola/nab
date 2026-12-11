@@ -46,6 +46,7 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
         policy: nab::ssrf::SsrfPolicy::from_env(),
         page_load_timeout: PAGE_LOAD_TIMEOUT,
         render_timeout: RENDER_TIMEOUT,
+        cookies: Vec::new(),
     })
     .await?;
 

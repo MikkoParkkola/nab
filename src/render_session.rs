@@ -34,6 +34,9 @@ pub struct BrowserRenderOptions {
     pub page_load_timeout: Duration,
     /// Bound on the whole render; cleanup gets its own after it.
     pub render_timeout: Duration,
+    /// The caller's own cookies, as CDP `Network.CookieParam` objects, set in
+    /// the render context only (after the default context's are copied).
+    pub cookies: Vec<Value>,
 }
 
 /// The rendered page.
@@ -242,6 +245,12 @@ async fn drive_render(
         .await?;
     confirm_proxy_reachable(client, session_id, proxy).await?;
     copy_cookies(client, &options.url, context_id).await?;
+    if !options.cookies.is_empty() {
+        // Only this render's context gets them; the count only is logged.
+        tracing::debug!("setting {} caller cookie(s)", options.cookies.len());
+        let params = json!({ "cookies": options.cookies, "browserContextId": context_id });
+        client.command("Storage.setCookies", params, None).await?;
+    }
     let navigated = client
         .command("Page.navigate", json!({ "url": options.url }), session)
         .await?;
@@ -1311,6 +1320,7 @@ mod tests {
             policy: crate::ssrf::SsrfPolicy::deny_all(),
             page_load_timeout: TEST_LOAD_TIMEOUT,
             render_timeout,
+            cookies: Vec::new(),
         }
     }
 
@@ -1328,6 +1338,7 @@ mod tests {
             policy: crate::ssrf::SsrfPolicy::deny_all(),
             page_load_timeout: TEST_LOAD_TIMEOUT,
             render_timeout,
+            cookies: Vec::new(),
         })
         .await
         .map(|_| ())
@@ -2194,6 +2205,47 @@ mod tests {
         let r = proxied_render("http://1.1.1.1/page", script).await;
         let error = r.outcome.err().unwrap_or_default();
         assert!(error.contains("did not pass the document hook"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn caller_cookies_set_in_the_render_context_only() {
+        let (cdp_url, log, _, peer_task) = spawn_scripted_cdp(Peer::default()).await;
+        let mut options = test_options("http://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
+        let caller = json!({ "name": "auth", "value": "c1", "url": "http://1.1.1.1/page" });
+        options.cookies = vec![caller.clone()];
+        let outcome = render(options).await.map(|_| ()).map_err(|e| format!("{e:#}"));
+        let _ = tokio::time::timeout(PEER_WIND_DOWN, peer_task).await;
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(outcome, Ok(()));
+        let writes: Vec<&Value> = sent
+            .iter()
+            .filter(|c| c["method"].as_str().is_some_and(|m| m.ends_with(".setCookies")))
+            .collect();
+        // Every cookie write names the render context; none is on a page
+        // session or the default context.
+        for write in &writes {
+            assert_eq!(write["method"], "Storage.setCookies", "{write}");
+            assert_eq!(write["params"]["browserContextId"], "ctx-1", "{write}");
+            assert!(write.get("sessionId").is_none(), "{write}");
+        }
+        let set = writes
+            .iter()
+            .find(|w| w["params"]["cookies"].as_array().is_some_and(|c| c.contains(&caller)))
+            .expect("the caller's cookie was not set");
+        let navigate = navigate_to(&sent, "http://1.1.1.1/page").unwrap();
+        let at = sent.iter().position(|c| std::ptr::eq(c, *set)).unwrap();
+        assert!(at < navigate, "caller cookies set after navigating");
+    }
+
+    #[tokio::test]
+    async fn settle_waits_after_the_load_event() {
+        const SETTLE_MS: u64 = 600;
+        let (cdp_url, _, _, _) = spawn_scripted_cdp(Peer::default()).await;
+        let mut options = test_options("http://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
+        options.wait_ms = SETTLE_MS;
+        let started = std::time::Instant::now();
+        assert!(render(options).await.is_ok());
+        assert!(started.elapsed() >= Duration::from_millis(SETTLE_MS));
     }
 
     #[test]
