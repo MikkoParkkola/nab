@@ -637,36 +637,37 @@ fn looks_like_login_wall(body_lower: &str) -> bool {
     )
 }
 
-/// A login page needs a login-wall phrase and a real password input in the
-/// markup. Script and style text is ignored: bundles embed dialog strings such
-/// as "Sign in with" and "Forgot Password" on ordinary content pages (MIK-11318).
+/// A login page needs a login-wall phrase in visible text and a real
+/// `input[type=password]`. Script, style and template text is ignored: bundles
+/// embed dialog strings such as "Sign in with" and "Forgot Password" on
+/// ordinary content pages (MIK-11318).
 fn looks_like_login_page(body_lower: &str) -> bool {
+    use scraper::{Html, Selector};
+    // Cheap pre-check on the raw body before paying for a parse.
     if !looks_like_login_wall(body_lower) {
         return false;
     }
-    let mut markup = String::with_capacity(body_lower.len());
-    let mut rest = body_lower;
-    while let Some(start) = ["<script", "<style"]
-        .iter()
-        .filter_map(|tag| rest.find(tag).map(|i| (i, *tag)))
-        .min_by_key(|(i, _)| *i)
-    {
-        let (i, tag) = start;
-        markup.push_str(&rest[..i]);
-        let close = format!("</{}>", &tag[1..]);
-        rest = rest[i..].find(&close).map_or("", |end| &rest[i + end + close.len()..]);
+    let document = Html::parse_document(body_lower);
+    let password_input = Selector::parse("input[type=password]").expect("static password selector");
+    if document.select(&password_input).next().is_none() {
+        return false;
     }
-    markup.push_str(rest);
-    looks_like_login_wall(&markup)
-        && contains_any(
-            &markup,
-            &[
-                "type=\"password\"",
-                "autocomplete=\"current-password\"",
-                "name=\"password\"",
-                "id=\"password\"",
-            ],
-        )
+    let hidden = |tag: &str| matches!(tag, "script" | "style" | "template");
+    let visible: String = document
+        .tree
+        .nodes()
+        .filter_map(|node| node.value().as_text().map(|text| (node, text)))
+        .filter(|(node, _)| {
+            !node.ancestors().any(|a| {
+                a.value()
+                    .as_element()
+                    .is_some_and(|el| hidden(el.name()))
+            })
+        })
+        .map(|(_, text)| &**text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    looks_like_login_wall(&visible)
 }
 
 fn looks_like_password_gate(body_lower: &str) -> bool {
@@ -989,6 +990,23 @@ mod tests {
             classify_http_response(200, &body).is_none(),
             "script-only login strings must not classify a content page as login"
         );
+    }
+
+    #[test]
+    fn classify_http_response_login_phrase_in_style_or_template_is_ignored_on_200() {
+        let body = r#"<html><head><style>.x::after{content:"Sign in with"}</style></head>
+            <body><template><p>Sign in with Google</p></template>
+            <form><input type='PASSWORD'></form><p>Welcome back</p></body></html>"#;
+        assert!(classify_http_response(200, body).is_none());
+    }
+
+    #[test]
+    fn classify_http_response_login_form_after_script_block_is_detected_on_200() {
+        let body = r#"<html><body><script>var a = 1;</script >
+            <h1>Sign in to continue</h1>
+            <form><input class=pw type=password></form></body></html>"#;
+        let diagnostic = classify_http_response(200, body).expect("login wall classification");
+        assert_eq!(diagnostic.code(), "login_required");
     }
 
     #[test]
