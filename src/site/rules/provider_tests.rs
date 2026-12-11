@@ -2183,3 +2183,33 @@ async fn hackernews_item_without_comments_has_no_comment_heading() {
     assert!(!out.contains("Comment"), "{out}");
     assert!(out.contains("Y Combinator"), "{out}");
 }
+
+// ── Hacker News comment text (MIK-11323) ──────────────────────────────────
+
+/// One recorded Algolia child whose text carries numeric, hex and named
+/// entities, as the live item 1 does.
+#[tokio::test]
+async fn hackernews_item_decodes_entities_and_leaves_no_blank_slots() {
+    let (port, _seen) = serve_api_else_status(
+        r#"{"title":"Y Combinator","author":"pg","points":57,"url":"http://ycombinator.com",
+            "created_at":"2006-10-09","type":"story","children":[
+            {"author":"sama","text":"<p>said &#34;hi&#34; &amp; left &#x27;x&#x2F;y&#x27; &amp;lt;b&amp;gt;</p>"}]}"#,
+        404,
+    )
+    .await;
+    let client = AcceleratedClient::new().unwrap();
+    let out = hackernews_item_on(port)
+        .extract(
+            "https://news.ycombinator.com/item?id=1",
+            &client,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .markdown;
+    // HNTXT.1: entities decoded once; an escaped `&lt;` stays literal text.
+    assert!(out.contains(r#"said "hi" & left 'x/y' &lt;b&gt;"#), "{out}");
+    // HNTXT.2: the two missing comment slots leave no run of blank lines.
+    assert!(!out.contains("\n\n\n"), "{out:?}");
+}
