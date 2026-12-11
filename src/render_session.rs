@@ -20,10 +20,13 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 /// Bound on waiting for settlement replies, and separately on cleanup.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Bound on one whole render, for every caller.
+/// Default bound on one whole render; a caller may set its own in
+/// [`BrowserRenderOptions::render_timeout`]. Cleanup has its own deadline
+/// after it.
 pub const RENDER_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Bound on waiting for the page's load event, for every caller.
+/// Default bound on waiting for the page's load event; a caller may set its
+/// own in [`BrowserRenderOptions::page_load_timeout`].
 pub const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// What one render needs.
@@ -306,43 +309,51 @@ const DOM_SNAPSHOT: &str = "(() => { const el = document.documentElement; \
 /// Reads the shown document's DOM, then makes sure every document the main
 /// frame showed meanwhile was admitted too and that nothing was denied or
 /// overspent. The DOM returned must be the latest committed document's: when
-/// another document commits during the read, it is read once more, and a
-/// second change fails the render.
+/// any commit arrives during the read (even one back to the same loader), it
+/// is read once more, and a second change fails the render. A failed read
+/// with a commit during it counts as a change too.
 async fn read_committed_dom(
     client: &mut CdpClient,
     session_id: &str,
     options: &BrowserRenderOptions,
     proxy: &crate::render_proxy::RenderProxy,
 ) -> Result<RenderedDom> {
-    let latest = |client: &CdpClient| client.commits.last().map(|(loader, _)| loader.clone());
-    let mut target = latest(client);
+    // Commits only append, so their count tells whether any arrived.
+    let mut seen = client.commits.len();
     for _ in 0..2 {
-        let dom = read_dom(client, session_id).await?;
+        let read = read_dom(client, session_id).await?;
         if let Some(why) = unadmitted_commit(&client.commits, &client.documents) {
             bail!("{why}");
         }
         refuse_denied_main_frame(client, &options.url, proxy)?;
-        let now = latest(client);
-        if now == target {
-            return Ok(dom);
+        if client.commits.len() == seen {
+            return read;
         }
-        target = now;
+        seen = client.commits.len();
     }
     bail!("the render page changed documents while its DOM was read");
 }
 
-/// One DOM snapshot of the page, with the pauses settled during it.
-async fn read_dom(client: &mut CdpClient, session_id: &str) -> Result<RenderedDom> {
+/// One DOM snapshot of the page, with the pauses settled during it. The
+/// outer error is a CDP or settlement failure, which ends the render; the
+/// inner one is the page's evaluation failing, which a commit during the
+/// read may explain.
+async fn read_dom(client: &mut CdpClient, session_id: &str) -> Result<Result<RenderedDom>> {
     let snapshot =
         json!({ "expression": DOM_SNAPSHOT, "returnByValue": true, "awaitPromise": true });
     let reply = client
         .command("Runtime.evaluate", snapshot, Some(session_id))
         .await?;
+    // Pauses settled during the read count as well, failed evaluation or not.
+    client.await_settlements().await?;
+    Ok(snapshot_dom(&reply))
+}
+
+/// The DOM in a `Runtime.evaluate` reply, or why there is none.
+fn snapshot_dom(reply: &Value) -> Result<RenderedDom> {
     if let Some(thrown) = reply.get("exceptionDetails") {
         bail!("browser DOM extraction failed: {thrown}");
     }
-    // Pauses settled during the read count as well.
-    client.await_settlements().await?;
     let value = reply["result"]["value"].clone();
     if value.is_null() {
         bail!("CDP Runtime.evaluate gave no by-value DOM result");
@@ -351,8 +362,9 @@ async fn read_dom(client: &mut CdpClient, session_id: &str) -> Result<RenderedDo
 }
 
 /// Whether a paused response is a redirect hop Chrome will follow: a 301,
-/// 302, 303, 307 or 308 that carries a `Location`. Any other 3xx (a 300
-/// Multiple Choices, a 3xx with no `Location`) is the document Chrome shows.
+/// 302, 303, 307 or 308 that carries a non-empty `Location`. Any other 3xx
+/// (a 300 Multiple Choices, a 3xx with no or an empty `Location`) is the
+/// document Chrome shows.
 fn redirect_hop(paused: &Value) -> bool {
     let redirects = matches!(
         paused["responseStatusCode"].as_u64(),
@@ -366,6 +378,7 @@ fn redirect_hop(paused: &Value) -> bool {
             h["name"]
                 .as_str()
                 .is_some_and(|n| n.eq_ignore_ascii_case("location"))
+                && h["value"].as_str().is_some_and(|v| !v.trim().is_empty())
         });
     redirects && located
 }
@@ -384,7 +397,8 @@ struct DocumentRecord {
 enum Admission {
     /// Resumed, Chrome's reply not seen yet: never admits.
     Pending,
-    /// Loaded with a non-3xx status and Chrome accepted its resume.
+    /// Loaded, not a redirect hop (see [`redirect_hop`]), and Chrome
+    /// accepted its resume. Any other status, 3xx included, can be admitted.
     Admitted,
     /// A redirect or a failed load: resumed, never admitted.
     Refused,
@@ -1045,7 +1059,7 @@ pub(crate) mod tests {
         reject: Vec<&'static str>,
         /// Commands carrying any of these params are answered with an error.
         reject_params: Vec<&'static str>,
-        /// Events sent just before the `Runtime.evaluate` reply.
+        /// Events sent just before the first `Runtime.evaluate` reply.
         before_dom: Vec<Value>,
         /// `errorText` in the `Page.navigate` result.
         navigate_error: Option<&'static str>,
@@ -1074,6 +1088,10 @@ pub(crate) mod tests {
         challenge_commit: bool,
         /// Before every DOM read reply, admit and commit a new document.
         new_document_each_read: bool,
+        /// The first DOM read's evaluation throws.
+        fail_first_read: bool,
+        /// Each DOM read's title is `read-<n>`, counting from 1.
+        numbered_reads: bool,
     }
 
     /// A new main-frame document that passes the hook: its 200 response
@@ -1339,18 +1357,31 @@ pub(crate) mod tests {
                 if let Some(reply) = own_reply {
                     outgoing.push(reply);
                 } else {
-                    let reply = scripted_reply(&script, &cmd).await;
+                    let mut reply = scripted_reply(&script, &cmd).await;
                     if method.starts_with("Fetch.")
                         && let Some(id) = cmd["params"]["requestId"].as_str()
                     {
                         unsettled.remove(id);
                     }
                     if method == "Runtime.evaluate" {
-                        outgoing.extend(script.before_dom.iter().cloned());
+                        let reads = seen
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|c| c["method"] == method)
+                            .count();
+                        if reads == 1 {
+                            outgoing.extend(script.before_dom.iter().cloned());
+                        }
                         if script.new_document_each_read {
-                            let log = seen.lock().unwrap();
-                            let reads = log.iter().filter(|c| c["method"] == method).count();
                             outgoing.extend(admitted_document(&format!("loader-read-{reads}")));
+                        }
+                        if script.numbered_reads {
+                            reply["result"]["result"]["value"]["title"] =
+                                json!(format!("read-{reads}"));
+                        }
+                        if script.fail_first_read && reads == 1 {
+                            reply["result"]["exceptionDetails"] = json!({ "text": "Uncaught" });
                         }
                     }
                     outgoing.push(reply);
@@ -2319,15 +2350,66 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn proxy_admitted_document_during_the_read_is_read_again() {
-        // loader-2 passes the hook and commits while the DOM is read: the
-        // DOM returned must be the latest document's, so it is read again.
+        // loader-2 passes the hook and commits once, during the first DOM
+        // read: the DOM returned must be the second read's, loader-2's.
         let script = Peer {
             before_dom: admitted_document("loader-2"),
+            numbered_reads: true,
+            ..Peer::default()
+        };
+        let (cdp_url, log, _, _) = spawn_scripted_cdp(script).await;
+        let options = test_options("http://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
+        let rendered = render(options).await.unwrap();
+        assert_eq!(
+            dom_reads(&log.lock().unwrap()),
+            2,
+            "the new document was not read"
+        );
+        assert_eq!(
+            rendered.title, "read-2",
+            "the first document's DOM was returned"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_commit_away_and_back_during_the_read_is_read_again() {
+        // During the read loader-2 commits, then loader-1 again: the latest
+        // loader is the starting one, but the document changed twice.
+        let back = json!({
+            "frame": { "id": "frame-main", "loaderId": "loader-1", "url": RENDERED_URL }
+        });
+        let mut before_dom = admitted_document("loader-2");
+        before_dom.push(mock_cdp_event("Page.frameNavigated", &back));
+        let script = Peer {
+            before_dom,
             ..Peer::default()
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
         assert_eq!(r.outcome, Ok(()));
-        assert_eq!(dom_reads(&r.sent), 2, "the new document was not read");
+        assert_eq!(dom_reads(&r.sent), 2, "the first DOM was accepted");
+    }
+
+    #[tokio::test]
+    async fn proxy_failed_read_with_a_commit_is_read_again() {
+        // The first evaluation throws while loader-2 commits: that is a
+        // change, so the DOM is read again rather than the error returned.
+        let script = Peer {
+            before_dom: admitted_document("loader-2"),
+            fail_first_read: true,
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+        assert_eq!(dom_reads(&r.sent), 2);
+        // The control: with no commit the evaluation error stands.
+        let script = Peer {
+            fail_first_read: true,
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains("DOM extraction failed"), "{error:?}");
+        assert_eq!(dom_reads(&r.sent), 1);
     }
 
     #[tokio::test]
@@ -2400,6 +2482,7 @@ pub(crate) mod tests {
             (307, Some(RENDERED_URL), true),
             (308, Some(RENDERED_URL), true),
             (302, None, false),
+            (302, Some(""), false),
             (300, None, false),
             (300, Some(RENDERED_URL), false),
             (304, None, false),
