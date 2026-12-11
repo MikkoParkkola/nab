@@ -337,6 +337,11 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
 struct Wire<S> {
     stream: S,
     buf: Vec<u8>,
+    /// Set on an origin connection: every byte read from it is charged to
+    /// the render's budget as it arrives, whether it is later forwarded,
+    /// re-framed or dropped, so what goes on to the client is not charged
+    /// again (see [`pass_on`]).
+    meter: Option<Arc<Shared>>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
@@ -344,6 +349,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         Self {
             stream,
             buf: Vec::new(),
+            meter: None,
+        }
+    }
+
+    /// An origin connection, charged on read.
+    fn metered(stream: S, shared: &Arc<Shared>) -> Self {
+        Self {
+            meter: Some(Arc::clone(shared)),
+            ..Self::new(stream)
         }
     }
 
@@ -358,7 +372,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     async fn read_more(&mut self) -> std::io::Result<bool> {
         // Straight into the buffer: no stack array held across the await.
         self.buf.reserve(16 * 1024);
-        Ok(self.stream.read_buf(&mut self.buf).await? > 0)
+        let before = self.buf.len();
+        let read = self.stream.read_buf(&mut self.buf).await?;
+        if let Some(shared) = &self.meter
+            && !shared.spend(read)
+        {
+            // The bytes just read are dropped with the relay: nothing past
+            // the read that spent the budget goes anywhere.
+            self.buf.truncate(before);
+            return Err(std::io::Error::other("render byte budget spent"));
+        }
+        Ok(read > 0)
     }
 
     /// The next message head, blank line included, or `None` at end of
@@ -419,7 +443,9 @@ impl Head {
     fn request(raw: &[u8]) -> Option<Self> {
         let mut fields = [httparse::EMPTY_HEADER; MAX_FIELDS];
         let mut parsed = httparse::Request::new(&mut fields);
-        if !parsed.parse(raw).ok()?.is_complete() {
+        // The head must end exactly where the reader cut it: one ending
+        // earlier (a bare-LF blank line) would leave bytes no one framed.
+        if parsed.parse(raw).ok()? != httparse::Status::Complete(raw.len()) {
             return None;
         }
         let first = [
@@ -434,7 +460,7 @@ impl Head {
     fn response(raw: &[u8]) -> Option<Self> {
         let mut fields = [httparse::EMPTY_HEADER; MAX_FIELDS];
         let mut parsed = httparse::Response::new(&mut fields);
-        if !parsed.parse(raw).ok()?.is_complete() {
+        if parsed.parse(raw).ok()? != httparse::Status::Complete(raw.len()) {
             return None;
         }
         let first = [
@@ -453,23 +479,35 @@ impl Head {
         Self { first, headers }
     }
 
-    /// Every value of header `name` that is text.
-    fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.headers
-            .iter()
-            .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
-            .filter_map(|(_, v)| std::str::from_utf8(v).ok())
-            .map(str::trim)
+    /// The values of a framing field `name`, split into its comma-separated
+    /// elements and trimmed of SP/HTAB. `Ok(vec![])` when the field is
+    /// absent; `Err` when any value holds a byte outside visible ASCII and
+    /// SP/HTAB, since the proxy would then decide on something other than
+    /// what it forwards.
+    fn framing_values(&self, name: &str) -> Result<Vec<&str>, ()> {
+        let mut out = Vec::new();
+        for (_, value) in self.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            if !value
+                .iter()
+                .all(|&b| b == b' ' || b == b'\t' || (0x21..=0x7e).contains(&b))
+            {
+                return Err(());
+            }
+            let text = std::str::from_utf8(value).map_err(|_| ())?;
+            out.extend(text.split(',').map(|v| v.trim_matches([' ', '\t'])));
+        }
+        Ok(out)
     }
 
-    /// Whether either side asked to close after this exchange.
+    /// Whether either side asked to close after this exchange. Connection
+    /// options are whole tokens: `x-close-ish` is not `close`.
     fn closes(&self, version: &str) -> bool {
-        let connection = self.values("connection").collect::<Vec<_>>().join(",");
-        let tokens = connection.to_ascii_lowercase();
+        let tokens = self.framing_values("connection").unwrap_or_default();
+        let has = |token: &str| tokens.iter().any(|t| t.eq_ignore_ascii_case(token));
         if version == "HTTP/1.0" {
-            return !tokens.contains("keep-alive");
+            return !has("keep-alive");
         }
-        tokens.contains("close")
+        has("close")
     }
 
     /// The head re-serialized with `first` as its first line, skipping
@@ -506,18 +544,32 @@ enum Framing {
 /// coding other than plain `chunked`): such a message is refused, since the
 /// proxy and the server could disagree on where it ends.
 fn framing(head: &Head, request: bool) -> Option<Framing> {
-    let lengths: Vec<&str> = head.values("content-length").collect();
-    let codings: Vec<&str> = head.values("transfer-encoding").collect();
+    let lengths = head.framing_values("content-length").ok()?;
+    let codings = head.framing_values("transfer-encoding").ok()?;
+    // A Connection field the proxy cannot read is refused like the others.
+    head.framing_values("connection").ok()?;
+    let version = if request { &head.first[2] } else { &head.first[0] };
+    if version == "HTTP/1.0" && !codings.is_empty() {
+        // RFC 9112 §6.1: Transfer-Encoding in an HTTP/1.0 message is faulty
+        // framing.
+        return None;
+    }
     match (lengths.as_slice(), codings.as_slice()) {
         ([], []) if request => Some(Framing::None),
         ([], []) => Some(Framing::UntilClose),
         ([], [coding]) if coding.eq_ignore_ascii_case("chunked") => Some(Framing::Chunked),
         (all, []) => {
-            let first = all.first()?;
-            if all.iter().any(|v| v != first) {
-                return None;
-            }
-            first.parse().ok().map(Framing::Length)
+            // Plain digits only (`+5` and `5 5` are not lengths), and every
+            // copy the same number: `005` and `5` agree.
+            let mut parsed = all.iter().map(|v| {
+                (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| v.parse::<u64>().ok())
+                    .flatten()
+            });
+            let first = parsed.next()??;
+            parsed
+                .all(|n| n == Some(first))
+                .then_some(Framing::Length(first))
         }
         _ => None,
     }
@@ -541,6 +593,21 @@ async fn send<S: AsyncWrite + Unpin>(to: &mut S, bytes: &[u8], shared: &Shared) 
     shared.spend(bytes.len()) && to.write_all(bytes).await.is_ok()
 }
 
+/// Passes on `bytes` that were read from `from`: free when `from` is a
+/// metered origin (they were charged on read), charged here otherwise. Bytes
+/// the proxy writes of its own (framing it adds, its replies) go through
+/// [`send`] instead, so every byte is charged exactly once.
+async fn pass_on<A, B>(from: &Wire<A>, to: &mut B, bytes: &[u8], shared: &Shared) -> bool
+where
+    B: AsyncWrite + Unpin,
+{
+    if from.meter.is_some() {
+        !shared.halted() && to.write_all(bytes).await.is_ok()
+    } else {
+        send(to, bytes, shared).await
+    }
+}
+
 /// Copies exactly `n` body bytes from `from` to `to`.
 async fn copy_exact<A, B>(from: &mut Wire<A>, to: &mut B, mut n: u64, shared: &Shared) -> bool
 where
@@ -553,7 +620,7 @@ where
             return false;
         };
         n -= chunk.len() as u64;
-        if !send(to, &chunk, shared).await {
+        if !pass_on(from, to, &chunk, shared).await {
             return false;
         }
     }
@@ -573,7 +640,8 @@ where
         Framing::Chunked => loop {
             // Each chunk is re-framed from its parsed size: extensions and
             // trailers are dropped (a recipient must ignore them anyway), so
-            // nothing odd in the original framing reaches the client.
+            // nothing odd in the original framing reaches the client. The
+            // size lines and the closing CRLF are the proxy's own writes.
             let Some(size_line) = from.line().await else {
                 return false;
             };
@@ -584,11 +652,18 @@ where
                 return false;
             }
             if size == 0 {
-                // Skip any trailers, up to the blank line that ends the body.
+                // Skip any trailers, up to the blank line that ends the body,
+                // within one head's worth of bytes in total.
+                let mut trailers = 0usize;
                 loop {
                     match from.line().await {
                         Some(line) if line == b"\r\n" => return send(to, b"\r\n", shared).await,
-                        Some(_) => {}
+                        Some(line) => {
+                            trailers += line.len();
+                            if trailers > MAX_HEAD {
+                                return false;
+                            }
+                        }
                         None => return false,
                     }
                 }
@@ -599,7 +674,7 @@ where
             }
             match from.line().await {
                 Some(end) if end == b"\r\n" => {
-                    if !send(to, &end, shared).await {
+                    if !pass_on(from, to, &end, shared).await {
                         return false;
                     }
                 }
@@ -609,17 +684,36 @@ where
     }
 }
 
-/// The size a chunk-size line declares: 1 to 16 hex digits, then optionally
-/// `;` and extensions, then CRLF. `None` for anything else.
+/// The size a chunk-size line declares (RFC 9112 §7.1): hex digits, then
+/// optional SP/HTAB and `;` with extensions, then CRLF. Leading zeros are
+/// allowed and do not count toward the 16-digit limit; an all-zero size is
+/// the last chunk. `None` for anything else.
 fn chunk_size(line: &[u8]) -> Option<u64> {
     let line = line.strip_suffix(b"\r\n")?;
-    let digits = line.split(|&b| b == b';').next()?;
-    let valid =
-        !digits.is_empty() && digits.len() <= 16 && digits.iter().all(u8::is_ascii_hexdigit);
-    if !valid {
+    let mut parts = line.splitn(2, |&b| b == b';');
+    let digits = parts.next()?;
+    let digits = match parts.next() {
+        // Whitespace is allowed only before an extension's `;`.
+        Some(_) => digits
+            .iter()
+            .rposition(|&b| b != b' ' && b != b'\t')
+            .map_or(&digits[..0], |end| &digits[..=end]),
+        None => digits,
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
-    u64::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
+    let significant = digits
+        .iter()
+        .position(|&b| b != b'0')
+        .map_or(&digits[..0], |start| &digits[start..]);
+    if significant.is_empty() {
+        return Some(0);
+    }
+    if significant.len() > 16 {
+        return None;
+    }
+    u64::from_str_radix(std::str::from_utf8(significant).ok()?, 16).ok()
 }
 
 /// Relays a body that ends when the upstream closes, re-framed as chunked
@@ -640,10 +734,12 @@ where
             }
         }
         let piece = std::mem::take(&mut from.buf);
-        let mut framed = format!("{:x}\r\n", piece.len()).into_bytes();
-        framed.extend_from_slice(&piece);
-        framed.extend_from_slice(b"\r\n");
-        if !send(to, &framed, shared).await {
+        // The size line and CRLF are the proxy's framing; the piece is the
+        // origin's own bytes.
+        if !send(to, format!("{:x}\r\n", piece.len()).as_bytes(), shared).await
+            || !pass_on(from, to, &piece, shared).await
+            || !send(to, b"\r\n", shared).await
+        {
             return false;
         }
     }
@@ -825,7 +921,7 @@ async fn exchange(
             refuse(&mut client.stream, "502 Bad Gateway", shared).await;
             return false;
         };
-        *upstream = Some((key, Wire::new(stream)));
+        *upstream = Some((key, Wire::metered(stream, shared)));
     }
     let Some((_, server)) = upstream.as_mut() else {
         return false;
@@ -857,8 +953,12 @@ async fn relay_response(
 ) -> Option<bool> {
     loop {
         let raw = server.head().await?;
-        let mut head = Head::response(&raw)?;
-        let first = head.first.join(" ");
+        let Some(mut head) = Head::response(&raw) else {
+            // Includes a head that ends before the reader's boundary: what
+            // came between would otherwise vanish from the body.
+            refuse(client, "502 Bad Gateway", shared).await;
+            return None;
+        };
         let status: u16 = head.first[1].parse().ok()?;
         if status == 101 {
             // An upgrade would turn this exchange into a tunnel.
@@ -867,12 +967,30 @@ async fn relay_response(
         // Framing is settled (and validated) before anything reaches the
         // client, so an ambiguous response is never half-forwarded.
         let body = response_framing(&head, method)?;
+        let mut first = head.first.join(" ");
+        let mut added = Vec::new();
         if body == Framing::UntilClose {
-            // Re-framed as chunked, so a truncated body is visible.
+            // Re-framed as chunked, so a truncated body is visible. Chunked
+            // framing needs an HTTP/1.1 status line, and the client
+            // connection closes after this body either way.
+            first = format!("HTTP/1.1 {} {}", head.first[1], head.first[2]);
             head.headers
-                .push(("transfer-encoding".to_string(), b"chunked".to_vec()));
+                .retain(|(name, _)| !name.eq_ignore_ascii_case("connection"));
+            added = vec![
+                ("transfer-encoding", b"chunked".as_slice()),
+                ("connection", b"close".as_slice()),
+            ];
+            for (name, value) in &added {
+                head.headers.push(((*name).to_string(), value.to_vec()));
+            }
         }
-        if !send(client, &head.to_wire(first.trim_end()), shared).await {
+        // The origin's own head was charged when it was read; only the
+        // fields the proxy added are charged here.
+        let own: usize = added
+            .iter()
+            .map(|(name, value)| name.len() + 2 + value.len() + 2)
+            .sum();
+        if !shared.spend(own) || !pass_on(server, client, &head.to_wire(first.trim_end()), shared).await {
             return None;
         }
         if (100..200).contains(&status) {
