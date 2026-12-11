@@ -20,7 +20,7 @@ use nab::{AcceleratedClient, OnePasswordAuth, SafeFetchConfig, SafeRequestOption
 
 use super::output::{
     BodyClass, Destination, body_class, destination_for, output_body, write_file_bytes,
-    write_stdout, write_stdout_line,
+    write_stderr, write_stdout, write_stdout_line,
 };
 use crate::OutputFormat;
 
@@ -310,7 +310,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                     &cfg.url,
                 )?;
                 if let Some(notice) = screen_notice {
-                    eprintln!("{notice}");
+                    diag!("{notice}");
                 }
                 let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
                 if !cfg.no_save {
@@ -356,7 +356,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 &cfg.url,
             )?;
             if let Some(notice) = screen_notice {
-                eprintln!("{notice}");
+                diag!("{notice}");
             }
             let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
             output_body(
@@ -426,7 +426,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // Set when the body is not the whole representation: cut at the download
     // cap, or a partial 206.
     if let Some(note) = &cap_note {
-        eprintln!("⚠️  {note}");
+        diag!("⚠️  {note}");
     }
 
     // ── WAF challenge detection + tiered solver ───────────────────────────
@@ -446,7 +446,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 nab::waf::ChallengeKind::Cloudflare => "Cloudflare",
                 nab::waf::ChallengeKind::DataDome => "DataDome",
             };
-            eprintln!(
+            diag!(
                 "⚠️  WAF challenge detected ({vendor}), mode={}…",
                 cfg.waf_mode.as_str()
             );
@@ -454,13 +454,14 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             if matches!(cfg.waf_mode, WafMode::Auto | WafMode::Replay) {
                 match nab::waf::solve_replay(&kind) {
                     Ok(solved) => {
-                        eprintln!(
+                        diag!(
                             "   replay solver returned algo={} iterations={}",
-                            solved.algo, solved.iterations
+                            solved.algo,
+                            solved.iterations
                         );
                     }
                     Err(e) => {
-                        eprintln!("   replay solver failed: {e}");
+                        diag!("   replay solver failed: {e}");
                         if matches!(cfg.waf_mode, WafMode::Replay) {
                             return Err(anyhow::anyhow!("waf replay failed: {e}"));
                         }
@@ -471,11 +472,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             // the js-engine module; the CLI defers running it until the
             // replay tier cannot proceed).
             if matches!(cfg.waf_mode, WafMode::Js) {
-                eprintln!("   js solver not yet wired in CLI — falling through");
+                diag!("   js solver not yet wired in CLI — falling through");
             }
             // Browser escape hatch.
             if matches!(cfg.waf_mode, WafMode::Browser) {
-                eprintln!("   opening default browser for manual solve (60s)…");
+                diag!("   opening default browser for manual solve (60s)…");
                 #[cfg(any(feature = "browser", feature = "browser-launcher"))]
                 {
                     let _ = nab::browser::open_and_wait(
@@ -486,7 +487,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 }
                 #[cfg(not(any(feature = "browser", feature = "browser-launcher")))]
                 {
-                    eprintln!("   (build lacks browser-launcher feature — cannot open browser)");
+                    diag!("   (build lacks browser-launcher feature — cannot open browser)");
                 }
             }
         }
@@ -623,7 +624,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         nab::security::guard_fetch_output_with_notice(&body_text, "cli_fetch", &cfg.url)?;
     // Default verbosity: say when the screen removed part of the page (MIK-8684 RAW.1).
     if let Some(notice) = screen_notice {
-        eprintln!("{notice}");
+        diag!("{notice}");
     }
 
     for warning in build_fetch_diagnostics(
@@ -635,10 +636,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         quality.as_ref(),
         cfg.html_options.allow_jina_fallback,
     ) {
-        eprintln!("⚠️  {warning}");
+        diag!("⚠️  {warning}");
     }
     if let Some(warning) = emptied_sections_diagnostic(&emptied_sections) {
-        eprintln!("⚠️  {warning}");
+        diag!("⚠️  {warning}");
     }
 
     let body_text = apply_output_token_budget(&body_text, cfg.max_output_tokens);
@@ -1217,13 +1218,13 @@ async fn recover_nextjs_content_chunks(
     format: crate::OutputFormat,
 ) -> Option<String> {
     if matches!(format, crate::OutputFormat::Full) {
-        eprintln!("   Attempting Next.js content chunk recovery...");
+        diag!("   Attempting Next.js content chunk recovery...");
     }
     let recovered = nab::util::recover_nextjs_chunks(client, html, page_url).await;
     if matches!(format, crate::OutputFormat::Full)
         && let Some(content) = recovered.as_ref()
     {
-        eprintln!("   Recovered {} chars from content chunk", content.len());
+        diag!("   Recovered {} chars from content chunk", content.len());
     }
     recovered
 }
@@ -1452,7 +1453,9 @@ fn emit_diff(url: &str, current_text: &str, format: OutputFormat) -> Result<()> 
         let output = format_diff_terminal(&diff);
         match format {
             OutputFormat::Full | OutputFormat::Compact => write_stdout(&output)?,
-            OutputFormat::Json => eprint!("{output}"),
+            // The diff is requested output, kept off stdout so JSON stays clean:
+            // a failed write is an error, and the baseline is saved only after it.
+            OutputFormat::Json => write_stderr(&output)?,
         }
     } else if matches!(format, OutputFormat::Full) {
         write_stdout_line("(no previous snapshot — storing baseline for future --diff runs)")?;
@@ -1802,7 +1805,7 @@ pub(super) fn build_client(
             Err(e) if tor && proxy.is_none() => {
                 // Tor was requested but the daemon is not running; warn and fall
                 // back to a direct connection so the caller still gets a result.
-                eprintln!("⚠️  Tor proxy unavailable ({e:#}); falling back to direct connection");
+                diag!("⚠️  Tor proxy unavailable ({e:#}); falling back to direct connection");
             }
             Err(e) => return Err(e),
         }

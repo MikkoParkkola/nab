@@ -11,6 +11,8 @@
 //! these assertions about the light handler's messages would not apply.
 
 #![cfg(not(feature = "pdf"))]
+// Test output: a skip notice on stderr is fine here.
+#![allow(clippy::disallowed_macros)]
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;

@@ -2,6 +2,9 @@
 //!
 //! Usage: `cargo run --example stream_ffmpeg <manifest_url>`
 
+// An example is a standalone program; its own stderr failing is its own business.
+#![allow(clippy::disallowed_macros)]
+
 use anyhow::Result;
 use nab::stream::backend::{StreamBackend, StreamConfig, StreamProgress};
 use nab::stream::backends::FfmpegBackend;

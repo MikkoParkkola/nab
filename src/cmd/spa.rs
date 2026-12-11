@@ -44,7 +44,7 @@ pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
     let domain = super::extract_domain(&cfg.url);
     let cookie_header = super::resolve_cookie_header(&cfg.cookies, &domain);
     if !cookie_header.is_empty() {
-        eprintln!("🍪 Loading cookies for {domain}");
+        diag!("🍪 Loading cookies for {domain}");
     }
 
     let profile = client.profile().await;
@@ -65,7 +65,7 @@ pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
     let html = response.text().await?;
     let elapsed = start.elapsed();
 
-    eprintln!("🕸️  Extracting SPA data from: {}", cfg.url);
+    diag!("🕸️  Extracting SPA data from: {}", cfg.url);
 
     let mut found_data = false;
 
@@ -116,13 +116,13 @@ async fn try_api_discovery(
     }
 
     if cfg.show_console {
-        eprintln!(
+        diag!(
             "\n🔍 Discovered {} API endpoints statically:",
             discovered_endpoints.len()
         );
         for (i, endpoint) in discovered_endpoints.iter().take(5).enumerate() {
             let method_str = endpoint.method.as_deref().unwrap_or("?");
-            eprintln!(
+            diag!(
                 "   {}. {} {} (from {})",
                 i + 1,
                 method_str,
@@ -131,7 +131,7 @@ async fn try_api_discovery(
             );
         }
         if discovered_endpoints.len() > 5 {
-            eprintln!("   ... and {} more", discovered_endpoints.len() - 5);
+            diag!("   ... and {} more", discovered_endpoints.len() - 5);
         }
     }
 
@@ -149,17 +149,17 @@ async fn try_api_discovery(
         };
 
         if cfg.show_console {
-            eprintln!("🌐 Trying endpoint: {endpoint_url}");
+            diag!("🌐 Trying endpoint: {endpoint_url}");
         }
 
         let fetch_result = fetch_json_endpoint(client, &endpoint_url, cookie_header, profile).await;
 
         if let Ok(data) = fetch_result {
-            eprintln!(
+            diag!(
                 "\n📊 Extraction complete in {:.2}ms",
                 elapsed.as_secs_f64() * 1000.0
             );
-            eprintln!("\n✅ API endpoint {endpoint_url} returned data:");
+            diag!("\n✅ API endpoint {endpoint_url} returned data:");
             output_spa_data(&data, cfg)?;
             *found_data = true;
             break;
@@ -245,7 +245,7 @@ fn try_javascript_extraction_blocking(
     elapsed: Duration,
     cfg: &SpaConfig,
 ) -> Result<()> {
-    eprintln!("\n⚙️  No embedded JSON found, trying JavaScript execution...");
+    diag!("\n⚙️  No embedded JSON found, trying JavaScript execution...");
     let mut found_data = false;
 
     let domain = super::extract_domain(&cfg.url);
@@ -272,10 +272,10 @@ fn try_javascript_extraction_blocking(
     ))?;
 
     let scripts_executed = execute_inline_scripts(html, &js_engine, cfg.show_console);
-    eprintln!("✅ Executed {scripts_executed} inline scripts");
+    diag!("✅ Executed {scripts_executed} inline scripts");
 
     if cfg.wait_ms > 0 {
-        eprintln!("⏳ Waiting {}ms for async operations...", cfg.wait_ms);
+        diag!("⏳ Waiting {}ms for async operations...", cfg.wait_ms);
         std::thread::sleep(std::time::Duration::from_millis(cfg.wait_ms));
     }
 
@@ -310,12 +310,12 @@ fn execute_inline_scripts(html: &str, js_engine: &JsEngine, show_console: bool) 
         }
 
         if show_console {
-            eprintln!("📜 Executing script ({} chars)", script_content.len());
+            diag!("📜 Executing script ({} chars)", script_content.len());
         }
 
         if let Err(e) = js_engine.eval(&script_content) {
             if show_console {
-                eprintln!("⚠️  Script execution error: {e}");
+                diag!("⚠️  Script execution error: {e}");
             }
         } else {
             scripts_executed += 1;
@@ -344,11 +344,11 @@ fn probe_spa_globals(
             && json_str != "null"
             && let Ok(data) = serde_json::from_str::<serde_json::Value>(&json_str)
         {
-            eprintln!(
+            diag!(
                 "\n📊 Extraction complete in {:.2}ms",
                 elapsed.as_secs_f64() * 1000.0
             );
-            eprintln!("\n✅ {name} found via JavaScript execution:");
+            diag!("\n✅ {name} found via JavaScript execution:");
             output_spa_data(&data, cfg)?;
             *found_data = true;
             break;
@@ -391,11 +391,11 @@ fn probe_window_object(
         .collect();
 
     if !clean_data.is_empty() {
-        eprintln!(
+        diag!(
             "\n📊 Extraction complete in {:.2}ms",
             elapsed.as_secs_f64() * 1000.0
         );
-        eprintln!("\n✅ Extracted window data via JavaScript:");
+        diag!("\n✅ Extracted window data via JavaScript:");
         let data = serde_json::Value::Object(clean_data);
         output_spa_data(&data, cfg)?;
         *found_data = true;
@@ -408,21 +408,21 @@ fn probe_window_object(
 fn report_fetch_calls(fetch_client: &FetchClient) {
     let fetched_urls = fetch_client.get_fetch_log();
     if !fetched_urls.is_empty() {
-        eprintln!("\n📡 JavaScript made {} fetch() calls:", fetched_urls.len());
+        diag!("\n📡 JavaScript made {} fetch() calls:", fetched_urls.len());
         for (i, url) in fetched_urls.iter().enumerate() {
-            eprintln!("   {}. {}", i + 1, url);
+            diag!("   {}. {}", i + 1, url);
         }
     }
 }
 
 /// Print a diagnostic failure report when no data was found.
 fn report_extraction_failure(html: &str, scripts_executed: usize, cfg: &SpaConfig) {
-    eprintln!("\n❌ No SPA data found even after JavaScript execution");
-    eprintln!("   HTML size: {} bytes", html.len());
-    eprintln!("   Scripts executed: {scripts_executed}");
+    diag!("\n❌ No SPA data found even after JavaScript execution");
+    diag!("   HTML size: {} bytes", html.len());
+    diag!("   Scripts executed: {scripts_executed}");
     if cfg.show_html {
-        eprintln!("\nHTML preview (first 500 chars):");
-        eprintln!("{}", html.chars().take(500).collect::<String>());
+        diag!("\nHTML preview (first 500 chars):");
+        diag!("{}", html.chars().take(500).collect::<String>());
     }
 }
 
@@ -436,12 +436,12 @@ fn try_extract_and_output(
 ) -> Result<()> {
     if let Some(data) = extract_script_json(html, var_name) {
         if !*found_data {
-            eprintln!(
+            diag!(
                 "\n📊 Extraction complete in {:.2}ms",
                 elapsed.as_secs_f64() * 1000.0
             );
         }
-        eprintln!("\n✅ {var_name} found:");
+        diag!("\n✅ {var_name} found:");
         output_spa_data(&data, cfg)?;
         *found_data = true;
     }

@@ -35,14 +35,14 @@ pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
     let _ = (cfg.dgx, cfg.api_key.as_deref());
 
     if cfg.active_reading {
-        eprintln!(
+        diag!(
             "Note: --active-reading is only available via the nab MCP server \
              (nab-mcp). The CLI cannot perform sampling/createMessage calls. \
              Proceeding with passive transcription."
         );
     }
 
-    eprintln!("Analyzing: {}", cfg.video);
+    diag!("Analyzing: {}", cfg.video);
 
     // ── Auto-detect audio-only input ──────────────────────────────────────────
     let lower = cfg.video.to_lowercase();
@@ -50,7 +50,7 @@ pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
     let audio_only = cfg.audio_only || is_audio_file;
 
     if is_audio_file {
-        eprintln!("  Detected audio-only file");
+        diag!("  Detected audio-only file");
     }
 
     // ── Resolve audio path (extract if video) ─────────────────────────────────
@@ -59,7 +59,7 @@ pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
     let temp_wav = if audio_only {
         None
     } else {
-        eprintln!("  Extracting audio track via ffmpeg...");
+        diag!("  Extracting audio track via ffmpeg...");
         let temp = nab::analyze::TempWav::create().context("temp audio")?;
         AudioExtractor::new()
             .extract(input_path, temp.path())
@@ -74,7 +74,7 @@ pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
 
     // ── Select backend ────────────────────────────────────────────────────────
     let backend = default_backend();
-    eprintln!(
+    diag!(
         "  Backend: {} (available={})",
         backend.name(),
         backend.is_available()
@@ -90,7 +90,7 @@ pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
     }
 
     if cfg.diarize {
-        eprintln!("  Diarization: enabled");
+        diag!("  Diarization: enabled");
     }
 
     // ── Transcribe ────────────────────────────────────────────────────────────
@@ -109,7 +109,7 @@ pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
         .context("transcription failed")?;
     let elapsed = start.elapsed();
 
-    eprintln!(
+    diag!(
         "\nComplete: {} segments in {:.1}s ({:.0}x realtime)",
         result.segments.len(),
         elapsed.as_secs_f64(),
@@ -118,7 +118,7 @@ pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
 
     if let Some(ref speakers) = result.speakers {
         let unique: std::collections::HashSet<_> = speakers.iter().map(|s| &s.speaker).collect();
-        eprintln!("  Speakers: {}", unique.len());
+        diag!("  Speakers: {}", unique.len());
     }
 
     // ── Format output ─────────────────────────────────────────────────────────
@@ -133,7 +133,7 @@ pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
     if let Some(ref path) = cfg.output {
         std::fs::write(path, &formatted)
             .with_context(|| format!("writing to {}", path.display()))?;
-        eprintln!("Saved to: {}", path.display());
+        diag!("Saved to: {}", path.display());
     } else {
         println!("{formatted}");
     }

@@ -12,6 +12,9 @@
 //! Output goes to stdout; the detection report goes to stderr so
 //! `--sanitize` can be redirected cleanly.
 
+// An example is a standalone program; its own stderr failing is its own business.
+#![allow(clippy::disallowed_macros)]
+
 use std::env;
 use std::fs;
 use std::process::ExitCode;

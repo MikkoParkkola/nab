@@ -226,23 +226,23 @@ fn report(entries: &[PathBinary], current_path: Option<&Path>, current_version: 
         let winner_ver = winner
             .version
             .map_or_else(|| "unknown".to_string(), |v| v.to_string());
-        eprintln!(
+        diag!(
             "\nwarning: an older nab ({winner_ver}) at {} shadows this binary ({current_version}).",
             winner.path.display()
         );
-        eprintln!(
+        diag!(
             "  The shadowing install wins PATH precedence, so `nab --version` may report a stale version."
         );
-        eprintln!("  To resolve, keep a single install channel:");
+        diag!("  To resolve, keep a single install channel:");
         if let Some(cmd) = uninstall_hint(&winner.path) {
-            eprintln!("    - Remove the install that wins PATH:  {cmd}");
+            diag!("    - Remove the install that wins PATH:  {cmd}");
         } else {
-            eprintln!(
+            diag!(
                 "    - Remove or update the install that wins PATH ({}).",
                 winner.path.display()
             );
         }
-        eprintln!("    - Or reorder PATH so your preferred install's directory comes first.");
+        diag!("    - Or reorder PATH so your preferred install's directory comes first.");
     } else if report.shadowed {
         println!(
             "\nnote: another nab install wins PATH precedence but is not older; no action needed."

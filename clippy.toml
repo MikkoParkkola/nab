@@ -18,3 +18,12 @@ disallowed-methods = [
     { path = "tokio_tungstenite::connect_async_tls_with_config", reason = "pass Some(Connector::Rustls(crate::tls::client_config(..)))" },
     { path = "rquest::Client::builder", reason = "impersonation client is built only in src/impersonate_client.rs" },
 ]
+
+# `eprintln!` panics when stderr cannot be written, which costs a command its
+# output. Command and library code writes diagnostics with the crate-local
+# `diag!`. Tests, and the examples that carry a reason, allow the lint.
+disallowed-macros = [
+    { path = "std::eprintln", reason = "panics on a failed write; use diag!" },
+    { path = "std::eprint", reason = "panics on a failed write; use diag! or write_stderr" },
+    { path = "std::dbg", reason = "writes to stderr and panics on a failed write" },
+]

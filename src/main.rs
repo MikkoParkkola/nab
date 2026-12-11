@@ -2,12 +2,25 @@
 //!
 //! Designed for LLM consumption: minimal tokens, maximum information.
 
+// Test code may print with `eprintln!`; command code uses `diag!`.
+#![cfg_attr(test, allow(clippy::disallowed_macros))]
+
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::Level;
 use tracing_subscriber::FmtSubscriber;
+
+/// Write a diagnostic line to stderr and ignore a failed write: `eprintln!`
+/// panics on one, which costs the command its output. One copy per crate (the
+/// library has its own), unexported, so no public API is added.
+macro_rules! diag {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($arg)*);
+    }};
+}
 
 mod cmd;
 
@@ -986,6 +999,9 @@ async fn run_cli() -> Result<()> {
         .with_max_level(log_level)
         .with_target(false)
         .with_writer(std::io::stderr)
+        // The builder defaults this on: tracing would then `eprintln!` its own
+        // write error, which panics when stderr is the thing that failed.
+        .log_internal_errors(false)
         .compact()
         .init();
 
