@@ -47,7 +47,7 @@ fn emit(content: &str, output: Option<&Path>, count: usize) -> Result<()> {
             .with_context(|| format!("Failed to write export to {}", path.display()))?;
         diag!("\n✅ Exported {count} cookies to {}", path.display());
     } else {
-        println!("{content}");
+        outln!("{content}");
         diag!("\n✅ Exported {count} cookies");
     }
     Ok(())

@@ -275,7 +275,7 @@ fn print_batch_results(
 ) {
     match format {
         OutputFormat::Json => {
-            println!("{}", serde_json::to_string(results).unwrap_or_default());
+            outln!("{}", serde_json::to_string(results).unwrap_or_default());
         }
         OutputFormat::Compact => print_batch_compact(results),
         OutputFormat::Full => print_batch_full(results, show_body, max_body),
@@ -285,13 +285,13 @@ fn print_batch_results(
 fn print_batch_compact(results: &[serde_json::Value]) {
     for r in results {
         if let Some(err) = r.get("error") {
-            println!(
+            outln!(
                 "ERR {} {}",
                 r.get("url").and_then(|u| u.as_str()).unwrap_or("?"),
                 err
             );
         } else {
-            println!(
+            outln!(
                 "{} {}B {:.0}ms {}",
                 r.get("status")
                     .and_then(serde_json::Value::as_u64)
@@ -312,13 +312,13 @@ fn print_batch_compact(results: &[serde_json::Value]) {
 fn print_batch_full(results: &[serde_json::Value], show_body: bool, max_body: usize) {
     for r in results {
         if let Some(err) = r.get("error") {
-            println!(
+            outln!(
                 "\n❌ {} - {}",
                 r.get("url").and_then(|u| u.as_str()).unwrap_or("?"),
                 err
             );
         } else {
-            println!(
+            outln!(
                 "\n🌐 {} [{} {:.0}ms]",
                 r.get("url").and_then(|u| u.as_str()).unwrap_or("?"),
                 r.get("status")
@@ -332,9 +332,9 @@ fn print_batch_full(results: &[serde_json::Value], show_body: bool, max_body: us
                 if max_body > 0 && md.len() > max_body {
                     // Find char boundary at or before limit (UTF-8 safe)
                     let at = md.floor_char_boundary(max_body);
-                    println!("{}", &md[..at]);
+                    outln!("{}", &md[..at]);
                 } else {
-                    println!("{md}");
+                    outln!("{md}");
                 }
             }
         }

@@ -2,8 +2,11 @@
 //!
 //! Designed for LLM consumption: minimal tokens, maximum information.
 
-// Test code may print with `eprintln!`; command code uses `diag!`.
-#![cfg_attr(test, allow(clippy::disallowed_macros))]
+// Test code may print with `eprintln!`/`println!`; command code uses `diag!`
+// for diagnostics and `outln!`/`out!` for output.
+#![cfg_attr(test, allow(clippy::disallowed_macros, clippy::print_stdout))]
+// `println!` panics when stdout cannot be written; see `out!` below.
+#![deny(clippy::print_stdout)]
 
 use std::path::PathBuf;
 
@@ -20,6 +23,29 @@ macro_rules! diag {
         use ::std::io::Write as _;
         let _ = ::std::writeln!(::std::io::stderr(), $($arg)*);
     }};
+}
+
+/// `print!` for command output. A failed write is recorded once and later
+/// output is dropped, so the command still finishes its work; `run_cli` reports
+/// the failure at the end (a broken pipe is a quiet exit 0, anything else an
+/// error). `print!` would panic instead.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::cmd::output::write_stdout_fmt(::std::format_args!($($arg)*))
+    };
+}
+
+/// `println!` for command output; see `out!`.
+macro_rules! outln {
+    () => {
+        $crate::cmd::output::write_stdout_fmt(::std::format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::cmd::output::write_stdout_fmt(::std::format_args!(
+            "{}\n",
+            ::std::format_args!($($arg)*)
+        ))
+    };
 }
 
 mod cmd;
@@ -1476,10 +1502,23 @@ async fn run_cli() -> Result<()> {
     }
     .await;
 
-    match result {
-        Ok(()) => Ok(()),
-        Err(err) if is_broken_pipe(&err) => Ok(()),
-        Err(err) => Err(err),
+    // Output written with `out!`/`outln!` that failed was dropped, not fatal:
+    // report it now that the command has done its work. A closed reader
+    // (`| head`) is a quiet success; any other failure is an error, unless the
+    // command already failed for its own reason.
+    let stdout_failure = cmd::output::finish_stdout();
+    match (result, stdout_failure) {
+        (Ok(()), None) => Ok(()),
+        (Ok(()), Some(error)) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        (Ok(()), Some(error)) => Err(anyhow::Error::new(error).context("Failed to write to stdout")),
+        (Err(err), failure) => {
+            if let Some(error) = failure
+                && error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                diag!("Failed to write to stdout: {error}");
+            }
+            if is_broken_pipe(&err) { Ok(()) } else { Err(err) }
+        }
     }
 }
 

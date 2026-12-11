@@ -1,8 +1,9 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
 use scraper::{Html, Selector};
@@ -10,12 +11,42 @@ use scraper::{Html, Selector};
 static LINK_SELECTOR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("a[href]").expect("static link selector"));
 
+/// The first failed write to stdout, kept for `run_cli` to report. Later output
+/// is dropped: the command finishes its work, so nothing it does after a print
+/// (saving a session, posting a form, writing files) is skipped.
+static STDOUT_FAILURE: Mutex<Option<io::Error>> = Mutex::new(None);
+
+fn stdout_failure() -> MutexGuard<'static, Option<io::Error>> {
+    STDOUT_FAILURE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Back end of `out!` and `outln!`. Never panics, unlike `print!`.
+pub(crate) fn write_stdout_fmt(args: fmt::Arguments<'_>) {
+    let mut failure = stdout_failure();
+    if failure.is_some() {
+        return;
+    }
+    if let Err(error) = io::stdout().lock().write_fmt(args) {
+        *failure = Some(error);
+    }
+}
+
+/// Flush stdout and take the recorded failure, if any. Called once, when the
+/// command is done: a last write with no newline is still buffered until now.
+pub(crate) fn finish_stdout() -> Option<io::Error> {
+    let mut failure = stdout_failure();
+    if failure.is_none()
+        && let Err(error) = io::stdout().lock().flush()
+    {
+        *failure = Some(error);
+    }
+    failure.take()
+}
+
 pub(crate) fn write_stdout(content: &str) -> Result<()> {
-    let mut stdout = io::stdout().lock();
-    stdout
-        .write_all(content.as_bytes())
-        .context("Failed to write to stdout")?;
-    stdout.flush().context("Failed to flush stdout")?;
+    out!("{content}");
     Ok(())
 }
 
@@ -33,14 +64,7 @@ pub(crate) fn write_stderr(content: &str) -> Result<()> {
 }
 
 pub(crate) fn write_stdout_line(content: &str) -> Result<()> {
-    let mut stdout = io::stdout().lock();
-    stdout
-        .write_all(content.as_bytes())
-        .context("Failed to write to stdout")?;
-    stdout
-        .write_all(b"\n")
-        .context("Failed to write newline to stdout")?;
-    stdout.flush().context("Failed to flush stdout")?;
+    outln!("{content}");
     Ok(())
 }
 

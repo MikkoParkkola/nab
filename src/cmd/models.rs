@@ -173,8 +173,8 @@ pub fn install_status(model: &ModelEntry) -> Result<InstallStatus> {
 
 /// `nab models list` — print installed models with status.
 pub async fn cmd_models_list() -> Result<()> {
-    println!("{:<16} {:<10} {:<12} VERSION", "MODEL", "PHASE", "STATUS");
-    println!("{}", "-".repeat(60));
+    outln!("{:<16} {:<10} {:<12} VERSION", "MODEL", "PHASE", "STATUS");
+    outln!("{}", "-".repeat(60));
 
     let mut any_checkout = false;
     for model in KNOWN_MODELS {
@@ -201,7 +201,7 @@ pub async fn cmd_models_list() -> Result<()> {
             InstallStatus::BrokenSymlink => ("broken".to_string(), "—".to_string()),
             InstallStatus::NotInstalled => ("not installed".to_string(), "—".to_string()),
         };
-        println!(
+        outln!(
             "{:<16} {:<10} {:<12} {}",
             model.name,
             format!("Phase {}", model.phase),
@@ -211,7 +211,7 @@ pub async fn cmd_models_list() -> Result<()> {
     }
 
     if any_checkout {
-        println!("\ncurrent/behind is relative to the last `nab models fetch <name>`.");
+        outln!("\ncurrent/behind is relative to the last `nab models fetch <name>`.");
     }
     Ok(())
 }
@@ -236,9 +236,9 @@ pub async fn cmd_models_verify() -> Result<()> {
         };
 
         if ok {
-            println!("[ok] {}", model.name);
+            outln!("[ok] {}", model.name);
         } else {
-            println!("[FAIL] {}", model.name);
+            outln!("[FAIL] {}", model.name);
             all_ok = false;
         }
     }
@@ -254,14 +254,14 @@ fn verify_whisper_files() -> Result<bool> {
     let path = whisper_model_path()?;
     let size = path.metadata().map_or(0, |m| m.len());
     if size >= 100 * 1024 * 1024 {
-        println!(
+        outln!(
             "  whisper: {} MB — {}",
             format_mebibytes(size),
             path.display()
         );
         Ok(true)
     } else {
-        println!(
+        outln!(
             "  whisper: file too small or missing ({} bytes) — {}",
             size,
             path.display()
@@ -277,9 +277,9 @@ fn verify_sherpa_files() -> Result<bool> {
         let path = dir.join(file);
         if path.exists() {
             let size = path.metadata().map_or(0, |m| m.len());
-            println!("  sherpa-onnx/{file}: {} MB", format_mebibytes(size));
+            outln!("  sherpa-onnx/{file}: {} MB", format_mebibytes(size));
         } else {
-            println!("  sherpa-onnx/{file}: MISSING");
+            outln!("  sherpa-onnx/{file}: MISSING");
             ok = false;
         }
     }
@@ -363,7 +363,7 @@ async fn fetch_whisper() -> Result<()> {
     let dest = whisper_model_path()?;
 
     if dest.exists() {
-        println!("whisper model already downloaded at {}", dest.display());
+        outln!("whisper model already downloaded at {}", dest.display());
         return Ok(());
     }
 
@@ -372,9 +372,9 @@ async fn fetch_whisper() -> Result<()> {
         .await
         .with_context(|| format!("creating {}", parent.display()))?;
 
-    println!("Downloading whisper-large-v3-turbo-q5_0 (~590 MB)…");
-    println!("  URL: {WHISPER_MODEL_URL}");
-    println!("  Destination: {}", dest.display());
+    outln!("Downloading whisper-large-v3-turbo-q5_0 (~590 MB)…");
+    outln!("  URL: {WHISPER_MODEL_URL}");
+    outln!("  Destination: {}", dest.display());
 
     download_with_progress(WHISPER_MODEL_URL, &dest).await?;
 
@@ -385,7 +385,7 @@ async fn fetch_whisper() -> Result<()> {
         anyhow::bail!("downloaded file is too small ({size} bytes) — likely a truncated download");
     }
 
-    println!(
+    outln!(
         "whisper model installed ({} MB): {}",
         format_mebibytes(size),
         dest.display()
@@ -416,15 +416,15 @@ async fn fetch_sherpa_onnx() -> Result<()> {
     let all_present = SHERPA_FILES.iter().all(|f| model_dir.join(f).exists());
 
     if all_present {
-        println!(
+        outln!(
             "sherpa-onnx model files already present at {}",
             model_dir.display()
         );
         return Ok(());
     }
 
-    println!("Downloading Parakeet TDT v3 ONNX model files…");
-    println!("  Destination: {}", model_dir.display());
+    outln!("Downloading Parakeet TDT v3 ONNX model files…");
+    outln!("  Destination: {}", model_dir.display());
 
     for file in SHERPA_FILES {
         let dest = model_dir.join(file);
@@ -433,11 +433,11 @@ async fn fetch_sherpa_onnx() -> Result<()> {
             continue;
         }
         let url = format!("{SHERPA_BASE_URL}/{file}");
-        println!("  Downloading {file}…");
+        outln!("  Downloading {file}…");
         download_with_progress(&url, &dest).await?;
     }
 
-    println!("sherpa-onnx model installed at: {}", model_dir.display());
+    outln!("sherpa-onnx model installed at: {}", model_dir.display());
     Ok(())
 }
 
@@ -475,19 +475,19 @@ async fn download_with_progress(url: &str, dest: &Path) -> Result<()> {
         if downloaded - last_print >= 10 * 1024 * 1024 {
             last_print = downloaded;
             match total {
-                Some(t) => print!(
+                Some(t) => out!(
                     "\r  {} / {} MB ({}%)",
                     format_mebibytes(downloaded),
                     format_mebibytes(t),
                     format_percent(downloaded, t)
                 ),
-                None => print!("\r  {} MB", format_mebibytes(downloaded)),
+                None => out!("\r  {} MB", format_mebibytes(downloaded)),
             }
             let _ = std::io::stdout().flush();
         }
     }
 
-    println!(); // newline after progress
+    outln!(); // newline after progress
     Ok(())
 }
 
@@ -572,7 +572,7 @@ async fn build_and_symlink(model: &ModelEntry, install_dir: &Path) -> Result<()>
     });
     write_version(model.name, &sha)?;
 
-    println!(
+    outln!(
         "FluidAudio installed successfully!\n  Binary: {}\n  Version: {}",
         symlink_path.display(),
         sha
@@ -734,7 +734,7 @@ async fn fast_forward_repo(repo_dir: &Path) -> Result<()> {
         })?;
 
     if head == upstream {
-        println!("Already at the latest upstream commit {}", short_sha(&head));
+        outln!("Already at the latest upstream commit {}", short_sha(&head));
         return Ok(());
     }
 
@@ -754,12 +754,12 @@ async fn fast_forward_repo(repo_dir: &Path) -> Result<()> {
     // already an ancestor (local branch ahead), and nothing moved in that case.
     let after = git_sha(repo_dir).await?;
     if after == head {
-        println!(
+        outln!(
             "Local branch is ahead of upstream — nothing to fast-forward ({})",
             short_sha(&head)
         );
     } else {
-        println!(
+        outln!(
             "Fast-forwarded {} → {}",
             short_sha(&head),
             short_sha(&after)

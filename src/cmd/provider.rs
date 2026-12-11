@@ -37,9 +37,9 @@ pub fn cmd_provider_list() -> Result<()> {
     let providers = load_installed_providers(&base);
 
     if providers.is_empty() {
-        println!("No WASM providers installed.");
-        println!();
-        println!("Install one with: nab provider install <url-or-path>");
+        outln!("No WASM providers installed.");
+        outln!();
+        outln!("Install one with: nab provider install <url-or-path>");
         return Ok(());
     }
 
@@ -71,7 +71,7 @@ pub async fn cmd_provider_install(src: &str) -> Result<()> {
 
     let installed = install_provider(src, &base).await?;
 
-    println!(
+    outln!(
         "Installed '{}' v{} ({} URL pattern{})",
         installed.manifest.name,
         installed.manifest.version,
@@ -114,7 +114,7 @@ pub fn cmd_provider_remove(name: &str) -> Result<()> {
 
     std::fs::remove_dir_all(&dir).with_context(|| format!("failed to remove {}", dir.display()))?;
 
-    println!("Removed provider '{name}'.");
+    outln!("Removed provider '{name}'.");
     Ok(())
 }
 
@@ -299,26 +299,26 @@ fn print_provider_table(providers: &[InstalledProvider]) {
         .unwrap_or(0)
         .max(H_VER.len());
 
-    println!("{H_NAME:<w_name$}  {H_VER:<w_ver$}  {H_PAT}");
+    outln!("{H_NAME:<w_name$}  {H_VER:<w_ver$}  {H_PAT}");
     let sep = format!(
         "{}  {}  {}",
         "─".repeat(w_name),
         "─".repeat(w_ver),
         "─".repeat(H_PAT.len())
     );
-    println!("{sep}");
+    outln!("{sep}");
 
     for p in providers {
         let patterns = p.manifest.url_patterns.join(", ");
-        println!(
+        outln!(
             "{:<w_name$}  {:<w_ver$}  {patterns}",
             p.manifest.name, p.manifest.version
         );
     }
 
-    println!("{sep}");
+    outln!("{sep}");
     let n = providers.len();
-    println!("{n} provider{}", if n == 1 { "" } else { "s" });
+    outln!("{n} provider{}", if n == 1 { "" } else { "s" });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

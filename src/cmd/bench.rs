@@ -8,7 +8,7 @@ pub async fn cmd_bench(urls: &str, iterations: usize) -> Result<()> {
     let client = AcceleratedClient::new()?;
     let urls: Vec<&str> = urls.split(',').map(str::trim).collect();
 
-    println!(
+    outln!(
         "🚀 Benchmarking {} URLs, {} iterations each\n",
         urls.len(),
         iterations
@@ -24,9 +24,9 @@ pub async fn cmd_bench(urls: &str, iterations: usize) -> Result<()> {
             let elapsed = start.elapsed();
             times.push(elapsed.as_secs_f64() * 1000.0);
 
-            print!(".");
+            out!(".");
             if i == iterations - 1 {
-                println!();
+                outln!();
             }
         }
 
@@ -36,8 +36,8 @@ pub async fn cmd_bench(urls: &str, iterations: usize) -> Result<()> {
         let min = times.iter().copied().fold(f64::INFINITY, f64::min);
         let max = times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
 
-        println!("📊 {url}");
-        println!("   Avg: {avg:.2}ms | Min: {min:.2}ms | Max: {max:.2}ms\n");
+        outln!("📊 {url}");
+        outln!("   Avg: {avg:.2}ms | Min: {min:.2}ms | Max: {max:.2}ms\n");
     }
 
     Ok(())
