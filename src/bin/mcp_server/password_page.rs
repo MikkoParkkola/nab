@@ -149,9 +149,11 @@ fn reply(status: StatusCode, body: String) -> Response {
              frame-ancestors 'none'",
         ),
     );
+    // `same-origin`, not `no-referrer`: under `no-referrer` a browser sends
+    // `Origin: null` on the form POST, which the Origin check would refuse.
     h.insert(
         header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
+        HeaderValue::from_static("same-origin"),
     );
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -308,7 +310,7 @@ mod tests {
         assert!(csp.contains("default-src 'none'"), "csp: {csp}");
         assert!(csp.contains("form-action 'self'"), "csp: {csp}");
         assert!(csp.contains("frame-ancestors 'none'"), "csp: {csp}");
-        assert_eq!(h["referrer-policy"], "no-referrer");
+        assert_eq!(h["referrer-policy"], "same-origin");
         assert_eq!(h["x-content-type-options"], "nosniff");
         let body = res.text().await.expect("body");
         assert!(body.contains("&lt;b&gt;login&lt;/b&gt;"), "site escaped");
@@ -395,6 +397,34 @@ mod tests {
             .expect("post");
         assert_eq!(charset.status(), 200, "a charset parameter is fine");
         assert_eq!(rx.await.expect("password").as_str(), "p@ss word");
+    }
+
+    #[tokio::test]
+    async fn a_browser_form_post_is_taken_and_an_origin_of_null_is_not() {
+        let (page, rx) = page().await;
+        let origin = page
+            .url()
+            .rsplit_once("/login/")
+            .expect("page url")
+            .0
+            .to_owned();
+        let from_a_browser = |origin: &str| {
+            http()
+                .post(page.url())
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("origin", origin.to_owned())
+                .header("sec-fetch-site", "same-origin")
+                .body("password=typed")
+                .send()
+        };
+        // What a browser sends when the page's own form is submitted under a
+        // `no-referrer` policy: refused, which is why the page uses
+        // `same-origin` instead.
+        let null_origin = from_a_browser("null").await.expect("post");
+        assert_eq!(null_origin.status(), 403);
+        let ok = from_a_browser(&origin).await.expect("post");
+        assert_eq!(ok.status(), 200);
+        assert_eq!(rx.await.expect("password").as_str(), "typed");
     }
 
     #[tokio::test]

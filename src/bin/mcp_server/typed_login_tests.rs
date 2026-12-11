@@ -45,6 +45,7 @@ enum Browser {
 
 struct FakeClient {
     url_mode: bool,
+    form_mode: bool,
     http_session: bool,
     browser: Browser,
     seen: Mutex<Vec<Seen>>,
@@ -54,8 +55,20 @@ impl FakeClient {
     fn new(url_mode: bool, http_session: bool, browser: Browser) -> Arc<Self> {
         Arc::new(Self {
             url_mode,
+            form_mode: true,
             http_session,
             browser,
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A client that opens URLs but cannot show forms.
+    fn url_only() -> Arc<Self> {
+        Arc::new(Self {
+            url_mode: true,
+            form_mode: false,
+            http_session: false,
+            browser: Browser::Types("hunter2"),
             seen: Mutex::new(Vec::new()),
         })
     }
@@ -81,8 +94,11 @@ fn answer(
 
 /// The initialize parameters of a client that can show forms and, when
 /// `url_mode`, can open URLs too.
-fn client_details(url_mode: bool) -> InitializeRequestParams {
-    let mut elicitation = serde_json::json!({ "form": {} });
+fn client_details(url_mode: bool, form_mode: bool) -> InitializeRequestParams {
+    let mut elicitation = serde_json::json!({});
+    if form_mode {
+        elicitation["form"] = serde_json::json!({});
+    }
     if url_mode {
         elicitation["url"] = serde_json::json!({});
     }
@@ -124,7 +140,7 @@ fn type_into_page_later(target: String, password: &'static str) {
 #[async_trait::async_trait]
 impl McpServer for FakeClient {
     fn client_info(&self) -> Option<InitializeRequestParams> {
-        Some(client_details(self.url_mode))
+        Some(client_details(self.url_mode, self.form_mode))
     }
 
     fn session_id(&self) -> Option<SessionId> {
@@ -320,6 +336,21 @@ async fn a_streamable_http_session_is_refused_before_any_listener_or_prompt() {
         .await
         .expect_err("refused");
     assert!(error.contains("stdio"), "{error}");
+    assert!(error.contains("1Password"), "{error}");
+    assert!(
+        client.seen().is_empty(),
+        "nothing was asked: {:?}",
+        client.seen()
+    );
+}
+
+#[tokio::test]
+async fn a_client_that_only_opens_urls_is_refused_before_any_prompt() {
+    let client = FakeClient::url_only();
+    let error = collect(&client, Duration::from_secs(5))
+        .await
+        .expect_err("refused");
+    assert!(error.contains("form-mode"), "{error}");
     assert!(error.contains("1Password"), "{error}");
     assert!(
         client.seen().is_empty(),

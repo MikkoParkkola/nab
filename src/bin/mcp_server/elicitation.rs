@@ -38,7 +38,8 @@ pub(crate) async fn elicit_credentials(
     elicit_credentials_within(runtime, url, std::time::Duration::from_secs(120)).await
 }
 
-/// [`elicit_credentials`] with the whole exchange bounded by `deadline`.
+/// [`elicit_credentials`] with the wait for the password page bounded by
+/// `deadline` (the username form is the client's own prompt and is not timed).
 pub(crate) async fn elicit_credentials_within(
     runtime: Option<&Arc<dyn McpServer>>,
     url: &str,
@@ -63,14 +64,21 @@ fn require_password_page(runtime: &Arc<dyn McpServer>) -> Result<(), CallToolErr
             "Typed passwords can only be requested in a local stdio session. {OTHER_ROUTES}"
         )));
     }
-    let url_mode = runtime
+    let elicitation = runtime
         .client_info()
-        .and_then(|info| info.capabilities.elicitation)
-        .is_some_and(|e| e.url.is_some());
-    if !url_mode {
+        .and_then(|info| info.capabilities.elicitation);
+    let Some(elicitation) = elicitation.filter(|e| e.url.is_some()) else {
         return Err(CallToolError::from_message(format!(
             "Typed passwords cannot be requested through this client: it does not support \
              URL-mode elicitation. {OTHER_ROUTES}"
+        )));
+    };
+    // The username is asked in a form, so a client that does URL mode only
+    // cannot take part either.
+    if elicitation.form.is_none() {
+        return Err(CallToolError::from_message(format!(
+            "Typed passwords need a client that supports both form-mode (for the username) \
+             and URL-mode (for the password) elicitation. {OTHER_ROUTES}"
         )));
     }
     Ok(())
