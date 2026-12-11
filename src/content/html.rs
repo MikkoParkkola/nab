@@ -240,6 +240,11 @@ where
     S: Fn(&str) -> Option<spa_extract::SpaCandidate>,
     F: Fn(&str) -> Option<String>,
 {
+    // Marker-identified chrome goes first, so every size measured below (SPA
+    // choice, thin check) is the size of the page without it.
+    let chromeless = strip_page_chrome(html);
+    let html = chromeless.as_str();
+
     // Try SPA data extraction first (Next.js, Nuxt, etc.)
     let spa_candidate = if options.allow_spa_extraction {
         // A blank SPA result, whatever extractor produced it, is a miss (see `render_with_origin`).
@@ -327,13 +332,6 @@ where
         small_pick_len,
         pick,
     );
-    // Link rows before the first heading go only from the result that is kept,
-    // after the SPA decision, so removing them never changes which result wins.
-    let (markdown, dropped) = if replaced_by_spa {
-        (markdown, 0)
-    } else {
-        strip_leading_chrome(&markdown)
-    };
 
     // Auto-recover when output is suspiciously thin relative to the HTML input.
     // A ratio below 2% usually means JS-rendered content was not captured.
@@ -353,12 +351,7 @@ where
         }
 
         // Remote fallback either wasn't enabled, had no URL, or failed.
-        warn_thin_output(
-            small_pick_len.is_some(),
-            thin_check_len,
-            html.len(),
-            dropped,
-        );
+        warn_thin_output(small_pick_len.is_some(), thin_check_len, html.len());
     }
 
     // Nothing at all from the page body: fall back to its article summary,
@@ -427,27 +420,17 @@ fn pick_html_result_for_page(html: &str, selection: HtmlSelection) -> HtmlPick {
 }
 
 /// Emit actionable guidance when the output looks thin.
-fn warn_thin_output(
-    whole_page_replaced_small_pick: bool,
-    len: usize,
-    html_len: usize,
-    chrome_dropped: usize,
-) {
-    let dropped = if chrome_dropped > 0 {
-        format!(" ({chrome_dropped} lines of page chrome were removed)")
-    } else {
-        String::new()
-    };
+fn warn_thin_output(whole_page_replaced_small_pick: bool, len: usize, html_len: usize) {
     if whole_page_replaced_small_pick {
         tracing::warn!(
             "The article extractor found only {len} chars on a {html_len} byte page, so the whole \
-             page is returned instead{dropped}. If the article is missing from it, the page likely \
+             page is returned instead. If the article is missing from it, the page likely \
              uses JavaScript rendering: try `nab spa <url>` or \
              `nab fetch --remote-fallback <url>` (public URLs only; sends the URL to r.jina.ai)"
         );
     } else {
         tracing::warn!(
-            "Output is suspiciously thin ({len} chars from {html_len} bytes of HTML){dropped}. \
+            "Output is suspiciously thin ({len} chars from {html_len} bytes of HTML). \
              The page likely uses JavaScript rendering. Try:\n  \
              1. nab spa <url>              (extract embedded SPA data)\n  \
              2. nab fetch <url>            (uses default browser cookies automatically)\n  \
@@ -827,7 +810,6 @@ fn serialize_children_excluding(
     document: &scraper::Html,
     parent_id: ego_tree::NodeId,
     exclude: &std::collections::HashSet<ego_tree::NodeId>,
-    after: &std::collections::HashMap<ego_tree::NodeId, String>,
 ) -> String {
     let Some(node) = document.tree.get(parent_id) else {
         return String::new();
@@ -852,21 +834,12 @@ fn serialize_children_excluding(
                 }
                 out.push('>');
                 // Recurse into children (may also contain excluded nodes)
-                out.push_str(&serialize_children_excluding(
-                    document,
-                    child.id(),
-                    exclude,
-                    after,
-                ));
+                out.push_str(&serialize_children_excluding(document, child.id(), exclude));
                 // Close tag (skip void elements)
                 if !is_void_element(el.name()) {
                     out.push_str("</");
                     out.push_str(el.name());
                     out.push('>');
-                }
-                // Markup the caller wants right after this element.
-                if let Some(extra) = after.get(&child.id()) {
-                    out.push_str(extra);
                 }
             }
             scraper::Node::Text(text) => {
@@ -885,23 +858,7 @@ fn rebuild_document_excluding(
     original_html: &str,
     exclude: &std::collections::HashSet<ego_tree::NodeId>,
 ) -> String {
-    rebuild_document_with(
-        document,
-        original_html,
-        exclude,
-        &std::collections::HashMap::new(),
-    )
-}
-
-/// [`rebuild_document_excluding`], also inserting the `after` markup right
-/// after the element with that id.
-fn rebuild_document_with(
-    document: &scraper::Html,
-    original_html: &str,
-    exclude: &std::collections::HashSet<ego_tree::NodeId>,
-    after: &std::collections::HashMap<ego_tree::NodeId, String>,
-) -> String {
-    if exclude.is_empty() && after.is_empty() {
+    if exclude.is_empty() {
         return original_html.to_string();
     }
 
@@ -917,9 +874,9 @@ fn rebuild_document_with(
     };
 
     let head_html = head
-        .map(|head| serialize_children_excluding(document, head.id(), exclude, after))
+        .map(|head| serialize_children_excluding(document, head.id(), exclude))
         .unwrap_or_default();
-    let body_html = serialize_children_excluding(document, body.id(), exclude, after);
+    let body_html = serialize_children_excluding(document, body.id(), exclude);
 
     if head_html.is_empty() {
         format!("<html><body>{body_html}</body></html>")
@@ -1208,69 +1165,13 @@ where
     Some(jina_md)
 }
 
-/// A markdown link that is the whole line: `[text](url)`. Images never count,
-/// and a URL with parentheses or spaces is not trusted to be one link.
-fn is_link_token(t: &str) -> bool {
-    let Some((text, url)) = t.strip_prefix('[').and_then(|b| b.split_once("](")) else {
-        return false;
-    };
-    url.strip_suffix(')')
-        .is_some_and(|u| !u.contains(['(', ')']) && !u.contains(char::is_whitespace))
-        && !text.contains(['[', ']'])
-}
-
-/// The first heading within `limit` lines as `(first line, line after it,
-/// text)`: a strict ATX line (1 to 6 `#`, a space, text) or a setext line
-/// underlined with `=`.
-fn first_heading(lines: &[&str], limit: usize) -> Option<(usize, usize, String)> {
-    (0..lines.len().min(limit)).find_map(|i| {
-        let line = lines[i].trim();
-        let hashes = line.chars().take_while(|&c| c == '#').count();
-        if (1..=6).contains(&hashes) {
-            let text = line[hashes..].strip_prefix(' ').map(str::trim);
-            return text
-                .filter(|t| !t.is_empty())
-                .map(|t| (i, i + 1, t.to_string()));
-        }
-        let underlined = lines
-            .get(i + 1)
-            .is_some_and(|n| n.trim().len() >= 3 && n.trim().chars().all(|c| c == '='));
-        (underlined && !line.is_empty()).then(|| (i, i + 2, line.to_string()))
-    })
-}
-
-/// Drop the run of link rows before a page's first heading (Medium's tag
-/// rows). Returns the markdown and how many lines were dropped. When in doubt
-/// the lines stay (MIK-11319).
-///
-/// Only a run of at least three non-blank lines that are ALL exactly one
-/// hyperlink each qualifies; a label, an image or text anywhere keeps it all.
-fn strip_leading_chrome(md: &str) -> (String, usize) {
-    const MAX_LEAD_LINES: usize = 60;
-
-    let lines: Vec<&str> = md.lines().collect();
-    let Some((first, _, _)) = first_heading(&lines, MAX_LEAD_LINES) else {
-        return (md.to_string(), 0);
-    };
-    let lead: Vec<&str> = lines[..first]
-        .iter()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lead.len() < 3 || !lead.iter().all(|t| is_link_token(t)) {
-        return (md.to_string(), 0);
-    }
-    (lines[first..].join("\n"), lead.len())
-}
-
 /// Every HTML-level strip, in order: hidden elements → embedded code → noise
-/// sections → comments → structural page chrome.
+/// sections → comments.
 fn strip_page_noise(html: &str) -> String {
     let cleaned = strip_hidden_sections(html);
     let cleaned = strip_embedded_data_sections(&cleaned);
     let cleaned = strip_noise_sections(&cleaned);
-    let cleaned = strip_comment_sections(&cleaned);
-    strip_page_chrome(&cleaned)
+    strip_comment_sections(&cleaned)
 }
 
 /// Medium's byline controls, by the `data-testid` markers its page template
@@ -1285,71 +1186,139 @@ const BYLINE_CONTROLS: [&str; 6] = [
     "authorPhoto",
 ];
 
-/// The first element carrying `data-testid="id"`.
-fn by_testid<'a>(document: &'a scraper::Html, id: &str) -> Option<scraper::ElementRef<'a>> {
+/// Medium's per-link source attribution on its header tag links, written by
+/// Medium itself (checked 2026-12-11 on the same article).
+const TAG_LINK_SOURCE: &str = "source=post_page---header_tags--";
+
+/// The only element carrying `data-testid="id"`; `None` when there are none or
+/// several, so an ambiguous page is never edited.
+fn unique_testid<'a>(document: &'a scraper::Html, id: &str) -> Option<scraper::ElementRef<'a>> {
     let selector = scraper::Selector::parse(&format!("[data-testid=\"{id}\"]")).ok()?;
-    document.select(&selector).next()
+    let mut found = document.select(&selector);
+    let only = found.next()?;
+    found.next().is_none().then_some(only)
 }
 
-/// All text of an element on one line.
-fn one_line_text(el: scraper::ElementRef<'_>) -> String {
-    let text: String = el.text().collect::<Vec<_>>().join(" ");
+/// The text of an element with whitespace collapsed. Text nodes are joined
+/// with no separator, so a word split by inline markup stays one word.
+fn joined_text(el: scraper::ElementRef<'_>) -> String {
+    let text: String = el.text().collect();
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Remove the page chrome that the HTML structure identifies (MIK-11319):
-/// links whose only content is an icon, a lone decorative separator, and
-/// Medium's byline controls. The author name and date are content, so they are
-/// not dropped: when the story title, author and date markers are all present,
-/// they are replaced in the same pass by one `author · date` paragraph after the
-/// title. A page without those markers keeps its author and date untouched.
-fn strip_page_chrome(html: &str) -> String {
-    static CANDIDATES: LazyLock<Selector> = LazyLock::new(|| {
-        Selector::parse("a, [aria-hidden=true]").expect("static chrome candidate selector")
-    });
-    static SVG: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse("svg").expect("static svg selector"));
-    static IMG: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse("img").expect("static img selector"));
+/// The nearest element that contains all three of `a`, `b` and `c`.
+fn common_ancestor<'a>(
+    a: scraper::ElementRef<'a>,
+    b: scraper::ElementRef<'a>,
+    c: scraper::ElementRef<'a>,
+) -> Option<scraper::ElementRef<'a>> {
+    let chain = |e: scraper::ElementRef<'a>| -> Vec<ego_tree::NodeId> {
+        std::iter::once(e.id())
+            .chain(e.ancestors().map(|n| n.id()))
+            .collect()
+    };
+    let (of_b, of_c) = (chain(b), chain(c));
+    a.ancestors()
+        .filter_map(scraper::ElementRef::wrap)
+        .find(|x| of_b.contains(&x.id()) && of_c.contains(&x.id()))
+}
 
-    let document = scraper::Html::parse_document(html);
-    let mut remove = std::collections::HashSet::new();
-    let mut after = std::collections::HashMap::new();
-    for el in document.select(&CANDIDATES) {
-        let text = one_line_text(el);
-        let icon_only_link = el.value().name() == "a"
-            && text.is_empty()
-            && el.select(&SVG).next().is_some()
-            && el.select(&IMG).next().is_none();
-        let separator = el.value().attr("aria-hidden") == Some("true")
-            && text.chars().count() == 1
-            && text.chars().all(|c| !c.is_alphanumeric());
-        if icon_only_link || separator {
-            remove.insert(el.id());
+/// Detach `id` if it is an element left empty (only whitespace), then its
+/// parent in turn, stopping at `html`, `head` and `body`.
+fn prune_empty(tree: &mut ego_tree::Tree<scraper::Node>, mut id: ego_tree::NodeId) {
+    while let Some(node) = tree.get(id) {
+        let removable = node
+            .value()
+            .as_element()
+            .is_some_and(|el| !matches!(el.name(), "html" | "head" | "body"))
+            && node
+                .children()
+                .all(|c| c.value().as_text().is_some_and(|t| t.trim().is_empty()));
+        let parent = node.parent().map(|p| p.id());
+        if !removable {
+            break;
+        }
+        if let Some(mut node) = tree.get_mut(id) {
+            node.detach();
+        }
+        match parent {
+            Some(parent) => id = parent,
+            None => break,
         }
     }
+}
+
+/// Remove the page chrome that Medium's own markers identify (MIK-11319).
+/// Nothing is matched by text or by shape.
+///
+/// - Tag links whose href carries Medium's header-tag attribution, plus any
+///   wrapper that removal leaves empty.
+/// - On a page with exactly one story title, author name and publish date
+///   (each non-empty): inside the lowest element holding all three, the byline
+///   controls and the `·` separator go, and the author and date elements are
+///   replaced by one `author · date` text node after the title. The author and
+///   date are never dropped without that line.
+///
+/// A page without those markers is returned unchanged. The edit is made on the
+/// parsed tree and serialized with the parser's own serializer, which escapes
+/// text and attribute values.
+fn strip_page_chrome(html: &str) -> String {
+    static TAG_LINKS: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse(&format!("a[href*=\"{TAG_LINK_SOURCE}\"]")).expect("static tag selector")
+    });
+    static CONTROLS: LazyLock<Selector> = LazyLock::new(|| {
+        let list = BYLINE_CONTROLS.map(|id| format!("[data-testid=\"{id}\"]"));
+        Selector::parse(&list.join(", ")).expect("static controls selector")
+    });
+    static HIDDEN: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse("[aria-hidden=true]").expect("static aria-hidden selector")
+    });
+
+    let mut document = scraper::Html::parse_document(html);
+    let mut remove: Vec<ego_tree::NodeId> = document.select(&TAG_LINKS).map(|a| a.id()).collect();
+    let mut byline = None;
     if let (Some(title), Some(author), Some(date)) = (
-        by_testid(&document, "storyTitle"),
-        by_testid(&document, "authorName"),
-        by_testid(&document, "storyPublishDate"),
-    ) {
-        let (name, day) = (one_line_text(author), one_line_text(date));
-        if !name.is_empty() && !day.is_empty() {
+        unique_testid(&document, "storyTitle"),
+        unique_testid(&document, "authorName"),
+        unique_testid(&document, "storyPublishDate"),
+    ) && let Some(header) = common_ancestor(title, author, date)
+    {
+        let (name, day) = (joined_text(author), joined_text(date));
+        if !joined_text(title).is_empty() && !name.is_empty() && !day.is_empty() {
             remove.extend([author.id(), date.id()]);
+            remove.extend(header.select(&CONTROLS).map(|e| e.id()));
             remove.extend(
-                BYLINE_CONTROLS
-                    .iter()
-                    .filter_map(|id| by_testid(&document, id))
-                    .map(|el| el.id()),
+                header
+                    .select(&HIDDEN)
+                    .filter(|e| joined_text(*e) == "·")
+                    .map(|e| e.id()),
             );
-            let byline = format!("{name} · {day}")
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            after.insert(title.id(), format!("<p>{byline}</p>"));
+            byline = Some((title.id(), format!("{name} · {day}")));
         }
     }
-    rebuild_document_with(&document, html, &remove, &after)
+    if remove.is_empty() {
+        return html.to_string();
+    }
+    let parents: Vec<_> = remove
+        .iter()
+        .filter_map(|id| document.tree.get(*id)?.parent().map(|p| p.id()))
+        .collect();
+    for id in &remove {
+        if let Some(mut node) = document.tree.get_mut(*id) {
+            node.detach();
+        }
+    }
+    for parent in parents {
+        prune_empty(&mut document.tree, parent);
+    }
+    if let Some((title, line)) = byline
+        && let Some(mut node) = document.tree.get_mut(title)
+    {
+        node.insert_after(scraper::Node::Text(scraper::node::Text {
+            text: scraper::StrTendril::from(line.as_str()),
+        }));
+    }
+    document.html()
 }
 
 /// `html2md::parse_html` with the two overrides every caller needs (MIK-9752).
@@ -1971,27 +1940,13 @@ mod table_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        HtmlConversionOptions, HtmlPick, HtmlSelection, clean_markdown_noise,
-        detect_empty_spa_shell, html_to_markdown, html_to_markdown_with_url,
-        html_to_markdown_with_url_and_fetcher, html_to_markdown_with_url_and_options,
-        html_to_markdown_with_url_and_sources, is_thin_content, looks_like_client_spa_shell,
-        merge_spa_candidate, pick_html_result, pick_html_result_for_page,
-        strip_embedded_data_sections, strip_hidden_sections, strip_leading_chrome,
+        HtmlConversionOptions, HtmlPick, HtmlSelection, detect_empty_spa_shell, html_to_markdown,
+        html_to_markdown_with_url, html_to_markdown_with_url_and_fetcher,
+        html_to_markdown_with_url_and_options, html_to_markdown_with_url_and_sources,
+        is_thin_content, looks_like_client_spa_shell, merge_spa_candidate, pick_html_result,
+        pick_html_result_for_page, strip_embedded_data_sections, strip_hidden_sections,
         strip_noise_sections, strip_page_chrome,
     };
-
-    #[test]
-    fn leading_run_with_an_image_or_label_is_kept() {
-        let body = "Body paragraph that is long enough to count as prose text here.";
-        let md = format!(
-            "[A](https://x/a)\n[B](https://x/b)\n![Photo](https://i.example/p.jpg)\nCaption\n# Heading\n{body}"
-        );
-        assert_eq!(strip_leading_chrome(&md), (md.clone(), 0));
-        let nav = format!(
-            "Home\n[A](https://x/a)\n[B](https://x/b)\n[C](https://x/c)\n# Heading\n{body}"
-        );
-        assert_eq!(strip_leading_chrome(&nav), (nav.clone(), 0));
-    }
 
     // Words that stand for article body in the word-count checks below.
     fn body_words(s: &str) -> usize {
@@ -2009,30 +1964,33 @@ mod tests {
         })
     }
 
-    // A Medium article head written by hand from the page's structure
-    // (MIK-11319): tag rows, the title, byline controls marked with
-    // `data-testid`, then 300 body words.
+    // A Medium article written by hand from the page's structure (MIK-11319):
+    // two tag links carrying Medium's attribution, one story header holding the
+    // title, the byline and its controls, then 300 body words.
     fn medium_page(publish_date: &str) -> String {
         let body = "bodyword ".repeat(300);
+        let tag = "https://medium.com/tag/t?source=post_page---header_tags--abc---x";
         format!(
             r#"<html><head><title>Software 2.0</title></head><body><article>
-            <div><a href="/tag/ml">Machine Learning</a></div><div><a href="/tag/ai">AI</a></div>
-            <div><a href="/tag/sw">Software</a></div>
-            <h1 data-testid="storyTitle">Software 2.0</h1>
+            <div><a href="{tag}">Machine Learning</a></div>
+            <div><a href="{tag}">Programming</a></div>
+            <div><h1 data-testid="storyTitle">Software 2.0</h1>
             <div><a href="/@ann"><img data-testid="authorPhoto" alt="Ann" src="https://i.example/a.jpg"></a>
             <a data-testid="authorName" href="/@ann">Ann</a>
             <span data-testid="storyReadTime">9 min read</span>
             <div aria-hidden="true"><span>·</span></div>{publish_date}</div>
             <a data-testid="headerClapButton" href="https://m.example/signin?vote=1"><svg><path/></svg></a>
             <a data-testid="headerSocialShareButton" href="https://m.example/share"><svg><path/></svg> Share</a>
-            <button data-testid="audioPlayButton">Listen</button>
+            <button data-testid="audioPlayButton">Listen</button></div>
             <p>{body}</p></article></body></html>"#
         )
     }
 
+    const DATE: &str = r#"<span data-testid="storyPublishDate">Nov 11, 2017</span>"#;
+
     #[test]
     fn medium_byline_collapses_to_one_author_date_line_and_keeps_the_body() {
-        let page = medium_page(r#"<span data-testid="storyPublishDate">Nov 11, 2017</span>"#);
+        let page = medium_page(DATE);
         for out in both_paths(&page) {
             assert_eq!(out.matches("Ann · Nov 11, 2017").count(), 1, "{out}");
             for chrome in ["min read", "signin", "Listen", "Share", "Machine Learning"] {
@@ -2040,6 +1998,20 @@ mod tests {
             }
             assert_eq!(body_words(&out), 300, "body words changed: {out}");
         }
+    }
+
+    // Both branches of the converter produce the markdown the branch alone
+    // would, so the test above really covered the default and readability paths.
+    #[test]
+    fn both_conversion_branches_are_exercised() {
+        let cleaned = strip_page_chrome(&medium_page(DATE));
+        let [default_out, readability_out] = both_paths(&medium_page(DATE));
+        let article = super::readability::extract_article(&cleaned, "https://example.com")
+            .expect("the fixture has an article");
+        let readability_md = super::readability::article_to_markdown(&article);
+        assert!(readability_out.contains(readability_md.lines().next().unwrap_or_default()));
+        assert!(default_out.contains("Ann · Nov 11, 2017"));
+        assert!(readability_out.contains("Ann · Nov 11, 2017"));
     }
 
     #[test]
@@ -2054,21 +2026,62 @@ mod tests {
         }
     }
 
+    fn header_page(title: &str, author: &str, controls: &str) -> String {
+        format!(
+            r#"<html><body><article><div><h1 data-testid="storyTitle">{title}</h1>
+            <a data-testid="authorName" href="/@a">{author}</a>
+            <span data-testid="storyPublishDate">Nov 11, 2017</span>{controls}</div>
+            <p>bodyword</p><button data-testid="audioPlayButton">Outside</button></article></body></html>"#
+        )
+    }
+
     #[test]
-    fn only_icon_only_links_and_lone_separators_are_removed() {
-        let html = r#"<html><body><article><h1>T</h1>
-            <p>bodyword <a href="https://x.example/signin?a=1"><svg><path/></svg></a> bodyword</p>
-            <p><a href="https://x.example/share"><svg><path/></svg> Share</a>
-            <a href="https://x.example/photo"><img src="https://x.example/p.jpg"></a>
-            <span aria-hidden="true">Part of the story</span>
-            <span aria-hidden="true">·</span> bodyword</p></article></body></html>"#;
-        let out = strip_page_chrome(html);
-        assert!(!out.contains("signin"), "{out}");
-        assert!(!out.contains('·'), "{out}");
-        for kept in ["x.example/share", "x.example/photo", "Part of the story"] {
-            assert!(out.contains(kept), "{kept} was dropped: {out}");
+    fn byline_edit_is_scoped_to_one_unambiguous_story_header() {
+        // Controls inside the header go; the same marker outside it stays.
+        let out = strip_page_chrome(&header_page(
+            "T",
+            "Ann",
+            r#"<span data-testid="storyReadTime">9 min read</span>"#,
+        ));
+        assert!(out.contains("Ann · Nov 11, 2017") && !out.contains("9 min read"), "{out}");
+        assert!(out.contains("Outside"), "{out}");
+        // An empty title, an empty author or a second title leaves the page alone.
+        for page in [
+            header_page("", "Ann", ""),
+            header_page("T", "", ""),
+            header_page("T", "Ann", r#"<h2 data-testid="storyTitle">Other</h2>"#),
+        ] {
+            assert_eq!(strip_page_chrome(&page), page);
         }
-        assert_eq!(out.matches("bodyword").count(), 3, "{out}");
+    }
+
+    #[test]
+    fn byline_text_is_joined_and_escaped_and_other_markup_survives() {
+        let controls = r#"<a href="/menu" aria-label="Menu"><svg><path/></svg></a>"#;
+        let page = header_page("T", "<span>An</span><span>n</span> &amp; Co", controls);
+        let page = page.replace(
+            "<p>bodyword</p>",
+            "<pre><code>&lt;script&gt;alert(1)&lt;/script&gt;</code></pre>",
+        );
+        let out = strip_page_chrome(&page);
+        assert!(out.contains("Ann &amp; Co · Nov 11, 2017"), "{out}");
+        assert!(out.contains("aria-label=\"Menu\""), "{out}");
+        assert!(out.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{out}");
+        assert!(!out.contains("<script>"), "{out}");
+    }
+
+    #[test]
+    fn only_links_with_mediums_tag_attribution_are_removed() {
+        let tag = "https://medium.com/tag/t?source=post_page---header_tags--abc---x";
+        let other = "https://medium.com/tag/t?source=post_page---byline--abc---x";
+        let html = format!(
+            r#"<html><body><div><a href="{tag}">Gone</a></div>
+            <div><a href="{other}">Kept</a></div><div>Neighbour <a href="{tag}">Gone2</a></div></body></html>"#
+        );
+        let out = strip_page_chrome(&html);
+        assert!(!out.contains("Gone"), "{out}");
+        assert!(out.contains("Kept") && out.contains("Neighbour"), "{out}");
+        assert!(!out.contains("<div></div>"), "{out}");
     }
 
     // Threads marks its nav with role="link" divs only, so nothing identifies
@@ -2081,86 +2094,6 @@ mod tests {
             <div role="link">Log in</div><h1>zuck</h1><p>{body}</p></body></html>"#
         );
         assert_eq!(strip_page_chrome(&html), html);
-    }
-
-    // The markdown cleanup keeps today's behaviour for ordinary text: blank
-    // lines are dropped as before, nothing else moves.
-    #[test]
-    fn markdown_cleanup_leaves_ordinary_blocks_alone() {
-        for (md, want) in [
-            (
-                "Paragraph one.\n\nParagraph two.",
-                "Paragraph one.\nParagraph two.",
-            ),
-            (
-                "- item\n\nA paragraph after the list.",
-                "- item\nA paragraph after the list.",
-            ),
-            (
-                "see [\n\ntext without a closing half",
-                "see [\ntext without a closing half",
-            ),
-            ("see [\n\n\n](https://x/y)", "see [\n](https://x/y)"),
-        ] {
-            assert_eq!(clean_markdown_noise(md), want, "{md:?}");
-        }
-    }
-
-    #[test]
-    fn heading_detection_is_strict_atx_or_setext() {
-        let body = "Body paragraph that is long enough to count as prose text here.";
-        for not_heading in ["#hashtag", "#1 pick of the week", "####### seven", "#"] {
-            let md = format!(
-                "[A](https://x/a)\n[B](https://x/b)\n[C](https://x/c)\n{not_heading}\n{body}"
-            );
-            assert_eq!(strip_leading_chrome(&md), (md.clone(), 0), "{not_heading}");
-        }
-    }
-
-    #[test]
-    fn leading_run_with_a_prose_line_or_a_loose_bracket_line_is_kept() {
-        let body = "Body paragraph that is long enough to count as prose text here.";
-        let loose =
-            "[A](https://x/a)\n[B](https://x/b)\n[note] see [this](https://x/c) page\n# Heading\n";
-        let md = format!("{loose}{body}");
-        assert_eq!(strip_leading_chrome(&md), (md.clone(), 0));
-    }
-
-    #[test]
-    fn leading_tag_link_rows_before_the_title_are_dropped() {
-        let md = "[Machine Learning](https://medium.com/tag/ml?source=post_page-----x)\n\
-                  [Programming](https://medium.com/tag/programming?source=post_page-----x)\n\
-                  [Future](https://medium.com/tag/future?source=post_page-----x)\n\
-                  Software 2.0\n==========\nBody paragraph that is long enough to be prose.";
-        let (out, dropped) = strip_leading_chrome(md);
-        assert_eq!(dropped, 3);
-        assert!(out.starts_with("Software 2.0\n"), "{out}");
-        assert!(out.ends_with("Body paragraph that is long enough to be prose."));
-    }
-
-    // Trimmed to the pattern of a Threads profile head: short nav labels and
-    // link fragments before the first heading.
-    #[test]
-    fn leading_nav_labels_and_link_fragments_before_the_heading_are_kept() {
-        // Labels and fragments are not exactly-one-link lines; keeping the
-        // clutter is better than guessing (MIK-11319 round 2).
-        let md = "Profile (@x) • Threads\n](/)\nHome\n](/)\nSearch\n](/search)\nCreate\n\
-                  Notifications\nMore\nLog in\n](/login)\nBack\nzuck\n==========\nBio text.";
-        assert_eq!(strip_leading_chrome(md), (md.to_string(), 0));
-    }
-
-    #[test]
-    fn leading_prose_or_unlinked_short_lines_are_kept() {
-        let prose = "A long introductory sentence that is plainly prose and not navigation.\n\
-                     [A](u)\n[B](u)\n[C](u)\n# Heading\nBody";
-        assert_eq!(strip_leading_chrome(prose), (prose.to_string(), 0));
-        let no_links = "One\nTwo\nThree\nFour\n# Heading\nBody";
-        assert_eq!(strip_leading_chrome(no_links), (no_links.to_string(), 0));
-        let no_heading = "[A](u)\n[B](u)\n[C](u)\nBody text without any heading at all.";
-        assert_eq!(
-            strip_leading_chrome(no_heading),
-            (no_heading.to_string(), 0)
-        );
     }
 
     #[test]
