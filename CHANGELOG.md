@@ -41,6 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab fetch` of a GitHub repository page returns the README as clean
+  markdown, not raw HTML blocks (`<picture>`, `<p align>`), and a failed
+  GitHub API call (404, rate limit) falls back to the generic page read
+  instead of being returned as the README (MIK-11310).
 - A command no longer dies when its diagnostics cannot be written. With
   stderr as a broken pipe or a full disk, `nab fetch`, `nab fingerprint` and
   the MCP server used to panic (exit 101) and lose their output; they now

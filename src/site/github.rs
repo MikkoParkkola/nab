@@ -30,10 +30,14 @@
 //! # }
 //! ```
 
-use anyhow::{Context, Result};
+use std::sync::LazyLock;
+
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use scraper::{Html, Selector};
 
 use super::{SiteContent, SiteMetadata, SiteProvider};
+use crate::content::html::html2md_parse;
 use crate::http_client::AcceleratedClient;
 
 /// GitHub repository README content provider using GitHub API.
@@ -110,7 +114,7 @@ fn parse_repo_url(url: &str) -> Result<(String, String)> {
 // Extraction helpers
 // ============================================================================
 
-/// Fetch the raw README for a repository and return it as [`SiteContent`].
+/// Fetch the rendered README for a repository and return it as [`SiteContent`].
 async fn extract_repo_readme(url: &str, client: &AcceleratedClient) -> Result<SiteContent> {
     let (owner, repo) = parse_repo_url(url)?;
     let readme = fetch_readme(client, &owner, &repo).await?;
@@ -133,10 +137,12 @@ async fn extract_repo_readme(url: &str, client: &AcceleratedClient) -> Result<Si
     })
 }
 
-/// Fetch raw README content from the GitHub API.
+/// Fetch the README from the GitHub API as rendered HTML and convert it.
 ///
-/// Uses `Accept: application/vnd.github.raw+json` to receive the raw file content
-/// directly without base64 encoding.
+/// Uses `Accept: application/vnd.github.html+json`: the raw file is markdown
+/// with inline HTML blocks (`<picture>`, `<p align>`, `<details>`) and
+/// reference links, which the HTML converter would flatten; the rendered
+/// document is plain HTML it converts well.
 async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Result<String> {
     let api_url = format!("https://api.github.com/repos/{owner}/{repo}/readme");
     tracing::debug!("Fetching README from GitHub: {}", api_url);
@@ -145,21 +151,40 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
         .inner()
         .get(&api_url)
         .header("User-Agent", "nab/0.5.0")
-        .header("Accept", "application/vnd.github.raw+json")
+        .header("Accept", "application/vnd.github.html+json")
         .send()
         .await
-        .context("Failed to fetch README from GitHub API")?
+        .context("Failed to fetch README from GitHub API")?;
+    let status = response.status().as_u16();
+    let body = response
         .text()
         .await
         .context("Failed to read README response body")?;
 
-    Ok(response)
+    readme_from_response(status, &body)
 }
+
+/// Heading permalink anchors and their icons; they are not README text.
+static README_CHROME: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("a.anchor, svg").expect("static readme chrome selector"));
 
 /// Turn the API response (`status`, `body`) into README markdown; a non-2xx
 /// status is an error, so the caller falls back to the generic path.
 fn readme_from_response(status: u16, body: &str) -> Result<String> {
-    todo!("MIK-11310: {status} {}", body.len())
+    if !(200..300).contains(&status) {
+        bail!("GitHub README API answered HTTP {status}");
+    }
+    // The README is repository-controlled text, so it gets the same
+    // ingestion sanitizing as every other HTML path.
+    let (clean, _report) = crate::security::sanitize(body);
+    let mut tree = Html::parse_fragment(&clean);
+    let doomed: Vec<_> = tree.select(&README_CHROME).map(|el| el.id()).collect();
+    doomed.into_iter().for_each(|id| {
+        if let Some(mut node) = tree.tree.get_mut(id) {
+            node.detach();
+        }
+    });
+    Ok(html2md_parse(&tree.html()))
 }
 
 #[cfg(test)]
@@ -289,7 +314,7 @@ mod tests {
 
     /// Shape of `Accept: application/vnd.github.html+json` for a README with a
     /// `<picture>` logo header, as popular repositories ship. Fictional project.
-    const PICTURE_README_HTML: &str = r#"<div class="markdown-body"><div align="center">
+    const PICTURE_README_HTML: &str = r##"<div class="markdown-body"><div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://example.com/logo-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="https://example.com/logo-light.svg">
@@ -304,7 +329,7 @@ mod tests {
 <li><strong>Safety:</strong> Hermetic sandboxes.</li>
 </ul>
 <pre><code>    acme build --release
-</code></pre></div>"#;
+</code></pre></div>"##;
 
     const PLAIN_README_HTML: &str = r##"<div class="markdown-body"><div class="markdown-heading"><h1 class="heading-element">tiny</h1><a id="user-content-tiny" class="anchor" href="#tiny"><svg class="octicon" aria-hidden="true"><path d="m7 3"></path></svg></a></div>
 <p>A <em>tiny</em> tool. See <a href="https://example.com/docs">the docs</a>.</p>
