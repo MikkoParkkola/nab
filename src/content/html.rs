@@ -1974,8 +1974,7 @@ mod table_tests {
 mod tests {
     use super::{
         HtmlConversionOptions, HtmlPick, HtmlSelection, byline_header, clean_markdown_noise,
-        clean_page_markdown,
-        detect_empty_spa_shell, html_to_markdown, html_to_markdown_with_url,
+        clean_page_markdown, detect_empty_spa_shell, html_to_markdown, html_to_markdown_with_url,
         html_to_markdown_with_url_and_fetcher, html_to_markdown_with_url_and_sources,
         is_thin_content, looks_like_client_spa_shell, merge_spa_candidate, pick_html_result,
         pick_html_result_for_page, strip_embedded_data_sections, strip_hidden_sections,
@@ -2058,7 +2057,9 @@ mod tests {
     fn heading_detection_is_strict_atx_or_setext() {
         let body = "Body paragraph that is long enough to count as prose text here.";
         for not_heading in ["#hashtag", "#1 pick of the week", "####### seven", "#"] {
-            let md = format!("[A](https://x/a)\n[B](https://x/b)\n[C](https://x/c)\n{not_heading}\n{body}");
+            let md = format!(
+                "[A](https://x/a)\n[B](https://x/b)\n[C](https://x/c)\n{not_heading}\n{body}"
+            );
             assert_eq!(strip_leading_chrome(&md), (md.clone(), 0), "{not_heading}");
         }
     }
@@ -2066,7 +2067,8 @@ mod tests {
     #[test]
     fn leading_run_with_a_prose_line_or_a_loose_bracket_line_is_kept() {
         let body = "Body paragraph that is long enough to count as prose text here.";
-        let loose = "[A](https://x/a)\n[B](https://x/b)\n[note] see [this](https://x/c) page\n# Heading\n";
+        let loose =
+            "[A](https://x/a)\n[B](https://x/b)\n[note] see [this](https://x/c) page\n# Heading\n";
         let md = format!("{loose}{body}");
         assert_eq!(strip_leading_chrome(&md), (md.clone(), 0));
     }
