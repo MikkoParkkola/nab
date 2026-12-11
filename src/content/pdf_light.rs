@@ -2010,6 +2010,46 @@ mod tests {
         stub
     }
 
+    /// Stubs must run even while other test threads fork: a fork that
+    /// inherits a stub's open write descriptor makes its exec fail with
+    /// ETXTBSY (MIK-11296).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stub_programs_run_while_other_threads_fork() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const ETXTBSY: i32 = 26;
+        let stop = Arc::new(AtomicBool::new(false));
+        let forkers: Vec<_> = (0..8)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("true").status();
+                    }
+                })
+            })
+            .collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut busy = 0;
+        for i in 0..2000 {
+            let sub = dir.path().join(i.to_string());
+            std::fs::create_dir(&sub).unwrap();
+            let stub = stub_program(&sub, "exit 0");
+            match std::process::Command::new(&stub).status() {
+                Err(e) if e.raw_os_error() == Some(ETXTBSY) => busy += 1,
+                other => assert!(other.unwrap().success()),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        for forker in forkers {
+            forker.join().unwrap();
+        }
+        assert_eq!(busy, 0, "{busy} of 2000 stub runs failed with ETXTBSY");
+    }
+
     #[cfg(unix)]
     #[test]
     fn pdftotext_that_hangs_is_killed_at_the_deadline() {
