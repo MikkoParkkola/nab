@@ -189,10 +189,10 @@ pub fn cmd_doctor() -> Result<()> {
         .ok()
         .and_then(|p| p.canonicalize().ok());
 
-    println!("nab doctor");
-    println!("  running binary: nab {current_version}");
+    outln!("nab doctor");
+    outln!("  running binary: nab {current_version}");
     if let Some(p) = &current_path {
-        println!("  running path:   {}", p.display());
+        outln!("  running path:   {}", p.display());
     }
 
     let path_var = std::env::var_os("PATH").unwrap_or_default();
@@ -205,17 +205,17 @@ pub fn cmd_doctor() -> Result<()> {
 /// Render the shadow report to stdout/stderr. Split out for clarity; the
 /// decision logic lives in [`analyze_shadow`].
 fn report(entries: &[PathBinary], current_path: Option<&Path>, current_version: Version) {
-    println!("\nnab binaries on PATH ({} found):", entries.len());
+    outln!("\nnab binaries on PATH ({} found):", entries.len());
     for (i, bin) in entries.iter().enumerate() {
         let marker = if i == 0 { "→" } else { " " };
         let ver = bin
             .version
             .map_or_else(|| "version unknown".to_string(), |v| format!("nab {v}"));
-        println!("  {marker} {} ({ver})", bin.path.display());
+        outln!("  {marker} {} ({ver})", bin.path.display());
     }
 
     let Some(current_path) = current_path else {
-        println!("\nCould not resolve the running binary's path; skipping shadow check.");
+        outln!("\nCould not resolve the running binary's path; skipping shadow check.");
         return;
     };
 
@@ -244,11 +244,11 @@ fn report(entries: &[PathBinary], current_path: Option<&Path>, current_version: 
         }
         diag!("    - Or reorder PATH so your preferred install's directory comes first.");
     } else if report.shadowed {
-        println!(
+        outln!(
             "\nnote: another nab install wins PATH precedence but is not older; no action needed."
         );
     } else {
-        println!("\nNo shadowing detected — the running binary wins PATH precedence.");
+        outln!("\nNo shadowing detected — the running binary wins PATH precedence.");
     }
 }
 

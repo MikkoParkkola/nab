@@ -55,12 +55,12 @@ pub async fn cmd_watch_add(cfg: &WatchAddConfig) -> Result<()> {
 
     let id = mgr.add(&cfg.url, opts).await.context("add watch")?;
 
-    println!("Watch created: {id}");
-    println!("  URL:          {}", cfg.url);
-    println!("  Resource URI: nab://watch/{id}");
-    println!("  Interval:     {interval_secs}s");
+    outln!("Watch created: {id}");
+    outln!("  URL:          {}", cfg.url);
+    outln!("  Resource URI: nab://watch/{id}");
+    outln!("  Interval:     {interval_secs}s");
     if let Some(sel) = &cfg.selector {
-        println!("  Selector:     {sel}");
+        outln!("  Selector:     {sel}");
     }
     Ok(())
 }
@@ -72,17 +72,17 @@ pub async fn cmd_watch_list(cfg: &WatchListConfig) -> Result<()> {
 
     if matches!(cfg.format, WatchListFormat::Json) {
         let json = serde_json::to_string_pretty(&watches).context("serialize watches")?;
-        println!("{json}");
+        outln!("{json}");
         return Ok(());
     }
 
     if watches.is_empty() {
-        println!("No watches registered. Run `nab watch add <url>` to create one.");
+        outln!("No watches registered. Run `nab watch add <url>` to create one.");
         return Ok(());
     }
 
-    println!("{:<10} {:<50} {:>10}  LAST CHECK", "ID", "URL", "INTERVAL");
-    println!("{}", "-".repeat(80));
+    outln!("{:<10} {:<50} {:>10}  LAST CHECK", "ID", "URL", "INTERVAL");
+    outln!("{}", "-".repeat(80));
     for w in &watches {
         let last_check = w
             .last_check_at
@@ -92,7 +92,7 @@ pub async fn cmd_watch_list(cfg: &WatchListConfig) -> Result<()> {
         } else {
             format!("{}s", w.interval_secs)
         };
-        println!(
+        outln!(
             "{:<10} {:<50} {:>10}  {}",
             w.id,
             truncate(&w.url, 50),
@@ -107,7 +107,7 @@ pub async fn cmd_watch_list(cfg: &WatchListConfig) -> Result<()> {
 pub async fn cmd_watch_remove(id: &str) -> Result<()> {
     let mgr = WatchManager::new_default().context("init watch manager")?;
     mgr.remove(&id.to_owned()).await.context("remove watch")?;
-    println!("Watch {id} removed.");
+    outln!("Watch {id} removed.");
     Ok(())
 }
 
@@ -119,17 +119,17 @@ pub async fn cmd_watch_logs(cfg: &WatchLogsConfig) -> Result<()> {
         .await
         .ok_or_else(|| anyhow::anyhow!("watch '{}' not found", cfg.id))?;
 
-    println!("Watch: {}", watch.id);
-    println!("URL:   {}", watch.url);
-    println!();
+    outln!("Watch: {}", watch.id);
+    outln!("URL:   {}", watch.url);
+    outln!();
     if watch.snapshots.is_empty() {
-        println!("No snapshots yet.");
+        outln!("No snapshots yet.");
         return Ok(());
     }
-    println!("{:<20} {:>10}  SHA256", "CAPTURED AT", "SIZE");
-    println!("{}", "-".repeat(60));
+    outln!("{:<20} {:>10}  SHA256", "CAPTURED AT", "SIZE");
+    outln!("{}", "-".repeat(60));
     for snap in &watch.snapshots {
-        println!(
+        outln!(
             "{:<20} {:>10}  {}",
             nab::util::format_utc_seconds(snap.captured_at),
             snap.size,

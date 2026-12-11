@@ -220,22 +220,22 @@ fn emit_combined_markdown(
     n: usize,
     elapsed: std::time::Duration,
 ) {
-    println!("# Context: {n} source{}", if n == 1 { "" } else { "s" });
-    println!();
-    println!(
+    outln!("# Context: {n} source{}", if n == 1 { "" } else { "s" });
+    outln!();
+    outln!(
         "*Assembled in {:.2}s from {n} URL{}*",
         elapsed.as_secs_f64(),
         if n == 1 { "" } else { "s" }
     );
 
     for (i, slot) in sources.into_iter().enumerate() {
-        println!("\n---\n");
+        outln!("\n---\n");
         let source_num = i + 1;
 
         let Some(src) = slot else {
-            println!("## Source {source_num}: (unavailable)");
-            println!();
-            println!("*This source could not be retrieved.*");
+            outln!("## Source {source_num}: (unavailable)");
+            outln!();
+            outln!("*This source could not be retrieved.*");
             continue;
         };
 
@@ -246,9 +246,9 @@ fn emit_combined_markdown(
             format!("{} ({})", src.title, src.url)
         };
 
-        println!("## Source {source_num}{status}: {label}");
-        println!();
-        println!("{}", src.body);
+        outln!("## Source {source_num}{status}: {label}");
+        outln!();
+        outln!("{}", src.body);
     }
 }
 

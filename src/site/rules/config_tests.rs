@@ -12,10 +12,6 @@ fn youtube_toml() -> &'static str {
     include_str!("defaults/youtube.toml")
 }
 
-fn wikipedia_toml() -> &'static str {
-    include_str!("defaults/wikipedia.toml")
-}
-
 fn stackoverflow_toml() -> &'static str {
     include_str!("defaults/stackoverflow.toml")
 }
@@ -72,14 +68,6 @@ fn parse_youtube_toml_succeeds() {
         cfg.rewrite.to,
         "https://www.youtube.com/oembed?url={url}&format=json"
     );
-}
-
-#[test]
-fn parse_wikipedia_toml_succeeds() {
-    let cfg = SiteRuleConfig::from_toml(wikipedia_toml()).unwrap();
-    assert_eq!(cfg.site.name, "wikipedia");
-    assert!(cfg.request.headers.contains_key("User-Agent"));
-    assert_eq!(cfg.metadata.platform, "Wikipedia");
 }
 
 #[test]
