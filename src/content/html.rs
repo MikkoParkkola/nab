@@ -1240,7 +1240,8 @@ const NAV_LABELS: [&str; 9] = [
 /// Returns the markdown and how many lines were dropped. When in doubt the
 /// lines stay.
 ///
-/// The run is one title line (80 chars or less, no sentence end) followed by
+/// The run is one title line (80 chars or less, no sentence end), which
+/// stays, followed by
 /// lines that are ALL either a link fragment (`](url)`) or a label from
 /// [`NAV_LABELS`], with at least 2 fragments and 4 labels. Any other line
 /// keeps the whole run.
@@ -1271,7 +1272,8 @@ fn strip_leading_nav(md: &str) -> (String, usize) {
     {
         return (md.to_string(), 0);
     }
-    (lines[first..].join("\n"), lead.len())
+    // The title line names the page's subject, so it stays; only the bar goes.
+    (format!("{title}\n{}", lines[first..].join("\n")), nav.len())
 }
 
 /// A markdown link that is the whole line: `[text](url)`. Images never count,
@@ -2283,8 +2285,11 @@ mod tests {
     fn threads_nav_before_the_first_heading_is_dropped_on_a_whole_page() {
         let md = format!("{THREADS_HEAD}{}", "bodyword ".repeat(200));
         let (out, dropped) = clean_page_markdown(&md, "<html></html>", HtmlPick::Direct);
-        assert!(out.starts_with("zuck\n==========\n"), "{out}");
-        assert_eq!(dropped, 15);
+        assert!(
+            out.starts_with("Mark Zuckerberg (@zuck) • Threads, say more\nzuck\n==========\n"),
+            "{out}"
+        );
+        assert_eq!(dropped, 14);
         assert_eq!(body_words(&out), body_words(&md), "body words must survive");
     }
 
