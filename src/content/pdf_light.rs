@@ -206,15 +206,7 @@ fn convert_pdf(
         }
     }
 
-    // A page count that triggered the "implausible" verdict is not shown as
-    // fact, unless the second opinion counted the same number of pages.
-    let pages = match counted_pages {
-        Some((total, _)) => total,
-        None if page_count_suspect => 0,
-        None => found_pages,
-    };
-    let text_pages =
-        counted_pages.and_then(|(total, with_text)| (with_text < total).then_some(with_text));
+    let (pages, text_pages) = reported_pages(counted_pages, page_count_suspect, found_pages);
     let mut markdown = build_markdown(text, pages, kind, text_pages);
     for note in &notes {
         markdown = format!("[WARNING: {note}]\n{markdown}");
@@ -228,6 +220,25 @@ fn convert_pdf(
         quality: None,
         emptied_sections: Vec::new(),
     })
+}
+
+/// The page count to report (0 = unknown) and, when some pages lack text,
+/// how many have it. A page count that triggered the "implausible" verdict
+/// is not shown as fact, unless the second opinion counted the same number
+/// of pages (`counted`: pages, pages with text).
+fn reported_pages(
+    counted: Option<(usize, usize)>,
+    page_count_suspect: bool,
+    found_pages: usize,
+) -> (usize, Option<usize>) {
+    let pages = match counted {
+        Some((total, _)) => total,
+        None if page_count_suspect => 0,
+        None => found_pages,
+    };
+    let text_pages =
+        counted.and_then(|(total, with_text)| (with_text < total).then_some(with_text));
+    (pages, text_pages)
 }
 
 fn cut_note() -> String {
