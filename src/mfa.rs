@@ -328,22 +328,17 @@ impl MfaHandler {
     }
 
     /// Interactive terminal prompt
+    ///
+    /// The prompt is for a person, so it goes to stderr: stdout is the data
+    /// channel (`nab ... | jq`), and a failed write to it must not panic.
     fn terminal_prompt(&self, domain: &str, instruction: &str) -> Result<Option<String>> {
-        println!();
-        println!("┌─────────────────────────────────────────────────────────────────┐");
-        println!("│  MicroFetch: 2FA required for {domain:<32} │");
-        println!("├─────────────────────────────────────────────────────────────────┤");
-        println!("│  {instruction:<63} │");
-        println!("│                                                                 │");
-        println!(
-            "│  Timeout: {:>3}s                                                 │",
-            self.config.timeout.as_secs()
+        // A prompt that cannot be shown is not fatal: the code is still read below.
+        let _ = write_prompt(
+            &mut io::stderr().lock(),
+            domain,
+            instruction,
+            self.config.timeout.as_secs(),
         );
-        println!("├─────────────────────────────────────────────────────────────────┤");
-        println!("│  Enter code (or press Enter when done, 'c' to cancel):         │");
-        println!("└─────────────────────────────────────────────────────────────────┘");
-        print!("  > ");
-        io::stdout().flush()?;
 
         let mut input = String::new();
         io::stdin().read_line(&mut input)?;
@@ -368,6 +363,30 @@ impl Default for MfaHandler {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Draw the 2FA prompt box and the `  > ` prompt on `out`.
+fn write_prompt(
+    out: &mut impl Write,
+    domain: &str,
+    instruction: &str,
+    timeout_secs: u64,
+) -> io::Result<()> {
+    writeln!(out)?;
+    writeln!(out, "┌─────────────────────────────────────────────────────────────────┐")?;
+    writeln!(out, "│  MicroFetch: 2FA required for {domain:<32} │")?;
+    writeln!(out, "├─────────────────────────────────────────────────────────────────┤")?;
+    writeln!(out, "│  {instruction:<63} │")?;
+    writeln!(out, "│                                                                 │")?;
+    writeln!(
+        out,
+        "│  Timeout: {timeout_secs:>3}s                                                 │"
+    )?;
+    writeln!(out, "├─────────────────────────────────────────────────────────────────┤")?;
+    writeln!(out, "│  Enter code (or press Enter when done, 'c' to cancel):         │")?;
+    writeln!(out, "└─────────────────────────────────────────────────────────────────┘")?;
+    write!(out, "  > ")?;
+    out.flush()
 }
 
 /// Detect MFA type from HTML content
@@ -506,6 +525,31 @@ fn passkey_url_matches_domain(url: &str, domain: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prompt_names_the_site_the_instruction_and_the_timeout() {
+        let mut out = Vec::new();
+        write_prompt(&mut out, "example.com", "Approve in your bank app", 90).expect("write");
+        let text = String::from_utf8(out).expect("utf-8");
+        assert!(text.contains("2FA required for example.com"), "{text}");
+        assert!(text.contains("Approve in your bank app"), "{text}");
+        assert!(text.contains("Timeout:  90s"), "{text}");
+        assert!(text.ends_with("  > "), "the prompt leaves the cursor after the arrow");
+    }
+
+    #[test]
+    fn a_prompt_that_cannot_be_written_is_an_error_not_a_panic() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("No space left on device"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_prompt(&mut Full, "example.com", "x", 1).is_err());
+    }
 
     #[test]
     fn passkey_lookup_matches_host_not_substring() {
