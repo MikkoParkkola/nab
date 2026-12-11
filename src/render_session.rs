@@ -759,16 +759,15 @@ impl CdpClient {
     }
 
     /// Sends a browser-level `Target.closeTarget` without waiting; its reply
-    /// is checked like any settlement.
+    /// is dropped unread.
     async fn close_target(&mut self, target: &Value) -> Result<()> {
         let id = self.next_id;
         self.next_id += 1;
         let close = json!({ "targetId": target });
         let message = json!({ "id": id, "method": "Target.closeTarget", "params": close });
-        self.write("Target.closeTarget", &message).await?;
-        self.settlements
-            .insert(id, ("Target.closeTarget".to_string(), None));
-        Ok(())
+        // Best effort, not a settlement: a popup that closed itself (or a
+        // double close) must not fail a good render; the proxy still guards it.
+        self.write("Target.closeTarget", &message).await
     }
 
     /// Keeps the URL of a main-frame navigation event, so a proxy denial of
