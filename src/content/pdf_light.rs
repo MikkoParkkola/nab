@@ -2236,6 +2236,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn pdftotext_page_separators_alone_still_confirm_the_page_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = stub_program(dir.path(), "printf '\\f\\f\\f'");
+        let result = convert_pdf(&three_page_pdf(), "application/pdf", stub.as_os_str()).unwrap();
+
+        assert!(
+            result.markdown.contains("no text either"),
+            "{}",
+            result.markdown
+        );
+        assert_eq!(result.page_count, Some(3), "{}", result.markdown);
+        assert!(
+            !result.markdown.contains(" of 3 pages"),
+            "{}",
+            result.markdown
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn an_agreeing_pdftotext_page_count_is_kept_when_its_text_is_not_used() {
         // pdftotext finds less text than the built-in reader ("tiny") but
         // counts the same three pages as the page tree.

@@ -1237,8 +1237,44 @@ mod tests {
         .await;
         assert_eq!(response.body.len(), 4096);
         let note = response.cap_note();
+        // No offsets from the decoded length: the range cannot be verified.
         assert!(
-            note.as_deref().is_some_and(|n| n.contains("PARTIAL")),
+            note.as_deref()
+                .is_some_and(|n| n.contains("PARTIAL") && n.contains("cannot be verified")),
+            "{note:?}"
+        );
+        assert!(!note.unwrap().contains("4095"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_range_and_length_headers_survive_ingestion() {
+        // Two identical Content-Length lines are legal on the wire; both
+        // must reach the single-header rule, as must both Content-Ranges.
+        let response = fetch_capped_with_status(
+            "HTTP/1.1 206 Partial Content",
+            b"0123456789".to_vec(),
+            &[
+                ("Content-Length", "10"),
+                ("Content-Length", "10"),
+                ("Content-Range", "bytes 0-9/10"),
+                ("Content-Range", "bytes 0-9/10"),
+            ],
+            DEFAULT_MAX_BODY_SIZE,
+        )
+        .await;
+        let count = |name: &str| {
+            response
+                .headers
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+                .count()
+        };
+        assert_eq!(count("content-range"), 2);
+        assert_eq!(count("content-length"), 2);
+        let note = response.cap_note();
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("cannot be verified")),
             "{note:?}"
         );
     }
