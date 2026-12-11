@@ -21,6 +21,7 @@
 //! download is performed.
 
 use std::cmp::Ordering;
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -165,7 +166,7 @@ static WHATS_NEW: &[WhatsNew] = &[WhatsNew {
 
 /// Print "what's new" items for all versions strictly after `from` up to
 /// `current` (inclusive).
-fn print_whats_new(from: &Version, current: &Version) {
+fn print_whats_new(out: &mut dyn Write, from: &Version, current: &Version) {
     let items: Vec<&str> = WHATS_NEW
         .iter()
         .filter(|w| w.version > *from && w.version <= *current)
@@ -176,9 +177,9 @@ fn print_whats_new(from: &Version, current: &Version) {
         return;
     }
 
-    println!("What's new since v{from}:");
+    let _ = writeln!(out, "What's new since v{from}:");
     for item in items {
-        println!("  - {item}");
+        let _ = writeln!(out, "  - {item}");
     }
 }
 
@@ -213,7 +214,8 @@ pub struct UpgradeConfig {
 /// Check for pending upgrades and run them.
 ///
 /// Called at startup (before dispatch) so every invocation benefits from
-/// migrations, not only `nab upgrade`.
+/// migrations, not only `nab upgrade`. Its notices go to stderr so they never
+/// mix into a command's stdout (JSON, markdown, piped content).
 ///
 /// # Behaviour
 ///
@@ -230,14 +232,15 @@ pub struct UpgradeConfig {
 /// migration fails.
 pub fn check_upgrade() -> Result<()> {
     let current = current_version()?;
+    let out = &mut io::stderr();
 
     match read_stamp()? {
         None => {
             write_stamp(&current)?;
-            println!("Welcome to nab {current}!");
+            let _ = writeln!(out, "Welcome to nab {current}!");
             Ok(())
         }
-        Some(stamp) if stamp < current => run_upgrade_inner(&stamp, &current, false, false, false),
+        Some(stamp) if stamp < current => run_upgrade_inner(out, &stamp, &current, false, false),
         Some(stamp) if stamp > current => {
             eprintln!(
                 "warning: nab {stamp} stamp is newer than this binary ({current}); \
@@ -256,15 +259,16 @@ pub fn check_upgrade() -> Result<()> {
 /// Same as [`check_upgrade`].
 pub fn cmd_upgrade(cfg: &UpgradeConfig) -> Result<()> {
     let current = current_version()?;
+    let out = &mut io::stdout();
 
     let Some(stamp) = read_stamp()? else {
         if !cfg.quiet {
-            println!("nab v{current} — fresh install, stamp created.");
+            let _ = writeln!(out, "nab v{current} — fresh install, stamp created.");
         }
         if !cfg.dry_run {
             write_stamp(&current)?;
         }
-        print_model_hints(&current, cfg.quiet);
+        print_model_hints(out, &current, cfg.quiet);
         return Ok(());
     };
 
@@ -278,12 +282,12 @@ pub fn cmd_upgrade(cfg: &UpgradeConfig) -> Result<()> {
         }
         Ordering::Equal => {
             if !cfg.quiet {
-                println!("nab {current} — already up to date.");
+                let _ = writeln!(out, "nab {current} — already up to date.");
             }
-            print_model_hints(&current, cfg.quiet);
+            print_model_hints(out, &current, cfg.quiet);
             Ok(())
         }
-        Ordering::Less => run_upgrade_inner(&stamp, &current, cfg.dry_run, cfg.quiet, false),
+        Ordering::Less => run_upgrade_inner(out, &stamp, &current, cfg.dry_run, cfg.quiet),
     }
 }
 
@@ -295,27 +299,28 @@ fn current_version() -> Result<Version> {
 }
 
 /// Run all pending migrations from `from` (exclusive) up to `to` (inclusive).
+///
+/// Notices go to `out` on a best-effort basis: a closed stream never fails
+/// the upgrade.
 fn run_upgrade_inner(
+    out: &mut dyn Write,
     from: &Version,
     to: &Version,
     dry_run: bool,
     quiet: bool,
-    fresh: bool,
 ) -> Result<()> {
     let pending: Vec<&Migration> = MIGRATIONS
         .iter()
         .filter(|m| m.since > *from && m.since <= *to)
         .collect();
 
-    // Print what's-new (skip on fresh install — the user already sees the
-    // welcome message and doesn't need a delta).
-    if !quiet && !fresh {
-        print_whats_new(from, to);
+    if !quiet {
+        print_whats_new(out, from, to);
     }
 
     for migration in &pending {
         if !quiet {
-            println!("  [migration] {}", migration.description);
+            let _ = writeln!(out, "  [migration] {}", migration.description);
         }
         if !dry_run {
             (migration.run)()
@@ -326,26 +331,26 @@ fn run_upgrade_inner(
     if !dry_run {
         write_stamp(to)?;
     } else if !quiet {
-        println!("  (dry-run: stamp not updated)");
+        let _ = writeln!(out, "  (dry-run: stamp not updated)");
     }
 
-    print_model_hints(to, quiet);
+    print_model_hints(out, to, quiet);
 
     if !quiet {
-        println!("nab upgraded v{from} → v{to}");
+        let _ = writeln!(out, "nab upgraded v{from} → v{to}");
     }
 
     Ok(())
 }
 
 /// Print hints for any installed model that could be updated.
-fn print_model_hints(current: &Version, quiet: bool) {
+fn print_model_hints(out: &mut dyn Write, current: &Version, quiet: bool) {
     if quiet {
         return;
     }
     for hint in MODEL_HINTS {
         if *current >= hint.available_since && super::models::read_version(hint.name).is_some() {
-            println!("  hint [{}] {}", hint.name, hint.hint);
+            let _ = writeln!(out, "  hint [{}] {}", hint.name, hint.hint);
         }
     }
 }
@@ -614,6 +619,28 @@ mod tests {
 
         // THEN empty — all entries are below from
         assert_eq!(items, [] as [&str; 0]);
+    }
+
+    // ── Output routing ────────────────────────────────────────────────────────
+
+    /// `run_upgrade_inner` writes its notices to the given writer, so
+    /// `check_upgrade` can route them to stderr. Dry-run writes no stamp, so
+    /// the real home directory is never touched.
+    #[test]
+    fn run_upgrade_inner_writes_notices_to_given_writer() {
+        // GIVEN a stale stamp version and a capture buffer
+        let from = Version::parse("0.0.1").unwrap();
+        let to = Version::parse("0.7.1").unwrap();
+        let mut buf: Vec<u8> = Vec::new();
+
+        // WHEN a dry-run upgrade writes into the buffer
+        run_upgrade_inner(&mut buf, &from, &to, true, false).unwrap();
+
+        // THEN the notices land in the buffer
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("nab upgraded v0.0.1 → v0.7.1"), "got: {text}");
+        assert!(text.contains("What's new since v0.0.1:"), "got: {text}");
+        assert!(text.contains("(dry-run: stamp not updated)"), "got: {text}");
     }
 
     // ── Testable stamp path helpers ───────────────────────────────────────────
