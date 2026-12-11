@@ -410,7 +410,7 @@ nab detects URLs for 12 platforms and uses APIs or stable structured page data i
 | GitHub | `github.com/*/*/issues/*`, `*/pull/*` | REST API |
 | Google Workspace | Docs, Sheets, Slides | Export API + OOXML |
 | YouTube | `youtube.com/watch?v=*`, `youtu.be/*` | oEmbed |
-| Wikipedia | `*.wikipedia.org/wiki/*` | REST API |
+| Wikipedia | `*.wikipedia.org/wiki/*` | REST API (full article) |
 | StackOverflow | `stackoverflow.com/questions/*` | API |
 | Mastodon | `*/users/*/statuses/*` | ActivityPub |
 | LinkedIn | `linkedin.com/posts/*` | oEmbed |

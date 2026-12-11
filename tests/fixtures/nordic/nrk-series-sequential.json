@@ -1,0 +1,4 @@
+{"seriesType":"sequential","sequential":{"titles":{"title":"SKAM","subtitle":null}},"_embedded":{"seasons":[
+{"seasonType":"season","sequenceNumber":1,"seriesType":"sequential","hasAvailableEpisodes":true,"titles":{"title":"Sesong 1","subtitle":null},"_links":{"self":{"href":"/tv/catalog/series/skam/seasons/1","name":"1"}}},
+{"seasonType":"season","sequenceNumber":2,"seriesType":"sequential","hasAvailableEpisodes":true,"titles":{"title":"Sesong 2","subtitle":null},"_links":{"self":{"href":"/tv/catalog/series/skam/seasons/2","name":"2"}}}
+]}}

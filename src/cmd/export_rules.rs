@@ -152,19 +152,21 @@ fn print_table(rows: &[RuleRow]) {
         .unwrap_or(0)
         .max(COL_SRC.len());
 
-    println!("{COL_NAME:<w_name$}  {COL_SRC:<w_src$}  {COL_STATUS}");
+    outln!("{COL_NAME:<w_name$}  {COL_SRC:<w_src$}  {COL_STATUS}");
     let separator = format!(
         "{}  {}  {}",
         "─".repeat(w_name),
         "─".repeat(w_src),
         "─".repeat(COL_STATUS.len())
     );
-    println!("{separator}");
+    outln!("{separator}");
 
     for row in rows {
-        println!(
+        outln!(
             "{:<w_name$}  {:<w_src$}  {}",
-            row.name, row.source, row.status
+            row.name,
+            row.source,
+            row.status
         );
     }
 
@@ -175,10 +177,10 @@ fn print_table(rows: &[RuleRow]) {
         .filter(|r| r.source == "user (~/.config/…)")
         .count();
 
-    println!("{separator}");
-    print!("{n} rule{}", if n == 1 { "" } else { "s" });
+    outln!("{separator}");
+    out!("{n} rule{}", if n == 1 { "" } else { "s" });
     if overridden > 0 || user_only > 0 {
-        print!(" (");
+        out!(" (");
         let mut parts = Vec::new();
         if overridden > 0 {
             parts.push(format!("{overridden} overridden"));
@@ -186,12 +188,12 @@ fn print_table(rows: &[RuleRow]) {
         if user_only > 0 {
             parts.push(format!("{user_only} custom"));
         }
-        print!("{}", parts.join(", "));
-        print!(")");
+        out!("{}", parts.join(", "));
+        out!(")");
     }
-    println!();
-    println!();
-    println!("Customize: nab rules export  (writes defaults to ~/.config/nab/sites/)");
+    outln!();
+    outln!();
+    outln!("Customize: nab rules export  (writes defaults to ~/.config/nab/sites/)");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -203,13 +205,13 @@ fn export_rule(name: &str, content: &str, dir: &Path) -> Result<()> {
     let path = dir.join(format!("{name}.toml"));
 
     if path.exists() {
-        println!("Skipped {name}.toml (already exists at {})", path.display());
+        outln!("Skipped {name}.toml (already exists at {})", path.display());
         return Ok(());
     }
 
     fs::write(&path, content).with_context(|| format!("Failed to write {}", path.display()))?;
 
-    println!("Exported {name}.toml to {}", path.display());
+    outln!("Exported {name}.toml to {}", path.display());
     Ok(())
 }
 
@@ -358,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn build_rows_contains_all_nine_embedded_rules_when_no_overrides() {
+    fn build_rows_contains_all_eight_embedded_rules_when_no_overrides() {
         // GIVEN: the real embedded set, no user overrides
         let embedded: HashSet<&str> = embedded_rules().into_iter().map(|(n, _)| n).collect();
         let user: HashSet<String> = HashSet::new();
@@ -366,8 +368,8 @@ mod tests {
         // WHEN: we build rows
         let rows = build_rows(&embedded, &user);
 
-        // THEN: exactly 9 rows, all embedded, all active
-        assert_eq!(rows.len(), 9);
+        // THEN: exactly 8 rows, all embedded, all active
+        assert_eq!(rows.len(), 8);
         assert!(rows.iter().all(|r| r.source == "embedded"));
         assert!(rows.iter().all(|r| r.status == "active"));
     }

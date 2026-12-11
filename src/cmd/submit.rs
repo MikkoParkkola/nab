@@ -17,7 +17,7 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
 
     let client = AcceleratedClient::new()?;
 
-    println!("Fetching form page: {}", cfg.url);
+    outln!("Fetching form page: {}", cfg.url);
     let page_html = client.fetch_text(&cfg.url).await?;
 
     let mut forms = Form::parse_all(&page_html)?;
@@ -27,13 +27,13 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     }
 
     let mut form = forms.remove(0);
-    println!("Found form: {} {}", form.method, form.action);
-    println!("  Hidden fields: {}", form.hidden_fields.len());
+    outln!("Found form: {} {}", form.method, form.action);
+    outln!("  Hidden fields: {}", form.hidden_fields.len());
 
     if let Some(selector) = &cfg.csrf_from {
         if let Some(token) = Form::extract_csrf_token(&page_html, selector)? {
             let preview: String = token.chars().take(20).collect();
-            println!("  CSRF token extracted: {preview}");
+            outln!("  CSRF token extracted: {preview}");
             let field_name = if selector.contains("name=") {
                 selector
                     .split("name=")
@@ -50,11 +50,11 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     }
 
     let user_fields = parse_field_args(&cfg.field_args)?;
-    println!("  User fields: {}", user_fields.len());
+    outln!("  User fields: {}", user_fields.len());
     form.merge_fields(&user_fields);
 
     let action_url = form.resolve_action(&cfg.url)?;
-    println!("Submitting to: {action_url}");
+    outln!("Submitting to: {action_url}");
 
     let form_data = form.encode_urlencoded();
     let request = match form.method.as_str() {
