@@ -225,6 +225,18 @@ fn extract_results(request: &VNRecognizeTextRequest) -> OcrResult {
 mod tests {
     use super::*;
 
+    /// MIK-11285: Accurate compiles a model for 15-57 s on first use, past the
+    /// 3 s OCR stage budget, so the request must use Fast with correction on.
+    #[test]
+    fn request_uses_fast_level_with_language_correction() {
+        let request = build_text_request();
+        assert_eq!(
+            request.recognitionLevel(),
+            VNRequestTextRecognitionLevel::Fast
+        );
+        assert!(request.usesLanguageCorrection());
+    }
+
     /// `AppleVisionEngine::name()` returns `"apple_vision"`.
     #[test]
     fn name_is_apple_vision() {

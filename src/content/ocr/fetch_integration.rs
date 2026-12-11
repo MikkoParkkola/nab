@@ -710,6 +710,221 @@ mod tests {
         );
     }
 
+    // ── URL-keyed ref cache (MIK-11285) ──────────────────────────────────────
+
+    type Count = Arc<std::sync::atomic::AtomicUsize>;
+
+    fn count(c: &Count) -> usize {
+        c.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Engine that counts calls and answers `text`, or never answers when `stall`.
+    struct CountingEngine {
+        calls: Count,
+        text: &'static str,
+        stall: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl OcrEngine for CountingEngine {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+        fn supported_languages(&self) -> &'static [&'static str] {
+            &["*"]
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn ocr_image(
+            &self,
+            _bytes: &[u8],
+        ) -> Result<crate::content::ocr::OcrResult, crate::content::ocr::OcrError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.stall {
+                std::future::pending().await
+            }
+            Ok(crate::content::ocr::OcrResult {
+                text: self.text.to_string(),
+                language: None,
+                confidence: 1.0,
+                regions: vec![],
+            })
+        }
+    }
+
+    /// Local server that serves the request path as the body and counts requests.
+    async fn spawn_counting_server() -> (std::net::SocketAddr, Count) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits: Count = Arc::default();
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0_u8; 1024];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req).into_owned();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{path}",
+                        path.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                });
+            }
+        });
+        (addr, hits)
+    }
+
+    struct Rig {
+        enricher: FetchOcrEnricher,
+        cache: tempfile::TempDir,
+        engine_calls: Count,
+        http_hits: Count,
+        url: String,
+        html: String,
+        client: reqwest::Client,
+    }
+
+    async fn rig(text: &'static str, stall: bool) -> Rig {
+        let (addr, http_hits) = spawn_counting_server().await;
+        let url = format!("http://{addr}/a.png");
+        let engine_calls: Count = Arc::default();
+        let cache = tempfile::tempdir().expect("tempdir");
+        let enricher = FetchOcrEnricher::with_engine_and_cache(
+            Arc::new(CountingEngine {
+                calls: Arc::clone(&engine_calls),
+                text,
+                stall,
+            }),
+            cache.path().to_path_buf(),
+            MAX_IMAGES_PER_PAGE,
+        );
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .no_proxy()
+            .build()
+            .expect("client");
+        let html = format!(r#"<img src="{url}" alt="">"#);
+        Rig {
+            enricher,
+            cache,
+            engine_calls,
+            http_hits,
+            url,
+            html,
+            client,
+        }
+    }
+
+    impl Rig {
+        async fn fetch(&self) -> HashMap<String, String> {
+            self.enricher
+                .enrich_images(&self.html, "http://unused.invalid/", &self.client)
+                .await
+        }
+        fn ref_path(&self) -> PathBuf {
+            let key = hex_sha256(self.url.as_bytes());
+            self.cache.path().join(format!("url-{key}.ref"))
+        }
+        fn txt_path(&self) -> PathBuf {
+            // The test server's body is the request path.
+            let hash = hex_sha256(b"/a.png");
+            self.cache.path().join(format!("{hash}.txt"))
+        }
+    }
+
+    /// The second fetch of the same image URL makes no request and no engine call.
+    #[tokio::test]
+    async fn second_fetch_of_same_url_skips_download_and_engine() {
+        let r = rig("hello", false).await;
+        let first = r.fetch().await;
+        assert_eq!((count(&r.http_hits), count(&r.engine_calls)), (1, 1));
+        assert!(r.ref_path().exists(), "no URL ref written");
+        let second = r.fetch().await;
+        assert_eq!(second, first);
+        assert_eq!(first.get(&r.url).map(String::as_str), Some("hello"));
+        assert_eq!(count(&r.http_hits), 1, "second fetch downloaded again");
+        assert_eq!(count(&r.engine_calls), 1, "second fetch ran the engine");
+    }
+
+    /// A ref older than 24 h is ignored: the image is downloaded again.
+    #[tokio::test]
+    async fn url_ref_older_than_24h_downloads_again() {
+        let r = rig("hello", false).await;
+        r.fetch().await;
+        let f = std::fs::File::options()
+            .write(true)
+            .open(r.ref_path())
+            .expect("ref file exists after first fetch");
+        f.set_modified(SystemTime::now() - Duration::from_hours(25))
+            .expect("set_modified");
+        drop(f);
+        let again = r.fetch().await;
+        assert_eq!(again.get(&r.url).map(String::as_str), Some("hello"));
+        assert_eq!(count(&r.http_hits), 2, "expired ref still short-circuited");
+    }
+
+    /// Ref present but its text file gone: fall through, download, rewrite.
+    #[tokio::test]
+    async fn url_ref_without_text_file_falls_through_and_rewrites() {
+        let r = rig("hello", false).await;
+        r.fetch().await;
+        assert!(r.ref_path().exists(), "no URL ref written");
+        std::fs::remove_file(r.txt_path()).expect("remove txt");
+        let again = r.fetch().await;
+        assert_eq!(again.get(&r.url).map(String::as_str), Some("hello"));
+        assert_eq!(count(&r.http_hits), 2);
+        assert!(r.txt_path().exists(), "text file not rewritten");
+    }
+
+    /// A corrupt ref falls through to the normal path and is replaced by a valid one.
+    #[tokio::test]
+    async fn corrupt_url_ref_falls_through_and_is_repaired() {
+        let r = rig("hello", false).await;
+        std::fs::write(r.ref_path(), "../../etc/passwd").expect("write corrupt ref");
+        let got = r.fetch().await;
+        assert_eq!(got.get(&r.url).map(String::as_str), Some("hello"));
+        assert_eq!(count(&r.http_hits), 1);
+        let fixed = std::fs::read_to_string(r.ref_path()).expect("ref");
+        assert_eq!(fixed, hex_sha256(b"/a.png"), "corrupt ref not repaired");
+    }
+
+    /// An engine that stalls past the budget leaves no files; the next fetch downloads again.
+    #[tokio::test]
+    async fn engine_stall_writes_no_ref_or_text() {
+        let r = rig("never", true).await;
+        let got = r.fetch().await;
+        assert!(got.is_empty());
+        let files = std::fs::read_dir(r.cache.path()).expect("dir").count();
+        assert_eq!(files, 0, "a timed-out call wrote cache files");
+        r.fetch().await;
+        assert_eq!(count(&r.http_hits), 2, "stalled image was not retried");
+    }
+
+    /// An image with no recognised text is remembered: no request on the second fetch.
+    #[tokio::test]
+    async fn empty_text_image_makes_no_request_on_second_fetch() {
+        let r = rig("", false).await;
+        assert!(r.fetch().await.is_empty());
+        assert!(r.fetch().await.is_empty());
+        assert_eq!(count(&r.http_hits), 1, "empty-text image downloaded again");
+        assert_eq!(count(&r.engine_calls), 1);
+    }
+
     // ── cache helpers ────────────────────────────────────────────────────────
 
     /// Stale cache files (older than TTL) are not returned.
