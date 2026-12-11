@@ -115,7 +115,10 @@ pub(crate) fn render(
     series: Option<&SeriesInfo>,
 ) -> Result<SiteContent> {
     let doc = Html::parse_document(html);
-    let Some(raw_title) = og(&doc, "og:title").or_else(|| page_title(&doc)) else {
+    let Some(raw_title) = og(&doc, "og:title")
+        .or_else(|| page_title(&doc))
+        .or_else(|| series.map(|s| s.title.clone()).filter(|t| !t.is_empty()))
+    else {
         bail!("{} page has no title in its head", service.platform());
     };
     let title = raw_title
@@ -531,6 +534,28 @@ mod tests {
         );
         assert!(DrProvider::page_path("https://www.dr.dk/drtv/").is_err());
         assert!(DrProvider::page_path("https://www.dr.dk/drtv/kategori/krimi").is_err());
+    }
+
+    #[test]
+    fn dr_show_without_episodes_keeps_its_title_and_has_no_table() {
+        let json = r#"{"path":"/serie/tom_1","entries":[{"item":{"id":"1","type":"show","title":"Tom serie","customFields":{"IsGeoRestricted":false}}}]}"#;
+        let page = DrProvider::page_from_json(json).unwrap();
+        let series = page.series.as_ref().unwrap();
+        assert!(series.episodes.is_empty());
+        let out = render(
+            Service::Dr,
+            "https://www.dr.dk/drtv/serie/tom_1",
+            "<html><head></head></html>",
+            Some(page.access.clone()),
+            page.series.as_ref(),
+        )
+        .unwrap();
+        assert!(
+            out.markdown.starts_with("# Tom serie\n"),
+            "{}",
+            out.markdown
+        );
+        assert!(!out.markdown.contains("## Episodes"));
     }
 
     #[test]

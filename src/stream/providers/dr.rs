@@ -158,12 +158,11 @@ impl DrProvider {
         let slug = text(&value, "path")
             .and_then(|p| p.rsplit('/').next())
             .unwrap_or(show_id);
-        let series =
-            (text(item, "type") == Some("show") && !episodes.is_empty()).then(|| SeriesInfo {
-                id: slug.to_string(),
-                title: text(item, "title").unwrap_or_default().to_string(),
-                episodes,
-            });
+        let series = (text(item, "type") == Some("show")).then(|| SeriesInfo {
+            id: slug.to_string(),
+            title: text(item, "title").unwrap_or_default().to_string(),
+            episodes,
+        });
         Ok(DrPage { series, access })
     }
 
@@ -355,10 +354,14 @@ fn collect_episodes(value: &serde_json::Value, show_id: &str, out: &mut Vec<Epis
                         .map(str::to_string),
                 });
             }
-            map.values().for_each(|v| collect_episodes(v, show_id, out));
+            for v in map.values() {
+                collect_episodes(v, show_id, out);
+            }
         }
         serde_json::Value::Array(items) => {
-            items.iter().for_each(|v| collect_episodes(v, show_id, out));
+            for v in items {
+                collect_episodes(v, show_id, out);
+            }
         }
         _ => {}
     }
