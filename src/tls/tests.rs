@@ -692,6 +692,68 @@ async fn shipped_client_config_refuses_an_untrusted_server() {
     server.await.unwrap();
 }
 
+// ── The main client negotiates ALPN (MIK-11308) ─────────────────────────────
+
+/// Accept one TCP connection, read the ClientHello and return the ALPN
+/// protocols it offered; the handshake is then dropped.
+async fn offered_alpn() -> (u16, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let start =
+            tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp)
+                .await
+                .unwrap();
+        start
+            .client_hello()
+            .alpn()
+            .map(|protocols| protocols.map(<[u8]>::to_vec).collect())
+            .unwrap_or_default()
+    });
+    (port, handle)
+}
+
+#[tokio::test]
+async fn main_client_offers_h2_and_http11() {
+    let (port, server) = offered_alpn().await;
+    let client = crate::http_client::AcceleratedClient::new().unwrap();
+    let _ = client.fetch(&format!("https://localhost:{port}/")).await;
+    assert_eq!(
+        server.await.unwrap(),
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    );
+}
+
+#[tokio::test]
+async fn main_client_reaches_a_server_that_speaks_only_http11() {
+    // The test CA is not trusted, so the request still fails; it must fail on
+    // the certificate, which comes after ALPN, not on NoApplicationProtocol.
+    let pki = test_pki();
+    let (port, server) = serve_once(&pki).await;
+    let client = crate::http_client::AcceleratedClient::new().unwrap();
+    let err = client
+        .fetch(&format!("https://localhost:{port}/"))
+        .await
+        .expect_err("untrusted CA must fail");
+    let err = format!("{err:?}");
+    assert!(!err.contains("NoApplicationProtocol"), "{err}");
+    assert!(err.contains("UnknownIssuer"), "{err}");
+    server.abort();
+}
+
+/// The Firebase host of MIK-11308 serves HTTP/1.1 only.
+#[tokio::test]
+#[ignore = "live network"]
+async fn main_client_fetches_hacker_news_firebase() {
+    let client = crate::http_client::AcceleratedClient::new().unwrap();
+    let response = client
+        .fetch("https://hacker-news.firebaseio.com/v0/maxitem.json")
+        .await
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+}
+
 // ── Native chain probe (macOS SecTrust, Windows CryptoAPI) ──────────────────
 
 #[cfg(any(target_os = "macos", windows))]
