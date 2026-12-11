@@ -2084,6 +2084,23 @@ mod tests {
         assert!(!out.contains("<div></div>"), "{out}");
     }
 
+    #[test]
+    fn tag_links_go_but_author_and_date_stay_without_a_story_header() {
+        let tag = "https://medium.com/tag/t?source=post_page---header_tags--abc---x";
+        let html = format!(
+            r#"<html><body><div><a href="{tag}">Gone</a></div>
+            <a data-testid="authorName" href="/@a">Ann</a>
+            <span data-testid="storyPublishDate">Nov 11, 2017</span>
+            <span data-testid="storyReadTime">9 min read</span></body></html>"#
+        );
+        let out = strip_page_chrome(&html);
+        assert!(!out.contains("Gone"), "{out}");
+        for kept in ["Ann", "Nov 11, 2017", "9 min read"] {
+            assert!(out.contains(kept), "{kept} was dropped: {out}");
+        }
+        assert!(!out.contains(" · "), "{out}");
+    }
+
     // Threads marks its nav with role="link" divs only, so nothing identifies
     // it as navigation and it stays (MIK-11319 CHROME.2).
     #[test]
