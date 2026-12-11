@@ -338,6 +338,71 @@ async fn convert_to_wav(input: &Path, output: &Path) -> Result<()> {
     }
 }
 
+// ─── yt-dlp attempt policy (MIK-11314) ─────────────────────────────────────────
+
+/// What a failed yt-dlp run's stderr says about the cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
+    /// Login, age or bot check: cookies from the user's browser may help.
+    NeedsLogin,
+    /// The binary reports itself outdated: a fresh one via `uvx` may help.
+    Outdated,
+    Other,
+}
+
+/// A failed yt-dlp run: either it never started or it exited non-zero.
+#[derive(Debug, Clone)]
+struct YtdlpFailure {
+    spawn_failed: bool,
+    stderr: String,
+}
+
+/// The next step after a failed attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    WithCookies,
+    ViaUvx,
+    GiveUp,
+}
+
+fn classify_stderr(_stderr: &str) -> FailureKind {
+    unimplemented!()
+}
+
+fn next_attempt(_failure: &YtdlpFailure, _cookies_used: bool, _via_uvx: bool) -> Retry {
+    unimplemented!()
+}
+
+/// Arguments for the single yt-dlp call that prints metadata and downloads audio.
+fn ytdlp_args<'a>(_url: &'a str, _out: &'a str, _cookies: Option<&'a str>) -> Vec<&'a str> {
+    unimplemented!()
+}
+
+fn parse_metadata(_stdout: &str, _url: &str) -> MediaMetadata {
+    unimplemented!()
+}
+
+fn failure_message(_failure: &YtdlpFailure) -> String {
+    unimplemented!()
+}
+
+/// An Apple Podcasts episode resolved through the iTunes lookup API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppleEpisode {
+    audio_url: String,
+    title: String,
+    uploader: Option<String>,
+}
+
+/// `(podcast id, episode id)` from a `podcasts.apple.com/.../id<N>?i=<M>` URL.
+fn parse_apple_ids(_url: &str) -> Option<(u64, u64)> {
+    unimplemented!()
+}
+
+fn pick_apple_episode(_lookup_json: &str, _episode_id: u64) -> Option<AppleEpisode> {
+    unimplemented!()
+}
+
 // ─── Markdown formatting ───────────────────────────────────────────────────────
 
 /// Format a [`TranscriptionResult`] as LLM-friendly markdown.
@@ -614,5 +679,165 @@ mod tests {
     #[test]
     fn format_seconds_zero() {
         assert_eq!(format_seconds(0.0), "0:00");
+    }
+
+    // ── yt-dlp attempt policy (MIK-11314) ─────────────────────────────────
+
+    fn failed(stderr: &str) -> YtdlpFailure {
+        YtdlpFailure {
+            spawn_failed: false,
+            stderr: stderr.to_string(),
+        }
+    }
+
+    #[test]
+    fn args_carry_no_cookies_by_default() {
+        // YTDLP.1: a public URL needs no browser profile
+        let args = ytdlp_args("https://youtu.be/x", "/tmp/a.%(ext)s", None);
+        assert!(!args.contains(&"--cookies-from-browser"), "{args:?}");
+        assert!(!args.contains(&"brave"), "{args:?}");
+    }
+
+    #[test]
+    fn args_add_the_named_browser_when_asked() {
+        let args = ytdlp_args("https://youtu.be/x", "/tmp/a.%(ext)s", Some("firefox"));
+        let i = args.iter().position(|a| *a == "--cookies-from-browser");
+        assert_eq!(i.map(|i| args[i + 1]), Some("firefox"), "{args:?}");
+    }
+
+    #[test]
+    fn args_download_and_print_metadata_in_one_call() {
+        // YTDLP.3: one extraction prints metadata and downloads
+        let args = ytdlp_args("https://youtu.be/x", "/tmp/a.%(ext)s", None);
+        assert!(args.contains(&"--print"), "{args:?}");
+        assert!(args.contains(&"--no-simulate"), "{args:?}");
+        assert!(args.contains(&"bestaudio"), "{args:?}");
+        assert_eq!(args.last(), Some(&"https://youtu.be/x"));
+    }
+
+    #[test]
+    fn classify_login_age_and_bot_messages() {
+        for s in [
+            "ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies-from-browser",
+            "ERROR: [youtube] x: Sign in to confirm your age",
+            "ERROR: [vimeo] x: This video requires login",
+        ] {
+            assert_eq!(classify_stderr(s), FailureKind::NeedsLogin, "{s}");
+        }
+    }
+
+    #[test]
+    fn classify_outdated_and_other() {
+        assert_eq!(
+            classify_stderr("WARNING: Your yt-dlp version (2024.01.01) is older than 90 days!"),
+            FailureKind::Outdated
+        );
+        assert_eq!(
+            classify_stderr("ERROR: Unsupported URL: https://podcasts.apple.com/x"),
+            FailureKind::Other
+        );
+    }
+
+    #[test]
+    fn missing_binary_goes_to_uvx_once() {
+        // YTDLP.2: uvx is for a missing binary
+        let gone = YtdlpFailure {
+            spawn_failed: true,
+            stderr: String::new(),
+        };
+        assert_eq!(next_attempt(&gone, false, false), Retry::ViaUvx);
+        assert_eq!(next_attempt(&gone, false, true), Retry::GiveUp);
+    }
+
+    #[test]
+    fn plain_failure_does_not_retry_via_uvx() {
+        // YTDLP.2: a generic failure is reported, not retried through uvx
+        let f = failed("ERROR: Unsupported URL: https://example.com");
+        assert_eq!(next_attempt(&f, false, false), Retry::GiveUp);
+    }
+
+    #[test]
+    fn outdated_system_binary_goes_to_uvx() {
+        let f = failed("ERROR: x\nWARNING: yt-dlp is outdated");
+        assert_eq!(next_attempt(&f, false, false), Retry::ViaUvx);
+        assert_eq!(next_attempt(&f, false, true), Retry::GiveUp);
+    }
+
+    #[test]
+    fn login_failure_adds_cookies_once() {
+        // YTDLP.1: cookies only after a login/age/bot failure
+        let f = failed("ERROR: Sign in to confirm you're not a bot");
+        assert_eq!(next_attempt(&f, false, false), Retry::WithCookies);
+        assert_eq!(next_attempt(&f, true, false), Retry::GiveUp);
+    }
+
+    #[test]
+    fn error_message_keeps_the_real_stderr() {
+        // YTDLP.2: the user sees yt-dlp's own words
+        let f = failed("WARNING: noise\nERROR: Unsupported URL: https://podcasts.apple.com/x\n");
+        let msg = failure_message(&f);
+        assert!(
+            msg.contains("Unsupported URL: https://podcasts.apple.com/x"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn error_message_names_a_missing_binary() {
+        let gone = YtdlpFailure {
+            spawn_failed: true,
+            stderr: "No such file or directory".to_string(),
+        };
+        let msg = failure_message(&gone);
+        assert!(msg.contains("yt-dlp"), "{msg}");
+        assert!(msg.contains("No such file"), "{msg}");
+    }
+
+    #[test]
+    fn parse_metadata_reads_three_lines_and_drops_na() {
+        let m = parse_metadata("Title\nNA\n3:21\n", "https://youtu.be/x");
+        assert_eq!(m.title.as_deref(), Some("Title"));
+        assert_eq!(m.uploader, None);
+        assert_eq!(m.duration_string.as_deref(), Some("3:21"));
+        assert_eq!(m.url, "https://youtu.be/x");
+    }
+
+    // ── Apple Podcasts (YTDLP.6) ──────────────────────────────────────────
+
+    #[test]
+    fn apple_ids_from_episode_url() {
+        let url = "https://podcasts.apple.com/us/podcast/the-daily/id1200361736?i=1000806946060";
+        assert_eq!(
+            parse_apple_ids(url),
+            Some((1_200_361_736, 1_000_806_946_060))
+        );
+    }
+
+    #[test]
+    fn apple_ids_need_an_episode() {
+        let show = "https://podcasts.apple.com/us/podcast/the-daily/id1200361736";
+        assert_eq!(parse_apple_ids(show), None);
+        assert_eq!(parse_apple_ids("https://example.com/id1?i=2"), None);
+    }
+
+    const LOOKUP: &str = r#"{"resultCount":3,"results":[
+        {"kind":"podcast","trackId":1200361736,"collectionName":"The Daily"},
+        {"kind":"podcast-episode","trackId":1000806946060,"trackName":"A Showdown",
+         "collectionName":"The Daily","episodeUrl":"https://cdn.example.com/a.mp3?x=1"},
+        {"kind":"podcast-episode","trackId":1000806756548,"trackName":"Other",
+         "episodeUrl":"https://cdn.example.com/b.mp3"}]}"#;
+
+    #[test]
+    fn apple_episode_is_picked_by_track_id() {
+        let ep = pick_apple_episode(LOOKUP, 1_000_806_946_060).expect("episode");
+        assert_eq!(ep.audio_url, "https://cdn.example.com/a.mp3?x=1");
+        assert_eq!(ep.title, "A Showdown");
+        assert_eq!(ep.uploader.as_deref(), Some("The Daily"));
+    }
+
+    #[test]
+    fn apple_episode_missing_is_none() {
+        assert_eq!(pick_apple_episode(LOOKUP, 42), None);
+        assert_eq!(pick_apple_episode("not json", 42), None);
     }
 }
