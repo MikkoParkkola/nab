@@ -258,6 +258,7 @@ fn nab_mcp_answers_tool_calls_with_a_broken_pipe_stderr() {
         }
     }
     child.kill().expect("stop nab-mcp");
+    child.wait().expect("reap nab-mcp");
     for value in &answered {
         assert!(value.get("error").is_none(), "{value}");
     }
