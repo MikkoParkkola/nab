@@ -177,6 +177,8 @@ pub(crate) async fn fetch_with_session_response(
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
     let status = response.status();
+    let version = response.version();
+    let final_url = response.url().clone();
     let ct = response
         .headers()
         .get("content-type")
@@ -190,12 +192,22 @@ pub(crate) async fn fetch_with_session_response(
         .collect();
     let (bytes, truncated) = read_response_flagged(response).await?;
     // The same partial-206 and cap checks as the `request_safe` paths.
-    let download_note = nab::http_client::download_note(status, &ct, &hdrs, bytes.len(), truncated);
-    Ok(FetchedPage {
+    let resp = nab::http_client::SafeFetchResponse {
         status,
+        version,
+        url: final_url,
         content_type: ct,
         headers: hdrs,
         body: bytes,
+        truncated,
+        redirect_count: 0, // not tracked here; cap_note does not read it
+    };
+    let download_note = resp.cap_note();
+    Ok(FetchedPage {
+        status,
+        content_type: resp.content_type,
+        headers: resp.headers,
+        body: resp.body,
         elapsed,
         download_note,
     })

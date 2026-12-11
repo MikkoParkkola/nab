@@ -798,7 +798,14 @@ pub fn prefix_truncation_note(text: String, note: Option<&str>) -> String {
 
 impl SafeFetchResponse {
     /// Warning for a body that is not the whole representation, or `None`
-    /// when it is whole; see [`download_note`].
+    /// when it is whole.
+    ///
+    /// Two causes, one note: the download stopped at the size cap
+    /// (`truncated`), or the server answered `206 Partial Content`. A 206 is
+    /// partial unless a single valid `bytes` `Content-Range` proves that it
+    /// covers the whole representation and the retained body has exactly that
+    /// length; multipart, missing, malformed, non-`bytes` and unknown-total
+    /// ranges all count as partial. When both causes apply the note says both.
     #[must_use]
     pub fn cap_note(&self) -> Option<String> {
         download_note(
@@ -811,18 +818,9 @@ impl SafeFetchResponse {
     }
 }
 
-/// Warning for a response body that is not the whole representation, or
-/// `None` when it is whole, from the fields it depends on (`received` is the
-/// retained body length).
-///
-/// Two causes, one note: the download stopped at the size cap
-/// (`truncated`), or the server answered `206 Partial Content`. A 206 is
-/// partial unless a single valid `bytes` `Content-Range` proves that it
-/// covers the whole representation and the retained body has exactly that
-/// length; multipart, missing, malformed, non-`bytes` and unknown-total
-/// ranges all count as partial. When both causes apply the note says both.
-#[must_use]
-pub fn download_note(
+/// [`SafeFetchResponse::cap_note`] from only the fields it reads
+/// (`received` is the retained body length).
+fn download_note(
     status: StatusCode,
     content_type: &str,
     headers: &[(String, String)],
