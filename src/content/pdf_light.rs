@@ -1946,12 +1946,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pdftotext_output_is_returned_when_the_binary_works() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
-        let stub = dir.path().join("fake-pdftotext");
-        std::fs::write(&stub, "#!/bin/sh\necho recovered words\n").unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stub = stub_program(dir.path(), "echo recovered words");
         let (got, _) = run_pdftotext(stub.as_os_str(), b"%PDF-1.4").unwrap();
         assert!(got.contains("recovered words"), "got: {got}");
     }
@@ -1959,16 +1955,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn implausible_parse_uses_pdftotext_text_and_drops_the_warning() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
-        let stub = dir.path().join("fake-pdftotext");
-        std::fs::write(
-            &stub,
-            "#!/bin/sh\necho text only poppler can read\nhead -c 3000 /dev/zero | tr '\\0' a\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stub = stub_program(
+            dir.path(),
+            "echo text only poppler can read\nhead -c 3000 /dev/zero | tr '\\0' a",
+        );
         let pdf = padded_pdf(b"BT\n(tiny) Tj\nET\n", 1_200_000);
 
         let md = convert_pdf(&pdf, "application/pdf", stub.as_os_str())
@@ -1999,14 +1990,29 @@ mod tests {
         assert!(md.contains("pdftotext is not installed"), "got: {md}");
     }
 
-    /// A shell script standing in for `pdftotext`.
+    /// A shell script standing in for `pdftotext`, the only way tests write
+    /// an executable. A short-lived `sh` writes and chmods it, so its write
+    /// descriptor never exists in this process: a fork by another test thread
+    /// cannot inherit it and make the stub's exec fail with ETXTBSY
+    /// (MIK-11296).
     #[cfg(unix)]
     fn stub_program(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::io::Write as _;
 
         let stub = dir.join("fake-pdftotext");
-        std::fs::write(&stub, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&stub)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success(), "could not write {stub:?}");
         stub
     }
 
