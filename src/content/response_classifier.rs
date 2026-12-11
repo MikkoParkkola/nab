@@ -944,6 +944,30 @@ mod tests {
         );
     }
 
+    // Trimmed pattern from the DR TV front page (MIK-11318): login-dialog strings
+    // live only in the script bundle; the page itself is readable content.
+    #[test]
+    fn classify_http_response_ignores_login_phrases_inside_scripts_on_200() {
+        let paragraph = "Programme description with plenty of readable words. ".repeat(60);
+        let body = format!(
+            r#"<html><body><main><p>{paragraph}</p></main>
+            <script>var t={{a:"Sign in with",b:"Forgot Password"}};</script></body></html>"#
+        );
+        assert!(
+            classify_http_response(200, &body).is_none(),
+            "script-only login strings must not classify a content page as login"
+        );
+    }
+
+    #[test]
+    fn classify_http_response_login_phrases_need_password_input_on_200() {
+        let body = "<html><body><p>Sign in with Google</p><a href=\"/reset\">Forgot Password</a></body></html>";
+        assert!(
+            classify_http_response(200, body).is_none(),
+            "phrases without a password input are not a login page"
+        );
+    }
+
     // Trimmed from a saved HTTP 200 medium.muz.li article (MIK-8673); full third-party page deliberately not committed.
     const MEDIUM_STYLE_200_WITH_PRECURSOR: &str = r#"<html><head><title>Product design with AI: Building It Was Never the Hard Part | by Yudit Lynn Lee | Muzli</title><script>window.__CF$cv$params={r:'a4ea03e8bf266e50',t:'MTc5MjY4Nzk3NQ=='};(function(){if(!document.body)return;var s=document.createElement('script');s.src='/cdn-cgi/challenge-platform/scripts/precursor/main.js';document.head.appendChild(s);})();</script></head><body><article><label><p>Remember me for faster sign in</p></label><div id="g-recaptcha"></div><p class="pw-post-body-paragraph">I have been having a lot of fun building my own applications using AI lately. An iOS app, a few small web apps that run locally, a few half-finished things, mostly so I can learn a new way of working.</p><p class="pw-post-body-paragraph">And honestly, it is exciting. Building an application is so easy now, and adding features is even easier, especially for someone like me who doesn't come from a development background.</p><p class="pw-post-body-paragraph">One of them is a small design inspiration library I made for myself, somewhere to keep design references and design systems together. I built it the way I build most things now: ideate the feature with AI, then build it.</p><p class="pw-post-body-paragraph">But I realised the more I added, the more the usability quietly slipped. It kept gaining features, but they started to feel bolted onto each other.</p></article></body></html>"#;
 
