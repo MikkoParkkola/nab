@@ -791,10 +791,15 @@ mod tests {
         let dir = state_dir(&home.0);
         let now = at(2026, 10, 2, 8);
         let claim = claim_day(&dir, now).expect("first claim of the day");
+        let next_day = now + time::Duration::hours(24);
+        assert!(
+            claim_day(&dir, next_day).is_none(),
+            "a held claim must block the next one"
+        );
         let inherited = shared_handle(&claim);
         drop(claim);
         assert!(
-            claim_day(&dir, now + time::Duration::hours(24)).is_some(),
+            claim_day(&dir, next_day).is_some(),
             "the next day's claim must not be blocked by a shared handle"
         );
         drop(inherited);
