@@ -456,7 +456,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                     Ok(solved) => {
                         diag!(
                             "   replay solver returned algo={} iterations={}",
-                            solved.algo, solved.iterations
+                            solved.algo,
+                            solved.iterations
                         );
                     }
                     Err(e) => {

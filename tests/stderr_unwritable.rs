@@ -178,6 +178,18 @@ fn fetch_survives(safari_age_days: i64) {
     assert!(json.to_string().contains("hello"), "{json}");
 }
 
+/// Control: what a plain fetch writes to stderr when it can, so the tests
+/// below are known to exercise a real stderr writer.
+#[test]
+fn a_plain_fetch_writes_a_known_stderr() {
+    let profile = tempfile::tempdir().expect("profile dir");
+    seed_versions(profile.path(), 0);
+    let output = fetch_json(profile.path(), "hello", &[], Sink::Writable);
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr, "", "stderr of a plain fetch");
+}
+
 /// AC1: the notice from the version table does not stop the request.
 #[test]
 fn fetch_json_survives_a_broken_pipe_stderr_with_a_stale_cache() {

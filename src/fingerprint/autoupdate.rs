@@ -126,7 +126,8 @@ impl BrowserVersions {
         let chrome = Self::fetch_chrome_versions().unwrap_or_else(|e| {
             diag!(
                 "{} Chrome update failed ({e}), using {}-day-old cache",
-                severity.0, cache_age_days
+                severity.0,
+                cache_age_days
             );
             self.chrome.clone()
         });
@@ -134,7 +135,8 @@ impl BrowserVersions {
         let firefox = Self::fetch_firefox_versions().unwrap_or_else(|e| {
             diag!(
                 "{} Firefox update failed ({e}), using {}-day-old cache",
-                severity.0, cache_age_days
+                severity.0,
+                cache_age_days
             );
             self.firefox.clone()
         });
