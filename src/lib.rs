@@ -68,6 +68,10 @@ pub mod rate_limit;
 /// Per-render SSRF proxy for browser renders; used by nab's own CLI only.
 #[doc(hidden)]
 pub mod render_proxy;
+/// One browser render over a raw CDP connection, shared by the `nab browser`
+/// command and the library's browser renders; used by nab itself only.
+#[doc(hidden)]
+pub mod render_session;
 pub mod security;
 pub mod session;
 pub mod site;
