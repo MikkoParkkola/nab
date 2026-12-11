@@ -26,14 +26,6 @@ use super::json_path;
 use super::template;
 use crate::http_client::AcceleratedClient;
 
-/// Whether the primary request produced any fields; decides how loudly a
-/// failing fallback is reported.
-#[derive(Clone, Copy)]
-enum PrimaryAnswer {
-    Content,
-    Empty,
-}
-
 /// Shared context for HTML/JSON fallback extraction.
 struct FallbackContext<'a> {
     fetch_url: &'a str,
@@ -346,7 +338,6 @@ impl ApiRuleProvider {
         client: &AcceleratedClient,
         cookies: Option<&str>,
         prefetched_html: Option<&[u8]>,
-        primary: PrimaryAnswer,
     ) -> (HashMap<String, String>, Vec<(usize, u16)>) {
         let mut refusals = Vec::new();
         for (index, (fb, rewrite_re)) in self
@@ -380,22 +371,12 @@ impl ApiRuleProvider {
                 Ok(fields) if !fields.is_empty() => return (fields, refusals),
                 Ok(_) => {}
                 Err(e) => {
-                    // A fallback that only tops up a primary answer failing is
-                    // not worth a warning; one that was the only source is.
-                    match primary {
-                        PrimaryAnswer::Content => tracing::debug!(
-                            "{} fallback failed for rule '{}' at '{}': {e}",
-                            fb.fallback_type.as_str(),
-                            self.config.site.name,
-                            fetch_url
-                        ),
-                        PrimaryAnswer::Empty => tracing::warn!(
-                            "{} fallback failed for rule '{}' at '{}': {e}",
-                            fb.fallback_type.as_str(),
-                            self.config.site.name,
-                            fetch_url
-                        ),
-                    }
+                    tracing::warn!(
+                        "{} fallback failed for rule '{}' at '{}': {e}",
+                        fb.fallback_type.as_str(),
+                        self.config.site.name,
+                        fetch_url
+                    );
                     if let Some(status) = refusal_status(&e) {
                         refusals.push((index, status));
                     }
@@ -416,13 +397,7 @@ impl ApiRuleProvider {
         prefetched_html: Option<&[u8]>,
     ) -> Vec<(usize, u16)> {
         let (fb_fields, refusals) = self
-            .apply_fallbacks(
-                original_url,
-                client,
-                cookies,
-                prefetched_html,
-                PrimaryAnswer::Content,
-            )
+            .apply_fallbacks(original_url, client, cookies, prefetched_html)
             .await;
         for (k, v) in fb_fields {
             if fields.get(&k).is_none_or(String::is_empty) {
@@ -826,7 +801,7 @@ impl SiteProvider for ApiRuleProvider {
                     self.config.site.name
                 );
                 let (fb_fields, refusals) = self
-                    .apply_fallbacks(url, client, cookies, prefetched_html, PrimaryAnswer::Empty)
+                    .apply_fallbacks(url, client, cookies, prefetched_html)
                     .await;
                 if fb_fields.is_empty() {
                     let refused = refused.or(refusals.first().map(|&(_, status)| status));
