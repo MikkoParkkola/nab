@@ -561,14 +561,16 @@ fn session_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// The one place a session's reqwest client is built; `redirect` is the only
-/// thing that varies between the session's own client and any twin.
+/// The one place a session's reqwest client is built; `redirect` and the
+/// optional `pinned` host address are the only things that vary between the
+/// session's own client and any twin.
 fn build_reqwest_client(
     profile: &BrowserProfile,
     jar: Arc<SessionJar>,
     redirect: reqwest::redirect::Policy,
+    pinned: Option<(&str, std::net::SocketAddr)>,
 ) -> Result<Client> {
-    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+    let mut builder = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .pool_max_idle_per_host(5)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_mins(1))
@@ -582,9 +584,23 @@ fn build_reqwest_client(
         .timeout(Duration::from_secs(30))
         .redirect(redirect)
         .http2_adaptive_window(true)
-        .cookie_provider(jar)
+        .cookie_provider(jar);
+    if let Some((host, addr)) = pinned {
+        builder = builder.resolve(host, addr);
+    }
+    builder
         .build()
         .context("Failed to build session reqwest client")
+}
+
+/// A redirect-free client for a credential POST on a session's own network
+/// path: the session's profile, TLS and cookie store, optionally pinned.
+pub(crate) fn build_secret_twin(
+    profile: &BrowserProfile,
+    jar: Arc<SessionJar>,
+    pinned: Option<(&str, std::net::SocketAddr)>,
+) -> Result<Client> {
+    build_reqwest_client(profile, jar, reqwest::redirect::Policy::none(), pinned)
 }
 
 /// Build a new [`SessionEntry`] with an optional seed cookie string.
@@ -596,7 +612,7 @@ fn build_session_entry(seed_cookies: Option<&str>, seed_url: Option<&str>) -> Re
         seed_jar(&jar, cookie_str, seed_url)?;
     }
 
-    let client = build_reqwest_client(&profile, Arc::clone(&jar), session_redirect_policy())?;
+    let client = build_reqwest_client(&profile, Arc::clone(&jar), session_redirect_policy(), None)?;
     Ok(SessionEntry {
         client,
         profile,
@@ -737,6 +753,7 @@ fn read_session_in(name: &str, state_dir: &Path) -> Result<StoredSession> {
         &payload.profile,
         Arc::clone(&jar),
         session_redirect_policy(),
+        None,
     )?;
     Ok(StoredSession::Loaded(Box::new(SessionEntry {
         client,

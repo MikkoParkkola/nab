@@ -736,49 +736,8 @@ pub async fn submit_secret_form(
     post_secret(client, &mut target, &[], &form.encode_urlencoded()).await
 }
 
-/// POST a body that carries a password or OTP. The body is a one-shot
-/// stream, which the HTTP client cannot replay, so it never resends it on a
-/// redirect by itself (301/302/303 turn into a GET without the body); a
-/// 307/308 is followed here only after the same host and scheme check.
-async fn post_secret(
-    client: &AcceleratedClient,
-    target: &mut SecretTarget<'_>,
-    headers: &[(&str, &str)],
-    body: &str,
-) -> Result<reqwest::Response> {
-    let mut url = target.action_url.clone();
-    for _ in 0..MAX_SECRET_REDIRECTS {
-        ensure_same_host(target.login_url, &url, target.transport)?;
-        // Kept in the target, so a later step (the OTP) knows HTTPS was reached.
-        target.transport = target.transport.after(&url);
-        let chunk = futures::future::ready(Ok::<_, std::io::Error>(body.to_owned()));
-        let stream = reqwest::Body::wrap_stream(futures::stream::once(chunk));
-        let mut request = client
-            .inner()
-            .post(&url)
-            .header("Content-Type", target.content_type)
-            .header("Content-Length", body.len())
-            .body(stream);
-        for (name, value) in headers {
-            request = request.header(*name, *value);
-        }
-
-        let response = request.send().await?;
-        let status = response.status();
-        if status != reqwest::StatusCode::TEMPORARY_REDIRECT
-            && status != reqwest::StatusCode::PERMANENT_REDIRECT
-        {
-            return Ok(response);
-        }
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .context("Redirect without a Location header")?;
-        url = response.url().join(location)?.to_string();
-    }
-    anyhow::bail!("Too many redirects while submitting credentials")
-}
+mod secret_post;
+use secret_post::post_secret;
 
 /// Refuse to submit a password or OTP anywhere but the host the login started
 /// on, or over plain HTTP once the flow has used HTTPS: the credential was
@@ -1071,12 +1030,14 @@ mod tests {
 
     #[tokio::test]
     async fn https_reached_on_a_redirect_hop_is_kept_for_the_mfa_step() {
-        // The password POST goes to plain HTTP and is redirected (307) to an
-        // HTTPS URL on the same host; nothing listens there, so the hop fails,
-        // but the flow has reached HTTPS and the OTP may no longer use HTTP.
+        // The password POST goes to plain HTTP and is redirected (303, so the
+        // next hop is a GET without the body) to an HTTPS URL on the same
+        // host; nothing listens there, so the hop fails, but the flow has
+        // reached HTTPS and the OTP may no longer use HTTP. (A 307 there would
+        // be refused before the hop: the body may not follow to another port.)
         let (port, server) = serve(vec![(
             "/session",
-            redirect("307 Temporary Redirect", "https://127.0.0.1:1/session"),
+            redirect("303 See Other", "https://127.0.0.1:1/session"),
         )])
         .await;
         let login = format!("http://127.0.0.1:{port}/session");
@@ -1477,7 +1438,8 @@ mod tests {
         server: tokio::task::JoinHandle<Vec<String>>,
     ) {
         let url = format!("http://127.0.0.1:{port}/login");
-        let client = AcceleratedClient::from_session(&entry).unwrap();
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let client = AcceleratedClient::from_test_session(&entry, server_addr).unwrap();
 
         let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
 
@@ -1587,7 +1549,8 @@ mod tests {
         let (port, server) = record_heads(cookie_routes()).await;
         let url = format!("http://127.0.0.1:{port}/login");
         let entry = crate::session::build_transient_entry(Some("seed=1"), Some(&url)).unwrap();
-        let client = AcceleratedClient::from_session(&entry).unwrap();
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let client = AcceleratedClient::from_test_session(&entry, server_addr).unwrap();
 
         let result = flow_using(&url, client, None).login(&url).await;
 
@@ -1859,7 +1822,7 @@ mod tests {
         let to = format!("http://localhost:{plain_port}/verify");
         let (port, builder, https_server) =
             crate::tls::tests::https_login_server(redirect("303 See Other", &to)).await;
-        let client = AcceleratedClient::from_client(builder().build().unwrap()).unwrap();
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
         let login = format!("https://localhost:{port}/login");
         let mut target = target_at(&login);
 

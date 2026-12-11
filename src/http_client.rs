@@ -52,15 +52,65 @@ pub struct AcceleratedClient {
 }
 
 /// Whether a client may carry credentials. A client nab built, or a named
-/// session's, has a transport, cookie store and redirect policy nab knows;
-/// one made from reqwest clients the caller supplied does not, and so
-/// refuses.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// session's, has a transport, cookie store and redirect policy nab knows,
+/// and can build a redirect-free twin on the same network path for the
+/// credential POST; one made from reqwest clients the caller supplied does
+/// not, and so refuses.
+#[derive(Clone)]
 enum SecretTwin {
     /// Built by nab, or from a named session.
-    Built,
+    Built(SecretPost),
     /// Made from reqwest clients the caller supplied.
     Opaque,
+}
+
+/// Builds a redirect-free client for a credential POST on the same network
+/// path, cookie store and TLS as the main client; the optional pair pins the
+/// host to an address the SSRF policy approved.
+type TwinFactory = Arc<dyn Fn(Option<(&str, SocketAddr)>) -> Result<Client> + Send + Sync>;
+
+/// Approves a credential destination under the SSRF policy and returns the
+/// address it resolved to.
+type HopApprover =
+    Arc<dyn Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError> + Send + Sync>;
+
+/// What a named session adds to a credential POST: each destination is
+/// approved under the SSRF policy, and pinned to the approved address when no
+/// proxy would resolve the name itself.
+#[derive(Clone)]
+pub(crate) struct HopGuard {
+    approve: HopApprover,
+    /// A proxy resolves the destination itself, so an address cannot be
+    /// pinned; the approval still runs.
+    proxied: bool,
+}
+
+/// The pieces the credential POST loop needs from a client.
+#[derive(Clone)]
+pub(crate) struct SecretPost {
+    build: TwinFactory,
+    guard: Option<HopGuard>,
+}
+
+impl SecretPost {
+    /// A redirect-free client for one request; `pinned` fixes the host to the
+    /// approved address.
+    pub(crate) fn client(&self, pinned: Option<(&str, SocketAddr)>) -> Result<Client> {
+        (self.build)(pinned)
+    }
+
+    /// Approve `url` under the SSRF policy, if this client has one. The
+    /// address to pin the request to is returned unless a proxy is in use.
+    pub(crate) fn approve(
+        &self,
+        url: &Url,
+    ) -> std::result::Result<Option<SocketAddr>, crate::error::NabError> {
+        let Some(guard) = &self.guard else {
+            return Ok(None);
+        };
+        let addr = (guard.approve)(url)?;
+        Ok((!guard.proxied).then_some(addr))
+    }
 }
 
 /// Returns a reqwest `ClientBuilder` with common acceleration settings applied.
@@ -117,6 +167,45 @@ impl TransportSpec {
         }
         Ok(builder.redirect(redirect_policy).build()?)
     }
+
+    /// The credential twin of a client built from this spec: the same
+    /// transport, proxy and TLS, the main client's cookie jar, and no
+    /// redirects. It carries no SSRF guard, as a nab-built client applies
+    /// none to a login today.
+    fn secret_twin(&self, jar: &Arc<reqwest::cookie::Jar>) -> SecretTwin {
+        let spec = self.clone();
+        let jar = Arc::clone(jar);
+        SecretTwin::Built(SecretPost {
+            build: Arc::new(move |pinned: Option<(&str, SocketAddr)>| {
+                spec.build(
+                    reqwest::redirect::Policy::none(),
+                    Some(Arc::clone(&jar)),
+                    pinned,
+                )
+            }),
+            guard: None,
+        })
+    }
+}
+
+/// Whether a proxy would carry a request, so the destination name is
+/// resolved by the proxy and an address cannot be pinned. A proxy in the
+/// transport, or any of the usual proxy variables set to a non-empty value,
+/// counts; `NO_PROXY` is not applied (a conservative answer: the pin is
+/// skipped, never the SSRF approval).
+fn proxy_applies(explicit: Option<&str>, env: impl Fn(&str) -> Option<String>) -> bool {
+    const NAMES: [&str; 6] = [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ];
+    explicit.is_some_and(|p| !p.is_empty())
+        || NAMES
+            .iter()
+            .any(|name| env(name).is_some_and(|v| !v.is_empty()))
 }
 
 fn accelerated_builder(
@@ -184,12 +273,57 @@ impl AcceleratedClient {
     /// Fails when the redirect-checking client cannot be built.
     #[doc(hidden)]
     pub fn from_session(entry: &crate::session::SessionEntry) -> Result<Self> {
-        Self::from_client_with_profile(
-            entry.client().clone(),
-            entry.profile().clone(),
-            Some(entry.jar().clone()),
-            SecretTwin::Built,
+        let policy = SsrfPolicy::from_env();
+        Self::from_session_approved_by(
+            entry,
+            Arc::new(move |url: &Url| validate_redirect_target_and_pin_with_policy(url, &policy)),
         )
+    }
+
+    /// Test support: a named session's client whose credential approval also
+    /// accepts `allowed`, the test server's own address, so a login test can
+    /// use the session's real cookie path against loopback. Every other
+    /// destination is approved by the SSRF policy as in [`Self::from_session`].
+    #[cfg(test)]
+    pub(crate) fn from_test_session(
+        entry: &crate::session::SessionEntry,
+        allowed: SocketAddr,
+    ) -> Result<Self> {
+        let policy = SsrfPolicy::from_env();
+        Self::from_session_approved_by(
+            entry,
+            Arc::new(move |url: &Url| {
+                let ip = url
+                    .host_str()
+                    .and_then(|host| host.parse::<std::net::IpAddr>().ok());
+                if ip == Some(allowed.ip()) && url.port_or_known_default() == Some(allowed.port()) {
+                    return Ok(allowed);
+                }
+                validate_redirect_target_and_pin_with_policy(url, &policy)
+            }),
+        )
+    }
+
+    /// A named session's client whose credential destinations `approve` checks.
+    fn from_session_approved_by(
+        entry: &crate::session::SessionEntry,
+        approve: HopApprover,
+    ) -> Result<Self> {
+        let profile = entry.profile().clone();
+        let jar = entry.jar().clone();
+        let twin = SecretTwin::Built(SecretPost {
+            build: {
+                let (profile, jar) = (profile.clone(), jar.clone());
+                Arc::new(move |pinned: Option<(&str, SocketAddr)>| {
+                    crate::session::build_secret_twin(&profile, jar.clone(), pinned)
+                })
+            },
+            guard: Some(HopGuard {
+                approve,
+                proxied: proxy_applies(None, |name| std::env::var(name).ok()),
+            }),
+        });
+        Self::from_client_with_profile(entry.client().clone(), profile, Some(jar), twin)
     }
 
     /// Fails unless this client may carry a password or OTP: one nab built
@@ -198,14 +332,25 @@ impl AcceleratedClient {
     /// cannot tell where its requests go, what cookies it keeps or how it
     /// follows redirects.
     pub(crate) fn ensure_can_submit_credentials(&self) -> Result<()> {
-        if self.secret_twin == SecretTwin::Opaque {
-            anyhow::bail!(
+        self.secret_post_client().map(|_| ())
+    }
+
+    /// What the credential POST loop sends through: a redirect-free client
+    /// on this client's own network path, cookie store and TLS.
+    ///
+    /// # Errors
+    ///
+    /// Fails, before anything is sent, for a client made from reqwest clients
+    /// the caller supplied.
+    pub(crate) fn secret_post_client(&self) -> Result<&SecretPost> {
+        match &self.secret_twin {
+            SecretTwin::Built(post) => Ok(post),
+            SecretTwin::Opaque => anyhow::bail!(
                 "This client cannot submit credentials: it was made from reqwest clients \
                  supplied by the caller. Build it with AcceleratedClient::new() (or another \
                  nab constructor), or with AcceleratedClient::from_session for a named session"
-            );
+            ),
         }
-        Ok(())
     }
 
     /// Add the pairs of a `Cookie:` header value to this client's cookie
@@ -229,25 +374,26 @@ impl AcceleratedClient {
         let headers = profile.to_headers();
 
         let jar = new_jar();
-        let client = TransportSpec::new(headers.clone(), TransportMode::Http2PriorKnowledge)
-            .build(
-                reqwest::redirect::Policy::limited(10),
-                Some(Arc::clone(&jar)),
-                None,
-            )?;
+        let main_spec = TransportSpec::new(headers.clone(), TransportMode::Http2PriorKnowledge);
+        let client = main_spec.build(
+            reqwest::redirect::Policy::limited(10),
+            Some(Arc::clone(&jar)),
+            None,
+        )?;
 
         // The no-redirect client uses adaptive HTTP/2 for broader compatibility
         // since it handles the manual redirect chain in fetch_safe.
         let twin = TransportSpec::new(headers, TransportMode::Http2Adaptive);
         let no_redirect_client = twin.build(reqwest::redirect::Policy::none(), None, None)?;
 
+        let secret_twin = main_spec.secret_twin(&jar);
         Ok(Self::from_parts(
             client,
             no_redirect_client,
             profile,
             Some(twin),
             Some(jar),
-            SecretTwin::Built,
+            secret_twin,
         ))
     }
 
@@ -275,13 +421,14 @@ impl AcceleratedClient {
         )?;
         let no_redirect_client = spec.build(reqwest::redirect::Policy::none(), None, None)?;
 
+        let secret_twin = spec.secret_twin(&jar);
         Ok(Self::from_parts(
             client,
             no_redirect_client,
             profile,
             Some(spec),
             Some(jar),
-            SecretTwin::Built,
+            secret_twin,
         ))
     }
 
@@ -359,13 +506,14 @@ impl AcceleratedClient {
             None,
         )?;
         let no_redirect_client = spec.build(reqwest::redirect::Policy::none(), None, None)?;
+        let secret_twin = spec.secret_twin(&jar);
         Ok(Self::from_parts(
             inner,
             no_redirect_client,
             profile,
             None,
             Some(jar),
-            SecretTwin::Built,
+            secret_twin,
         ))
     }
 
@@ -393,6 +541,28 @@ impl AcceleratedClient {
         ))
     }
 
+    /// Test support: a client nab built from `make`, so it may carry
+    /// credentials, for a test that must trust its own CA.
+    #[cfg(test)]
+    pub(crate) fn from_test_builder(
+        make: impl Fn() -> reqwest::ClientBuilder + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let make = Arc::new(make);
+        let client = make().build()?;
+        let build: TwinFactory = {
+            let make = Arc::clone(&make);
+            Arc::new(move |pinned: Option<(&str, SocketAddr)>| {
+                let mut builder = make().redirect(reqwest::redirect::Policy::none());
+                if let Some((host, addr)) = pinned {
+                    builder = builder.resolve(host, addr);
+                }
+                Ok(builder.build()?)
+            })
+        };
+        let twin = SecretTwin::Built(SecretPost { build, guard: None });
+        Self::from_client_with_profile(client, random_profile(), None, twin)
+    }
+
     /// Create client that doesn't follow redirects (for auth flows)
     pub fn new_no_redirect() -> Result<Self> {
         let profile = random_profile();
@@ -407,13 +577,14 @@ impl AcceleratedClient {
 
         let no_redirect_client = client.clone();
 
+        let secret_twin = spec.secret_twin(&jar);
         Ok(Self::from_parts(
             client,
             no_redirect_client,
             profile,
             Some(spec),
             Some(jar),
-            SecretTwin::Built,
+            secret_twin,
         ))
     }
 
@@ -674,7 +845,7 @@ impl AcceleratedClient {
     }
 }
 
-fn validate_redirect_target_and_pin_with_policy(
+pub(crate) fn validate_redirect_target_and_pin_with_policy(
     url: &Url,
     policy: &SsrfPolicy,
 ) -> std::result::Result<SocketAddr, crate::error::NabError> {
@@ -690,7 +861,7 @@ fn validate_redirect_target_and_pin_with_policy(
     ssrf::validate_url_with_policy(url, policy)
 }
 
-fn should_redirect_with_get(status: StatusCode, method: &Method) -> bool {
+pub(crate) fn should_redirect_with_get(status: StatusCode, method: &Method) -> bool {
     (status == StatusCode::MOVED_PERMANENTLY
         || status == StatusCode::FOUND
         || status == StatusCode::SEE_OTHER)
@@ -698,14 +869,14 @@ fn should_redirect_with_get(status: StatusCode, method: &Method) -> bool {
         && *method != Method::HEAD
 }
 
-fn same_origin(left: &Url, right: &Url) -> bool {
+pub(crate) fn same_origin(left: &Url, right: &Url) -> bool {
     left.scheme() == right.scheme()
         && left.host_str().map(str::to_ascii_lowercase)
             == right.host_str().map(str::to_ascii_lowercase)
         && left.port_or_known_default() == right.port_or_known_default()
 }
 
-fn strip_cross_origin_redirect_headers(headers: &mut HeaderMap, from: &Url, to: &Url) {
+pub(crate) fn strip_cross_origin_redirect_headers(headers: &mut HeaderMap, from: &Url, to: &Url) {
     if same_origin(from, to) {
         return;
     }

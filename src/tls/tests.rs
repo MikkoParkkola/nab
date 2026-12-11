@@ -614,7 +614,7 @@ async fn get_via(verifier: EnforcedVerifier, port: u16) -> Result<String, String
 
 /// An HTTPS login server on 127.0.0.1 for the test leaf. It reads the first
 /// request up to the password in its body, answers it with `reply`, and the
-/// handle returns what it read. The factory builds a reqwest builder (through
+/// handle returns what it read (empty when no client connects within 5 s). The factory builds a reqwest builder (through
 /// nab's enforced verifier) that trusts the test CA and maps `localhost` to
 /// the server, so a login client can reach it.
 pub(crate) async fn https_login_server(
@@ -639,7 +639,9 @@ pub(crate) async fn https_login_server(
     let port = listener.local_addr().unwrap().port();
     let handle = tokio::spawn(async move {
         let mut seen = Vec::new();
-        let Ok((tcp, _)) = listener.accept().await else {
+        // A client that never connects must fail the test, not hang it.
+        let idle = std::time::Duration::from_secs(5);
+        let Ok(Ok((tcp, _))) = tokio::time::timeout(idle, listener.accept()).await else {
             return String::new();
         };
         let Ok(mut tls) = acceptor.accept(tcp).await else {
