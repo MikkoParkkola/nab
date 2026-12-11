@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the first run after an upgrade, now go to stderr. Before, they landed on
   stdout ahead of the command's own output, which broke `--format json` and
   anything piped into another program. `nab upgrade` still reports on stdout.
+- `nab upgrade` now exits with an error when its report can't be written (for
+  example to a closed pipe) and leaves the version stamp unchanged.
 - A PDF served as `application/octet-stream`, `text/plain` or with no
   content type is now converted as a PDF, not echoed back as raw bytes.
 - A PDF whose text came out far too small for the file (a large single-page
