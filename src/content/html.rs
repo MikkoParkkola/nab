@@ -1245,13 +1245,14 @@ fn byline_header(md: &str, html: &str) -> (String, usize) {
         return (md.to_string(), 0);
     }
     let Ok(schema) = structured::ExtractionSchema::from_json(
-        r#"{"title": "string", "author": "string", "date": "string"}"#,
+        r#"{"title": "string", "author": "string", "published": "string"}"#,
     ) else {
         return (md.to_string(), 0);
     };
     let meta = structured::extract_structured(html, &schema).fields;
     let field = |name: &str| meta.get(name).and_then(|v| v.as_str()).map(str::trim);
-    let (Some(title), Some(author), Some(date)) = (field("title"), field("author"), field("date"))
+    let (Some(title), Some(author), Some(date)) =
+        (field("title"), field("author"), field("published"))
     else {
         return (md.to_string(), 0);
     };
@@ -1902,7 +1903,7 @@ mod tests {
         let html = r#"<html><head>
             <meta property="og:title" content="Software 2.0"/>
             <meta name="author" content="Andrej Karpathy"/>
-            <meta property="article:published_time" content="2017-11-11T22:18:53Z"/>
+            <script type="application/ld+json">{"@type":"SocialMediaPosting","datePublished":"2017-11-11T22:18:53Z"}</script>
             </head><body></body></html>"#;
         let md = "Software 2.0\n==========\n[\n![Andrej](https://img.example/a.jpeg)\n](/?source=byline)\n\
                   [Andrej Karpathy](/?source=byline)\n9 min read\n·\nNov 11, 2017\n\\--\n195\nListen\nShare\n\
