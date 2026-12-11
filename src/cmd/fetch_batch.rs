@@ -41,7 +41,7 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
         anyhow::bail!("No URLs found in batch file: {file_path}");
     }
 
-    eprintln!(
+    diag!(
         "📦 Batch fetching {} URLs (concurrency: {})",
         urls.len(),
         cfg.parallel
@@ -96,7 +96,7 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
     print_batch_results(&results, cfg.format, cfg.show_body, cfg.max_body);
 
     let success_count = results.iter().filter(|r| r.get("error").is_none()).count();
-    eprintln!(
+    diag!(
         "\n📦 Batch complete: {}/{} succeeded",
         success_count,
         results.len()

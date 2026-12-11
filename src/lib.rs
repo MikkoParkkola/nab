@@ -8,6 +8,8 @@
     clippy::cast_lossless,
     clippy::float_cmp
 )]
+// Test code may print with `eprintln!`; library code uses `diag!`.
+#![cfg_attr(test, allow(clippy::disallowed_macros))]
 
 //! `nab` - Multimodal web microfetch for LLM agents
 //!
@@ -31,6 +33,19 @@
 //!     Ok(())
 //! }
 //! ```
+
+/// Write a diagnostic line to stderr and ignore a failed write.
+///
+/// `eprintln!` panics when stderr cannot be written (a closed pipe, a full
+/// disk), which costs the command its output. A diagnostic is never worth that.
+/// Defined once per crate, unexported, so this adds no public API; `clippy.toml`
+/// bans `eprintln!` so the panicking form cannot come back.
+macro_rules! diag {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr(), $($arg)*);
+    }};
+}
 
 pub mod error;
 

@@ -17,8 +17,8 @@ pub struct AnnotateConfig {
 pub async fn cmd_annotate(cfg: &AnnotateConfig) -> Result<()> {
     use nab::annotate::{AnalysisConfig, AnnotationPipeline, PipelineConfig};
 
-    eprintln!("🎬 Annotating: {}", cfg.video);
-    eprintln!("   Output: {}", cfg.output);
+    diag!("🎬 Annotating: {}", cfg.video);
+    diag!("   Output: {}", cfg.output);
 
     let mut config = match cfg.style {
         OverlayStyleArg::Minimal => PipelineConfig::default(),
@@ -30,35 +30,35 @@ pub async fn cmd_annotate(cfg: &AnnotateConfig) -> Result<()> {
 
     if cfg.subtitles || (!cfg.speaker_labels && !cfg.analysis) {
         config.subtitles = true;
-        eprintln!("   Subtitles: enabled");
+        diag!("   Subtitles: enabled");
     }
 
     if cfg.speaker_labels {
         config.speaker_labels = true;
         config.transcription = config.transcription.with_diarization();
-        eprintln!("   Speaker labels: enabled");
+        diag!("   Speaker labels: enabled");
     }
 
     if cfg.analysis {
         config.analysis_overlay = true;
         config.analysis = AnalysisConfig::full();
-        eprintln!("   Analysis overlay: enabled");
+        diag!("   Analysis overlay: enabled");
     }
 
     if cfg.hwaccel {
         #[cfg(target_os = "macos")]
         {
             config.compositor = config.compositor.with_hwaccel("videotoolbox");
-            eprintln!("   Hardware acceleration: VideoToolbox");
+            diag!("   Hardware acceleration: VideoToolbox");
         }
         #[cfg(not(target_os = "macos"))]
         {
             config.compositor = config.compositor.with_hwaccel("nvenc");
-            eprintln!("   Hardware acceleration: NVENC");
+            diag!("   Hardware acceleration: NVENC");
         }
     }
 
-    eprintln!("   Style: {:?}", cfg.style);
+    diag!("   Style: {:?}", cfg.style);
 
     let pipeline = AnnotationPipeline::new(config)?;
 
@@ -66,17 +66,17 @@ pub async fn cmd_annotate(cfg: &AnnotateConfig) -> Result<()> {
     let result = pipeline.process_file(&cfg.video, &cfg.output).await?;
     let elapsed = start.elapsed();
 
-    eprintln!("\n✅ Annotation complete in {:.1}s", elapsed.as_secs_f64());
+    diag!("\n✅ Annotation complete in {:.1}s", elapsed.as_secs_f64());
 
     if let Some(ref path) = result.output_path {
-        eprintln!("   Output: {}", path.display());
+        diag!("   Output: {}", path.display());
     }
 
-    eprintln!("   Subtitles: {} entries", result.subtitle_count);
-    eprintln!("   Speakers detected: {}", result.speakers.len());
+    diag!("   Subtitles: {} entries", result.subtitle_count);
+    diag!("   Speakers detected: {}", result.speakers.len());
 
     if let Some(ref lang) = result.detected_language {
-        eprintln!("   Language: {lang}");
+        diag!("   Language: {lang}");
     }
 
     Ok(())

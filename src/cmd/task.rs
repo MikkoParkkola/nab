@@ -93,7 +93,7 @@ pub async fn cmd_task(
             println!("{}", serde_json::to_string_pretty(&obs)?);
         } else {
             if let Some(err) = &obs.error {
-                eprintln!("[task] rung {} did not complete: {err}", obs.rung);
+                diag!("[task] rung {} did not complete: {err}", obs.rung);
             }
             if !obs.content.is_empty() {
                 println!("{}", obs.content);
@@ -122,7 +122,7 @@ pub async fn cmd_task(
     } else {
         println!("{}", outcome.content);
         if !outcome.discovered_apis.is_empty() {
-            eprintln!(
+            diag!(
                 "\n[task] {} rung-1 API candidate(s) discovered (use --json to see them)",
                 outcome.discovered_apis.len()
             );

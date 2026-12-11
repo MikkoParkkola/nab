@@ -19,6 +19,17 @@ pub(crate) fn write_stdout(content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Write requested output to stderr. Unlike `diag!`, a failed write is an error:
+/// the caller asked for this text, so losing it must not look like success.
+pub(crate) fn write_stderr(content: &str) -> Result<()> {
+    let mut stderr = io::stderr().lock();
+    stderr
+        .write_all(content.as_bytes())
+        .context("Failed to write to stderr")?;
+    stderr.flush().context("Failed to flush stderr")?;
+    Ok(())
+}
+
 pub(crate) fn write_stdout_line(content: &str) -> Result<()> {
     let mut stdout = io::stdout().lock();
     stdout

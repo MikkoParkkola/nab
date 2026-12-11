@@ -25,6 +25,8 @@
 //! transitively through the end-to-end tests below.
 
 #![cfg(feature = "pdf")]
+// Test output: a skip notice on stderr is fine here.
+#![allow(clippy::disallowed_macros)]
 
 use nab::content::pdf::PdfHandler;
 use nab::content::{ContentHandler, ContentRouter};

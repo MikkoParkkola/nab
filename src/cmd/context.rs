@@ -43,7 +43,7 @@ pub async fn cmd_context(urls: &[String], cookies: &str, max_tokens: usize) -> R
     let total_start = Instant::now();
     let n = urls.len();
 
-    eprintln!("Fetching {n} URL(s) …");
+    diag!("Fetching {n} URL(s) …");
 
     let semaphore = Arc::new(Semaphore::new(DEFAULT_CONCURRENCY));
     let limiter = Arc::new(DomainRateLimiter::new(Duration::from_millis(
@@ -81,17 +81,17 @@ pub async fn cmd_context(urls: &[String], cookies: &str, max_tokens: usize) -> R
         match res {
             Ok((idx, source)) => {
                 let status = if source.ok { "ok" } else { "err" };
-                eprintln!("  [{completed}/{n}] {status}: {}", source.url);
+                diag!("  [{completed}/{n}] {status}: {}", source.url);
                 ordered[idx] = Some(source);
             }
-            Err(e) => eprintln!("  [{completed}/{n}] panic: {e}"),
+            Err(e) => diag!("  [{completed}/{n}] panic: {e}"),
         }
     }
 
     let elapsed = total_start.elapsed();
     emit_combined_markdown(ordered, n, elapsed);
 
-    eprintln!("Done in {:.2}s", elapsed.as_secs_f64());
+    diag!("Done in {:.2}s", elapsed.as_secs_f64());
 
     Ok(())
 }

@@ -31,7 +31,7 @@ impl BrowserVersions {
         if let Ok(config) = Self::load_from_file(&config_path) {
             // Check if stale (>14 days old to match Chrome release cycle)
             if config.is_stale() {
-                eprintln!(
+                diag!(
                     "🔄 Browser versions outdated ({} days old), updating...",
                     config.cache_age_days()
                 );
@@ -39,13 +39,13 @@ impl BrowserVersions {
                 match config.fetch_and_update() {
                     Ok(updated) => {
                         if let Err(e) = updated.save_to_file(&config_path) {
-                            eprintln!("⚠️  Failed to save updates: {e}");
+                            diag!("⚠️  Failed to save updates: {e}");
                         }
                         updated.check_safari_staleness();
                         return updated;
                     }
                     Err(e) => {
-                        eprintln!("⚠️  Update failed ({e}), using cached versions");
+                        diag!("⚠️  Update failed ({e}), using cached versions");
                         config.check_safari_staleness();
                     }
                 }
@@ -55,22 +55,22 @@ impl BrowserVersions {
         }
 
         // No config exists, create from defaults and try to update
-        eprintln!("🔄 Initializing browser versions...");
+        diag!("🔄 Initializing browser versions...");
         let config = Self::default();
 
         match config.fetch_and_update() {
             Ok(updated) => {
                 if let Err(e) = updated.save_to_file(&config_path) {
-                    eprintln!("⚠️  Failed to save initial config: {e}");
+                    diag!("⚠️  Failed to save initial config: {e}");
                     config.check_safari_staleness();
                     return config;
                 }
-                eprintln!("✅ Browser versions initialized");
+                diag!("✅ Browser versions initialized");
                 updated.check_safari_staleness();
                 updated
             }
             Err(e) => {
-                eprintln!("⚠️  Failed to fetch initial versions ({e}), using defaults");
+                diag!("⚠️  Failed to fetch initial versions ({e}), using defaults");
                 config.check_safari_staleness();
                 config
             }
@@ -104,9 +104,9 @@ impl BrowserVersions {
 
     fn check_safari_staleness(&self) {
         if let Some(notice) = self.safari_staleness_notice() {
-            eprintln!("{notice}");
-            eprintln!("   Check: https://developer.apple.com/documentation/safari-release-notes");
-            eprintln!("   Or edit: {}", Self::config_path().display());
+            diag!("{notice}");
+            diag!("   Check: https://developer.apple.com/documentation/safari-release-notes");
+            diag!("   Or edit: {}", Self::config_path().display());
         }
     }
 
@@ -124,7 +124,7 @@ impl BrowserVersions {
 
         // Fetch Chrome and Firefox (auto-update)
         let chrome = Self::fetch_chrome_versions().unwrap_or_else(|e| {
-            eprintln!(
+            diag!(
                 "{} Chrome update failed ({e}), using {}-day-old cache",
                 severity.0, cache_age_days
             );
@@ -132,7 +132,7 @@ impl BrowserVersions {
         });
 
         let firefox = Self::fetch_firefox_versions().unwrap_or_else(|e| {
-            eprintln!(
+            diag!(
                 "{} Firefox update failed ({e}), using {}-day-old cache",
                 severity.0, cache_age_days
             );
@@ -142,12 +142,12 @@ impl BrowserVersions {
         // Safari: Try community list, fall back to cached
         let (safari, safari_updated) = match Self::fetch_safari_from_community() {
             Ok(versions) => {
-                eprintln!("✅ Safari: Updated from community list");
+                diag!("✅ Safari: Updated from community list");
                 (versions, OffsetDateTime::now_utc())
             }
             Err(e) => {
                 if self.is_safari_critically_stale() {
-                    eprintln!(
+                    diag!(
                         "{} Safari update failed ({e}), using {}-day-old cache",
                         severity.0,
                         self.safari_age_days()
@@ -206,7 +206,7 @@ impl BrowserVersions {
         }
 
         // SAFETY: versions.is_empty() was checked above; last() is always Some.
-        eprintln!(
+        diag!(
             "✅ Chrome: {} versions ({} to {})",
             versions.len(),
             versions[0].0,
@@ -284,7 +284,7 @@ impl BrowserVersions {
             .collect();
 
         // SAFETY: versions always has exactly 6 elements (range 0..6 is never empty).
-        eprintln!(
+        diag!(
             "✅ Firefox: {} versions ({} to {})",
             versions.len(),
             versions[0],
