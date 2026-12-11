@@ -1561,12 +1561,15 @@ mod settle_tests {
 
     #[test]
     fn a_command_error_wins_over_a_stdout_failure() {
-        let err = settle(Err(anyhow::anyhow!("the command failed")), Some(disk_full()))
-            .expect_err("must fail");
+        let err = settle(
+            Err(anyhow::anyhow!("the command failed")),
+            Some(disk_full()),
+        )
+        .expect_err("must fail");
         assert!(err.to_string().contains("the command failed"));
     }
 
-    /// A command's own BrokenPipe (a socket, a child) is a quiet exit 0 only
+    /// A command's own `BrokenPipe` (a socket, a child) is a quiet exit 0 only
     /// while stdout itself is fine.
     #[test]
     fn a_command_broken_pipe_does_not_hide_a_full_disk() {
