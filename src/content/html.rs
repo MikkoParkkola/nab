@@ -323,7 +323,7 @@ where
     };
 
     // Post-process: strip markdown noise from html2md output
-    let (markdown, dropped) = clean_page_markdown(&markdown, html);
+    let (markdown, dropped) = clean_page_markdown(&markdown, html, pick);
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -1203,7 +1203,8 @@ where
 
 /// Markdown noise, leading page chrome and the byline chrome, in that order;
 /// returns the markdown and how many chrome lines were dropped (MIK-11319).
-fn clean_page_markdown(md: &str, html: &str) -> (String, usize) {
+/// `pick` says whether the whole page was chosen over an extracted article.
+fn clean_page_markdown(md: &str, html: &str, _pick: HtmlPick) -> (String, usize) {
     let (md, leading) = strip_leading_chrome(&clean_markdown_noise(md));
     let (md, byline) = byline_header(&md, html);
     (md, leading + byline)
@@ -2035,7 +2036,7 @@ mod tests {
             "Roses are red\nViolets are blue\nSugar is sweet\nAnd so are you",
         ] {
             let md = format!("Title\n==========\n{body}\n{prose}");
-            let (out, dropped) = clean_page_markdown(&md, BYLINE_META);
+            let (out, dropped) = clean_page_markdown(&md, BYLINE_META, HtmlPick::Readability);
             assert_eq!(out, md, "dropped {dropped} lines of: {body}");
         }
     }
@@ -2048,7 +2049,7 @@ mod tests {
              [Tag three](https://m.example/tag/3)\nTitle\n==========\n\
              Ann\n9 min read\nListen\nShare\n{prose}"
         );
-        let (out, dropped) = clean_page_markdown(&md, BYLINE_META);
+        let (out, dropped) = clean_page_markdown(&md, BYLINE_META, HtmlPick::Readability);
         assert_eq!(out, format!("Title\n==========\nAnn · 2020-01-02\n{prose}"));
         assert_eq!(dropped, 3 + 4);
     }
@@ -2069,7 +2070,7 @@ mod tests {
             ),
         ] {
             let md = format!("Title\n==========\n{body}\n{prose}");
-            let (out, _) = clean_page_markdown(&md, BYLINE_META);
+            let (out, _) = clean_page_markdown(&md, BYLINE_META, HtmlPick::Readability);
             assert!(out.contains(kept), "lost {kept:?}: {out}");
             assert!(out.ends_with(prose), "{out}");
         }
@@ -2109,6 +2110,64 @@ mod tests {
         assert!(out.contains("real body text"), "{out}");
     }
 
+    // Words that stand for article body in the word-count checks below.
+    fn body_words(s: &str) -> usize {
+        s.split_whitespace().filter(|w| *w == "bodyword").count()
+    }
+
+    #[test]
+    fn split_icon_links_with_a_blank_line_between_halves_are_dropped() {
+        let md = "before\n[\n\n](https://medium.com/m/signin?a=1&operation=register)\nafter";
+        let out = clean_markdown_noise(md);
+        assert!(!out.contains("signin"), "{out}");
+    }
+
+    // Trimmed from the real Medium head (MIK-11319 CHROME.1), written by hand.
+    #[test]
+    fn medium_head_collapses_to_one_title_author_date_header() {
+        let prose = format!("{} end.", "bodyword ".repeat(300));
+        let md = format!(
+            "Software 2.0\n==========\n[\n![Andrej Karpathy](https://img.example/a.jpeg)\n](/?source=byline)\n\
+             [Andrej Karpathy](/?source=byline)\n9 min read\n·\nNov 11, 2017\n\
+             [\n\n](https://medium.com/m/signin?actionUrl=vote&operation=register)\n\\--\n195\n\
+             [\n\n](https://medium.com/m/signin?actionUrl=repost&operation=register)\n\
+             Listen\nShare\n{prose}"
+        );
+        let html = r#"<html><head><meta property="og:title" content="Software 2.0"/>
+            <meta name="author" content="Andrej Karpathy"/>
+            <script type="application/ld+json">{"datePublished":"2017-11-11T22:18:53Z"}</script>
+            </head></html>"#;
+        let (out, dropped) = clean_page_markdown(&md, html, HtmlPick::Readability);
+        assert_eq!(out, format!("Software 2.0\n==========\nAndrej Karpathy · 2017-11-11\n{prose}"));
+        assert_eq!(dropped, 11);
+        assert_eq!(body_words(&out), body_words(&md), "body words must survive");
+    }
+
+    // Trimmed from the real Threads head (MIK-11319 CHROME.2), written by hand.
+    const THREADS_HEAD: &str = "Mark Zuckerberg (@zuck) • Threads, say more\n](/)\nHome\n](/)\nSearch\n\
+        ](/search)\nCreate\nNotifications\nProfile\nPin\nMore\nMore\nLog in\n\
+        ](/login?show_choice_screen=false)\nBack\nzuck\n==========\n](/@zuck)\nMark Zuckerberg\n";
+
+    #[test]
+    fn threads_nav_before_the_first_heading_is_dropped_on_a_whole_page() {
+        let md = format!("{THREADS_HEAD}{}", "bodyword ".repeat(200));
+        let (out, dropped) = clean_page_markdown(&md, "<html></html>", HtmlPick::Direct);
+        assert!(out.starts_with("zuck\n==========\n"), "{out}");
+        assert_eq!(dropped, 14);
+        assert_eq!(body_words(&out), body_words(&md), "body words must survive");
+    }
+
+    #[test]
+    fn threads_nav_stays_on_an_extracted_article_or_with_prose_in_the_run() {
+        let md = format!("{THREADS_HEAD}{}", "bodyword ".repeat(200));
+        let article = clean_page_markdown(&md, "<html></html>", HtmlPick::Readability);
+        assert_eq!(article, (md.clone(), 0));
+        let prose = md.replacen("Pin\n", "Pin\nPlease log in to see what your friends post.\n", 1);
+        let whole = clean_page_markdown(&prose, "<html></html>", HtmlPick::Direct);
+        assert_eq!(whole, (prose.clone(), 0));
+    }
+
+    #[test]
     #[test]
     fn heading_detection_is_strict_atx_or_setext() {
         let body = "Body paragraph that is long enough to count as prose text here.";
