@@ -214,13 +214,15 @@ async fn yle_access(url: &str) -> Access {
 
 /// Playability and episode list from the service's metadata API. A failed
 /// call becomes `Access::Unknown` so the output says so instead of looking
-/// thin; services with no per-page call for this URL give no access line.
+/// thin. URLs with no per-page call (DR home and category pages, SVT and NRK
+/// pages that are neither a video nor a series) give no access line.
 async fn metadata(service: Service, url: &str) -> (Option<Access>, Option<SeriesInfo>) {
     let path = url::Url::parse(url)
         .map(|u| u.path().to_string())
         .unwrap_or_default();
     let unknown = |e: anyhow::Error| Access::Unknown(format!("{e:#}"));
     match service {
+        Service::Dr if DrProvider::page_path(url).is_err() => (None, None),
         Service::Dr => match DrProvider::new() {
             Ok(p) => match p.page(url).await {
                 Ok(page) => (Some(page.access), page.series),
@@ -228,7 +230,6 @@ async fn metadata(service: Service, url: &str) -> (Option<Access>, Option<Series
             },
             Err(e) => (Some(unknown(e)), None),
         },
-        Service::Yle => (Some(yle_access(url).await), episodes(service, url).await),
         Service::Svt if path.starts_with("/video/") => {
             let access = match SvtProvider::new() {
                 Ok(p) => p.access(url).await.unwrap_or_else(unknown),
@@ -243,27 +244,42 @@ async fn metadata(service: Service, url: &str) -> (Option<Access>, Option<Series
             };
             (Some(access), None)
         }
-        _ => (None, episodes(service, url).await),
+        _ => {
+            let access = if service == Service::Yle {
+                Some(yle_access(url).await)
+            } else {
+                None
+            };
+            match episodes(service, url).await {
+                Ok(series) => (access, series),
+                Err(e) => (
+                    access.or_else(|| Some(unknown(e.context("episode list")))),
+                    None,
+                ),
+            }
+        }
     }
 }
 
 /// Episode list from the existing stream provider, for pages that are a
-/// series (Yle `/<id>`, SVT `/<slug>`, NRK `/serie/<id>`). Best effort: a
-/// provider failure, or a page without episodes, leaves the page without a list.
-async fn episodes(service: Service, url: &str) -> Option<SeriesInfo> {
-    let parsed = url::Url::parse(url).ok()?;
-    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
-    let result = match (service, segments.as_slice()) {
-        (Service::Yle, [_]) => YleProvider::new().ok()?.list_series(url).await,
-        (Service::Svt, [slug]) if *slug != "video" => {
-            SvtProvider::new().ok()?.list_series(url).await
-        }
-        (Service::Nrk, ["serie", _]) => NrkProvider::new().ok()?.list_series(url).await,
-        _ => return None,
+/// series (Yle `/<id>`, SVT `/<slug>`, NRK `/serie/<id>`). `Ok(None)` for
+/// pages that are not a series; a provider failure is an error the caller
+/// reports.
+async fn episodes(service: Service, url: &str) -> Result<Option<SeriesInfo>> {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return Ok(None);
     };
-    result
-        .inspect_err(|e| tracing::debug!("episode list unavailable for {url}: {e:#}"))
-        .ok()
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let series = match (service, segments.as_slice()) {
+        (Service::Yle, [_]) => YleProvider::new()?.list_series(url).await?,
+        (Service::Svt, [slug]) if *slug != "video" => SvtProvider::new()?.list_series(url).await?,
+        (Service::Nrk, ["serie", _]) => NrkProvider::new()?.list_series(url).await?,
+        _ => return Ok(None),
+    };
+    Ok(Some(series))
 }
 
 #[async_trait]
@@ -305,6 +321,8 @@ mod tests {
     const YLE_NOT_ALLOWED: &str =
         include_str!("../../tests/fixtures/nordic/yle-preview-not-allowed.json");
     const DR_SHOW: &str = include_str!("../../tests/fixtures/nordic/dr-show.json");
+    const DR_EPISODE: &str = include_str!("../../tests/fixtures/nordic/dr-episode.json");
+    const DR_HEAD: &str = include_str!("../../tests/fixtures/nordic/dr-head.html");
     const NRK_GEO: &str = include_str!("../../tests/fixtures/nordic/nrk-metadata-geoblocked.json");
     const SVT_GEO: &str = include_str!("../../tests/fixtures/nordic/svt-video-geoblocked.json");
 
@@ -464,13 +482,19 @@ mod tests {
         let out = render(
             Service::Dr,
             "https://www.dr.dk/drtv/serie/simon-superkanin_350268",
-            SVT_HEAD,
+            DR_HEAD,
             Some(page.access),
             page.series.as_ref(),
         )
         .unwrap();
         assert_eq!(out.metadata.platform, "DR TV");
+        assert!(
+            out.markdown.starts_with("# Simon Superkanin\n"),
+            "{}",
+            out.markdown
+        );
         assert!(out.markdown.contains("## Episodes (2)"), "{}", out.markdown);
+        assert!(!out.markdown.contains("En helt anden serie"));
         assert!(out.markdown.contains("Spisetid hos Bedstemor Ulv"));
         assert!(
             out.markdown.contains(
@@ -478,6 +502,70 @@ mod tests {
             )
         );
         assert!(out.markdown.contains("not streamable outside Denmark"));
+    }
+
+    #[test]
+    fn dr_episode_page_is_open_and_has_no_episode_table() {
+        let page = DrProvider::page_from_json(DR_EPISODE).unwrap();
+        assert_eq!(page.access, Access::Streamable);
+        assert!(page.series.is_none());
+    }
+
+    #[test]
+    fn dr_series_id_round_trips_and_home_pages_have_no_path() {
+        let page = DrProvider::page_from_json(DR_SHOW).unwrap();
+        let id = page.series.unwrap().id;
+        assert_eq!(id, "simon-superkanin_350268");
+        assert_eq!(
+            DrProvider::page_path(&id).unwrap(),
+            "/serie/simon-superkanin_350268"
+        );
+        assert_eq!(
+            DrProvider::page_path("https://www.dr.dk/drtv/serie/simon-superkanin_350268?x=1")
+                .unwrap(),
+            "/serie/simon-superkanin_350268"
+        );
+        assert_eq!(
+            DrProvider::page_path("https://www.dr.dk/drtv/episode/a-b_580972").unwrap(),
+            "/episode/a-b_580972"
+        );
+        assert!(DrProvider::page_path("https://www.dr.dk/drtv/").is_err());
+        assert!(DrProvider::page_path("https://www.dr.dk/drtv/kategori/krimi").is_err());
+    }
+
+    #[test]
+    fn dr_page_without_a_geo_flag_is_unknown_not_streamable() {
+        let json = r#"{"entries":[{"item":{"id":"1","type":"episode","customFields":{}}}]}"#;
+        let page = DrProvider::page_from_json(json).unwrap();
+        assert!(
+            matches!(page.access, Access::Unknown(_)),
+            "{:?}",
+            page.access
+        );
+    }
+
+    #[test]
+    fn nrk_and_svt_not_blocked_still_check_playability_and_window() {
+        let nrk = r#"{"availability":{"isGeoBlocked":false},"playability":"nonPlayable","nonPlayable":{"endUserMessage":"Utløpt"}}"#;
+        assert!(matches!(
+            NrkProvider::access_from_json(nrk).unwrap(),
+            Access::Unknown(m) if m.contains("Utløpt")
+        ));
+        let nrk = r#"{"availability":{"isGeoBlocked":false},"playability":"playable"}"#;
+        assert_eq!(
+            NrkProvider::access_from_json(nrk).unwrap(),
+            Access::Streamable
+        );
+        let svt = r#"{"rights":{"geoBlockedSweden":false,"validTo":"2001-01-01T00:00:00+01:00"}}"#;
+        assert!(matches!(
+            SvtProvider::access_from_json(svt).unwrap(),
+            Access::Expired { .. }
+        ));
+        let svt = r#"{"rights":{"geoBlockedSweden":false,"validTo":"2999-01-01T00:00:00+01:00"}}"#;
+        assert_eq!(
+            SvtProvider::access_from_json(svt).unwrap(),
+            Access::Streamable
+        );
     }
 
     #[test]

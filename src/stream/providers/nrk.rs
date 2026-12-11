@@ -99,14 +99,19 @@ impl NrkProvider {
             .ok_or_else(|| anyhow!("NRK metadata has no availability.isGeoBlocked"))?;
         Ok(if blocked {
             // NRK's own endUserMessage says "kun tilgjengelig innenfor EØS"
-            // (only available inside the EEA); the data carries no country, so
-            // the line names Norway.
+            // (only available inside the EEA); the data carries no country.
             Access::GeoBlocked {
-                country: "Norway",
+                country: "Norway/EEA",
                 source: "NRK answered isGeoBlocked",
             }
-        } else {
+        } else if value.get("playability").and_then(serde_json::Value::as_str) == Some("playable") {
             Access::Streamable
+        } else {
+            let why = value
+                .pointer("/nonPlayable/endUserMessage")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("no playability in the answer");
+            Access::Unknown(format!("NRK says not playable: {why}"))
         })
     }
 

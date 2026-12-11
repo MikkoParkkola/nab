@@ -74,17 +74,30 @@ impl DrProvider {
             .context("Failed to parse DR program card response")
     }
 
-    /// Page-API path for a DR TV URL (`/drtv/serie/x_1` → `/serie/x_1`) or a
-    /// bare `slug_id` series id.
-    fn page_path(url_or_id: &str) -> Result<String> {
-        if !url_or_id.starts_with("http") {
-            return Ok(format!("/serie/{url_or_id}"));
+    /// Page-API path for a programme URL (`/drtv/serie/x_1` → `/serie/x_1`;
+    /// `/drtv/x_1` and a bare `x_1` are read as series) or a bare id. Errors
+    /// for URLs that name no programme (home, category pages).
+    pub(crate) fn page_path(url_or_id: &str) -> Result<String> {
+        let path = if url_or_id.starts_with("http") {
+            let url = url::Url::parse(url_or_id).context("not a DR URL")?;
+            url.path()
+                .strip_prefix("/drtv")
+                .unwrap_or_default()
+                .trim_end_matches('/')
+                .to_string()
+        } else {
+            format!("/serie/{url_or_id}")
+        };
+        let last = path.rsplit('/').next().unwrap_or_default();
+        if (!last.contains('_') && !last.bytes().all(|b| b.is_ascii_digit())) || last.is_empty() {
+            return Err(anyhow!("DR URL has no programme path: {url_or_id}"));
         }
-        let url = url::Url::parse(url_or_id).context("not a DR URL")?;
-        match url.path().strip_prefix("/drtv") {
-            Some(path) if path.len() > 1 => Ok(path.to_string()),
-            _ => Err(anyhow!("DR URL has no programme path: {url_or_id}")),
-        }
+        let known = ["/serie/", "/episode/", "/program/"];
+        Ok(if known.iter().any(|k| path.starts_with(k)) {
+            path
+        } else {
+            format!("/serie/{last}")
+        })
     }
 
     /// Title, episodes and geo restriction of a DR TV page, from the page API
@@ -119,23 +132,35 @@ impl DrProvider {
         let item = value
             .pointer("/entries/0/item")
             .ok_or_else(|| anyhow!("DR page API response has no item"))?;
-        let access = if item
-            .pointer("/customFields/IsGeoRestricted")
-            .and_then(serde_json::Value::as_str)
-            == Some("True")
-        {
-            Access::GeoBlocked {
+        let flag = item.pointer("/customFields/IsGeoRestricted");
+        let restricted = flag.and_then(|f| {
+            f.as_bool()
+                .or_else(|| match f.as_str()?.to_ascii_lowercase().as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                })
+        });
+        let access = match restricted {
+            Some(true) => Access::GeoBlocked {
                 country: "Denmark",
                 source: "DR marked it IsGeoRestricted",
-            }
-        } else {
-            Access::Streamable
+            },
+            Some(false) => Access::Streamable,
+            None => Access::Unknown("DR page has no usable IsGeoRestricted flag".to_string()),
         };
+        let show_id = text(item, "id").unwrap_or_default();
         let mut episodes = Vec::new();
-        collect_episodes(&value, &mut episodes);
+        collect_episodes(&value, show_id, &mut episodes);
+        episodes.sort_by_key(|e| (e.season_number, e.episode_number));
+        // The series id is the `slug_id` the page path ends in, so it can be
+        // handed back to `list_series`.
+        let slug = text(&value, "path")
+            .and_then(|p| p.rsplit('/').next())
+            .unwrap_or(show_id);
         let series =
             (text(item, "type") == Some("show") && !episodes.is_empty()).then(|| SeriesInfo {
-                id: text(item, "id").unwrap_or_default().to_string(),
+                id: slug.to_string(),
                 title: text(item, "title").unwrap_or_default().to_string(),
                 episodes,
             });
@@ -304,11 +329,14 @@ fn number(item: &serde_json::Value, key: &str) -> Option<u64> {
     item.get(key)?.as_u64()
 }
 
-/// Every `episode` object below `value`, once each, in page order.
-fn collect_episodes(value: &serde_json::Value, out: &mut Vec<EpisodeInfo>) {
+/// Every `episode` object of show `show_id` below `value`, once each. Related
+/// and recommended lists on the page carry other shows' episodes; their
+/// `showId` tells them apart.
+fn collect_episodes(value: &serde_json::Value, show_id: &str, out: &mut Vec<EpisodeInfo>) {
     match value {
         serde_json::Value::Object(map) => {
             if text(value, "type") == Some("episode")
+                && text(value, "showId") == Some(show_id)
                 && let (Some(id), Some(title)) = (text(value, "id"), text(value, "title"))
                 && !out.iter().any(|e| e.id == id)
             {
@@ -327,9 +355,11 @@ fn collect_episodes(value: &serde_json::Value, out: &mut Vec<EpisodeInfo>) {
                         .map(str::to_string),
                 });
             }
-            map.values().for_each(|v| collect_episodes(v, out));
+            map.values().for_each(|v| collect_episodes(v, show_id, out));
         }
-        serde_json::Value::Array(items) => items.iter().for_each(|v| collect_episodes(v, out)),
+        serde_json::Value::Array(items) => {
+            items.iter().for_each(|v| collect_episodes(v, show_id, out));
+        }
         _ => {}
     }
 }

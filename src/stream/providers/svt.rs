@@ -90,7 +90,17 @@ impl SvtProvider {
                 source: "SVT answered geoBlockedSweden",
             }
         } else {
-            Access::Streamable
+            let now = time::OffsetDateTime::now_utc();
+            let at = |key: &str| parse_time(value.pointer(&format!("/rights/{key}")));
+            if at("validTo").is_some_and(|to| to < now) {
+                Access::Expired {
+                    source: "SVT rights.validTo has passed",
+                }
+            } else if at("validFrom").is_some_and(|from| from > now) {
+                Access::Unknown("SVT rights.validFrom is in the future".to_string())
+            } else {
+                Access::Streamable
+            }
         })
     }
 
