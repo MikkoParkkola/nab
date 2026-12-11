@@ -225,11 +225,29 @@ fn redacted_report(
 ) -> Result<CallToolResult, CallToolError> {
     let result = nab::LoginResult {
         success: result.success,
-        final_url: redact.apply(&result.final_url),
+        final_url: redact.apply(&safe_final_url(url, &result.final_url)),
         body: String::new(),
         message: redact.apply(&result.message),
     };
     login_report(&redact.apply(url), &result, redact.apply(output), session)
+}
+
+/// Where a login ended, as the tool reports it: without query or fragment,
+/// which can carry text the site echoes, and empty when it ended on a host
+/// other than the one asked for.
+fn safe_final_url(login_url: &str, final_url: &str) -> String {
+    let (Ok(login), Ok(mut end)) = (::url::Url::parse(login_url), ::url::Url::parse(final_url))
+    else {
+        return String::new();
+    };
+    if login.host_str().is_none() || login.host_str() != end.host_str() {
+        return String::new();
+    }
+    end.set_query(None);
+    end.set_fragment(None);
+    let _ = end.set_username("");
+    let _ = end.set_password(None);
+    end.to_string()
 }
 
 /// Hides the password a login used from everything the tool returns: its
@@ -334,7 +352,8 @@ fn login_report(
         Some((name, false)) => {
             let _ = writeln!(
                 output,
-                "   The session \"{name}\" was not saved, so `fetch` cannot reuse this login."
+                "   The session \"{name}\" was not saved to disk; `fetch` in this server can \
+                 still use it while it stays in memory."
             );
         }
         None => output.push_str(
@@ -407,7 +426,7 @@ mod tests {
     use crate::elicitation::parse_choice;
     use nab::auth::{Credential, HostCheck};
 
-    use super::{Redactor, Secret, confirm_text, label_text, redacted_report};
+    use super::{Redactor, Secret, confirm_text, label_text, redacted_report, safe_final_url};
 
     fn parent() -> HostCheck {
         HostCheck::Confirm {
@@ -478,6 +497,18 @@ mod tests {
         assert!(!structured.contains_key("content"), "no page content key");
         assert_eq!(structured["session"], "work");
         assert_eq!(structured["session_saved"], true);
+    }
+
+    #[test]
+    fn the_final_url_has_no_query_fragment_or_userinfo_and_stays_on_the_login_host() {
+        let login = "https://example.com/login";
+        assert_eq!(
+            safe_final_url(login, "https://u:pw@example.com/home?x=hunter2#frag"),
+            "https://example.com/home"
+        );
+        assert_eq!(safe_final_url(login, "https://evil.test/home?x=1"), "");
+        assert_eq!(safe_final_url(login, "not a url"), "");
+        assert_eq!(safe_final_url("not a url", "https://example.com/"), "");
     }
 
     #[test]

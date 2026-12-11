@@ -334,20 +334,42 @@ fn submit_output_schema() -> ToolOutputSchema {
 
 /// Build the `outputSchema` for the `login` tool.
 ///
-/// Returns: `{ url, final_url, status, content }`
+/// Returns: `{ url, final_url, status, message, session, session_saved }`.
+/// The page is not part of the result: read it with `fetch` and the same
+/// `session`.
 fn login_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
     props.insert("url".into(), string_prop("The login URL"));
-    props.insert("final_url".into(), string_prop("URL after login redirects"));
+    props.insert(
+        "final_url".into(),
+        string_prop("Where the login ended, without query or fragment; empty when on another site"),
+    );
     props.insert(
         "status".into(),
-        string_prop("Login result status (success/cancelled)"),
+        string_prop("Login result status (success or failed)"),
     );
     props.insert(
-        "content".into(),
-        string_prop("Markdown-converted page content after login"),
+        "message".into(),
+        string_prop("The login's outcome in words"),
     );
-    ToolOutputSchema::new(vec!["url".into(), "status".into()], Some(props), None)
+    props.insert(
+        "session".into(),
+        nullable_prop("string", "The named session, or null when none was named"),
+    );
+    props.insert(
+        "session_saved".into(),
+        bool_prop("Whether the session was saved to disk"),
+    );
+    ToolOutputSchema::new(
+        vec![
+            "url".into(),
+            "status".into(),
+            "message".into(),
+            "session_saved".into(),
+        ],
+        Some(props),
+        None,
+    )
 }
 
 /// Build the `outputSchema` for the `validate` tool.

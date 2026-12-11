@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Breaking (MCP):** the `login` tool no longer returns the signed-in page or
   a `content` field. Its result is the status (`success` or `failed`), the
-  final URL, the message, and `session` and `session_saved`, with a line that
+  final URL (without its query or fragment, and empty when the login ended on
+  another host), the message, and `session` and `session_saved`, with a line that
   says how to read the page. A site can hide the typed or saved password in
   the text it serves, in an encoding no filter can list, so the page is now
   read by a separate `fetch` with the same `session` (the login saves its
