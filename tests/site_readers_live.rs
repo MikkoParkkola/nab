@@ -246,6 +246,21 @@ fn silent_empty(log: &str) -> String {
     format!("no reader returned content (silent empty result). Logged:\n\n{cause}")
 }
 
+/// `body` without its fenced code blocks, where literal HTML is legitimate.
+fn outside_code_fences(body: &str) -> String {
+    let mut in_fence = false;
+    let mut prose = String::new();
+    for line in body.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        } else if !in_fence {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    prose
+}
+
 /// `Some(observation)` when the reader is broken, `None` when it passes.
 fn judge(check: &Check, (routed, log): (Routed, String)) -> Option<String> {
     let content = match routed {
@@ -279,6 +294,12 @@ fn judge(check: &Check, (routed, log): (Routed, String)) -> Option<String> {
     }
     if body.starts_with('{') && body.contains("\"error\"") {
         return Some(format!("the body is an error document:\n\n{shown}"));
+    }
+    if check.reader == "github" {
+        let prose = outside_code_fences(body);
+        if prose.contains("<picture") || prose.contains("<source") {
+            return Some(format!("raw HTML left in the markdown:\n\n{shown}"));
+        }
     }
     if check.needs_title && title.is_empty() {
         return Some("no title was extracted".to_string());

@@ -30,10 +30,14 @@
 //! # }
 //! ```
 
-use anyhow::{Context, Result};
+use std::sync::LazyLock;
+
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use scraper::{Html, Selector};
 
 use super::{SiteContent, SiteMetadata, SiteProvider};
+use crate::content::html::html2md_parse;
 use crate::http_client::AcceleratedClient;
 
 /// GitHub repository README content provider using GitHub API.
@@ -110,7 +114,7 @@ fn parse_repo_url(url: &str) -> Result<(String, String)> {
 // Extraction helpers
 // ============================================================================
 
-/// Fetch the raw README for a repository and return it as [`SiteContent`].
+/// Fetch the rendered README for a repository and return it as [`SiteContent`].
 async fn extract_repo_readme(url: &str, client: &AcceleratedClient) -> Result<SiteContent> {
     let (owner, repo) = parse_repo_url(url)?;
     let readme = fetch_readme(client, &owner, &repo).await?;
@@ -133,10 +137,12 @@ async fn extract_repo_readme(url: &str, client: &AcceleratedClient) -> Result<Si
     })
 }
 
-/// Fetch raw README content from the GitHub API.
+/// Fetch the README from the GitHub API as rendered HTML and convert it.
 ///
-/// Uses `Accept: application/vnd.github.raw+json` to receive the raw file content
-/// directly without base64 encoding.
+/// Uses `Accept: application/vnd.github.html+json`: the raw file is markdown
+/// with inline HTML blocks (`<picture>`, `<p align>`, `<details>`) and
+/// reference links, which the HTML converter would flatten; the rendered
+/// document is plain HTML it converts well.
 async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Result<String> {
     let api_url = format!("https://api.github.com/repos/{owner}/{repo}/readme");
     tracing::debug!("Fetching README from GitHub: {}", api_url);
@@ -145,15 +151,40 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
         .inner()
         .get(&api_url)
         .header("User-Agent", "nab/0.5.0")
-        .header("Accept", "application/vnd.github.raw+json")
+        .header("Accept", "application/vnd.github.html+json")
         .send()
         .await
-        .context("Failed to fetch README from GitHub API")?
+        .context("Failed to fetch README from GitHub API")?;
+    let status = response.status().as_u16();
+    let body = response
         .text()
         .await
         .context("Failed to read README response body")?;
 
-    Ok(response)
+    readme_from_response(status, &body)
+}
+
+/// Heading permalink anchors and their icons; they are not README text.
+static README_CHROME: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("a.anchor, svg").expect("static readme chrome selector"));
+
+/// Turn the API response (`status`, `body`) into README markdown; a non-2xx
+/// status is an error, so the caller falls back to the generic path.
+fn readme_from_response(status: u16, body: &str) -> Result<String> {
+    if !(200..300).contains(&status) {
+        bail!("GitHub README API answered HTTP {status}");
+    }
+    // The README is repository-controlled text, so it gets the same
+    // ingestion sanitizing as every other HTML path.
+    let (clean, _report) = crate::security::sanitize(body);
+    let mut tree = Html::parse_fragment(&clean);
+    let doomed: Vec<_> = tree.select(&README_CHROME).map(|el| el.id()).collect();
+    for id in doomed {
+        if let Some(mut node) = tree.tree.get_mut(id) {
+            node.detach();
+        }
+    }
+    Ok(html2md_parse(&tree.html()))
 }
 
 #[cfg(test)]
@@ -277,5 +308,70 @@ mod tests {
             parse_repo_url("https://github.com/owner/my-repo/tree/main?tab=readme").unwrap();
         assert_eq!(owner, "owner");
         assert_eq!(repo, "my-repo");
+    }
+
+    // ---- readme_from_response() tests (MIK-11310) --------------------------------
+
+    /// Shape of `Accept: application/vnd.github.html+json` for a README with a
+    /// `<picture>` logo header, as popular repositories ship. Fictional project.
+    const PICTURE_README_HTML: &str = r##"<div class="markdown-body"><div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://example.com/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://example.com/logo-light.svg">
+    <img alt="Acme logo: a stylised anvil" src="https://example.com/logo-light.svg" width="50%" style="max-width: 100%;">
+  </picture>
+<p><a href="https://acme.example/">Website</a> | <a href="https://acme.example/start">Start</a></p>
+</div>
+<p>Acme is a build tool. It compiles, tests and packages projects.</p>
+<div class="markdown-heading"><h2 class="heading-element">Why Acme?</h2><a id="user-content-why-acme" class="anchor" aria-label="Permalink: Why Acme?" href="#why-acme"><svg class="octicon octicon-link" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="m7.775 3.275"></path></svg></a></div>
+<ul>
+<li><strong>Speed:</strong> Incremental builds.</li>
+<li><strong>Safety:</strong> Hermetic sandboxes.</li>
+</ul>
+<pre><code>    acme build --release
+</code></pre></div>"##;
+
+    const PLAIN_README_HTML: &str = r##"<div class="markdown-body"><div class="markdown-heading"><h1 class="heading-element">tiny</h1><a id="user-content-tiny" class="anchor" href="#tiny"><svg class="octicon" aria-hidden="true"><path d="m7 3"></path></svg></a></div>
+<p>A <em>tiny</em> tool. See <a href="https://example.com/docs">the docs</a>.</p>
+<ul>
+<li>one</li>
+<li>two</li>
+</ul></div>"##;
+
+    #[test]
+    fn picture_header_readme_becomes_text_and_image() {
+        let md = readme_from_response(200, PICTURE_README_HTML).unwrap();
+        for tag in ["<picture", "<source", "<div", "<p", "<img", "srcset="] {
+            assert!(!md.contains(tag), "raw tag {tag} left in:\n{md}");
+        }
+        assert!(
+            md.contains("![Acme logo: a stylised anvil]"),
+            "img alt lost:\n{md}"
+        );
+        assert!(md.contains("Why Acme?"), "{md}");
+        assert!(md.contains("Speed:"), "{md}");
+        assert!(
+            md.contains("    acme build --release"),
+            "code indentation lost:\n{md}"
+        );
+        assert!(!md.contains("Permalink"), "heading anchor leaked:\n{md}");
+    }
+
+    #[test]
+    fn plain_readme_keeps_its_text_and_links() {
+        let md = readme_from_response(200, PLAIN_README_HTML).unwrap();
+        assert!(md.contains("tiny"), "{md}");
+        assert!(md.contains("[the docs](https://example.com/docs)"), "{md}");
+        assert!(!md.contains('<'), "raw markup left in:\n{md}");
+    }
+
+    #[test]
+    fn non_success_status_is_an_error_not_a_readme() {
+        let not_found = r#"{"message":"Not Found"}"#;
+        let rate_limited = r#"{"message":"API rate limit exceeded"}"#;
+        let err = readme_from_response(404, not_found).unwrap_err();
+        assert!(err.to_string().contains("404"), "{err}");
+        let err = readme_from_response(403, rate_limited).unwrap_err();
+        assert!(err.to_string().contains("403"), "{err}");
     }
 }

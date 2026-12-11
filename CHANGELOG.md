@@ -57,6 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through URL-mode elicitation, and goes straight into the login. A client
   without URL-mode support, or a streamable-http session, gets an error that
   names 1Password and browser cookies instead.
+- `nab fetch` of a GitHub repository page returns the README as clean
+  markdown, not raw HTML blocks (`<picture>`, `<p align>`), and a failed
+  GitHub API call (404, rate limit) falls back to the generic page read
+  instead of being returned as the README (MIK-11310).
 - `nab fetch` of a Wikipedia article returns the full article text with its
   section headings, not just the lead paragraph (MIK-11311). If you ran
   `nab rules export`, delete or re-export `wikipedia.toml` in your sites
