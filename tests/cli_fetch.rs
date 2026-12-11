@@ -1059,8 +1059,16 @@ fn fetch_json(response: Vec<u8>) -> (serde_json::Value, String) {
 
 /// [`fetch_json`] with extra command-line arguments (before the URL).
 fn fetch_json_with(response: Vec<u8>, extra: &[&str]) -> (serde_json::Value, String) {
+    let output = run_json_fetch(&mut nab(), response, extra);
+    assert!(output.status.success(), "{output:?}");
+    let json = serde_json::from_slice(&output.stdout).expect("json output");
+    (json, String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// Run `cmd` as a proxied `--format json` fetch of `response`.
+fn run_json_fetch(cmd: &mut Command, response: Vec<u8>, extra: &[&str]) -> std::process::Output {
     let (proxy_url, proxy_result) = spawn_test_proxy(response, |_| {});
-    let output = nab()
+    let output = cmd
         .args([
             "fetch",
             "--cookies",
@@ -1077,9 +1085,84 @@ fn fetch_json_with(response: Vec<u8>, extra: &[&str]) -> (serde_json::Value, Str
         .output()
         .expect("run nab");
     wait_for_test_proxy(&proxy_result);
-    assert!(output.status.success(), "{output:?}");
-    let json = serde_json::from_slice(&output.stdout).expect("json output");
-    (json, String::from_utf8_lossy(&output.stderr).into_owned())
+    output
+}
+
+// The upgrade cases below place the version stamp inside the test's profile
+// directory. On Windows `dirs::home_dir` ignores `USERPROFILE`, so they cannot,
+// and they run on the other platforms only.
+
+/// A profile whose `.nab/version.stamp` holds `stamp`, or no stamp at all.
+#[cfg(not(windows))]
+fn profile_with_stamp(stamp: Option<&str>) -> (tempfile::TempDir, std::path::PathBuf) {
+    let profile = tempfile::tempdir().expect("profile dir");
+    let path = profile.path().join(".nab").join("version.stamp");
+    if let Some(stamp) = stamp {
+        fs::create_dir_all(path.parent().expect("stamp dir")).expect("create stamp dir");
+        fs::write(&path, format!("{stamp}\n")).expect("seed stamp");
+    }
+    (profile, path)
+}
+
+/// Run a proxied JSON fetch in `profile`; asserts exit 0 and JSON on stdout,
+/// and returns stderr.
+#[cfg(not(windows))]
+fn json_fetch_in(profile: &tempfile::TempDir) -> String {
+    let output = run_json_fetch(
+        &mut common::nab_in(profile),
+        text_response(b"hello", false),
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "exit {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        output.status
+    );
+    if let Err(e) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        panic!("stdout is not JSON ({e})\nstdout: {stdout}\nstderr: {stderr}");
+    }
+    stderr
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_automatic_upgrade_notice_goes_to_stderr_not_into_json() {
+    let (profile, stamp) = profile_with_stamp(Some("0.0.1"));
+
+    let stderr = json_fetch_in(&profile);
+
+    assert!(stderr.contains("nab upgraded v0.0.1"), "stderr: {stderr}");
+    let written = fs::read_to_string(&stamp).expect("stamp kept");
+    assert_eq!(written.trim(), env!("CARGO_PKG_VERSION"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn the_first_run_welcome_goes_to_stderr_not_into_json() {
+    let (profile, stamp) = profile_with_stamp(None);
+
+    let stderr = json_fetch_in(&profile);
+
+    assert!(stderr.contains("Welcome to nab"), "stderr: {stderr}");
+    let written = fs::read_to_string(&stamp).expect("stamp created");
+    assert_eq!(written.trim(), env!("CARGO_PKG_VERSION"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_explicit_upgrade_dry_run_reports_on_stdout_and_keeps_the_stamp() {
+    let (profile, stamp) = profile_with_stamp(Some("0.0.1"));
+
+    common::nab_in(&profile)
+        .args(["upgrade", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nab upgraded v0.0.1"));
+
+    let kept = fs::read_to_string(&stamp).expect("stamp kept");
+    assert_eq!(kept.trim(), "0.0.1");
 }
 
 #[test]
