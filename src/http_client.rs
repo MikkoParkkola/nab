@@ -834,50 +834,75 @@ impl SafeFetchResponse {
             .trim()
             .to_ascii_lowercase()
             .starts_with("multipart/byteranges");
-        let header = self
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-range"))
-            .map(|(_, value)| value.as_str());
-        let (Some(header), false) = (header, is_multipart) else {
+        let Some(header) = self
+            .single_header("content-range")
+            .filter(|_| !is_multipart)
+        else {
             return Some(unverifiable());
         };
         let Some((first, last, total)) = parse_bytes_content_range(header) else {
             return Some(unverifiable());
         };
         let retained = u64::try_from(self.body.len()).unwrap_or(u64::MAX);
-        if total.is_some_and(|t| first == 0 && last.checked_add(1) == Some(t) && retained == t) {
+        // Content-Range counts encoded (wire) bytes while `body` is decoded.
+        // reqwest's decoder removes Content-Length whenever it decodes, so a
+        // single Content-Length equal to the retained length proves the
+        // retained bytes are the wire bytes; without it coverage is unproven.
+        let wire_len = self.single_header("content-length").and_then(parse_digits);
+        if wire_len == Some(retained)
+            && total.is_some_and(|t| first == 0 && last.checked_add(1) == Some(t) && retained == t)
+        {
             return None;
         }
-        // Say what was kept: the stated end, clamped to the retained body.
-        let end = if retained == 0 {
-            first
-        } else {
-            last.min(first.saturating_add(retained - 1))
-        };
         let of = total.map_or_else(|| "an unknown total".to_string(), |t| format!("{t}"));
+        if retained == 0 {
+            return Some(format!(
+                "no bytes of the stated range {first}-{last} of {of} (a 206)"
+            ));
+        }
+        // Say what was kept: the stated end, clamped to the retained body.
+        let end = last.min(first.saturating_add(retained - 1));
         Some(format!("bytes {first}-{end} of {of} (a 206)"))
+    }
+
+    /// The value of header `name` when it appears exactly once.
+    fn single_header(&self, name: &str) -> Option<&str> {
+        let mut values = self
+            .headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str());
+        match (values.next(), values.next()) {
+            (Some(value), None) => Some(value),
+            _ => None,
+        }
     }
 }
 
 /// `bytes FIRST-LAST/TOTAL` (TOTAL may be `*`), the only `Content-Range` form
-/// that can prove coverage. Anything else, including `last < first`, is `None`.
+/// that can prove coverage: digits only, no inner spaces, `first <= last`,
+/// and `last < total` when the total is known. Anything else is `None`.
 fn parse_bytes_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     let value = value.trim();
     let rest = value
-        .get(..5)
-        .filter(|unit| unit.eq_ignore_ascii_case("bytes"))
-        .map(|_| &value[5..])?;
-    let rest = rest.strip_prefix(' ')?.trim_start();
+        .get(..6)
+        .filter(|unit| unit.eq_ignore_ascii_case("bytes "))
+        .map(|_| &value[6..])?;
     let (span, total) = rest.split_once('/')?;
     let (first, last) = span.split_once('-')?;
-    let first: u64 = first.trim().parse().ok()?;
-    let last: u64 = last.trim().parse().ok()?;
-    let total = match total.trim() {
+    let (first, last) = (parse_digits(first)?, parse_digits(last)?);
+    let total = match total {
         "*" => None,
-        digits => Some(digits.parse::<u64>().ok()?),
+        digits => Some(parse_digits(digits)?),
     };
-    (first <= last).then_some((first, last, total))
+    (first <= last && total.is_none_or(|t| last < t)).then_some((first, last, total))
+}
+
+/// A non-empty run of ASCII digits as a number; signs and spaces are refused.
+fn parse_digits(s: &str) -> Option<u64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
 }
 
 /// Reads a response body up to `max_size` bytes.

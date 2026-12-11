@@ -145,8 +145,6 @@ fn convert_pdf(
     if text_cut {
         notes.push(cut_note());
     }
-    // The built-in page count is not trusted once it has produced an
-    // implausible result, whatever a second reader later says.
     let page_count_suspect = implausible_parse(chars, found_pages, bytes.len());
     if page_count_suspect {
         notes.push(format!(
@@ -170,14 +168,15 @@ fn convert_pdf(
                     None
                 } else {
                     form_feed_pages(&full)
-                };
+                }
+                .filter(|&(total, _)| total == found_pages);
                 let (full, over) = cap_chars(full);
                 let full_cut = over || discarded;
                 let full_chars = full.trim().chars().count();
                 if full_chars > chars {
                     text = Some(full);
                     chars = full_chars;
-                    counted_pages = counted.filter(|&(total, _)| total == found_pages);
+                    counted_pages = counted;
                     // The full reader saw the whole file, so what limited the
                     // built-in scan no longer applies; its own cut still does.
                     notes.clear();
@@ -195,6 +194,10 @@ fn convert_pdf(
                         notes.push("text recovered with the system pdftotext".to_string());
                     }
                 } else {
+                    // The agreeing page total still holds, but pdftotext's
+                    // pages-with-text count describes text not shown, so it
+                    // is dropped (with_text = total adds no page line).
+                    counted_pages = counted.map(|(total, _)| (total, total));
                     notes.push("pdftotext found no more text than the built-in reader".to_string());
                 }
             }
