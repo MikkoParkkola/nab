@@ -2303,7 +2303,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn heading_detection_is_strict_atx_or_setext() {
         let body = "Body paragraph that is long enough to count as prose text here.";
         for not_heading in ["#hashtag", "#1 pick of the week", "####### seven", "#"] {
