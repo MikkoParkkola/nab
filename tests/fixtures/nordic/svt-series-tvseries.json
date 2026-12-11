@@ -1,0 +1,9 @@
+{"data":{"listablesBySlug":[{"__typename":"TvSeries","slug":"bonusfamiljen","name":"Bonusfamiljen","seasons":[
+{"id":"e7Ppm5y-2","name":"Säsong 2","number":2,"episodes":[
+{"id":"2-1","svtId":"Ep2x1","videoSvtId":"V2x1","name":"Avsnitt 1","slug":"avsnitt-1","duration":2700,"validFrom":"2026-11-01T06:00:00+01:00","validTo":null,"urls":{"svtplay":"/video/Ep2x1/bonusfamiljen/avsnitt-1"},"number":1,"positionInSeason":"Säsong 2 — Avsnitt 1"}
+]},
+{"id":"e7Ppm5y-1","name":"Säsong 1","number":1,"episodes":[
+{"id":"1-1","svtId":"Kk92M7e","videoSvtId":"VKk92M7e","name":"Avsnitt 1","slug":"avsnitt-1","duration":2624,"validFrom":"2025-01-01T06:00:00+01:00","validTo":null,"urls":{"svtplay":"/video/Kk92M7e/bonusfamiljen/avsnitt-1"},"number":1,"positionInSeason":"Säsong 1 — Avsnitt 1"},
+{"id":"1-2","svtId":"Kk92M8f","videoSvtId":"VKk92M8f","name":"Avsnitt 2","slug":"avsnitt-2","duration":2610,"validFrom":"2025-01-08T06:00:00+01:00","validTo":null,"urls":{"svtplay":"/video/Kk92M8f/bonusfamiljen/avsnitt-2"},"number":2,"positionInSeason":"Säsong 1 — Avsnitt 2"}
+]}
+]}]}}

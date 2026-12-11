@@ -275,6 +275,11 @@ fn parse_iso8601_duration(duration: &str) -> Option<u64> {
     if seconds > 0 { Some(seconds) } else { None }
 }
 
+/// Series metadata and episodes from a `psapi` series response.
+fn series_from_json(_series_id: &str, _json: &str) -> Result<SeriesInfo> {
+    Err(anyhow!("not implemented"))
+}
+
 // Serde structures for NRK API responses
 
 #[derive(Debug, Deserialize)]
@@ -423,6 +428,23 @@ mod tests {
     fn test_parse_iso8601_duration_empty() {
         assert_eq!(parse_iso8601_duration("PT"), None);
         assert_eq!(parse_iso8601_duration("PT0S"), None);
+    }
+
+    #[test]
+    fn news_series_lists_its_instalments() {
+        let json = include_str!("../../../tests/fixtures/nordic/nrk-series-news.json");
+        let series = series_from_json("dagsrevyen", json).unwrap();
+        assert_eq!(series.title, "Dagsrevyen");
+        assert_eq!(series.episodes.len(), 5);
+        let first = &series.episodes[0];
+        // The playable id is the `prfId`, not the catalogue hash.
+        assert_eq!(first.id, "NNFA19121226");
+        assert_eq!(first.title, "12. desember");
+        assert_eq!(first.duration_seconds, Some(2640));
+        assert_eq!(
+            first.publish_date.as_deref(),
+            Some("2026-12-12T18:59:50+01:00")
+        );
     }
 
     #[test]

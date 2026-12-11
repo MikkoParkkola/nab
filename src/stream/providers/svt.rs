@@ -307,9 +307,60 @@ struct SvtSeason {
     season_number: Option<i32>,
 }
 
+/// Episodes of the first show or series in a `listablesBySlug` response that
+/// are watchable at `now`, newest first.
+fn series_from_json(
+    _slug: &str,
+    _json: &str,
+    _now: time::OffsetDateTime,
+) -> Result<SeriesInfo> {
+    Err(anyhow!("not implemented"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn now() -> time::OffsetDateTime {
+        time::OffsetDateTime::parse(
+            "2026-12-11T12:00:00+01:00",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn show_lists_only_watchable_episodes_newest_first() {
+        let json = include_str!("../../../tests/fixtures/nordic/svt-series-tvshow.json");
+        let series = series_from_json("rapport", json, now()).unwrap();
+        assert_eq!(series.title, "Rapport");
+        let titles: Vec<&str> = series.episodes.iter().map(|e| e.title.as_str()).collect();
+        // The 4 Dec episode expired on 10 Dec; the 15 Jan one is not out yet.
+        assert_eq!(titles, ["Fre 11 dec 06:30", "Tors 10 dec 19:30"]);
+        assert_eq!(series.episodes[0].id, "vId9999");
+        assert_eq!(series.episodes[0].duration_seconds, Some(180));
+        assert_eq!(
+            series.episodes[0].publish_date.as_deref(),
+            Some("2026-12-11T06:30:00+01:00")
+        );
+    }
+
+    #[test]
+    fn series_lists_episodes_with_season_and_number() {
+        let json = include_str!("../../../tests/fixtures/nordic/svt-series-tvseries.json");
+        let series = series_from_json("bonusfamiljen", json, now()).unwrap();
+        assert_eq!(series.title, "Bonusfamiljen");
+        assert_eq!(series.episodes.len(), 3);
+        let newest = &series.episodes[0];
+        assert_eq!((newest.season_number, newest.episode_number), (Some(2), Some(1)));
+    }
+
+    #[test]
+    fn unknown_slug_is_an_error() {
+        let err = series_from_json("nope", r#"{"data":{"listablesBySlug":[]}}"#, now())
+            .unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+    }
 
     #[test]
     fn test_extract_video_id() {

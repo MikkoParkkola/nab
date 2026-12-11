@@ -121,6 +121,17 @@ impl YleProvider {
         Self::availability_from_json(&self.fetch_preview_text(&id).await?)
     }
 
+    /// The episode-list API URL that a series page's `__NEXT_DATA__` points at
+    /// (the list that carries a `path.season` parameter).
+    pub(crate) fn episode_list_uri(_next_data: &serde_json::Value) -> Option<String> {
+        None
+    }
+
+    /// Episodes from an Areena list API response (`data[]` cards).
+    pub(crate) fn episodes_from_list_json(_json: &str) -> Result<Vec<EpisodeInfo>> {
+        Err(anyhow!("not implemented"))
+    }
+
     fn parse_episodes_from_next_data(data: &serde_json::Value) -> Vec<EpisodeInfo> {
         let mut episodes = Vec::new();
 
@@ -494,6 +505,29 @@ mod tests {
             YleProvider::extract_program_id("areena.yle.fi/1-50552121?a=b#c/d"),
             "1-50552121"
         );
+    }
+
+    #[test]
+    fn series_page_points_at_its_season_episode_list() {
+        let next: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/nordic/yle-next-data.json"))
+                .unwrap();
+        let uri = YleProvider::episode_list_uri(&next).expect("episode list uri");
+        assert!(uri.starts_with("https://areena.api.yle.fi/v1/ui/content/list?"));
+        assert!(uri.contains("path.season=1-2642057"), "{uri}");
+        // Not the recommendations list on the same page.
+        assert!(!uri.contains("recommendations"));
+    }
+
+    #[test]
+    fn episode_list_response_gives_real_titles_and_ids() {
+        let json = include_str!("../../../tests/fixtures/nordic/yle-episodes.json");
+        let episodes = YleProvider::episodes_from_list_json(json).unwrap();
+        assert_eq!(episodes.len(), 19);
+        assert_eq!(episodes[0].id, "1-2642056");
+        assert_eq!(episodes[0].title, "1. Isän isäntä");
+        assert_eq!(episodes[0].duration_seconds, Some(1757));
+        assert!(episodes.iter().all(|e| !e.title.is_empty() && e.title != "Episode"));
     }
 
     #[test]
