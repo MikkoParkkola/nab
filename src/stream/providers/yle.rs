@@ -127,30 +127,40 @@ impl YleProvider {
         Self::availability_from_json(&self.fetch_preview_text(&id).await?)
     }
 
-    /// The episode-list API URL that a series page's `__NEXT_DATA__` points at
-    /// (the list that carries a `path.season` parameter).
-    pub(crate) fn episode_list_uri(next_data: &serde_json::Value) -> Option<String> {
+    /// The list in a series page's `__NEXT_DATA__` that carries the episodes:
+    /// its source is an Areena list URL with a `path.season` parameter.
+    fn episode_list(next_data: &serde_json::Value) -> Option<&serde_json::Value> {
         next_data
             .pointer("/props/pageProps/view/tabs")?
             .as_array()?
             .iter()
             .filter_map(|tab| tab.get("content")?.as_array())
             .flatten()
-            .filter_map(|item| item.pointer("/source/uri")?.as_str())
-            .find(|uri| uri.starts_with(YLE_LIST_BASE) && uri.contains("path.season="))
-            .map(str::to_string)
+            .find(|item| {
+                item.pointer("/source/uri")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|uri| {
+                        uri.starts_with(YLE_LIST_BASE) && uri.contains("path.season=")
+                    })
+            })
     }
 
-    /// Season ids offered by a series page's season dropdown, in page order.
+    /// The episode-list API URL that a series page's `__NEXT_DATA__` points at.
+    pub(crate) fn episode_list_uri(next_data: &serde_json::Value) -> Option<String> {
+        Some(
+            Self::episode_list(next_data)?
+                .pointer("/source/uri")?
+                .as_str()?
+                .to_string(),
+        )
+    }
+
+    /// Season ids offered by the episode list's season dropdown, in page
+    /// order, each once.
     pub(crate) fn season_ids(next_data: &serde_json::Value) -> Vec<String> {
-        next_data
-            .pointer("/props/pageProps/view/tabs")
-            .and_then(serde_json::Value::as_array)
+        let mut ids: Vec<String> = Self::episode_list(next_data)
+            .and_then(|list| list.get("filters")?.as_array())
             .into_iter()
-            .flatten()
-            .filter_map(|tab| tab.get("content")?.as_array())
-            .flatten()
-            .filter_map(|list| list.get("filters")?.as_array())
             .flatten()
             .filter_map(|filter| filter.get("options")?.as_array())
             .flatten()
@@ -162,16 +172,22 @@ impl YleProvider {
                         .to_string(),
                 )
             })
-            .collect()
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        ids
     }
 
-    /// `uri` with its `path.season` parameter set to `season`.
+    /// `uri` with its `path.season` parameter set to `season` (added when
+    /// the URL has none).
     pub(crate) fn list_uri_for_season(uri: &str, season: &str) -> Option<String> {
         let url = url::Url::parse(uri).ok()?;
-        let pairs: Vec<(String, String)> = url
+        let mut replaced = false;
+        let mut pairs: Vec<(String, String)> = url
             .query_pairs()
             .map(|(key, value)| {
                 let value = if key == "path.season" {
+                    replaced = true;
                     season.to_string()
                 } else {
                     value.into_owned()
@@ -179,6 +195,9 @@ impl YleProvider {
                 (key.into_owned(), value)
             })
             .collect();
+        if !replaced {
+            pairs.push(("path.season".to_string(), season.to_string()));
+        }
         let mut swapped = url.clone();
         swapped.query_pairs_mut().clear().extend_pairs(pairs);
         Some(swapped.into())
@@ -377,19 +396,17 @@ impl StreamProvider for YleProvider {
             episodes = self.fetch_list(&uri, &id).await?;
         } else {
             for (index, season) in seasons.iter().take(MAX_SEASONS).enumerate() {
-                let Some(season_uri) = Self::list_uri_for_season(&uri, season) else {
-                    continue;
-                };
+                let season_uri = Self::list_uri_for_season(&uri, season)
+                    .ok_or_else(|| anyhow!("Yle season list URL for {id} could not be built"))?;
                 let number = u32::try_from(index + 1).ok();
                 for mut episode in self.fetch_list(&season_uri, &id).await? {
                     episode.season_number = number;
                     episodes.push(episode);
                 }
             }
+            // Newest first: the seasons and their episodes come oldest first.
+            episodes.reverse();
         }
-        // Newest first: the seasons and their episodes come oldest first.
-        episodes.reverse();
-
         Ok(SeriesInfo {
             id,
             title,
@@ -401,6 +418,12 @@ impl StreamProvider for YleProvider {
 impl YleProvider {
     /// One page of an Areena list API response, with the static app id and key.
     async fn fetch_list(&self, uri: &str, id: &str) -> Result<Vec<EpisodeInfo>> {
+        // The app id and key go only to the Areena list API.
+        if !uri.starts_with(YLE_LIST_BASE) {
+            return Err(anyhow!(
+                "Yle episode list URL for {id} is not an Areena list URL"
+            ));
+        }
         let url = format!("{uri}&app_id={YLE_APP_ID}&app_key={YLE_APP_KEY}");
         // The URL carries the page's short-lived token, so request errors drop it.
         let resp = self
@@ -590,6 +613,14 @@ mod tests {
         assert!(!swapped.contains("1-3995049"), "{swapped}");
         assert!(swapped.contains("token=T"), "{swapped}");
         assert!(swapped.contains("language=fi"), "{swapped}");
+    }
+
+    #[test]
+    fn list_uri_without_a_season_gets_one() {
+        let uri = "https://areena.api.yle.fi/v1/ui/content/list?token=T&language=fi";
+        let swapped = YleProvider::list_uri_for_season(uri, "1-4565061").unwrap();
+        assert!(swapped.contains("path.season=1-4565061"), "{swapped}");
+        assert!(swapped.contains("token=T"), "{swapped}");
     }
 
     #[test]

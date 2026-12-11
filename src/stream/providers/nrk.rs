@@ -225,12 +225,12 @@ impl StreamProvider for NrkProvider {
     async fn list_series(&self, series_id: &str) -> Result<SeriesInfo> {
         let id = Self::extract_series_id(series_id);
         let text = self.fetch_series_text(&id).await?;
-        let mut series = series_from_json(&id, &text)?;
+        let now = time::OffsetDateTime::now_utc();
+        let mut series = series_from_json(&id, &text, now)?;
         if series.episodes.is_empty() {
             // A season-shaped series: one request per season.
             // ponytail: capped at MAX_SEASONS requests, so a series with more
             // seasons lists only the first ones.
-            let now = time::OffsetDateTime::now_utc();
             for link in season_links(&text).into_iter().take(MAX_SEASONS) {
                 if !link.starts_with("/tv/catalog/") {
                     continue;
@@ -273,13 +273,17 @@ pub(super) fn parse_iso8601_duration(duration: &str) -> Option<u64> {
     if seconds > 0 { Some(seconds) } else { None }
 }
 
-/// Relative `psapi` links of a series' seasons, in the order listed.
+/// Relative `psapi` links of a series' seasons, in the order listed; seasons
+/// marked as having no available episodes are left out.
 fn season_links(series_json: &str) -> Vec<String> {
     serde_json::from_str::<serde_json::Value>(series_json)
         .ok()
         .and_then(|v| v.pointer("/_embedded/seasons")?.as_array().cloned())
         .into_iter()
         .flatten()
+        .filter(|season| {
+            season.get("hasAvailableEpisodes") != Some(&serde_json::Value::Bool(false))
+        })
         .filter_map(|season| Some(season.pointer("/_links/self/href")?.as_str()?.to_string()))
         .collect()
 }
@@ -343,7 +347,7 @@ fn episodes_from_season_json(json: &str, now: time::OffsetDateTime) -> Result<Ve
 ///
 /// The series type (`news`, `standard`, …) names the key that holds the
 /// series' own `titles`; the latest episodes are the `instalments`.
-fn series_from_json(series_id: &str, json: &str) -> Result<SeriesInfo> {
+fn series_from_json(series_id: &str, json: &str, now: time::OffsetDateTime) -> Result<SeriesInfo> {
     let value: serde_json::Value =
         serde_json::from_str(json).context("Failed to parse NRK series API response")?;
     let text = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(str::to_string);
@@ -356,7 +360,6 @@ fn series_from_json(series_id: &str, json: &str) -> Result<SeriesInfo> {
         .or_else(|| text(value.pointer("/titles/title")))
         .unwrap_or_else(|| series_id.to_string());
 
-    let now = time::OffsetDateTime::now_utc();
     let episodes = value
         .pointer("/_embedded/instalments/_embedded/instalments")
         .and_then(serde_json::Value::as_array)
@@ -492,10 +495,18 @@ mod tests {
         assert_eq!(parse_iso8601_duration("PT0S"), None);
     }
 
+    fn now() -> time::OffsetDateTime {
+        time::OffsetDateTime::parse(
+            "2026-12-11T12:00:00+01:00",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn news_series_lists_its_instalments() {
         let json = include_str!("../../../tests/fixtures/nordic/nrk-series-news.json");
-        let series = series_from_json("dagsrevyen", json).unwrap();
+        let series = series_from_json("dagsrevyen", json, now()).unwrap();
         assert_eq!(series.title, "Dagsrevyen");
         assert_eq!(series.episodes.len(), 5);
         let first = &series.episodes[0];
@@ -510,6 +521,24 @@ mod tests {
     }
 
     #[test]
+    fn news_instalments_whose_rights_ended_are_dropped() {
+        let json = r#"{"seriesType":"news","news":{"titles":{"title":"N"}},"_embedded":{"instalments":{"_embedded":{"instalments":[
+            {"prfId":"A","titles":{"title":"gone"},"usageRights":{"to":{"date":"2020-01-01T00:00:00+01:00"}}},
+            {"prfId":"B","titles":{"title":"here"},"usageRights":{"to":{"date":null}}}]}}}}"#;
+        let series = series_from_json("n", json, now()).unwrap();
+        let ids: Vec<&str> = series.episodes.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["B"]);
+    }
+
+    #[test]
+    fn seasons_without_available_episodes_are_not_fetched() {
+        let json = r#"{"_embedded":{"seasons":[
+            {"hasAvailableEpisodes":false,"_links":{"self":{"href":"/tv/catalog/series/x/seasons/1"}}},
+            {"hasAvailableEpisodes":true,"_links":{"self":{"href":"/tv/catalog/series/x/seasons/2"}}}]}}"#;
+        assert_eq!(season_links(json), ["/tv/catalog/series/x/seasons/2"]);
+    }
+
+    #[test]
     fn sequential_series_links_its_seasons() {
         let json = include_str!("../../../tests/fixtures/nordic/nrk-series-sequential.json");
         assert_eq!(
@@ -521,7 +550,7 @@ mod tests {
         );
         // The series' own title sits under its series type, and it has no
         // latest-episodes block.
-        let series = series_from_json("skam", json).unwrap();
+        let series = series_from_json("skam", json, now()).unwrap();
         assert_eq!(series.title, "SKAM");
         assert!(series.episodes.is_empty());
     }
@@ -529,12 +558,7 @@ mod tests {
     #[test]
     fn season_lists_watchable_episodes_with_season_number() {
         let json = include_str!("../../../tests/fixtures/nordic/nrk-season-1.json");
-        let now = time::OffsetDateTime::parse(
-            "2026-12-11T12:00:00+01:00",
-            &time::format_description::well_known::Rfc3339,
-        )
-        .unwrap();
-        let episodes = episodes_from_season_json(json, now).unwrap();
+        let episodes = episodes_from_season_json(json, now()).unwrap();
         // Episode 3 expired in 2020; episode 2 has no end date ("Alltid").
         let ids: Vec<&str> = episodes.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["MSUB19120116", "MSUB19120117"]);
