@@ -430,7 +430,10 @@ enum Admission {
 /// admitted record whose URL (without the fragment) is the commit's. One
 /// unadmitted commit fails the render, whatever commits after it, so a
 /// loader id that comes back after another document cannot hide it. The
-/// reason for the first offending commit; `None` when all were admitted.
+/// reason for the first offending commit, naming its URL and the state and
+/// URL of every record under its loader, so a live failure tells a missing
+/// pause from a pending, refused or mismatched one; `None` when all were
+/// admitted.
 fn unadmitted_commit(commits: &[(String, String)], documents: &[DocumentRecord]) -> Option<String> {
     let bare = |url: &str| url.split('#').next().unwrap_or_default().to_string();
     commits.iter().find_map(|(loader, url)| {
@@ -441,8 +444,18 @@ fn unadmitted_commit(commits: &[(String, String)], documents: &[DocumentRecord])
                     && bare(&doc.url) == bare(url)
             });
         (!admitted).then(|| {
+            let records: Vec<String> = documents
+                .iter()
+                .filter(|doc| doc.loader == *loader)
+                .map(|doc| format!("{:?} {}", doc.state, doc.url))
+                .collect();
+            let records = if records.is_empty() {
+                "none".to_string()
+            } else {
+                records.join(", ")
+            };
             format!(
-                "the render page showed a document that did not pass the document hook (loader {loader})"
+                "the render page showed a document that did not pass the document hook (loader {loader}, url {url}; records: {records})"
             )
         })
     })
@@ -2631,6 +2644,39 @@ pub(crate) mod tests {
         for (case, commits, documents, passes) in rows {
             let verdict = unadmitted_commit(&commits, &documents);
             assert_eq!(verdict.is_none(), passes, "{case}: {verdict:?}");
+        }
+    }
+
+    #[test]
+    fn unadmitted_commit_names_the_url_and_the_loader_records() {
+        let page = "https://a.test/p";
+        let commit = |loader: &str| vec![(loader.to_string(), page.to_string())];
+        let other = record("V", page, Admission::Admitted);
+        let rows = [
+            ("no record", commit("W"), vec![other], "records: none"),
+            (
+                "pending",
+                commit("W"),
+                vec![record("W", page, Admission::Pending)],
+                "records: Pending https://a.test/p",
+            ),
+            (
+                "refused hop and mismatched url",
+                commit("W"),
+                vec![
+                    record("W", "https://a.test/start", Admission::Refused),
+                    record("W", "https://a.test/other", Admission::Admitted),
+                ],
+                "records: Refused https://a.test/start, Admitted https://a.test/other",
+            ),
+        ];
+        for (case, commits, documents, detail) in rows {
+            let why = unadmitted_commit(&commits, &documents).unwrap_or_default();
+            assert!(
+                why.contains("did not pass the document hook")
+                    && why.contains(&format!("(loader W, url {page}; {detail})")),
+                "{case}: {why:?}"
+            );
         }
     }
 
