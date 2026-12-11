@@ -999,6 +999,9 @@ async fn run_cli() -> Result<()> {
         .with_max_level(log_level)
         .with_target(false)
         .with_writer(std::io::stderr)
+        // The builder defaults this on: tracing would then `eprintln!` its own
+        // write error, which panics when stderr is the thing that failed.
+        .log_internal_errors(false)
         .compact()
         .init();
 

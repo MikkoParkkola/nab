@@ -178,16 +178,17 @@ fn fetch_survives(safari_age_days: i64) {
     assert!(json.to_string().contains("hello"), "{json}");
 }
 
-/// Control: what a plain fetch writes to stderr when it can, so the tests
-/// below are known to exercise a real stderr writer.
+/// Control: a fetch writes a tracing event to stderr, so the fetch tests below
+/// reach a real stderr writer. (`FmtSubscriber::builder` logs its own write
+/// errors with `eprintln!` unless told not to, which is what used to panic here.)
 #[test]
-fn a_plain_fetch_writes_a_known_stderr() {
+fn a_plain_fetch_writes_a_tracing_event_to_stderr() {
     let profile = tempfile::tempdir().expect("profile dir");
     seed_versions(profile.path(), 0);
     let output = fetch_json(profile.path(), "hello", &[], Sink::Writable);
     assert!(output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(stderr, "", "stderr of a plain fetch");
+    assert!(stderr.contains("Response received"), "{stderr}");
 }
 
 /// AC1: the notice from the version table does not stop the request.

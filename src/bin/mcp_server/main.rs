@@ -1326,6 +1326,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
         .with_writer(std::io::stderr)
+        // The builder defaults this on: tracing would then `eprintln!` its own
+        // write error, which panics when stderr is the thing that failed.
+        .log_internal_errors(false)
         .init();
 
     let _ = get_client().await;
