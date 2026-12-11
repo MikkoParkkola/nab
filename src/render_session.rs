@@ -274,7 +274,10 @@ async fn drive_render(
         bail!("browser navigation failed: {error}");
     }
 
-    // Missing the load event is not an error: the DOM is read regardless.
+    // Missing the load event is not an error: the DOM is read regardless,
+    // since pages with a long poll or a stalled sub-resource never fire it.
+    // Safety does not rest on it: the SET rule and the settlement checks
+    // below still gate the DOM.
     let load_deadline = tokio::time::Instant::now() + options.page_load_timeout;
     client
         .wait_event("Page.loadEventFired", session, load_deadline)
