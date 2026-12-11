@@ -1,4 +1,14 @@
+//! Helpers shared by the CLI integration tests.
+
+// Each test crate that includes this module uses only a subset of it.
+#![allow(dead_code)]
+
 use std::ffi::OsStr;
+use std::ops::{Deref, DerefMut};
+use std::path::Path;
+
+use assert_cmd::Command;
+use tempfile::TempDir;
 
 pub fn net_tests_enabled() -> bool {
     net_tests_enabled_for(std::env::var_os("NAB_NET_TESTS").as_deref())
@@ -11,4 +21,60 @@ pub fn net_tests_enabled_for(value: Option<&OsStr>) -> bool {
             "1" | "true" | "yes"
         )
     })
+}
+
+/// A `nab` command that owns its private profile directory.
+///
+/// The directory lives as long as the command, so one test cannot see another
+/// test's state and neither sees the machine's real `~/.nab`. It derefs to
+/// [`Command`], so callers chain on it as before.
+pub struct Nab {
+    command: Command,
+    _profile: TempDir,
+}
+
+impl Deref for Nab {
+    type Target = Command;
+
+    fn deref(&self) -> &Command {
+        &self.command
+    }
+}
+
+impl DerefMut for Nab {
+    fn deref_mut(&mut self) -> &mut Command {
+        &mut self.command
+    }
+}
+
+/// A `nab` command with a fresh private profile.
+pub fn nab() -> Nab {
+    let profile = TempDir::new().expect("create profile directory");
+    Nab {
+        command: nab_with_profile(profile.path()),
+        _profile: profile,
+    }
+}
+
+/// A `nab` command that uses a profile directory the caller owns and may seed.
+pub fn nab_in(profile: &TempDir) -> Command {
+    nab_with_profile(profile.path())
+}
+
+fn nab_with_profile(profile: &Path) -> Command {
+    let mut command = Command::cargo_bin("nab").expect("binary 'nab' should be built");
+    // Inherited NAB_* values would change what the child does; a test that
+    // needs one sets it after this call.
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("NAB_") {
+            command.env_remove(&key);
+        }
+    }
+    command
+        .env("HOME", profile)
+        .env("USERPROFILE", profile)
+        .env("XDG_CONFIG_HOME", profile.join(".config"))
+        .env("XDG_DATA_HOME", profile.join(".local/share"))
+        .env("XDG_CACHE_HOME", profile.join(".cache"));
+    command
 }

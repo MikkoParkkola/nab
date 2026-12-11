@@ -5,13 +5,10 @@
 
 #![allow(deprecated)] // cargo_bin deprecation — replacement not yet stable
 
-use assert_cmd::Command;
-use predicates::prelude::*;
+mod common;
 
-/// Helper: get a Command for the `nab` binary.
-fn nab() -> Command {
-    Command::cargo_bin("nab").expect("binary 'nab' should be built")
-}
+use common::nab;
+use predicates::prelude::*;
 
 // ─── Default invocation ──────────────────────────────────────────────────────
 

@@ -19,12 +19,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{net_tests_enabled, net_tests_enabled_for};
-
-/// Helper: get a Command for the `nab` binary.
-fn nab() -> Command {
-    Command::cargo_bin("nab").expect("binary 'nab' should be built")
-}
+use common::{nab, net_tests_enabled, net_tests_enabled_for};
 
 /// Public IP literal used as the logical destination for local proxy tests.
 ///

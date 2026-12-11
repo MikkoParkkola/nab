@@ -10,14 +10,8 @@
 
 mod common;
 
-use assert_cmd::Command;
-use common::net_tests_enabled;
+use common::{nab, net_tests_enabled};
 use predicates::prelude::*;
-
-/// Helper: get a Command for the `nab` binary.
-fn nab() -> Command {
-    Command::cargo_bin("nab").expect("binary 'nab' should be built")
-}
 
 // ─── Argument validation ─────────────────────────────────────────────────────
 
