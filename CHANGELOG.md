@@ -41,6 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A command no longer dies when its diagnostics cannot be written. With
+  stderr as a broken pipe or a full disk, `nab fetch`, `nab fingerprint` and
+  the MCP server used to panic (exit 101) and lose their output; they now
+  finish normally. A `--diff` with `--format json` writes its diff to stderr
+  as requested output, so there a failed write still fails the command (exit
+  1) and leaves the stored baseline alone.
 - The welcome line on the first run after an install, and the upgrade notes
   on the first run after an upgrade, now go to stderr. Before, they landed on
   stdout ahead of the command's own output, which broke `--format json` and

@@ -19,6 +19,19 @@ pub(crate) fn write_stdout(content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Write requested output to stderr. Unlike `diag!`, a failed write is an error:
+/// the caller asked for this text, so losing it must not look like success.
+/// The error carries the cause as text, not as an `io::Error`: `run_cli` exits 0
+/// quietly for a broken pipe, which is right for a closed stdout (`| head`) but
+/// would report success for a diff nobody received.
+pub(crate) fn write_stderr(content: &str) -> Result<()> {
+    let mut stderr = io::stderr().lock();
+    stderr
+        .write_all(content.as_bytes())
+        .and_then(|()| stderr.flush())
+        .map_err(|error| anyhow::anyhow!("Failed to write to stderr: {error}"))
+}
+
 pub(crate) fn write_stdout_line(content: &str) -> Result<()> {
     let mut stdout = io::stdout().lock();
     stdout

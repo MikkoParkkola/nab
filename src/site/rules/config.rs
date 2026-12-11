@@ -305,17 +305,19 @@ pub struct RewriteConfig {
 
 /// HTTP client selection for `[request] client`.
 ///
-/// - `Default` (or omitted): use the shared [`AcceleratedClient`] which forces
-///   HTTP/2 via `http2_prior_knowledge`.  Works for most modern APIs.
-/// - `Standard`: build a fresh `reqwest::Client` that negotiates HTTP version
-///   via TLS ALPN.  Required for servers that return unexpected content (e.g.
-///   HTML instead of JSON) when forced to HTTP/2 without ALPN, such as Reddit.
+/// - `Default` (or omitted): use the shared [`AcceleratedClient`], which
+///   negotiates HTTP/2 or HTTP/1.1 via TLS ALPN and keeps nab's cookie jar,
+///   headers and redirect policy.
+/// - `Standard`: build a fresh `reqwest::Client` that also negotiates via ALPN
+///   but carries none of the shared client's state.  Use it for servers that
+///   return different content (e.g. HTML instead of JSON) under the shared
+///   client's headers, such as Reddit.
 ///
 /// [`AcceleratedClient`]: crate::http_client::AcceleratedClient
 #[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ClientKind {
-    /// Use the shared `AcceleratedClient` (HTTP/2 prior knowledge).  Default.
+    /// Use the shared `AcceleratedClient` (ALPN-negotiated).  Default.
     #[default]
     Default,
     /// Use a plain `reqwest::Client` with ALPN protocol negotiation.

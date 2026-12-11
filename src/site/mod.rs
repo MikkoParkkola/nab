@@ -40,6 +40,7 @@ pub mod google;
 pub mod hackernews;
 pub mod lesswrong;
 pub mod linkedin;
+mod nordic;
 pub mod rules;
 pub mod substack;
 pub mod wasm_manifest;
@@ -224,6 +225,7 @@ impl SiteRouter {
             Box::new(github::GitHubProvider),
             Box::new(google::GoogleWorkspaceProvider),
             Box::new(lesswrong::LessWrongProvider),
+            Box::new(nordic::NordicTvProvider),
             Box::new(linkedin::LinkedInProvider),
             Box::new(substack::SubstackProvider),
         ];

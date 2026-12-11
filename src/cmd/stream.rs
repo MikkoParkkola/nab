@@ -127,11 +127,11 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         }
     };
 
-    eprintln!("🎬 Provider: {}", provider.name());
+    diag!("🎬 Provider: {}", provider.name());
 
     // List episodes mode
     if cfg.list_episodes {
-        eprintln!("📋 Listing episodes for: {}", cfg.id);
+        diag!("📋 Listing episodes for: {}", cfg.id);
         let series = provider.list_series(&cfg.id).await?;
         let mut stdout = std::io::stdout().lock();
         write_series_listing(&mut stdout, &series)?;
@@ -139,7 +139,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     }
 
     // Get stream info
-    eprintln!("📡 Fetching stream info for: {}", cfg.id);
+    diag!("📡 Fetching stream info for: {}", cfg.id);
     let stream_info = provider.get_stream_info(&cfg.id).await?;
 
     // Info only mode
@@ -149,12 +149,12 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         return Ok(());
     }
 
-    eprintln!("📺 {}", stream_info.title);
+    diag!("📺 {}", stream_info.title);
     if stream_info.is_live {
-        eprintln!("   🔴 LIVE");
+        diag!("   🔴 LIVE");
     }
     if let Some(dur) = stream_info.duration_seconds {
-        eprintln!("   Duration: {}:{:02}", dur / 60, dur % 60);
+        diag!("   Duration: {}:{:02}", dur / 60, dur % 60);
     }
 
     // Build stream config
@@ -174,11 +174,11 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         headers.insert("X-Forwarded-For".to_string(), ip);
 
         if cfg.cookies.to_lowercase() == "none" {
-            eprintln!(
+            diag!(
                 "🌍 Using Finnish IP for geo access. Add --cookies to enable authenticated content."
             );
         } else {
-            eprintln!("🔐 Using browser session + Finnish IP for Yle");
+            diag!("🔐 Using browser session + Finnish IP for Yle");
         }
     }
 
@@ -186,7 +186,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     let browser_name = resolve_browser_name(&cfg.cookies);
 
     if let Some(browser) = browser_name {
-        eprintln!("🍪 Extracting cookies from {browser}...");
+        diag!("🍪 Extracting cookies from {browser}...");
         let cookie_source = resolve_cookie_source(&browser);
 
         match cookie_source.get_cookies("yle.fi") {
@@ -197,13 +197,13 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
                     .collect::<Vec<_>>()
                     .join("; ");
                 headers.insert("Cookie".to_string(), cookie_str);
-                eprintln!("   ✅ Found {} cookies for yle.fi", cookie_map.len());
+                diag!("   ✅ Found {} cookies for yle.fi", cookie_map.len());
             }
             Ok(_) => {
-                eprintln!("   ⚠️  No cookies found for yle.fi. Are you logged in?");
+                diag!("   ⚠️  No cookies found for yle.fi. Are you logged in?");
             }
             Err(e) => {
-                eprintln!("   ⚠️  Cookie extraction failed: {e}");
+                diag!("   ⚠️  Cookie extraction failed: {e}");
             }
         }
     }
@@ -220,16 +220,16 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
 
     // For Yle, get fresh manifest URL via yle-dl
     let manifest_url = if provider.name() == "yle" {
-        eprintln!("🔄 Getting fresh manifest URL via yle-dl...");
+        diag!("🔄 Getting fresh manifest URL via yle-dl...");
         let yle_provider = YleProvider::new()?;
         match yle_provider.get_fresh_manifest_url(&cfg.id).await {
             Ok(url) => {
-                eprintln!("   ✅ Got fresh URL");
+                diag!("   ✅ Got fresh URL");
                 url
             }
             Err(e) => {
-                eprintln!("   ⚠️  yle-dl failed: {e}");
-                eprintln!("   Using preview API URL (may fail)");
+                diag!("   ⚠️  yle-dl failed: {e}");
+                diag!("   Using preview API URL (may fail)");
                 stream_info.manifest_url.clone()
             }
         }
@@ -244,7 +244,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     let use_native = cfg.force_native && !is_dash && !is_encrypted;
 
     if use_ffmpeg && !use_native {
-        eprintln!("🔧 Backend: ffmpeg");
+        diag!("🔧 Backend: ffmpeg");
         let mut backend = FfmpegBackend::new()?;
 
         if let Some(opts) = &cfg.ffmpeg_opts {
@@ -259,11 +259,15 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
             // Precision loss acceptable: MB display does not need full u64 precision
             #[allow(clippy::cast_precision_loss)]
             let mb: f64 = p.bytes_downloaded as f64 / 1_000_000.0;
-            eprint!("\r   📥 {mb:.1} MB, {:.1}s elapsed    ", p.elapsed_seconds);
+            // Best-effort progress redraw: no newline, and a failed write is ignored.
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("\r   📥 {mb:.1} MB, {:.1}s elapsed    ", p.elapsed_seconds),
+            );
         };
 
         if let Some(player_cmd) = &cfg.player {
-            eprintln!("🎬 Piping to: {player_cmd}");
+            diag!("🎬 Piping to: {player_cmd}");
             let player_args = get_player_stdin_args(player_cmd);
             let mut child = tokio::process::Command::new(player_cmd.as_str())
                 .args(&player_args)
@@ -340,7 +344,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
                 .await?;
         }
     } else {
-        eprintln!("🔧 Backend: native");
+        diag!("🔧 Backend: native");
         let backend = NativeHlsBackend::new()?;
 
         if !backend.can_handle(manifest_url, is_encrypted) {
@@ -355,14 +359,18 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
             // Precision loss acceptable: MB display does not need full u64 precision
             #[allow(clippy::cast_precision_loss)]
             let mb: f64 = p.bytes_downloaded as f64 / 1_000_000.0;
-            eprint!(
-                "\r   📥 {mb:.1} MB, {}{} segments, {:.1}s    ",
-                p.segments_completed, total, p.elapsed_seconds
+            // Best-effort progress redraw: no newline, and a failed write is ignored.
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "\r   📥 {mb:.1} MB, {}{} segments, {:.1}s    ",
+                    p.segments_completed, total, p.elapsed_seconds
+                ),
             );
         };
 
         if let Some(player_cmd) = &cfg.player {
-            eprintln!("🎬 Piping to: {player_cmd}");
+            diag!("🎬 Piping to: {player_cmd}");
             let player_args = get_player_stdin_args(player_cmd);
             let mut child = tokio::process::Command::new(player_cmd.as_str())
                 .args(&player_args)
@@ -414,7 +422,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         }
     }
 
-    eprintln!("\n✅ Stream complete");
+    diag!("\n✅ Stream complete");
     Ok(())
 }
 

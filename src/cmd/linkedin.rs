@@ -136,7 +136,7 @@ pub async fn cmd_linkedin_export(cfg: LinkedinExportConfig) -> Result<()> {
         .to_string();
 
     if !cfg.poll_only {
-        eprintln!(
+        diag!(
             "📨 Requesting LinkedIn data archive ({})…",
             match cfg.kind {
                 ArchiveKindArg::Fast => "FAST, ~10 min",
@@ -151,11 +151,11 @@ pub async fn cmd_linkedin_export(cfg: LinkedinExportConfig) -> Result<()> {
             cfg.body_override.as_deref(),
         )
         .await?;
-        eprintln!("✅ Archive request submitted.");
+        diag!("✅ Archive request submitted.");
     }
 
     if !cfg.wait {
-        eprintln!(
+        diag!(
             "ℹ️  Skip --wait set. Re-run with `nab linkedin export --poll-only --wait` \
              once you receive the LinkedIn email confirmation, or set --wait now \
              to block in this process."
@@ -166,9 +166,9 @@ pub async fn cmd_linkedin_export(cfg: LinkedinExportConfig) -> Result<()> {
     let download_url = wait_for_ready(&cookies, &csrf, &form_url, &cfg).await?;
     let dest = resolve_output_path(cfg.output.as_deref())?;
 
-    eprintln!("⬇️  Downloading archive → {}", dest.display());
+    diag!("⬇️  Downloading archive → {}", dest.display());
     download_to_file(&download_url, &cookies, &dest).await?;
-    eprintln!("✅ Saved {}", dest.display());
+    diag!("✅ Saved {}", dest.display());
 
     Ok(())
 }
@@ -199,7 +199,7 @@ async fn wait_for_ready(
             ArchiveStatus::Ready { download_url } => return Ok(download_url),
             ArchiveStatus::Pending { message } => {
                 let delay = next_poll_delay(attempt, cfg.poll_base_secs, cfg.poll_max_secs);
-                eprintln!(
+                diag!(
                     "⏳ {} | next poll in {}s ({} elapsed)",
                     message.as_deref().unwrap_or("archive pending"),
                     delay.as_secs(),

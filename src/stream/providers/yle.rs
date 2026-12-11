@@ -12,11 +12,42 @@ const YLE_APP_ID: &str = "player_static_prod";
 const YLE_APP_KEY: &str = "8930d72170e48303cf5f3867780d549b";
 const YLE_API_BASE: &str = "https://player.api.yle.fi/v1/preview";
 
+/// What Yle's preview API says about playing a programme from here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum YleAvailability {
+    /// An on-demand, channel or event stream is playable.
+    Streamable,
+    /// Yle answered `not_allowed`: the programme is not playable from this
+    /// network (it is limited to Finland).
+    NotAllowed,
+    /// Yle answered `gone`: the programme has expired.
+    Gone,
+}
+
 pub struct YleProvider {
     client: Client,
 }
 
 impl YleProvider {
+    /// Classify a preview API body.
+    pub(crate) fn availability_from_json(json: &str) -> Result<YleAvailability> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).context("Failed to parse Yle preview API response")?;
+        let data = value
+            .get("data")
+            .ok_or_else(|| anyhow!("Yle preview API response has no data"))?;
+        let has = |key: &str| data.get(key).is_some_and(|v| !v.is_null());
+        if has("ongoing_ondemand") || has("ongoing_channel") || has("ongoing_event") {
+            Ok(YleAvailability::Streamable)
+        } else if has("not_allowed") {
+            Ok(YleAvailability::NotAllowed)
+        } else if has("gone") {
+            Ok(YleAvailability::Gone)
+        } else {
+            Err(anyhow!("Yle preview API answered with no known state"))
+        }
+    }
+
     pub fn new() -> Result<Self> {
         let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .user_agent("nab/1.0")
@@ -54,7 +85,7 @@ impl YleProvider {
         }
     }
 
-    async fn fetch_preview(&self, program_id: &str) -> Result<YlePreviewResponse> {
+    async fn fetch_preview_text(&self, program_id: &str) -> Result<String> {
         let url = Self::preview_url(program_id);
         let resp = self
             .client
@@ -73,9 +104,21 @@ impl YleProvider {
             ));
         }
 
-        resp.json()
+        resp.text()
             .await
+            .context("Failed to read Yle preview API response")
+    }
+
+    async fn fetch_preview(&self, program_id: &str) -> Result<YlePreviewResponse> {
+        serde_json::from_str(&self.fetch_preview_text(program_id).await?)
             .context("Failed to parse Yle preview API response")
+    }
+
+    /// Ask the preview API whether `url_or_id` can be played from here.
+    /// Metadata only: no manifest is read.
+    pub(crate) async fn availability(&self, url_or_id: &str) -> Result<YleAvailability> {
+        let id = Self::extract_program_id(url_or_id);
+        Self::availability_from_json(&self.fetch_preview_text(&id).await?)
     }
 
     fn parse_episodes_from_next_data(data: &serde_json::Value) -> Vec<EpisodeInfo> {

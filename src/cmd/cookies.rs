@@ -45,10 +45,10 @@ fn emit(content: &str, output: Option<&Path>, count: usize) -> Result<()> {
     if let Some(path) = output {
         std::fs::write(path, content)
             .with_context(|| format!("Failed to write export to {}", path.display()))?;
-        eprintln!("\n✅ Exported {count} cookies to {}", path.display());
+        diag!("\n✅ Exported {count} cookies to {}", path.display());
     } else {
         println!("{content}");
-        eprintln!("\n✅ Exported {count} cookies");
+        diag!("\n✅ Exported {count} cookies");
     }
     Ok(())
 }
@@ -61,14 +61,14 @@ fn cmd_cookies_export_playwright(domain: &str, browser: &str, output: Option<&Pa
     let browser_name = resolve_export_browser(browser)?;
     let source = resolve_cookie_source(&browser_name);
 
-    eprintln!("🍪 Exporting Playwright storage_state for '{domain}' from {browser_name}");
+    diag!("🍪 Exporting Playwright storage_state for '{domain}' from {browser_name}");
 
     let cookies = source.get_cookies_rich(domain)?;
     if cookies.is_empty() {
-        eprintln!("No cookies found for domain: {domain}");
+        diag!("No cookies found for domain: {domain}");
     }
     if let Some(msg) = bare_domain_thin_result_warning(domain, cookies.len()) {
-        eprintln!("{msg}");
+        diag!("{msg}");
     }
 
     let count = cookies.len();
@@ -85,12 +85,12 @@ fn cmd_cookies_export_netscape(domain: &str, browser: &str, output: Option<&Path
     let browser_name = resolve_export_browser(browser)?;
     let source = resolve_cookie_source(&browser_name);
 
-    eprintln!("🍪 Exporting cookies for '{domain}' from {browser_name}");
+    diag!("🍪 Exporting cookies for '{domain}' from {browser_name}");
 
     let cookies = source.get_cookies(domain)?;
 
     if cookies.is_empty() {
-        eprintln!("No cookies found for domain: {domain}");
+        diag!("No cookies found for domain: {domain}");
         return Ok(());
     }
 
@@ -98,7 +98,7 @@ fn cmd_cookies_export_netscape(domain: &str, browser: &str, output: Option<&Path
     // live under a sibling host_key (e.g. an internal subdomain) that the
     // implicit `www.` expansion did not catch.
     if let Some(msg) = bare_domain_thin_result_warning(domain, cookies.len()) {
-        eprintln!("{msg}");
+        diag!("{msg}");
     }
 
     let body = render_netscape(domain, &browser_name, &cookies);

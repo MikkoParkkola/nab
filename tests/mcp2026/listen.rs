@@ -1,7 +1,8 @@
 //! Loopback listener that answers both HTTP/1.1 and an h2c prior-knowledge preface.
 //!
-//! Watch's initial fetch is HTTP/1.1. `fetch_batch` and `benchmark` use
-//! `http2_prior_knowledge` and do not send HTTP/1.1. Both responses are HTTP 200
+//! Watch's initial fetch and the main client (`fetch_batch`, `benchmark`) speak
+//! HTTP/1.1 over plain TCP; the h2c prior-knowledge preface is still answered
+//! for clients that send it. Both responses are HTTP 200
 //! with no `ETag` and no `Last-Modified`. The body can change while the listener runs.
 
 use std::io::{Read, Write};
@@ -260,8 +261,9 @@ fn response_survives_unread_request_bytes() {
     assert!(text.ends_with("batch-body"), "reply was {text:?}");
 }
 
-/// Same as above for h2c, the path `fetch_batch` uses: PING frames queued after
-/// the request's `END_STREAM` stay unread when the server closes.
+/// Same as above for an h2c prior-knowledge client (the main client no longer
+/// sends this): PING frames queued after the request's `END_STREAM` stay unread
+/// when the server closes.
 #[test]
 fn h2_response_survives_unread_frames() {
     let listener = DualListener::bind_loopback("batch-body").expect("listener");

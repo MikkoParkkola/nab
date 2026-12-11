@@ -133,7 +133,6 @@ impl SecretPost {
 /// Does NOT set redirect policy - callers must set that themselves.
 #[derive(Clone, Copy)]
 enum TransportMode {
-    Http2PriorKnowledge,
     Http2Adaptive,
     Http1Only,
 }
@@ -208,7 +207,6 @@ fn accelerated_builder(
     transport: TransportMode,
 ) -> reqwest::ClientBuilder {
     let alpn = match transport {
-        TransportMode::Http2PriorKnowledge => crate::tls::Alpn::Http2,
         TransportMode::Http2Adaptive => crate::tls::Alpn::Http1And2,
         TransportMode::Http1Only => crate::tls::Alpn::Http1,
     };
@@ -227,7 +225,6 @@ fn accelerated_builder(
         .cookie_store(true);
 
     builder = match transport {
-        TransportMode::Http2PriorKnowledge => builder.http2_prior_knowledge(),
         TransportMode::Http2Adaptive => builder.http2_adaptive_window(true),
         TransportMode::Http1Only => builder.http1_only(),
     };
@@ -367,46 +364,19 @@ impl AcceleratedClient {
 
     /// Create client with specific browser profile
     pub fn with_profile(profile: BrowserProfile) -> Result<Self> {
-        let headers = profile.to_headers();
-
-        let jar = new_jar();
-        let main_spec = TransportSpec::new(headers.clone(), TransportMode::Http2PriorKnowledge);
-        let client = main_spec.build(
-            reqwest::redirect::Policy::limited(10),
-            Some(Arc::clone(&jar)),
-            None,
-        )?;
-
-        // The no-redirect client uses adaptive HTTP/2 for broader compatibility
-        // since it handles the manual redirect chain in fetch_safe.
-        let twin = TransportSpec::new(headers, TransportMode::Http2Adaptive);
-        let no_redirect_client = twin.build(reqwest::redirect::Policy::none(), None, None)?;
-
-        let secret_twin = main_spec.secret_twin(&jar);
-        Ok(Self::from_parts(
-            client,
-            no_redirect_client,
-            profile,
-            Some(twin),
-            Some(jar),
-            secret_twin,
-        ))
-    }
-
-    /// Create client that tries HTTP/2 with fallback to HTTP/1.1
-    pub fn new_adaptive() -> Result<Self> {
-        Self::with_spec(TransportMode::Http2Adaptive)
+        // Both clients offer h2 and http/1.1 via ALPN so HTTP/1.1-only servers
+        // (e.g. the Hacker News Firebase API) negotiate instead of failing TLS.
+        Self::with_spec(profile, TransportMode::Http2Adaptive)
     }
 
     /// Create a client that forces HTTP/1.1 for origin servers with HTTP/2 issues.
     pub fn new_http1_only() -> Result<Self> {
-        Self::with_spec(TransportMode::Http1Only)
+        Self::with_spec(random_profile(), TransportMode::Http1Only)
     }
 
     /// A client whose main client and redirect-checking twin share one
     /// transport.
-    fn with_spec(transport: TransportMode) -> Result<Self> {
-        let profile = random_profile();
+    fn with_spec(profile: BrowserProfile, transport: TransportMode) -> Result<Self> {
         let spec = TransportSpec::new(profile.to_headers(), transport);
 
         let jar = new_jar();
@@ -612,8 +582,9 @@ impl AcceleratedClient {
         self.profile.read().await.clone()
     }
 
-    /// A client that negotiates the HTTP version with the server (ALPN), for
-    /// sites that misbehave under HTTP/2 prior knowledge.
+    /// A fresh client that negotiates the HTTP version with the server (ALPN)
+    /// without the main client's cookie jar and redirect policy, for sites whose
+    /// responses differ under the main client's headers.
     ///
     /// A client built from the caller's own parts (`--proxy`, `--tor`,
     /// [`Self::from_client`]) is returned as is: it carries the caller's
@@ -1890,11 +1861,6 @@ mod tests {
     }
 
     #[test]
-    fn client_new_adaptive_succeeds() {
-        assert!(AcceleratedClient::new_adaptive().is_ok());
-    }
-
-    #[test]
     fn client_new_no_redirect_succeeds() {
         assert!(AcceleratedClient::new_no_redirect().is_ok());
     }
@@ -2402,15 +2368,6 @@ mod tests {
     }
 
     // ─── accelerated_builder ─────────────────────────────────────────────
-
-    #[test]
-    fn accelerated_builder_builds_with_h2_prior() {
-        let headers = reqwest::header::HeaderMap::new();
-        let client = accelerated_builder(&headers, TransportMode::Http2PriorKnowledge)
-            .redirect(reqwest::redirect::Policy::none())
-            .build();
-        assert!(client.is_ok());
-    }
 
     #[test]
     fn accelerated_builder_builds_with_h2_adaptive() {

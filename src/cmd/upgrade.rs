@@ -287,7 +287,7 @@ pub fn cmd_upgrade(cfg: &UpgradeConfig) -> Result<()> {
 
     match stamp.cmp(&current) {
         Ordering::Greater => {
-            eprintln!(
+            diag!(
                 "warning: stamp {stamp} is newer than binary {current}; \
                  skipping migrations (possible downgrade)"
             );

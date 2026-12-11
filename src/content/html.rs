@@ -1156,13 +1156,168 @@ fn clean_markdown_noise(md: &str) -> String {
 /// in markdown for a reader. JSON-LD stays in the HTML for structured
 /// extraction, which reads it before conversion.
 pub(crate) fn html2md_parse(html: &str) -> String {
-    let mut custom: std::collections::HashMap<String, Box<dyn html2md::TagHandlerFactory>> =
-        std::collections::HashMap::new();
+    html2md::parse_html_custom(html, &handlers())
+}
+
+type Handlers = std::collections::HashMap<String, Box<dyn html2md::TagHandlerFactory>>;
+
+/// The tag handlers every conversion uses, including the cells of data tables.
+fn handlers() -> Handlers {
+    let mut custom: Handlers = std::collections::HashMap::new();
     custom.insert("img".into(), Box::new(|| MarkdownImage));
     for tag in ["script", "style"] {
         custom.insert(tag.into(), Box::new(|| Dropped));
     }
-    html2md::parse_html_custom(html, &custom)
+    custom.insert("table".into(), Box::new(TableOut::default));
+    custom.insert("tr".into(), Box::new(|| RowEnd));
+    for tag in ["td", "th"] {
+        custom.insert(tag.into(), Box::new(|| CellEnd));
+    }
+    custom
+}
+
+/// Widest colspan honoured; a hostile `colspan="999999"` must not size the output.
+const MAX_COLSPAN: usize = 32;
+
+/// Tables in markdown (MIK-11317). html2md pads each cell to its column's
+/// widest cell and re-renders nested tables inside cells, so a layout table
+/// (Hacker News: 33 KB in, 3.6 MB out) explodes. Here a table holding
+/// nested tables or block elements is layout: it is flattened to text, one
+/// line per row. Any other table is data: unpadded `|a|b|` rows, linear in
+/// the input.
+#[derive(Default)]
+struct TableOut {
+    flatten: bool,
+}
+
+fn has_layout_content(node: &html2md::Handle) -> bool {
+    node.children.borrow().iter().any(|child| {
+        matches!(&child.data, html2md::NodeData::Element { name, .. }
+            if matches!(&*name.local, "table" | "div" | "p" | "ul" | "ol" | "li" | "blockquote"
+                | "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"))
+            || has_layout_content(child)
+    })
+}
+
+fn element_children<'a>(node: &'a html2md::Handle, names: &'a [&str]) -> Vec<html2md::Handle> {
+    node.children
+        .borrow()
+        .iter()
+        .filter(|c| {
+            matches!(&c.data, html2md::NodeData::Element { name, .. } if names.contains(&&*name.local))
+        })
+        .cloned()
+        .collect()
+}
+
+fn collect_rows(node: &html2md::Handle, rows: &mut Vec<html2md::Handle>) {
+    for child in node.children.borrow().iter() {
+        if matches!(&child.data, html2md::NodeData::Element { name, .. } if &*name.local == "tr") {
+            rows.push(child.clone());
+        } else {
+            collect_rows(child, rows);
+        }
+    }
+}
+
+/// One cell as a single markdown line: whitespace and `<br>` collapse to a
+/// space, `|` is escaped.
+fn cell_text(cell: &html2md::Handle, custom: &Handlers) -> String {
+    let mut printer = html2md::StructuredPrinter::default();
+    html2md::walk(cell, &mut printer, custom);
+    printer
+        .data
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('|', "\\|")
+}
+
+fn data_table(table: &html2md::Handle) -> String {
+    let mut trs = Vec::new();
+    collect_rows(table, &mut trs);
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let custom = handlers();
+    for tr in &trs {
+        let mut row = Vec::new();
+        for cell in element_children(tr, &["td", "th"]) {
+            let span = html2md::common::get_tag_attr(&cell, "colspan")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, MAX_COLSPAN);
+            row.push(cell_text(&cell, &custom));
+            row.extend(std::iter::repeat_n(String::new(), span - 1));
+        }
+        if !row.is_empty() {
+            rows.push(row);
+        }
+    }
+    // Only the header row is padded to the table width. Padding every row
+    // would cost rows x width, which one wide row plus many narrow rows turns
+    // quadratic; markdown renderers fill a short body row themselves.
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out = String::new();
+    for (i, row) in rows.iter().enumerate() {
+        out.push('|');
+        for col in 0..if i == 0 { width } else { row.len() } {
+            out.push_str(row.get(col).map_or("", String::as_str));
+            out.push('|');
+        }
+        out.push('\n');
+        if i == 0 {
+            out.push('|');
+            out.push_str(&"---|".repeat(width));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+impl html2md::TagHandler for TableOut {
+    fn handle(&mut self, tag: &html2md::Handle, printer: &mut html2md::StructuredPrinter) {
+        self.flatten = has_layout_content(tag);
+        printer.insert_newline();
+        if !self.flatten {
+            printer.insert_newline();
+            printer.append_str(&data_table(tag));
+        }
+    }
+
+    fn after_handle(&mut self, printer: &mut html2md::StructuredPrinter) {
+        if self.flatten {
+            printer.insert_newline();
+        }
+    }
+
+    fn skip_descendants(&self) -> bool {
+        !self.flatten
+    }
+}
+
+/// End of a flattened table row: one line per row.
+struct RowEnd;
+
+impl html2md::TagHandler for RowEnd {
+    fn handle(&mut self, _tag: &html2md::Handle, _printer: &mut html2md::StructuredPrinter) {}
+
+    fn after_handle(&mut self, printer: &mut html2md::StructuredPrinter) {
+        let kept = printer.data.trim_end_matches(' ').len();
+        printer.data.truncate(kept);
+        printer.insert_newline();
+    }
+}
+
+/// End of a flattened table cell: a space before the next cell.
+struct CellEnd;
+
+impl html2md::TagHandler for CellEnd {
+    fn handle(&mut self, _tag: &html2md::Handle, _printer: &mut html2md::StructuredPrinter) {}
+
+    fn after_handle(&mut self, printer: &mut html2md::StructuredPrinter) {
+        if !printer.data.is_empty() && !printer.data.ends_with(['\n', ' ']) {
+            printer.append_str(" ");
+        }
+    }
 }
 
 /// An image as markdown, always: `![alt](src "title")`, escaping the URL
@@ -1498,6 +1653,117 @@ fn normalize_heading(text: &str) -> String {
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// MIK-11317: table output must stay linear in the input size.
+#[cfg(test)]
+mod table_tests {
+    use super::html2md_parse;
+
+    /// Hacker News shape: a layout table whose one cell holds a story table.
+    fn hn_style(stories: usize) -> String {
+        use std::fmt::Write as _;
+        let mut rows = String::new();
+        for i in 0..stories {
+            write!(
+                rows,
+                "<tr class='athing'><td class='title'><span class='rank'>{i}.</span></td>\
+                 <td><a href='https://example.com/{i}'>Story title number {i}</a></td></tr>\
+                 <tr><td colspan='2'><span class='subline'>{i} points by someone</span></td></tr>"
+            )
+            .unwrap();
+        }
+        format!(
+            "<html><body><table id='hnmain'><tr><td><table>{rows}</table></td></tr>\
+             <tr><td><a href='/newest'>footer link</a></td></tr></table></body></html>"
+        )
+    }
+
+    #[test]
+    fn layout_table_output_is_bounded_by_input_size() {
+        let html = hn_style(30);
+        let md = html2md_parse(&html);
+        assert!(
+            md.len() <= 3 * html.len(),
+            "output {} bytes for {} bytes of input",
+            md.len(),
+            html.len()
+        );
+        assert!(md.contains("Story title number 29"), "{md}");
+        assert!(md.contains("footer link"), "{md}");
+    }
+
+    #[test]
+    fn data_table_cells_are_not_padded() {
+        let big = "x".repeat(5000);
+        let html = format!(
+            "<table><tr><th>Name</th><th>Note</th></tr>\
+             <tr><td>a</td><td>{big}</td></tr><tr><td>b</td><td>c</td></tr></table>"
+        );
+        let md = html2md_parse(&html);
+        let longest = md.lines().map(str::len).max().unwrap_or(0);
+        assert!(longest <= 5100, "longest line {longest}");
+        assert!(md.contains("|Name|Note|"), "{md}");
+        assert!(md.contains("|---|---|"), "{md}");
+    }
+
+    #[test]
+    fn data_table_with_headers_stays_a_markdown_table() {
+        let md = html2md_parse(
+            "<table><tr><th>Month</th><th>CVEs</th></tr>\
+             <tr><td>September</td><td>41</td></tr></table>",
+        );
+        assert!(md.contains("|Month|CVEs|"), "{md}");
+        assert!(md.contains("|September|41|"), "{md}");
+    }
+
+    #[test]
+    fn pipe_in_cell_is_escaped() {
+        let md = html2md_parse("<table><tr><th>cmd</th></tr><tr><td>a | b</td></tr></table>");
+        assert!(md.contains(r"|a \| b|"), "{md}");
+    }
+
+    #[test]
+    fn newline_and_br_in_cell_become_a_space() {
+        let md =
+            html2md_parse("<table><tr><th>h</th></tr><tr><td>one<br>two\nthree</td></tr></table>");
+        assert!(md.contains("|one two three|"), "{md}");
+    }
+
+    #[test]
+    fn colspan_and_ragged_rows_keep_header_and_separator_aligned() {
+        let md = html2md_parse(
+            "<table><tr><th colspan='2'>Wide</th><th>C</th></tr>\
+             <tr><td>a</td><td>b</td></tr><tr><td rowspan='2'>x</td><td>y</td><td>z</td></tr></table>",
+        );
+        let rows: Vec<&str> = md.lines().filter(|l| l.starts_with('|')).collect();
+        assert_eq!(rows.len(), 4, "{md}");
+        assert_eq!(rows[0].matches('|').count(), 4, "{md}");
+        assert_eq!(rows[1], "|---|---|---|", "{md}");
+        assert!(
+            rows[2..].iter().all(|r| r.matches('|').count() <= 4),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn img_and_script_in_a_data_cell_use_the_shared_handlers() {
+        let md = html2md_parse(
+            "<table><tr><th>h</th></tr>\
+             <tr><td><img src='/a.png' width='10' alt='pic'>x<script>var leak=1;</script></td></tr></table>",
+        );
+        assert!(md.contains("![pic](/a.png)"), "{md}");
+        assert!(!md.contains("<img") && !md.contains("leak"), "{md}");
+    }
+
+    #[test]
+    fn one_wide_row_among_many_narrow_rows_stays_linear() {
+        let wide = "<td>cell</td>".repeat(500);
+        let narrow = "<tr><td>n</td></tr>".repeat(500);
+        let html = format!("<table><tr>{wide}</tr>{narrow}</table>");
+        let md = html2md_parse(&html);
+        assert!(md.len() <= 3 * html.len(), "{} vs {}", md.len(), html.len());
+    }
 }
 
 #[cfg(test)]

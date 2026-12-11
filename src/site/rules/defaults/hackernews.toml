@@ -35,11 +35,17 @@ format = """
 
 [{url}]({url})
 
-### Top Comment
+### Top Comment · {comment_0_author}
 
-**{comment_author}** · {comment_points|number} points
+{comment_0_text|strip_html}
 
-{comment_text|strip_html}
+### Comment · {comment_1_author}
+
+{comment_1_text|strip_html}
+
+### Comment · {comment_2_author}
+
+{comment_2_text|strip_html}
 
 ---
 
