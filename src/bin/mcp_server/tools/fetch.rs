@@ -23,7 +23,7 @@ use crate::helpers::{
     fetch_with_session_response, resolve_cookie_header, write_body_info, write_response_summary,
 };
 use crate::structured::{FetchStructuredParams, build_fetch_structured_v2, truncate_markdown};
-use crate::tools::client::{get_client, persist_session, resolve_session_client};
+use crate::tools::client::{get_client, persist_session, resolve_session};
 
 #[derive(Debug, Clone, Default)]
 struct FetchDiagnosticMetadata {
@@ -233,8 +233,9 @@ impl FetchTool {
         // the SiteRouter (which requires AcceleratedClient) and go straight to
         // the HTTP fetch so the session jar receives all Set-Cookie responses.
         if let Some(ref session_name) = self.session {
-            let session_client =
-                resolve_session_client(session_name, Some(&cookie_header), &self.url).await?;
+            // Held until the session is saved, so it cannot be evicted first.
+            let session = resolve_session(session_name, Some(&cookie_header), &self.url).await?;
+            let session_client = session.client().clone();
             if let Some(ref sn) = self.session {
                 let _ = writeln!(output, "🔑 Session: {sn}");
             }

@@ -3176,6 +3176,7 @@ dependencies = [
  "hound",
  "html2md",
  "http",
+ "hyper-util",
  "jsonschema",
  "objc2",
  "objc2-core-graphics",

@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use rust_mcp_sdk::schema::schema_utils::CallToolError;
 use tokio::sync::OnceCell;
 
+use nab::session::SessionEntry;
 use nab::{AcceleratedClient, SessionStore};
 
 // ─── Global singletons ────────────────────────────────────────────────────────
@@ -36,19 +37,20 @@ pub(crate) async fn get_session_store() -> &'static SessionStore {
 // ─── Session helpers ──────────────────────────────────────────────────────────
 
 /// Look up (or create) the named session, seeding it with browser cookies when
-/// `seed_cookies` is non-empty.  Returns the session's dedicated `reqwest::Client`.
-pub(crate) async fn resolve_session_client(
+/// `seed_cookies` is non-empty.  Returns the session's entry; its client is
+/// `entry.client()`. Hold the entry until the session is saved: a held
+/// session is never evicted, so [`persist_session`] saves this very entry.
+pub(crate) async fn resolve_session(
     name: &str,
     seed_cookies: Option<&str>,
     seed_url: &str,
-) -> Result<reqwest::Client, CallToolError> {
+) -> Result<SessionEntry, CallToolError> {
     let store = get_session_store().await;
     let seed = seed_cookies.filter(|s| !s.is_empty());
-    let entry = store
+    store
         .get_or_create(name, seed, Some(seed_url))
         .await
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-    Ok(entry.client().clone())
+        .map_err(|e| CallToolError::from_message(e.to_string()))
 }
 
 pub(crate) async fn persist_session(name: &str) -> Result<(), CallToolError> {
@@ -59,15 +61,29 @@ pub(crate) async fn persist_session(name: &str) -> Result<(), CallToolError> {
         .map_err(|e| CallToolError::from_message(e.to_string()))
 }
 
+/// Save the named session after a login. The login itself already happened,
+/// so a failed save is reported as a warning in `output`, not as an error
+/// that would hide the login's result.
+pub(crate) async fn save_login_session(name: &str, output: &mut String) {
+    if let Err(error) = persist_session(name).await {
+        let _ = writeln!(
+            output,
+            "   Warning: the session '{name}' was not saved: {error}"
+        );
+    }
+}
+
 /// The client a login through the named session `name` uses: the session's
 /// own client and cookie store, so cookies the login sets land in the session,
 /// and the checked credential transport of [`AcceleratedClient::from_session`].
-/// Notes the session, and a discarded older-format session file, in `output`.
+/// Returns the session's entry too, to hold until the session is saved (see
+/// [`resolve_session`]). Notes the session, and a discarded older-format
+/// session file, in `output`.
 pub(crate) async fn session_login_client(
     name: &str,
     url: &str,
     output: &mut String,
-) -> Result<AcceleratedClient, CallToolError> {
+) -> Result<(AcceleratedClient, SessionEntry), CallToolError> {
     let store = get_session_store().await;
     let entry = store
         .get_or_create(name, None, Some(url))
@@ -80,7 +96,9 @@ pub(crate) async fn session_login_client(
              logging in again\n",
         );
     }
-    AcceleratedClient::from_session(&entry).map_err(|e| CallToolError::from_message(e.to_string()))
+    let client = AcceleratedClient::from_session(&entry)
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+    Ok((client, entry))
 }
 
 /// Build a temporary per-call client with its own cookie jar.

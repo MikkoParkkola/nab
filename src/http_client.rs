@@ -75,14 +75,29 @@ type HopApprover =
     Arc<dyn Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError> + Send + Sync>;
 
 /// What a named session adds to a credential POST: each destination is
-/// approved under the SSRF policy, and pinned to the approved address when no
-/// proxy would resolve the name itself.
+/// approved under the SSRF policy, and pinned to the approved address unless
+/// a proxy carries that request.
 #[derive(Clone)]
 pub(crate) struct HopGuard {
     approve: HopApprover,
-    /// A proxy resolves the destination itself, so an address cannot be
-    /// pinned; the approval still runs.
-    proxied: bool,
+    /// Which requests a proxy carries: reqwest's own matcher, so the decision
+    /// is made per URL exactly as the client routes it (`NO_PROXY` included).
+    /// A proxy resolves the destination itself, so such a request is not
+    /// pinned (owner ruling), but it is still approved, never refused; every
+    /// direct request is pinned.
+    routing: Arc<hyper_util::client::proxy::matcher::Matcher>,
+}
+
+impl HopGuard {
+    /// Whether a proxy carries a request to `url`. A URL the matcher cannot
+    /// read counts as direct, so it is pinned: a pin is the stricter answer,
+    /// and a resolve override for the destination host does not change how a
+    /// proxied request reaches its proxy.
+    fn proxy_carries(&self, url: &Url) -> bool {
+        url.as_str()
+            .parse::<http::Uri>()
+            .is_ok_and(|uri| self.routing.intercept(&uri).is_some())
+    }
 }
 
 /// The pieces the credential POST loop needs from a client.
@@ -100,7 +115,7 @@ impl SecretPost {
     }
 
     /// Approve `url` under the SSRF policy, if this client has one. The
-    /// address to pin the request to is returned unless a proxy is in use.
+    /// address to pin the request to is returned unless a proxy carries it.
     pub(crate) fn approve(
         &self,
         url: &Url,
@@ -109,7 +124,7 @@ impl SecretPost {
             return Ok(None);
         };
         let addr = (guard.approve)(url)?;
-        Ok((!guard.proxied).then_some(addr))
+        Ok((!guard.proxy_carries(url)).then_some(addr))
     }
 }
 
@@ -186,26 +201,6 @@ impl TransportSpec {
             guard: None,
         })
     }
-}
-
-/// Whether a proxy would carry a request, so the destination name is
-/// resolved by the proxy and an address cannot be pinned. A proxy in the
-/// transport, or any of the usual proxy variables set to a non-empty value,
-/// counts; `NO_PROXY` is not applied (a conservative answer: the pin is
-/// skipped, never the SSRF approval).
-fn proxy_applies(explicit: Option<&str>, env: impl Fn(&str) -> Option<String>) -> bool {
-    const NAMES: [&str; 6] = [
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "ALL_PROXY",
-        "https_proxy",
-        "http_proxy",
-        "all_proxy",
-    ];
-    explicit.is_some_and(|p| !p.is_empty())
-        || NAMES
-            .iter()
-            .any(|name| env(name).is_some_and(|v| !v.is_empty()))
 }
 
 fn accelerated_builder(
@@ -320,7 +315,8 @@ impl AcceleratedClient {
             },
             guard: Some(HopGuard {
                 approve,
-                proxied: proxy_applies(None, |name| std::env::var(name).ok()),
+                // The session's client reads the same environment when built.
+                routing: Arc::new(hyper_util::client::proxy::matcher::Matcher::from_system()),
             }),
         });
         Self::from_client_with_profile(entry.client().clone(), profile, Some(jar), twin)
@@ -1030,6 +1026,55 @@ mod tests {
 
     use crate::error::NabError;
     use crate::fingerprint::chrome_profile;
+
+    #[test]
+    fn r2_a_session_pins_every_request_no_proxy_carries() {
+        use hyper_util::client::proxy::matcher::Matcher;
+
+        let addr = SocketAddr::from(([203, 0, 113, 7], 443));
+        let session_post = |routing: Matcher| SecretPost {
+            build: Arc::new(|_: Option<(&str, SocketAddr)>| bail!("not built in this test")),
+            guard: Some(HopGuard {
+                approve: Arc::new(move |_: &Url| Ok(addr)),
+                routing: Arc::new(routing),
+            }),
+        };
+        let proxy = "http://proxy.example:3128";
+        let site = "https://site.example/login";
+        // (proxy settings, URL, pinned): a request a proxy carries is
+        // approved but not pinned; every direct one is pinned.
+        let cases = [
+            (Matcher::builder().build(), site, true),
+            (Matcher::builder().all(proxy).build(), site, false),
+            (
+                Matcher::builder().all(proxy).no("site.example").build(),
+                site,
+                true,
+            ),
+            (
+                Matcher::builder().all(proxy).no(".site.example").build(),
+                "https://www.site.example/login",
+                true,
+            ),
+            (
+                Matcher::builder().all(proxy).no("other.example").build(),
+                site,
+                false,
+            ),
+            (Matcher::builder().http(proxy).build(), site, true),
+            (
+                Matcher::builder().http(proxy).build(),
+                "http://site.example/login",
+                false,
+            ),
+        ];
+        for (routing, url, pinned) in cases {
+            let post = session_post(routing);
+            let url = Url::parse(url).unwrap();
+            let approved = post.approve(&url).unwrap();
+            assert_eq!(approved.is_some(), pinned, "{url}");
+        }
+    }
 
     #[derive(Debug)]
     struct TestResponse {

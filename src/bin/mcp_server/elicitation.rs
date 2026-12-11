@@ -24,7 +24,7 @@ use nab::content::ContentRouter;
 use nab::{AcceleratedClient, CookieSource};
 
 use crate::structured::truncate_markdown;
-use crate::tools::client::{persist_session, session_login_client};
+use crate::tools::client::{save_login_session, session_login_client};
 use crate::tools::get_client;
 
 // ─── Elicitation helpers ──────────────────────────────────────────────────────
@@ -156,30 +156,35 @@ pub(crate) async fn run_login_with_credentials(
     session: Option<&str>,
     mut output: String,
 ) -> Result<CallToolResult, CallToolError> {
-    let session_client;
+    // The session's entry is held until the session is saved, so it cannot
+    // be evicted while the login runs.
+    let held;
     let client = match session {
         Some(name) => {
-            session_client = session_login_client(name, url, &mut output).await?;
-            &session_client
+            held = session_login_client(name, url, &mut output).await?;
+            &held.0
         }
         None => get_client().await,
     };
-    let result = submit_credentials(client, url, username, password, output).await?;
+    submit_credentials(client, url, username, password, &mut output).await?;
     if let Some(name) = session {
-        persist_session(name).await?;
+        save_login_session(name, &mut output).await;
     }
-    Ok(result)
+    Ok(CallToolResult::text_content(vec![TextContent::from(
+        output,
+    )]))
 }
 
 /// Fetch the login page with `client`, fill its first form with the
-/// credentials and submit it through the checked credential transport.
+/// credentials and submit it through the checked credential transport; the
+/// outcome and the page it led to are added to `output`.
 async fn submit_credentials(
     client: &AcceleratedClient,
     url: &str,
     username: &str,
     password: &str,
-    mut output: String,
-) -> Result<CallToolResult, CallToolError> {
+    output: &mut String,
+) -> Result<(), CallToolError> {
     let page = client
         .fetch(url)
         .await
@@ -211,8 +216,10 @@ async fn submit_credentials(
         .or_insert_with(|| username.to_string());
     form.fields.insert("password".into(), password.to_string());
 
-    // Same protections as the 1Password login flow: only to this page's host,
-    // never downgraded to HTTP, never resent by a redirect.
+    // Same protections as the 1Password login flow: only to this page's host
+    // and never downgraded to HTTP; a 307/308 resends the form only to the
+    // same origin (or port 80 (http) to port 443 (https)), a 301/302/303 follows as a GET
+    // without it.
     let response = nab::login::submit_secret_form(client, url, &page_url, &form)
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
@@ -231,9 +238,7 @@ async fn submit_credentials(
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
 
     output.push_str(&truncate_markdown(&conversion.markdown, 4000));
-    Ok(CallToolResult::text_content(vec![TextContent::from(
-        output,
-    )]))
+    Ok(())
 }
 
 /// Extract a string value from the elicitation response content map.
@@ -516,21 +521,48 @@ mod tests {
 
     const LOGIN_PAGE: &str = r#"<form method="post" action="/session"><input name="username"><input type="password" name="password"></form>"#;
 
+    /// Reads one request: the head up to the blank line, then as many body
+    /// bytes as its `Content-Length` says, within `deadline`.
+    async fn read_request(stream: &mut tokio::net::TcpStream, deadline: Duration) -> String {
+        let mut request = Vec::new();
+        let read = async {
+            let mut buf = [0_u8; 4096];
+            loop {
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..end]);
+                    let length: usize = head
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+        };
+        let _ = tokio::time::timeout(deadline, read).await;
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
     /// Serves `/login` (a login form that sets `csrf=t1`) and any other path
-    /// as a plain page, until no connection comes for a second; returns the
-    /// head of each request.
+    /// as a plain page, until no connection comes for a second; returns each
+    /// request it read.
     async fn serve() -> (u16, tokio::task::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
-            let mut heads = Vec::new();
-            while let Ok(Ok((mut stream, _))) =
-                tokio::time::timeout(Duration::from_secs(1), listener.accept()).await
+            let idle = Duration::from_secs(1);
+            let mut requests = Vec::new();
+            while let Ok(Ok((mut stream, _))) = tokio::time::timeout(idle, listener.accept()).await
             {
-                let mut buf = vec![0; 8192];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let (cookie, body) = if head.starts_with("GET /login") {
+                let request = read_request(&mut stream, idle).await;
+                let (cookie, body) = if request.starts_with("GET /login ") {
                     ("Set-Cookie: csrf=t1; Path=/\r\n", LOGIN_PAGE)
                 } else {
                     ("", "<p>Welcome</p>")
@@ -541,9 +573,9 @@ mod tests {
                     body.len()
                 );
                 let _ = stream.write_all(reply.as_bytes()).await;
-                heads.push(head);
+                requests.push(request);
             }
-            heads
+            requests
         });
         (port, server)
     }
@@ -568,7 +600,7 @@ mod tests {
         let entry = nab::session::build_transient_entry(None, Some(&url)).unwrap();
         let client = AcceleratedClient::from_session(&entry).unwrap();
 
-        let result = submit_credentials(&client, &url, "me", "hunter2", String::new()).await;
+        let result = submit_credentials(&client, &url, "me", "hunter2", &mut String::new()).await;
         // The next request on the session carries what the login page set.
         entry
             .client()
@@ -591,10 +623,12 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/login");
         let client = AcceleratedClient::new_http1_only().unwrap();
 
-        let result = submit_credentials(&client, &url, "me", "hunter2", String::new()).await;
+        let result = submit_credentials(&client, &url, "me", "hunter2", &mut String::new()).await;
 
-        let heads = server.await.unwrap();
+        let requests = server.await.unwrap();
         assert!(result.is_ok());
-        assert_eq!(request_lines(&heads), ["GET /login", "POST /session"]);
+        assert_eq!(request_lines(&requests), ["GET /login", "POST /session"]);
+        let body = requests[1].split_once("\r\n\r\n").map_or("", |(_, b)| b);
+        assert!(body.split('&').any(|f| f == "password=hunter2"), "{body}");
     }
 }

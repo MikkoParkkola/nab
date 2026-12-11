@@ -96,12 +96,11 @@ impl LoginFlow {
         info!("Starting login flow for {}", url);
         self.join_supplied_cookies(url);
 
-        // Step 1: Fetch the login page
+        // Step 1: Fetch the login page on the checked transport. Once any hop
+        // of the flow is HTTPS, secrets never go over HTTP.
         debug!("Fetching login page...");
-        let response = self.client.fetch(url).await?;
-        // Once any step of the flow is HTTPS, secrets never go over HTTP.
+        let (response, transport) = fetch_login_page(&self.client, url).await?;
         let page_url = response.url().to_string();
-        let transport = SecretTransport::of(url).after(&page_url);
         let page_html = response.text().await?;
 
         // Step 2: Detect CAPTCHA / SPA before form detection
@@ -483,16 +482,16 @@ impl LoginFlow {
         html_lower.contains("<script>") || html_lower.contains("<script ")
     }
 
-    /// Fallback: use the supplied cookies to access the target URL directly.
-    /// They are in the client's cookie store (see
-    /// [`Self::join_supplied_cookies`]), which sends them along with any
-    /// cookie the site set on the first request.
+    /// Fallback: use the supplied cookies to access the target URL directly,
+    /// on the same checked transport as the login page. They are in the
+    /// client's cookie store (see [`Self::join_supplied_cookies`]), which
+    /// sends them along with any cookie the site set on the first request.
     async fn cookie_auth_fallback(&self, url: &str) -> Result<LoginResult> {
         self.cookie_header
             .as_ref()
             .context("No browser cookies available for fallback")?;
 
-        let response = self.client.inner().get(url).send().await?;
+        let (response, _) = fetch_login_page(&self.client, url).await?;
 
         let final_url = response.url().to_string();
         let status = response.status();
@@ -586,7 +585,8 @@ pub struct LoginResult {
     pub message: String,
 }
 
-/// Hop limit for 307/308 redirects while submitting a password or OTP.
+/// Hop limit for a login page fetch, and for the redirects of a password or
+/// OTP submission.
 const MAX_SECRET_REDIRECTS: usize = 10;
 
 /// The visible field of a non-login form that asks for an OTP, if any: the
@@ -715,10 +715,13 @@ impl<'a> SecretTarget<'a> {
 
 /// Submit a filled login form that carries a user-supplied password, with the
 /// same protections as [`LoginFlow`]: only to the host `login_url` is on,
-/// never over plain HTTP once the login reached HTTPS, and never resent by a
-/// redirect. `page_url` is the final URL the form was served from (after any
-/// redirects); the form action is resolved against it, and an HTTPS page
-/// forbids an HTTP submission even when `login_url` was plain HTTP.
+/// never over plain HTTP once the login reached HTTPS. A 307/308 reply sends
+/// the form again only to the same origin (or from port 80 (http) to port
+/// 443 (https) on the same host); a 301/302/303 is followed as a GET without
+/// it. `page_url`
+/// is the final URL the form was served from (after any redirects); the form
+/// action is resolved against it, and an HTTPS page forbids an HTTP
+/// submission even when `login_url` was plain HTTP.
 ///
 /// # Errors
 ///
@@ -737,7 +740,7 @@ pub async fn submit_secret_form(
 }
 
 mod secret_post;
-use secret_post::post_secret;
+use secret_post::{fetch_login_page, post_secret};
 
 /// Refuse to submit a password or OTP anywhere but the host the login started
 /// on, or over plain HTTP once the flow has used HTTPS: the credential was
@@ -1241,7 +1244,7 @@ mod tests {
         listener: tokio::net::TcpListener,
         routes: Vec<(&'static str, String)>,
     ) -> tokio::task::JoinHandle<(Vec<String>, Vec<String>)> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
         tokio::spawn(async move {
             let mut seen = Vec::new();
@@ -1249,35 +1252,14 @@ mod tests {
             let wait = std::time::Duration::from_millis(500);
             while let Ok(Ok((mut socket, _))) = tokio::time::timeout(wait, listener.accept()).await
             {
-                let mut request = Vec::new();
-                let mut buf = [0u8; 4096];
-                // The headers, then as many body bytes as Content-Length says.
-                loop {
-                    let text = String::from_utf8_lossy(&request).to_lowercase();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let length = text
-                            .lines()
-                            .find_map(|l| l.strip_prefix("content-length:"))
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        if request.len() >= end + 4 + length {
-                            break;
-                        }
-                    }
-                    match socket.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => request.extend_from_slice(&buf[..n]),
-                    }
-                }
-                let text = String::from_utf8_lossy(&request).to_string();
-                let mut line = text.lines().next().unwrap_or_default().split(' ');
+                let (head, body) = crate::tls::tests::read_request(&mut socket, wait).await;
+                let mut line = head.lines().next().unwrap_or_default().split(' ');
                 let (method, path) = (
                     line.next().unwrap_or_default(),
                     line.next().unwrap_or_default(),
                 );
                 seen.push(format!("{method} {path}"));
-                let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                bodies.push(body.to_string());
+                bodies.push(body);
                 if let Some((_, reply)) = routes.iter().find(|(p, _)| *p == path) {
                     let _ = socket.write_all(reply.as_bytes()).await;
                 }
@@ -1310,7 +1292,7 @@ mod tests {
     async fn record_heads(
         routes: Vec<(&'static str, String)>,
     ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
 
         let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -1320,29 +1302,15 @@ mod tests {
             let mut heads = Vec::new();
             let idle = std::time::Duration::from_millis(500);
             loop {
-                let Ok(Ok((stream, _))) = tokio::time::timeout(idle, socket.accept()).await else {
+                let Ok(Ok((mut stream, _))) = tokio::time::timeout(idle, socket.accept()).await
+                else {
                     return heads;
                 };
-                let mut reader = BufReader::new(stream);
-                let mut head = String::new();
-                let mut line = String::new();
-                // A blank line ("\r\n") ends the head.
-                while reader.read_line(&mut line).await.unwrap_or(0) > 2 {
-                    head.push_str(&line);
-                    line.clear();
-                }
-                let length: usize = head
-                    .lines()
-                    .filter_map(|l| l.split_once(':'))
-                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
-                    .and_then(|(_, v)| v.trim().parse().ok())
-                    .unwrap_or(0);
-                let mut body = vec![0; length];
-                let _ = reader.read_exact(&mut body).await;
+                let (head, _) = crate::tls::tests::read_request(&mut stream, idle).await;
                 let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
                 heads.push(head);
                 if let Some((_, reply)) = routes.iter().find(|(p, _)| *p == path) {
-                    let _ = reader.get_mut().write_all(reply.as_bytes()).await;
+                    let _ = stream.write_all(reply.as_bytes()).await;
                 }
             }
         });
@@ -1506,7 +1474,8 @@ mod tests {
         let (port, server) = record_heads(routes).await;
         let url = format!("http://127.0.0.1:{port}/app");
         let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
-        let client = AcceleratedClient::from_session(&entry).unwrap();
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let client = AcceleratedClient::from_test_session(&entry, server_addr).unwrap();
 
         let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
 
@@ -1829,9 +1798,9 @@ mod tests {
         let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
         // Control: the TLS handshake worked and the password POST arrived.
-        let https_seen = https_server.await.unwrap();
-        assert!(https_seen.starts_with("POST /login"), "{https_seen}");
-        assert!(https_seen.contains("hunter2"), "{https_seen}");
+        let (https_head, https_body) = https_server.await.unwrap();
+        assert!(https_head.starts_with("POST /login "), "{https_head}");
+        assert_eq!(https_body, "password=hunter2");
         let (plain_seen, _) = plain_server.await.unwrap();
         assert!(
             plain_seen.is_empty(),
@@ -1840,6 +1809,71 @@ mod tests {
         let error = result.expect_err("an HTTPS to HTTP hop must be refused");
         let message = error.to_string();
         assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn r2_an_https_hop_between_two_http_login_pages_keeps_the_password_on_https() {
+        // http /login -> https /hop -> http /form: the form page and its
+        // action are plain HTTP, but the flow passed through HTTPS.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let back = format!("http://127.0.0.1:{port}/form");
+        let (https_port, builder, https_server) =
+            crate::tls::tests::https_login_server(redirect("302 Found", &back)).await;
+        let hop = format!("https://localhost:{https_port}/hop");
+        let plain_server = serve_with(
+            listener,
+            vec![
+                ("/login", redirect("302 Found", &hop)),
+                ("/form", page(LOGIN_FORM)),
+                ("/session", page("<p>Welcome</p>")),
+            ],
+        );
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+
+        let result = flow_using(&url, client, None).login(&url).await;
+
+        let (https_head, _) = https_server.await.unwrap();
+        assert!(https_head.starts_with("GET /hop "), "{https_head}");
+        let (seen, _) = plain_server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "GET /form"]);
+        let message = result.expect_err("no password over HTTP").to_string();
+        assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn r2_a_named_session_login_page_is_approved_before_it_is_fetched() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
+        let client = AcceleratedClient::from_session(&entry).unwrap();
+
+        let result = flow_using(&url, client, None).login(&url).await;
+
+        // Loopback is denied for a named session, the first GET included.
+        assert_eq!(server.await.unwrap(), Vec::<String>::new());
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn r2_a_303_then_a_307_never_sends_the_password_again() {
+        let (port, server) = serve(vec![
+            ("/session", redirect("303 See Other", "/step")),
+            ("/step", redirect("307 Temporary Redirect", "/final")),
+            ("/final", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let login = format!("http://127.0.0.1:{port}/session");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let mut target = target_at(&login);
+
+        let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
+
+        let (seen, bodies) = server.await.unwrap();
+        assert_eq!(seen, ["POST /session", "GET /step", "GET /final"]);
+        assert_eq!(bodies, ["password=hunter2", "", ""]);
+        assert!(result.is_ok(), "{:?}", result.err());
     }
 
     #[test]

@@ -14,6 +14,7 @@
 //!
 //! **LRU eviction**: when the in-memory store is full (32 sessions), the
 //! least-recently-used session is flushed to disk before being dropped.
+//! A session a caller still holds (a login running on it) is never evicted.
 //!
 //! **Cookie seeding**: when a `Cookie:` request header string is provided at
 //! session creation, each `name=value` pair is stored for the seed URL's
@@ -89,6 +90,11 @@ pub struct SessionEntry {
     jar: Arc<SessionJar>,
     /// Monotonic timestamp of the last access (for LRU eviction).
     last_used: Instant,
+    /// Shared by every clone of this entry and by nothing else: while a
+    /// caller holds a clone (a login running on the session), the count is
+    /// above one and eviction leaves the entry in the store, so saving the
+    /// session by name saves this entry.
+    in_use: Arc<()>,
 }
 
 impl SessionEntry {
@@ -618,6 +624,7 @@ fn build_session_entry(seed_cookies: Option<&str>, seed_url: Option<&str>) -> Re
         profile,
         jar,
         last_used: Instant::now(),
+        in_use: Arc::default(),
     })
 }
 
@@ -760,6 +767,7 @@ fn read_session_in(name: &str, state_dir: &Path) -> Result<StoredSession> {
         profile: payload.profile,
         jar,
         last_used: Instant::now(),
+        in_use: Arc::default(),
     })))
 }
 
@@ -827,10 +835,14 @@ pub(crate) fn import_cookie_header(
     store.set_cookies(&mut values.iter(), url);
 }
 
-/// Remove the session with the oldest `last_used` timestamp from `map`.
+/// Remove the session with the oldest `last_used` timestamp from `map`,
+/// among those no caller holds. When every session is held, none is removed
+/// and the store is over [`MAX_SESSIONS`] until one is released and a later
+/// eviction runs.
 fn evict_lru(map: &mut HashMap) {
     let lru_key = map
         .iter()
+        .filter(|(_, value)| Arc::strong_count(&value.in_use) == 1)
         .min_by_key(|(_, value)| value.last_used)
         .map(|(key, _)| key.clone());
 
@@ -996,6 +1008,35 @@ mod tests {
             !store.contains("session-1").await,
             "session-1 should be evicted"
         );
+    }
+
+    #[tokio::test]
+    async fn lru_eviction_skips_a_session_a_caller_still_holds() {
+        let store = SessionStore::new();
+        let held = store.get_or_create("held-lru", None, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        for i in 1..MAX_SESSIONS {
+            store
+                .get_or_create(&format!("held-lru-{i}"), None, None)
+                .await
+                .unwrap();
+        }
+
+        // `held-lru` is the least recently used, but a login still holds it.
+        store
+            .get_or_create("held-lru-new", None, None)
+            .await
+            .unwrap();
+
+        assert!(store.contains("held-lru").await, "a held session survives");
+        assert!(
+            !store.contains("held-lru-1").await,
+            "the oldest session nobody holds goes instead"
+        );
+        // Saving by name saves the very entry the caller holds.
+        let stored = store.get_or_create("held-lru", None, None).await.unwrap();
+        assert!(Arc::ptr_eq(stored.jar(), held.jar()));
+        store.persist("held-lru").await.unwrap();
     }
 
     // ── touch ────────────────────────────────────────────────────────────────

@@ -19,7 +19,7 @@ use crate::elicitation::{
     oauth_service_name, resolve_login_cookies, run_login_with_credentials,
 };
 use crate::structured::{TOOL_TRUNCATION_LIMIT, truncate_markdown};
-use crate::tools::client::{persist_session, session_login_client};
+use crate::tools::client::{save_login_session, session_login_client};
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
 
@@ -162,10 +162,17 @@ impl LoginTool {
         // session and available to subsequent fetch/submit calls. Either way
         // the flow adds the supplied cookies to the client's store, never as a
         // fixed Cookie header that would hide cookies the site sets.
-        let client = if let Some(ref session_name) = self.session {
-            session_login_client(session_name, &self.url, &mut output).await?
+        // The session's entry is held until the session is saved, so it
+        // cannot be evicted while the login runs.
+        let (client, _session) = if let Some(ref session_name) = self.session {
+            let (client, entry) =
+                session_login_client(session_name, &self.url, &mut output).await?;
+            (client, Some(entry))
         } else {
-            AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?
+            (
+                AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?,
+                None,
+            )
         };
         // The flow submits exactly the login checked or chosen above.
         let login_flow = LoginFlow::new(client, true, resolved_cookies).with_login(login);
@@ -175,7 +182,7 @@ impl LoginTool {
             .await
             .map_err(|e| CallToolError::from_message(e.to_string()))?;
         if let Some(ref session_name) = self.session {
-            persist_session(session_name).await?;
+            save_login_session(session_name, &mut output).await;
         }
 
         login_report(&self.url, &result, output)

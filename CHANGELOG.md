@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab context` and the MCP `fetch` tool report a refused site reader instead
   of falling back to a page that says the content was not found. Other reader
   failures still return `Ok(None)` and fall back as before.
+- **Breaking (library), deliberate:** the fields of `session::SessionEntry`
+  are private. Get an entry from `SessionStore::get_or_create` and read its
+  client, browser fingerprint and cookie store with `client()`, `profile()`
+  and `jar()`. `last_used` is internal to the store's eviction, and
+  `created_at` is removed; neither has a replacement.
 
 ### Fixed
 

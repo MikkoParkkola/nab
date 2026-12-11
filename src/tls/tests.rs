@@ -612,19 +612,59 @@ async fn get_via(verifier: EnforcedVerifier, port: u16) -> Result<String, String
     response.text().await.map_err(|e| e.to_string())
 }
 
+/// Reads one HTTP/1.1 request from `stream`: the head up to the blank line,
+/// then as many body bytes as its `Content-Length` says. Returns the head and
+/// the body, or what had arrived when the peer closed or `deadline` passed.
+pub(crate) async fn read_request<S>(stream: &mut S, deadline: Duration) -> (String, String)
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut request = Vec::new();
+    let read = async {
+        let mut buf = [0_u8; 4096];
+        loop {
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&request[..end]);
+                let length: usize = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse().ok())
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => request.extend_from_slice(&buf[..n]),
+            }
+        }
+    };
+    let _ = tokio::time::timeout(deadline, read).await;
+    let text = String::from_utf8_lossy(&request).into_owned();
+    match text.split_once("\r\n\r\n") {
+        Some((head, body)) => (head.to_owned(), body.to_owned()),
+        None => (text, String::new()),
+    }
+}
+
 /// An HTTPS login server on 127.0.0.1 for the test leaf. It reads the first
-/// request up to the password in its body, answers it with `reply`, and the
-/// handle returns what it read (empty when no client connects within 5 s). The factory builds a reqwest builder (through
-/// nab's enforced verifier) that trusts the test CA and maps `localhost` to
-/// the server, so a login client can reach it.
+/// request (see [`read_request`]), answers it with `reply`, and the handle
+/// returns its head and body (both empty when no client connects within
+/// 5 s). The factory builds a reqwest builder (through nab's enforced
+/// verifier) that trusts the test CA and maps `localhost` to the server, so a
+/// login client can reach it.
 pub(crate) async fn https_login_server(
     reply: String,
 ) -> (
     u16,
     impl Fn() -> reqwest::ClientBuilder,
-    tokio::task::JoinHandle<String>,
+    tokio::task::JoinHandle<(String, String)>,
 ) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let pki = test_pki();
     let mut config = rustls::ServerConfig::builder_with_provider(provider())
@@ -638,25 +678,19 @@ pub(crate) async fn https_login_server(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = tokio::spawn(async move {
-        let mut seen = Vec::new();
-        // A client that never connects must fail the test, not hang it.
-        let idle = std::time::Duration::from_secs(5);
+        // A client that never connects, or never finishes its request, must
+        // fail the test, not hang it.
+        let idle = Duration::from_secs(5);
         let Ok(Ok((tcp, _))) = tokio::time::timeout(idle, listener.accept()).await else {
-            return String::new();
+            return (String::new(), String::new());
         };
         let Ok(mut tls) = acceptor.accept(tcp).await else {
-            return String::new();
+            return (String::new(), String::new());
         };
-        let mut buf = [0_u8; 2048];
-        while !String::from_utf8_lossy(&seen).contains("hunter2") {
-            match tls.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => seen.extend_from_slice(&buf[..n]),
-            }
-        }
+        let request = read_request(&mut tls, idle).await;
         let _ = tls.write_all(reply.as_bytes()).await;
         let _ = tls.shutdown().await;
-        String::from_utf8_lossy(&seen).into_owned()
+        request
     });
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let ca = pki.ca;
