@@ -643,30 +643,32 @@ fn looks_like_login_wall(body_lower: &str) -> bool {
 /// ordinary content pages (MIK-11318).
 fn looks_like_login_page(body_lower: &str) -> bool {
     use scraper::{Html, Selector};
-    // Cheap pre-check on the raw body before paying for a parse.
-    if !looks_like_login_wall(body_lower) {
+    // Cheap pre-check on the raw body before paying for a parse; the phrase
+    // itself is judged on visible text, where inline markup cannot split it.
+    if !body_lower.contains("password") || !body_lower.contains("<input") {
         return false;
     }
     let document = Html::parse_document(body_lower);
+    let inert = |node: ego_tree::NodeRef<'_, scraper::Node>| {
+        node.ancestors().any(|a| {
+            a.value()
+                .as_element()
+                .is_some_and(|el| matches!(el.name(), "script" | "style" | "template"))
+        })
+    };
     let password_input = Selector::parse("input[type=password]").expect("static password selector");
-    if document.select(&password_input).next().is_none() {
+    if !document.select(&password_input).any(|input| !inert(*input)) {
         return false;
     }
-    let hidden = |tag: &str| matches!(tag, "script" | "style" | "template");
-    let visible: String = document
+    let visible = document
         .tree
         .nodes()
-        .filter_map(|node| node.value().as_text().map(|text| (node, text)))
-        .filter(|(node, _)| {
-            !node.ancestors().any(|a| {
-                a.value()
-                    .as_element()
-                    .is_some_and(|el| hidden(el.name()))
-            })
-        })
-        .map(|(_, text)| &**text)
+        .filter(|node| !inert(*node))
+        .filter_map(|node| node.value().as_text().map(|text| &**text))
         .collect::<Vec<_>>()
         .join(" ");
+    // Inline markup splits phrases across text nodes; collapse the gaps.
+    let visible = visible.split_whitespace().collect::<Vec<_>>().join(" ");
     looks_like_login_wall(&visible)
 }
 
@@ -1005,6 +1007,21 @@ mod tests {
         let body = r"<html><body><script>var a = 1;</script >
             <h1>Sign in to continue</h1>
             <form><input class=pw type=password></form></body></html>";
+        let diagnostic = classify_http_response(200, body).expect("login wall classification");
+        assert_eq!(diagnostic.code(), "login_required");
+    }
+
+    #[test]
+    fn classify_http_response_password_input_in_template_does_not_count_on_200() {
+        let body = r"<html><body><h1>Sign in to continue</h1>
+            <template><input type=password></template></body></html>";
+        assert!(classify_http_response(200, body).is_none());
+    }
+
+    #[test]
+    fn classify_http_response_phrase_split_across_inline_elements_is_detected_on_200() {
+        let body = r"<html><body><h1>Sign <b>in</b>  to <i>continue</i></h1>
+            <form><input type='PASSWORD'></form></body></html>";
         let diagnostic = classify_http_response(200, body).expect("login wall classification");
         assert_eq!(diagnostic.code(), "login_required");
     }
