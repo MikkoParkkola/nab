@@ -1500,6 +1500,90 @@ fn normalize_heading(text: &str) -> String {
         .join(" ")
 }
 
+/// MIK-11317: table output must stay linear in the input size.
+#[cfg(test)]
+mod table_tests {
+    use super::html2md_parse;
+
+    /// Hacker News shape: a layout table whose one cell holds a story table.
+    fn hn_style(stories: usize) -> String {
+        let mut rows = String::new();
+        for i in 0..stories {
+            rows.push_str(&format!(
+                "<tr class='athing'><td class='title'><span class='rank'>{i}.</span></td>\
+                 <td><a href='https://example.com/{i}'>Story title number {i}</a></td></tr>\
+                 <tr><td colspan='2'><span class='subline'>{i} points by someone</span></td></tr>"
+            ));
+        }
+        format!(
+            "<html><body><table id='hnmain'><tr><td><table>{rows}</table></td></tr>\
+             <tr><td><a href='/newest'>footer link</a></td></tr></table></body></html>"
+        )
+    }
+
+    #[test]
+    fn layout_table_output_is_bounded_by_input_size() {
+        let html = hn_style(30);
+        let md = html2md_parse(&html);
+        assert!(
+            md.len() <= 3 * html.len(),
+            "output {} bytes for {} bytes of input",
+            md.len(),
+            html.len()
+        );
+        assert!(md.contains("Story title number 29"), "{md}");
+        assert!(md.contains("footer link"), "{md}");
+    }
+
+    #[test]
+    fn data_table_cells_are_not_padded() {
+        let big = "x".repeat(5000);
+        let html = format!(
+            "<table><tr><th>Name</th><th>Note</th></tr>\
+             <tr><td>a</td><td>{big}</td></tr><tr><td>b</td><td>c</td></tr></table>"
+        );
+        let md = html2md_parse(&html);
+        let longest = md.lines().map(str::len).max().unwrap_or(0);
+        assert!(longest <= 5100, "longest line {longest}");
+        assert!(md.contains("|Name|Note|"), "{md}");
+        assert!(md.contains("|---|---|"), "{md}");
+    }
+
+    #[test]
+    fn data_table_with_headers_stays_a_markdown_table() {
+        let md = html2md_parse(
+            "<table><tr><th>Month</th><th>CVEs</th></tr>\
+             <tr><td>September</td><td>41</td></tr></table>",
+        );
+        assert!(md.contains("|Month|CVEs|"), "{md}");
+        assert!(md.contains("|September|41|"), "{md}");
+    }
+
+    #[test]
+    fn pipe_in_cell_is_escaped() {
+        let md = html2md_parse("<table><tr><th>cmd</th></tr><tr><td>a | b</td></tr></table>");
+        assert!(md.contains(r"|a \| b|"), "{md}");
+    }
+
+    #[test]
+    fn newline_and_br_in_cell_become_a_space() {
+        let md = html2md_parse("<table><tr><th>h</th></tr><tr><td>one<br>two\nthree</td></tr></table>");
+        assert!(md.contains("|one two three|"), "{md}");
+    }
+
+    #[test]
+    fn colspan_and_ragged_rows_keep_every_row_the_same_width() {
+        let md = html2md_parse(
+            "<table><tr><th colspan='2'>Wide</th><th>C</th></tr>\
+             <tr><td>a</td><td>b</td></tr><tr><td rowspan='2'>x</td><td>y</td><td>z</td></tr></table>",
+        );
+        let rows: Vec<&str> = md.lines().filter(|l| l.starts_with('|')).collect();
+        assert_eq!(rows.len(), 4, "{md}");
+        assert!(rows.iter().all(|r| r.matches('|').count() == 4), "{md}");
+        assert!(rows[1].starts_with("|---"), "{md}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
