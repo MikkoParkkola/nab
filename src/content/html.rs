@@ -1990,11 +1990,10 @@ mod tests {
             <meta name="author" content="Andrej Karpathy"/>
             <script type="application/ld+json">{"@type":"SocialMediaPosting","datePublished":"2017-11-11T22:18:53Z"}</script>
             </head><body></body></html>"#;
-        let md = "Software 2.0\n==========\n[\n![Andrej](https://img.example/a.jpeg)\n](/?source=byline)\n\
-                  [Andrej Karpathy](/?source=byline)\n9 min read\n·\nNov 11, 2017\n\\--\n195\nListen\nShare\n\
+        let md = "Software 2.0\n==========\n[Andrej Karpathy](/?source=byline)\n9 min read\n·\n195\nListen\nShare\n\
                   First paragraph of the article, long enough to count as prose and stay.";
         let (out, dropped) = byline_header(md, html);
-        assert!(dropped >= 8, "{dropped}: {out}");
+        assert_eq!(dropped, 6, "{out}");
         assert!(
             out.starts_with("Software 2.0\n==========\nAndrej Karpathy · 2017-11-11\n"),
             "{out}"
@@ -2045,12 +2044,59 @@ mod tests {
         let md = format!(
             "[Tag one](https://m.example/tag/1)\n[Tag two](https://m.example/tag/2)\n\
              [Tag three](https://m.example/tag/3)\nTitle\n==========\n\
-             [\n![Ann](https://i.example/a.jpg)\n](/?src=byline)\n[Ann](/?src=byline)\n\
-             9 min read\n·\nJan 2, 2020\nListen\nShare\n{prose}"
+             Ann\n9 min read\nListen\nShare\n{prose}"
         );
         let (out, dropped) = clean_page_markdown(&md, BYLINE_META);
         assert_eq!(out, format!("Title\n==========\nAnn · 2020-01-02\n{prose}"));
-        assert_eq!(dropped, 3 + 9);
+        assert_eq!(dropped, 3 + 4);
+    }
+
+    // Only exact whitelist lines go; anything else after the title stays.
+    #[test]
+    fn byline_rule_keeps_setext_headings_prose_and_link_lists() {
+        let prose = "A paragraph long enough to be real body text, ending with a full stop.";
+        for (body, kept) in [
+            ("9 min read\nListen\nSection\n-------", "Section\n-------"),
+            ("9 min read\nListen\nFollowing the market share", "Following the market share"),
+            ("[Intro](#intro)\n[Setup](#setup)\n[Usage](#usage)", "[Intro](#intro)\n[Setup](#setup)\n[Usage](#usage)"),
+        ] {
+            let md = format!("Title\n==========\n{body}\n{prose}");
+            let (out, _) = clean_page_markdown(&md, BYLINE_META);
+            assert!(out.contains(kept), "lost {kept:?}: {out}");
+            assert!(out.ends_with(prose), "{out}");
+        }
+    }
+
+    #[test]
+    fn leading_run_with_an_image_or_label_is_kept() {
+        let body = "Body paragraph that is long enough to count as prose text here.";
+        let md = format!(
+            "[A](https://x/a)\n[B](https://x/b)\n![Photo](https://i.example/p.jpg)\nCaption\n# Heading\n{body}"
+        );
+        assert_eq!(strip_leading_chrome(&md), (md.clone(), 0));
+        let nav = format!("Home\n[A](https://x/a)\n[B](https://x/b)\n[C](https://x/c)\n# Heading\n{body}");
+        assert_eq!(strip_leading_chrome(&nav), (nav.clone(), 0));
+    }
+
+    #[test]
+    fn split_link_repair_skips_fenced_code() {
+        let md = "```\n[\n](https://example.com/x)\n```";
+        assert_eq!(clean_markdown_noise(md), md);
+    }
+
+    #[test]
+    fn byline_end_to_end_through_the_converter() {
+        let html = r#"<html><head><meta property="og:title" content="Title"/>
+            <meta name="author" content="Ann"/>
+            <script type="application/ld+json">{"datePublished":"2020-01-02T03:04:05Z"}</script>
+            </head><body><article><h1>Title</h1>
+            <p>Ann</p><p>9 min read</p><p>Listen</p><p>Share</p>
+            <p>A paragraph long enough to be real body text, ending with a full stop and more words to be safe.</p>
+            </article></body></html>"#;
+        let out = html_to_markdown(html);
+        assert!(out.contains("Ann · 2020-01-02"), "{out}");
+        assert!(!out.contains("min read"), "{out}");
+        assert!(out.contains("real body text"), "{out}");
     }
 
     #[test]
@@ -2088,12 +2134,12 @@ mod tests {
     // Trimmed to the pattern of a Threads profile head: short nav labels and
     // link fragments before the first heading.
     #[test]
-    fn leading_nav_labels_and_link_fragments_before_the_heading_are_dropped() {
+    fn leading_nav_labels_and_link_fragments_before_the_heading_are_kept() {
+        // Labels and fragments are not exactly-one-link lines; keeping the
+        // clutter is better than guessing (MIK-11319 round 2).
         let md = "Profile (@x) • Threads\n](/)\nHome\n](/)\nSearch\n](/search)\nCreate\n\
                   Notifications\nMore\nLog in\n](/login)\nBack\nzuck\n==========\nBio text.";
-        let (out, dropped) = strip_leading_chrome(md);
-        assert_eq!(dropped, 12);
-        assert!(out.starts_with("zuck\n"), "{out}");
+        assert_eq!(strip_leading_chrome(md), (md.to_string(), 0));
     }
 
     #[test]
