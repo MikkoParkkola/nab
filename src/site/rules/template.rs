@@ -511,4 +511,41 @@ mod tests {
         let output = render("#{tag|lowercase}", &f, "https://example.com");
         assert_eq!(output, "#rust");
     }
+
+    // ── values are data, never template (MIK-11320) ───────────────────────────
+
+    /// Render on a thread so an unbounded loop fails the test instead of
+    /// hanging the suite.
+    fn render_within_2s(template: &'static str, f: HashMap<String, String>) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(render(template, &f, "https://example.com"));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("render did not finish: a value was re-scanned as template")
+    }
+
+    #[test]
+    fn self_referencing_value_terminates_and_stays_literal() {
+        let f = fields(&[("text", "{text|strip_html}")]);
+        assert_eq!(render_within_2s("{text|strip_html}", f), "{text|strip_html}");
+    }
+
+    #[test]
+    fn filter_placeholder_inside_a_value_is_not_expanded() {
+        let f = fields(&[("text", "{secret|strip_html}"), ("secret", "S")]);
+        assert_eq!(render_within_2s("{text|strip_html}", f), "{secret|strip_html}");
+    }
+
+    #[test]
+    fn plain_placeholder_inside_a_value_is_not_expanded() {
+        let f = fields(&[("a", "{b}"), ("b", "S")]);
+        assert_eq!(render_within_2s("{a}", f), "{b}");
+    }
+
+    #[test]
+    fn value_naming_its_own_placeholder_does_not_drop_the_line() {
+        let f = fields(&[("a", "{a}")]);
+        assert_eq!(render_within_2s("{a}", f), "{a}");
+    }
 }
