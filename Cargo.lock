@@ -3177,6 +3177,7 @@ dependencies = [
  "html2md",
  "http",
  "httparse",
+ "hyper-util",
  "jsonschema",
  "libc",
  "objc2",

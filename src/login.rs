@@ -6,8 +6,8 @@
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
-use crate::auth::{Credential, OnePasswordAuth, OtpRetriever, SavedLogin, host_of};
-use crate::form::Form;
+use crate::auth::{Credential, HostCheck, OnePasswordAuth, OtpRetriever, SavedLogin, host_of};
+use crate::form::{Form, PasswordInput};
 use crate::http_client::AcceleratedClient;
 use crate::js_engine::JsEngine;
 
@@ -89,25 +89,18 @@ impl LoginFlow {
             return self.browser_login(url).await;
         }
 
-        info!("Starting login flow for {}", url);
-        let cookie = self.manual_cookie(url);
+        // A client nab did not build cannot carry the password: refuse before
+        // any request, so nothing is fetched or sent on an unknown path.
+        self.client.ensure_can_submit_credentials()?;
 
-        // Step 1: Fetch the login page
+        info!("Starting login flow for {}", url);
+        self.join_supplied_cookies(url);
+
+        // Step 1: Fetch the login page on the checked transport. Once any hop
+        // of the flow is HTTPS, secrets never go over HTTP.
         debug!("Fetching login page...");
-        let response = if let Some(cookie) = cookie {
-            // Fetch with cookies using raw client
-            self.client
-                .inner()
-                .get(url)
-                .header("Cookie", cookie)
-                .send()
-                .await?
-        } else {
-            self.client.fetch(url).await?
-        };
-        // Once any step of the flow is HTTPS, secrets never go over HTTP.
+        let (response, transport) = fetch_login_page(&self.client, url).await?;
         let page_url = response.url().to_string();
-        let transport = SecretTransport::of(url).after(&page_url);
         let page_html = response.text().await?;
 
         // Step 2: Detect CAPTCHA / SPA before form detection
@@ -116,11 +109,12 @@ impl LoginFlow {
 
         // Step 3: Detect login form
         debug!("Detecting login form...");
-        let form_result = Form::find_login_form(&page_html).context("Failed to parse forms")?;
+        let form_result =
+            Form::find_login_form_with_passwords(&page_html).context("Failed to parse forms")?;
 
         // If no form found, try QuickJS execution for SPA forms
-        let mut form = if let Some(f) = form_result {
-            f
+        let (mut form, passwords) = if let Some(found) = form_result {
+            found
         } else {
             // Check if page has inline scripts that might render forms
             let has_inline_scripts = Self::has_inline_scripts(&page_html);
@@ -138,11 +132,11 @@ impl LoginFlow {
                                 debug!("QuickJS execution completed, re-parsing for forms...");
 
                                 // Try to find form in rendered HTML
-                                if let Ok(Some(rendered_form)) =
-                                    Form::find_login_form(&rendered_html)
+                                if let Ok(Some(rendered)) =
+                                    Form::find_login_form_with_passwords(&rendered_html)
                                 {
                                     info!("✓ Found login form after JavaScript execution");
-                                    rendered_form
+                                    rendered
                                 } else {
                                     warn!(
                                         "JavaScript executed but no login form found in rendered output"
@@ -151,7 +145,7 @@ impl LoginFlow {
                                     // Try cookie-based auth as fallback
                                     if self.cookie_header.is_some() {
                                         info!("Attempting cookie-based authentication instead...");
-                                        return self.cookie_auth_fallback(url, cookie).await;
+                                        return self.cookie_auth_fallback(url).await;
                                     }
 
                                     #[cfg(feature = "browser")]
@@ -173,7 +167,7 @@ impl LoginFlow {
                                 // Try cookie-based auth as fallback
                                 if self.cookie_header.is_some() {
                                     info!("Attempting cookie-based authentication instead...");
-                                    return self.cookie_auth_fallback(url, cookie).await;
+                                    return self.cookie_auth_fallback(url).await;
                                 }
 
                                 #[cfg(feature = "browser")]
@@ -196,7 +190,7 @@ impl LoginFlow {
                         // Try cookie-based auth as fallback
                         if self.cookie_header.is_some() {
                             info!("Attempting cookie-based authentication instead...");
-                            return self.cookie_auth_fallback(url, cookie).await;
+                            return self.cookie_auth_fallback(url).await;
                         }
 
                         anyhow::bail!(
@@ -215,7 +209,7 @@ impl LoginFlow {
                 // Try cookie-based auth as fallback
                 if self.cookie_header.is_some() {
                     info!("Attempting cookie-based authentication instead...");
-                    return self.cookie_auth_fallback(url, cookie).await;
+                    return self.cookie_auth_fallback(url).await;
                 }
 
                 if is_spa {
@@ -241,7 +235,7 @@ impl LoginFlow {
             warn!("{} detected on login form", captcha_type);
             if self.cookie_header.is_some() {
                 info!("Falling back to browser cookie authentication...");
-                return self.cookie_auth_fallback(url, cookie).await;
+                return self.cookie_auth_fallback(url).await;
             }
             #[cfg(feature = "browser")]
             warn!("💡 CAPTCHA detected. Try browser-based login: nab login <url> --browser");
@@ -262,8 +256,9 @@ impl LoginFlow {
 
         info!("Found credential: {}", credential.title);
 
-        // Step 4: Fill form with credentials
-        Self::fill_form_with_credential(&mut form, credential)?;
+        // Step 4: Fill form with credentials; refused before anything is sent
+        // when the form has no single field for the password.
+        Self::fill_form_with_credential(&mut form, &passwords, credential)?;
 
         // Step 5: Resolve the action against the page that served the form, and submit
         let mut target = SecretTarget::for_form(url, &page_url, &form, transport)?;
@@ -274,7 +269,7 @@ impl LoginFlow {
         // Origin of the page that served the form, for CSRF protection
         let origin = extract_origin(&page_url)?;
         let headers = [("Referer", page_url.as_str()), ("Origin", origin.as_str())];
-        let response = post_secret(&self.client, cookie, &mut target, &headers, &form_data).await?;
+        let response = post_secret(&self.client, &mut target, &headers, &form_data).await?;
         // Every scheme the password POST and its redirects used.
         let transport = target.transport;
 
@@ -288,7 +283,7 @@ impl LoginFlow {
         if Self::detect_mfa_required(&body) {
             info!("MFA required, attempting to get OTP...");
             (final_url, body) = self
-                .handle_mfa(url, &final_url, &body, &login, transport, cookie)
+                .handle_mfa(url, &final_url, &body, &login, transport)
                 .await?;
         }
 
@@ -300,13 +295,24 @@ impl LoginFlow {
         })
     }
 
-    /// Fill form fields with credential data
+    /// Fill the login form: the password goes into the form's one
+    /// `type="password"` input (of several, the single one marked
+    /// `autocomplete="current-password"`), the username into a field
+    /// matched by name among the other visible fields.
     ///
-    /// Supports both exact field names (`email`) and nested/namespaced names
-    /// like Rails (`user_session[email]`), Django (`auth-email`), or
-    /// generic patterns (`login_email`).
-    #[allow(clippy::unnecessary_wraps)] // API consistency: callers use ? operator
-    fn fill_form_with_credential(form: &mut Form, credential: &Credential) -> Result<()> {
+    /// Username names may be exact (`email`) or nested/namespaced, like Rails
+    /// (`user_session[email]`), Django (`auth-email`), or generic patterns
+    /// (`login_email`).
+    ///
+    /// # Errors
+    ///
+    /// Fails, before anything is sent, when the credential has a password
+    /// and the form has no single password input to take it.
+    fn fill_form_with_credential(
+        form: &mut Form,
+        passwords: &[PasswordInput],
+        credential: &Credential,
+    ) -> Result<()> {
         // Common username field name patterns
         let username_patterns = [
             "username",
@@ -318,23 +324,28 @@ impl LoginFlow {
             "user_email",
             "email_address",
         ];
-        // Common password field name patterns
-        let password_patterns = ["password", "pass", "passwd", "pwd"];
 
-        // Find and fill username field
-        if let Some(ref username) = credential.username
-            && let Some(key) = Self::find_matching_field(&form.fields, &username_patterns)
-        {
-            debug!("Filling username field: {}", key);
-            form.fields.insert(key, username.clone());
-        }
-
-        // Find and fill password field
-        if let Some(ref password) = credential.password
-            && let Some(key) = Self::find_matching_field(&form.fields, &password_patterns)
-        {
+        if let Some(ref password) = credential.password {
+            let key = password_field(passwords)?.to_owned();
             debug!("Filling password field: {}", key);
             form.fields.insert(key, password.clone());
+        }
+
+        // The username goes into a visible field that does not take a password.
+        if let Some(ref username) = credential.username {
+            let candidates: std::collections::HashMap<String, String> = form
+                .fields
+                .iter()
+                .filter(|(name, _)| {
+                    !form.hidden_fields.contains_key(*name)
+                        && !passwords.iter().any(|p| &p.name == *name)
+                })
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect();
+            if let Some(key) = Self::find_matching_field(&candidates, &username_patterns) {
+                debug!("Filling username field: {}", key);
+                form.fields.insert(key, username.clone());
+            }
         }
 
         Ok(())
@@ -370,20 +381,21 @@ impl LoginFlow {
         Form::parse_all(html).is_ok_and(|forms| forms.iter().any(|f| otp_field(f).is_some()))
     }
 
-    /// The supplied cookies as a fixed `Cookie` header, only when the client's
-    /// jar cannot take them (a client passed in from outside). Otherwise they
-    /// join the jar for `url`'s site, so cookies the site sets during the
-    /// login (a CSRF cookie) are sent with them; a fixed header would hide
-    /// those, as the HTTP client adds jar cookies only when none is set.
-    fn manual_cookie(&self, url: &str) -> Option<&str> {
-        let cookies = self.cookie_header.as_deref()?;
-        let joined = url::Url::parse(url).is_ok_and(|u| self.client.add_cookies(cookies, &u));
-        (!joined).then_some(cookies)
+    /// Put the supplied cookies in the client's cookie store for `url`'s
+    /// site, so cookies the site sets during the login (a CSRF cookie) are
+    /// sent along with them. A client that can reach no store was already
+    /// refused by [`AcceleratedClient::ensure_can_submit_credentials`].
+    fn join_supplied_cookies(&self, url: &str) {
+        let Some(cookies) = self.cookie_header.as_deref() else {
+            return;
+        };
+        if let Ok(parsed) = url::Url::parse(url) {
+            self.client.add_cookies(cookies, &parsed);
+        }
     }
 
     /// Handle the MFA challenge in `html`, served at `page_url`; returns the
-    /// final URL and body of the MFA submission. `cookie` is the fixed
-    /// `Cookie` header, if any, from [`Self::manual_cookie`].
+    /// final URL and body of the MFA submission.
     async fn handle_mfa(
         &self,
         login_url: &str,
@@ -391,7 +403,6 @@ impl LoginFlow {
         html: &str,
         login: &SavedLogin,
         transport: SecretTransport,
-        cookie: Option<&str>,
     ) -> Result<(String, String)> {
         // The TOTP is generated only once the MFA form is checked, for the
         // same item whose password was just used; never from a second lookup.
@@ -399,7 +410,7 @@ impl LoginFlow {
             Some(Some(totp)) => Ok(totp),
             _ => Self::get_otp_from_other_sources(login_url),
         };
-        self.submit_mfa(login_url, page_url, html, transport, cookie, otp)
+        self.submit_mfa(login_url, page_url, html, transport, otp)
             .await
     }
 
@@ -411,7 +422,6 @@ impl LoginFlow {
         page_url: &str,
         html: &str,
         transport: SecretTransport,
-        cookie: Option<&str>,
         otp: impl FnOnce() -> Result<String>,
     ) -> Result<(String, String)> {
         let forms = Form::parse_all(html)?;
@@ -427,7 +437,7 @@ impl LoginFlow {
 
         let form_data = filled.encode_urlencoded();
         debug!("Submitting MFA form to: {}", target.action_url);
-        let response = post_secret(&self.client, cookie, &mut target, &[], &form_data).await?;
+        let response = post_secret(&self.client, &mut target, &[], &form_data).await?;
 
         let final_url = response.url().to_string();
         let status = response.status();
@@ -490,20 +500,16 @@ impl LoginFlow {
         html_lower.contains("<script>") || html_lower.contains("<script ")
     }
 
-    /// Fallback: use the supplied cookies to access the target URL directly.
-    /// `cookie` is the fixed header from [`Self::manual_cookie`]; when the
-    /// cookies are in the client's store it is `None`, and the store sends
-    /// them along with any cookie the site set on the first request.
-    async fn cookie_auth_fallback(&self, url: &str, cookie: Option<&str>) -> Result<LoginResult> {
+    /// Fallback: use the supplied cookies to access the target URL directly,
+    /// on the same checked transport as the login page. They are in the
+    /// client's cookie store (see [`Self::join_supplied_cookies`]), which
+    /// sends them along with any cookie the site set on the first request.
+    async fn cookie_auth_fallback(&self, url: &str) -> Result<LoginResult> {
         self.cookie_header
             .as_ref()
             .context("No browser cookies available for fallback")?;
 
-        let mut request = self.client.inner().get(url);
-        if let Some(cookie) = cookie {
-            request = request.header("Cookie", cookie);
-        }
-        let response = request.send().await?;
+        let (response, _) = fetch_login_page(&self.client, url).await?;
 
         let final_url = response.url().to_string();
         let status = response.status();
@@ -597,7 +603,36 @@ pub struct LoginResult {
     pub message: String,
 }
 
-/// Hop limit for 307/308 redirects while submitting a password or OTP.
+/// The input that takes the password: the form's only `type="password"`
+/// input, or, of several, the single one marked
+/// `autocomplete="current-password"` (a sign-up or change-password form has
+/// a new and a confirm field). Anything else is ambiguous and refused.
+fn password_field(passwords: &[PasswordInput]) -> Result<&str> {
+    let is_current = |p: &&PasswordInput| {
+        p.autocomplete.as_deref().is_some_and(|a| {
+            a.split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("current-password"))
+        })
+    };
+    match passwords {
+        [] => anyhow::bail!("Refusing to log in: the login form has no password field"),
+        [only] => Ok(&only.name),
+        several => {
+            let mut current = several.iter().filter(is_current);
+            match (current.next(), current.next()) {
+                (Some(input), None) => Ok(&input.name),
+                _ => anyhow::bail!(
+                    "Refusing to log in: the login form has {} password fields and no single \
+                     one is marked as the current password",
+                    several.len()
+                ),
+            }
+        }
+    }
+}
+
+/// Hop limit for a login page fetch, and for the redirects of a password or
+/// OTP submission.
 const MAX_SECRET_REDIRECTS: usize = 10;
 
 /// The visible field of a non-login form that asks for an OTP, if any: the
@@ -674,6 +709,7 @@ enum SecretTransport {
 }
 
 impl SecretTransport {
+    #[cfg(test)]
     fn of(url: &str) -> Self {
         Self::AnyScheme.after(url)
     }
@@ -724,75 +760,62 @@ impl<'a> SecretTarget<'a> {
     }
 }
 
-/// Submit a filled login form that carries a user-supplied password, with the
-/// same protections as [`LoginFlow`]: only to the host `login_url` is on,
-/// never over plain HTTP once the login reached HTTPS, and never resent by a
-/// redirect. `page_url` is the final URL the form was served from (after any
-/// redirects); the form action is resolved against it, and an HTTPS page
-/// forbids an HTTP submission even when `login_url` was plain HTTP.
-///
-/// # Errors
-///
-/// Fails when the form action or a 307/308 hop leaves the login host or
-/// drops to plain HTTP, or when the request fails.
-pub async fn submit_secret_form(
+/// Test support: submit an already filled form, served at `page_url` in a
+/// login that started at `login_url`, through the checked transport, so the
+/// tests can drive the transport rules without a login page.
+#[cfg(test)]
+async fn submit_secret_form(
     client: &AcceleratedClient,
     login_url: &str,
     page_url: &str,
     form: &Form,
 ) -> Result<reqwest::Response> {
+    client.ensure_can_submit_credentials()?;
     let mut target =
         SecretTarget::for_form(login_url, page_url, form, SecretTransport::of(login_url))?;
-    post_secret(client, None, &mut target, &[], &form.encode_urlencoded()).await
+    post_secret(client, &mut target, &[], &form.encode_urlencoded()).await
 }
 
-/// POST a body that carries a password or OTP. The body is a one-shot
-/// stream, which the HTTP client cannot replay, so it never resends it on a
-/// redirect by itself (301/302/303 turn into a GET without the body); a
-/// 307/308 is followed here only after the same host and scheme check.
-async fn post_secret(
-    client: &AcceleratedClient,
-    cookie: Option<&str>,
-    target: &mut SecretTarget<'_>,
-    headers: &[(&str, &str)],
-    body: &str,
-) -> Result<reqwest::Response> {
-    let mut url = target.action_url.clone();
-    for _ in 0..MAX_SECRET_REDIRECTS {
-        ensure_same_host(target.login_url, &url, target.transport)?;
-        // Kept in the target, so a later step (the OTP) knows HTTPS was reached.
-        target.transport = target.transport.after(&url);
-        let chunk = futures::future::ready(Ok::<_, std::io::Error>(body.to_owned()));
-        let stream = reqwest::Body::wrap_stream(futures::stream::once(chunk));
-        let mut request = client
-            .inner()
-            .post(&url)
-            .header("Content-Type", target.content_type)
-            .header("Content-Length", body.len())
-            .body(stream);
-        for (name, value) in headers {
-            request = request.header(*name, *value);
-        }
-        if let Some(cookie) = cookie {
-            request = request.header("Cookie", cookie);
-        }
-
-        let response = request.send().await?;
-        let status = response.status();
-        if status != reqwest::StatusCode::TEMPORARY_REDIRECT
-            && status != reqwest::StatusCode::PERMANENT_REDIRECT
-        {
-            return Ok(response);
-        }
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .context("Redirect without a Location header")?;
-        url = response.url().join(location)?.to_string();
-    }
-    anyhow::bail!("Too many redirects while submitting credentials")
+/// Log in at `url` with a username and password the user typed in, on the
+/// same checked flow as a saved login ([`LoginFlow`]): the login page is
+/// fetched on the checked transport (for a named session every hop is
+/// approved and pinned), `cookies`, a `Cookie:` header value, join the
+/// client's cookie store first, the login form is chosen and its own fields
+/// filled, the password goes only to the login host and stays on HTTPS once
+/// any hop used it, and the reply is checked. An MFA step takes its OTP from
+/// SMS or email, never from 1Password.
+///
+/// # Errors
+///
+/// Fails when the client cannot carry credentials, the page has no login
+/// form, a hop or the submission is refused, or the site rejects the login.
+pub async fn login_with_password(
+    client: AcceleratedClient,
+    url: &str,
+    username: &str,
+    password: &str,
+    cookies: Option<String>,
+) -> Result<LoginResult> {
+    let host = host_of(url).context("No host in login URL")?;
+    let credential = Credential {
+        title: "Entered login".to_owned(),
+        username: Some(username.to_owned()),
+        password: Some(password.to_owned()),
+        url: None,
+        totp: None,
+        has_totp: false,
+        passkey_credential_id: None,
+    };
+    // No 1Password item: `has_totp` is false, so no TOTP is ever generated.
+    let login = SavedLogin::new(credential, HostCheck::Exact, host, String::new());
+    LoginFlow::new(client, false, cookies)
+        .with_login(login)
+        .login(url)
+        .await
 }
+
+mod secret_post;
+use secret_post::{fetch_login_page, post_secret};
 
 /// Refuse to submit a password or OTP anywhere but the host the login started
 /// on, or over plain HTTP once the flow has used HTTPS: the credential was
@@ -881,7 +904,11 @@ mod tests {
             passkey_credential_id: None,
         };
 
-        LoginFlow::fill_form_with_credential(&mut form, &credential).unwrap();
+        let passwords = [PasswordInput {
+            name: "password".to_owned(),
+            autocomplete: None,
+        }];
+        LoginFlow::fill_form_with_credential(&mut form, &passwords, &credential).unwrap();
 
         assert_eq!(form.fields.get("username"), Some(&"testuser".to_string()));
         assert_eq!(form.fields.get("password"), Some(&"testpass".to_string()));
@@ -1085,12 +1112,14 @@ mod tests {
 
     #[tokio::test]
     async fn https_reached_on_a_redirect_hop_is_kept_for_the_mfa_step() {
-        // The password POST goes to plain HTTP and is redirected (307) to an
-        // HTTPS URL on the same host; nothing listens there, so the hop fails,
-        // but the flow has reached HTTPS and the OTP may no longer use HTTP.
+        // The password POST goes to plain HTTP and is redirected (303, so the
+        // next hop is a GET without the body) to an HTTPS URL on the same
+        // host; nothing listens there, so the hop fails, but the flow has
+        // reached HTTPS and the OTP may no longer use HTTP. (A 307 there would
+        // be refused before the hop: the body may not follow to another port.)
         let (port, server) = serve(vec![(
             "/session",
-            redirect("307 Temporary Redirect", "https://127.0.0.1:1/session"),
+            redirect("303 See Other", "https://127.0.0.1:1/session"),
         )])
         .await;
         let login = format!("http://127.0.0.1:{port}/session");
@@ -1101,7 +1130,7 @@ mod tests {
             content_type: "application/x-www-form-urlencoded",
             transport: SecretTransport::of(&login),
         };
-        let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+        let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
         assert_eq!(server.await.unwrap().0, ["POST /session"]);
         assert!(result.is_err());
@@ -1127,12 +1156,10 @@ mod tests {
         let any = SecretTransport::of(&login);
 
         let ok_page = format!("http://127.0.0.1:{port}/ok/verify");
-        let accepted = flow
-            .submit_mfa(&login, &ok_page, otp_page, any, None, otp)
-            .await;
+        let accepted = flow.submit_mfa(&login, &ok_page, otp_page, any, otp).await;
         let again_page = format!("http://127.0.0.1:{port}/again/verify");
         let rejected = flow
-            .submit_mfa(&login, &again_page, otp_page, any, None, otp)
+            .submit_mfa(&login, &again_page, otp_page, any, otp)
             .await;
 
         let (seen, bodies) = server.await.unwrap();
@@ -1219,7 +1246,7 @@ mod tests {
             content_type: "application/x-www-form-urlencoded",
             transport: SecretTransport::of(&login),
         };
-        let result = post_secret(&client, None, &mut target, &[], "password=hunter2").await;
+        let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
 
         let error = result.expect_err("redirect to another host must be refused");
         let message = error.to_string();
@@ -1286,52 +1313,38 @@ mod tests {
     async fn serve(
         routes: Vec<(&'static str, String)>,
     ) -> (u16, tokio::task::JoinHandle<(Vec<String>, Vec<String>)>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
+        (port, serve_with(listener, routes))
+    }
+
+    /// [`serve`] on a listener bound earlier, for routes that name its port.
+    fn serve_with(
+        listener: tokio::net::TcpListener,
+        routes: Vec<(&'static str, String)>,
+    ) -> tokio::task::JoinHandle<(Vec<String>, Vec<String>)> {
+        use tokio::io::AsyncWriteExt;
+
+        tokio::spawn(async move {
             let mut seen = Vec::new();
             let mut bodies = Vec::new();
             let wait = std::time::Duration::from_millis(500);
             while let Ok(Ok((mut socket, _))) = tokio::time::timeout(wait, listener.accept()).await
             {
-                let mut request = Vec::new();
-                let mut buf = [0u8; 4096];
-                // The headers, then as many body bytes as Content-Length says.
-                loop {
-                    let text = String::from_utf8_lossy(&request).to_lowercase();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let length = text
-                            .lines()
-                            .find_map(|l| l.strip_prefix("content-length:"))
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        if request.len() >= end + 4 + length {
-                            break;
-                        }
-                    }
-                    match socket.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => request.extend_from_slice(&buf[..n]),
-                    }
-                }
-                let text = String::from_utf8_lossy(&request).to_string();
-                let mut line = text.lines().next().unwrap_or_default().split(' ');
+                let (head, body) = crate::tls::tests::read_request(&mut socket, wait).await;
+                let mut line = head.lines().next().unwrap_or_default().split(' ');
                 let (method, path) = (
                     line.next().unwrap_or_default(),
                     line.next().unwrap_or_default(),
                 );
                 seen.push(format!("{method} {path}"));
-                let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
-                bodies.push(body.to_string());
+                bodies.push(body);
                 if let Some((_, reply)) = routes.iter().find(|(p, _)| *p == path) {
                     let _ = socket.write_all(reply.as_bytes()).await;
                 }
             }
             (seen, bodies)
-        });
-        (port, server)
+        })
     }
 
     fn flow_for(url: &str) -> LoginFlow {
@@ -1358,7 +1371,7 @@ mod tests {
     async fn record_heads(
         routes: Vec<(&'static str, String)>,
     ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::AsyncWriteExt;
 
         let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -1368,29 +1381,15 @@ mod tests {
             let mut heads = Vec::new();
             let idle = std::time::Duration::from_millis(500);
             loop {
-                let Ok(Ok((stream, _))) = tokio::time::timeout(idle, socket.accept()).await else {
+                let Ok(Ok((mut stream, _))) = tokio::time::timeout(idle, socket.accept()).await
+                else {
                     return heads;
                 };
-                let mut reader = BufReader::new(stream);
-                let mut head = String::new();
-                let mut line = String::new();
-                // A blank line ("\r\n") ends the head.
-                while reader.read_line(&mut line).await.unwrap_or(0) > 2 {
-                    head.push_str(&line);
-                    line.clear();
-                }
-                let length: usize = head
-                    .lines()
-                    .filter_map(|l| l.split_once(':'))
-                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
-                    .and_then(|(_, v)| v.trim().parse().ok())
-                    .unwrap_or(0);
-                let mut body = vec![0; length];
-                let _ = reader.read_exact(&mut body).await;
+                let (head, _) = crate::tls::tests::read_request(&mut stream, idle).await;
                 let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
                 heads.push(head);
                 if let Some((_, reply)) = routes.iter().find(|(p, _)| *p == path) {
-                    let _ = reader.get_mut().write_all(reply.as_bytes()).await;
+                    let _ = stream.write_all(reply.as_bytes()).await;
                 }
             }
         });
@@ -1486,7 +1485,8 @@ mod tests {
         server: tokio::task::JoinHandle<Vec<String>>,
     ) {
         let url = format!("http://127.0.0.1:{port}/login");
-        let client = AcceleratedClient::from_session(&entry).unwrap();
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let client = AcceleratedClient::from_test_session(&entry, server_addr).unwrap();
 
         let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
 
@@ -1553,7 +1553,8 @@ mod tests {
         let (port, server) = record_heads(routes).await;
         let url = format!("http://127.0.0.1:{port}/app");
         let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
-        let client = AcceleratedClient::from_session(&entry).unwrap();
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let client = AcceleratedClient::from_test_session(&entry, server_addr).unwrap();
 
         let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
 
@@ -1596,7 +1597,8 @@ mod tests {
         let (port, server) = record_heads(cookie_routes()).await;
         let url = format!("http://127.0.0.1:{port}/login");
         let entry = crate::session::build_transient_entry(Some("seed=1"), Some(&url)).unwrap();
-        let client = AcceleratedClient::from_client(entry.client).unwrap();
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let client = AcceleratedClient::from_test_session(&entry, server_addr).unwrap();
 
         let result = flow_using(&url, client, None).login(&url).await;
 
@@ -1652,6 +1654,524 @@ mod tests {
             message.contains("Refusing to submit credentials to evil.example"),
             "{message}"
         );
+    }
+
+    /// A target that posts straight to `url` as the login page.
+    fn target_at(url: &str) -> SecretTarget<'_> {
+        SecretTarget {
+            login_url: url,
+            action_url: url.to_owned(),
+            content_type: "application/x-www-form-urlencoded",
+            transport: SecretTransport::of(url),
+        }
+    }
+
+    #[tokio::test]
+    async fn s2a2_a_redirect_off_host_after_the_password_post_is_never_followed() {
+        for status in ["301 Moved Permanently", "302 Found", "303 See Other"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let routes = vec![
+                (
+                    "/login",
+                    redirect(status, &format!("http://localhost:{port}/x")),
+                ),
+                ("/x", page("<p>elsewhere</p>")),
+            ];
+            let server = serve_with(listener, routes);
+            let login = format!("http://127.0.0.1:{port}/login");
+            let client = AcceleratedClient::new_http1_only().unwrap();
+            let mut target = target_at(&login);
+
+            let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
+
+            let (seen, _) = server.await.unwrap();
+            assert_eq!(seen, ["POST /login"], "{status}: the hop was sent");
+            let error = result.expect_err("an off-host hop must be refused");
+            let message = error.to_string();
+            assert!(
+                message.contains("Refusing to submit credentials to localhost"),
+                "{status}: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn s2a2_a_307_or_308_to_another_port_of_the_host_is_refused() {
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let other_port = other.local_addr().unwrap().port();
+            let other_server = serve_with(other, vec![("/x", page("<p>other</p>"))]);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let to = format!("http://127.0.0.1:{other_port}/x");
+            let server = serve_with(listener, vec![("/login", redirect(status, &to))]);
+            let login = format!("http://127.0.0.1:{port}/login");
+            let client = AcceleratedClient::new_http1_only().unwrap();
+            let mut target = target_at(&login);
+
+            let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
+
+            let (seen, _) = server.await.unwrap();
+            let (other_seen, other_bodies) = other_server.await.unwrap();
+            assert_eq!(seen, ["POST /login"], "{status}");
+            assert!(
+                other_seen.is_empty() && other_bodies.is_empty(),
+                "{status}: the password reached another port: {other_seen:?}"
+            );
+            let error = result.expect_err("another origin must be refused");
+            let message = error.to_string();
+            assert!(
+                message.contains("Refusing to submit credentials"),
+                "{status}: {message}"
+            );
+        }
+    }
+
+    fn password_form(action: &str) -> Form {
+        Form {
+            action: action.to_string(),
+            method: "POST".to_string(),
+            enctype: "application/x-www-form-urlencoded".to_string(),
+            fields: std::collections::HashMap::from([(
+                "password".to_string(),
+                "hunter2".to_string(),
+            )]),
+            hidden_fields: std::collections::HashMap::new(),
+            is_login_form: true,
+        }
+    }
+
+    /// The clients built from reqwest clients the caller supplied: nab cannot
+    /// tell what their redirect policy, proxy or cookie jar do.
+    fn caller_built_clients() -> Vec<(&'static str, AcceleratedClient)> {
+        let plain = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+                .build()
+                .unwrap()
+        };
+        vec![
+            (
+                "from_client",
+                AcceleratedClient::from_client(plain()).unwrap(),
+            ),
+            (
+                "from_clients",
+                AcceleratedClient::from_clients(plain(), plain()).unwrap(),
+            ),
+            (
+                "from_clients_with_profile",
+                AcceleratedClient::from_clients_with_profile(
+                    plain(),
+                    plain(),
+                    crate::random_profile(),
+                )
+                .unwrap(),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn s2a2_a_caller_built_client_sends_no_password() {
+        for (name, client) in caller_built_clients() {
+            let (port, server) = serve(vec![("/session", page("<p>Welcome</p>"))]).await;
+            let login = format!("http://127.0.0.1:{port}/login");
+            let form = password_form(&format!("http://127.0.0.1:{port}/session"));
+
+            let result = submit_secret_form(&client, &login, &login, &form).await;
+
+            let (seen, bodies) = server.await.unwrap();
+            assert!(
+                seen.is_empty(),
+                "{name}: the server got {seen:?} {bodies:?}"
+            );
+            assert!(result.is_err(), "{name}: the submission reported success");
+        }
+    }
+
+    #[tokio::test]
+    async fn s2a2_a_caller_built_client_with_supplied_cookies_sends_no_request() {
+        for (name, client) in caller_built_clients() {
+            let (port, server) = serve(cookie_routes()).await;
+            let url = format!("http://127.0.0.1:{port}/login");
+
+            let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
+
+            let (seen, _) = server.await.unwrap();
+            assert!(seen.is_empty(), "{name}: the server got {seen:?}");
+            assert!(result.is_err(), "{name}: the login reported success");
+        }
+    }
+
+    #[tokio::test]
+    async fn s2a2_every_followed_status_makes_one_follow_up_request() {
+        // A pin: the base already follows each of these exactly once.
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let (port, server) = serve(vec![
+                ("/login", redirect(status, "/next")),
+                ("/next", page("<p>next</p>")),
+            ])
+            .await;
+            let login = format!("http://127.0.0.1:{port}/login");
+            let client = AcceleratedClient::new_http1_only().unwrap();
+            let mut target = target_at(&login);
+
+            let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
+
+            let (seen, bodies) = server.await.unwrap();
+            assert_eq!(seen.len(), 2, "{status}: {seen:?}");
+            assert_eq!(seen[0], "POST /login", "{status}");
+            let replayed = status.starts_with("307") || status.starts_with("308");
+            assert_eq!(seen[1].starts_with("POST"), replayed, "{status}: {seen:?}");
+            assert_eq!(bodies[1].is_empty(), !replayed, "{status}: {bodies:?}");
+            assert!(result.unwrap().status().is_success(), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn s2a2_a_redirect_without_a_location_is_returned_not_followed() {
+        for status in [
+            "301 Moved Permanently",
+            "302 Found",
+            "303 See Other",
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+        ] {
+            let reply =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let (port, server) = serve(vec![("/login", reply)]).await;
+            let login = format!("http://127.0.0.1:{port}/login");
+            let client = AcceleratedClient::new_http1_only().unwrap();
+            let mut target = target_at(&login);
+
+            let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
+
+            let (seen, _) = server.await.unwrap();
+            assert_eq!(seen, ["POST /login"], "{status}");
+            assert!(result.is_ok(), "{status}: {:?}", result.as_ref().err());
+            let response = result.unwrap();
+            assert_eq!(
+                response.status().as_u16(),
+                status[..3].parse::<u16>().unwrap(),
+                "{status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn s2a2_an_https_password_post_is_never_followed_to_plain_http() {
+        let (plain_port, plain_server) = serve(vec![("/verify", page("<p>plain</p>"))]).await;
+        let to = format!("http://localhost:{plain_port}/verify");
+        let (port, builder, https_server) =
+            crate::tls::tests::https_login_server(redirect("303 See Other", &to)).await;
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+        let login = format!("https://localhost:{port}/login");
+        let mut target = target_at(&login);
+
+        let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
+
+        // Control: the TLS handshake worked and the password POST arrived.
+        let (https_head, https_body) = https_server.await.unwrap();
+        assert!(https_head.starts_with("POST /login "), "{https_head}");
+        assert_eq!(https_body, "password=hunter2");
+        let (plain_seen, _) = plain_server.await.unwrap();
+        assert!(
+            plain_seen.is_empty(),
+            "the hop reached plain HTTP: {plain_seen:?}"
+        );
+        let error = result.expect_err("an HTTPS to HTTP hop must be refused");
+        let message = error.to_string();
+        assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn r2_an_https_hop_between_two_http_login_pages_keeps_the_password_on_https() {
+        // http /login -> https /hop -> http /form: the form page and its
+        // action are plain HTTP, but the flow passed through HTTPS.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let back = format!("http://127.0.0.1:{port}/form");
+        let (https_port, builder, https_server) =
+            crate::tls::tests::https_login_server(redirect("302 Found", &back)).await;
+        let hop = format!("https://localhost:{https_port}/hop");
+        let plain_server = serve_with(
+            listener,
+            vec![
+                ("/login", redirect("302 Found", &hop)),
+                ("/form", page(LOGIN_FORM)),
+                ("/session", page("<p>Welcome</p>")),
+            ],
+        );
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+
+        let result = flow_using(&url, client, None).login(&url).await;
+
+        let (https_head, _) = https_server.await.unwrap();
+        assert!(https_head.starts_with("GET /hop "), "{https_head}");
+        let (seen, _) = plain_server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "GET /form"]);
+        let message = result.expect_err("no password over HTTP").to_string();
+        assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn r2_a_named_session_login_page_is_approved_before_it_is_fetched() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
+        let client = AcceleratedClient::from_session(&entry).unwrap();
+
+        let result = flow_using(&url, client, None).login(&url).await;
+
+        // Loopback is denied for a named session, the first GET included.
+        assert_eq!(server.await.unwrap(), Vec::<String>::new());
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn r2_a_303_then_a_307_never_sends_the_password_again() {
+        let (port, server) = serve(vec![
+            ("/session", redirect("303 See Other", "/step")),
+            ("/step", redirect("307 Temporary Redirect", "/final")),
+            ("/final", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let login = format!("http://127.0.0.1:{port}/session");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let mut target = target_at(&login);
+
+        let result = post_secret(&client, &mut target, &[], "password=hunter2").await;
+
+        let (seen, bodies) = server.await.unwrap();
+        assert_eq!(seen, ["POST /session", "GET /step", "GET /final"]);
+        assert_eq!(bodies, ["password=hunter2", "", ""]);
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    // ── login_with_password: a typed username and password ──────────────
+
+    /// The name/value pairs of a form body, sorted.
+    fn form_pairs(body: &str) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    #[tokio::test]
+    async fn typed_g1_a_named_session_login_page_is_approved_before_it_is_fetched() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
+        let client = AcceleratedClient::from_session(&entry).unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        // Loopback is denied for a named session, the first GET included.
+        assert_eq!(server.await.unwrap(), Vec::<String>::new());
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn typed_g2_an_https_hop_between_two_http_pages_keeps_the_password_on_https() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let back = format!("http://127.0.0.1:{port}/form");
+        let (https_port, builder, https_server) =
+            crate::tls::tests::https_login_server(redirect("302 Found", &back)).await;
+        let hop = format!("https://localhost:{https_port}/hop");
+        let plain_server = serve_with(
+            listener,
+            vec![
+                ("/login", redirect("302 Found", &hop)),
+                ("/form", page(LOGIN_FORM)),
+                ("/session", page("<p>Welcome</p>")),
+            ],
+        );
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let (https_head, _) = https_server.await.unwrap();
+        assert!(https_head.starts_with("GET /hop "), "{https_head}");
+        let (seen, _) = plain_server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "GET /form"]);
+        let message = result.expect_err("no password over HTTP").to_string();
+        assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn typed_g5_a_search_form_before_the_login_form_never_gets_the_password() {
+        const PAGE: &str = r#"<form method="post" action="search"><input name="q"></form>
+            <form method="post" action="session"><input name="username">
+            <input type="password" name="password"></form>"#;
+        let (port, server) = serve(vec![
+            ("/login", page(PAGE)),
+            ("/session", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session"]);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn typed_g6_the_credentials_fill_the_form_s_own_fields_only() {
+        const FORM: &str = r#"<form method="post" action="session">
+            <input name="auth-email"><input type="password" name="auth-password"></form>"#;
+        let (port, server) = serve(vec![
+            ("/login", page(FORM)),
+            ("/session", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = login_with_password(client, &url, "me@example.com", "hunter2", None).await;
+
+        let (seen, bodies) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session"]);
+        let expected = [
+            ("auth-email".to_owned(), "me@example.com".to_owned()),
+            ("auth-password".to_owned(), "hunter2".to_owned()),
+        ];
+        assert_eq!(form_pairs(&bodies[1]), expected);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn typed_r2b_the_password_goes_to_the_password_input_whatever_its_name() {
+        const FORM: &str = r#"<form method="post" action="session">
+            <input name="login"><input type="password" name="secret_value"></form>"#;
+        let (port, server) = serve(vec![
+            ("/login", page(FORM)),
+            ("/session", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let (seen, bodies) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session"]);
+        let expected = [
+            ("login".to_owned(), "me".to_owned()),
+            ("secret_value".to_owned(), "hunter2".to_owned()),
+        ];
+        assert_eq!(form_pairs(&bodies[1]), expected);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn typed_r2b_two_unmarked_password_inputs_are_refused_before_sending() {
+        const FORM: &str = r#"<form method="post" action="session">
+            <input name="username"><input type="password" name="password">
+            <input type="password" name="password_confirm"></form>"#;
+        let (port, server) = serve(vec![
+            ("/login", page(FORM)),
+            ("/session", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login"], "nothing is submitted");
+        let message = result.expect_err("ambiguous password field").to_string();
+        assert!(message.contains("2 password fields"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn typed_r2b_of_two_password_inputs_the_current_password_one_is_used() {
+        const FORM: &str = r#"<form method="post" action="session">
+            <input name="username">
+            <input type="password" name="new_pw" autocomplete="new-password">
+            <input type="password" name="pw" autocomplete="current-password"></form>"#;
+        let (port, server) = serve(vec![
+            ("/login", page(FORM)),
+            ("/session", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let (_, bodies) = server.await.unwrap();
+        let expected = [
+            ("new_pw".to_owned(), String::new()),
+            ("pw".to_owned(), "hunter2".to_owned()),
+            ("username".to_owned(), "me".to_owned()),
+        ];
+        assert_eq!(form_pairs(&bodies[1]), expected);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn typed_g7_supplied_cookies_reach_the_login_page_and_the_post() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result =
+            login_with_password(client, &url, "me", "hunter2", Some("seed=1".to_owned())).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(sent_cookies(&heads[0]), ["seed=1"]);
+        assert_eq!(sent_cookies(&heads[1]), ["csrf=t1", "seed=1"]);
+        assert!(result.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn typed_a_login_form_shown_again_is_a_rejected_login() {
+        let (port, server) = serve(vec![
+            ("/login", page(LOGIN_FORM)),
+            ("/session", page(LOGIN_FORM)),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session"]);
+        let message = result.expect_err("not a login").to_string();
+        assert!(message.contains("Login rejected"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn typed_a_named_session_login_sends_the_session_and_site_cookies() {
+        let (port, server) = record_heads(cookie_routes()).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let entry = crate::session::build_transient_entry(Some("old=0"), Some(&url)).unwrap();
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let client = AcceleratedClient::from_test_session(&entry, server_addr).unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(sent_cookies(&heads[1]), ["csrf=t1", "old=0"]);
+        assert!(result.unwrap().success);
     }
 
     #[test]

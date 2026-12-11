@@ -38,6 +38,10 @@ reqwest = { version = "0.13", default-features = false, features = [
     "multipart",         # Multipart form data (audio upload to vLLM/OpenAI ASR endpoints)
     "socks",             # SOCKS5 proxy support (required for Tor routing)
 ] }
+# reqwest's own per-URL proxy decision (env proxies + NO_PROXY), so a login
+# pins the address of every request a proxy does not carry. Already in the
+# tree through reqwest, at the same version and feature.
+hyper-util = { version = "0.1.21", default-features = false, features = ["client-proxy"] }
 
 # HTTP/3 + QUIC (0-RTT connection resumption)
 # Latest compatible versions as of 2026-01

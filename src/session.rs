@@ -14,6 +14,7 @@
 //!
 //! **LRU eviction**: when the in-memory store is full (32 sessions), the
 //! least-recently-used session is flushed to disk before being dropped.
+//! A session a caller still holds (a login running on it) is never evicted.
 //!
 //! **Cookie seeding**: when a `Cookie:` request header string is provided at
 //! session creation, each `name=value` pair is stored for the seed URL's
@@ -29,7 +30,7 @@
 //! # async fn example() -> anyhow::Result<()> {
 //! let store = SessionStore::new();
 //! let entry = store.get_or_create("github", None, None).await?;
-//! // Use entry.client for requests — cookies persist automatically.
+//! // Use entry.client() for requests — cookies persist automatically.
 //! # Ok(())
 //! # }
 //! ```
@@ -82,15 +83,38 @@ type SessionJar = CookieStoreMutex;
 #[derive(Clone)]
 pub struct SessionEntry {
     /// HTTP client built against this session's cookie store.
-    pub client: Client,
+    client: Client,
     /// The browser fingerprint pinned at session creation.
-    pub profile: BrowserProfile,
+    profile: BrowserProfile,
     /// Shared cookie store (also owned by `client`).
-    pub jar: Arc<SessionJar>,
+    jar: Arc<SessionJar>,
     /// Monotonic timestamp of the last access (for LRU eviction).
-    pub last_used: Instant,
-    /// Monotonic timestamp of session creation.
-    pub created_at: Instant,
+    last_used: Instant,
+    /// Shared by every clone of this entry and by nothing else: while a
+    /// caller holds a clone (a login running on the session), the count is
+    /// above one and eviction leaves the entry in the store, so saving the
+    /// session by name saves this entry.
+    in_use: Arc<()>,
+}
+
+impl SessionEntry {
+    /// The HTTP client built against this session's cookie store.
+    #[must_use]
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// The browser fingerprint pinned at session creation.
+    #[must_use]
+    pub fn profile(&self) -> &BrowserProfile {
+        &self.profile
+    }
+
+    /// The cookie store shared with [`Self::client`].
+    #[must_use]
+    pub fn jar(&self) -> &Arc<SessionJar> {
+        &self.jar
+    }
 }
 
 /// Thread-safe store of named [`SessionEntry`] values with LRU eviction.
@@ -523,8 +547,36 @@ fn decrypt_session_payload(
     serde_json::from_slice(&plaintext).context("Failed to deserialize decrypted session payload")
 }
 
-fn build_reqwest_client(profile: &BrowserProfile, jar: Arc<SessionJar>) -> Result<Client> {
-    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+/// How a session's own client follows redirects: a bounded chain, each hop
+/// checked against the SSRF policy.
+fn session_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= DEFAULT_MAX_REDIRECTS as usize {
+            return attempt.error(format!(
+                "too many redirects (>{DEFAULT_MAX_REDIRECTS}) in session request"
+            ));
+        }
+        // Session redirects honour the env-level SSRF opt-out
+        // (NAB_SSRF_ALLOW_PRIVATE / NAB_SSRF_ALLOWLIST). Per-call MCP/CLI
+        // overrides do not flow through this reqwest redirect closure.
+        let ssrf_policy = crate::ssrf::SsrfPolicy::from_env();
+        if let Err(error) = validate_redirect_target_with_policy(attempt.url(), &ssrf_policy) {
+            return attempt.error(error.to_string());
+        }
+        attempt.follow()
+    })
+}
+
+/// The one place a session's reqwest client is built; `redirect` and the
+/// optional `pinned` host address are the only things that vary between the
+/// session's own client and any twin.
+fn build_reqwest_client(
+    profile: &BrowserProfile,
+    jar: Arc<SessionJar>,
+    redirect: reqwest::redirect::Policy,
+    pinned: Option<(&str, std::net::SocketAddr)>,
+) -> Result<Client> {
+    let mut builder = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .pool_max_idle_per_host(5)
         .pool_idle_timeout(Duration::from_secs(90))
         .tcp_keepalive(Duration::from_mins(1))
@@ -536,25 +588,25 @@ fn build_reqwest_client(profile: &BrowserProfile, jar: Arc<SessionJar>) -> Resul
         .default_headers(profile.to_headers())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= DEFAULT_MAX_REDIRECTS as usize {
-                return attempt.error(format!(
-                    "too many redirects (>{DEFAULT_MAX_REDIRECTS}) in session request"
-                ));
-            }
-            // Session redirects honour the env-level SSRF opt-out
-            // (NAB_SSRF_ALLOW_PRIVATE / NAB_SSRF_ALLOWLIST). Per-call MCP/CLI
-            // overrides do not flow through this reqwest redirect closure.
-            let ssrf_policy = crate::ssrf::SsrfPolicy::from_env();
-            if let Err(error) = validate_redirect_target_with_policy(attempt.url(), &ssrf_policy) {
-                return attempt.error(error.to_string());
-            }
-            attempt.follow()
-        }))
+        .redirect(redirect)
         .http2_adaptive_window(true)
-        .cookie_provider(jar)
+        .cookie_provider(jar);
+    if let Some((host, addr)) = pinned {
+        builder = builder.resolve(host, addr);
+    }
+    builder
         .build()
         .context("Failed to build session reqwest client")
+}
+
+/// A redirect-free client for a credential POST on a session's own network
+/// path: the session's profile, TLS and cookie store, optionally pinned.
+pub(crate) fn build_secret_twin(
+    profile: &BrowserProfile,
+    jar: Arc<SessionJar>,
+    pinned: Option<(&str, std::net::SocketAddr)>,
+) -> Result<Client> {
+    build_reqwest_client(profile, jar, reqwest::redirect::Policy::none(), pinned)
 }
 
 /// Build a new [`SessionEntry`] with an optional seed cookie string.
@@ -566,14 +618,13 @@ fn build_session_entry(seed_cookies: Option<&str>, seed_url: Option<&str>) -> Re
         seed_jar(&jar, cookie_str, seed_url)?;
     }
 
-    let client = build_reqwest_client(&profile, Arc::clone(&jar))?;
-    let now = Instant::now();
+    let client = build_reqwest_client(&profile, Arc::clone(&jar), session_redirect_policy(), None)?;
     Ok(SessionEntry {
         client,
         profile,
         jar,
-        last_used: now,
-        created_at: now,
+        last_used: Instant::now(),
+        in_use: Arc::default(),
     })
 }
 
@@ -705,14 +756,18 @@ fn read_session_in(name: &str, state_dir: &Path) -> Result<StoredSession> {
     .context("Failed to rebuild session cookie store from persisted payload")?;
 
     let jar = Arc::new(SessionJar::new(cookie_store));
-    let client = build_reqwest_client(&payload.profile, Arc::clone(&jar))?;
-    let now = Instant::now();
+    let client = build_reqwest_client(
+        &payload.profile,
+        Arc::clone(&jar),
+        session_redirect_policy(),
+        None,
+    )?;
     Ok(StoredSession::Loaded(Box::new(SessionEntry {
         client,
         profile: payload.profile,
         jar,
-        last_used: now,
-        created_at: now,
+        last_used: Instant::now(),
+        in_use: Arc::default(),
     })))
 }
 
@@ -780,10 +835,14 @@ pub(crate) fn import_cookie_header(
     store.set_cookies(&mut values.iter(), url);
 }
 
-/// Remove the session with the oldest `last_used` timestamp from `map`.
+/// Remove the session with the oldest `last_used` timestamp from `map`,
+/// among those no caller holds. When every session is held, none is removed
+/// and the store is over [`MAX_SESSIONS`] until one is released and a later
+/// eviction runs.
 fn evict_lru(map: &mut HashMap) {
     let lru_key = map
         .iter()
+        .filter(|(_, value)| Arc::strong_count(&value.in_use) == 1)
         .min_by_key(|(_, value)| value.last_used)
         .map(|(key, _)| key.clone());
 
@@ -949,6 +1008,35 @@ mod tests {
             !store.contains("session-1").await,
             "session-1 should be evicted"
         );
+    }
+
+    #[tokio::test]
+    async fn lru_eviction_skips_a_session_a_caller_still_holds() {
+        let store = SessionStore::new();
+        let held = store.get_or_create("held-lru", None, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        for i in 1..MAX_SESSIONS {
+            store
+                .get_or_create(&format!("held-lru-{i}"), None, None)
+                .await
+                .unwrap();
+        }
+
+        // `held-lru` is the least recently used, but a login still holds it.
+        store
+            .get_or_create("held-lru-new", None, None)
+            .await
+            .unwrap();
+
+        assert!(store.contains("held-lru").await, "a held session survives");
+        assert!(
+            !store.contains("held-lru-1").await,
+            "the oldest session nobody holds goes instead"
+        );
+        // Saving by name saves the very entry the caller holds.
+        let stored = store.get_or_create("held-lru", None, None).await.unwrap();
+        assert!(Arc::ptr_eq(stored.jar(), held.jar()));
+        store.persist("held-lru").await.unwrap();
     }
 
     // ── touch ────────────────────────────────────────────────────────────────

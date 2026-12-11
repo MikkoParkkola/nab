@@ -853,12 +853,12 @@ fn check_every_answer(
     Ok(())
 }
 
-/// Where a 3xx response sends the browser: `location` resolved against
-/// `request_url`, for 301/302/303/307/308 only (a 300 or 304 body is rendered,
-/// not followed). `None` for any other status, a missing `Location` or an
-/// unparseable request URL. A `Location` that does not resolve is returned
-/// as-is so [`validate_browser_request`] refuses it.
-#[cfg(any(feature = "browser", test))]
+/// Where a 3xx response sends the browser, or the next hop of a login's
+/// checked transport: `location` resolved against `request_url`, for
+/// 301/302/303/307/308 only (a 300 or 304 body is rendered, not followed).
+/// `None` for any other status, a missing `Location` or an unparseable
+/// request URL. A `Location` that does not resolve is returned as-is, so the
+/// caller's own check refuses it.
 #[must_use]
 pub(crate) fn redirect_location(
     request_url: &str,

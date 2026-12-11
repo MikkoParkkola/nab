@@ -8,23 +8,18 @@
 //! - Cookie resolution logic that stitches the above together
 
 use std::collections::BTreeMap;
-use std::fmt::Write as FmtWrite;
 use std::sync::Arc;
 
 use rust_mcp_sdk::McpServer;
 use rust_mcp_sdk::schema::{
-    CallToolResult, ElicitFormSchema, ElicitRequestFormParams, ElicitRequestParams,
-    ElicitRequestUrlParams, ElicitResultAction, ElicitResultContent, ElicitResultContentPrimitive,
-    LegacyTitledEnumSchema, PrimitiveSchemaDefinition, StringSchema, TextContent,
-    TitledMultiSelectEnumSchema, TitledMultiSelectEnumSchemaItems,
-    TitledMultiSelectEnumSchemaItemsAnyOfItem, schema_utils::CallToolError,
+    ElicitFormSchema, ElicitRequestFormParams, ElicitRequestParams, ElicitRequestUrlParams,
+    ElicitResultAction, ElicitResultContent, ElicitResultContentPrimitive, LegacyTitledEnumSchema,
+    PrimitiveSchemaDefinition, StringSchema, TitledMultiSelectEnumSchema,
+    TitledMultiSelectEnumSchemaItems, TitledMultiSelectEnumSchemaItemsAnyOfItem,
+    schema_utils::CallToolError,
 };
 
 use nab::CookieSource;
-use nab::content::ContentRouter;
-
-use crate::structured::truncate_markdown;
-use crate::tools::get_client;
 
 // ─── Elicitation helpers ──────────────────────────────────────────────────────
 
@@ -136,76 +131,6 @@ pub(crate) async fn elicit_credential_choice(
 /// Index named by an option id, if it is one of the `count` offered.
 pub(crate) fn parse_choice(id: &str, count: usize) -> Option<usize> {
     id.parse().ok().filter(|i| *i < count)
-}
-
-/// Perform a credential-based login using a manually-provided username + password.
-///
-/// This path is used when no 1Password entry exists and the user supplies
-/// credentials via elicitation.  The `LoginFlow` cannot be used here because
-/// it pulls credentials from 1Password internally, so we fall back to the
-/// form-submission path (`SubmitTool`-style).
-pub(crate) async fn run_login_with_credentials(
-    url: &str,
-    username: &str,
-    password: &str,
-    mut output: String,
-) -> Result<CallToolResult, CallToolError> {
-    let client = get_client().await;
-
-    let page = client
-        .fetch(url)
-        .await
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-    // The final URL after redirects: the form is resolved against it, and an
-    // HTTPS page forbids posting the password over HTTP.
-    let page_url = page.url().to_string();
-    let page_html = page
-        .text()
-        .await
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-
-    let mut forms =
-        nab::Form::parse_all(&page_html).map_err(|e| CallToolError::from_message(e.to_string()))?;
-
-    if forms.is_empty() {
-        return Err(CallToolError::from_message("No login form found on page"));
-    }
-
-    let mut form = forms.remove(0);
-    let _ = writeln!(output, "   Form: {} {}", form.method, form.action);
-
-    // Best-effort field injection: typical login forms use username/email + password.
-    form.fields
-        .entry("username".into())
-        .or_insert_with(|| username.to_string());
-    form.fields
-        .entry("email".into())
-        .or_insert_with(|| username.to_string());
-    form.fields.insert("password".into(), password.to_string());
-
-    // Same protections as the 1Password login flow: only to this page's host,
-    // never downgraded to HTTP, never resent by a redirect.
-    let response = nab::login::submit_secret_form(client, url, &page_url, &form)
-        .await
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-
-    let _ = writeln!(output, "   Status: {status}\n");
-
-    let router = ContentRouter::new();
-    let conversion = router
-        .convert(body.as_bytes(), "text/html")
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-
-    output.push_str(&truncate_markdown(&conversion.markdown, 4000));
-    Ok(CallToolResult::text_content(vec![TextContent::from(
-        output,
-    )]))
 }
 
 /// Extract a string value from the elicitation response content map.
@@ -329,9 +254,12 @@ pub(crate) async fn elicit_oauth_url(
 /// Resolve the cookie header to use for login.
 ///
 /// When `explicit_cookies` is provided (the tool's `cookies` parameter), use it
-/// directly.  Otherwise, offer multi-select elicitation so the user can choose
-/// one or more browser cookie stores; cookies from all selected stores are
-/// concatenated with `"; "` as separator.
+/// directly.  Otherwise, for an HTTPS login URL, offer multi-select
+/// elicitation so the user can choose one or more browser cookie stores;
+/// cookies from all selected stores are concatenated with `"; "` as
+/// separator. A plain-HTTP login gets no browser cookies, and is not asked
+/// for them: they are picked by host name, and over HTTP they would go out
+/// in cleartext.
 ///
 /// # Errors
 ///
@@ -344,16 +272,14 @@ pub(crate) async fn resolve_login_cookies(
     if let Some(cookie) = explicit_cookies {
         return Ok(Some(cookie.to_string()));
     }
+    let Some(domain) = browser_cookie_host(url) else {
+        return Ok(None);
+    };
 
     let sources = elicit_cookie_sources(runtime, url).await?;
     if sources.is_empty() {
         return Ok(None);
     }
-
-    let domain = url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(std::string::ToString::to_string))
-        .unwrap_or_default();
 
     let combined = sources
         .iter()
@@ -369,6 +295,16 @@ pub(crate) async fn resolve_login_cookies(
     } else {
         Some(combined)
     })
+}
+
+/// The host whose browser cookies a login at `url` may use: only an HTTPS
+/// URL's, so cookies picked by host name never go out over plain HTTP.
+fn browser_cookie_host(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    url.host_str().map(str::to_owned)
 }
 
 // ─── Multi-select cookie source elicitation ───────────────────────────────────
@@ -473,5 +409,29 @@ pub(crate) fn extract_multiselect_field(
                 .collect()
         }
         Some(_) | None => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{browser_cookie_host, resolve_login_cookies};
+
+    #[test]
+    fn browser_cookies_are_offered_only_for_an_https_login() {
+        assert_eq!(
+            browser_cookie_host("https://example.com/login").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(browser_cookie_host("http://example.com/login"), None);
+        assert_eq!(browser_cookie_host("not a url"), None);
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_login_is_not_asked_for_browser_cookies() {
+        // No runtime: asking would fail, so Ok(None) shows nothing was asked.
+        let cookies = resolve_login_cookies("http://example.com/login", None, None).await;
+        assert!(matches!(cookies, Ok(None)));
+        let asked = resolve_login_cookies("https://example.com/login", None, None).await;
+        assert!(asked.is_err(), "an HTTPS login still asks");
     }
 }

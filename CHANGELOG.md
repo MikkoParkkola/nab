@@ -15,11 +15,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab context` and the MCP `fetch` tool report a refused site reader instead
   of falling back to a page that says the content was not found. Other reader
   failures still return `Ok(None)` and fall back as before.
+- **Breaking (library), deliberate:** the fields of `session::SessionEntry`
+  are private. Get an entry from `SessionStore::get_or_create` and read its
+  client, browser fingerprint and cookie store with `client()`, `profile()`
+  and `jar()`. `last_used` is internal to the store's eviction, and
+  `created_at` is removed; neither has a replacement.
 - **Breaking (library):** `nab::http_client::read_body_capped` now returns
   `(Bytes, bool)`, the flag being `true` only when bytes past the cap were
   discarded, and `SafeFetchResponse` has a new `truncated: bool` field.
   Code that calls `read_body_capped` or builds a `SafeFetchResponse` must
   be updated.
+- **Breaking (library):** `nab::login::submit_secret_form` is removed. Use
+  `nab::login::login_with_password(client, url, username, password,
+  cookies)`, which runs the whole checked login flow for a typed password:
+  the login page fetched with every hop checked (for a named session,
+  approved under the SSRF policy and pinned), the login form chosen and its
+  own fields filled, the supplied cookies sent, the reply checked, and an
+  MFA step with an OTP from SMS or email.
+- The MCP `login` tool runs a login with a username and password the user
+  enters through that same flow: it uses the named `session`, offers the
+  browser cookie stores, picks the login form instead of the first form on
+  the page, fills the form's own fields, can complete an MFA step, and
+  reports a login the site rejects (the login form shown again, an error
+  status) as an error.
 
 ### Fixed
 
