@@ -166,7 +166,7 @@ static WHATS_NEW: &[WhatsNew] = &[WhatsNew {
 
 /// Print "what's new" items for all versions strictly after `from` up to
 /// `current` (inclusive).
-fn print_whats_new(out: &mut dyn Write, from: &Version, current: &Version) {
+fn print_whats_new(out: &mut dyn Write, from: &Version, current: &Version) -> io::Result<()> {
     let items: Vec<&str> = WHATS_NEW
         .iter()
         .filter(|w| w.version > *from && w.version <= *current)
@@ -174,13 +174,14 @@ fn print_whats_new(out: &mut dyn Write, from: &Version, current: &Version) {
         .collect();
 
     if items.is_empty() {
-        return;
+        return Ok(());
     }
 
-    let _ = writeln!(out, "What's new since v{from}:");
+    writeln!(out, "What's new since v{from}:")?;
     for item in items {
-        let _ = writeln!(out, "  - {item}");
+        writeln!(out, "  - {item}")?;
     }
+    Ok(())
 }
 
 // ── Model hint registry ───────────────────────────────────────────────────────
@@ -232,12 +233,12 @@ pub struct UpgradeConfig {
 /// migration fails.
 pub fn check_upgrade() -> Result<()> {
     let current = current_version()?;
-    let out = &mut io::stderr();
+    let out = &mut BestEffort(io::stderr().lock());
 
     match read_stamp()? {
         None => {
             write_stamp(&current)?;
-            let _ = writeln!(out, "Welcome to nab {current}!");
+            writeln!(out, "Welcome to nab {current}!")?;
             Ok(())
         }
         Some(stamp) if stamp < current => run_upgrade_inner(out, &stamp, &current, false, false),
@@ -254,21 +255,32 @@ pub fn check_upgrade() -> Result<()> {
 
 /// `nab upgrade` subcommand entry point.
 ///
+/// Its report is the command's output, so a failed write or flush to stdout
+/// fails the command and the stamp is left as it was.
+///
 /// # Errors
 ///
-/// Same as [`check_upgrade`].
+/// Same as [`check_upgrade`], plus a failed write of the report.
 pub fn cmd_upgrade(cfg: &UpgradeConfig) -> Result<()> {
     let current = current_version()?;
-    let out = &mut io::stdout();
+    let out = &mut io::stdout().lock();
 
     let Some(stamp) = read_stamp()? else {
         if !cfg.quiet {
-            let _ = writeln!(out, "nab v{current} — fresh install, stamp created.");
+            if cfg.dry_run {
+                writeln!(
+                    out,
+                    "nab v{current} — fresh install; a real run creates the stamp (dry-run: nothing written)."
+                )?;
+            } else {
+                writeln!(out, "nab v{current} — fresh install, stamp created.")?;
+            }
         }
+        print_model_hints(out, &current, cfg.quiet)?;
+        out.flush()?;
         if !cfg.dry_run {
             write_stamp(&current)?;
         }
-        print_model_hints(out, &current, cfg.quiet);
         return Ok(());
     };
 
@@ -282,9 +294,10 @@ pub fn cmd_upgrade(cfg: &UpgradeConfig) -> Result<()> {
         }
         Ordering::Equal => {
             if !cfg.quiet {
-                let _ = writeln!(out, "nab {current} — already up to date.");
+                writeln!(out, "nab {current} — already up to date.")?;
             }
-            print_model_hints(out, &current, cfg.quiet);
+            print_model_hints(out, &current, cfg.quiet)?;
+            out.flush()?;
             Ok(())
         }
         Ordering::Less => run_upgrade_inner(out, &stamp, &current, cfg.dry_run, cfg.quiet),
@@ -293,6 +306,24 @@ pub fn cmd_upgrade(cfg: &UpgradeConfig) -> Result<()> {
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
+/// A writer that drops write errors.
+///
+/// The automatic startup notices go through it: a closed or full stderr must
+/// never fail the command they precede, nor stop the stamp being updated.
+struct BestEffort<W>(W);
+
+impl<W: Write> Write for BestEffort<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _ = self.0.write_all(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = self.0.flush();
+        Ok(())
+    }
+}
+
 /// Return the current binary version from `CARGO_PKG_VERSION`.
 fn current_version() -> Result<Version> {
     Version::parse(env!("CARGO_PKG_VERSION"))
@@ -300,8 +331,9 @@ fn current_version() -> Result<Version> {
 
 /// Run all pending migrations from `from` (exclusive) up to `to` (inclusive).
 ///
-/// Notices go to `out` on a best-effort basis: a closed stream never fails
-/// the upgrade.
+/// The whole report is written and flushed before the stamp is updated, so a
+/// write error from `out` leaves the stamp as it was. Callers that must not
+/// fail on output pass a [`BestEffort`] writer.
 fn run_upgrade_inner(
     out: &mut dyn Write,
     from: &Version,
@@ -315,12 +347,12 @@ fn run_upgrade_inner(
         .collect();
 
     if !quiet {
-        print_whats_new(out, from, to);
+        print_whats_new(out, from, to)?;
     }
 
     for migration in &pending {
         if !quiet {
-            let _ = writeln!(out, "  [migration] {}", migration.description);
+            writeln!(out, "  [migration] {}", migration.description)?;
         }
         if !dry_run {
             (migration.run)()
@@ -328,31 +360,35 @@ fn run_upgrade_inner(
         }
     }
 
-    if !dry_run {
-        write_stamp(to)?;
-    } else if !quiet {
-        let _ = writeln!(out, "  (dry-run: stamp not updated)");
+    if dry_run && !quiet {
+        writeln!(out, "  (dry-run: stamp not updated)")?;
     }
 
-    print_model_hints(out, to, quiet);
+    print_model_hints(out, to, quiet)?;
 
     if !quiet {
-        let _ = writeln!(out, "nab upgraded v{from} → v{to}");
+        writeln!(out, "nab upgraded v{from} → v{to}")?;
+    }
+    out.flush()?;
+
+    if !dry_run {
+        write_stamp(to)?;
     }
 
     Ok(())
 }
 
 /// Print hints for any installed model that could be updated.
-fn print_model_hints(out: &mut dyn Write, current: &Version, quiet: bool) {
+fn print_model_hints(out: &mut dyn Write, current: &Version, quiet: bool) -> io::Result<()> {
     if quiet {
-        return;
+        return Ok(());
     }
     for hint in MODEL_HINTS {
         if *current >= hint.available_since && super::models::read_version(hint.name).is_some() {
-            let _ = writeln!(out, "  hint [{}] {}", hint.name, hint.hint);
+            writeln!(out, "  hint [{}] {}", hint.name, hint.hint)?;
         }
     }
+    Ok(())
 }
 
 /// Print a one-line completion summary (kept for potential future use by
@@ -641,6 +677,42 @@ mod tests {
         assert!(text.contains("nab upgraded v0.0.1 → v0.7.1"), "got: {text}");
         assert!(text.contains("What's new since v0.0.1:"), "got: {text}");
         assert!(text.contains("(dry-run: stamp not updated)"), "got: {text}");
+    }
+
+    /// A writer whose every write and flush fails, like a full or closed pipe.
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("write refused"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush refused"))
+        }
+    }
+
+    /// The explicit command's report must not fail silently: a write error
+    /// comes back as an error.
+    #[test]
+    fn run_upgrade_inner_propagates_a_failed_report_write() {
+        let from = Version::parse("0.0.1").unwrap();
+        let to = Version::parse("0.7.1").unwrap();
+
+        let result = run_upgrade_inner(&mut FailingWriter, &from, &to, true, false);
+
+        assert!(result.is_err(), "a failed report write must be an error");
+    }
+
+    /// The automatic notices go through `BestEffort`, which drops write errors.
+    #[test]
+    fn best_effort_writer_drops_write_errors() {
+        let from = Version::parse("0.0.1").unwrap();
+        let to = Version::parse("0.7.1").unwrap();
+
+        let result = run_upgrade_inner(&mut BestEffort(FailingWriter), &from, &to, true, false);
+
+        assert!(result.is_ok(), "got: {result:?}");
     }
 
     // ── Testable stamp path helpers ───────────────────────────────────────────
