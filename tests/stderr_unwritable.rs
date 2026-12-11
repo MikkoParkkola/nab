@@ -224,6 +224,37 @@ fn a_diff_that_cannot_be_written_fails_and_keeps_the_baseline() {
     );
 }
 
+/// The other direction stays as it was: a closed stdout (`nab fetch | head`)
+/// is a quiet success, not an error.
+#[test]
+fn a_closed_stdout_is_still_a_quiet_success() {
+    let profile = tempfile::tempdir().expect("profile dir");
+    seed_versions(profile.path(), 0);
+    let proxy = serve_once("hello");
+    let (reader, writer) = std::io::pipe().expect("create pipe");
+    drop(reader);
+    let output = command(
+        NAB,
+        profile.path(),
+        &[
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--format",
+            "json",
+            "--proxy",
+            &proxy,
+            "http://93.184.216.34/doc.txt",
+        ],
+        Sink::Writable,
+    )
+    .stdout(writer)
+    .output()
+    .expect("run nab");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
 /// The MCP server answers a tool call, and the next one, when its stderr is broken.
 #[test]
 fn nab_mcp_answers_tool_calls_with_a_broken_pipe_stderr() {
