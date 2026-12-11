@@ -805,7 +805,7 @@ mod tests {
         assert_eq!(options.cdp_url, cdp);
         assert_eq!(options.wait_ms, 2_500);
         assert_eq!(options.render_timeout, Duration::from_secs(90));
-        assert!(options.headers.is_empty());
+        assert_eq!(options.headers, []);
         let expected = serde_json::json!([{
             "name": "auth", "value": "v", "url": "https://a.test/p", "domain": ".a.test",
             "path": "/", "secure": true, "httpOnly": false,

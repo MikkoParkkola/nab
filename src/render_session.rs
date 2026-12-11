@@ -1191,13 +1191,10 @@ pub(crate) mod tests {
         json!({ "id": cmd["id"], "result": answer })
     }
 
-    pub(crate) async fn spawn_scripted_cdp(script: Peer) -> ScriptedCdp {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
-        let log = CommandLog::default();
-        let seen = log.clone();
-        let proxied = ProxyLog::default();
-        let proxied_by_peer = proxied.clone();
+    /// The events the peer sends after the target `Page.navigate` reply: the
+    /// script's own, the shown document's pause as `top_document` says, and
+    /// the main frame's commit.
+    fn navigation_events(script: &Peer) -> Vec<Value> {
         let mut after_navigate = script.after_navigate.clone();
         // Like Chrome, the shown document's response pauses at the hook,
         // carrying its navigation's loader id as its network id.
@@ -1233,6 +1230,17 @@ pub(crate) mod tests {
             "frame": { "id": "frame-main", "loaderId": "loader-1", "url": RENDERED_URL }
         });
         after_navigate.push(mock_cdp_event("Page.frameNavigated", &commit));
+        after_navigate
+    }
+
+    pub(crate) async fn spawn_scripted_cdp(script: Peer) -> ScriptedCdp {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let log = CommandLog::default();
+        let seen = log.clone();
+        let proxied = ProxyLog::default();
+        let proxied_by_peer = proxied.clone();
+        let after_navigate = navigation_events(&script);
         let peer_task = tokio::spawn(async move {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
@@ -1259,36 +1267,27 @@ pub(crate) mod tests {
                     page_traffic(&script, &cmd, &proxy_server, &proxied_by_peer).await;
                 if let Some(reply) = own_reply {
                     outgoing.push(reply);
-                    for value in outgoing {
-                        if ws
-                            .send(Message::Text(value.to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
+                } else {
+                    let reply = scripted_reply(&script, &cmd).await;
+                    if method.starts_with("Fetch.")
+                        && let Some(id) = cmd["params"]["requestId"].as_str()
+                    {
+                        unsettled.remove(id);
                     }
-                    continue;
-                }
-                let reply = scripted_reply(&script, &cmd).await;
-                if method.starts_with("Fetch.")
-                    && let Some(id) = cmd["params"]["requestId"].as_str()
-                {
-                    unsettled.remove(id);
-                }
-                if method == "Runtime.evaluate" {
-                    outgoing.extend(script.before_dom.iter().cloned());
-                }
-                outgoing.push(reply);
-                if method == "Page.navigate" {
-                    outgoing.extend(after_navigate.iter().cloned());
-                    load_due = true;
-                }
-                // Like Chrome, the page loads only once its paused requests
-                // are settled.
-                if load_due && unsettled.is_empty() {
-                    outgoing.push(mock_cdp_event("Page.loadEventFired", &json!({})));
-                    load_due = false;
+                    if method == "Runtime.evaluate" {
+                        outgoing.extend(script.before_dom.iter().cloned());
+                    }
+                    outgoing.push(reply);
+                    if method == "Page.navigate" {
+                        outgoing.extend(after_navigate.iter().cloned());
+                        load_due = true;
+                    }
+                    // Like Chrome, the page loads only once its paused
+                    // requests are settled.
+                    if load_due && unsettled.is_empty() {
+                        outgoing.push(mock_cdp_event("Page.loadEventFired", &json!({})));
+                        load_due = false;
+                    }
                 }
                 for value in outgoing {
                     if ws
@@ -2263,6 +2262,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// One SET rule row: the case, the main frame's commits as `(loader,
+    /// url)`, the paused documents, and whether the rule passes.
+    type SetRuleRow = (
+        &'static str,
+        Vec<(String, String)>,
+        Vec<DocumentRecord>,
+        bool,
+    );
+
     #[test]
     fn unadmitted_commit_is_a_set_rule() {
         let page = "https://a.test/p";
@@ -2270,7 +2278,7 @@ pub(crate) mod tests {
         let x = ("X".to_string(), page.to_string());
         let y = ("Y".to_string(), page.to_string());
         let admitted_w = record("W", "https://a.test/p#top", Admission::Admitted);
-        let rows: [(&str, Vec<(String, String)>, Vec<DocumentRecord>, bool); 6] = [
+        let rows: [SetRuleRow; 6] = [
             ("W only", vec![w(page)], vec![admitted_w], true),
             (
                 "W, unadmitted X, W again",
@@ -2465,7 +2473,7 @@ pub(crate) mod tests {
             assert_eq!(write["params"]["browserContextId"], "ctx-1", "{write}");
             assert!(write.get("sessionId").is_none(), "{write}");
         }
-        let set = writes
+        let caller_write = writes
             .iter()
             .find(|w| {
                 w["params"]["cookies"]
@@ -2474,7 +2482,10 @@ pub(crate) mod tests {
             })
             .expect("the caller's cookie was not set");
         let navigate = navigate_to(&sent, "http://1.1.1.1/page").unwrap();
-        let at = sent.iter().position(|c| std::ptr::eq(c, *set)).unwrap();
+        let at = sent
+            .iter()
+            .position(|c| std::ptr::eq(c, *caller_write))
+            .unwrap();
         assert!(at < navigate, "caller cookies set after navigating");
     }
 
