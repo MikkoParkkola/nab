@@ -323,7 +323,7 @@ where
     };
 
     // Post-process: strip markdown noise from html2md output
-    let (markdown, cut) = clean_page_markdown(&markdown, html);
+    let (markdown, dropped) = clean_page_markdown(&markdown, html);
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -345,20 +345,17 @@ where
         );
 
         // Opt-in fallback: Jina reader can render JS-heavy pages.
-        // Only attempt when we have a URL and local extraction failed.
-        if options.allow_jina_fallback
-            && let Some(page_url) = url
-            && let Some(jina_md) = jina_fetcher(page_url)
-        {
-            tracing::info!(
-                "Thin content recovered via Jina reader ({} chars)",
-                jina_md.len()
-            );
+        if let Some(jina_md) = jina_recovery(&options, url, &jina_fetcher) {
             return (jina_md, Vec::new());
         }
 
         // Remote fallback either wasn't enabled, had no URL, or failed.
-        warn_thin_output(small_pick_len.is_some(), thin_check_len, html.len(), cut);
+        warn_thin_output(
+            small_pick_len.is_some(),
+            thin_check_len,
+            html.len(),
+            dropped,
+        );
     }
 
     // Nothing at all from the page body: fall back to its article summary,
@@ -1161,6 +1158,27 @@ fn clean_markdown_noise(md: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Recover a thin page through the Jina reader. Only when the options allow it
+/// and a URL is known; `None` means the caller keeps its local result.
+fn jina_recovery<F>(
+    options: &HtmlConversionOptions,
+    url: Option<&str>,
+    jina_fetcher: &F,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if !options.allow_jina_fallback {
+        return None;
+    }
+    let jina_md = jina_fetcher(url?)?;
+    tracing::info!(
+        "Thin content recovered via Jina reader ({} chars)",
+        jina_md.len()
+    );
+    Some(jina_md)
 }
 
 /// Markdown noise, leading page chrome and the byline chrome, in that order;
