@@ -42,10 +42,24 @@ pub fn render<S: BuildHasher>(
     fields: &HashMap<String, String, S>,
     original_url: &str,
 ) -> String {
-    let lines: Vec<String> = template
-        .lines()
-        .filter_map(|line| render_line(line, fields, original_url))
-        .collect();
+    let mut lines: Vec<String> = Vec::new();
+    // Set when a line was dropped for a missing field since the last kept line.
+    let mut dropped = false;
+    for line in template.lines() {
+        let Some(rendered) = render_line(line, fields, original_url) else {
+            dropped = true;
+            continue;
+        };
+        // A dropped line leaves its blank separators behind; keep one of them.
+        // Blank lines in a template whose fields all resolved are untouched.
+        let repeats_blank = dropped
+            && rendered.trim().is_empty()
+            && lines.last().is_some_and(|prev| prev.trim().is_empty());
+        dropped = false;
+        if !repeats_blank {
+            lines.push(rendered);
+        }
+    }
 
     trim_blank_edges(&lines)
 }
@@ -112,27 +126,23 @@ fn resolve_placeholder<S: BuildHasher>(
     }
 }
 
-/// Strip HTML tags and decode common entities.
+/// Strip HTML tags and decode entities the way a browser does (named, decimal
+/// and hex references, decoded once: `&amp;lt;` becomes the text `&lt;`).
+/// `scraper`'s HTML5 parser does both in linear time; no-break spaces become
+/// plain spaces. Control characters other than tab and newline (an `&#27;`
+/// ESC would reach the terminal as an escape sequence) become U+FFFD.
 fn strip_html(html: &str) -> String {
-    let mut result = String::with_capacity(html.len());
-    let mut in_tag = false;
-
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => result.push(ch),
-            _ => {}
-        }
-    }
-
-    result
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
+    scraper::Html::parse_fragment(html)
+        .root_element()
+        .text()
+        .flat_map(str::chars)
+        .map(|c| match c {
+            '\u{a0}' => ' ',
+            '\t' | '\n' => c,
+            _ if c.is_control() => '\u{fffd}',
+            _ => c,
+        })
+        .collect()
 }
 
 /// Truncate a string to at most `max_chars` characters, cutting at a word
@@ -228,6 +238,46 @@ mod tests {
     }
 
     // ── format_number ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn strip_html_decodes_entities_once() {
+        assert_eq!(
+            strip_html("<p>&#34;a&#34; &#x27;b&#X2F; &amp;lt; &nbsp;&bogus; &#xZZ; AT&T</p>"),
+            "\"a\" 'b/ &lt;  &bogus; &#xZZ; AT&T"
+        );
+    }
+
+    #[test]
+    fn strip_html_replaces_decoded_control_characters() {
+        // HTML5 maps &#x9b; to U+203A (printable); a raw U+009B (CSI) is a control.
+        assert_eq!(
+            strip_html("a&#27;[31mb&#0;c&#x9b;d\u{9b}e\tf\u{1b}g\nh"),
+            "a\u{fffd}[31mb\u{fffd}c\u{203a}d\u{fffd}e\tf\u{fffd}g\nh"
+        );
+    }
+
+    #[test]
+    fn strip_html_survives_hostile_ampersands() {
+        let hostile = "&".repeat(200_000);
+        assert_eq!(strip_html(&hostile).len(), hostile.len());
+    }
+
+    #[test]
+    fn dropped_lines_leave_no_run_of_blank_lines() {
+        let f = fields(&[("a", "one")]);
+        let out = render("{a}\n\n### {b}\n\n{b}\n\n---\n\nend", &f, "u");
+        assert_eq!(out, "one\n\n---\n\nend");
+    }
+
+    #[test]
+    fn intentional_blank_lines_and_code_fences_are_unchanged() {
+        let f = fields(&[("a", "one")]);
+        let template = "{a}\n\n\n```\nx\n\n\ny\n```\n\n\nend";
+        assert_eq!(
+            render(template, &f, "u"),
+            "one\n\n\n```\nx\n\n\ny\n```\n\n\nend"
+        );
+    }
 
     #[test]
     fn format_number_below_thousand() {
