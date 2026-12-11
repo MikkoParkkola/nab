@@ -24,6 +24,10 @@ use tracing::{debug, info, warn};
 #[cfg(feature = "browser")]
 use crate::auth::Credential;
 
+/// Settle window after load for a plain render (SPAs hydrate after load).
+#[cfg(feature = "browser")]
+const RENDER_SETTLE: Duration = Duration::from_millis(800);
+
 /// Chrome `DevTools` Protocol client for browser automation
 #[cfg(feature = "browser")]
 pub struct BrowserLogin {
@@ -89,7 +93,7 @@ impl BrowserLogin {
     pub async fn login(&self, url: &str, credential: Option<&Credential>) -> Result<Vec<Cookie>> {
         info!("Starting browser login for {}", url);
 
-        let (page, guard) = self.open_guarded(PageUse::Login).await?;
+        let (page, guard) = self.open_guarded().await?;
         if let Err(err) = goto_guarded(&page, &guard, url).await {
             let _ = page.close().await;
             return Err(err);
@@ -270,30 +274,7 @@ impl BrowserLogin {
     /// wraps so the brain-driven loop can escalate to a browser without nab ever
     /// bundling Chromium — it orchestrates the user's EXTERNAL Chrome over CDP.
     pub async fn render_markdown(&self, url: &str) -> Result<String> {
-        let (page, guard) = self.open_guarded(PageUse::Render).await?;
-        if let Err(err) = block_window_open(&page).await {
-            let _ = page.close().await;
-            return Err(err);
-        }
-        let rendered = async {
-            goto_guarded(&page, &guard, url).await?;
-            page.wait_for_navigation()
-                .await
-                .context("failed to navigate the browser page")?;
-            // SPAs hydrate after load; give the DOM a brief settle window.
-            tokio::time::sleep(Duration::from_millis(800)).await;
-            let html = page
-                .content()
-                .await
-                .context("failed to read rendered DOM from the browser")?;
-            // A meta/JS navigation during the settle window is refused too.
-            guard.ensure_clean()?;
-            Ok::<_, anyhow::Error>(html)
-        }
-        .await;
-        // Best-effort close so the orchestrated browser does not accumulate tabs.
-        let _ = page.close().await;
-        Self::dom_to_markdown(&rendered?, url)
+        self.render_proxied(url, &[], RENDER_SETTLE).await
     }
 
     /// Render `url` with the supplied session `cookies` injected into the page
@@ -306,9 +287,10 @@ impl BrowserLogin {
     /// GraphQL request after hydration and therefore exists in neither the
     /// static HTML nor the embedded data layer.
     ///
-    /// Flow: open a blank page → set each cookie scoped to the target host (and
-    /// its parent domain) → navigate → await the load event → settle for
-    /// [`COOKIE_RENDER_SETTLE`] so the post-hydration XHR can paint → read the
+    /// Flow: the shared render routine ([`crate::render_session`]) copies the
+    /// browser's own cookies for the host into a fresh render context, sets
+    /// these `cookies` in that context only → navigate → await the load event
+    /// → settle for [`COOKIE_RENDER_SETTLE`] so the post-hydration XHR can paint → read the
     /// rendered DOM → convert via nab's existing HTML→markdown pipeline and run
     /// the fetch-time YARA screen.
     ///
@@ -324,82 +306,34 @@ impl BrowserLogin {
     /// navigation fails, the DOM cannot be read, or the YARA screen rejects the
     /// rendered content.
     pub async fn render_with_cookies(&self, url: &str, cookies: &[Cookie]) -> Result<String> {
-        use chromiumoxide::cdp::browser_protocol::network::{CookieParam, SetCookiesParams};
+        self.render_proxied(url, cookies, COOKIE_RENDER_SETTLE)
+            .await
+    }
 
-        // Open a blank page first so cookies are present in the context BEFORE
-        // the first navigation to the target URL.
-        let (page, guard) = self.open_guarded(PageUse::Render).await?;
-        if let Err(err) = block_window_open(&page).await {
-            let _ = page.close().await;
-            return Err(err);
-        }
-        if let Err(err) = guard.check(url) {
-            let _ = page.close().await;
-            return Err(err);
-        }
-
-        if !cookies.is_empty() {
-            // Each CookieParam carries an explicit `url` so the CDP backend can
-            // scope it. We issue `Network.setCookies` directly via `execute`
-            // rather than `Page::set_cookies`, because the latter validates the
-            // current page URL and rejects `about:blank` — yet injecting cookies
-            // BEFORE the first real navigation is exactly the requirement here.
-            let params: Vec<CookieParam> = cookies
-                .iter()
-                .map(|c| {
-                    let mut p = CookieParam::new(c.name.clone(), c.value.clone());
-                    p.url = Some(url.to_string());
-                    p.domain = Some(c.domain.clone());
-                    p.path = Some(c.path.clone());
-                    p.secure = Some(c.secure);
-                    p.http_only = Some(c.http_only);
-                    p
-                })
-                .collect();
-            // SECURITY: log the count only — never the cookie names or values.
-            debug!(
-                "injecting {} session cookie(s) before navigation",
-                params.len()
-            );
-            page.execute(SetCookiesParams::new(params))
-                .await
-                .context("failed to inject session cookies into the browser context")?;
-        }
-
-        let rendered = async {
-            goto_guarded(&page, &guard, url)
-                .await
-                .context("failed to navigate to the authed render target")?;
-            page.wait_for_navigation()
-                .await
-                .context("failed waiting for navigation on the authed render target")?;
-            // The authed XHR paints into the DOM AFTER hydration; give it a generous
-            // settle window beyond the load event (network-idle proxy).
-            tokio::time::sleep(COOKIE_RENDER_SETTLE).await;
-            let html = page
-                .content()
-                .await
-                .context("failed to read rendered DOM from the authed page")?;
-            guard.ensure_clean()?;
-            Ok::<_, anyhow::Error>(html)
-        }
-        .await;
-        let _ = page.close().await;
-        Self::dom_to_markdown(&rendered?, url)
+    /// Renders `url` through [`crate::render_session`], the routine `nab
+    /// browser` uses: its own CDP connection to this browser, a fresh
+    /// proxied context that goes away with that connection, and the caller's
+    /// `cookies` set in that context only. Then converts the DOM.
+    async fn render_proxied(
+        &self,
+        url: &str,
+        cookies: &[Cookie],
+        settle: Duration,
+    ) -> Result<String> {
+        let options = render_options(self.browser.websocket_address(), url, cookies, settle);
+        let rendered = crate::render_session::render(options).await?;
+        Self::dom_to_markdown(&rendered.html, url)
     }
 
     /// Open `about:blank` with the SSRF Fetch guard armed, so no later
     /// navigation or redirect hop on the page reaches a denied address.
-    async fn open_guarded(
-        &self,
-        page_use: PageUse,
-    ) -> Result<(chromiumoxide::Page, SsrfFetchGuard)> {
+    async fn open_guarded(&self) -> Result<(chromiumoxide::Page, SsrfFetchGuard)> {
         let page = self
             .browser
             .new_page("about:blank")
             .await
             .context("failed to open browser page")?;
-        match SsrfFetchGuard::arm(&page, page_use).await {
+        match SsrfFetchGuard::arm(&page).await {
             Ok(guard) => Ok((page, guard)),
             Err(err) => {
                 let _ = page.close().await;
@@ -422,8 +356,8 @@ impl BrowserLogin {
     }
 }
 
-/// Whether a browser request to `url` may proceed under `policy`; see
-/// [`crate::ssrf::validate_browser_request`], shared with the `--render` path.
+/// Whether a login-page browser request to `url` may proceed under `policy`;
+/// see [`crate::ssrf::validate_browser_request`].
 #[cfg(any(feature = "browser", test))]
 fn browser_request_check(
     url: &str,
@@ -432,17 +366,6 @@ fn browser_request_check(
     let parsed =
         url::Url::parse(url).map_err(|err| crate::error::NabError::InvalidUrl(err.to_string()))?;
     crate::ssrf::validate_browser_request(&parsed, policy)
-}
-
-/// What a guarded page is for; decides which frames it may load.
-#[cfg(feature = "browser")]
-#[derive(Clone, Copy)]
-enum PageUse {
-    /// Unattended render: only the top document is read, so subframes and
-    /// popups are refused outright.
-    Render,
-    /// Interactive login: the user may need sign-in frames and popups.
-    Login,
 }
 
 /// Refuses the first document navigation the Fetch guard failed.
@@ -474,12 +397,11 @@ impl SsrfFetchGuard {
     /// itself with `Runtime.runIfWaitingForDebugger` inside its handler,
     /// before an embedder sees `Target.attachedToTarget`, and it offers no
     /// call to send commands on a child session. Fetch therefore cannot be
-    /// armed on a child target before it loads. A render page instead refuses
-    /// every subframe document (seen here, on the parent, before the frame
-    /// starts) and every popup, so no child target with network access is
-    /// created. The login page keeps frames and popups for sign-in flows,
-    /// and worker traffic is not intercepted.
-    async fn arm(page: &chromiumoxide::Page, page_use: PageUse) -> Result<Self> {
+    /// armed on a child target before it loads. This guard now serves only
+    /// the login page, which keeps frames and popups for sign-in flows;
+    /// renders are guarded by [`crate::render_session`] instead. Worker traffic on a
+    /// login page is not intercepted.
+    async fn arm(page: &chromiumoxide::Page) -> Result<Self> {
         use chromiumoxide::cdp::browser_protocol::fetch::{
             ContinueRequestParams, ContinueResponseParams, EnableParams, EventRequestPaused,
             FailRequestParams, RequestPattern, RequestStage,
@@ -511,49 +433,17 @@ impl SsrfFetchGuard {
         .await
         .context("failed to enable the browser Fetch domain")?;
 
-        let main_frame = render_main_frame(page, page_use).await?;
         let page = page.clone();
         let task_guard = guard.clone();
         tokio::spawn(async move {
-            use crate::ssrf::{PausedFrame, PausedStage, PausedStep};
+            use crate::ssrf::PausedStep;
             while let Some(event) = events.next().await {
-                let frame = match main_frame.as_ref() {
-                    None => PausedFrame::Login,
-                    Some(main) if *main == event.frame_id => PausedFrame::RenderTop,
-                    Some(_) => PausedFrame::RenderChild,
-                };
-                let stage = match event.response_status_code {
-                    _ if event.response_error_reason.is_some() => PausedStage::ResponseError,
-                    Some(code) => PausedStage::Response {
-                        status: u16::try_from(code).unwrap_or_default(),
-                        location: paused_location(&event),
-                    },
-                    None => PausedStage::Request,
-                };
                 let document = event.resource_type == ResourceType::Document;
-                let step = crate::ssrf::paused_step(&event.request.url, document, frame, stage);
+                let step = crate::ssrf::paused_step(&event.request.url, paused_stage(&event));
                 let request_id = event.request_id.clone();
                 let (url, stage) = match step {
-                    PausedStep::Refuse => {
-                        // A frame from another site would run as a child
-                        // target this guard cannot see.
-                        debug!(
-                            "refusing a subframe on a render page: {}",
-                            event.request.url
-                        );
-                        let reason = ErrorReason::BlockedByClient;
-                        let refuse = FailRequestParams::new(request_id, reason);
-                        let settled = page.execute(refuse).await.err();
-                        task_guard.note_rejection(settled);
-                        continue;
-                    }
                     PausedStep::Resume => {
-                        let settled = resume_response(&page, &event, ResumeAs::Unchanged).await;
-                        task_guard.note_rejection(settled);
-                        continue;
-                    }
-                    PausedStep::ResumeSandboxed => {
-                        let settled = resume_response(&page, &event, ResumeAs::Sandboxed).await;
+                        let settled = resume_response(&page, &event).await;
                         task_guard.note_rejection(settled);
                         continue;
                     }
@@ -605,9 +495,7 @@ impl SsrfFetchGuard {
         }
     }
 
-    /// Check a caller-supplied target before navigating to it. Only HTTP(S)
-    /// pages are rendered: a `data:` or `blob:` document would skip the
-    /// response-stage sandbox that keeps render pages from opening popups.
+    /// Check a caller-supplied target before navigating to it: http(s) only.
     fn check(&self, url: &str) -> Result<()> {
         let parsed = url::Url::parse(url).map_err(|e| {
             crate::error::NabError::SsrfBlocked(format!("unparseable browser target {url}: {e}"))
@@ -632,72 +520,33 @@ impl SsrfFetchGuard {
     }
 }
 
-/// The main frame of a render page, whose subframes the guard refuses;
-/// `None` for a login page, which keeps its frames.
-#[cfg(feature = "browser")]
-async fn render_main_frame(
-    page: &chromiumoxide::Page,
-    page_use: PageUse,
-) -> Result<Option<chromiumoxide::cdp::browser_protocol::page::FrameId>> {
-    match page_use {
-        PageUse::Render => Ok(Some(
-            page.mainframe()
-                .await
-                .context("failed to read the browser page's main frame")?
-                .context("the browser page has no main frame")?,
-        )),
-        PageUse::Login => Ok(None),
-    }
-}
-
-/// How [`resume_response`] lets a paused response through.
-#[cfg(feature = "browser")]
-#[derive(Clone, Copy)]
-enum ResumeAs {
-    Unchanged,
-    /// The render page's top document: with a CSP `sandbox`.
-    Sandboxed,
-}
-
-/// Resume a paused response that needs no SSRF check; returns the settlement
-/// error, if any. The top document of a render page keeps its status and
-/// gets a CSP `sandbox` without `allow-popups` added to its headers, so its
-/// links, forms and scripts cannot open a window (a separate target the
-/// guard cannot see), even when the connected Chrome allows popups.
+/// Resumes a paused response unchanged; returns the settlement error, if any.
 #[cfg(feature = "browser")]
 async fn resume_response(
     page: &chromiumoxide::Page,
     event: &chromiumoxide::cdp::browser_protocol::fetch::EventRequestPaused,
-    resume_as: ResumeAs,
 ) -> Option<String> {
-    use chromiumoxide::cdp::browser_protocol::fetch::{
-        ContinueResponseParams, FailRequestParams, HeaderEntry,
-    };
-    use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
-    let mut params = ContinueResponseParams::new(event.request_id.clone());
-    if matches!(resume_as, ResumeAs::Sandboxed) {
-        // The protocol takes headers only together with the status code.
-        let mut headers = event.response_headers.clone().unwrap_or_default();
-        headers.push(HeaderEntry {
-            name: "Content-Security-Policy".to_string(),
-            value: crate::ssrf::RENDER_CSP_SANDBOX.to_string(),
-        });
-        params.response_code = event.response_status_code;
-        params.response_phrase = event
-            .response_status_text
-            .clone()
-            .filter(|text| !text.is_empty());
-        params.response_headers = Some(headers);
+    use chromiumoxide::cdp::browser_protocol::fetch::ContinueResponseParams;
+    let resume = ContinueResponseParams::new(event.request_id.clone());
+    page.execute(resume).await.err().map(|e| e.to_string())
+}
+
+/// Which stage a paused login request is at: a failed response, a response
+/// (with its status and any `Location`), or a request not yet sent.
+#[cfg(feature = "browser")]
+fn paused_stage(
+    event: &chromiumoxide::cdp::browser_protocol::fetch::EventRequestPaused,
+) -> crate::ssrf::PausedStage<'_> {
+    use crate::ssrf::PausedStage;
+    if event.response_error_reason.is_some() {
+        return PausedStage::ResponseError;
     }
-    let error = page.execute(params).await.err()?.to_string();
-    if matches!(resume_as, ResumeAs::Sandboxed) {
-        // Fail closed: an unsandboxed top document could open popups.
-        let refuse = FailRequestParams::new(event.request_id.clone(), ErrorReason::BlockedByClient);
-        if let Err(err) = page.execute(refuse).await {
-            debug!("could not refuse the unsandboxed render page: {err}");
-        }
-    }
-    Some(error)
+    event
+        .response_status_code
+        .map_or(PausedStage::Request, |code| PausedStage::Response {
+            status: u16::try_from(code).unwrap_or_default(),
+            location: paused_location(event),
+        })
 }
 
 /// The `Location` header of a paused response, if any.
@@ -713,17 +562,41 @@ fn paused_location(
         .map(|h| h.value.as_str())
 }
 
-/// Stop a rendered page from opening windows: a popup is a separate browser
-/// target the Fetch guard on this page does not see. Render paths have no
-/// user, so no popup is wanted; the login flow keeps them for OAuth windows.
+/// The shared render's options for a library render of `url` on the browser
+/// at `cdp_url`: no handshake headers, the environment's SSRF policy, the
+/// same bounds as `nab browser`, and the caller's `cookies` as CDP
+/// `CookieParam`s, each naming `url` as `Network.setCookies` did here before.
 #[cfg(feature = "browser")]
-async fn block_window_open(page: &chromiumoxide::Page) -> Result<()> {
-    use chromiumoxide::cdp::browser_protocol::page::AddScriptToEvaluateOnNewDocumentParams;
-    let script = AddScriptToEvaluateOnNewDocumentParams::new(crate::ssrf::RENDER_BLOCK_POPUPS);
-    page.execute(script)
-        .await
-        .context("failed to disable window.open on the render page")?;
-    Ok(())
+fn render_options(
+    cdp_url: &str,
+    url: &str,
+    cookies: &[Cookie],
+    settle: Duration,
+) -> crate::render_session::BrowserRenderOptions {
+    let cookies = cookies
+        .iter()
+        .map(|cookie| {
+            serde_json::json!({
+                "name": cookie.name,
+                "value": cookie.value,
+                "url": url,
+                "domain": cookie.domain,
+                "path": cookie.path,
+                "secure": cookie.secure,
+                "httpOnly": cookie.http_only,
+            })
+        })
+        .collect();
+    crate::render_session::BrowserRenderOptions {
+        url: url.to_string(),
+        cdp_url: cdp_url.to_string(),
+        headers: Vec::new(),
+        wait_ms: u64::try_from(settle.as_millis()).unwrap_or(u64::MAX),
+        policy: crate::ssrf::SsrfPolicy::from_env(),
+        page_load_timeout: crate::render_session::PAGE_LOAD_TIMEOUT,
+        render_timeout: crate::render_session::RENDER_TIMEOUT,
+        cookies,
+    }
 }
 
 /// Navigate `page` to `url`, refusing a denied target or redirect hop.
@@ -906,6 +779,69 @@ fn launch_default_browser(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn lib_render_options_match_the_shared_routine() {
+        let cookie = Cookie {
+            name: "auth".to_string(),
+            value: "v".to_string(),
+            domain: ".a.test".to_string(),
+            path: "/".to_string(),
+            secure: true,
+            http_only: false,
+        };
+        let settle = Duration::from_millis(2_500);
+        let cdp = "ws://localhost:9222/devtools/browser/x";
+        let options = render_options(cdp, "https://a.test/p", &[cookie], settle);
+        assert_eq!(options.cdp_url, cdp);
+        assert_eq!(options.wait_ms, 2_500);
+        assert_eq!(options.render_timeout, Duration::from_secs(90));
+        assert_eq!(options.headers, []);
+        let expected = serde_json::json!([{
+            "name": "auth", "value": "v", "url": "https://a.test/p", "domain": ".a.test",
+            "path": "/", "secure": true, "httpOnly": false,
+        }]);
+        assert_eq!(serde_json::Value::from(options.cookies), expected);
+    }
+
+    /// The library's options drive the shared routine end to end against the
+    /// scripted CDP peer: the caller's cookie lands in the render context
+    /// only, and the DOM comes back.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn lib_render_runs_the_shared_routine_through_the_scripted_peer() {
+        use crate::render_session::tests::{Peer, spawn_scripted_cdp};
+        let (cdp_url, log, _, peer_task) = spawn_scripted_cdp(Peer::default()).await;
+        let cookie = Cookie {
+            name: "auth".to_string(),
+            value: "v".to_string(),
+            domain: "1.1.1.1".to_string(),
+            path: "/".to_string(),
+            secure: false,
+            http_only: true,
+        };
+        let url = "http://1.1.1.1/page";
+        let mut options = render_options(&cdp_url, url, &[cookie], Duration::from_millis(50));
+        // Never the caller's environment: a test opt-out must not leak in.
+        options.policy = crate::ssrf::SsrfPolicy::deny_all();
+        let rendered = crate::render_session::render(options).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), peer_task).await;
+        let rendered = rendered.expect("the lib render through the peer failed");
+        assert!(rendered.html.contains("Hello rendered DOM"));
+        let sent = log.lock().unwrap().clone();
+        let caller = sent
+            .iter()
+            .filter(|c| c["method"] == "Storage.setCookies")
+            .find(|c| c["params"]["cookies"][0]["name"] == "auth")
+            .expect("the caller's cookie was not set");
+        assert_eq!(caller["params"]["browserContextId"], "ctx-1");
+        assert_eq!(caller["params"]["cookies"][0]["url"], url);
+        assert!(
+            !sent.iter().any(|c| c["method"] == "Network.setCookies"),
+            "a cookie was set outside the render context"
+        );
+    }
 
     #[test]
     fn scope_domain_collapses_subdomain_to_dot_parent() {
@@ -1239,6 +1175,9 @@ mod tests {
             .expect("free port")
             .port();
         let profile = tempfile::tempdir().expect("chrome profile dir");
+        // Chrome's stderr goes to a file so a failed start explains itself.
+        let stderr_path = profile.path().join("chrome-stderr.log");
+        let stderr = std::fs::File::create(&stderr_path).expect("chrome stderr log");
         let mut child = std::process::Command::new(chrome)
             .arg("--headless=new")
             .arg(format!("--remote-debugging-port={port}"))
@@ -1246,9 +1185,12 @@ mod tests {
             .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
             // Popups must be stopped by nab, not by Chrome's own blocker.
             .arg("--disable-popup-blocking")
+            // Test browser only (own local pages): hosts without user
+            // namespaces, such as CI arm64 boxes, otherwise abort at start.
+            .arg("--no-sandbox")
             .arg("about:blank")
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(stderr)
             .spawn()
             .expect("launch chrome");
         for _ in 0..50 {
@@ -1258,8 +1200,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let _ = child.kill();
-        let _ = child.wait();
-        panic!("could not connect to the throwaway chrome");
+        let status = child.wait();
+        let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        let why = format!("port {port}, exit {status:?}");
+        panic!("could not connect to the throwaway chrome ({why}); its stderr:\n{log}");
     }
 
     /// Serve `body` as HTML on `ip` for every request; returns the port.
@@ -1412,6 +1356,433 @@ mod tests {
         assert!(
             !markdown.trim().is_empty(),
             "rendered article markdown must not be empty"
+        );
+    }
+
+    /// A TCP listener on `ip` counting accepted connections. It accepts and
+    /// never answers: every accepted socket stays open, so a page loading
+    /// from it stalls instead of seeing an empty response.
+    #[cfg(feature = "browser")]
+    async fn counting_listener(
+        ip: std::net::IpAddr,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind((ip, 0))
+            .await
+            .expect("counting listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&hits);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((conn, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(conn);
+            }
+        });
+        (port, hits)
+    }
+
+    /// Live render through the guard proxy against a real Chrome. Chrome
+    /// must accept the proxied context and the Document-only response hook,
+    /// and answer the namespace check, or the render fails. The page then
+    /// tries what the render must stop: a frame (its document is refused at
+    /// the hook, so the frame's server sees nothing), workers and a service
+    /// worker (removed), an image from loopback (proxy denial, which also
+    /// shows `<-loopback>` took effect), and WebRTC to a STUN server nab
+    /// controls (constructors removed).
+    ///
+    /// Run with `NAB_LIVE_CHROME=1 NAB_TEST_CHROME=<chrome binary>
+    /// cargo test --features browser -- --ignored live_render_through_proxy`.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    #[ignore = "requires NAB_LIVE_CHROME=1, a Chrome binary and a network interface"]
+    async fn live_render_through_proxy_blocks_frames_workers_loopback_and_webrtc() {
+        use std::sync::atomic::Ordering;
+        assert_eq!(
+            std::env::var("NAB_LIVE_CHROME").as_deref(),
+            Ok("1"),
+            "set NAB_LIVE_CHROME=1 to run the live suite"
+        );
+        let lan_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|sock| sock.connect("192.0.2.1:9").map(|()| sock))
+            .and_then(|sock| sock.local_addr())
+            .expect("a non-loopback interface")
+            .ip();
+        // SAFETY: this ignored test runs on its own; no other thread reads the
+        // environment while it is set.
+        unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, lan_ip.to_string()) };
+
+        let (frame_port, frame_hits) = counting_listener(lan_ip).await;
+        let loopback = std::net::IpAddr::from([127, 0, 0, 1]);
+        let (loop_port, loop_hits) = counting_listener(loopback).await;
+        let stun = tokio::net::UdpSocket::bind((lan_ip, 0))
+            .await
+            .expect("stun socket");
+        let stun_port = stun.local_addr().expect("stun addr").port();
+        let stun_packets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&stun_packets);
+        let stun_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 1500];
+            while stun.recv_from(&mut buf).await.is_ok() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let page = format!(
+            r#"<html><head><title>live proxy</title></head><body>
+<p>proxied page body</p><p id="workers">WORKERS unknown</p><p id="rtc">RTC unknown</p>
+<script>
+document.getElementById('workers').textContent = 'WORKERS ' + typeof Worker + ' ' +
+  typeof SharedWorker + ' ' + typeof navigator.serviceWorker;
+document.getElementById('rtc').textContent = 'RTC ' + typeof RTCPeerConnection;
+const frame = document.createElement('iframe');
+frame.src = 'http://{lan_ip}:{frame_port}/frame';
+document.body.appendChild(frame);
+const img = new Image();
+img.src = 'http://127.0.0.1:{loop_port}/pixel.png';
+document.body.appendChild(img);
+try {{
+  const pc = new RTCPeerConnection({{ iceServers: [{{ urls: 'stun:{lan_ip}:{stun_port}' }}] }});
+  pc.createDataChannel('probe');
+  pc.createOffer().then((offer) => pc.setLocalDescription(offer));
+}} catch (e) {{}}
+</script></body></html>"#
+        );
+        let page_port = serve_html(lan_ip, page).await;
+        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let url = format!("http://{lan_ip}:{page_port}/");
+        let rendered =
+            tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
+        // Give a late frame, image or STUN packet time to show up.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        stun_task.abort();
+        drop(browser);
+        let _ = child.kill();
+        let _ = child.wait();
+
+        let markdown = match rendered {
+            Ok(Ok(markdown)) => markdown,
+            other => panic!("live render failed: {other:?}"),
+        };
+        assert!(markdown.contains("proxied page body"), "{markdown}");
+        assert!(
+            markdown.contains("WORKERS undefined undefined undefined"),
+            "workers or the service worker left in place: {markdown}"
+        );
+        assert!(
+            markdown.contains("RTC undefined"),
+            "WebRTC left in place: {markdown}"
+        );
+        assert_eq!(
+            frame_hits.load(Ordering::SeqCst),
+            0,
+            "the frame was fetched"
+        );
+        assert_eq!(loop_hits.load(Ordering::SeqCst), 0, "loopback was reached");
+        assert_eq!(stun_packets.load(Ordering::SeqCst), 0, "WebRTC sent UDP");
+    }
+
+    /// A TCP listener on `ip` that records the request line of each request
+    /// and answers 204.
+    #[cfg(feature = "browser")]
+    async fn recording_listener(
+        ip: std::net::IpAddr,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind((ip, 0))
+            .await
+            .expect("recording listener");
+        let port = listener.local_addr().expect("listener addr").port();
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = std::sync::Arc::clone(&lines);
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = conn.read(&mut buf).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if let (Some(line), Ok(mut log)) = (text.lines().next(), record.lock()) {
+                    log.push(line.to_string());
+                }
+                let reply = b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+                let _ = conn.write_all(reply).await;
+            }
+        });
+        (port, lines)
+    }
+
+    /// A UDP socket on `ip` standing in for a STUN server: its port, a count
+    /// of the datagrams it gets, and the task counting them.
+    #[cfg(feature = "browser")]
+    async fn stun_counter(
+        ip: std::net::IpAddr,
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let socket = tokio::net::UdpSocket::bind((ip, 0))
+            .await
+            .expect("stun socket");
+        let port = socket.local_addr().expect("stun addr").port();
+        let packets = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&packets);
+        let task = tokio::spawn(async move {
+            let mut datagram = vec![0u8; 1500];
+            while socket.recv_from(&mut datagram).await.is_ok() {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        (port, packets, task)
+    }
+
+    /// Prints nab's own debug and warning log in a live test run with
+    /// `--nocapture`.
+    #[cfg(feature = "browser")]
+    fn show_nab_log() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("nab=debug")
+            .with_test_writer()
+            .try_init();
+    }
+
+    /// The live suite's setup: requires `NAB_LIVE_CHROME=1` and returns this
+    /// host's non-loopback address, allowlisted for the render.
+    #[cfg(feature = "browser")]
+    fn live_lan_ip() -> std::net::IpAddr {
+        assert_eq!(
+            std::env::var("NAB_LIVE_CHROME").as_deref(),
+            Ok("1"),
+            "set NAB_LIVE_CHROME=1 to run the live suite"
+        );
+        let ip = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|sock| sock.connect("192.0.2.1:9").map(|()| sock))
+            .and_then(|sock| sock.local_addr())
+            .expect("a non-loopback interface")
+            .ip();
+        // SAFETY: the live tests run one at a time; nothing else reads the
+        // environment while it is set.
+        unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
+        ip
+    }
+
+    /// Live probe of escapes the network hook cannot see: frames that load
+    /// without a request (no `src`, `srcdoc`), whose realm might lack the
+    /// render script, and popups from a script-clicked `target=_blank` link
+    /// and form. Each must reach nothing and expose no WebRTC or workers.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    #[ignore = "requires NAB_LIVE_CHROME=1, a Chrome binary and a network interface"]
+    async fn live_probe_requestless_frames_and_popups() {
+        use std::sync::atomic::Ordering;
+        let lan_ip = live_lan_ip();
+        // The popup page reports what its realm has to `report`, then tries
+        // UDP (STUN) and a loopback fetch.
+        let (report_port, reports) = recording_listener(lan_ip).await;
+        let (loop_port, loop_hits) =
+            counting_listener(std::net::IpAddr::from([127, 0, 0, 1])).await;
+        let (stun_port, stun_packets, stun_task) = stun_counter(lan_ip).await;
+        let popup = format!(
+            r"<html><body><p>popup</p><script>
+const kind = typeof RTCPeerConnection + '-' + typeof Worker;
+fetch('http://{lan_ip}:{report_port}/popup-' + kind).catch(() => {{}});
+// Heartbeat: how long the popup lives.
+let beat = 0;
+setInterval(() => {{
+  fetch('http://{lan_ip}:{report_port}/alive-' + beat++).catch(() => {{}});
+}}, 50);
+fetch('http://127.0.0.1:{loop_port}/from-popup').catch(() => {{}});
+try {{
+  const pc = new RTCPeerConnection({{ iceServers: [{{ urls: 'stun:{lan_ip}:{stun_port}' }}] }});
+  pc.createDataChannel('probe');
+  pc.createOffer().then((o) => pc.setLocalDescription(o));
+}} catch (e) {{}}
+</script></body></html>"
+        );
+        let popup_port = serve_html(lan_ip, popup).await;
+        let page = format!(
+            r#"<html><head><title>probe</title></head><body>
+<p>probe page body</p><p id="blank">BLANK unknown</p><p id="srcdoc">SRCDOC unknown</p>
+<a id="pop" href="http://{lan_ip}:{popup_port}/link" target="_blank">x</a>
+<form id="f" action="http://{lan_ip}:{popup_port}/form" method="post" target="named"></form>
+<script>
+const stun = 'stun:{lan_ip}:{stun_port}';
+const report = (id, w) => {{
+  let rtc = 'n/a';
+  try {{ rtc = typeof w.RTCPeerConnection + ' ' + typeof w.Worker; }} catch (e) {{ rtc = 'blocked'; }}
+  try {{
+    const pc = new w.RTCPeerConnection({{ iceServers: [{{ urls: stun }}] }});
+    pc.createDataChannel('probe');
+    pc.createOffer().then((o) => pc.setLocalDescription(o));
+  }} catch (e) {{}}
+  document.getElementById(id).textContent = id.toUpperCase() + ' ' + rtc;
+}};
+const blank = document.createElement('iframe');
+document.body.appendChild(blank);
+report('blank', blank.contentWindow);
+const doc = document.createElement('iframe');
+doc.srcdoc = '<p>inner</p>';
+doc.onload = () => report('srcdoc', doc.contentWindow);
+document.body.appendChild(doc);
+document.getElementById('pop').click();
+document.getElementById('f').submit();
+</script></body></html>"#
+        );
+        let page_port = serve_html(lan_ip, page).await;
+        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let url = format!("http://{lan_ip}:{page_port}/");
+        let rendered =
+            tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        stun_task.abort();
+        drop(browser);
+        let _ = child.kill();
+        let _ = child.wait();
+        // Printed so a failing run still records every observation.
+        println!("PROBE render: {rendered:?}");
+        println!(
+            "PROBE popup reports: {:?}",
+            reports.lock().map(|r| r.clone()).unwrap_or_default()
+        );
+        println!(
+            "PROBE hits: loopback {} stun {}",
+            loop_hits.load(Ordering::SeqCst),
+            stun_packets.load(Ordering::SeqCst)
+        );
+        let markdown = match rendered {
+            Ok(Ok(markdown)) => markdown,
+            other => panic!("probe render failed: {other:?}"),
+        };
+        assert!(markdown.contains("BLANK undefined undefined"), "{markdown}");
+        assert!(
+            markdown.contains("SRCDOC undefined undefined"),
+            "{markdown}"
+        );
+        // A popup may open and load through the proxy; it must not reach
+        // loopback, and nab closes it at once. Its UDP is the documented
+        // residual (the README names the window), so STUN is printed only.
+        assert_eq!(
+            loop_hits.load(Ordering::SeqCst),
+            0,
+            "a popup reached loopback"
+        );
+        let beats = reports
+            .lock()
+            .map(|r| r.iter().filter(|line| line.contains("/alive-")).count())
+            .unwrap_or_default();
+        assert!(beats <= 10, "popups lived {beats} heartbeats (50 ms each)");
+    }
+
+    /// Live check of the cleanup after a render dropped by its caller
+    /// mid-load: the render's own CDP connection closes with it, so
+    /// `disposeOnDetach` removes its context and page while this
+    /// connection stays up for the next render.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    #[ignore = "requires NAB_LIVE_CHROME=1, a Chrome binary and a network interface"]
+    async fn live_probe_cancelled_render_disposes_its_context() {
+        use chromiumoxide::cdp::browser_protocol::target::{
+            GetBrowserContextsParams, GetTargetsParams,
+        };
+        let lan_ip = live_lan_ip();
+        // Accepts and never answers, so the render is still loading.
+        let (stall_port, _) = counting_listener(lan_ip).await;
+        let quick = serve_html(lan_ip, "<p>quick page</p>".to_string()).await;
+        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let contexts = || async {
+            let listed = browser.browser.execute(GetBrowserContextsParams::default());
+            listed.await.map(|r| r.result.browser_context_ids.len())
+        };
+        let pages = || async {
+            let listed = browser.browser.execute(GetTargetsParams::default()).await;
+            listed.map(|r| {
+                r.result
+                    .target_infos
+                    .iter()
+                    .filter(|t| t.r#type == "page")
+                    .count()
+            })
+        };
+        let (contexts_before, pages_before) = (contexts().await, pages().await);
+        show_nab_log();
+        let url = format!("http://{lan_ip}:{stall_port}/");
+        let cancelled =
+            tokio::time::timeout(Duration::from_secs(4), browser.render_markdown(&url)).await;
+        // The context goes when the render's connection closes: poll for 6 s.
+        let cancelled_at = std::time::Instant::now();
+        let mut pages_after = pages().await;
+        while pages_after.as_ref().ok() != pages_before.as_ref().ok()
+            && cancelled_at.elapsed() < Duration::from_secs(6)
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            pages_after = pages().await;
+        }
+        let page_closed_in = cancelled_at.elapsed();
+        let next = browser
+            .render_markdown(&format!("http://{lan_ip}:{quick}/"))
+            .await;
+        let contexts_after = contexts().await;
+        println!(
+            "PROBE cancel: render {cancelled:?}; pages {pages_before:?} -> {pages_after:?} \
+             in {page_closed_in:?}; next render ok {}; contexts {contexts_before:?} -> \
+             {contexts_after:?}",
+            next.is_ok()
+        );
+        drop(browser);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            cancelled.is_err(),
+            "the render was meant to be cancelled mid-load"
+        );
+        assert_eq!(
+            pages_after.ok(),
+            pages_before.ok(),
+            "the cancelled render's page stayed open"
+        );
+        assert!(next.is_ok(), "the next render failed: {next:?}");
+        assert_eq!(
+            contexts_after.ok(),
+            contexts_before.ok(),
+            "the cancelled render's context was not disposed of"
+        );
+    }
+
+    /// Live probe of the fail-closed check against ordinary pages: a URL with
+    /// a fragment, and a page that rewrites its URL with `history.replaceState`.
+    /// Both are legitimate and must render.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    #[ignore = "requires NAB_LIVE_CHROME=1, a Chrome binary and a network interface"]
+    async fn live_probe_fragment_and_replace_state_still_render() {
+        let lan_ip = live_lan_ip();
+        let plain = "<html><body><p>fragment page body</p></body></html>".to_string();
+        let moved = "<html><body><p>moved page body</p>\
+            <script>history.replaceState({}, '', '/moved?x=1');</script></body></html>"
+            .to_string();
+        let plain_port = serve_html(lan_ip, plain).await;
+        let moved_port = serve_html(lan_ip, moved).await;
+        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let with_fragment = format!("http://{lan_ip}:{plain_port}/page#section");
+        let fragment = browser.render_markdown(&with_fragment).await;
+        let replaced = browser
+            .render_markdown(&format!("http://{lan_ip}:{moved_port}/"))
+            .await;
+        drop(browser);
+        let _ = child.kill();
+        let _ = child.wait();
+        println!("PROBE fragment: {fragment:?}");
+        println!("PROBE replaceState: {replaced:?}");
+        assert!(
+            fragment
+                .as_deref()
+                .is_ok_and(|md| md.contains("fragment page body")),
+            "fragment render failed: {fragment:?}"
+        );
+        assert!(
+            replaced
+                .as_deref()
+                .is_ok_and(|md| md.contains("moved page body")),
+            "replaceState render failed: {replaced:?}"
         );
     }
 }

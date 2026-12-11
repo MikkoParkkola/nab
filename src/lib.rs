@@ -65,6 +65,13 @@ pub mod mfa;
 pub mod plugin;
 pub mod prefetch;
 pub mod rate_limit;
+/// Per-render SSRF proxy for browser renders; used by nab's own CLI only.
+#[doc(hidden)]
+pub mod render_proxy;
+/// One browser render over a raw CDP connection, shared by the `nab browser`
+/// command and the library's browser renders; used by nab itself only.
+#[doc(hidden)]
+pub mod render_session;
 pub mod security;
 pub mod session;
 pub mod site;
@@ -121,7 +128,7 @@ pub use ssrf::{
     ALLOW_PRIVATE_ENV, ALLOWLIST_ENV, DEFAULT_MAX_BODY_SIZE, DEFAULT_MAX_REDIRECTS, IpCidr,
     SsrfPolicy, extract_mapped_ipv4, is_denied_ipv4, is_denied_ipv4_with_policy, is_denied_ipv6,
     is_denied_ipv6_with_policy, resolve_and_validate, resolve_and_validate_with_policy,
-    validate_browser_request, validate_ip, validate_ip_with_policy, validate_redirect_target,
+    validate_ip, validate_ip_with_policy, validate_redirect_target,
     validate_redirect_target_with_policy, validate_url, validate_url_with_policy,
 };
 pub use stream::{StreamBackend, StreamInfo, StreamProvider};
