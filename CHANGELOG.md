@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The welcome line on the first run after an install, and the upgrade notes
+  on the first run after an upgrade, now go to stderr. Before, they landed on
+  stdout ahead of the command's own output, which broke `--format json` and
+  anything piped into another program. `nab upgrade` still reports on stdout.
+- `nab upgrade` now exits with an error when its report can't be written (for
+  example to a closed pipe) and leaves the version stamp unchanged.
 - `nab fetch` of an X Article (`x.com/i/article/<id>`, and now also
   `twitter.com/i/article/<id>`) as text, to the terminal or to `-o *.md`, in
   a build without the `browser` feature (every release binary and a plain
