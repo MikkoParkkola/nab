@@ -204,9 +204,10 @@ fn a_diff_that_cannot_be_written_fails_and_keeps_the_baseline() {
     assert_eq!(lost.status.code(), Some(1), "{lost:?}");
     let retry = fetch_json(profile.path(), "hello world", &diff, Sink::Writable);
     assert!(retry.status.success(), "{retry:?}");
+    let stderr = String::from_utf8_lossy(&retry.stderr);
     assert!(
-        !retry.stderr.is_empty(),
-        "the retry must still show the diff"
+        !stderr.is_empty() && !stderr.contains("No changes detected"),
+        "the retry must still show the diff: {stderr}"
     );
 }
 
@@ -219,52 +220,66 @@ fn nab_mcp_answers_tool_calls_with_a_broken_pipe_stderr() {
 
     let profile = tempfile::tempdir().expect("profile dir");
     seed_versions(profile.path(), 200);
-    let mut child = command(
-        env!("CARGO_BIN_EXE_nab-mcp"),
-        profile.path(),
-        &[],
-        Sink::BrokenPipe,
-    )
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .spawn()
-    .expect("start nab-mcp");
-    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut child = KillOnDrop(
+        command(
+            env!("CARGO_BIN_EXE_nab-mcp"),
+            profile.path(),
+            &[],
+            Sink::BrokenPipe,
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start nab-mcp"),
+    );
+    let mut stdin = child.0.stdin.take().expect("child stdin");
     let (lines, answers) = mpsc::channel();
-    let stdout = child.stdout.take().expect("child stdout");
+    let stdout = child.0.stdout.take().expect("child stdout");
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let _ = lines.send(line);
         }
     });
+    let mut send = |message: &str| writeln!(stdin, "{message}").expect("send message");
+    let wait = |id: u32| -> serde_json::Value {
+        loop {
+            let line = answers
+                .recv_timeout(Wait::from_secs(30))
+                .expect("nab-mcp answered before the deadline");
+            let value: serde_json::Value = serde_json::from_str(&line).expect("json-rpc line");
+            if value["id"] == id {
+                return value;
+            }
+        }
+    };
     let call = |id: u32| {
         format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"fingerprint","arguments":{{"count":1,"browser":"chrome"}}}}}}"#
         )
     };
-    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"stderr-test","version":"0"}}}"#;
-    let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
-    for message in [init, ready, &call(2), &call(3)] {
-        writeln!(stdin, "{message}").expect("send message");
-    }
-    let mut answered = Vec::new();
-    while answered.len() < 3 {
-        let line = answers
-            .recv_timeout(Wait::from_secs(30))
-            .expect("nab-mcp answered before the deadline");
-        let value: serde_json::Value = serde_json::from_str(&line).expect("json-rpc line");
-        if value["id"].as_u64().is_some() {
-            answered.push(value);
-        }
-    }
-    child.kill().expect("stop nab-mcp");
-    child.wait().expect("reap nab-mcp");
-    for value in &answered {
-        assert!(value.get("error").is_none(), "{value}");
-    }
-    assert!(
-        answered
-            .iter()
-            .any(|v| v["result"].to_string().contains("Profile 1:"))
+    send(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"stderr-test","version":"0"}}}"#,
     );
+    let init_reply = wait(1);
+    assert!(init_reply.get("error").is_none(), "{init_reply}");
+    send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    for id in [2, 3] {
+        send(&call(id));
+        let reply = wait(id);
+        assert!(reply.get("error").is_none(), "{reply}");
+        assert!(
+            reply["result"].to_string().contains("Profile 1:"),
+            "{reply}"
+        );
+    }
+}
+
+/// Stops and reaps the child on every exit path, including a failed assertion.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
