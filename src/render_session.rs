@@ -173,7 +173,7 @@ async fn render_target(
         .and_then(Value::as_str)
         .context("CDP Target.attachToTarget response did not include sessionId")?
         .to_string();
-    drive_render(client, &session_id, options, proxy, &context).await
+    drive_render(client, &session_id, &id, options, proxy, &context).await
 }
 
 /// Runs `work`, failing with the render timeout error once `deadline` passes.
@@ -189,6 +189,7 @@ async fn within<T>(deadline: tokio::time::Instant, work: impl Future<Output = T>
 async fn drive_render(
     client: &mut CdpClient,
     session_id: &str,
+    target_id: &str,
     options: &BrowserRenderOptions,
     proxy: &crate::render_proxy::RenderProxy,
     context_id: &str,
@@ -232,8 +233,26 @@ async fn drive_render(
         .to_string();
     client.guard = Some(RequestGuard {
         session_id: session_id.to_string(),
+        target_id: target_id.to_string(),
+        context_id: context_id.to_string(),
         main_frame,
     });
+    // A popup (a link or form target, not only `window.open`) is a new
+    // top-level tab, never an auto-attach child of this page: only
+    // browser-level discovery reports it, and it is closed on sight (see
+    // `gate_created`). Discovery only reports; nothing is paused.
+    let pages = json!({ "discover": true, "filter": [{ "type": "page" }] });
+    if client
+        .command("Target.setDiscoverTargets", pages, None)
+        .await
+        .is_err()
+    {
+        // A Chrome that predates `filter` reports every target type.
+        let all = json!({ "discover": true });
+        client
+            .command("Target.setDiscoverTargets", all, None)
+            .await?;
+    }
     // Every target this page opens (a popup, a frame or a worker in its own
     // process) is attached paused: a popup is closed before it runs, anything
     // else resumes under the page's other guards. Scoped to this page's
@@ -573,6 +592,10 @@ struct CdpClient {
 /// document is resumed inline, wherever the client happens to be reading.
 struct RequestGuard {
     session_id: String,
+    /// The render tab, which its own context also reports as created.
+    target_id: String,
+    /// The render's own browser context: any other page in it is a popup.
+    context_id: String,
     /// The page's main frame id, from `Page.getFrameTree`.
     main_frame: String,
 }
@@ -704,19 +727,48 @@ impl CdpClient {
         let params = &frame["params"];
         let info = &params["targetInfo"];
         if info["type"] == "page" {
-            let close = json!({ "targetId": info["targetId"] });
-            let id = self.next_id;
-            self.next_id += 1;
-            let message = json!({ "id": id, "method": "Target.closeTarget", "params": close });
-            self.write("Target.closeTarget", &message).await?;
-            self.settlements
-                .insert(id, ("Target.closeTarget".to_string(), None));
+            self.close_target(&info["targetId"]).await?;
         } else {
             let child = params["sessionId"].as_str().unwrap_or_default().to_string();
             self.send_only("Runtime.runIfWaitingForDebugger", json!({}), &child, None)
                 .await?;
         }
         Ok(true)
+    }
+
+    /// Closes a page discovered in the render's own context that is not the
+    /// render tab: a popup. Best effort, as Chrome reports it only once it
+    /// exists; it may run briefly before the close lands. `Ok(false)` for
+    /// any other frame.
+    async fn gate_created(&mut self, frame: &Value) -> Result<bool> {
+        if frame["method"] != "Target.targetCreated" || frame.get("sessionId").is_some() {
+            return Ok(false);
+        }
+        let Some(guard) = &self.guard else {
+            return Ok(false);
+        };
+        let info = &frame["params"]["targetInfo"];
+        if info["type"] != "page"
+            || info["browserContextId"] != guard.context_id.as_str()
+            || info["targetId"] == guard.target_id.as_str()
+        {
+            return Ok(false);
+        }
+        self.close_target(&info["targetId"]).await?;
+        Ok(true)
+    }
+
+    /// Sends a browser-level `Target.closeTarget` without waiting; its reply
+    /// is checked like any settlement.
+    async fn close_target(&mut self, target: &Value) -> Result<()> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let close = json!({ "targetId": target });
+        let message = json!({ "id": id, "method": "Target.closeTarget", "params": close });
+        self.write("Target.closeTarget", &message).await?;
+        self.settlements
+            .insert(id, ("Target.closeTarget".to_string(), None));
+        Ok(())
     }
 
     /// Keeps the URL of a main-frame navigation event, so a proxy denial of
@@ -764,7 +816,7 @@ impl CdpClient {
             return Ok(None);
         }
         self.note_main_frame_url(&frame);
-        if self.gate_attached(&frame).await? {
+        if self.gate_attached(&frame).await? || self.gate_created(&frame).await? {
             return Ok(None);
         }
         if self.settle_paused(&frame).await? {
@@ -2684,7 +2736,9 @@ pub(crate) mod tests {
             "no target discovery before navigating"
         );
         assert!(
-            r.sent[discover.unwrap_or_default()].get("sessionId").is_none(),
+            r.sent[discover.unwrap_or_default()]
+                .get("sessionId")
+                .is_none(),
             "discovery must be browser-level"
         );
         let closed = |target: &str| {
@@ -2692,7 +2746,10 @@ pub(crate) mod tests {
         };
         assert!(closed("popup-1"), "the popup was not closed");
         assert!(!closed("target-1"), "the render tab was closed as a popup");
-        assert!(!closed("other-1"), "a tab outside the render context was closed");
+        assert!(
+            !closed("other-1"),
+            "a tab outside the render context was closed"
+        );
     }
 
     #[tokio::test]
