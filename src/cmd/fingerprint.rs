@@ -1,4 +1,5 @@
 pub fn cmd_fingerprint(count: usize) {
+    println!("lint probe");
     outln!("🎭 Generating {count} browser fingerprints:\n");
 
     for i in 0..count {
