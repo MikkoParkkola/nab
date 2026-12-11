@@ -6,7 +6,7 @@ use reqwest::Client;
 use serde::Deserialize;
 
 use super::common::{last_path_segment_without_query, segment_after, strip_query};
-use crate::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo, StreamProvider};
+use crate::stream::provider::{Access, EpisodeInfo, SeriesInfo, StreamInfo, StreamProvider};
 
 const SVT_API_BASE: &str = "https://api.svt.se/video";
 const SVT_GRAPHQL_BASE: &str = "https://api.svt.se/contento/graphql";
@@ -58,6 +58,40 @@ impl SvtProvider {
         } else {
             url_or_id.to_string()
         }
+    }
+
+    /// Whether SVT lets this network watch the video at `/video/<id>/…`.
+    /// Metadata only: no manifest is read.
+    pub(crate) async fn access(&self, url: &str) -> Result<Access> {
+        let id = segment_after(url, "video").ok_or_else(|| anyhow!("not a SVT video URL"))?;
+        let resp = self
+            .client
+            .get(format!("{SVT_API_BASE}/{id}"))
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .with_context(|| format!("SVT video API request failed for {id}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("SVT API error: {} for video {id}", resp.status()));
+        }
+        Self::access_from_json(&resp.text().await.context("Failed to read SVT video API")?)
+    }
+
+    pub(crate) fn access_from_json(json: &str) -> Result<Access> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).context("Failed to parse SVT video API response")?;
+        let blocked = value
+            .pointer("/rights/geoBlockedSweden")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| anyhow!("SVT video API response has no rights.geoBlockedSweden"))?;
+        Ok(if blocked {
+            Access::GeoBlocked {
+                country: "Sweden",
+                source: "SVT answered geoBlockedSweden",
+            }
+        } else {
+            Access::Streamable
+        })
     }
 
     async fn fetch_video_info(&self, video_id: &str) -> Result<SvtVideoResponse> {

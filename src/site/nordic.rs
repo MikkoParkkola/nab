@@ -15,9 +15,8 @@ use scraper::{Html, Selector};
 
 use super::{SiteContent, SiteMetadata, SiteProvider};
 use crate::http_client::AcceleratedClient;
-use crate::stream::provider::{SeriesInfo, StreamProvider};
-use crate::stream::providers::yle::YleAvailability;
-use crate::stream::providers::{NrkProvider, SvtProvider, YleProvider};
+use crate::stream::provider::{Access, SeriesInfo, StreamProvider};
+use crate::stream::providers::{DrProvider, NrkProvider, SvtProvider, YleProvider};
 use crate::util::http_url_on_host;
 use crate::{SafeFetchConfig, SafeRequestOptions};
 
@@ -35,6 +34,7 @@ pub(crate) enum Service {
     Yle,
     Svt,
     Nrk,
+    Dr,
 }
 
 /// Reader for Yle Areena, SVT Play and NRK TV pages.
@@ -46,6 +46,7 @@ impl Service {
             Self::Yle => "Yle Areena",
             Self::Svt => "SVT Play",
             Self::Nrk => "NRK TV",
+            Self::Dr => "DR TV",
         }
     }
 
@@ -55,6 +56,7 @@ impl Service {
             Self::Yle => " | Yle Areena",
             Self::Svt => " | SVT Play",
             Self::Nrk => " - NRK TV",
+            Self::Dr => " | DRTV",
         }
     }
 }
@@ -66,6 +68,10 @@ fn service_for(url: &str) -> Option<Service> {
         Some(Service::Svt)
     } else if http_url_on_host(url, &["tv.nrk.no"]).is_some() {
         Some(Service::Nrk)
+    } else if http_url_on_host(url, &["dr.dk", "www.dr.dk"])
+        .is_some_and(|u| u.path().starts_with("/drtv"))
+    {
+        Some(Service::Dr)
     } else {
         None
     }
@@ -105,7 +111,7 @@ pub(crate) fn render(
     service: Service,
     url: &str,
     html: &str,
-    availability: Option<YleAvailability>,
+    availability: Option<Access>,
     series: Option<&SeriesInfo>,
 ) -> Result<SiteContent> {
     let doc = Html::parse_document(html);
@@ -125,15 +131,22 @@ pub(crate) fn render(
     }
     let _ = writeln!(md, "- Service: {}", service.platform());
     match availability {
-        Some(YleAvailability::NotAllowed) => {
-            md.push_str(
-                "- Availability: not streamable outside Finland (Yle answered not_allowed)\n",
+        Some(Access::GeoBlocked { country, source }) => {
+            let _ = writeln!(
+                md,
+                "- Availability: not streamable outside {country} ({source})"
             );
         }
-        Some(YleAvailability::Gone) => {
-            md.push_str("- Availability: expired (Yle answered gone)\n");
+        Some(Access::Expired { source }) => {
+            let _ = writeln!(md, "- Availability: expired ({source})");
         }
-        Some(YleAvailability::Streamable) => md.push_str("- Availability: streamable\n"),
+        Some(Access::Streamable) => md.push_str("- Availability: streamable\n"),
+        Some(Access::Unknown(reason)) => {
+            let _ = writeln!(
+                md,
+                "- Availability: unknown (metadata request failed: {reason})"
+            );
+        }
         None => {}
     }
     if let Some(image) = &image {
@@ -190,15 +203,48 @@ async fn fetch_html(client: &AcceleratedClient, url: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&response.body).into_owned())
 }
 
-/// Yle's playability answer for `url`; `None` when it cannot be had (the page
-/// metadata is still returned).
-async fn yle_availability(url: &str) -> Option<YleAvailability> {
-    YleProvider::new()
-        .ok()?
-        .availability(url)
-        .await
-        .inspect_err(|e| tracing::debug!("Yle availability unknown for {url}: {e:#}"))
-        .ok()
+/// Yle's playability answer for `url`.
+async fn yle_access(url: &str) -> Access {
+    match YleProvider::new() {
+        Ok(p) => p.availability(url).await.map(Access::from),
+        Err(e) => Err(e),
+    }
+    .unwrap_or_else(|e| Access::Unknown(format!("{e:#}")))
+}
+
+/// Playability and episode list from the service's metadata API. A failed
+/// call becomes `Access::Unknown` so the output says so instead of looking
+/// thin; services with no per-page call for this URL give no access line.
+async fn metadata(service: Service, url: &str) -> (Option<Access>, Option<SeriesInfo>) {
+    let path = url::Url::parse(url)
+        .map(|u| u.path().to_string())
+        .unwrap_or_default();
+    let unknown = |e: anyhow::Error| Access::Unknown(format!("{e:#}"));
+    match service {
+        Service::Dr => match DrProvider::new() {
+            Ok(p) => match p.page(url).await {
+                Ok(page) => (Some(page.access), page.series),
+                Err(e) => (Some(unknown(e)), None),
+            },
+            Err(e) => (Some(unknown(e)), None),
+        },
+        Service::Yle => (Some(yle_access(url).await), episodes(service, url).await),
+        Service::Svt if path.starts_with("/video/") => {
+            let access = match SvtProvider::new() {
+                Ok(p) => p.access(url).await.unwrap_or_else(unknown),
+                Err(e) => unknown(e),
+            };
+            (Some(access), None)
+        }
+        Service::Nrk if path.starts_with("/program/") => {
+            let access = match NrkProvider::new() {
+                Ok(p) => p.access(url).await.unwrap_or_else(unknown),
+                Err(e) => unknown(e),
+            };
+            (Some(access), None)
+        }
+        _ => (None, episodes(service, url).await),
+    }
 }
 
 /// Episode list from the existing stream provider, for pages that are a
@@ -242,13 +288,8 @@ impl SiteProvider for NordicTvProvider {
             Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
             None => fetch_html(client, url).await?,
         };
-        let availability = if service == Service::Yle {
-            yle_availability(url).await
-        } else {
-            None
-        };
-        let series = episodes(service, url).await;
-        render(service, url, &html, availability, series.as_ref())
+        let (access, series) = metadata(service, url).await;
+        render(service, url, &html, access, series.as_ref())
     }
 }
 

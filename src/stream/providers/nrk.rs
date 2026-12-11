@@ -6,7 +6,7 @@ use reqwest::Client;
 use serde::Deserialize;
 
 use super::common::{last_path_segment_without_query, segment_after, strip_query};
-use crate::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo, StreamProvider};
+use crate::stream::provider::{Access, EpisodeInfo, SeriesInfo, StreamInfo, StreamProvider};
 
 const NRK_PSAPI_BASE: &str = "https://psapi.nrk.no";
 const NRK_PLAYBACK_BASE: &str = "https://psapi.nrk.no/playback";
@@ -71,6 +71,43 @@ impl NrkProvider {
         } else {
             url_or_id.to_string()
         }
+    }
+
+    /// Whether NRK lets this network watch `/program/<id>`. Metadata only:
+    /// no manifest is read.
+    pub(crate) async fn access(&self, url: &str) -> Result<Access> {
+        let id = segment_after(url, "program").ok_or_else(|| anyhow!("not a NRK programme URL"))?;
+        let resp = self
+            .client
+            .get(format!("{NRK_PLAYBACK_BASE}/metadata/{id}"))
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .with_context(|| format!("NRK metadata request failed for {id}"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("NRK metadata error: {} for {id}", resp.status()));
+        }
+        Self::access_from_json(&resp.text().await.context("Failed to read NRK metadata")?)
+    }
+
+    pub(crate) fn access_from_json(json: &str) -> Result<Access> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).context("Failed to parse NRK metadata response")?;
+        let blocked = value
+            .pointer("/availability/isGeoBlocked")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| anyhow!("NRK metadata has no availability.isGeoBlocked"))?;
+        Ok(if blocked {
+            // NRK's own endUserMessage says "kun tilgjengelig innenfor EØS"
+            // (only available inside the EEA); the data carries no country, so
+            // the line names Norway.
+            Access::GeoBlocked {
+                country: "Norway",
+                source: "NRK answered isGeoBlocked",
+            }
+        } else {
+            Access::Streamable
+        })
     }
 
     async fn fetch_playback_manifest(&self, program_id: &str) -> Result<NrkPlaybackResponse> {

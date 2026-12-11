@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use super::common::last_path_segment_without_query;
 use super::nrk::parse_iso8601_duration;
-use crate::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo, StreamProvider};
+use crate::stream::provider::{Access, EpisodeInfo, SeriesInfo, StreamInfo, StreamProvider};
 
 const YLE_APP_ID: &str = "player_static_prod";
 const YLE_APP_KEY: &str = "8930d72170e48303cf5f3867780d549b";
@@ -32,6 +32,21 @@ pub(crate) enum YleAvailability {
 
 pub struct YleProvider {
     client: Client,
+}
+
+impl From<YleAvailability> for Access {
+    fn from(value: YleAvailability) -> Self {
+        match value {
+            YleAvailability::Streamable => Self::Streamable,
+            YleAvailability::NotAllowed => Self::GeoBlocked {
+                country: "Finland",
+                source: "Yle answered not_allowed",
+            },
+            YleAvailability::Gone => Self::Expired {
+                source: "Yle answered gone",
+            },
+        }
+    }
 }
 
 impl YleProvider {
