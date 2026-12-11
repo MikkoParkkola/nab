@@ -1453,6 +1453,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn head_ending_at_a_bare_lf_blank_line_is_refused() {
+        // Response side: httparse ends this head at `\n\n`; everything up to
+        // the CRLFCRLF the reader cut at would be lost from the body.
+        let reply: &[u8] = b"HTTP/1.1 200 OK\ncontent-length: 4\n\nbody\r\n\r\n";
+        let answer = get_through(scripted_origin(reply, Ending::Close).await).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(!text.contains("200 OK"), "response: {text:?}");
+        // Request side: a second request hidden after the early end.
+        let (server, seen) = origin(OK_HELLO).await;
+        let (proxy, calls) = test_proxy(server).await;
+        let request = b"GET http://a.test/ HTTP/1.1\nHost: a.test\n\nGET http://b.test/x HTTP/1.1\r\nHost: b.test\r\n\r\n";
+        let _ = send_raw(&proxy, request).await;
+        assert_no_dial(&calls);
+        assert!(seen.lock().unwrap().is_empty(), "request forwarded");
+    }
+
+    #[tokio::test]
+    async fn non_ascii_framing_value_refused_both_ways() {
+        for field in [
+            &b"content-length: 5\xff"[..],
+            b"transfer-encoding: chunked\xff",
+            b"connection: close\xff",
+        ] {
+            let name = String::from_utf8_lossy(field).into_owned();
+            let mut reply = b"HTTP/1.1 200 OK\r\n".to_vec();
+            reply.extend_from_slice(field);
+            reply.extend_from_slice(b"\r\n\r\nhello");
+            let reply: &'static [u8] = Box::leak(reply.into_boxed_slice());
+            let answer = get_through(scripted_origin(reply, Ending::Close).await).await;
+            let text = String::from_utf8_lossy(&answer);
+            assert!(!text.contains("200 OK"), "response {name:?}: {text:?}");
+
+            let (server, seen) = origin(OK_HELLO).await;
+            let (proxy, calls) = test_proxy(server).await;
+            let mut request = b"POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\n".to_vec();
+            request.extend_from_slice(field);
+            request.extend_from_slice(b"\r\n\r\nhello");
+            let _ = send_raw(&proxy, &request).await;
+            assert_no_dial(&calls);
+            assert!(seen.lock().unwrap().is_empty(), "request {name:?} forwarded");
+        }
+    }
+
+    #[tokio::test]
+    async fn rechunked_http10_response_is_sent_as_http11() {
+        // Chunked framing means nothing on an HTTP/1.0 status line.
+        let server = scripted_origin(b"HTTP/1.0 200 OK\r\n\r\nwhole", Ending::Close).await;
+        let answer = get_through(server).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 200"), "{text:?}");
+        let (head, _) = text.split_once("\r\n\r\n").unwrap_or_default();
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("\r\ntransfer-encoding: chunked"),
+            "{text:?}"
+        );
+        assert!(text.ends_with("\r\n\r\n5\r\nwhole\r\n0\r\n\r\n"), "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn chunk_size_accepts_bws_and_leading_zeros() {
+        let relayed = |size: &str| {
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{size}\r\nhello\r\n0\r\n\r\n"
+            );
+            exchange_with(Box::leak(reply.into_boxed_str()))
+        };
+        // Valid per RFC 9112 §7.1: BWS before `;`, any number of leading zeros.
+        for size in ["5 ;x", "5\t;x", "00000000000000000005"] {
+            let answer = relayed(size).await;
+            let text = String::from_utf8_lossy(&answer);
+            assert!(text.contains("hello"), "{size:?} refused: {text:?}");
+        }
+        // Still refused: leading space, junk without `;`, 17 significant digits.
+        for size in [" 5", "5 x", "10000000000000005"] {
+            let answer = relayed(size).await;
+            let text = String::from_utf8_lossy(&answer);
+            assert!(!text.contains("hello"), "{size:?} relayed: {text:?}");
+        }
+    }
+
+    /// A proxy with a `budget`-byte budget over `server`, and one GET for
+    /// `a.test` through it.
+    async fn get_with_budget(server: SocketAddr, budget: usize) -> (RenderProxy, Vec<u8>) {
+        let calls = Arc::new(Calls::default());
+        let check = fake_check(calls.clone());
+        let proxy = proxy_with(check, fake_dial(calls, server), budget).await;
+        let request = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let answer = send_raw(&proxy, request).await;
+        (proxy, answer)
+    }
+
+    #[tokio::test]
+    async fn skipped_trailers_are_charged_and_capped() {
+        // Over the cap in total, each line well under it.
+        let mut reply = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n".to_vec();
+        let line = format!("x-t: {}\r\n", "t".repeat(1000));
+        while reply.len() < 2 * MAX_HEAD {
+            reply.extend_from_slice(line.as_bytes());
+        }
+        reply.extend_from_slice(b"\r\n");
+        let reply: &'static [u8] = Box::leak(reply.into_boxed_slice());
+        let server = scripted_origin(reply, Ending::Close).await;
+        let (_, answer) = get_with_budget(server, RENDER_BYTE_BUDGET).await;
+        let text = String::from_utf8_lossy(&answer);
+        assert!(!text.ends_with("0\r\n\r\n"), "uncapped trailers: {text:?}");
+
+        // Under the cap, but past a small budget: the skipped bytes count.
+        let mut reply = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n".to_vec();
+        reply.extend_from_slice(line.as_bytes());
+        reply.extend_from_slice(line.as_bytes());
+        reply.extend_from_slice(line.as_bytes());
+        reply.extend_from_slice(b"\r\n");
+        let reply: &'static [u8] = Box::leak(reply.into_boxed_slice());
+        let server = scripted_origin(reply, Ending::Close).await;
+        let (proxy, _) = get_with_budget(server, 2_000).await;
+        assert!(proxy.budget_exhausted(), "skipped trailers were free");
+    }
+
+    #[tokio::test]
+    async fn chunk_extensions_are_charged() {
+        let ext = "e".repeat(3_000);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5;{ext}\r\nhello\r\n0\r\n\r\n"
+        );
+        let reply: &'static [u8] = Box::leak(reply.into_boxed_str()).as_bytes();
+        let server = scripted_origin(reply, Ending::Close).await;
+        let (proxy, _) = get_with_budget(server, 2_000).await;
+        assert!(proxy.budget_exhausted(), "dropped extensions were free");
+    }
+
+    #[tokio::test]
     async fn chunk_without_its_crlf_ends_the_exchange() {
         let reply = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabcXY0\r\n\r\n";
         let answer = exchange_with(reply).await;

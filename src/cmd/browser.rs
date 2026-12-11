@@ -1200,6 +1200,10 @@ mod tests {
         /// Paused in the main frame at the same URL, but for an earlier
         /// document (another network id) than the one that commits.
         EarlierDocument,
+        /// Only a 302 hop pauses in the main frame, under the network id the
+        /// final document then commits with (Chrome keeps one id across a
+        /// navigation's redirects); the final response never pauses.
+        RedirectOnly,
     }
 
     /// The URL the mock DOM read reports (`cdp_mock_result`).
@@ -1358,6 +1362,17 @@ mod tests {
             TopDocument::Paused => after_navigate.push(shown("frame-main", "loader-1")),
             TopDocument::OtherFrame => after_navigate.push(shown("frame-child", "loader-1")),
             TopDocument::EarlierDocument => after_navigate.push(shown("frame-main", "loader-0")),
+            TopDocument::RedirectOnly => {
+                let mut hop = paused_request(
+                    "doc-hop",
+                    "http://1.1.1.1/page",
+                    "Document",
+                    Some(302),
+                    Some(RENDERED_URL),
+                );
+                hop["params"]["networkId"] = json!("loader-1");
+                after_navigate.push(hop);
+            }
             TopDocument::Missing => {}
         }
         // Then Chrome commits the main frame's document (URL without the
@@ -2413,6 +2428,19 @@ mod tests {
         // The control: the same render with the document paused passes.
         let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
         assert_eq!(r.outcome, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn proxy_red_redirect_admits_no_final_document() {
+        // A hooked 302 is not the document shown: its network id is reused by
+        // the final hop, whose own response never reached the hook.
+        let script = Peer {
+            top_document: TopDocument::RedirectOnly,
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        let error = r.outcome.err().unwrap_or_default();
+        assert!(error.contains("did not pass the document hook"), "{error:?}");
     }
 
     #[test]
