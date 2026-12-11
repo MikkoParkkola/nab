@@ -24,7 +24,7 @@ use super::budget;
 use super::quality;
 use super::readability;
 use super::spa_extract;
-use super::{ContentHandler, ConversionResult};
+use super::structured;use super::{ContentHandler, ConversionResult};
 
 static HIDDEN_SECTION_SELECTOR: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse("details, noscript, dialog").expect("static hidden section selector")
@@ -322,8 +322,7 @@ where
     };
 
     // Post-process: strip markdown noise from html2md output
-    let markdown = clean_markdown_noise(&markdown);
-    let (markdown, _chrome_dropped) = strip_leading_chrome(&markdown);
+    let (markdown, dropped) = clean_page_markdown(&markdown, html);
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -358,7 +357,7 @@ where
         }
 
         // Remote fallback either wasn't enabled, had no URL, or failed.
-        warn_thin_output(small_pick_len.is_some(), thin_check_len, html.len());
+        warn_thin_output(small_pick_len.is_some(), thin_check_len, html.len(), dropped);
     }
 
     // Nothing at all from the page body: fall back to its article summary,
@@ -427,17 +426,27 @@ fn pick_html_result_for_page(html: &str, selection: HtmlSelection) -> HtmlPick {
 }
 
 /// Emit actionable guidance when the output looks thin.
-fn warn_thin_output(whole_page_replaced_small_pick: bool, len: usize, html_len: usize) {
+fn warn_thin_output(
+    whole_page_replaced_small_pick: bool,
+    len: usize,
+    html_len: usize,
+    chrome_dropped: usize,
+) {
+    let dropped = if chrome_dropped > 0 {
+        format!(" ({chrome_dropped} leading navigation lines were dropped.)")
+    } else {
+        String::new()
+    };
     if whole_page_replaced_small_pick {
         tracing::warn!(
             "The article extractor found only {len} chars on a {html_len} byte page, so the whole \
-             page is returned instead. If the article is missing from it, the page likely \
+             page is returned instead{dropped}. If the article is missing from it, the page likely \
              uses JavaScript rendering: try `nab spa <url>` or \
              `nab fetch --remote-fallback <url>` (public URLs only; sends the URL to r.jina.ai)"
         );
     } else {
         tracing::warn!(
-            "Output is suspiciously thin ({len} chars from {html_len} bytes of HTML). \
+            "Output is suspiciously thin ({len} chars from {html_len} bytes of HTML){dropped}. \
              The page likely uses JavaScript rendering. Try:\n  \
              1. nab spa <url>              (extract embedded SPA data)\n  \
              2. nab fetch <url>            (uses default browser cookies automatically)\n  \
@@ -1107,7 +1116,9 @@ fn element_hash(element: scraper::ElementRef<'_>) -> u64 {
 /// Applied as a final post-processing pass on the markdown string.
 #[must_use]
 fn clean_markdown_noise(md: &str) -> String {
-    md.lines()
+    // html2md breaks an icon-only link over two lines: "[" then "](url)".
+    md.replace("[\n](", "[](")
+        .lines()
         .map(|line| {
             let mut cleaned = line.to_string();
 
@@ -1151,18 +1162,101 @@ fn clean_markdown_noise(md: &str) -> String {
         .join("\n")
 }
 
-/// Drop the run of navigation chrome before a page's first heading: tag rows,
-/// nav labels and link fragments (MIK-11319). Returns the markdown and how
-/// many lines were dropped. Stub: the real rule follows the RED run.
-fn strip_leading_chrome(md: &str) -> (String, usize) {
-    (md.to_string(), 0)
+/// Markdown noise, leading page chrome and the byline chrome, in that order;
+/// returns the markdown and how many chrome lines were dropped (MIK-11319).
+fn clean_page_markdown(md: &str, html: &str) -> (String, usize) {
+    let (md, leading) = strip_leading_chrome(&clean_markdown_noise(md));
+    let (md, byline) = byline_header(&md, html);
+    (md, leading + byline)
 }
 
-/// Replace the byline chrome after the first heading with one `author · date`
-/// line from the page metadata (MIK-11319). Stub for the RED run.
-#[cfg(test)]
-fn byline_header(md: &str, _html: &str) -> (String, usize) {
-    (md.to_string(), 0)
+/// A navigation-chrome line: a short label, a link-only line, an image or a
+/// link fragment left by a link split over lines.
+fn is_chrome_line(line: &str) -> bool {
+    const MAX_LABEL_CHARS: usize = 40;
+    let t = line.trim();
+    let link_only = t.starts_with('[') && t.ends_with(')') && t.matches("](").count() == 1;
+    let image = t.starts_with("![") && t.ends_with(')');
+    t.chars().count() <= MAX_LABEL_CHARS || link_only || image || t.starts_with("](")
+}
+
+/// The first heading within `limit` lines as `(first line, line after it,
+/// text)`: an ATX `#` line or a setext line underlined with `=`.
+fn first_heading(lines: &[&str], limit: usize) -> Option<(usize, usize, String)> {
+    (0..lines.len().min(limit)).find_map(|i| {
+        let line = lines[i].trim();
+        if line.starts_with('#') {
+            return Some((i, i + 1, line.trim_start_matches('#').trim().to_string()));
+        }
+        let underlined = lines
+            .get(i + 1)
+            .is_some_and(|n| n.trim().len() >= 3 && n.trim().chars().all(|c| c == '='));
+        underlined.then(|| (i, i + 2, line.to_string()))
+    })
+}
+
+/// Drop the run of navigation chrome before a page's first heading: tag rows,
+/// nav labels and link fragments (MIK-11319). Returns the markdown and how
+/// many lines were dropped.
+///
+/// Only a run of chrome lines that holds at least two links and ends at a
+/// heading is dropped; prose or an unlinked run stays.
+fn strip_leading_chrome(md: &str) -> (String, usize) {
+    const MAX_LEAD_LINES: usize = 60;
+
+    let lines: Vec<&str> = md.lines().collect();
+    let Some((first, _, _)) = first_heading(&lines, MAX_LEAD_LINES) else {
+        return (md.to_string(), 0);
+    };
+    let lead = &lines[..first];
+    let link_count = lead.iter().filter(|l| l.contains("](")).count();
+    if first < 3 || link_count < 2 || !lead.iter().all(|l| is_chrome_line(l)) {
+        return (md.to_string(), 0);
+    }
+    (lines[first..].join("\n"), first)
+}
+
+/// Replace the byline chrome right after the first heading with one
+/// `author · date` line taken from the page's metadata (MIK-11319).
+///
+/// Applies only when the heading equals the page's metadata title, an author
+/// and a date are present, and at least three chrome lines follow the heading
+/// (read time, claps, share buttons). Returns the markdown and the number of
+/// lines dropped.
+fn byline_header(md: &str, html: &str) -> (String, usize) {
+    const MAX_LEAD_LINES: usize = 60;
+    const MIN_CHROME_LINES: usize = 3;
+
+    let lines: Vec<&str> = md.lines().collect();
+    let Some((_, after, text)) = first_heading(&lines, MAX_LEAD_LINES) else {
+        return (md.to_string(), 0);
+    };
+    let run = lines[after..]
+        .iter()
+        .take_while(|l| is_chrome_line(l))
+        .count();
+    if run < MIN_CHROME_LINES {
+        return (md.to_string(), 0);
+    }
+    let Ok(schema) = structured::ExtractionSchema::from_json(
+        r#"{"title": "string", "author": "string", "date": "string"}"#,
+    ) else {
+        return (md.to_string(), 0);
+    };
+    let meta = structured::extract_structured(html, &schema).fields;
+    let field = |name: &str| meta.get(name).and_then(|v| v.as_str()).map(str::trim);
+    let (Some(title), Some(author), Some(date)) = (field("title"), field("author"), field("date"))
+    else {
+        return (md.to_string(), 0);
+    };
+    if title != text || author.is_empty() || date.is_empty() {
+        return (md.to_string(), 0);
+    }
+    let date = date.get(..10).filter(|d| d.as_bytes()[4] == b'-').unwrap_or(date);
+    let mut out: Vec<String> = lines[..after].iter().map(|l| (*l).to_string()).collect();
+    out.push(format!("{author} · {date}"));
+    out.extend(lines[after + run..].iter().map(|l| (*l).to_string()));
+    (out.join("\n"), run)
 }
 
 /// `html2md::parse_html` with the two overrides every caller needs (MIK-9752).
