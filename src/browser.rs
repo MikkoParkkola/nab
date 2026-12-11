@@ -1359,7 +1359,9 @@ mod tests {
         );
     }
 
-    /// A TCP listener on `ip` counting accepted connections.
+    /// A TCP listener on `ip` counting accepted connections. It accepts and
+    /// never answers: every accepted socket stays open, so a page loading
+    /// from it stalls instead of seeing an empty response.
     #[cfg(feature = "browser")]
     async fn counting_listener(
         ip: std::net::IpAddr,
@@ -1371,8 +1373,10 @@ mod tests {
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = std::sync::Arc::clone(&hits);
         tokio::spawn(async move {
-            while let Ok((_conn, _)) = listener.accept().await {
+            let mut held = Vec::new();
+            while let Ok((conn, _)) = listener.accept().await {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                held.push(conn);
             }
         });
         (port, hits)
