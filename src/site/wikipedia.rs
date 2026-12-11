@@ -14,7 +14,7 @@ use scraper::{Html, Selector};
 use url::Url;
 
 use super::{SiteContent, SiteMetadata, SiteProvider};
-use crate::content::html::html_to_markdown;
+use crate::content::html::html2md_parse;
 use crate::http_client::AcceleratedClient;
 
 /// Wikipedia article provider (`https://<lang>.wikipedia.org/wiki/<title>`).
@@ -65,15 +65,24 @@ fn page_html_url(url: &str) -> Option<String> {
         return None;
     }
     let host = parsed.host_str()?.to_ascii_lowercase();
-    let lang = host.strip_suffix(".wikipedia.org")?;
-    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_lowercase()) {
+    let edition = host.strip_suffix(".wikipedia.org")?;
+    // `en.m.wikipedia.org` is the mobile host of the `en` edition; editions
+    // such as `simple` and `zh-min-nan` are longer than two or three letters.
+    let lang = edition.strip_suffix(".m").unwrap_or(edition);
+    if lang.is_empty()
+        || lang.starts_with('-')
+        || lang.ends_with('-')
+        || !lang.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    {
         return None;
     }
     let title = parsed
         .path()
         .strip_prefix("/wiki/")
         .filter(|t| !t.is_empty())?;
-    Some(format!("https://{host}/api/rest_v1/page/html/{title}"))
+    Some(format!(
+        "https://{lang}.wikipedia.org/api/rest_v1/page/html/{title}"
+    ))
 }
 
 /// Page chrome that is not article prose: the infobox and navboxes, hatnotes,
@@ -95,7 +104,10 @@ static TITLE: LazyLock<Selector> =
 /// Uses the whole-document converter, not readability: readability keeps one
 /// block of the page and drops the lead or the later sections.
 fn article_content(html: &str, url: &str) -> SiteContent {
-    let mut document = Html::parse_document(html);
+    // Page text is user-editable: apply the ingestion sanitizer every other
+    // HTML path applies before the page reaches an agent.
+    let (html, _report) = crate::security::sanitize(html);
+    let mut document = Html::parse_document(&html);
     let title = document
         .select(&TITLE)
         .next()
@@ -107,7 +119,10 @@ fn article_content(html: &str, url: &str) -> SiteContent {
             node.detach();
         }
     }
-    let body = html_to_markdown(&document.html());
+    // `html2md_parse`, not `html_to_markdown`: the latter's line filter drops
+    // article lines that merely mention a word like "cookie" and trims code
+    // indentation.
+    let body = html2md_parse(&document.html());
     let markdown = match &title {
         Some(t) => format!("# {t}\n\n{body}"),
         None => body,
@@ -138,6 +153,9 @@ mod tests {
         let p = WikipediaProvider;
         assert!(p.matches(URL));
         assert!(p.matches("https://fi.wikipedia.org/wiki/Helsinki"));
+        assert!(p.matches("https://en.m.wikipedia.org/wiki/Rust"));
+        assert!(p.matches("https://simple.wikipedia.org/wiki/Rust"));
+        assert!(p.matches("https://zh-min-nan.wikipedia.org/wiki/Rust"));
         assert!(!p.matches("https://en.wikipedia.org/w/index.php"));
         assert!(!p.matches("https://en.wikipedia.org/"));
         assert!(!p.matches("https://evil.example/wiki/Rust"));
@@ -149,6 +167,10 @@ mod tests {
         assert_eq!(
             page_html_url(&format!("{URL}?action=raw#History")).as_deref(),
             Some("https://en.wikipedia.org/api/rest_v1/page/html/Rust_(programming_language)")
+        );
+        assert_eq!(
+            page_html_url("https://en.m.wikipedia.org/wiki/Rust").as_deref(),
+            Some("https://en.wikipedia.org/api/rest_v1/page/html/Rust")
         );
     }
 
