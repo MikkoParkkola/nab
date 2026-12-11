@@ -368,18 +368,32 @@ mod tests {
     #[test]
     fn geo_block_line_names_the_country_for_each_service() {
         let svt = SvtProvider::access_from_json(SVT_GEO).unwrap();
-        let out = render(Service::Svt, "https://www.svtplay.se/video/eQn5PMk/x", SVT_HEAD, Some(svt), None)
-            .unwrap();
+        let out = render(
+            Service::Svt,
+            "https://www.svtplay.se/video/eQn5PMk/x",
+            SVT_HEAD,
+            Some(svt),
+            None,
+        )
+        .unwrap();
         assert!(
-            out.markdown.contains("- Availability: not streamable outside Sweden"),
+            out.markdown
+                .contains("- Availability: not streamable outside Sweden"),
             "{}",
             out.markdown
         );
         let nrk = NrkProvider::access_from_json(NRK_GEO).unwrap();
-        let out = render(Service::Nrk, "https://tv.nrk.no/program/NNFA19121226", NRK_HEAD, Some(nrk), None)
-            .unwrap();
+        let out = render(
+            Service::Nrk,
+            "https://tv.nrk.no/program/NNFA19121226",
+            NRK_HEAD,
+            Some(nrk),
+            None,
+        )
+        .unwrap();
         assert!(
-            out.markdown.contains("- Availability: not streamable outside Norway"),
+            out.markdown
+                .contains("- Availability: not streamable outside Norway"),
             "{}",
             out.markdown
         );
@@ -417,10 +431,16 @@ mod tests {
         assert_eq!(out.metadata.platform, "DR TV");
         assert!(out.markdown.contains("## Episodes (2)"), "{}", out.markdown);
         assert!(out.markdown.contains("Spisetid hos Bedstemor Ulv"));
-        assert!(out.markdown.contains("| 1 | 48 | Simon Superkanin: Vi har mistet mega uret | 6 min | 2023-03-02"));
+        assert!(
+            out.markdown.contains(
+                "| 1 | 48 | Simon Superkanin: Vi har mistet mega uret | 6 min | 2023-03-02"
+            )
+        );
         assert!(out.markdown.contains("not streamable outside Denmark"));
     }
 
+    #[test]
+    fn page_without_any_title_is_an_error_not_empty_output() {
         let err = render(
             Service::Svt,
             "https://www.svtplay.se/x",
