@@ -274,8 +274,9 @@ fn series_from_json(series_id: &str, json: &str) -> Result<SeriesInfo> {
         .flatten()
         .filter_map(|item| {
             Some(EpisodeInfo {
-                // The `prfId` is what the playback API takes; `id` is a catalogue hash.
-                id: text(item.get("prfId")).or_else(|| text(item.get("id")))?,
+                // The `prfId` is what the playback API takes (`id` is a catalogue
+                // hash it cannot resolve), so a row without one is left out.
+                id: text(item.get("prfId"))?,
                 title: text(item.pointer("/titles/title"))?,
                 episode_number: None,
                 season_number: None,

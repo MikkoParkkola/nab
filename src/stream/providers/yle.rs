@@ -12,6 +12,9 @@ use crate::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo, StreamProvide
 const YLE_APP_ID: &str = "player_static_prod";
 const YLE_APP_KEY: &str = "8930d72170e48303cf5f3867780d549b";
 const YLE_API_BASE: &str = "https://player.api.yle.fi/v1/preview";
+/// The only origin the app id and key are sent to when following a list URL
+/// from a page.
+const YLE_LIST_BASE: &str = "https://areena.api.yle.fi/v1/ui/content/list?";
 
 /// What Yle's preview API says about playing a programme from here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +135,7 @@ impl YleProvider {
             .filter_map(|tab| tab.get("content")?.as_array())
             .flatten()
             .filter_map(|item| item.pointer("/source/uri")?.as_str())
-            .find(|uri| uri.contains("/v1/ui/content/list?") && uri.contains("path.season="))
+            .find(|uri| uri.starts_with(YLE_LIST_BASE) && uri.contains("path.season="))
             .map(str::to_string)
     }
 
@@ -310,11 +313,13 @@ impl StreamProvider for YleProvider {
         // The page's URL carries a short-lived token; the app id and key are
         // the same static pair the preview API takes.
         let url = format!("{uri}&app_id={YLE_APP_ID}&app_key={YLE_APP_KEY}");
+        // The URL carries the page's short-lived token, so request errors drop it.
         let resp = self
             .client
             .get(&url)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("Yle episode list request failed for {id}"))?;
         if !resp.status().is_success() {
             return Err(anyhow!(
@@ -323,12 +328,12 @@ impl StreamProvider for YleProvider {
                 id
             ));
         }
-        let episodes = Self::episodes_from_list_json(
-            &resp
-                .text()
-                .await
-                .context("Failed to read Yle episode list response")?,
-        )?;
+        let body = resp
+            .text()
+            .await
+            .map_err(reqwest::Error::without_url)
+            .context("Failed to read Yle episode list response")?;
+        let episodes = Self::episodes_from_list_json(&body)?;
 
         Ok(SeriesInfo {
             id,
