@@ -431,7 +431,7 @@ fn warn_thin_output(
     chrome_dropped: usize,
 ) {
     let dropped = if chrome_dropped > 0 {
-        format!(" ({chrome_dropped} leading navigation lines were dropped.)")
+        format!(" ({chrome_dropped} lines of page chrome were removed)")
     } else {
         String::new()
     };
@@ -1189,80 +1189,146 @@ fn clean_page_markdown(md: &str, html: &str) -> (String, usize) {
     (md, leading + byline)
 }
 
-/// A navigation-chrome line: a short label, a link-only line, an image or a
-/// link fragment left by a link split over lines.
-fn is_chrome_line(line: &str) -> bool {
-    const MAX_LABEL_CHARS: usize = 40;
-    let t = line.trim();
-    let link_only = t.starts_with('[') && t.ends_with(')') && t.matches("](").count() == 1;
-    let image = t.starts_with("![") && t.ends_with(')');
-    t.chars().count() <= MAX_LABEL_CHARS || link_only || image || t.starts_with("](")
+/// A markdown link or image that is the whole line: `[text](url)`.
+fn is_link_token(t: &str) -> bool {
+    let body = t.strip_prefix('!').unwrap_or(t);
+    let Some((text, url)) = body.strip_prefix('[').and_then(|b| b.split_once("](")) else {
+        return false;
+    };
+    url.strip_suffix(')')
+        .is_some_and(|u| !u.contains(char::is_whitespace))
+        && !text.contains(['[', ']'])
+}
+
+/// A short plain label (nav item, read time, count, date, `·`): no sentence
+/// punctuation at the end, not a list item, quote, code, table or heading.
+fn is_label(t: &str, max_chars: usize) -> bool {
+    !t.is_empty()
+        && t.chars().count() <= max_chars
+        && !t.ends_with(['.', '!', '?', ':', ';'])
+        && !t.starts_with(['#', '-', '*', '+', '>', '`', '|', '!', '[', ']'])
+}
+
+/// Words that mark byline chrome (read time, claps, share controls).
+fn is_byline_word(t: &str) -> bool {
+    let lower = t.to_lowercase();
+    ["min read", "listen", "share", "follow", "clap"]
+        .iter()
+        .any(|w| lower.contains(w))
 }
 
 /// The first heading within `limit` lines as `(first line, line after it,
-/// text)`: an ATX `#` line or a setext line underlined with `=`.
+/// text)`: a strict ATX line (1 to 6 `#`, a space, text) or a setext line
+/// underlined with `=`.
 fn first_heading(lines: &[&str], limit: usize) -> Option<(usize, usize, String)> {
     (0..lines.len().min(limit)).find_map(|i| {
         let line = lines[i].trim();
-        if line.starts_with('#') {
-            return Some((i, i + 1, line.trim_start_matches('#').trim().to_string()));
+        let hashes = line.chars().take_while(|&c| c == '#').count();
+        if (1..=6).contains(&hashes) {
+            let text = line[hashes..].strip_prefix(' ').map(str::trim);
+            return text
+                .filter(|t| !t.is_empty())
+                .map(|t| (i, i + 1, t.to_string()));
         }
         let underlined = lines
             .get(i + 1)
             .is_some_and(|n| n.trim().len() >= 3 && n.trim().chars().all(|c| c == '='));
-        underlined.then(|| (i, i + 2, line.to_string()))
+        (underlined && !line.is_empty()).then(|| (i, i + 2, line.to_string()))
     })
 }
 
 /// Drop the run of navigation chrome before a page's first heading: tag rows,
 /// nav labels and link fragments (MIK-11319). Returns the markdown and how
-/// many lines were dropped.
+/// many lines were dropped. When in doubt the lines stay.
 ///
-/// Only a run of chrome lines that holds at least two links and ends at a
-/// heading is dropped; prose or an unlinked run stays.
+/// The run must be link-dominated: at least three non-blank lines, at least
+/// two links, and every non-blank line a single link, a link fragment left by
+/// a link split over lines, or a short label. Any prose line keeps it all.
 fn strip_leading_chrome(md: &str) -> (String, usize) {
     const MAX_LEAD_LINES: usize = 60;
+    const MAX_LABEL_CHARS: usize = 60;
 
     let lines: Vec<&str> = md.lines().collect();
     let Some((first, _, _)) = first_heading(&lines, MAX_LEAD_LINES) else {
         return (md.to_string(), 0);
     };
-    let lead = &lines[..first];
+    let lead: Vec<&str> = lines[..first]
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let fragment = |t: &str| t == "[" || (t.starts_with("](") && !t.contains(' '));
     let link_count = lead.iter().filter(|l| l.contains("](")).count();
-    if first < 3 || link_count < 2 || !lead.iter().all(|l| is_chrome_line(l)) {
+    let chrome_only = lead
+        .iter()
+        .all(|t| is_link_token(t) || fragment(t) || is_label(t, MAX_LABEL_CHARS));
+    if lead.len() < 3 || link_count < 2 || !chrome_only {
         return (md.to_string(), 0);
     }
     (lines[first..].join("\n"), first)
+}
+
+/// How many lines after a heading are byline chrome. Stops at the first line
+/// that is not a short label, a single non-image link or a part of a link
+/// split over lines (`[`, its image, `](url)`), at most `MAX_RUN` lines.
+fn byline_run(lines: &[&str]) -> usize {
+    const MAX_RUN: usize = 12;
+    const MAX_LABEL_CHARS: usize = 40;
+
+    let mut in_split_link = false;
+    let mut signal = false;
+    let mut run = 0;
+    for line in lines.iter().take(MAX_RUN) {
+        let t = line.trim();
+        let ok = if in_split_link {
+            if t.starts_with("](") && !t.contains(' ') {
+                in_split_link = false;
+            }
+            is_link_token(t) || t.starts_with("](")
+        } else if t == "[" {
+            in_split_link = true;
+            true
+        } else if is_link_token(t) && !t.starts_with('!') {
+            signal = true;
+            true
+        } else {
+            signal |= is_byline_word(t);
+            is_label(t, MAX_LABEL_CHARS)
+        };
+        if !ok {
+            break;
+        }
+        run += 1;
+    }
+    if in_split_link || !signal { 0 } else { run }
 }
 
 /// Replace the byline chrome right after the first heading with one
 /// `author · date` line taken from the page's metadata (MIK-11319).
 ///
 /// Applies only when the heading equals the page's metadata title, an author
-/// and a date are present, and at least three chrome lines follow the heading
-/// (read time, claps, share buttons). Returns the markdown and the number of
-/// lines dropped.
+/// and a date are present, and a run of at least three byline chrome lines
+/// (see [`byline_run`]) follows the heading. Returns the markdown and the
+/// number of lines dropped.
 fn byline_header(md: &str, html: &str) -> (String, usize) {
     const MAX_LEAD_LINES: usize = 60;
     const MIN_CHROME_LINES: usize = 3;
+    static SCHEMA: LazyLock<structured::ExtractionSchema> = LazyLock::new(|| {
+        structured::ExtractionSchema::from_json(
+            r#"{"title": "string", "author": "string", "published": "string"}"#,
+        )
+        .expect("static byline schema")
+    });
 
     let lines: Vec<&str> = md.lines().collect();
     let Some((_, after, text)) = first_heading(&lines, MAX_LEAD_LINES) else {
         return (md.to_string(), 0);
     };
-    let run = lines[after..]
-        .iter()
-        .take_while(|l| is_chrome_line(l))
-        .count();
+    let run = byline_run(&lines[after..]);
     if run < MIN_CHROME_LINES {
         return (md.to_string(), 0);
     }
-    let Ok(schema) = structured::ExtractionSchema::from_json(
-        r#"{"title": "string", "author": "string", "published": "string"}"#,
-    ) else {
-        return (md.to_string(), 0);
-    };
-    let meta = structured::extract_structured(html, &schema).fields;
+    let meta = structured::extract_structured(html, &SCHEMA).fields;
     let field = |name: &str| meta.get(name).and_then(|v| v.as_str()).map(str::trim);
     let (Some(title), Some(author), Some(date)) =
         (field("title"), field("author"), field("published"))
@@ -1272,10 +1338,16 @@ fn byline_header(md: &str, html: &str) -> (String, usize) {
     if title != text || author.is_empty() || date.is_empty() {
         return (md.to_string(), 0);
     }
-    let date = date
-        .get(..10)
-        .filter(|d| d.as_bytes()[4] == b'-')
-        .unwrap_or(date);
+    // An ISO timestamp is cut to its date; any other shape is kept whole.
+    let iso_date = date.get(..10).filter(|d| {
+        let b = d.as_bytes();
+        b[..4].iter().all(u8::is_ascii_digit)
+            && b[4] == b'-'
+            && b[5..7].iter().all(u8::is_ascii_digit)
+            && b[7] == b'-'
+            && b[8..].iter().all(u8::is_ascii_digit)
+    });
+    let date = iso_date.unwrap_or(date);
     let mut out: Vec<String> = lines[..after].iter().map(|l| (*l).to_string()).collect();
     out.push(format!("{author} · {date}"));
     out.extend(lines[after + run..].iter().map(|l| (*l).to_string()));
