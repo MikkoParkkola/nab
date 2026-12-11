@@ -1,0 +1,7 @@
+{"props":{"pageProps":{"view":{"title":"Karppi","tabs":[{"title":"Jaksot","slug":"jaksot","type":"tab","content":[
+{"type":"list","presentation":"medium-list","filters":[{"title":"Tuotantokaudet","presentation":"filter-dropdown","required":true,"options":[
+{"title":"Kausi 1","parameters":{"path.season":"1-3995049","filter.order":"natural:asc"},"default":true},
+{"title":"Kausi 2","parameters":{"path.season":"1-4565061","filter.order":"natural:asc"}},
+{"title":"Kausi 3","parameters":{"path.season":"1-50366517","filter.order":"natural:asc"}}
+]}],"source":{"uri":"https://areena.api.yle.fi/v1/ui/content/list?token=FIXTURE&path.season=1-3995049&language=fi&v=10&client=yle-areena-web","authentication":["yle-api"]}}
+]}]}}}}

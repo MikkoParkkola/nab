@@ -139,6 +139,22 @@ impl YleProvider {
             .map(str::to_string)
     }
 
+    /// Season ids offered by a series page's season dropdown, in page order.
+    pub(crate) fn season_ids(_next_data: &serde_json::Value) -> Vec<String> {
+        vec![]
+    }
+
+    /// `uri` with its `path.season` parameter set to `season`.
+    pub(crate) fn list_uri_for_season(_uri: &str, _season: &str) -> Option<String> {
+        None
+    }
+
+    /// The page to read for a program id or URL: the Swedish Arenan host
+    /// when the caller named it, else Areena.
+    fn page_url(_series_id: &str) -> String {
+        String::new()
+    }
+
     /// Episodes from an Areena list API response (`data[]` cards). Cards
     /// without an id or title are left out; a title is never made up.
     pub(crate) fn episodes_from_list_json(json: &str) -> Result<Vec<EpisodeInfo>> {
@@ -484,6 +500,44 @@ mod tests {
             episodes
                 .iter()
                 .all(|e| !e.title.is_empty() && e.title != "Episode")
+        );
+    }
+
+    #[test]
+    fn multi_season_page_lists_every_season_id_in_order() {
+        let next: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/nordic/yle-next-multiseason.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            YleProvider::season_ids(&next),
+            ["1-3995049", "1-4565061", "1-50366517"]
+        );
+    }
+
+    #[test]
+    fn list_uri_swaps_only_the_season() {
+        let uri = "https://areena.api.yle.fi/v1/ui/content/list?token=T&path.season=1-3995049&language=fi&v=10";
+        let swapped = YleProvider::list_uri_for_season(uri, "1-4565061").unwrap();
+        assert!(swapped.contains("path.season=1-4565061"), "{swapped}");
+        assert!(!swapped.contains("1-3995049"), "{swapped}");
+        assert!(swapped.contains("token=T"), "{swapped}");
+        assert!(swapped.contains("language=fi"), "{swapped}");
+    }
+
+    #[test]
+    fn arenan_urls_stay_on_arenan() {
+        assert_eq!(
+            YleProvider::page_url("https://arenan.yle.fi/1-50552121"),
+            "https://arenan.yle.fi/1-50552121"
+        );
+        assert_eq!(
+            YleProvider::page_url("https://areena.yle.fi/1-50552121?autoplay=true"),
+            "https://areena.yle.fi/1-50552121"
+        );
+        assert_eq!(
+            YleProvider::page_url("1-50552121"),
+            "https://areena.yle.fi/1-50552121"
         );
     }
 

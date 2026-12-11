@@ -250,6 +250,16 @@ pub(super) fn parse_iso8601_duration(duration: &str) -> Option<u64> {
     if seconds > 0 { Some(seconds) } else { None }
 }
 
+/// Relative `psapi` links of a series' seasons, in the order listed.
+fn season_links(_series_json: &str) -> Vec<String> {
+    vec![]
+}
+
+/// Watchable episodes of one season response, tagged with its season number.
+fn episodes_from_season_json(_json: &str, _now: time::OffsetDateTime) -> Result<Vec<EpisodeInfo>> {
+    Err(anyhow!("not implemented"))
+}
+
 /// Series title and latest episodes from a `psapi` series response.
 ///
 /// The series type (`news`, `standard`, …) names the key that holds the
@@ -435,6 +445,41 @@ mod tests {
             first.publish_date.as_deref(),
             Some("2026-12-12T18:59:50+01:00")
         );
+    }
+
+    #[test]
+    fn sequential_series_links_its_seasons() {
+        let json = include_str!("../../../tests/fixtures/nordic/nrk-series-sequential.json");
+        assert_eq!(
+            season_links(json),
+            [
+                "/tv/catalog/series/skam/seasons/1",
+                "/tv/catalog/series/skam/seasons/2"
+            ]
+        );
+        // The series' own title sits under its series type, and it has no
+        // latest-episodes block.
+        let series = series_from_json("skam", json).unwrap();
+        assert_eq!(series.title, "SKAM");
+        assert!(series.episodes.is_empty());
+    }
+
+    #[test]
+    fn season_lists_watchable_episodes_with_season_number() {
+        let json = include_str!("../../../tests/fixtures/nordic/nrk-season-1.json");
+        let now = time::OffsetDateTime::parse(
+            "2026-12-11T12:00:00+01:00",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let episodes = episodes_from_season_json(json, now).unwrap();
+        // Episode 3 expired in 2020; episode 2 has no end date ("Alltid").
+        let ids: Vec<&str> = episodes.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["MSUB19120116", "MSUB19120117"]);
+        assert_eq!(episodes[0].title, "1. episode");
+        assert_eq!(episodes[0].season_number, Some(1));
+        assert_eq!(episodes[0].episode_number, Some(1));
+        assert_eq!(episodes[0].duration_seconds, Some(1169));
     }
 
     #[test]
