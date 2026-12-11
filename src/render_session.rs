@@ -326,6 +326,26 @@ async fn read_committed_dom(
     Ok(dom)
 }
 
+/// Whether a paused response is a redirect hop Chrome will follow: a 301,
+/// 302, 303, 307 or 308 that carries a `Location`. Any other 3xx (a 300
+/// Multiple Choices, a 3xx with no `Location`) is the document Chrome shows.
+fn redirect_hop(paused: &Value) -> bool {
+    let redirects = matches!(
+        paused["responseStatusCode"].as_u64(),
+        Some(301 | 302 | 303 | 307 | 308)
+    );
+    let located = paused["responseHeaders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|h| {
+            h["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("location"))
+        });
+    redirects && located
+}
+
 /// A paused main-frame document response, keyed by its network id (Chrome
 /// gives a navigation's response its loader id).
 struct DocumentRecord {
@@ -594,11 +614,11 @@ impl CdpClient {
         }
         // The main frame's document passes untouched. Its record, keyed by
         // its network id (a navigation's loader id), is admitted only when
-        // it loaded with a non-3xx status and Chrome accepts the resume; a
+        // it loaded, is not a redirect hop, and Chrome accepts the resume; a
         // redirect is resumed so Chrome follows it, but never admitted.
-        let status = params["responseStatusCode"].as_u64();
         let admissible = params.get("responseErrorReason").is_none()
-            && status.is_some_and(|code| !(300..400).contains(&code));
+            && params["responseStatusCode"].is_u64()
+            && !redirect_hop(params);
         let record = params["networkId"].as_str().map(|network| {
             self.documents.push(DocumentRecord {
                 loader: network.to_string(),
@@ -2289,6 +2309,31 @@ pub(crate) mod tests {
         Vec<DocumentRecord>,
         bool,
     );
+
+    #[test]
+    fn redirect_hop_needs_a_redirect_status_and_a_location() {
+        let url = "http://1.1.1.1/page";
+        let rows = [
+            (302, Some(RENDERED_URL), true),
+            (301, Some(RENDERED_URL), true),
+            (303, Some(RENDERED_URL), true),
+            (307, Some(RENDERED_URL), true),
+            (308, Some(RENDERED_URL), true),
+            (302, None, false),
+            (300, None, false),
+            (300, Some(RENDERED_URL), false),
+            (304, None, false),
+            (200, Some(RENDERED_URL), false),
+        ];
+        for (status, location, hop) in rows {
+            let paused = paused_request("r", url, "Document", Some(status), location);
+            assert_eq!(
+                redirect_hop(&paused["params"]),
+                hop,
+                "{status} {location:?}"
+            );
+        }
+    }
 
     #[test]
     fn unadmitted_commit_is_a_set_rule() {
