@@ -2653,6 +2653,49 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_popup_found_by_discovery_closed() {
+        // Chrome reports a popup only through browser-level discovery, never
+        // as an auto-attach child of its opener's session.
+        let created = |target: &str, context: &str| {
+            json!({
+                "method": "Target.targetCreated",
+                "params": { "targetInfo": {
+                    "targetId": target, "type": "page",
+                    "browserContextId": context, "openerId": "target-1",
+                } },
+            })
+        };
+        let script = Peer {
+            after_navigate: vec![
+                created("popup-1", "ctx-1"),
+                created("target-1", "ctx-1"),
+                created("other-1", "ctx-other"),
+            ],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+        let discover = index_where(&r.sent, "Target.setDiscoverTargets", |p| {
+            p["discover"] == true
+        });
+        let first_nav = index_where(&r.sent, "Page.navigate", |_| true);
+        assert!(
+            discover.is_some() && discover < first_nav,
+            "no target discovery before navigating"
+        );
+        assert!(
+            r.sent[discover.unwrap_or_default()].get("sessionId").is_none(),
+            "discovery must be browser-level"
+        );
+        let closed = |target: &str| {
+            index_where(&r.sent, "Target.closeTarget", |p| p["targetId"] == target).is_some()
+        };
+        assert!(closed("popup-1"), "the popup was not closed");
+        assert!(!closed("target-1"), "the render tab was closed as a popup");
+        assert!(!closed("other-1"), "a tab outside the render context was closed");
+    }
+
+    #[tokio::test]
     async fn proxy_downloads_denied_in_the_render_context_before_navigation() {
         let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
         assert_eq!(r.outcome, Ok(()));
