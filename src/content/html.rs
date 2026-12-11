@@ -273,8 +273,7 @@ where
     let cleaned_html = strip_embedded_data_sections(&cleaned_html);
     let cleaned_html = strip_noise_sections(&cleaned_html);
     let cleaned_html = strip_comment_sections(&cleaned_html);
-    // RED: the HTML chrome pass is written but not wired in yet.
-    let cleaned_html = cleaned_html;
+    let cleaned_html = strip_page_chrome(&cleaned_html);
 
     // Try readability extraction with real URL (or fallback placeholder)
     let effective_url = url.unwrap_or("https://example.com");
@@ -1972,7 +1971,7 @@ mod tests {
         html_to_markdown_with_url_and_sources, is_thin_content, looks_like_client_spa_shell,
         merge_spa_candidate, pick_html_result, pick_html_result_for_page,
         strip_embedded_data_sections, strip_hidden_sections, strip_leading_chrome,
-        strip_noise_sections,
+        strip_noise_sections, strip_page_chrome,
     };
 
     #[test]
@@ -2056,13 +2055,13 @@ mod tests {
             <a href="https://x.example/photo"><img src="https://x.example/p.jpg"></a>
             <span aria-hidden="true">Part of the story</span>
             <span aria-hidden="true">·</span> bodyword</p></article></body></html>"#;
-        for out in both_paths(html) {
-            assert!(!out.contains("signin"), "{out}");
-            for kept in ["x.example/share", "x.example/photo", "Part of the story"] {
-                assert!(out.contains(kept), "{kept} was dropped: {out}");
-            }
-            assert_eq!(body_words(&out), 3, "{out}");
+        let out = strip_page_chrome(html);
+        assert!(!out.contains("signin"), "{out}");
+        assert!(!out.contains('·'), "{out}");
+        for kept in ["x.example/share", "x.example/photo", "Part of the story"] {
+            assert!(out.contains(kept), "{kept} was dropped: {out}");
         }
+        assert_eq!(body_words(&out), 3, "{out}");
     }
 
     // Threads marks its nav with role="link" divs only, so nothing identifies
@@ -2074,12 +2073,7 @@ mod tests {
             r#"<html><body><div role="link">Home</div><div role="link">Search</div>
             <div role="link">Log in</div><h1>zuck</h1><p>{body}</p></body></html>"#
         );
-        for out in both_paths(&html) {
-            for kept in ["Home", "Search", "Log in", "zuck"] {
-                assert!(out.contains(kept), "{kept} was dropped: {out}");
-            }
-            assert_eq!(body_words(&out), 100, "{out}");
-        }
+        assert_eq!(strip_page_chrome(&html), html);
     }
 
     // The markdown cleanup keeps today's behaviour for ordinary text: blank
