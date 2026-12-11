@@ -1245,11 +1245,14 @@ fn data_table(table: &html2md::Handle) -> String {
             rows.push(row);
         }
     }
+    // Only the header row is padded to the table width. Padding every row
+    // would cost rows x width, which one wide row plus many narrow rows turns
+    // quadratic; markdown renderers fill a short body row themselves.
     let width = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut out = String::new();
     for (i, row) in rows.iter().enumerate() {
         out.push('|');
-        for col in 0..width {
+        for col in 0..if i == 0 { width } else { row.len() } {
             out.push_str(row.get(col).map_or("", String::as_str));
             out.push('|');
         }
@@ -1721,15 +1724,28 @@ mod table_tests {
     }
 
     #[test]
-    fn colspan_and_ragged_rows_keep_every_row_the_same_width() {
+    fn colspan_and_ragged_rows_keep_header_and_separator_aligned() {
         let md = html2md_parse(
             "<table><tr><th colspan='2'>Wide</th><th>C</th></tr>\
              <tr><td>a</td><td>b</td></tr><tr><td rowspan='2'>x</td><td>y</td><td>z</td></tr></table>",
         );
         let rows: Vec<&str> = md.lines().filter(|l| l.starts_with('|')).collect();
         assert_eq!(rows.len(), 4, "{md}");
-        assert!(rows.iter().all(|r| r.matches('|').count() == 4), "{md}");
-        assert!(rows[1].starts_with("|---"), "{md}");
+        assert_eq!(rows[0].matches('|').count(), 4, "{md}");
+        assert_eq!(rows[1], "|---|---|---|", "{md}");
+        assert!(
+            rows[2..].iter().all(|r| r.matches('|').count() <= 4),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn one_wide_row_among_many_narrow_rows_stays_linear() {
+        let wide = "<td>cell</td>".repeat(500);
+        let narrow = "<tr><td>n</td></tr>".repeat(500);
+        let html = format!("<table><tr>{wide}</tr>{narrow}</table>");
+        let md = html2md_parse(&html);
+        assert!(md.len() <= 3 * html.len(), "{} vs {}", md.len(), html.len());
     }
 }
 
