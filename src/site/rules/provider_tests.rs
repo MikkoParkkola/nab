@@ -21,10 +21,6 @@ fn youtube_provider() -> ApiRuleProvider {
     make_provider(include_str!("defaults/youtube.toml"))
 }
 
-fn wikipedia_provider() -> ApiRuleProvider {
-    make_provider(include_str!("defaults/wikipedia.toml"))
-}
-
 // ── URL matching ──────────────────────────────────────────────────────────
 
 #[test]
@@ -931,21 +927,6 @@ fn youtube_provider_does_not_match_channel_urls() {
     assert!(!p.matches("https://youtube.com/"));
 }
 
-#[test]
-fn wikipedia_provider_matches_wiki_urls() {
-    let p = wikipedia_provider();
-    assert!(p.matches("https://en.wikipedia.org/wiki/Rust"));
-    assert!(p.matches("https://fi.wikipedia.org/wiki/Helsinki"));
-    assert!(p.matches("https://de.wikipedia.org/wiki/Test"));
-}
-
-#[test]
-fn wikipedia_provider_does_not_match_non_wiki_paths() {
-    let p = wikipedia_provider();
-    assert!(!p.matches("https://en.wikipedia.org/w/index.php"));
-    assert!(!p.matches("https://en.wikipedia.org/"));
-}
-
 // ── URL rewriting ──────────────────────────────────────────────────────────
 
 #[test]
@@ -1013,16 +994,6 @@ fn youtube_rewrite_uses_oembed_url_encoding() {
     assert!(rewritten.ends_with("&format=json"));
 }
 
-#[test]
-fn wikipedia_rewrite_constructs_rest_api_url() {
-    let p = wikipedia_provider();
-    let rewritten = p.rewrite_url("https://en.wikipedia.org/wiki/Rust_(programming_language)");
-    assert_eq!(
-        rewritten,
-        "https://en.wikipedia.org/api/rest_v1/page/summary/Rust_(programming_language)"
-    );
-}
-
 // ── field extraction ───────────────────────────────────────────────────────
 
 #[test]
@@ -1053,33 +1024,6 @@ fn twitter_extract_fields_from_json() {
     assert_eq!(fields.get("likes").map(String::as_str), Some("8800"));
 }
 
-#[test]
-fn wikipedia_extract_thumbnail_path() {
-    let p = wikipedia_provider();
-    let json = json!({
-        "title": "Rust",
-        "description": "A systems programming language",
-        "extract": "Rust is a language.",
-        "thumbnail": {
-            "source": "https://upload.wikimedia.org/rust.png"
-        },
-        "content_urls": {
-            "desktop": {
-                "page": "https://en.wikipedia.org/wiki/Rust"
-            }
-        }
-    });
-    let fields = p.extract_fields(&json);
-    assert_eq!(
-        fields.get("thumbnail").map(String::as_str),
-        Some("https://upload.wikimedia.org/rust.png")
-    );
-    assert_eq!(
-        fields.get("page_url").map(String::as_str),
-        Some("https://en.wikipedia.org/wiki/Rust")
-    );
-}
-
 // ── metadata building ──────────────────────────────────────────────────────
 
 #[test]
@@ -1097,33 +1041,6 @@ fn twitter_build_metadata_author_template() {
     assert_eq!(meta.platform, "Twitter/X");
     assert_eq!(meta.author.as_deref(), Some("Naval (@naval)"));
     assert_eq!(meta.canonical_url, "https://x.com/naval/status/123");
-}
-
-#[test]
-fn wikipedia_build_metadata_title_and_url() {
-    let p = wikipedia_provider();
-    let mut fields = HashMap::new();
-    fields.insert(
-        "title".to_string(),
-        "Rust (programming language)".to_string(),
-    );
-    fields.insert(
-        "page_url".to_string(),
-        "https://en.wikipedia.org/wiki/Rust_(programming_language)".to_string(),
-    );
-    fields.insert("timestamp".to_string(), "2025-01-01T00:00:00Z".to_string());
-
-    let meta = p.build_metadata(
-        &fields,
-        "https://en.wikipedia.org/wiki/Rust_(programming_language)",
-    );
-    assert_eq!(meta.platform, "Wikipedia");
-    assert_eq!(meta.title.as_deref(), Some("Rust (programming language)"));
-    assert_eq!(
-        meta.canonical_url,
-        "https://en.wikipedia.org/wiki/Rust_(programming_language)"
-    );
-    assert_eq!(meta.published.as_deref(), Some("2025-01-01T00:00:00Z"));
 }
 
 // ── engagement building ────────────────────────────────────────────────────

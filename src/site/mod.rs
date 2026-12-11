@@ -13,8 +13,8 @@
 //!
 //! Provider loading order (first match wins):
 //! 1. **Rule-based providers** from `~/.config/nab/sites/*.toml` (user overrides)
-//! 2. **Rule-based providers** from embedded defaults (twitter, youtube, wikipedia, etc.)
-//! 3. **Hardcoded Rust providers** for platforms NOT covered by a rule (hackernews, github, google, lesswrong, linkedin, substack)
+//! 2. **Rule-based providers** from embedded defaults (twitter, youtube, etc.)
+//! 3. **Hardcoded Rust providers** for platforms NOT covered by a rule (hackernews, github, google, lesswrong, linkedin, substack, wikipedia)
 //! 4. **CSS extractor plugins** from `~/.config/nab/plugins.toml`
 //!
 //! # Example
@@ -46,6 +46,7 @@ pub mod substack;
 pub mod wasm_manifest;
 #[cfg(feature = "wasm-providers")]
 pub mod wasm_provider;
+mod wikipedia;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -216,7 +217,7 @@ impl SiteRouter {
         let rule_names = rules::rule_overridden_names();
 
         // Hardcoded providers — only for platforms NOT covered by a rule.
-        // Rule-covered sites (twitter, youtube, wikipedia, mastodon, instagram,
+        // Rule-covered sites (twitter, youtube, mastodon, instagram,
         // stackoverflow, reddit) have been removed; the rule engine handles them.
         // hackernews-item rule handles item pages; the hardcoded HackerNewsProvider
         // still handles front-page listings.
@@ -228,6 +229,7 @@ impl SiteRouter {
             Box::new(nordic::NordicTvProvider),
             Box::new(linkedin::LinkedInProvider),
             Box::new(substack::SubstackProvider),
+            Box::new(wikipedia::WikipediaProvider),
         ];
 
         for p in hardcoded {
@@ -428,10 +430,10 @@ mod tests {
     #[test]
     fn router_registers_all_builtin_providers() {
         let router = SiteRouter::new();
-        // Rule-based providers (9: twitter, youtube, wikipedia, mastodon, reddit,
+        // Rule-based providers (8: twitter, youtube, mastodon, reddit,
         // stackoverflow, instagram, github-issues, hackernews-item) + hardcoded
-        // providers (4: hackernews, github, google-workspace, linkedin) = 13
-        // minimum; CSS plugins may add more.
+        // providers (5: hackernews, github, google-workspace, linkedin, wikipedia)
+        // = 13 minimum; CSS plugins may add more.
         assert!(router.providers.len() >= 13);
 
         // All expected names must appear somewhere in the provider list.

@@ -111,7 +111,7 @@ const CHECKS: &[Check] = &[
         url: "https://en.wikipedia.org/wiki/Rust_(programming_language)",
         platform: "Wikipedia",
         marker: None,
-        min_chars: 200,
+        min_chars: 20_000,
         needs_title: false,
     },
     Check {
