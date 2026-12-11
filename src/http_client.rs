@@ -804,7 +804,7 @@ impl AcceleratedClient {
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
                 .collect();
 
-            let body = read_body_capped(response, config.max_body_size).await?;
+            let (body, truncated) = read_body_capped(response, config.max_body_size).await?;
 
             return Ok(SafeFetchResponse {
                 status,
@@ -813,6 +813,7 @@ impl AcceleratedClient {
                 content_type,
                 headers,
                 body,
+                truncated,
                 redirect_count,
             });
         }
@@ -952,6 +953,9 @@ pub struct SafeFetchResponse {
     pub headers: Vec<(String, String)>,
     /// Response body (capped at `max_body_size`).
     pub body: Bytes,
+    /// `true` when bytes beyond `max_body_size` were read and discarded, so
+    /// `body` is incomplete. A body that ends exactly at the cap is `false`.
+    pub truncated: bool,
     /// Number of redirects followed.
     pub redirect_count: u32,
 }
@@ -974,12 +978,162 @@ impl SafeFetchResponse {
     }
 }
 
+/// Warning text for a body that stopped at the download cap after `received`
+/// bytes; callers show it only when the reader reported a truncation.
+#[must_use]
+pub fn truncation_note(received: usize) -> String {
+    format!(
+        "TRUNCATED: the download stopped at the {received}-byte cap; \
+         the content below is incomplete"
+    )
+}
+
+/// Puts a truncation warning, when there is one, ahead of the text a reader
+/// will see; without a note the text passes through untouched.
+#[must_use]
+pub fn prefix_truncation_note(text: String, note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("[{note}]\n\n{text}"),
+        None => text,
+    }
+}
+
+impl SafeFetchResponse {
+    /// Warning for a body that is not the whole representation, or `None`
+    /// when it is whole.
+    ///
+    /// Two causes, one note: the download stopped at the size cap
+    /// (`truncated`), or the server answered `206 Partial Content`. A 206 is
+    /// partial unless a single valid `bytes` `Content-Range` proves that it
+    /// covers the whole representation and the retained body has exactly that
+    /// length; multipart, missing, malformed, non-`bytes` and unknown-total
+    /// ranges all count as partial. When both causes apply the note says both.
+    #[must_use]
+    pub fn cap_note(&self) -> Option<String> {
+        download_note(
+            self.status,
+            &self.content_type,
+            &self.headers,
+            self.body.len(),
+            self.truncated,
+        )
+    }
+}
+
+/// [`SafeFetchResponse::cap_note`] from only the fields it reads
+/// (`received` is the retained body length).
+fn download_note(
+    status: StatusCode,
+    content_type: &str,
+    headers: &[(String, String)],
+    received: usize,
+    truncated: bool,
+) -> Option<String> {
+    let partial = (status == StatusCode::PARTIAL_CONTENT)
+        .then(|| partial_range(content_type, headers, received))
+        .flatten();
+    match (partial, truncated) {
+        (None, false) => None,
+        (None, true) => Some(truncation_note(received)),
+        (Some(range), false) => Some(format!(
+            "PARTIAL: the server returned {range}; the content below is incomplete"
+        )),
+        (Some(range), true) => Some(format!(
+            "PARTIAL and TRUNCATED: the server returned {range}, and the download stopped \
+             at the {received}-byte cap; the content below is incomplete"
+        )),
+    }
+}
+
+/// What a 206 response covers, or `None` when its `Content-Range` proves it
+/// holds the whole representation.
+fn partial_range(
+    content_type: &str,
+    headers: &[(String, String)],
+    received: usize,
+) -> Option<String> {
+    let unverifiable = || "a 206 whose Content-Range cannot be verified".to_string();
+    let is_multipart = content_type
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("multipart/byteranges");
+    let Some(header) = single_header(headers, "content-range").filter(|_| !is_multipart) else {
+        return Some(unverifiable());
+    };
+    let Some((first, last, total)) = parse_bytes_content_range(header) else {
+        return Some(unverifiable());
+    };
+    // Content-Range counts encoded (wire) bytes while the body is decoded.
+    // reqwest's decoder removes Content-Length whenever it decodes, so a
+    // surviving single Content-Length proves the retained bytes are wire
+    // bytes; without it neither coverage nor a kept range can be stated.
+    let Some(wire_len) = single_header(headers, "content-length").and_then(parse_digits) else {
+        return Some(unverifiable());
+    };
+    let retained = u64::try_from(received).unwrap_or(u64::MAX);
+    if wire_len == retained
+        && total.is_some_and(|t| first == 0 && last.checked_add(1) == Some(t) && retained == t)
+    {
+        return None;
+    }
+    let of = total.map_or_else(|| "an unknown total".to_string(), |t| format!("{t}"));
+    if retained == 0 {
+        return Some(format!(
+            "no bytes of the stated range {first}-{last} of {of} (a 206)"
+        ));
+    }
+    // Say what was kept: the stated end, clamped to the retained body.
+    let end = last.min(first.saturating_add(retained - 1));
+    Some(format!("bytes {first}-{end} of {of} (a 206)"))
+}
+
+/// The value of header `name` when it appears exactly once.
+fn single_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let mut values = headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str());
+    match (values.next(), values.next()) {
+        (Some(value), None) => Some(value),
+        _ => None,
+    }
+}
+
+/// `bytes FIRST-LAST/TOTAL` (TOTAL may be `*`), the only `Content-Range` form
+/// that can prove coverage: digits only, no inner spaces, `first <= last`,
+/// and `last < total` when the total is known. Anything else is `None`.
+fn parse_bytes_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let value = value.trim();
+    let rest = value
+        .get(..6)
+        .filter(|unit| unit.eq_ignore_ascii_case("bytes "))
+        .map(|_| &value[6..])?;
+    let (span, total) = rest.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    let (first, last) = (parse_digits(first)?, parse_digits(last)?);
+    let total = match total {
+        "*" => None,
+        digits => Some(parse_digits(digits)?),
+    };
+    (first <= last && total.is_none_or(|t| last < t)).then_some((first, last, total))
+}
+
+/// A non-empty run of ASCII digits as a number; signs and spaces are refused.
+fn parse_digits(s: &str) -> Option<u64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
 /// Reads a response body up to `max_size` bytes.
 ///
 /// Reads the body in chunks via streaming to avoid allocating the entire
 /// response in memory before checking the size. If the body exceeds
-/// `max_size`, it is truncated and a warning is logged.
-pub async fn read_body_capped(response: Response, max_size: usize) -> Result<Bytes> {
+/// `max_size`, it is truncated and a warning is logged. The flag is `true`
+/// only when data beyond `max_size` actually arrived, so a body that ends
+/// exactly at the cap is whole, and the answer does not depend on
+/// `Content-Length` (encoded bytes) while the bytes read are decoded.
+pub async fn read_body_capped(response: Response, max_size: usize) -> Result<(Bytes, bool)> {
     // Use content-length hint for early rejection if available
     // Truncation acceptable: content_length is used only as a size hint for logging
     #[allow(clippy::cast_possible_truncation)]
@@ -994,18 +1148,19 @@ pub async fn read_body_capped(response: Response, max_size: usize) -> Result<Byt
 
     // Read body in chunks to avoid OOM on huge responses
     let mut body = Vec::with_capacity(max_size.min(1024 * 1024)); // Pre-alloc max 1MB
+    let mut truncated = false;
     let mut stream = response;
     while let Some(chunk) = stream.chunk().await? {
-        let remaining = max_size.saturating_sub(body.len());
-        if remaining == 0 {
+        let take = chunk.len().min(max_size - body.len());
+        body.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
             warn!(max_size, "Response body truncated at size cap");
+            truncated = true;
             break;
         }
-        let take = chunk.len().min(remaining);
-        body.extend_from_slice(&chunk[..take]);
     }
 
-    Ok(Bytes::from(body))
+    Ok((Bytes::from(body), truncated))
 }
 
 impl Default for AcceleratedClient {
@@ -1017,6 +1172,344 @@ impl Default for AcceleratedClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_truncation_note_brackets_the_note_or_leaves_text_alone() {
+        assert_eq!(
+            prefix_truncation_note("body".to_string(), Some("cut")),
+            "[cut]\n\nbody"
+        );
+        assert_eq!(prefix_truncation_note("body".to_string(), None), "body");
+    }
+
+    #[test]
+    fn cap_note_follows_the_truncated_flag_not_the_length() {
+        let response = |truncated: bool| SafeFetchResponse {
+            status: StatusCode::OK,
+            version: reqwest::Version::HTTP_11,
+            url: "http://example.test/".parse().unwrap(),
+            content_type: "application/pdf".to_string(),
+            headers: vec![],
+            body: Bytes::from_static(b"0123456789"),
+            truncated,
+            redirect_count: 0,
+        };
+        let note = response(true).cap_note().unwrap();
+        assert!(
+            note.contains("TRUNCATED") && note.contains("10-byte cap"),
+            "{note}"
+        );
+        assert!(response(false).cap_note().is_none());
+    }
+
+    /// A response with the given status, `Content-Range` and body length, as
+    /// an undecoded body arrives: its `Content-Length` is the body length.
+    fn ranged(
+        status: u16,
+        content_type: &str,
+        content_range: Option<&str>,
+        body_len: usize,
+        truncated: bool,
+    ) -> SafeFetchResponse {
+        let mut headers = vec![("content-length".to_string(), body_len.to_string())];
+        headers.extend(content_range.map(|value| ("content-range".to_string(), value.to_string())));
+        SafeFetchResponse {
+            status: StatusCode::from_u16(status).unwrap(),
+            version: reqwest::Version::HTTP_11,
+            url: "http://example.test/".parse().unwrap(),
+            content_type: content_type.to_string(),
+            headers,
+            body: Bytes::from(vec![b'x'; body_len]),
+            truncated,
+            redirect_count: 0,
+        }
+    }
+
+    #[test]
+    fn a_content_range_that_is_not_strictly_well_formed_cannot_be_verified() {
+        let cases = [
+            ("signed first byte", "bytes +0-99/100", 100),
+            ("signed total", "bytes 0-99/+100", 100),
+            ("spaces inside the span", "bytes 0 - 99/100", 100),
+            ("trailing junk", "bytes 0-99/100 junk", 100),
+            ("last byte at the total", "bytes 0-100/100", 101),
+        ];
+        for (label, range, len) in cases {
+            let note = ranged(206, "application/pdf", Some(range), len, false).cap_note();
+            assert!(
+                note.as_deref()
+                    .is_some_and(|n| n.contains("cannot be verified")),
+                "{label}: {note:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_206_with_two_content_ranges_cannot_be_verified() {
+        let mut response = ranged(206, "application/pdf", Some("bytes 0-99/100"), 100, false);
+        response
+            .headers
+            .push(("content-range".to_string(), "bytes 0-49/100".to_string()));
+        let note = response.cap_note();
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("cannot be verified")),
+            "{note:?}"
+        );
+    }
+
+    #[test]
+    fn a_206_that_kept_no_bytes_says_so() {
+        let note = ranged(206, "application/pdf", Some("bytes 0-99/1000"), 0, false)
+            .cap_note()
+            .unwrap();
+        assert!(note.contains("no bytes"), "{note}");
+        assert!(!note.contains("0-0"), "{note}");
+    }
+
+    #[test]
+    fn a_206_that_proves_whole_coverage_is_not_partial() {
+        let whole = ranged(
+            206,
+            "application/pdf",
+            Some("bytes 0-999/1000"),
+            1000,
+            false,
+        );
+        assert_eq!(whole.cap_note(), None);
+    }
+
+    #[test]
+    fn every_other_206_is_partial() {
+        let cases = [
+            (
+                "a slice",
+                ranged(206, "application/pdf", Some("bytes 0-99/1000"), 100, false),
+            ),
+            (
+                "retained length disagrees",
+                ranged(206, "application/pdf", Some("bytes 0-999/1000"), 500, false),
+            ),
+            (
+                "unknown total",
+                ranged(206, "application/pdf", Some("bytes 0-99/*"), 100, false),
+            ),
+            (
+                "no Content-Range",
+                ranged(206, "application/pdf", None, 100, false),
+            ),
+            (
+                "malformed range",
+                ranged(
+                    206,
+                    "application/pdf",
+                    Some("bytes zero-99/1000"),
+                    100,
+                    false,
+                ),
+            ),
+            (
+                "non-bytes unit",
+                ranged(206, "application/pdf", Some("items 0-9/10"), 10, false),
+            ),
+            (
+                "multipart",
+                ranged(
+                    206,
+                    "multipart/byteranges; boundary=abc",
+                    Some("bytes 0-999/1000"),
+                    1000,
+                    false,
+                ),
+            ),
+        ];
+        for (label, response) in cases {
+            let note = response.cap_note();
+            assert!(
+                note.as_deref().is_some_and(|n| n.contains("PARTIAL")),
+                "{label}: {note:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_200_is_never_partial() {
+        assert_eq!(
+            ranged(200, "application/pdf", None, 100, false).cap_note(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cut_206_gets_one_note_with_both_facts_and_a_clamped_end_byte() {
+        // The server sent bytes 0-999 of 5000; the cap kept only 400 of them.
+        let note = ranged(206, "application/pdf", Some("bytes 0-999/5000"), 400, true)
+            .cap_note()
+            .unwrap();
+        assert!(
+            note.contains("PARTIAL") && note.contains("TRUNCATED"),
+            "{note}"
+        );
+        assert!(note.contains("0-399") && !note.contains("0-999"), "{note}");
+    }
+
+    /// Serves `body` (already encoded, with `extra` headers) and fetches it
+    /// through `request_safe` with the given body cap.
+    async fn fetch_capped(body: Vec<u8>, extra: &[(&str, &str)], cap: usize) -> SafeFetchResponse {
+        fetch_capped_with_status("HTTP/1.1 200 OK", body, extra, cap).await
+    }
+
+    /// [`fetch_capped`] answering with the given status line.
+    async fn fetch_capped_with_status(
+        status_line: &'static str,
+        body: Vec<u8>,
+        extra: &[(&str, &str)],
+        cap: usize,
+    ) -> SafeFetchResponse {
+        let mut headers = vec![("Content-Type".to_string(), "text/plain".to_string())];
+        headers.extend(
+            extra
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
+        );
+        let (base_url, server) = spawn_test_server(1, move |_| TestResponse {
+            status_line,
+            headers: headers.clone(),
+            body: body.clone(),
+        })
+        .await;
+        let options = SafeRequestOptions {
+            config: SafeFetchConfig {
+                max_body_size: cap,
+                ..SafeFetchConfig::default()
+            },
+            ..SafeRequestOptions::default()
+        };
+        let response = AcceleratedClient::new_http1_only()
+            .unwrap()
+            .request_safe_with_validators(
+                &format!("{base_url}/body"),
+                options,
+                loopback_url_allowed_for_tests,
+                loopback_redirect_allowed_for_tests,
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        response
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_body_that_ends_exactly_at_the_cap_is_not_truncated() {
+        let response = fetch_capped(b"0123456789".to_vec(), &[], 10).await;
+        assert_eq!(response.body.len(), 10);
+        assert!(!response.truncated);
+        assert!(response.cap_note().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_cut_and_flagged() {
+        let response = fetch_capped(b"0123456789ABCDEF".to_vec(), &[], 10).await;
+        assert_eq!(&response.body[..], b"0123456789");
+        assert!(response.truncated);
+        assert!(response.cap_note().unwrap().contains("TRUNCATED"));
+    }
+
+    #[tokio::test]
+    async fn a_compressed_body_is_judged_by_its_decoded_size() {
+        let text = vec![b'a'; 4096];
+        let wire = gzip(&text);
+        assert!(wire.len() < 200, "test needs a small encoded body");
+
+        // Decoded size exceeds the cap although Content-Length (encoded) is
+        // far below it: still truncated.
+        let cut = fetch_capped(wire.clone(), &[("Content-Encoding", "gzip")], 200).await;
+        assert_eq!(cut.body.len(), 200);
+        assert!(cut.truncated);
+
+        // Decoded size equals the cap: whole body, not truncated.
+        let exact = fetch_capped(wire, &[("Content-Encoding", "gzip")], 4096).await;
+        assert_eq!(exact.body.len(), 4096);
+        assert!(!exact.truncated);
+    }
+
+    #[tokio::test]
+    async fn a_decoded_206_is_not_proven_whole_by_its_decoded_length() {
+        // Content-Range counts encoded bytes; this one names the decoded
+        // length, which a decoded-length comparison would wrongly accept.
+        let wire = gzip(&[b'a'; 4096]);
+        let response = fetch_capped_with_status(
+            "HTTP/1.1 206 Partial Content",
+            wire,
+            &[
+                ("Content-Encoding", "gzip"),
+                ("Content-Range", "bytes 0-4095/4096"),
+            ],
+            DEFAULT_MAX_BODY_SIZE,
+        )
+        .await;
+        assert_eq!(response.body.len(), 4096);
+        let note = response.cap_note();
+        // No offsets from the decoded length: the range cannot be verified.
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("PARTIAL") && n.contains("cannot be verified")),
+            "{note:?}"
+        );
+        assert!(!note.unwrap().contains("4095"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_range_and_length_headers_survive_ingestion() {
+        // Two identical Content-Length lines are legal on the wire; both
+        // must reach the single-header rule, as must both Content-Ranges.
+        let response = fetch_capped_with_status(
+            "HTTP/1.1 206 Partial Content",
+            b"0123456789".to_vec(),
+            &[
+                ("Content-Length", "10"),
+                ("Content-Length", "10"),
+                ("Content-Range", "bytes 0-9/10"),
+                ("Content-Range", "bytes 0-9/10"),
+            ],
+            DEFAULT_MAX_BODY_SIZE,
+        )
+        .await;
+        let count = |name: &str| {
+            response
+                .headers
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+                .count()
+        };
+        assert_eq!(count("content-range"), 2);
+        assert_eq!(count("content-length"), 2);
+        let note = response.cap_note();
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("cannot be verified")),
+            "{note:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_undecoded_206_covering_the_whole_body_is_whole() {
+        let response = fetch_capped_with_status(
+            "HTTP/1.1 206 Partial Content",
+            b"0123456789".to_vec(),
+            &[("Content-Range", "bytes 0-9/10")],
+            DEFAULT_MAX_BODY_SIZE,
+        )
+        .await;
+        assert_eq!(response.cap_note(), None);
+    }
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::{Arc, Mutex};
 
@@ -1322,6 +1815,7 @@ mod tests {
             content_type: "text/html".to_string(),
             headers: vec![],
             body: Bytes::from("Hello world"),
+            truncated: false,
             redirect_count: 0,
         };
         assert_eq!(resp.text_lossy(), "Hello world");
@@ -1336,6 +1830,7 @@ mod tests {
             content_type: "text/html".to_string(),
             headers: vec![],
             body: Bytes::from_static(&[0xff, 0xfe, b'H', b'i']),
+            truncated: false,
             redirect_count: 0,
         };
         let text = resp.text_lossy();
@@ -1351,6 +1846,7 @@ mod tests {
             content_type: "text/markdown".to_string(),
             headers: vec![],
             body: Bytes::from("# Hello"),
+            truncated: false,
             redirect_count: 0,
         };
         assert!(resp.is_markdown());
@@ -1365,6 +1861,7 @@ mod tests {
             content_type: "text/markdown; charset=utf-8".to_string(),
             headers: vec![],
             body: Bytes::from("# Hello"),
+            truncated: false,
             redirect_count: 0,
         };
         assert!(resp.is_markdown());
@@ -1379,6 +1876,7 @@ mod tests {
             content_type: "text/html".to_string(),
             headers: vec![],
             body: Bytes::from("<h1>Hello</h1>"),
+            truncated: false,
             redirect_count: 0,
         };
         assert!(!resp.is_markdown());

@@ -7,14 +7,12 @@
 
 #![allow(deprecated)] // cargo_bin deprecation — replacement not yet stable
 
+mod common;
+
 use assert_cmd::Command;
+use common::nab;
 use predicates::prelude::*;
 use tempfile::TempDir;
-
-/// Helper: get a Command for the `nab` binary.
-fn nab() -> Command {
-    Command::cargo_bin("nab").expect("binary 'nab' should be built")
-}
 
 fn isolate_external_tools(command: &mut Command) -> TempDir {
     let tool_dir = tempfile::tempdir().expect("create isolated tool directory");

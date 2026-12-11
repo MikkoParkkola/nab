@@ -16,6 +16,7 @@ use anyhow::{Context, Result};
 use pdfium_render::prelude::*;
 use std::sync::{Mutex, OnceLock};
 
+use super::pdf_light::{page_has_text, text_pages_line};
 use super::table::Table;
 use super::types::{PdfChar, TextLine};
 use super::{ContentHandler, ConversionResult};
@@ -96,7 +97,7 @@ impl PdfHandler {
     /// This is the primary extraction path. Pdfium handles character ordering,
     /// ligatures, and font encoding internally — producing much better results
     /// than manual character-by-character reconstruction for most PDFs.
-    fn extract_text_simple(bytes: &[u8]) -> Result<(String, usize)> {
+    fn extract_text_simple(bytes: &[u8]) -> Result<(String, usize, usize)> {
         let pdfium = Self::load_pdfium()?;
         let doc = match pdfium.load_pdf_from_byte_slice(bytes, None) {
             Ok(doc) => doc,
@@ -110,11 +111,14 @@ impl PdfHandler {
         };
         let page_count = doc.pages().len() as usize;
         let mut full_text = String::new();
+        let mut pages_with_text = 0;
 
         for (page_idx, page) in doc.pages().iter().enumerate() {
             let text = page.text().context("Failed to extract text from page")?;
             let page_text = text.all();
-            if !page_text.is_empty() {
+            // One predicate decides both the count and what is appended.
+            if page_has_text(&page_text) {
+                pages_with_text += 1;
                 if page_idx > 0 {
                     full_text.push_str("\n\n---\n\n");
                 }
@@ -122,7 +126,7 @@ impl PdfHandler {
             }
         }
 
-        Ok((full_text, page_count))
+        Ok((full_text, page_count, pages_with_text))
     }
 
     /// Extract all characters with their bounding rectangles from the document.
@@ -318,7 +322,7 @@ impl ContentHandler for PdfHandler {
 
         // Primary path: use pdfium's built-in text reconstruction.
         // This handles font encoding, ligatures, and character ordering correctly.
-        let (simple_text, page_count) = Self::extract_text_simple(bytes)?;
+        let (simple_text, page_count, pages_with_text) = Self::extract_text_simple(bytes)?;
 
         // Handle scanned PDFs (images without text layer)
         if simple_text.trim().is_empty() && page_count > 0 {
@@ -339,7 +343,12 @@ impl ContentHandler for PdfHandler {
         // Char-by-char extraction produces garbled output for many PDFs
         // (LaTeX, RFC, etc.) due to font encoding issues. text.all() is reliable.
         // TODO: Re-enable table detection with segment-based API (not per-char).
-        let markdown = { simple_text };
+        // The scanned-or-text verdict above looks at the page text alone; the
+        // page line is added only now, so it is never counted as text.
+        let markdown = match text_pages_line(pages_with_text, page_count) {
+            Some(line) => format!("{line}\n\n{simple_text}"),
+            None => simple_text,
+        };
 
         Ok(ConversionResult {
             markdown,

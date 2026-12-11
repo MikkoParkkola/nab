@@ -1,5 +1,7 @@
 # Browser Run Interactive Mode Spike
 
+Superseded for --browser-cdp-url: only local ws:// endpoints are accepted; see CHANGELOG [Unreleased].
+
 Status: research spike + follow-up issue filed
 Date: 2026-05-12
 Phase: MIK-2924 Phase 1 / Phase 2 scoping

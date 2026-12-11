@@ -266,10 +266,22 @@ fn mark_sent(dir: &Path, now: OffsetDateTime) -> std::io::Result<()> {
     write_private(dir, "heartbeat", &format_stamp(now))
 }
 
+/// The day's claim on `heartbeat.lock`. Dropping it unlocks explicitly: the
+/// lock belongs to the open file description, which a child forked by another
+/// thread shares until its exec, so closing this handle alone could leave the
+/// lock held (MIK-11298).
+struct DayClaim(std::fs::File);
+
+impl Drop for DayClaim {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Exclusive claim for this daily slot. `None` means do not post: another
 /// process holds the slot, the stamp is still fresh, or the stamp could not
-/// be written. The returned file keeps the lock until the post finishes.
-fn claim_day(dir: &Path, now: OffsetDateTime) -> Option<std::fs::File> {
+/// be written. The returned claim keeps the lock until the post finishes.
+fn claim_day(dir: &Path, now: OffsetDateTime) -> Option<DayClaim> {
     fs::create_dir_all(dir).ok()?;
     set_dir_private(dir);
     let path = dir.join("heartbeat.lock");
@@ -286,11 +298,13 @@ fn claim_day(dir: &Path, now: OffsetDateTime) -> Option<std::fs::File> {
     if file.try_lock().is_err() {
         return None;
     }
+    // From here every exit, including the two `None`s below, unlocks.
+    let claim = DayClaim(file);
     if !due(dir, now) {
         return None;
     }
     mark_sent(dir, now).ok()?;
-    Some(file)
+    Some(claim)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -763,6 +777,32 @@ mod tests {
         assert_eq!(posts, 2);
         let id = read_trim(&state_dir(&home.0).join("install-id")).unwrap();
         assert_eq!(id.len(), 32);
+    }
+
+    /// A copy of the claim's file handle shares its open file description,
+    /// as a child forked by another thread does until its exec (MIK-11298).
+    fn shared_handle(claim: &DayClaim) -> std::fs::File {
+        claim.0.try_clone().unwrap()
+    }
+
+    #[test]
+    fn a_finished_claim_frees_the_day_even_while_its_handle_is_shared() {
+        let home = TempHome::new();
+        let dir = state_dir(&home.0);
+        let now = at(2026, 10, 2, 8);
+        let claim = claim_day(&dir, now).expect("first claim of the day");
+        let next_day = now + time::Duration::hours(24);
+        assert!(
+            claim_day(&dir, next_day).is_none(),
+            "a held claim must block the next one"
+        );
+        let inherited = shared_handle(&claim);
+        drop(claim);
+        assert!(
+            claim_day(&dir, next_day).is_some(),
+            "the next day's claim must not be blocked by a shared handle"
+        );
+        drop(inherited);
     }
 
     #[test]

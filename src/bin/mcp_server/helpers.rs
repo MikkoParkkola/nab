@@ -57,9 +57,29 @@ pub(crate) fn validate_tool_url(url: &str) -> Result<Url, CallToolError> {
 pub(crate) async fn read_response_capped(
     response: reqwest::Response,
 ) -> Result<bytes::Bytes, CallToolError> {
+    Ok(read_response_flagged(response).await?.0)
+}
+
+/// Like `read_response_capped`, and also says whether the cap cut the body.
+async fn read_response_flagged(
+    response: reqwest::Response,
+) -> Result<(bytes::Bytes, bool), CallToolError> {
     nab::http_client::read_body_capped(response, nab::DEFAULT_MAX_BODY_SIZE)
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))
+}
+
+/// One fetched response, as the fetch tools consume it.
+pub(crate) struct FetchedPage {
+    pub status: reqwest::StatusCode,
+    pub content_type: String,
+    pub headers: Vec<(String, String)>,
+    pub body: bytes::Bytes,
+    pub elapsed: std::time::Duration,
+    /// Warning that the body is not the whole representation (cut at the
+    /// download cap, or a partial 206); the same text goes to the summary and
+    /// to `structuredContent`.
+    pub download_note: Option<String>,
 }
 
 /// Fetch via `request_safe` (no cookies) and return the response components.
@@ -73,16 +93,7 @@ pub(crate) async fn fetch_safe_response(
     config: &SafeFetchConfig,
     ssrf_policy: &nab::SsrfPolicy,
     start: Instant,
-) -> Result<
-    (
-        reqwest::StatusCode,
-        String,
-        Vec<(String, String)>,
-        bytes::Bytes,
-        std::time::Duration,
-    ),
-    CallToolError,
-> {
+) -> Result<FetchedPage, CallToolError> {
     let safe_resp = client
         .request_safe(
             url,
@@ -95,13 +106,15 @@ pub(crate) async fn fetch_safe_response(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
-    Ok((
-        safe_resp.status,
-        safe_resp.content_type.clone(),
-        safe_resp.headers.clone(),
-        safe_resp.body,
+    let download_note = safe_resp.cap_note();
+    Ok(FetchedPage {
+        status: safe_resp.status,
+        content_type: safe_resp.content_type,
+        headers: safe_resp.headers,
+        body: safe_resp.body,
         elapsed,
-    ))
+        download_note,
+    })
 }
 
 /// Fetch with a cookie header and return the response components.
@@ -114,16 +127,7 @@ pub(crate) async fn fetch_with_cookies(
     profile: &nab::fingerprint::BrowserProfile,
     ssrf_policy: &nab::SsrfPolicy,
     start: Instant,
-) -> Result<
-    (
-        reqwest::StatusCode,
-        String,
-        Vec<(String, String)>,
-        bytes::Bytes,
-        std::time::Duration,
-    ),
-    CallToolError,
-> {
+) -> Result<FetchedPage, CallToolError> {
     let mut headers = profile.to_headers();
     if !cookie_header.is_empty() {
         let cookie_value = HeaderValue::from_str(cookie_header)
@@ -144,13 +148,15 @@ pub(crate) async fn fetch_with_cookies(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
-    Ok((
-        safe_resp.status,
-        safe_resp.content_type,
-        safe_resp.headers,
-        safe_resp.body,
+    let download_note = safe_resp.cap_note();
+    Ok(FetchedPage {
+        status: safe_resp.status,
+        content_type: safe_resp.content_type,
+        headers: safe_resp.headers,
+        body: safe_resp.body,
         elapsed,
-    ))
+        download_note,
+    })
 }
 
 /// Fetch a URL using a session-owned `reqwest::Client` whose cookie jar
@@ -162,16 +168,7 @@ pub(crate) async fn fetch_with_session_response(
     session_client: &reqwest::Client,
     url: &str,
     start: Instant,
-) -> Result<
-    (
-        reqwest::StatusCode,
-        String,
-        Vec<(String, String)>,
-        bytes::Bytes,
-        std::time::Duration,
-    ),
-    CallToolError,
-> {
+) -> Result<FetchedPage, CallToolError> {
     validate_tool_url(url)?;
     let response = session_client
         .get(url)
@@ -180,6 +177,8 @@ pub(crate) async fn fetch_with_session_response(
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
     let status = response.status();
+    let version = response.version();
+    let final_url = response.url().clone();
     let ct = response
         .headers()
         .get("content-type")
@@ -191,8 +190,27 @@ pub(crate) async fn fetch_with_session_response(
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
         .collect();
-    let bytes = read_response_capped(response).await?;
-    Ok((status, ct, hdrs, bytes, elapsed))
+    let (bytes, truncated) = read_response_flagged(response).await?;
+    // The same partial-206 and cap checks as the `request_safe` paths.
+    let resp = nab::http_client::SafeFetchResponse {
+        status,
+        version,
+        url: final_url,
+        content_type: ct,
+        headers: hdrs,
+        body: bytes,
+        truncated,
+        redirect_count: 0, // not tracked here; cap_note does not read it
+    };
+    let download_note = resp.cap_note();
+    Ok(FetchedPage {
+        status,
+        content_type: resp.content_type,
+        headers: resp.headers,
+        body: resp.body,
+        elapsed,
+        download_note,
+    })
 }
 
 /// Convert body bytes to markdown asynchronously via `spawn_blocking`.
@@ -266,9 +284,14 @@ pub(crate) fn write_response_summary(
     }
 }
 
-/// Write the body size line to `output`.
-pub(crate) fn write_body_info(output: &mut String, body_len: usize) {
+/// Write the body size line to `output`, plus the download-cap warning when
+/// there is one. The same note goes into the structured result, so a caller
+/// derives it once per response.
+pub(crate) fn write_body_info(output: &mut String, body_len: usize, download_note: Option<&str>) {
     let _ = writeln!(output, "\n📄 Body: {body_len} bytes");
+    if let Some(note) = download_note {
+        let _ = writeln!(output, "⚠️ {note}");
+    }
 }
 
 // ─── Validation test runners ─────────────────────────────────────────────────
@@ -327,7 +350,19 @@ pub(crate) async fn run_tls_test(client: &AcceleratedClient, output: &mut String
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_cookie_browser_name_with;
+    use super::{resolve_cookie_browser_name_with, write_body_info};
+
+    #[test]
+    fn body_info_warns_only_when_the_cap_cut_the_body() {
+        let mut whole = String::new();
+        write_body_info(&mut whole, 100, None);
+        assert!(!whole.contains("TRUNCATED"), "{whole}");
+
+        let note = nab::http_client::truncation_note(100);
+        let mut cut = String::new();
+        write_body_info(&mut cut, 100, Some(&note));
+        assert!(cut.contains("TRUNCATED"), "{cut}");
+    }
 
     #[test]
     fn cookie_browser_defaults_to_auto_detection_when_omitted() {

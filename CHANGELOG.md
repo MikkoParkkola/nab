@@ -20,9 +20,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client, browser fingerprint and cookie store with `client()`, `profile()`
   and `jar()`. `last_used` is internal to the store's eviction, and
   `created_at` is removed; neither has a replacement.
+- **Breaking (library):** `nab::http_client::read_body_capped` now returns
+  `(Bytes, bool)`, the flag being `true` only when bytes past the cap were
+  discarded, and `SafeFetchResponse` has a new `truncated: bool` field.
+  Code that calls `read_body_capped` or builds a `SafeFetchResponse` must
+  be updated.
 
 ### Fixed
 
+- The welcome line on the first run after an install, and the upgrade notes
+  on the first run after an upgrade, now go to stderr. Before, they landed on
+  stdout ahead of the command's own output, which broke `--format json` and
+  anything piped into another program. `nab upgrade` still reports on stdout.
+- `nab upgrade` now exits with an error when its report can't be written (for
+  example to a closed pipe) and leaves the version stamp unchanged.
+- `nab fetch` of an X Article (`x.com/i/article/<id>`, and now also
+  `twitter.com/i/article/<id>`) as text, to the terminal or to `-o *.md`, in
+  a build without the `browser` feature (every release binary and a plain
+  `cargo install nab`) fails at once with the remedy, before any request to
+  the site, instead of returning the thin page shell: the Article body is
+  filled in by the logged-in page after it loads, and only the `browser`
+  render can read it. `--render`, `--interactive`, `--raw-html`, `-X HEAD`
+  and `-o` to a non-text file are not affected (they ask for an external
+  Chrome render, the wire bytes or the headers). An Article in a `--batch`
+  file fails that entry with the same remedy. With the `browser` feature, a
+  `twitter.com` Article is rendered from `https://x.com` with `x.com`'s
+  login cookies. An Article id must be a whole run of ASCII digits
+  (`/i/article/123abc` is not an Article), and an explicit port such as
+  `:443` no longer hides an Article URL.
+- The `twitter` site rule no longer claims `x.com/i/web/status/<id>` URLs,
+  which its FxTwitter rewrite never could serve: they matched, sent a JSON
+  request to x.com that could not succeed, then fell back to the normal
+  fetch. They now go to the normal fetch directly. A status URL with an
+  explicit port (`x.com:443/<user>/status/<id>`) is matched and rewritten.
+- A site rule whose main request fails (a connection error or an HTTP error
+  other than a refusal), with no fallback or none that recovers anything,
+  now says the request failed, where, and why, keeping the cause, instead of
+  claiming the site answered with a not-found envelope or that the content
+  was not found.
+- A PDF served as `application/octet-stream`, `text/plain` or with no
+  content type is now converted as a PDF, not echoed back as raw bytes.
+- A PDF whose text came out far too small for the file (a large single-page
+  parse with little text) now says the result looks implausible, and a PDF
+  whose text was cut at the output cap or whose file was only partly scanned
+  says so, instead of returning the partial text silently.
+- The MCP `fetch` tool now warns when the download stopped at the 10 MiB cap
+  with more still to come, and its structured result carries the warning text
+  as `download_note`. A body of exactly 10 MiB is not flagged.
+- `nab fetch` says the same on stderr in every output format, puts it in front
+  of the markdown, and adds a `truncated` field to `--format json`. A body that
+  exactly fills the cap is not flagged.
+- When the built-in PDF reader's result looks implausible, only part of the
+  file was scanned or decoded, or nothing was found, `nab` asks the system
+  `pdftotext` and uses its text only when it is longer than the built-in
+  text. The implausibility warning stays until that text is long enough to
+  clear the check that raised it, and the page count stays hidden. Without
+  `pdftotext`, the warning stays and says it is not installed. `pdftotext`
+  runs with a deadline that also covers its output, is killed together with
+  any process it started, and on Linux is limited to 1 GiB of address space.
+- `nab fetch --format json -o FILE` writes the truncation note at the top of
+  the Markdown file when the download was cut, and `--diff` and the saved
+  hebb copy carry it too.
+- The text-cap warning for PDFs now fires only when more text was left over,
+  not when the text exactly filled the cap, and says text beyond that point
+  may be missing. A PDF whose compressed streams hit the 8 MiB decode limit
+  is reported as partly decoded.
 - A site reader driven by a rule (Reddit, Stack Overflow, ...) now fails with
   an error naming the status and the remedy when an HTTP 401, 403 or 429, on
   its main request or on a fallback, keeps it from recovering the requested
@@ -67,6 +129,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   challenge. Once a 307/308 redirect of the password submission reached
   HTTPS, the OTP is never sent over HTTP.
 
+### Changed
+
+- Browser renders through the library (`BrowserLogin::render_markdown` and
+  `render_with_cookies`) now stop after 90 seconds, the same bound
+  `nab browser` uses. Before, a render that never finished loading had no
+  overall limit.
+- `nab browser` (`--cdp-url` / `NAB_BROWSER_CDP_WS`) accepts only a CDP
+  endpoint on this machine's loopback: `ws://127.0.0.1`, `ws://[::1]` or
+  `ws://localhost` (or `wss://` on those hosts). A remote endpoint is
+  refused before nab connects, because the render proxy below cannot stand in
+  front of a browser on another host.
+
 ### Removed
 
 - `nab::site::reddit::RedditProvider`, a library-only Reddit reader that the
@@ -77,7 +151,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-<<<<<<< HEAD
+- Browser renders (`nab browser`, including through `--cdp-url` /
+  `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
+  separate browser context whose TCP traffic all goes through a proxy nab
+  starts for that render. The proxy applies the SSRF policy the HTTP path
+  uses, including `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`, to each
+  plain-HTTP request and to the host and port of each HTTPS tunnel before it
+  connects, and connects only to the address it checked, so a name that later
+  resolves elsewhere is not followed. Traffic inside an HTTPS tunnel is not
+  inspected. A denied target is refused before the browser is contacted. A
+  detected main-frame denial prevents the render from returning DOM; a denied
+  sub-resource gets a fixed 403 and the page still renders. Each render may move at most
+  80 MiB through the proxy and hold 32 connections; DNS lookups are bounded
+  at 5 seconds, with at most 16 in flight across the process. Before
+  navigating, nab checks that the browser's traffic really reaches its proxy
+  and refuses the render if not. The default context's cookies for the
+  target host are copied into the render context. A frame that loads over
+  the network is refused before its request is sent; frames with no request
+  of their own (`about:blank`, `srcdoc`) still exist but fetch through the
+  same proxy. The page cannot start workers or service workers or create
+  WebRTC connections, and downloads are refused. A popup is closed before it
+  runs anything, and WebSockets are blocked outright. Library renders use
+  the same CDP render path as `nab browser`, through a second local CDP
+  connection to the same Chrome, so a cancelled library render takes its
+  context with it. The render fails unless every document the page showed
+  after the target navigation passed nab's document hook, even if a later
+  one did. A refused settlement or a navigation Chrome
+  could not start fails the render too, so no partial page comes back.
+  The render context is disposed of afterwards,
+  even when the render fails or times out. UDP (QUIC, WebRTC) does not go
+  through the proxy; the README names the Chrome flags that turn both off.
+  Login pages keep the per-request browser guard.
 - Site rules that ask for the standard HTTP client (`request.client =
   "standard"`, used by the Reddit rule) ignored `--proxy` and `--tor`: their
   requests went out directly, revealing the user's address to the site. They
@@ -87,7 +191,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registered domain, e.g. `www.reddit.com` and `old.reddit.com`). A site
   rule's fallback or additional request to another site used to receive
   them too.
-=======
 - Named sessions saved by older nab versions are discarded once on load; log in again.
 - Cookies supplied up front (`nab login --cookies`, and cookies seeded into
   MCP sessions used by `fetch`, `submit` and `login`) are stored for the
@@ -95,20 +198,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Secure` when that URL is HTTPS, so they are never sent over plain HTTP.
   They apply to every path of that host, not only the path they were
   supplied for.
->>>>>>> origin/main
-- Browser rendering through a CDP endpoint (`--cdp-url` / `NAB_BROWSER_CDP_WS`)
-  now applies the SSRF policy the HTTP path uses, including
-  `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`. A denied target is refused
-  before the browser is contacted, a redirect hop to a denied address fails
-  the render, and a denied sub-request is failed while the page still renders.
-  A hostname is refused if any of its DNS answers is denied, since the browser
-  resolves the name itself. The rendered page loads no frames and cannot open
-  popups. The render runs without service workers or WebSockets, and the page
-  is always closed afterwards, even when the render fails or times out; if
-  the browser answers the page-creation request too late to tell, the error
-  says a blank tab may be left open. If the browser refuses one of nab's
-  request settlements or cannot start the navigation, the render fails
-  instead of returning a partial page.
 - Site providers and built-in site rules now match on the parsed URL host
   (with listed subdomains such as `www.` and `old.`), not on a substring of
   the URL. Before, `https://blog.github.com/<section>/<post>/` was read as a

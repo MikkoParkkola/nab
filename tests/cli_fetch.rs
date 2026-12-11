@@ -19,12 +19,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{net_tests_enabled, net_tests_enabled_for};
-
-/// Helper: get a Command for the `nab` binary.
-fn nab() -> Command {
-    Command::cargo_bin("nab").expect("binary 'nab' should be built")
-}
+use common::{nab, net_tests_enabled, net_tests_enabled_for};
 
 /// Public IP literal used as the logical destination for local proxy tests.
 ///
@@ -180,6 +175,230 @@ fn fetch_render_requires_configured_cdp_endpoint() {
         .failure()
         .stderr(predicate::str::contains("NAB_BROWSER_CDP_WS"))
         .stderr(predicate::str::contains("never auto-launches"));
+}
+
+/// An X Article's body exists only after an authenticated render, so a build
+/// without the `browser` feature must say so up front instead of returning a
+/// thin page, and before any request: every request would go through the
+/// local listener passed as `--proxy`, which must see no connection.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_without_browser_feature_fails_fast_with_the_remedy() {
+    for url in [
+        "https://x.com/i/article/1234567890",
+        "https://twitter.com/i/article/1234567890",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        listener
+            .set_nonblocking(true)
+            .expect("make local listener nonblocking");
+        let proxy = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
+        nab()
+            .args(["fetch", "--cookies", "none", "--proxy", &proxy, url])
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--features browser"))
+            .stderr(predicate::str::contains("--remote-debugging-port"));
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "a request left before the fail-fast for {url}"
+        );
+    }
+}
+
+/// An explicitly requested render mode wins over the article fail-fast: the
+/// external-Chrome render (`--render`) runs and reports its own setup error.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_explicit_render_is_not_blocked_by_the_fail_fast() {
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .env_remove("NAB_BROWSER_CDP_HEADERS")
+        .args([
+            "fetch",
+            "--render",
+            "--cookies",
+            "none",
+            "https://x.com/i/article/1",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("NAB_BROWSER_CDP_WS"))
+        .stderr(predicate::str::contains("--features browser").not());
+}
+
+/// `--raw-html` and `-o <file>` ask for the wire response, not extracted
+/// text, so an article URL is fetched as is (here into a dead proxy).
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_wire_response_routes_are_not_blocked() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("article.png");
+    let file = file.to_str().expect("utf-8 path");
+    for extra in [vec!["--raw-html"], vec!["-o", file]] {
+        let mut args = vec![
+            "fetch",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+        ];
+        args.extend(extra);
+        args.push("https://x.com/i/article/1");
+        nab()
+            .args(&args)
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .stderr(predicate::str::contains("--features browser").not());
+    }
+}
+
+/// A batch never renders, so an article entry fails with the remedy, and
+/// no request goes out for it.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_in_a_batch_fails_that_entry_with_the_remedy() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://twitter.com/i/article/1\n").expect("write batch file");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+    listener
+        .set_nonblocking(true)
+        .expect("make local listener nonblocking");
+    let proxy = format!(
+        "http://{}",
+        listener.local_addr().expect("listener address")
+    );
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--proxy",
+            &proxy,
+            "--format",
+            "compact",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "https://example.invalid/unused",
+        ])
+        .timeout(Duration::from_secs(90))
+        .assert()
+        .stdout(predicate::str::contains("--features browser"));
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "a request left for the batch article entry"
+    );
+}
+
+/// `-o *.md` is text extraction too, so it fails fast like stdout, before
+/// any request to the site.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_to_a_markdown_file_fails_fast() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("article.md");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+    listener
+        .set_nonblocking(true)
+        .expect("make local listener nonblocking");
+    let proxy = format!(
+        "http://{}",
+        listener.local_addr().expect("listener address")
+    );
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--proxy",
+            &proxy,
+            "-o",
+            file.to_str().expect("utf-8 path"),
+            "https://x.com/i/article/1",
+        ])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--features browser"));
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "a request left before the fail-fast"
+    );
+    assert!(!file.exists(), "no file is written");
+}
+
+/// HEAD asks for headers only, not the Article text: neither the single
+/// fetch nor a batch entry takes the article route.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_head_request_is_not_blocked() {
+    nab()
+        .args([
+            "fetch",
+            "-X",
+            "HEAD",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+            "https://x.com/i/article/1",
+        ])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .stderr(predicate::str::contains("--features browser").not());
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://x.com/i/article/1\n").expect("write batch file");
+    nab()
+        .args([
+            "fetch",
+            "-X",
+            "HEAD",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+            "--format",
+            "compact",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "https://example.invalid/unused",
+        ])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .stdout(predicate::str::contains("--features browser").not());
+}
+
+/// With the `browser` feature a batch still never renders, so an article
+/// entry says to fetch it on its own.
+#[cfg(feature = "browser")]
+#[test]
+fn x_article_in_a_batch_says_to_fetch_it_alone_in_browser_builds() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://x.com/i/article/1\n").expect("write batch file");
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+            "--format",
+            "compact",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "https://example.invalid/unused",
+        ])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .stdout(predicate::str::contains("without --batch"));
 }
 
 #[test]
@@ -691,12 +910,14 @@ fn fetch_piped_to_head_exits_without_broken_pipe_panic() {
         return;
     }
 
-    let nab = Command::cargo_bin("nab").expect("binary 'nab' should be built");
-    let output = StdCommand::new("sh")
+    let profile = tempfile::tempdir().expect("profile dir");
+    let mut shell = StdCommand::new("sh");
+    common::use_profile(&mut shell, profile.path());
+    let output = shell
         .arg("-c")
         .arg(r#""$1" fetch --cookies none https://example.com | head -n 5 > /dev/null"#)
         .arg("sh")
-        .arg(nab.get_program())
+        .arg(env!("CARGO_BIN_EXE_nab"))
         .output()
         .expect("shell pipeline should execute");
 
@@ -1032,4 +1253,402 @@ fn render_flags_with_a_file_destination_are_refused() {
         .stderr(predicate::str::contains("produce text"));
 
     assert!(!path.exists(), "nothing may be written");
+}
+
+/// Plain-text response of `body`, optionally gzip-encoded on the wire.
+fn text_response(body: &[u8], gzip: bool) -> Vec<u8> {
+    let (payload, encoding) = if gzip {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(body).expect("gzip body");
+        (
+            encoder.finish().expect("finish gzip"),
+            "Content-Encoding: gzip\r\n",
+        )
+    } else {
+        (body.to_vec(), "")
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n{encoding}Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        payload.len()
+    );
+    let mut response = head.into_bytes();
+    response.extend_from_slice(&payload);
+    response
+}
+
+/// Fetch one proxied response as `--format json`; returns the parsed output
+/// and the command's stderr.
+fn fetch_json(response: Vec<u8>) -> (serde_json::Value, String) {
+    fetch_json_with(response, &[])
+}
+
+/// [`fetch_json`] with extra command-line arguments (before the URL).
+fn fetch_json_with(response: Vec<u8>, extra: &[&str]) -> (serde_json::Value, String) {
+    let output = run_json_fetch(&mut nab(), response, extra);
+    assert!(output.status.success(), "{output:?}");
+    let json = serde_json::from_slice(&output.stdout).expect("json output");
+    (json, String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// Run `cmd` as a proxied `--format json` fetch of `response`.
+fn run_json_fetch(cmd: &mut Command, response: Vec<u8>, extra: &[&str]) -> std::process::Output {
+    let (proxy_url, proxy_result) = spawn_test_proxy(response, |_| {});
+    let output = cmd
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--format",
+            "json",
+            "--proxy",
+            &proxy_url,
+        ])
+        .args(extra)
+        .arg(format!("{PROXY_TEST_ORIGIN}/doc.txt"))
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .output()
+        .expect("run nab");
+    wait_for_test_proxy(&proxy_result);
+    output
+}
+
+// The upgrade cases below place the version stamp inside the test's profile
+// directory. On Windows `dirs::home_dir` ignores `USERPROFILE`, so they cannot,
+// and they run on the other platforms only.
+
+/// A profile whose `.nab/version.stamp` holds `stamp`, or no stamp at all.
+#[cfg(not(windows))]
+fn profile_with_stamp(stamp: Option<&str>) -> (tempfile::TempDir, std::path::PathBuf) {
+    let profile = tempfile::tempdir().expect("profile dir");
+    let path = profile.path().join(".nab").join("version.stamp");
+    if let Some(stamp) = stamp {
+        fs::create_dir_all(path.parent().expect("stamp dir")).expect("create stamp dir");
+        fs::write(&path, format!("{stamp}\n")).expect("seed stamp");
+    }
+    (profile, path)
+}
+
+/// Run a proxied JSON fetch in `profile`; asserts exit 0 and JSON on stdout,
+/// and returns stderr.
+#[cfg(not(windows))]
+fn json_fetch_in(profile: &tempfile::TempDir) -> String {
+    let output = run_json_fetch(
+        &mut common::nab_in(profile),
+        text_response(b"hello", false),
+        &[],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "exit {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        output.status
+    );
+    if let Err(e) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+        panic!("stdout is not JSON ({e})\nstdout: {stdout}\nstderr: {stderr}");
+    }
+    stderr
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_automatic_upgrade_notice_goes_to_stderr_not_into_json() {
+    let (profile, stamp) = profile_with_stamp(Some("0.0.1"));
+
+    let stderr = json_fetch_in(&profile);
+
+    assert!(stderr.contains("nab upgraded v0.0.1"), "stderr: {stderr}");
+    let written = fs::read_to_string(&stamp).expect("stamp kept");
+    assert_eq!(written.trim(), env!("CARGO_PKG_VERSION"));
+
+    let again = json_fetch_in(&profile);
+    assert!(!again.contains("nab upgraded"), "shown twice: {again}");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn the_first_run_welcome_goes_to_stderr_not_into_json() {
+    let (profile, stamp) = profile_with_stamp(None);
+
+    let stderr = json_fetch_in(&profile);
+
+    assert!(stderr.contains("Welcome to nab"), "stderr: {stderr}");
+    let written = fs::read_to_string(&stamp).expect("stamp created");
+    assert_eq!(written.trim(), env!("CARGO_PKG_VERSION"));
+
+    let again = json_fetch_in(&profile);
+    assert!(!again.contains("Welcome to nab"), "shown twice: {again}");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_explicit_upgrade_dry_run_reports_on_stdout_and_keeps_the_stamp() {
+    let (profile, stamp) = profile_with_stamp(Some("0.0.1"));
+
+    common::nab_in(&profile)
+        .args(["upgrade", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nab would upgrade v0.0.1"))
+        .stdout(predicate::str::contains("nab upgraded").not());
+
+    let kept = fs::read_to_string(&stamp).expect("stamp kept");
+    assert_eq!(kept.trim(), "0.0.1");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_explicit_upgrade_on_a_fresh_install_reports_on_stdout_and_creates_the_stamp() {
+    let (profile, stamp) = profile_with_stamp(None);
+
+    common::nab_in(&profile)
+        .arg("upgrade")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("fresh install, stamp created"));
+
+    let written = fs::read_to_string(&stamp).expect("stamp created");
+    assert_eq!(written.trim(), env!("CARGO_PKG_VERSION"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_explicit_upgrade_dry_run_on_a_fresh_install_says_what_a_real_run_would_do() {
+    let (profile, stamp) = profile_with_stamp(None);
+
+    common::nab_in(&profile)
+        .args(["upgrade", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("a real run creates the stamp"))
+        .stdout(predicate::str::contains("stamp created").not());
+
+    assert!(!stamp.exists(), "a dry run writes no stamp");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn an_explicit_upgrade_when_current_reports_up_to_date_on_stdout() {
+    let (profile, _stamp) = profile_with_stamp(Some(env!("CARGO_PKG_VERSION")));
+
+    common::nab_in(&profile)
+        .arg("upgrade")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("already up to date"));
+}
+
+/// A failed report write fails `nab upgrade` and leaves the stamp alone.
+/// `/dev/full` refuses every write, so it stands in for a broken stdout.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_explicit_upgrade_whose_report_cannot_be_written_fails_and_keeps_the_stamp() {
+    let (profile, stamp) = profile_with_stamp(Some("0.0.1"));
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+
+    let mut command = StdCommand::new(env!("CARGO_BIN_EXE_nab"));
+    common::use_profile(&mut command, profile.path());
+    let output = command
+        .arg("upgrade")
+        .stdout(full)
+        .output()
+        .expect("run nab");
+
+    assert!(
+        !output.status.success(),
+        "a failed report must fail the command; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let kept = fs::read_to_string(&stamp).expect("stamp kept");
+    assert_eq!(kept.trim(), "0.0.1");
+}
+
+/// The fresh-install branch writes its report first too, so a refused write
+/// fails the command before any stamp is created.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_explicit_upgrade_on_a_fresh_install_whose_report_cannot_be_written_creates_no_stamp() {
+    let (profile, stamp) = profile_with_stamp(None);
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("open /dev/full");
+
+    let mut command = StdCommand::new(env!("CARGO_BIN_EXE_nab"));
+    common::use_profile(&mut command, profile.path());
+    let output = command
+        .arg("upgrade")
+        .stdout(full)
+        .output()
+        .expect("run nab");
+
+    assert!(
+        !output.status.success(),
+        "a failed report must fail the command; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!stamp.exists(), "no stamp after a failed report");
+}
+
+#[test]
+fn a_body_exactly_at_the_cap_is_not_flagged_truncated() {
+    let body = vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE];
+    let (json, stderr) = fetch_json(text_response(&body, false));
+    assert!(json.get("truncated").is_none(), "{json}");
+    assert!(!stderr.contains("TRUNCATED"), "{stderr}");
+}
+
+#[test]
+fn an_oversized_body_is_flagged_truncated_in_json_and_on_stderr() {
+    let body = vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE + 1];
+    let (json, stderr) = fetch_json(text_response(&body, false));
+    assert!(
+        json["truncated"]
+            .as_str()
+            .is_some_and(|n| n.contains("TRUNCATED"))
+    );
+    assert!(stderr.contains("TRUNCATED"), "{stderr}");
+}
+
+#[test]
+fn a_gzip_body_is_judged_by_decoded_bytes_not_wire_bytes() {
+    // The wire body is tiny; only the decoded size can cross the cap.
+    let over = vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE + 1];
+    let (json, _) = fetch_json(text_response(&over, true));
+    assert!(json.get("truncated").is_some(), "{json}");
+
+    let exact = vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE];
+    let (json, stderr) = fetch_json(text_response(&exact, true));
+    assert!(json.get("truncated").is_none(), "{json}");
+    assert!(!stderr.contains("TRUNCATED"), "{stderr}");
+}
+
+#[test]
+fn a_json_run_writing_markdown_to_a_file_keeps_the_cap_note_in_the_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("page.md");
+    let body = vec![b'a'; nab::DEFAULT_MAX_BODY_SIZE + 1];
+
+    fetch_json_with(
+        text_response(&body, false),
+        &["-o", path.to_str().expect("utf-8 temp path")],
+    );
+
+    let written = fs::read(&path).expect("file written");
+    assert!(
+        written.starts_with(b"[TRUNCATED"),
+        "file starts with {:?}",
+        &written[..40]
+    );
+}
+
+#[test]
+fn a_binary_body_exactly_at_the_cap_is_saved_whole() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("exact.bin");
+    let mut body = PNG_BYTES.to_vec();
+    body.resize(nab::DEFAULT_MAX_BODY_SIZE, 0xff);
+
+    fetch_into(
+        &path,
+        http_bytes_response("200 OK", Some("application/zip"), &body),
+        "full",
+    )
+    .success()
+    .stdout(predicate::str::contains("Saved"));
+
+    assert_eq!(fs::read(&path).expect("saved"), body);
+}
+
+/// A 206 response with the given `Content-Type` and `Content-Range`.
+fn partial_response(content_type: &str, content_range: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\n\
+         Content-Range: {content_range}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut response = head.into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
+#[test]
+fn a_slice_of_a_file_is_not_saved_as_the_whole_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("slice.bin");
+    let mut body = PNG_BYTES.to_vec();
+    body.resize(100, 0xff);
+
+    fetch_into(
+        &path,
+        partial_response("application/zip", "bytes 0-99/1000", &body),
+        "full",
+    )
+    .failure()
+    .stderr(predicate::str::contains("PARTIAL"));
+
+    assert!(!path.exists(), "a slice must not be written as the file");
+}
+
+#[test]
+fn a_multipart_206_is_not_saved_as_a_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("multi.bin");
+    let mut body = PNG_BYTES.to_vec();
+    body.resize(100, 0xff);
+
+    fetch_into(
+        &path,
+        partial_response(
+            "multipart/byteranges; boundary=abc",
+            "bytes 0-99/100",
+            &body,
+        ),
+        "full",
+    )
+    .failure()
+    .stderr(predicate::str::contains("PARTIAL"));
+
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_206_covering_the_whole_file_is_saved() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("whole.bin");
+    let mut body = PNG_BYTES.to_vec();
+    body.resize(100, 0xff);
+
+    fetch_into(
+        &path,
+        partial_response("application/zip", "bytes 0-99/100", &body),
+        "full",
+    )
+    .success()
+    .stdout(predicate::str::contains("Saved"));
+
+    assert_eq!(fs::read(&path).expect("saved"), body);
+}
+
+#[test]
+fn a_partial_pdf_is_flagged_partial_in_json_and_on_stderr() {
+    let mut body = b"%PDF-1.4\n".to_vec();
+    body.resize(100, b'%');
+    let (json, stderr) = fetch_json(partial_response(
+        "application/pdf",
+        "bytes 0-99/1000",
+        &body,
+    ));
+    assert!(
+        json["truncated"]
+            .as_str()
+            .is_some_and(|n| n.contains("PARTIAL") && n.contains("of 1000")),
+        "{json}"
+    );
+    assert!(stderr.contains("PARTIAL"), "{stderr}");
 }

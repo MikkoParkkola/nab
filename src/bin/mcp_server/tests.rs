@@ -194,6 +194,7 @@ fn fetch_structured_has_all_required_fields() {
         response_reason: None,
         thin_content_detected: false,
         emptied_sections: &[],
+        download_note: None,
     });
     // WHEN inspected
     // THEN all outputSchema fields are present
@@ -311,6 +312,7 @@ fn fetch_structured_preserves_content_verbatim() {
         response_reason: None,
         thin_content_detected: false,
         emptied_sections: &[],
+        download_note: None,
     });
     // WHEN inspected
     // THEN content is stored verbatim (no internal truncation)
@@ -337,10 +339,37 @@ fn fetch_structured_includes_truncation_metadata_when_flagged() {
         response_reason: None,
         thin_content_detected: false,
         emptied_sections: &[],
+        download_note: None,
     });
     // THEN truncation metadata fields are present
     assert_eq!(map["truncated"], serde_json::Value::Bool(true));
     assert_eq!(map["full_tokens"], serde_json::Value::Number(8000.into()));
+}
+
+#[test]
+fn fetch_structured_carries_download_note_only_when_set() {
+    let build = |download_note| {
+        build_fetch_structured_v2(&FetchStructuredParams {
+            url: "https://example.com/big.pdf",
+            status: 200,
+            content_type: "application/pdf",
+            markdown: "partial",
+            timing_ms: 10.0,
+            has_diff: false,
+            omitted_sections: 0,
+            total_sections: 0,
+            truncated: false,
+            full_tokens: 0,
+            response_class: None,
+            response_confidence: None,
+            response_reason: None,
+            thin_content_detected: false,
+            emptied_sections: &[],
+            download_note,
+        })
+    };
+    assert_eq!(build(Some("cut at cap"))["download_note"], "cut at cap");
+    assert!(!build(None).contains_key("download_note"));
 }
 
 #[test]
@@ -361,6 +390,7 @@ fn fetch_structured_includes_response_diagnostics_when_present() {
         response_reason: Some("browser-challenge or CAPTCHA markers detected"),
         thin_content_detected: true,
         emptied_sections: &[],
+        download_note: None,
     });
     assert_eq!(
         map["response_class"],
@@ -729,9 +759,68 @@ fn fetch_structured_lists_emptied_sections_only_when_present() {
         response_reason: None,
         thin_content_detected: false,
         emptied_sections,
+        download_note: None,
     };
     let map = build_fetch_structured_v2(&params(&headings));
     assert_eq!(map["emptied_sections"], serde_json::json!(["Get started"]));
     let map = build_fetch_structured_v2(&params(&[]));
     assert!(!map.contains_key("emptied_sections"));
+}
+
+// ── session-backed fetch of a partial 206 ───────────────────────────────────
+
+/// Serves one `206` carrying the first 100 bytes of a 1000-byte PDF to the
+/// first request, as a proxy for any origin; returns the proxy URL.
+async fn spawn_partial_pdf_proxy() -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0_u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+        }
+        let mut body = b"%PDF-1.4\n".to_vec();
+        body.resize(100, b'%');
+        let mut response = b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/pdf\r\n\
+              Content-Range: bytes 0-99/1000\r\nContent-Length: 100\r\n\
+              Connection: close\r\n\r\n"
+            .to_vec();
+        response.extend_from_slice(&body);
+        stream.write_all(&response).await.unwrap();
+    });
+    (proxy, server)
+}
+
+#[tokio::test]
+async fn a_session_fetch_of_a_partial_206_below_the_cap_warns() {
+    let (proxy, server) = spawn_partial_pdf_proxy().await;
+    let client = nab::tls::reqwest_builder(nab::tls::Alpn::Http1)
+        .proxy(reqwest::Proxy::http(&proxy).unwrap())
+        .build()
+        .unwrap();
+
+    let page = crate::helpers::fetch_with_session_response(
+        &client,
+        "http://93.184.216.34/doc.pdf",
+        std::time::Instant::now(),
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(page.body.len(), 100);
+    let note = page.download_note;
+    assert!(
+        note.as_deref()
+            .is_some_and(|n| n.contains("PARTIAL") && n.contains("of 1000")),
+        "{note:?}"
+    );
 }

@@ -55,6 +55,9 @@ pub(crate) struct FetchStructuredParams<'a> {
     pub response_reason: Option<&'a str>,
     pub thin_content_detected: bool,
     pub emptied_sections: &'a [String],
+    /// Warning text when the download cap cut the response body (not the
+    /// token budget); `None` when the body arrived whole.
+    pub download_note: Option<&'a str>,
 }
 
 /// Build the `structuredContent` map for the `fetch` tool response.
@@ -132,6 +135,10 @@ pub(crate) fn build_fetch_structured_v2(
             "emptied_sections".to_string(),
             serde_json::json!(p.emptied_sections),
         );
+    }
+
+    if let Some(note) = p.download_note {
+        map.insert("download_note".to_string(), serde_json::json!(note));
     }
 
     map
