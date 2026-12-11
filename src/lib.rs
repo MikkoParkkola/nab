@@ -10,6 +10,9 @@
 )]
 // Test code may print with `eprintln!`; library code uses `diag!`.
 #![cfg_attr(test, allow(clippy::disallowed_macros))]
+// Stdout belongs to the caller: library code never prints to it (`println!`
+// also panics when stdout cannot be written). Prompts go to stderr.
+#![cfg_attr(not(test), deny(clippy::print_stdout))]
 
 //! `nab` - Multimodal web microfetch for LLM agents
 //!
