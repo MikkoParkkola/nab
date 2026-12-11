@@ -476,9 +476,7 @@ fn pick_apple_episode(lookup_json: &str, episode_id: u64) -> Option<AppleEpisode
 /// Resolve a `podcasts.apple.com` URL to its audio enclosure through the
 /// iTunes lookup API. `Ok(None)` for every other host.
 async fn resolve_apple_episode(url: &str) -> Result<Option<AppleEpisode>> {
-    let is_apple = url::Url::parse(url)
-        .ok()
-        .is_some_and(|u| u.host_str() == Some("podcasts.apple.com"));
+    let is_apple = url::Url::parse(url).is_ok_and(|u| u.host_str() == Some("podcasts.apple.com"));
     if !is_apple {
         return Ok(None);
     }
@@ -488,7 +486,7 @@ async fn resolve_apple_episode(url: &str) -> Result<Option<AppleEpisode>> {
     )?;
     let lookup =
         format!("https://itunes.apple.com/lookup?id={podcast}&entity=podcastEpisode&limit=200");
-    let body = reqwest::Client::builder()
+    let body = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .timeout(Duration::from_secs(15))
         .build()?
         .get(&lookup)
