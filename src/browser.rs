@@ -24,14 +24,6 @@ use tracing::{debug, info, warn};
 #[cfg(feature = "browser")]
 use crate::auth::Credential;
 
-/// Bound on one whole render, the same as the `nab browser` command's.
-#[cfg(feature = "browser")]
-const RENDER_TIMEOUT: Duration = Duration::from_secs(90);
-
-/// Bound on the page's load event, the same as the `nab browser` command's.
-#[cfg(feature = "browser")]
-const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(45);
-
 /// Settle window after load for a plain render (SPAs hydrate after load).
 #[cfg(feature = "browser")]
 const RENDER_SETTLE: Duration = Duration::from_millis(800);
@@ -601,8 +593,8 @@ fn render_options(
         headers: Vec::new(),
         wait_ms: u64::try_from(settle.as_millis()).unwrap_or(u64::MAX),
         policy: crate::ssrf::SsrfPolicy::from_env(),
-        page_load_timeout: PAGE_LOAD_TIMEOUT,
-        render_timeout: RENDER_TIMEOUT,
+        page_load_timeout: crate::render_session::PAGE_LOAD_TIMEOUT,
+        render_timeout: crate::render_session::RENDER_TIMEOUT,
         cookies,
     }
 }

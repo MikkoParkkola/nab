@@ -20,6 +20,12 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 /// Bound on waiting for settlement replies, and separately on cleanup.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Bound on one whole render, for every caller.
+pub const RENDER_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Bound on waiting for the page's load event, for every caller.
+pub const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// What one render needs.
 pub struct BrowserRenderOptions {
     pub url: String,

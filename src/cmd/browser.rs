@@ -8,14 +8,12 @@ use serde_json::json;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 
 use nab::content::budget::{max_tokens_with_output_headroom, truncate_to_budget};
-use nab::render_session::{BrowserRenderOptions, render};
+use nab::render_session::{BrowserRenderOptions, PAGE_LOAD_TIMEOUT, RENDER_TIMEOUT, render};
 
 use super::output::{output_body, write_stdout_line};
 use crate::OutputFormat;
 
 const DEFAULT_CDP_ENV: &str = "NAB_BROWSER_CDP_WS";
-const RENDER_TIMEOUT: Duration = Duration::from_secs(90);
-const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(45);
 const CONVERSION_TIMEOUT: Duration = Duration::from_mins(1);
 
 #[derive(Clone)]
