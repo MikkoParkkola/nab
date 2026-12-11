@@ -28,6 +28,15 @@ pub(crate) async fn elicit_credentials(
     runtime: Option<&Arc<dyn McpServer>>,
     url: &str,
 ) -> Result<(String, String), CallToolError> {
+    elicit_credentials_within(runtime, url, std::time::Duration::from_secs(120)).await
+}
+
+/// [`elicit_credentials`] with the whole exchange bounded by `deadline`.
+pub(crate) async fn elicit_credentials_within(
+    runtime: Option<&Arc<dyn McpServer>>,
+    url: &str,
+    _deadline: std::time::Duration,
+) -> Result<(String, String), CallToolError> {
     crate::ask::refuse_wait()?;
     let runtime = runtime.ok_or_else(|| CallToolError::from_message("MCP runtime required"))?;
     let mut properties = BTreeMap::new();

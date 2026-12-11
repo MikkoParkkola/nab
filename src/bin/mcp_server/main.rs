@@ -25,11 +25,14 @@ pub mod elicitation;
 pub mod hebb_client;
 pub mod helpers;
 pub mod mcp_log;
+pub mod password_page;
 pub mod roots;
 pub mod sampling;
 pub mod structured;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod typed_login_tests;
 pub mod tools;
 
 mod ask;
