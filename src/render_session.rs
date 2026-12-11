@@ -335,18 +335,21 @@ async fn read_committed_dom(
 }
 
 /// One DOM snapshot of the page, with the pauses settled during it. The
-/// outer error is a CDP or settlement failure, which ends the render; the
-/// inner one is the page's evaluation failing, which a commit during the
-/// read may explain.
+/// outer error is a settlement, socket or deadline failure, which ends the
+/// render; the inner one is the evaluation failing (Chrome refusing it, as
+/// when its context went away, or the script throwing), which a commit
+/// during the read may explain.
 async fn read_dom(client: &mut CdpClient, session_id: &str) -> Result<Result<RenderedDom>> {
+    let method = "Runtime.evaluate";
     let snapshot =
         json!({ "expression": DOM_SNAPSHOT, "returnByValue": true, "awaitPromise": true });
-    let reply = client
-        .command("Runtime.evaluate", snapshot, Some(session_id))
+    let id = client
+        .send_command(method, snapshot, Some(session_id))
         .await?;
+    let frame = client.reply_frame(id).await?;
     // Pauses settled during the read count as well, failed evaluation or not.
     client.await_settlements().await?;
-    Ok(snapshot_dom(&reply))
+    Ok(command_result(&frame, method).and_then(|reply| snapshot_dom(&reply)))
 }
 
 /// The DOM in a `Runtime.evaluate` reply, or why there is none.
@@ -871,16 +874,20 @@ impl CdpClient {
     /// Reads until the reply to command `id` arrives, handling everything
     /// else on the way; fails at the deadline.
     async fn reply_to(&mut self, id: u64, method: &str) -> Result<Value> {
+        let frame = self.reply_frame(id).await?;
+        command_result(&frame, method)
+    }
+
+    /// The raw reply frame to command `id`, error or not; everything else
+    /// read on the way is handled. Fails at the deadline.
+    async fn reply_frame(&mut self, id: u64) -> Result<Value> {
         loop {
             let frame = self
                 .read_before(self.deadline)
                 .await?
                 .ok_or_else(timed_out)?;
             if frame.get("id").and_then(Value::as_u64) == Some(id) {
-                if let Some(error) = frame.get("error") {
-                    bail!("CDP command {method} failed: {error}");
-                }
-                return Ok(frame.get("result").cloned().unwrap_or_else(|| json!({})));
+                return Ok(frame);
             }
             if let Some(frame) = self.handle_frame(frame).await? {
                 self.buffer(frame);
@@ -945,6 +952,14 @@ impl CdpClient {
             }
         }
     }
+}
+
+/// The result in a command's reply frame, or Chrome's refusal of `method`.
+fn command_result(frame: &Value, method: &str) -> Result<Value> {
+    if let Some(error) = frame.get("error") {
+        bail!("CDP command {method} failed: {error}");
+    }
+    Ok(frame.get("result").cloned().unwrap_or_else(|| json!({})))
 }
 
 fn event_matches(event: &Value, method: &str, session_id: Option<&str>) -> bool {
@@ -1088,10 +1103,19 @@ pub(crate) mod tests {
         challenge_commit: bool,
         /// Before every DOM read reply, admit and commit a new document.
         new_document_each_read: bool,
-        /// The first DOM read's evaluation throws.
-        fail_first_read: bool,
+        /// How the first DOM read fails, if it does.
+        first_read: Option<ReadFailure>,
         /// Each DOM read's title is `read-<n>`, counting from 1.
         numbered_reads: bool,
+    }
+
+    /// How a DOM read's evaluation fails.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum ReadFailure {
+        /// The script throws: `exceptionDetails` in the result.
+        Throws,
+        /// Chrome refuses the call, as when the page's context went away.
+        Refused,
     }
 
     /// A new main-frame document that passes the hook: its 200 response
@@ -1380,8 +1404,15 @@ pub(crate) mod tests {
                             reply["result"]["result"]["value"]["title"] =
                                 json!(format!("read-{reads}"));
                         }
-                        if script.fail_first_read && reads == 1 {
-                            reply["result"]["exceptionDetails"] = json!({ "text": "Uncaught" });
+                        match script.first_read.filter(|_| reads == 1) {
+                            Some(ReadFailure::Throws) => {
+                                reply["result"]["exceptionDetails"] = json!({ "text": "Uncaught" });
+                            }
+                            Some(ReadFailure::Refused) => {
+                                let gone = json!({ "code": -32000, "message": "Cannot find context with specified id" });
+                                reply = json!({ "id": cmd["id"], "error": gone });
+                            }
+                            None => {}
                         }
                     }
                     outgoing.push(reply);
@@ -2391,25 +2422,30 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn proxy_failed_read_with_a_commit_is_read_again() {
-        // The first evaluation throws while loader-2 commits: that is a
-        // change, so the DOM is read again rather than the error returned.
-        let script = Peer {
-            before_dom: admitted_document("loader-2"),
-            fail_first_read: true,
-            ..Peer::default()
-        };
-        let r = proxied_render("http://1.1.1.1/page", script).await;
-        assert_eq!(r.outcome, Ok(()));
-        assert_eq!(dom_reads(&r.sent), 2);
-        // The control: with no commit the evaluation error stands.
-        let script = Peer {
-            fail_first_read: true,
-            ..Peer::default()
-        };
-        let r = proxied_render("http://1.1.1.1/page", script).await;
-        let error = r.outcome.err().unwrap_or_default();
-        assert!(error.contains("DOM extraction failed"), "{error:?}");
-        assert_eq!(dom_reads(&r.sent), 1);
+        for (failure, text) in [
+            (ReadFailure::Throws, "DOM extraction failed"),
+            (ReadFailure::Refused, "CDP command Runtime.evaluate failed"),
+        ] {
+            // The first evaluation fails while loader-2 commits: that is a
+            // change, so the DOM is read again rather than the error returned.
+            let script = Peer {
+                before_dom: admitted_document("loader-2"),
+                first_read: Some(failure),
+                ..Peer::default()
+            };
+            let r = proxied_render("http://1.1.1.1/page", script).await;
+            assert_eq!(r.outcome, Ok(()), "{failure:?}");
+            assert_eq!(dom_reads(&r.sent), 2, "{failure:?}");
+            // The control: with no commit the evaluation error stands.
+            let script = Peer {
+                first_read: Some(failure),
+                ..Peer::default()
+            };
+            let r = proxied_render("http://1.1.1.1/page", script).await;
+            let error = r.outcome.err().unwrap_or_default();
+            assert!(error.contains(text), "{failure:?}: {error:?}");
+            assert_eq!(dom_reads(&r.sent), 1, "{failure:?}");
+        }
     }
 
     #[tokio::test]
