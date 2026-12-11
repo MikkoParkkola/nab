@@ -695,20 +695,26 @@ async fn shipped_client_config_refuses_an_untrusted_server() {
 // ── The main client negotiates ALPN (MIK-11308) ─────────────────────────────
 
 /// Accept one TCP connection, read the `ClientHello` and return the ALPN
-/// protocols it offered; the handshake is then dropped.
+/// protocols it offered; the handshake is then dropped. Returns an empty list
+/// if no client completes a hello within 10 s, so the test fails instead of hanging.
 async fn offered_alpn() -> (u16, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.unwrap();
-        let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp)
-            .await
-            .unwrap();
-        start
-            .client_hello()
-            .alpn()
-            .map(|protocols| protocols.map(<[u8]>::to_vec).collect())
-            .unwrap_or_default()
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let start =
+                tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp)
+                    .await
+                    .unwrap();
+            start
+                .client_hello()
+                .alpn()
+                .map(|protocols| protocols.map(<[u8]>::to_vec).collect())
+                .unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
     });
     (port, handle)
 }
@@ -725,20 +731,33 @@ async fn main_client_offers_h2_and_http11() {
 }
 
 #[tokio::test]
-async fn main_client_reaches_a_server_that_speaks_only_http11() {
-    // The test CA is not trusted, so the request still fails; it must fail on
-    // the certificate, which comes after ALPN, not on NoApplicationProtocol.
+async fn http11_only_server_completes_with_the_main_clients_alpn_offer() {
+    // Same ALPN offer as the main client (see the test above), but trusting the
+    // test CA so the whole fetch succeeds offline. The live Firebase test below
+    // covers the real `AcceleratedClient` against a real HTTP/1.1-only host.
     let pki = test_pki();
     let (port, server) = serve_once(&pki).await;
-    let client = crate::http_client::AcceleratedClient::new().unwrap();
-    let err = client
-        .fetch(&format!("https://localhost:{port}/"))
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let verifier = EnforcedVerifier::new(
+        store(std::slice::from_ref(&pki.ca)),
+        os_trusting(&pki.ca),
+        NativeChainCheck::Enabled,
+    )
+    .unwrap();
+    let client = builder_with(Arc::new(verifier), Alpn::Http1And2)
+        .resolve("localhost", addr)
+        .build()
+        .unwrap();
+    let body = client
+        .get(format!("https://localhost:{port}/"))
+        .send()
         .await
-        .expect_err("untrusted CA must fail");
-    let err = format!("{err:?}");
-    assert!(!err.contains("NoApplicationProtocol"), "{err}");
-    assert!(err.contains("UnknownIssuer"), "{err}");
-    server.abort();
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "ok");
+    server.await.unwrap();
 }
 
 /// The Firebase host of MIK-11308 serves HTTP/1.1 only.

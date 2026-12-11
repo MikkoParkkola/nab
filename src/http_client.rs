@@ -197,35 +197,6 @@ impl AcceleratedClient {
         ))
     }
 
-    /// Create client that tries HTTP/2 with fallback to HTTP/1.1
-    pub fn new_adaptive() -> Result<Self> {
-        let profile = random_profile();
-        let headers = profile.to_headers();
-
-        let (client, jar) = build_main_client(
-            &headers,
-            TransportMode::Http2Adaptive,
-            reqwest::redirect::Policy::limited(10),
-        )?;
-
-        let no_redirect_client = build_http_client(
-            &headers,
-            TransportMode::Http2Adaptive,
-            reqwest::redirect::Policy::none(),
-        )?;
-
-        Ok(Self::from_parts(
-            client,
-            no_redirect_client,
-            profile,
-            Some(SafeClientConfig {
-                headers,
-                transport: TransportMode::Http2Adaptive,
-            }),
-            Some(jar),
-        ))
-    }
-
     /// Create a client that forces HTTP/1.1 for origin servers with HTTP/2 issues.
     pub fn new_http1_only() -> Result<Self> {
         let profile = random_profile();
@@ -409,8 +380,9 @@ impl AcceleratedClient {
         self.profile.read().await.clone()
     }
 
-    /// A client that negotiates the HTTP version with the server (ALPN), for
-    /// sites that misbehave under HTTP/2 prior knowledge.
+    /// A fresh client that negotiates the HTTP version with the server (ALPN)
+    /// without the main client's cookie jar and redirect policy, for sites whose
+    /// responses differ under the main client's headers.
     ///
     /// A client built from the caller's own parts (`--proxy`, `--tor`,
     /// [`Self::from_client`]) is returned as is: it carries the caller's
@@ -1634,11 +1606,6 @@ mod tests {
     #[test]
     fn client_new_succeeds() {
         assert!(AcceleratedClient::new().is_ok());
-    }
-
-    #[test]
-    fn client_new_adaptive_succeeds() {
-        assert!(AcceleratedClient::new_adaptive().is_ok());
     }
 
     #[test]

@@ -261,8 +261,9 @@ fn response_survives_unread_request_bytes() {
     assert!(text.ends_with("batch-body"), "reply was {text:?}");
 }
 
-/// Same as above for h2c, the path `fetch_batch` uses: PING frames queued after
-/// the request's `END_STREAM` stay unread when the server closes.
+/// Same as above for an h2c prior-knowledge client (the main client no longer
+/// sends this): PING frames queued after the request's `END_STREAM` stay unread
+/// when the server closes.
 #[test]
 fn h2_response_survives_unread_frames() {
     let listener = DualListener::bind_loopback("batch-body").expect("listener");
