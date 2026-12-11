@@ -1102,23 +1102,31 @@ fn element_hash(element: scraper::ElementRef<'_>) -> u64 {
     hasher.finish()
 }
 
-/// html2md breaks an icon-only link over two lines: `[` then `](url)`. Join
-/// them so the empty-link rule can drop the link; fenced code is left alone.
+/// html2md breaks an icon-only link over two lines: `[` then `](url)`, with
+/// at most one blank line between. Join them so the empty-link rule can drop
+/// the link; fenced code is left alone.
 fn join_split_links(md: &str) -> String {
+    let lines: Vec<&str> = md.lines().collect();
     let mut out = String::with_capacity(md.len());
     let mut in_fence = false;
-    let mut lines = md.lines().peekable();
-    while let Some(line) = lines.next() {
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
         if line.trim_start().starts_with("```") {
             in_fence = !in_fence;
         }
         out.push_str(line);
+        // The closing half is the next line, or the one after a single blank line.
+        let gap = usize::from(lines.get(i + 1).is_some_and(|l| l.trim().is_empty()));
         let joins = !in_fence
             && line.ends_with('[')
-            && lines.peek().is_some_and(|next| next.starts_with("]("));
-        if !joins {
+            && lines.get(i + 1 + gap).is_some_and(|l| l.starts_with("]("));
+        if joins {
+            i += gap;
+        } else {
             out.push('\n');
         }
+        i += 1;
     }
     out
 }
@@ -1204,10 +1212,66 @@ where
 /// Markdown noise, leading page chrome and the byline chrome, in that order;
 /// returns the markdown and how many chrome lines were dropped (MIK-11319).
 /// `pick` says whether the whole page was chosen over an extracted article.
-fn clean_page_markdown(md: &str, html: &str, _pick: HtmlPick) -> (String, usize) {
+fn clean_page_markdown(md: &str, html: &str, pick: HtmlPick) -> (String, usize) {
     let (md, leading) = strip_leading_chrome(&clean_markdown_noise(md));
+    let (md, nav) = if pick == HtmlPick::Direct {
+        strip_leading_nav(&md)
+    } else {
+        (md, 0)
+    };
     let (md, byline) = byline_header(&md, html);
-    (md, leading + byline)
+    (md, leading + nav + byline)
+}
+
+/// Labels of a site navigation bar (Threads' left rail).
+const NAV_LABELS: [&str; 9] = [
+    "home",
+    "search",
+    "create",
+    "notifications",
+    "profile",
+    "pin",
+    "more",
+    "log in",
+    "back",
+];
+
+/// Drop the navigation bar before a whole page's first heading (MIK-11319).
+/// Returns the markdown and how many lines were dropped. When in doubt the
+/// lines stay.
+///
+/// The run is one title line (80 chars or less, no sentence end) followed by
+/// lines that are ALL either a link fragment (`](url)`) or a label from
+/// [`NAV_LABELS`], with at least 2 fragments and 4 labels. Any other line
+/// keeps the whole run.
+fn strip_leading_nav(md: &str) -> (String, usize) {
+    const MAX_LEAD_LINES: usize = 60;
+    const MAX_TITLE_CHARS: usize = 80;
+
+    let lines: Vec<&str> = md.lines().collect();
+    let Some((first, _, _)) = first_heading(&lines, MAX_LEAD_LINES) else {
+        return (md.to_string(), 0);
+    };
+    let lead: Vec<&str> = lines[..first]
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let fragment = |t: &&str| t.starts_with("](") && !t.contains(char::is_whitespace);
+    let label = |t: &&str| NAV_LABELS.contains(&t.to_lowercase().as_str());
+    let Some((title, nav)) = lead.split_first() else {
+        return (md.to_string(), 0);
+    };
+    let title_ok = title.chars().count() <= MAX_TITLE_CHARS && !title.ends_with(['.', '!', '?']);
+    let all_nav = nav.iter().all(|t| fragment(t) || label(t));
+    if !title_ok
+        || !all_nav
+        || nav.iter().filter(|t| fragment(t)).count() < 2
+        || nav.iter().filter(|t| label(t)).count() < 4
+    {
+        return (md.to_string(), 0);
+    }
+    (lines[first..].join("\n"), lead.len())
 }
 
 /// A markdown link that is the whole line: `[text](url)`. Images never count,
@@ -1266,9 +1330,10 @@ fn strip_leading_chrome(md: &str) -> (String, usize) {
 }
 
 /// Whether a trimmed line is exactly one byline chrome item: `N min read`,
-/// a clap count, `Listen`, `Share`, `Follow`, `Sign in`, `Sign up`, `·`, the
+/// a clap count and its `\--` placeholder, `Listen`, `Share`, `Follow`,
+/// `Sign in`, `Sign up`, `·`, the date as Medium prints it (`date_label`), the
 /// author's name, or one link whose text is the author's name.
-fn is_byline_line(t: &str, author: &str) -> bool {
+fn is_byline_line(t: &str, author: &str, date_label: &str) -> bool {
     let lower = t.to_lowercase();
     let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let link_text = t
@@ -1276,29 +1341,64 @@ fn is_byline_line(t: &str, author: &str) -> bool {
         .and_then(|b| b.split_once("]("))
         .filter(|_| is_link_token(t))
         .map(|(text, _)| text);
-    ["listen", "share", "follow", "sign in", "sign up", "·"].contains(&lower.as_str())
+    ["listen", "share", "follow", "sign in", "sign up", "·", "\\--"].contains(&lower.as_str())
         || all_digits(t)
+        || (!date_label.is_empty() && t == date_label)
         || lower.strip_suffix(" min read").is_some_and(all_digits)
         || t.eq_ignore_ascii_case(author)
         || link_text.is_some_and(|text| text.eq_ignore_ascii_case(author))
 }
 
+/// The three-line avatar link Medium puts before the byline: `[`, one image
+/// whose alt text is the author's name, then `](url)` with a plain URL.
+fn is_avatar_wrapper(lines: &[&str], author: &str) -> bool {
+    let [open, image, close, ..] = lines else {
+        return false;
+    };
+    let alt = image
+        .trim()
+        .strip_prefix("![")
+        .and_then(|i| i.split_once("]("))
+        .filter(|(_, url)| url.ends_with(')') && !url.contains(char::is_whitespace))
+        .map(|(alt, _)| alt);
+    open.trim() == "["
+        && alt.is_some_and(|a| a.eq_ignore_ascii_case(author))
+        && close.trim().starts_with("](")
+        && !close.trim().contains(char::is_whitespace)
+}
+
 /// The byline chrome right after a heading: `(lines to remove, byline lines
 /// matched)`. Blank lines may sit between items; the first line that is not
 /// a whole-line match ends the run.
-fn byline_run(lines: &[&str], author: &str) -> (usize, usize) {
+fn byline_run(lines: &[&str], author: &str, date_label: &str) -> (usize, usize) {
     let (mut consumed, mut matched) = (0, 0);
-    for (i, line) in lines.iter().enumerate() {
-        let t = line.trim();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
         if t.is_empty() {
-            continue;
-        }
-        if !is_byline_line(t, author) {
+            i += 1;
+        } else if is_avatar_wrapper(&lines[i..], author) {
+            (i, matched) = (i + 3, matched + 3);
+            consumed = i;
+        } else if is_byline_line(t, author, date_label) {
+            (i, matched) = (i + 1, matched + 1);
+            consumed = i;
+        } else {
             break;
         }
-        (consumed, matched) = (i + 1, matched + 1);
     }
     (consumed, matched)
+}
+
+/// An ISO date (`2017-11-11`) as Medium prints it: `Nov 11, 2017`.
+fn medium_date_label(iso: &str) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (year, rest) = iso.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    let month = MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?)?;
+    Some(format!("{month} {}, {year}", day.parse::<u32>().ok()?))
 }
 
 /// Replace the byline chrome right after the first heading with one
@@ -1337,10 +1437,6 @@ fn byline_header(md: &str, html: &str) -> (String, usize) {
     if title != text || author.is_empty() || date.is_empty() {
         return (md.to_string(), 0);
     }
-    let (consumed, matched) = byline_run(&lines[after..], author);
-    if matched < MIN_BYLINE_LINES {
-        return (md.to_string(), 0);
-    }
     // An ISO timestamp is cut to its date; any other shape is kept whole.
     let iso_date = date.get(..10).filter(|d| {
         let b = d.as_bytes();
@@ -1350,6 +1446,11 @@ fn byline_header(md: &str, html: &str) -> (String, usize) {
             && b[7] == b'-'
             && b[8..].iter().all(u8::is_ascii_digit)
     });
+    let label = iso_date.and_then(medium_date_label).unwrap_or_default();
+    let (consumed, matched) = byline_run(&lines[after..], author, &label);
+    if matched < MIN_BYLINE_LINES {
+        return (md.to_string(), 0);
+    }
     let date = iso_date.unwrap_or(date);
     let mut out: Vec<String> = lines[..after].iter().map(|l| (*l).to_string()).collect();
     out.push(format!("{author} · {date}"));
@@ -2117,9 +2218,24 @@ mod tests {
 
     #[test]
     fn split_icon_links_with_a_blank_line_between_halves_are_dropped() {
-        let md = "before\n[\n\n](https://medium.com/m/signin?a=1&operation=register)\nafter";
+        let md = "bodyword bodyword\n[\n\n](https://medium.com/m/signin?a=1&operation=register)\nbodyword bodyword";
         let out = clean_markdown_noise(md);
         assert!(!out.contains("signin"), "{out}");
+        assert_eq!(body_words(&out), body_words(md), "body words must survive");
+    }
+
+    // The repair touches only the exact shape; ordinary text keeps today's
+    // behaviour (blank lines are dropped as before, nothing else moves).
+    #[test]
+    fn split_link_repair_leaves_ordinary_blocks_alone() {
+        for (md, want) in [
+            ("Paragraph one.\n\nParagraph two.", "Paragraph one.\nParagraph two."),
+            ("- item\n\nA paragraph after the list.", "- item\nA paragraph after the list."),
+            ("see [\n\ntext without a closing half", "see [\ntext without a closing half"),
+            ("see [\n\n\n](https://x/y)", "see [\n](https://x/y)"),
+        ] {
+            assert_eq!(clean_markdown_noise(md), want, "{md:?}");
+        }
     }
 
     // Trimmed from the real Medium head (MIK-11319 CHROME.1), written by hand.
