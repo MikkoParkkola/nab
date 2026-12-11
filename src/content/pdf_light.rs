@@ -162,7 +162,8 @@ fn convert_pdf(
     let mut counted_pages: Option<(usize, usize)> = None;
     if needs_second_opinion {
         match run_pdftotext(pdftotext, bytes) {
-            Ok((full, discarded)) if !full.trim().is_empty() => {
+            // Count even when the output is only page separators.
+            Ok((full, discarded)) => {
                 // Count before the character cap trims the output.
                 let counted = if discarded {
                     None
@@ -198,10 +199,9 @@ fn convert_pdf(
                     // pages-with-text count describes text not shown, so it
                     // is dropped (with_text = total adds no page line).
                     counted_pages = counted.map(|(total, _)| (total, total));
-                    notes.push("pdftotext found no more text than the built-in reader".to_string());
+                    notes.push(no_more_text_note(full_chars));
                 }
             }
-            Ok(_) => notes.push("pdftotext found no text either".to_string()),
             Err(why) => notes.push(format!("pdftotext fallback unavailable: {why}")),
         }
     }
@@ -239,6 +239,15 @@ fn reported_pages(
     let text_pages =
         counted.and_then(|(total, with_text)| (with_text < total).then_some(with_text));
     (pages, text_pages)
+}
+
+/// Note for a `pdftotext` result that did not replace the built-in text.
+fn no_more_text_note(pdftotext_chars: usize) -> String {
+    if pdftotext_chars == 0 {
+        "pdftotext found no text either".to_string()
+    } else {
+        "pdftotext found no more text than the built-in reader".to_string()
+    }
 }
 
 fn cut_note() -> String {

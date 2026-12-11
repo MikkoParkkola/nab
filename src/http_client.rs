@@ -798,84 +798,104 @@ pub fn prefix_truncation_note(text: String, note: Option<&str>) -> String {
 
 impl SafeFetchResponse {
     /// Warning for a body that is not the whole representation, or `None`
-    /// when it is whole.
-    ///
-    /// Two causes, one note: the download stopped at the size cap
-    /// (`truncated`), or the server answered `206 Partial Content`. A 206 is
-    /// partial unless a single valid `bytes` `Content-Range` proves that it
-    /// covers the whole representation and the retained body has exactly that
-    /// length; multipart, missing, malformed, non-`bytes` and unknown-total
-    /// ranges all count as partial. When both causes apply the note says both.
+    /// when it is whole; see [`download_note`].
     #[must_use]
     pub fn cap_note(&self) -> Option<String> {
-        let received = self.body.len();
-        match (self.partial_range(), self.truncated) {
-            (None, false) => None,
-            (None, true) => Some(truncation_note(received)),
-            (Some(range), false) => Some(format!(
-                "PARTIAL: the server returned {range}; the content below is incomplete"
-            )),
-            (Some(range), true) => Some(format!(
-                "PARTIAL and TRUNCATED: the server returned {range}, and the download stopped \
-                 at the {received}-byte cap; the content below is incomplete"
-            )),
-        }
+        download_note(
+            self.status,
+            &self.content_type,
+            &self.headers,
+            self.body.len(),
+            self.truncated,
+        )
     }
+}
 
-    /// What a 206 response covers, or `None` when the response is not a 206 or
-    /// its `Content-Range` proves it holds the whole representation.
-    fn partial_range(&self) -> Option<String> {
-        if self.status != StatusCode::PARTIAL_CONTENT {
-            return None;
-        }
-        let unverifiable = || "a 206 whose Content-Range cannot be verified".to_string();
-        let is_multipart = self
-            .content_type
-            .trim()
-            .to_ascii_lowercase()
-            .starts_with("multipart/byteranges");
-        let Some(header) = self
-            .single_header("content-range")
-            .filter(|_| !is_multipart)
-        else {
-            return Some(unverifiable());
-        };
-        let Some((first, last, total)) = parse_bytes_content_range(header) else {
-            return Some(unverifiable());
-        };
-        let retained = u64::try_from(self.body.len()).unwrap_or(u64::MAX);
-        // Content-Range counts encoded (wire) bytes while `body` is decoded.
-        // reqwest's decoder removes Content-Length whenever it decodes, so a
-        // single Content-Length equal to the retained length proves the
-        // retained bytes are the wire bytes; without it coverage is unproven.
-        let wire_len = self.single_header("content-length").and_then(parse_digits);
-        if wire_len == Some(retained)
-            && total.is_some_and(|t| first == 0 && last.checked_add(1) == Some(t) && retained == t)
-        {
-            return None;
-        }
-        let of = total.map_or_else(|| "an unknown total".to_string(), |t| format!("{t}"));
-        if retained == 0 {
-            return Some(format!(
-                "no bytes of the stated range {first}-{last} of {of} (a 206)"
-            ));
-        }
-        // Say what was kept: the stated end, clamped to the retained body.
-        let end = last.min(first.saturating_add(retained - 1));
-        Some(format!("bytes {first}-{end} of {of} (a 206)"))
+/// Warning for a response body that is not the whole representation, or
+/// `None` when it is whole, from the fields it depends on (`received` is the
+/// retained body length).
+///
+/// Two causes, one note: the download stopped at the size cap
+/// (`truncated`), or the server answered `206 Partial Content`. A 206 is
+/// partial unless a single valid `bytes` `Content-Range` proves that it
+/// covers the whole representation and the retained body has exactly that
+/// length; multipart, missing, malformed, non-`bytes` and unknown-total
+/// ranges all count as partial. When both causes apply the note says both.
+#[must_use]
+pub fn download_note(
+    status: StatusCode,
+    content_type: &str,
+    headers: &[(String, String)],
+    received: usize,
+    truncated: bool,
+) -> Option<String> {
+    let partial = (status == StatusCode::PARTIAL_CONTENT)
+        .then(|| partial_range(content_type, headers, received))
+        .flatten();
+    match (partial, truncated) {
+        (None, false) => None,
+        (None, true) => Some(truncation_note(received)),
+        (Some(range), false) => Some(format!(
+            "PARTIAL: the server returned {range}; the content below is incomplete"
+        )),
+        (Some(range), true) => Some(format!(
+            "PARTIAL and TRUNCATED: the server returned {range}, and the download stopped \
+             at the {received}-byte cap; the content below is incomplete"
+        )),
     }
+}
 
-    /// The value of header `name` when it appears exactly once.
-    fn single_header(&self, name: &str) -> Option<&str> {
-        let mut values = self
-            .headers
-            .iter()
-            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str());
-        match (values.next(), values.next()) {
-            (Some(value), None) => Some(value),
-            _ => None,
-        }
+/// What a 206 response covers, or `None` when its `Content-Range` proves it
+/// holds the whole representation.
+fn partial_range(
+    content_type: &str,
+    headers: &[(String, String)],
+    received: usize,
+) -> Option<String> {
+    let unverifiable = || "a 206 whose Content-Range cannot be verified".to_string();
+    let is_multipart = content_type
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("multipart/byteranges");
+    let Some(header) = single_header(headers, "content-range").filter(|_| !is_multipart) else {
+        return Some(unverifiable());
+    };
+    let Some((first, last, total)) = parse_bytes_content_range(header) else {
+        return Some(unverifiable());
+    };
+    // Content-Range counts encoded (wire) bytes while the body is decoded.
+    // reqwest's decoder removes Content-Length whenever it decodes, so a
+    // surviving single Content-Length proves the retained bytes are wire
+    // bytes; without it neither coverage nor a kept range can be stated.
+    let Some(wire_len) = single_header(headers, "content-length").and_then(parse_digits) else {
+        return Some(unverifiable());
+    };
+    let retained = u64::try_from(received).unwrap_or(u64::MAX);
+    if wire_len == retained
+        && total.is_some_and(|t| first == 0 && last.checked_add(1) == Some(t) && retained == t)
+    {
+        return None;
+    }
+    let of = total.map_or_else(|| "an unknown total".to_string(), |t| format!("{t}"));
+    if retained == 0 {
+        return Some(format!(
+            "no bytes of the stated range {first}-{last} of {of} (a 206)"
+        ));
+    }
+    // Say what was kept: the stated end, clamped to the retained body.
+    let end = last.min(first.saturating_add(retained - 1));
+    Some(format!("bytes {first}-{end} of {of} (a 206)"))
+}
+
+/// The value of header `name` when it appears exactly once.
+fn single_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let mut values = headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str());
+    match (values.next(), values.next()) {
+        (Some(value), None) => Some(value),
+        _ => None,
     }
 }
 
