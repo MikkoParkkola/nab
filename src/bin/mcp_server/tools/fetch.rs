@@ -247,7 +247,7 @@ impl FetchTool {
                 headers: response_headers,
                 body: body_bytes,
                 elapsed,
-                truncated,
+                download_note,
             } = fetch_with_session_response(&session_client, &self.url, start).await?;
             persist_session(session_name).await?;
             let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
@@ -259,8 +259,6 @@ impl FetchTool {
                 self.headers,
                 &response_headers,
             );
-            let download_note =
-                truncated.then(|| nab::http_client::truncation_note(body_bytes.len()));
             write_body_info(&mut output, body_bytes.len(), download_note.as_deref());
 
             let conversion = convert_body_async_with_options(
@@ -344,7 +342,7 @@ impl FetchTool {
                 headers: response_headers,
                 body: body_bytes,
                 elapsed,
-                truncated,
+                download_note,
             } = if cookie_header.is_empty() {
                 fetch_safe_response(client, &self.url, &config, &ssrf_policy, start).await?
             } else {
@@ -367,8 +365,6 @@ impl FetchTool {
                 self.headers,
                 &response_headers,
             );
-            let download_note =
-                truncated.then(|| nab::http_client::truncation_note(body_bytes.len()));
             write_body_info(&mut output, body_bytes.len(), download_note.as_deref());
 
             let conversion = convert_body_async_with_options(

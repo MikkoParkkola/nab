@@ -797,11 +797,87 @@ pub fn prefix_truncation_note(text: String, note: Option<&str>) -> String {
 }
 
 impl SafeFetchResponse {
-    /// Warning for a body cut at the download cap, or `None` when it is whole.
+    /// Warning for a body that is not the whole representation, or `None`
+    /// when it is whole.
+    ///
+    /// Two causes, one note: the download stopped at the size cap
+    /// (`truncated`), or the server answered `206 Partial Content`. A 206 is
+    /// partial unless a single valid `bytes` `Content-Range` proves that it
+    /// covers the whole representation and the retained body has exactly that
+    /// length; multipart, missing, malformed, non-`bytes` and unknown-total
+    /// ranges all count as partial. When both causes apply the note says both.
     #[must_use]
     pub fn cap_note(&self) -> Option<String> {
-        self.truncated.then(|| truncation_note(self.body.len()))
+        let received = self.body.len();
+        match (self.partial_range(), self.truncated) {
+            (None, false) => None,
+            (None, true) => Some(truncation_note(received)),
+            (Some(range), false) => Some(format!(
+                "PARTIAL: the server returned {range}; the content below is incomplete"
+            )),
+            (Some(range), true) => Some(format!(
+                "PARTIAL and TRUNCATED: the server returned {range}, and the download stopped \
+                 at the {received}-byte cap; the content below is incomplete"
+            )),
+        }
     }
+
+    /// What a 206 response covers, or `None` when the response is not a 206 or
+    /// its `Content-Range` proves it holds the whole representation.
+    fn partial_range(&self) -> Option<String> {
+        if self.status != StatusCode::PARTIAL_CONTENT {
+            return None;
+        }
+        let unverifiable = || "a 206 whose Content-Range cannot be verified".to_string();
+        let is_multipart = self
+            .content_type
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("multipart/byteranges");
+        let header = self
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-range"))
+            .map(|(_, value)| value.as_str());
+        let (Some(header), false) = (header, is_multipart) else {
+            return Some(unverifiable());
+        };
+        let Some((first, last, total)) = parse_bytes_content_range(header) else {
+            return Some(unverifiable());
+        };
+        let retained = u64::try_from(self.body.len()).unwrap_or(u64::MAX);
+        if total.is_some_and(|t| first == 0 && last.checked_add(1) == Some(t) && retained == t) {
+            return None;
+        }
+        // Say what was kept: the stated end, clamped to the retained body.
+        let end = if retained == 0 {
+            first
+        } else {
+            last.min(first.saturating_add(retained - 1))
+        };
+        let of = total.map_or_else(|| "an unknown total".to_string(), |t| format!("{t}"));
+        Some(format!("bytes {first}-{end} of {of} (a 206)"))
+    }
+}
+
+/// `bytes FIRST-LAST/TOTAL` (TOTAL may be `*`), the only `Content-Range` form
+/// that can prove coverage. Anything else, including `last < first`, is `None`.
+fn parse_bytes_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let value = value.trim();
+    let rest = value
+        .get(..5)
+        .filter(|unit| unit.eq_ignore_ascii_case("bytes"))
+        .map(|_| &value[5..])?;
+    let rest = rest.strip_prefix(' ')?.trim_start();
+    let (span, total) = rest.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    let first: u64 = first.trim().parse().ok()?;
+    let last: u64 = last.trim().parse().ok()?;
+    let total = match total.trim() {
+        "*" => None,
+        digits => Some(digits.parse::<u64>().ok()?),
+    };
+    (first <= last).then_some((first, last, total))
 }
 
 /// Reads a response body up to `max_size` bytes.
@@ -879,6 +955,114 @@ mod tests {
             "{note}"
         );
         assert!(response(false).cap_note().is_none());
+    }
+
+    /// A response with the given status, `Content-Range` and body length.
+    fn ranged(
+        status: u16,
+        content_type: &str,
+        content_range: Option<&str>,
+        body_len: usize,
+        truncated: bool,
+    ) -> SafeFetchResponse {
+        SafeFetchResponse {
+            status: StatusCode::from_u16(status).unwrap(),
+            version: reqwest::Version::HTTP_11,
+            url: "http://example.test/".parse().unwrap(),
+            content_type: content_type.to_string(),
+            headers: content_range
+                .map(|value| vec![("content-range".to_string(), value.to_string())])
+                .unwrap_or_default(),
+            body: Bytes::from(vec![b'x'; body_len]),
+            truncated,
+            redirect_count: 0,
+        }
+    }
+
+    #[test]
+    fn a_206_that_proves_whole_coverage_is_not_partial() {
+        let whole = ranged(
+            206,
+            "application/pdf",
+            Some("bytes 0-999/1000"),
+            1000,
+            false,
+        );
+        assert_eq!(whole.cap_note(), None);
+    }
+
+    #[test]
+    fn every_other_206_is_partial() {
+        let cases = [
+            (
+                "a slice",
+                ranged(206, "application/pdf", Some("bytes 0-99/1000"), 100, false),
+            ),
+            (
+                "retained length disagrees",
+                ranged(206, "application/pdf", Some("bytes 0-999/1000"), 500, false),
+            ),
+            (
+                "unknown total",
+                ranged(206, "application/pdf", Some("bytes 0-99/*"), 100, false),
+            ),
+            (
+                "no Content-Range",
+                ranged(206, "application/pdf", None, 100, false),
+            ),
+            (
+                "malformed range",
+                ranged(
+                    206,
+                    "application/pdf",
+                    Some("bytes zero-99/1000"),
+                    100,
+                    false,
+                ),
+            ),
+            (
+                "non-bytes unit",
+                ranged(206, "application/pdf", Some("items 0-9/10"), 10, false),
+            ),
+            (
+                "multipart",
+                ranged(
+                    206,
+                    "multipart/byteranges; boundary=abc",
+                    Some("bytes 0-999/1000"),
+                    1000,
+                    false,
+                ),
+            ),
+        ];
+        for (label, response) in cases {
+            let note = response.cap_note();
+            assert!(
+                note.as_deref().is_some_and(|n| n.contains("PARTIAL")),
+                "{label}: {note:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_200_is_never_partial() {
+        assert_eq!(
+            ranged(200, "application/pdf", None, 100, false).cap_note(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cut_206_gets_one_note_with_both_facts_and_a_clamped_end_byte() {
+        // The server sent bytes 0-999 of 5000; the cap kept only 400 of them.
+        let note = ranged(206, "application/pdf", Some("bytes 0-999/5000"), 400, true)
+            .cap_note()
+            .unwrap();
+        assert!(
+            note.contains("PARTIAL") && note.contains("TRUNCATED"),
+            "{note}"
+        );
+        assert!(note.contains("0-399") && !note.contains("0-999"), "{note}");
     }
 
     /// Serves `body` (already encoded, with `extra` headers) and fetches it

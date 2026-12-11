@@ -76,8 +76,10 @@ pub(crate) struct FetchedPage {
     pub headers: Vec<(String, String)>,
     pub body: bytes::Bytes,
     pub elapsed: std::time::Duration,
-    /// The download cap discarded part of the body.
-    pub truncated: bool,
+    /// Warning that the body is not the whole representation (cut at the
+    /// download cap, or a partial 206); the same text goes to the summary and
+    /// to `structuredContent`.
+    pub download_note: Option<String>,
 }
 
 /// Fetch via `request_safe` (no cookies) and return the response components.
@@ -104,13 +106,14 @@ pub(crate) async fn fetch_safe_response(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
+    let download_note = safe_resp.cap_note();
     Ok(FetchedPage {
         status: safe_resp.status,
         content_type: safe_resp.content_type,
         headers: safe_resp.headers,
         body: safe_resp.body,
         elapsed,
-        truncated: safe_resp.truncated,
+        download_note,
     })
 }
 
@@ -145,13 +148,14 @@ pub(crate) async fn fetch_with_cookies(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
+    let download_note = safe_resp.cap_note();
     Ok(FetchedPage {
         status: safe_resp.status,
         content_type: safe_resp.content_type,
         headers: safe_resp.headers,
         body: safe_resp.body,
         elapsed,
-        truncated: safe_resp.truncated,
+        download_note,
     })
 }
 
@@ -185,13 +189,15 @@ pub(crate) async fn fetch_with_session_response(
         .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
         .collect();
     let (bytes, truncated) = read_response_flagged(response).await?;
+    // A bare response has only a byte count, so the note is the cap note.
+    let download_note = truncated.then(|| nab::http_client::truncation_note(bytes.len()));
     Ok(FetchedPage {
         status,
         content_type: ct,
         headers: hdrs,
         body: bytes,
         elapsed,
-        truncated,
+        download_note,
     })
 }
 

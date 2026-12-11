@@ -408,13 +408,13 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // domain, the response may be a Cloudflare/bot challenge. Retry with the
     // remaining available browser profiles and adopt the first clean response.
     // No-op for explicit `--cookies <browser>` and for non-challenge responses.
-    let (status, version, set_cookies, content_type, response_headers, body_bytes, truncated) =
+    let (status, version, set_cookies, content_type, response_headers, body_bytes, cap_note) =
         maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
 
     let elapsed = start.elapsed();
     let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
-    // Set only when the reader discarded bytes past the download cap.
-    let cap_note = truncated.then(|| nab::http_client::truncation_note(body_bytes.len()));
+    // Set when the body is not the whole representation: cut at the download
+    // cap, or a partial 206.
     if let Some(note) = &cap_note {
         eprintln!("⚠️  {note}");
     }
@@ -846,9 +846,8 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
-    let (_status, _version, _set_cookies, content_type, _headers, body_bytes, truncated) =
+    let (_status, _version, _set_cookies, content_type, _headers, body_bytes, cap_note) =
         maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
-    let cap_note = truncated.then(|| nab::http_client::truncation_note(body_bytes.len()));
 
     let raw = String::from_utf8_lossy(&body_bytes).to_string();
     let markdown = if cfg.raw_html {
@@ -908,6 +907,7 @@ async fn execute_safe_get(
         Vec::new()
     };
 
+    let cap_note = safe_resp.cap_note();
     Ok((
         safe_resp.status,
         format!("{:?}", safe_resp.version),
@@ -915,7 +915,7 @@ async fn execute_safe_get(
         safe_resp.content_type.clone(),
         resp_headers,
         safe_resp.body,
-        safe_resp.truncated,
+        cap_note,
     ))
 }
 
@@ -1038,6 +1038,7 @@ async fn execute_manual_request(
         Vec::new()
     };
 
+    let cap_note = safe_resp.cap_note();
     Ok((
         safe_resp.status,
         format!("{:?}", safe_resp.version),
@@ -1045,13 +1046,14 @@ async fn execute_manual_request(
         safe_resp.content_type,
         resp_headers,
         safe_resp.body,
-        safe_resp.truncated,
+        cap_note,
     ))
 }
 
 /// The seven-field response payload threaded through the fetch pipeline: status,
 /// HTTP version, `Set-Cookie` values, content type, headers (with `--headers`),
-/// body, and whether the body was cut at the download cap.
+/// body, and the warning for a body that is not the whole representation (cut
+/// at the download cap, or a partial 206), from `SafeFetchResponse::cap_note`.
 type FetchResponseTuple = (
     reqwest::StatusCode,
     String,
@@ -1059,7 +1061,7 @@ type FetchResponseTuple = (
     String,
     Vec<(String, String)>,
     bytes::Bytes,
-    bool,
+    Option<String>,
 );
 
 /// Browser-profile fallback for `--cookies auto` (issue #117).
@@ -1297,13 +1299,13 @@ fn save_file_destination(
             response.content_type,
             path.display()
         ))
-    } else if response.cap_note.is_some() {
-        Some(format!(
-            "the download was cut at the size cap and the file would be incomplete, so {} was not written",
-            path.display()
-        ))
     } else {
-        None
+        response.cap_note.map(|note| {
+            format!(
+                "{note}; the file would be incomplete, so {} was not written",
+                path.display()
+            )
+        })
     };
     let screened = match refusal {
         Some(reason) => Err(anyhow::anyhow!(reason)),

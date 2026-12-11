@@ -1156,3 +1156,73 @@ fn a_binary_body_exactly_at_the_cap_is_saved_whole() {
 
     assert_eq!(fs::read(&path).expect("saved"), body);
 }
+
+/// A 206 response with the given `Content-Type` and `Content-Range`.
+fn partial_response(content_type: &str, content_range: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\n\
+         Content-Range: {content_range}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut response = head.into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
+#[test]
+fn a_slice_of_a_file_is_not_saved_as_the_whole_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("slice.bin");
+    let mut body = PNG_BYTES.to_vec();
+    body.resize(100, 0xff);
+
+    fetch_into(
+        &path,
+        partial_response("application/zip", "bytes 0-99/1000", &body),
+        "full",
+    )
+    .failure()
+    .stderr(predicate::str::contains("PARTIAL"));
+
+    assert!(!path.exists(), "a slice must not be written as the file");
+}
+
+#[test]
+fn a_multipart_206_is_not_saved_as_a_file() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("multi.bin");
+    let mut body = PNG_BYTES.to_vec();
+    body.resize(100, 0xff);
+
+    fetch_into(
+        &path,
+        partial_response(
+            "multipart/byteranges; boundary=abc",
+            "bytes 0-99/100",
+            &body,
+        ),
+        "full",
+    )
+    .failure()
+    .stderr(predicate::str::contains("PARTIAL"));
+
+    assert!(!path.exists());
+}
+
+#[test]
+fn a_206_covering_the_whole_file_is_saved() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("whole.bin");
+    let mut body = PNG_BYTES.to_vec();
+    body.resize(100, 0xff);
+
+    fetch_into(
+        &path,
+        partial_response("application/zip", "bytes 0-99/100", &body),
+        "full",
+    )
+    .success()
+    .stdout(predicate::str::contains("Saved"));
+
+    assert_eq!(fs::read(&path).expect("saved"), body);
+}

@@ -246,10 +246,8 @@ impl TaskTool {
         let markdown =
             nab::security::guard_fetch_output(&conversion.markdown, "mcp_task", &self.url)
                 .map_err(|e| CallToolError::from_message(e.to_string()))?;
-        let cap_note = page
-            .truncated
-            .then(|| nab::http_client::truncation_note(page.body.len()));
-        let markdown = nab::http_client::prefix_truncation_note(markdown, cap_note.as_deref());
+        let markdown =
+            nab::http_client::prefix_truncation_note(markdown, page.download_note.as_deref());
 
         let raw = String::from_utf8_lossy(&page.body);
         let discovered_apis = discover_apis(&raw);

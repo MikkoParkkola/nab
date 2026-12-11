@@ -159,15 +159,25 @@ fn convert_pdf(
     // of the file: ask a full PDF reader before reporting anything as fact.
     let needs_second_opinion = chars == 0 || page_count_suspect || scan_cut || streams_partial;
     let mut text = text;
+    // Pages as counted by the second opinion, kept only when its form-feed
+    // total agrees with the page tree: (pages, pages with text).
+    let mut counted_pages: Option<(usize, usize)> = None;
     if needs_second_opinion {
         match run_pdftotext(pdftotext, bytes) {
             Ok((full, discarded)) if !full.trim().is_empty() => {
+                // Count before the character cap trims the output.
+                let counted = if discarded {
+                    None
+                } else {
+                    form_feed_pages(&full)
+                };
                 let (full, over) = cap_chars(full);
                 let full_cut = over || discarded;
                 let full_chars = full.trim().chars().count();
                 if full_chars > chars {
                     text = Some(full);
                     chars = full_chars;
+                    counted_pages = counted.filter(|&(total, _)| total == found_pages);
                     // The full reader saw the whole file, so what limited the
                     // built-in scan no longer applies; its own cut still does.
                     notes.clear();
@@ -193,9 +203,16 @@ fn convert_pdf(
         }
     }
 
-    // A page count that triggered the "implausible" verdict is not shown as fact.
-    let pages = if page_count_suspect { 0 } else { found_pages };
-    let mut markdown = build_markdown(text, pages, kind);
+    // A page count that triggered the "implausible" verdict is not shown as
+    // fact, unless the second opinion counted the same number of pages.
+    let pages = match counted_pages {
+        Some((total, _)) => total,
+        None if page_count_suspect => 0,
+        None => found_pages,
+    };
+    let text_pages =
+        counted_pages.and_then(|(total, with_text)| (with_text < total).then_some(with_text));
+    let mut markdown = build_markdown(text, pages, kind, text_pages);
     for note in &notes {
         markdown = format!("[WARNING: {note}]\n{markdown}");
     }
@@ -961,6 +978,43 @@ fn over_char_cap(text: &str) -> bool {
     text.len() > MAX_OUTPUT_CHARS && text.chars().count() > MAX_OUTPUT_CHARS
 }
 
+/// Whether a page's extracted text counts as text: anything but whitespace.
+/// The one predicate for counting pages with text, shared with the pdfium
+/// reader so both count the same way.
+pub(crate) fn page_has_text(page_text: &str) -> bool {
+    !page_text.trim().is_empty()
+}
+
+/// The one-line statement for a PDF where some pages held no text, from an
+/// exact count: `None` unless some, but not all, of the pages had text.
+/// Only the pdfium reader (`pdf.rs`, behind the `pdf` feature) calls it.
+#[cfg(any(feature = "pdf", test))]
+pub(crate) fn text_pages_line(pages_with_text: usize, page_count: usize) -> Option<String> {
+    (pages_with_text > 0 && pages_with_text < page_count).then(|| {
+        format!(
+            "[PDF: text found on {pages_with_text} of {page_count} pages \
+             (counted in the PDF data received)]"
+        )
+    })
+}
+
+/// Pages in the output of a tool that ends every page with a form feed
+/// (poppler's `pdftotext` does): `(pages, pages with text)`.
+///
+/// The separators are counted on the raw output, before blank pages are
+/// dropped. `None` when the output has no form feed, or has text after the
+/// last one (a final page with no separator means the format is not the one
+/// this counts), so a wrong count is never reported.
+fn form_feed_pages(output: &str) -> Option<(usize, usize)> {
+    let mut pages: Vec<&str> = output.split('\u{c}').collect();
+    let tail = pages.pop()?;
+    if pages.is_empty() || page_has_text(tail) {
+        return None;
+    }
+    let with_text = pages.iter().filter(|page| page_has_text(page)).count();
+    Some((pages.len(), with_text))
+}
+
 /// Keep at most [`MAX_OUTPUT_CHARS`] characters; `true` when text was dropped.
 fn cap_chars(text: String) -> (String, bool) {
     match text.char_indices().nth(MAX_OUTPUT_CHARS) {
@@ -1432,11 +1486,23 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Build the final markdown output from extracted text and page count.
-fn build_markdown(text: Option<String>, page_count: usize, kind: PdfKind) -> String {
-    let pages_label = match page_count {
-        0 => "page count unavailable".to_string(),
-        1 => "1 page".to_string(),
-        n => format!("{n} pages"),
+///
+/// `text_pages` is the number of pages that held text when that is fewer than
+/// `page_count` and a tool counted them exactly; the page count is then
+/// stated as "found on P of N pages".
+fn build_markdown(
+    text: Option<String>,
+    page_count: usize,
+    kind: PdfKind,
+    text_pages: Option<usize>,
+) -> String {
+    let pages_label = match (page_count, text_pages) {
+        (0, _) => "page count unavailable".to_string(),
+        (n, Some(found)) => {
+            format!("text found on {found} of {n} pages (counted in the PDF data received)")
+        }
+        (1, None) => "1 page".to_string(),
+        (n, None) => format!("{n} pages"),
     };
 
     match text {
@@ -1824,7 +1890,12 @@ mod tests {
     #[test]
     fn build_markdown_with_text_includes_extraction_note() {
         // GIVEN: extracted text and page count
-        let md = build_markdown(Some("Sample content".to_string()), 2, PdfKind::HasTextLayer);
+        let md = build_markdown(
+            Some("Sample content".to_string()),
+            2,
+            PdfKind::HasTextLayer,
+            None,
+        );
         // THEN: contains PDF header and the text
         assert!(md.contains("[PDF: 2 pages"), "got: {md}");
         assert!(md.contains("Sample content"), "got: {md}");
@@ -1833,7 +1904,7 @@ mod tests {
     #[test]
     fn build_markdown_image_only_reports_scanned() {
         // GIVEN: no text, classified as image-only
-        let md = build_markdown(None, 5, PdfKind::ImageOnly);
+        let md = build_markdown(None, 5, PdfKind::ImageOnly, None);
         // THEN: reports as scanned PDF, suggests OCR
         assert!(md.contains("[PDF:"), "got: {md}");
         assert!(md.contains("scanned"), "got: {md}");
@@ -1844,7 +1915,7 @@ mod tests {
     #[test]
     fn build_markdown_born_digital_never_reports_scanned() {
         // GIVEN: no text extracted but an embedded font layer is present (#195)
-        let md = build_markdown(None, 28, PdfKind::HasTextLayer);
+        let md = build_markdown(None, 28, PdfKind::HasTextLayer, None);
         // THEN: must NOT mislabel a born-digital PDF as scanned
         assert!(
             !md.contains("scanned"),
@@ -1857,15 +1928,15 @@ mod tests {
     #[test]
     fn build_markdown_messages_are_distinct_per_kind() {
         // AC #195: image-only message must differ from the feature-not-compiled case.
-        let image = build_markdown(None, 3, PdfKind::ImageOnly);
-        let born = build_markdown(None, 3, PdfKind::HasTextLayer);
+        let image = build_markdown(None, 3, PdfKind::ImageOnly, None);
+        let born = build_markdown(None, 3, PdfKind::HasTextLayer, None);
         assert_ne!(image, born, "scanned vs born-digital messages must differ");
     }
 
     #[test]
     fn build_markdown_single_page_uses_singular_form() {
         // GIVEN: single-page PDF with no text
-        let md = build_markdown(None, 1, PdfKind::ImageOnly);
+        let md = build_markdown(None, 1, PdfKind::ImageOnly, None);
         // THEN: "1 page" (not "1 pages")
         assert!(md.contains("1 page"), "got: {md}");
         assert!(!md.contains("1 pages"), "got: {md}");
@@ -2069,6 +2140,174 @@ mod tests {
 
         assert!(md.contains("text output was cut"), "got: {md}");
         assert!(md.len() < 60_000, "{} bytes", md.len());
+    }
+
+    // ─── Pages found by the second opinion ────────────────────────────────
+
+    /// A big PDF whose page tree says 3 pages and whose built-in text is
+    /// tiny, so the `pdftotext` fallback runs.
+    fn three_page_pdf() -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n<< /Type /Pages /Count 3 >>\n".to_vec();
+        pdf.extend_from_slice(b"BT\n(tiny) Tj\nET\n");
+        pdf.extend(std::iter::repeat_n(b'%', 1_200_000));
+        pdf.extend_from_slice(b"\n%%EOF");
+        pdf
+    }
+
+    /// The markdown for `three_page_pdf` when the second opinion prints `script`.
+    #[cfg(unix)]
+    fn with_pdftotext_printing(script: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = stub_program(dir.path(), script);
+        convert_pdf(&three_page_pdf(), "application/pdf", stub.as_os_str())
+            .unwrap()
+            .markdown
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdftotext_pages_that_agree_with_the_page_tree_are_counted() {
+        let md = with_pdftotext_printing("printf 'alpha text here\\fbeta text here\\f\\f'");
+        assert!(md.contains("alpha text here"), "got: {md}");
+        assert!(md.contains("2 of 3 pages"), "got: {md}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdftotext_with_text_on_every_page_adds_no_page_line() {
+        let md = with_pdftotext_printing("printf 'one text\\ftwo text\\fthree text\\f'");
+        assert!(md.contains("two text"), "got: {md}");
+        assert!(!md.contains("of 3 pages"), "got: {md}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdftotext_pages_that_disagree_with_the_page_tree_say_nothing() {
+        // Two form feeds for a page tree that says three.
+        let md = with_pdftotext_printing("printf 'one text\\ftwo text\\f'");
+        assert!(md.contains("two text"), "got: {md}");
+        assert!(
+            !md.contains("of 3 pages") && !md.contains("of 2 pages"),
+            "got: {md}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdftotext_without_page_separators_says_nothing_about_pages() {
+        let md = with_pdftotext_printing("printf 'one text and another text'");
+        assert!(md.contains("another text"), "got: {md}");
+        assert!(!md.contains(" of 3 pages"), "got: {md}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdftotext_output_that_was_cut_says_nothing_about_pages() {
+        let md = with_pdftotext_printing(
+            "printf 'marker text\\f\\f\\f'\nhead -c 3000000 /dev/zero | tr '\\0' a",
+        );
+        assert!(md.contains("marker text"), "got: {md}");
+        assert!(!md.contains(" of 3 pages"), "got: {md}");
+    }
+
+    #[test]
+    fn the_three_page_fixture_has_a_page_tree_of_three() {
+        assert_eq!(count_pages(&three_page_pdf()), 3);
+    }
+
+    #[test]
+    fn form_feed_pages_counts_separators_before_dropping_blank_pages() {
+        assert_eq!(form_feed_pages("a\u{c}b\u{c}\u{c}"), Some((3, 2)));
+        assert_eq!(form_feed_pages("a\u{c}   \n\u{c}c\u{c}"), Some((3, 2)));
+        assert_eq!(form_feed_pages("a\u{c}b\u{c}c\u{c}"), Some((3, 3)));
+    }
+
+    #[test]
+    fn form_feed_pages_refuses_output_it_cannot_count_exactly() {
+        assert_eq!(form_feed_pages("no separators"), None);
+        assert_eq!(form_feed_pages(""), None);
+        // Text after the last separator: not the one-per-page format.
+        assert_eq!(form_feed_pages("a\u{c}b"), None);
+    }
+
+    #[test]
+    fn text_pages_line_appears_only_when_some_pages_had_text() {
+        assert!(text_pages_line(2, 3).is_some_and(|l| l.contains("2 of 3 pages")));
+        assert_eq!(text_pages_line(3, 3), None);
+        assert_eq!(text_pages_line(0, 3), None);
+        assert_eq!(text_pages_line(0, 0), None);
+    }
+
+    #[test]
+    fn whitespace_only_pages_do_not_count_as_text() {
+        assert!(page_has_text("word"));
+        assert!(!page_has_text(" \n\t "));
+        assert!(!page_has_text(""));
+    }
+
+    /// A real three-page PDF (page 2 has no content) with a large unused
+    /// stream, so the built-in reader judges its text implausibly small and
+    /// the `pdftotext` fallback runs.
+    fn real_three_page_pdf() -> Vec<u8> {
+        let page = |contents: &str| {
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] {contents}\
+                 /Resources << /Font << /F1 9 0 R >> >> >>"
+            )
+        };
+        let text = |body: &str| {
+            let stream = format!("BT /F1 12 Tf 20 100 Td ({body}) Tj ET");
+            format!(
+                "<< /Length {} >>\nstream\n{stream}\nendstream",
+                stream.len()
+            )
+        };
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        for (id, body) in [
+            (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
+            (
+                2,
+                "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_string(),
+            ),
+            (3, page("/Contents 6 0 R ")),
+            (4, page("")),
+            (5, page("/Contents 7 0 R ")),
+            (6, text("first page words")),
+            (7, text("third page words")),
+            (
+                9,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            ),
+        ] {
+            pdf.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        }
+        pdf.extend_from_slice(b"8 0 obj\n<< /Length 1200000 >>\nstream\n");
+        pdf.extend(std::iter::repeat_n(b'%', 1_200_000));
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(b"trailer\n<< /Root 1 0 R /Size 10 >>\nstartxref\n0\n%%EOF\n");
+        pdf
+    }
+
+    #[test]
+    fn real_pdftotext_counts_the_pages_of_a_real_file() {
+        // Needs poppler's `pdftotext`; hosts without it have nothing to check.
+        let program = std::ffi::OsStr::new("pdftotext");
+        if std::process::Command::new(program)
+            .arg("-v")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let pdf = real_three_page_pdf();
+        assert_eq!(count_pages(&pdf), 3, "the fixture's own page tree");
+
+        let md = convert_pdf(&pdf, "application/pdf", program)
+            .unwrap()
+            .markdown;
+
+        assert!(md.contains("first page words"), "got: {md}");
+        assert!(md.contains("2 of 3 pages"), "got: {md}");
     }
 
     // ─── ContentHandler trait ─────────────────────────────────────────────
