@@ -486,7 +486,11 @@ impl Head {
     /// what it forwards.
     fn framing_values(&self, name: &str) -> Result<Vec<&str>, ()> {
         let mut out = Vec::new();
-        for (_, value) in self.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        for (_, value) in self
+            .headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
             if !value
                 .iter()
                 .all(|&b| b == b' ' || b == b'\t' || (0x21..=0x7e).contains(&b))
@@ -548,7 +552,11 @@ fn framing(head: &Head, request: bool) -> Option<Framing> {
     let codings = head.framing_values("transfer-encoding").ok()?;
     // A Connection field the proxy cannot read is refused like the others.
     head.framing_values("connection").ok()?;
-    let version = if request { &head.first[2] } else { &head.first[0] };
+    let version = if request {
+        &head.first[2]
+    } else {
+        &head.first[0]
+    };
     if version == "HTTP/1.0" && !codings.is_empty() {
         // RFC 9112 §6.1: Transfer-Encoding in an HTTP/1.0 message is faulty
         // framing.
@@ -990,7 +998,9 @@ async fn relay_response(
             .iter()
             .map(|(name, value)| name.len() + 2 + value.len() + 2)
             .sum();
-        if !shared.spend(own) || !pass_on(server, client, &head.to_wire(first.trim_end()), shared).await {
+        if !shared.spend(own)
+            || !pass_on(server, client, &head.to_wire(first.trim_end()), shared).await
+        {
             return None;
         }
         if (100..200).contains(&status) {
@@ -1595,7 +1605,10 @@ mod tests {
             request.extend_from_slice(b"\r\n\r\nhello");
             let _ = send_raw(&proxy, &request).await;
             assert_no_dial(&calls);
-            assert!(seen.lock().unwrap().is_empty(), "request {name:?} forwarded");
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "request {name:?} forwarded"
+            );
         }
     }
 
@@ -1616,7 +1629,10 @@ mod tests {
             head.to_ascii_lowercase().contains("\r\nconnection: close"),
             "{text:?}"
         );
-        assert!(text.ends_with("\r\n\r\n5\r\nwhole\r\n0\r\n\r\n"), "{text:?}");
+        assert!(
+            text.ends_with("\r\n\r\n5\r\nwhole\r\n0\r\n\r\n"),
+            "{text:?}"
+        );
     }
 
     #[test]
@@ -1648,11 +1664,13 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_content_length_compared_as_numbers() {
-        let same: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 005\r\ncontent-length: 5\r\n\r\nhello";
+        let same: &[u8] =
+            b"HTTP/1.1 200 OK\r\ncontent-length: 005\r\ncontent-length: 5\r\n\r\nhello";
         let answer = get_through(scripted_origin(same, Ending::Close).await).await;
         let text = String::from_utf8_lossy(&answer);
         assert!(text.ends_with("hello"), "005 vs 5: {text:?}");
-        let differ: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\nhello!";
+        let differ: &[u8] =
+            b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\nhello!";
         let answer = get_through(scripted_origin(differ, Ending::Close).await).await;
         let text = String::from_utf8_lossy(&answer);
         assert!(!text.contains("hello"), "5 vs 6: {text:?}");
@@ -1715,7 +1733,10 @@ mod tests {
         let (proxy, answer) = get_with_budget(server, RENDER_BYTE_BUDGET).await;
         let text = String::from_utf8_lossy(&answer);
         assert!(!text.ends_with("0\r\n\r\n"), "uncapped trailers: {text:?}");
-        assert!(!proxy.budget_exhausted(), "the cap, not the budget, must act");
+        assert!(
+            !proxy.budget_exhausted(),
+            "the cap, not the budget, must act"
+        );
     }
 
     #[tokio::test]
@@ -1726,15 +1747,21 @@ mod tests {
         let rows = [
             (
                 "stripped keep-alive field",
-                format!("HTTP/1.1 200 OK\r\nkeep-alive: {filler}\r\ncontent-length: 5\r\n\r\nhello"),
+                format!(
+                    "HTTP/1.1 200 OK\r\nkeep-alive: {filler}\r\ncontent-length: 5\r\n\r\nhello"
+                ),
             ),
             (
                 "chunk extension",
-                format!("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5;{filler}\r\nhello\r\n0\r\n\r\n"),
+                format!(
+                    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5;{filler}\r\nhello\r\n0\r\n\r\n"
+                ),
             ),
             (
                 "trailers",
-                format!("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nx-t: {filler}\r\n\r\n"),
+                format!(
+                    "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nx-t: {filler}\r\n\r\n"
+                ),
             ),
         ];
         for (row, reply) in rows {
@@ -1762,7 +1789,11 @@ mod tests {
             let server = scripted_origin(REPLY.as_bytes(), Ending::Close).await;
             let (proxy, answer) = get_with_budget(server, budget).await;
             let text = String::from_utf8_lossy(&answer);
-            assert_eq!(text.ends_with("hello\r\n0\r\n\r\n"), whole, "{budget}: {text:?}");
+            assert_eq!(
+                text.ends_with("hello\r\n0\r\n\r\n"),
+                whole,
+                "{budget}: {text:?}"
+            );
             assert_eq!(proxy.budget_exhausted(), !whole, "{budget}");
         }
     }

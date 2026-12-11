@@ -351,10 +351,7 @@ enum Admission {
 /// unadmitted commit fails the render, whatever commits after it, so a
 /// loader id that comes back after another document cannot hide it. The
 /// reason for the first offending commit; `None` when all were admitted.
-fn unadmitted_commit(
-    commits: &[(String, String)],
-    documents: &[DocumentRecord],
-) -> Option<String> {
+fn unadmitted_commit(commits: &[(String, String)], documents: &[DocumentRecord]) -> Option<String> {
     let bare = |url: &str| url.split('#').next().unwrap_or_default().to_string();
     commits.iter().find_map(|(loader, url)| {
         let admitted = !loader.is_empty()
@@ -605,7 +602,10 @@ impl CdpClient {
         let record = params["networkId"].as_str().map(|network| {
             self.documents.push(DocumentRecord {
                 loader: network.to_string(),
-                url: params["request"]["url"].as_str().unwrap_or_default().to_string(),
+                url: params["request"]["url"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
                 state: if admissible {
                     Admission::Pending
                 } else {
@@ -2118,8 +2118,7 @@ pub(crate) mod tests {
             format!("ws://{addr}"),
             TEST_RENDER_TIMEOUT,
         );
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(3), render(options)).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(3), render(options)).await;
         let error = match outcome {
             Ok(Err(e)) => format!("{e:#}"),
             _ => String::new(),
@@ -2184,7 +2183,10 @@ pub(crate) mod tests {
         let r = proxied_render("http://1.1.1.1/page", script).await;
         let error = r.outcome.err().unwrap_or_default();
         // loader-2 never passed the hook, so the SET rule refuses it.
-        assert!(error.contains("did not pass the document hook"), "{error:?}");
+        assert!(
+            error.contains("did not pass the document hook"),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
@@ -2204,7 +2206,10 @@ pub(crate) mod tests {
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
         let error = r.outcome.err().unwrap_or_default();
-        assert!(error.contains("did not pass the document hook"), "{error:?}");
+        assert!(
+            error.contains("did not pass the document hook"),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
@@ -2426,7 +2431,10 @@ pub(crate) mod tests {
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
         let error = r.outcome.err().unwrap_or_default();
-        assert!(error.contains("did not pass the document hook"), "{error:?}");
+        assert!(
+            error.contains("did not pass the document hook"),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
@@ -2435,13 +2443,20 @@ pub(crate) mod tests {
         let mut options = test_options("http://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
         let caller = json!({ "name": "auth", "value": "c1", "url": "http://1.1.1.1/page" });
         options.cookies = vec![caller.clone()];
-        let outcome = render(options).await.map(|_| ()).map_err(|e| format!("{e:#}"));
+        let outcome = render(options)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"));
         let _ = tokio::time::timeout(PEER_WIND_DOWN, peer_task).await;
         let sent = log.lock().unwrap().clone();
         assert_eq!(outcome, Ok(()));
         let writes: Vec<&Value> = sent
             .iter()
-            .filter(|c| c["method"].as_str().is_some_and(|m| m.ends_with(".setCookies")))
+            .filter(|c| {
+                c["method"]
+                    .as_str()
+                    .is_some_and(|m| m.ends_with(".setCookies"))
+            })
             .collect();
         // Every cookie write names the render context; none is on a page
         // session or the default context.
@@ -2452,7 +2467,11 @@ pub(crate) mod tests {
         }
         let set = writes
             .iter()
-            .find(|w| w["params"]["cookies"].as_array().is_some_and(|c| c.contains(&caller)))
+            .find(|w| {
+                w["params"]["cookies"]
+                    .as_array()
+                    .is_some_and(|c| c.contains(&caller))
+            })
             .expect("the caller's cookie was not set");
         let navigate = navigate_to(&sent, "http://1.1.1.1/page").unwrap();
         let at = sent.iter().position(|c| std::ptr::eq(c, *set)).unwrap();
