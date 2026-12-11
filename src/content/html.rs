@@ -1156,8 +1156,14 @@ fn clean_markdown_noise(md: &str) -> String {
 /// in markdown for a reader. JSON-LD stays in the HTML for structured
 /// extraction, which reads it before conversion.
 pub(crate) fn html2md_parse(html: &str) -> String {
-    let mut custom: std::collections::HashMap<String, Box<dyn html2md::TagHandlerFactory>> =
-        std::collections::HashMap::new();
+    html2md::parse_html_custom(html, &handlers())
+}
+
+type Handlers = std::collections::HashMap<String, Box<dyn html2md::TagHandlerFactory>>;
+
+/// The tag handlers every conversion uses, including the cells of data tables.
+fn handlers() -> Handlers {
+    let mut custom: Handlers = std::collections::HashMap::new();
     custom.insert("img".into(), Box::new(|| MarkdownImage));
     for tag in ["script", "style"] {
         custom.insert(tag.into(), Box::new(|| Dropped));
@@ -1167,7 +1173,7 @@ pub(crate) fn html2md_parse(html: &str) -> String {
     for tag in ["td", "th"] {
         custom.insert(tag.into(), Box::new(|| CellEnd));
     }
-    html2md::parse_html_custom(html, &custom)
+    custom
 }
 
 /// Widest colspan honoured; a hostile `colspan="999999"` must not size the output.
@@ -1216,9 +1222,9 @@ fn collect_rows(node: &html2md::Handle, rows: &mut Vec<html2md::Handle>) {
 
 /// One cell as a single markdown line: whitespace and `<br>` collapse to a
 /// space, `|` is escaped.
-fn cell_text(cell: &html2md::Handle) -> String {
+fn cell_text(cell: &html2md::Handle, custom: &Handlers) -> String {
     let mut printer = html2md::StructuredPrinter::default();
-    html2md::walk(cell, &mut printer, &std::collections::HashMap::new());
+    html2md::walk(cell, &mut printer, custom);
     printer
         .data
         .split_whitespace()
@@ -1231,6 +1237,7 @@ fn data_table(table: &html2md::Handle) -> String {
     let mut trs = Vec::new();
     collect_rows(table, &mut trs);
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let custom = handlers();
     for tr in &trs {
         let mut row = Vec::new();
         for cell in element_children(tr, &["td", "th"]) {
@@ -1238,7 +1245,7 @@ fn data_table(table: &html2md::Handle) -> String {
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(1)
                 .clamp(1, MAX_COLSPAN);
-            row.push(cell_text(&cell));
+            row.push(cell_text(&cell, &custom));
             row.extend(std::iter::repeat_n(String::new(), span - 1));
         }
         if !row.is_empty() {
@@ -1737,6 +1744,16 @@ mod table_tests {
             rows[2..].iter().all(|r| r.matches('|').count() <= 4),
             "{md}"
         );
+    }
+
+    #[test]
+    fn img_and_script_in_a_data_cell_use_the_shared_handlers() {
+        let md = html2md_parse(
+            "<table><tr><th>h</th></tr>\
+             <tr><td><img src='/a.png' width='10' alt='pic'>x<script>var leak=1;</script></td></tr></table>",
+        );
+        assert!(md.contains("![pic](/a.png)"), "{md}");
+        assert!(!md.contains("<img") && !md.contains("leak"), "{md}");
     }
 
     #[test]
