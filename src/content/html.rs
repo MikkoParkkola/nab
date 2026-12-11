@@ -24,7 +24,6 @@ use super::budget;
 use super::quality;
 use super::readability;
 use super::spa_extract;
-use super::structured;
 use super::{ContentHandler, ConversionResult};
 
 static HIDDEN_SECTION_SELECTOR: LazyLock<Selector> = LazyLock::new(|| {
@@ -274,6 +273,8 @@ where
     let cleaned_html = strip_embedded_data_sections(&cleaned_html);
     let cleaned_html = strip_noise_sections(&cleaned_html);
     let cleaned_html = strip_comment_sections(&cleaned_html);
+    // RED: the HTML chrome pass is written but not wired in yet.
+    let cleaned_html = cleaned_html;
 
     // Try readability extraction with real URL (or fallback placeholder)
     let effective_url = url.unwrap_or("https://example.com");
@@ -323,7 +324,7 @@ where
     };
 
     // Post-process: strip markdown noise from html2md output
-    let (markdown, dropped) = clean_page_markdown(&markdown, html, pick);
+    let markdown = clean_markdown_noise(&markdown);
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -331,6 +332,13 @@ where
         small_pick_len,
         pick,
     );
+    // Link rows before the first heading go only from the result that is kept,
+    // after the SPA decision, so removing them never changes which result wins.
+    let (markdown, dropped) = if replaced_by_spa {
+        (markdown, 0)
+    } else {
+        strip_leading_chrome(&markdown)
+    };
 
     // Auto-recover when output is suspiciously thin relative to the HTML input.
     // A ratio below 2% usually means JS-rendered content was not captured.
@@ -824,6 +832,7 @@ fn serialize_children_excluding(
     document: &scraper::Html,
     parent_id: ego_tree::NodeId,
     exclude: &std::collections::HashSet<ego_tree::NodeId>,
+    after: &std::collections::HashMap<ego_tree::NodeId, String>,
 ) -> String {
     let Some(node) = document.tree.get(parent_id) else {
         return String::new();
@@ -848,12 +857,21 @@ fn serialize_children_excluding(
                 }
                 out.push('>');
                 // Recurse into children (may also contain excluded nodes)
-                out.push_str(&serialize_children_excluding(document, child.id(), exclude));
+                out.push_str(&serialize_children_excluding(
+                    document,
+                    child.id(),
+                    exclude,
+                    after,
+                ));
                 // Close tag (skip void elements)
                 if !is_void_element(el.name()) {
                     out.push_str("</");
                     out.push_str(el.name());
                     out.push('>');
+                }
+                // Markup the caller wants right after this element.
+                if let Some(extra) = after.get(&child.id()) {
+                    out.push_str(extra);
                 }
             }
             scraper::Node::Text(text) => {
@@ -872,7 +890,23 @@ fn rebuild_document_excluding(
     original_html: &str,
     exclude: &std::collections::HashSet<ego_tree::NodeId>,
 ) -> String {
-    if exclude.is_empty() {
+    rebuild_document_with(
+        document,
+        original_html,
+        exclude,
+        &std::collections::HashMap::new(),
+    )
+}
+
+/// [`rebuild_document_excluding`], also inserting the `after` markup right
+/// after the element with that id.
+fn rebuild_document_with(
+    document: &scraper::Html,
+    original_html: &str,
+    exclude: &std::collections::HashSet<ego_tree::NodeId>,
+    after: &std::collections::HashMap<ego_tree::NodeId, String>,
+) -> String {
+    if exclude.is_empty() && after.is_empty() {
         return original_html.to_string();
     }
 
@@ -888,9 +922,9 @@ fn rebuild_document_excluding(
     };
 
     let head_html = head
-        .map(|head| serialize_children_excluding(document, head.id(), exclude))
+        .map(|head| serialize_children_excluding(document, head.id(), exclude, after))
         .unwrap_or_default();
-    let body_html = serialize_children_excluding(document, body.id(), exclude);
+    let body_html = serialize_children_excluding(document, body.id(), exclude, after);
 
     if head_html.is_empty() {
         format!("<html><body>{body_html}</body></html>")
@@ -1102,35 +1136,6 @@ fn element_hash(element: scraper::ElementRef<'_>) -> u64 {
     hasher.finish()
 }
 
-/// html2md breaks an icon-only link over two lines: `[` then `](url)`, with
-/// at most one blank line between. Join them so the empty-link rule can drop
-/// the link; fenced code is left alone.
-fn join_split_links(md: &str) -> String {
-    let lines: Vec<&str> = md.lines().collect();
-    let mut out = String::with_capacity(md.len());
-    let mut in_fence = false;
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        if line.trim_start().starts_with("```") {
-            in_fence = !in_fence;
-        }
-        out.push_str(line);
-        // The closing half is the next line, or the one after a single blank line.
-        let gap = usize::from(lines.get(i + 1).is_some_and(|l| l.trim().is_empty()));
-        let joins = !in_fence
-            && line.ends_with('[')
-            && lines.get(i + 1 + gap).is_some_and(|l| l.starts_with("]("));
-        if joins {
-            i += gap;
-        } else {
-            out.push('\n');
-        }
-        i += 1;
-    }
-    out
-}
-
 /// Strip common markdown noise produced by html2md.
 ///
 /// Removes artefacts that are technically valid markdown but carry no useful
@@ -1143,8 +1148,7 @@ fn join_split_links(md: &str) -> String {
 /// Applied as a final post-processing pass on the markdown string.
 #[must_use]
 fn clean_markdown_noise(md: &str) -> String {
-    join_split_links(md)
-        .lines()
+    md.lines()
         .map(|line| {
             let mut cleaned = line.to_string();
 
@@ -1209,73 +1213,6 @@ where
     Some(jina_md)
 }
 
-/// Markdown noise, leading page chrome and the byline chrome, in that order;
-/// returns the markdown and how many chrome lines were dropped (MIK-11319).
-/// `pick` says whether the whole page was chosen over an extracted article.
-fn clean_page_markdown(md: &str, html: &str, pick: HtmlPick) -> (String, usize) {
-    let (md, leading) = strip_leading_chrome(&clean_markdown_noise(md));
-    let (md, nav) = if pick == HtmlPick::Direct {
-        strip_leading_nav(&md)
-    } else {
-        (md, 0)
-    };
-    let (md, byline) = byline_header(&md, html);
-    (md, leading + nav + byline)
-}
-
-/// Labels of a site navigation bar (Threads' left rail).
-const NAV_LABELS: [&str; 9] = [
-    "home",
-    "search",
-    "create",
-    "notifications",
-    "profile",
-    "pin",
-    "more",
-    "log in",
-    "back",
-];
-
-/// Drop the navigation bar before a whole page's first heading (MIK-11319).
-/// Returns the markdown and how many lines were dropped. When in doubt the
-/// lines stay.
-///
-/// The run is one title line (80 chars or less, no sentence end), which
-/// stays, followed by
-/// lines that are ALL either a link fragment (`](url)`) or a label from
-/// [`NAV_LABELS`], with at least 2 fragments and 4 labels. Any other line
-/// keeps the whole run.
-fn strip_leading_nav(md: &str) -> (String, usize) {
-    const MAX_LEAD_LINES: usize = 60;
-    const MAX_TITLE_CHARS: usize = 80;
-
-    let lines: Vec<&str> = md.lines().collect();
-    let Some((first, _, _)) = first_heading(&lines, MAX_LEAD_LINES) else {
-        return (md.to_string(), 0);
-    };
-    let lead: Vec<&str> = lines[..first]
-        .iter()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    let fragment = |t: &&str| t.starts_with("](") && !t.contains(char::is_whitespace);
-    let label = |t: &&str| NAV_LABELS.contains(&t.to_lowercase().as_str());
-    let Some((title, nav)) = lead.split_first() else {
-        return (md.to_string(), 0);
-    };
-    let title_ok = title.chars().count() <= MAX_TITLE_CHARS && !title.ends_with(['.', '!', '?']);
-    let all_nav = nav.iter().all(|t| fragment(t) || label(t));
-    if !title_ok
-        || !all_nav
-        || nav.iter().filter(|t| fragment(t)).count() < 2
-        || nav.iter().filter(|t| label(t)).count() < 4
-    {
-        return (md.to_string(), 0);
-    }
-    // The title line names the page's subject, so it stays; only the bar goes.
-    (format!("{title}\n{}", lines[first..].join("\n")), nav.len())
-}
-
 /// A markdown link that is the whole line: `[text](url)`. Images never count,
 /// and a URL with parentheses or spaces is not trusted to be one link.
 fn is_link_token(t: &str) -> bool {
@@ -1331,136 +1268,83 @@ fn strip_leading_chrome(md: &str) -> (String, usize) {
     (lines[first..].join("\n"), lead.len())
 }
 
-/// Whether a trimmed line is exactly one byline chrome item: `N min read`,
-/// a clap count and its `\--` placeholder, `Listen`, `Share`, `Follow`,
-/// `Sign in`, `Sign up`, `·`, the date as Medium prints it (`date_label`), the
-/// author's name, or one link whose text is the author's name.
-fn is_byline_line(t: &str, author: &str, date_label: &str) -> bool {
-    let lower = t.to_lowercase();
-    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let link_text = t
-        .strip_prefix('[')
-        .and_then(|b| b.split_once("]("))
-        .filter(|_| is_link_token(t))
-        .map(|(text, _)| text);
-    [
-        "listen", "share", "follow", "sign in", "sign up", "·", "\\--",
-    ]
-    .contains(&lower.as_str())
-        || all_digits(t)
-        || (!date_label.is_empty() && t == date_label)
-        || lower.strip_suffix(" min read").is_some_and(all_digits)
-        || t.eq_ignore_ascii_case(author)
-        || link_text.is_some_and(|text| text.eq_ignore_ascii_case(author))
+/// Medium's byline controls, by the `data-testid` markers its page template
+/// carries (checked 2026-12-11 on a karpathy.medium.com article). No host check
+/// is needed: these names match nothing on other sites.
+const BYLINE_CONTROLS: [&str; 6] = [
+    "storyReadTime",
+    "headerClapButton",
+    "headerSocialShareButton",
+    "headerBookmarkButton",
+    "audioPlayButton",
+    "authorPhoto",
+];
+
+/// The first element carrying `data-testid="id"`.
+fn by_testid<'a>(document: &'a scraper::Html, id: &str) -> Option<scraper::ElementRef<'a>> {
+    let selector = scraper::Selector::parse(&format!("[data-testid=\"{id}\"]")).ok()?;
+    document.select(&selector).next()
 }
 
-/// The three-line avatar link Medium puts before the byline: `[`, one image
-/// whose alt text is the author's name, then `](url)` with a plain URL.
-fn is_avatar_wrapper(lines: &[&str], author: &str) -> bool {
-    let [open, image, close, ..] = lines else {
-        return false;
-    };
-    let alt = image
-        .trim()
-        .strip_prefix("![")
-        .and_then(|i| i.split_once("]("))
-        .filter(|(_, url)| url.ends_with(')') && !url.contains(char::is_whitespace))
-        .map(|(alt, _)| alt);
-    open.trim() == "["
-        && alt.is_some_and(|a| a.eq_ignore_ascii_case(author))
-        && close.trim().starts_with("](")
-        && !close.trim().contains(char::is_whitespace)
+/// All text of an element on one line.
+fn one_line_text(el: scraper::ElementRef<'_>) -> String {
+    let text: String = el.text().collect::<Vec<_>>().join(" ");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The byline chrome right after a heading: `(lines to remove, byline lines
-/// matched)`. Blank lines may sit between items; the first line that is not
-/// a whole-line match ends the run.
-fn byline_run(lines: &[&str], author: &str, date_label: &str) -> (usize, usize) {
-    let (mut consumed, mut matched) = (0, 0);
-    let mut i = 0;
-    while i < lines.len() {
-        let t = lines[i].trim();
-        if t.is_empty() {
-            i += 1;
-        } else if is_avatar_wrapper(&lines[i..], author) {
-            (i, matched) = (i + 3, matched + 3);
-            consumed = i;
-        } else if is_byline_line(t, author, date_label) {
-            (i, matched) = (i + 1, matched + 1);
-            consumed = i;
-        } else {
-            break;
+/// Remove the page chrome that the HTML structure identifies (MIK-11319):
+/// links whose only content is an icon, a lone decorative separator, and
+/// Medium's byline controls. The author name and date are content, so they are
+/// not dropped: when the story title, author and date markers are all present,
+/// they are replaced in the same pass by one `author · date` paragraph after the
+/// title. A page without those markers keeps its author and date untouched.
+fn strip_page_chrome(html: &str) -> String {
+    static CANDIDATES: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse("a, [aria-hidden=true]").expect("static chrome candidate selector")
+    });
+    static SVG: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("svg").expect("static svg selector"));
+    static IMG: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("img").expect("static img selector"));
+
+    let document = scraper::Html::parse_document(html);
+    let mut remove = std::collections::HashSet::new();
+    let mut after = std::collections::HashMap::new();
+    for el in document.select(&CANDIDATES) {
+        let text = one_line_text(el);
+        let icon_only_link = el.value().name() == "a"
+            && text.is_empty()
+            && el.select(&SVG).next().is_some()
+            && el.select(&IMG).next().is_none();
+        let separator = el.value().attr("aria-hidden") == Some("true")
+            && text.chars().count() == 1
+            && text.chars().all(|c| !c.is_alphanumeric());
+        if icon_only_link || separator {
+            remove.insert(el.id());
         }
     }
-    (consumed, matched)
-}
-
-/// An ISO date (`2017-11-11`) as Medium prints it: `Nov 11, 2017`.
-fn medium_date_label(iso: &str) -> Option<String> {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let (year, rest) = iso.split_once('-')?;
-    let (month, day) = rest.split_once('-')?;
-    let month = MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?)?;
-    Some(format!("{month} {}, {year}", day.parse::<u32>().ok()?))
-}
-
-/// Replace the byline chrome right after the first heading with one
-/// `author · date` line taken from the page's metadata (MIK-11319).
-///
-/// Applies only when the heading equals the page's metadata title, an author
-/// and a date are present, and at least two lines after the heading match
-/// the closed byline list exactly (see [`is_byline_line`]). Only those lines
-/// are removed. Returns the markdown and the number of lines dropped.
-fn byline_header(md: &str, html: &str) -> (String, usize) {
-    const MAX_LEAD_LINES: usize = 60;
-    const MIN_BYLINE_LINES: usize = 2;
-    static SCHEMA: LazyLock<structured::ExtractionSchema> = LazyLock::new(|| {
-        structured::ExtractionSchema::from_json(
-            r#"{"title": "string", "author": "string", "published": "string"}"#,
-        )
-        .expect("static byline schema")
-    });
-
-    let lines: Vec<&str> = md.lines().collect();
-    let Some((_, after, text)) = first_heading(&lines, MAX_LEAD_LINES) else {
-        return (md.to_string(), 0);
-    };
-    // Cheap gate: no read-time line right after the heading, no metadata parse.
-    let read_time = |l: &&str| l.trim().to_lowercase().ends_with(" min read");
-    if !lines[after..].iter().take(12).any(read_time) {
-        return (md.to_string(), 0);
+    if let (Some(title), Some(author), Some(date)) = (
+        by_testid(&document, "storyTitle"),
+        by_testid(&document, "authorName"),
+        by_testid(&document, "storyPublishDate"),
+    ) {
+        let (name, day) = (one_line_text(author), one_line_text(date));
+        if !name.is_empty() && !day.is_empty() {
+            remove.extend([author.id(), date.id()]);
+            remove.extend(
+                BYLINE_CONTROLS
+                    .iter()
+                    .filter_map(|id| by_testid(&document, id))
+                    .map(|el| el.id()),
+            );
+            let byline = format!("{name} · {day}")
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            after.insert(title.id(), format!("<p>{byline}</p>"));
+        }
     }
-    let meta = structured::extract_structured(html, &SCHEMA).fields;
-    let field = |name: &str| meta.get(name).and_then(|v| v.as_str()).map(str::trim);
-    let (Some(title), Some(author), Some(date)) =
-        (field("title"), field("author"), field("published"))
-    else {
-        return (md.to_string(), 0);
-    };
-    if title != text || author.is_empty() || date.is_empty() {
-        return (md.to_string(), 0);
-    }
-    // An ISO timestamp is cut to its date; any other shape is kept whole.
-    let iso_date = date.get(..10).filter(|d| {
-        let b = d.as_bytes();
-        b[..4].iter().all(u8::is_ascii_digit)
-            && b[4] == b'-'
-            && b[5..7].iter().all(u8::is_ascii_digit)
-            && b[7] == b'-'
-            && b[8..].iter().all(u8::is_ascii_digit)
-    });
-    let label = iso_date.and_then(medium_date_label).unwrap_or_default();
-    let (consumed, matched) = byline_run(&lines[after..], author, &label);
-    if matched < MIN_BYLINE_LINES {
-        return (md.to_string(), 0);
-    }
-    let date = iso_date.unwrap_or(date);
-    let mut out: Vec<String> = lines[..after].iter().map(|l| (*l).to_string()).collect();
-    out.push(format!("{author} · {date}"));
-    out.extend(lines[after + consumed..].iter().map(|l| (*l).to_string()));
-    (out.join("\n"), matched)
+    rebuild_document_with(&document, html, &remove, &after)
 }
 
 /// `html2md::parse_html` with the two overrides every caller needs (MIK-9752).
@@ -2082,105 +1966,14 @@ mod table_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        HtmlConversionOptions, HtmlPick, HtmlSelection, byline_header, clean_markdown_noise,
-        clean_page_markdown, detect_empty_spa_shell, html_to_markdown, html_to_markdown_with_url,
-        html_to_markdown_with_url_and_fetcher, html_to_markdown_with_url_and_sources,
-        is_thin_content, looks_like_client_spa_shell, merge_spa_candidate, pick_html_result,
-        pick_html_result_for_page, strip_embedded_data_sections, strip_hidden_sections,
-        strip_leading_chrome, strip_noise_sections,
+        HtmlConversionOptions, HtmlPick, HtmlSelection, clean_markdown_noise,
+        detect_empty_spa_shell, html_to_markdown, html_to_markdown_with_url,
+        html_to_markdown_with_url_and_fetcher, html_to_markdown_with_url_and_options,
+        html_to_markdown_with_url_and_sources, is_thin_content, looks_like_client_spa_shell,
+        merge_spa_candidate, pick_html_result, pick_html_result_for_page,
+        strip_embedded_data_sections, strip_hidden_sections, strip_leading_chrome,
+        strip_noise_sections,
     };
-
-    // Trimmed to the pattern of a Medium article head (MIK-11319): tag rows,
-    // then the title; written by hand, not copied from the page.
-    #[test]
-    fn byline_chrome_after_the_title_becomes_one_author_date_line() {
-        let html = r#"<html><head>
-            <meta property="og:title" content="Software 2.0"/>
-            <meta name="author" content="Andrej Karpathy"/>
-            <script type="application/ld+json">{"@type":"SocialMediaPosting","datePublished":"2017-11-11T22:18:53Z"}</script>
-            </head><body></body></html>"#;
-        let md = "Software 2.0\n==========\n[Andrej Karpathy](/?source=byline)\n9 min read\n·\n195\nListen\nShare\n\
-                  First paragraph of the article, long enough to count as prose and stay.";
-        let (out, dropped) = byline_header(md, html);
-        assert_eq!(dropped, 6, "{out}");
-        assert!(
-            out.starts_with("Software 2.0\n==========\nAndrej Karpathy · 2017-11-11\n"),
-            "{out}"
-        );
-        assert!(
-            out.ends_with(
-                "First paragraph of the article, long enough to count as prose and stay."
-            )
-        );
-    }
-
-    #[test]
-    fn byline_chrome_stays_without_matching_metadata() {
-        let md = "Software 2.0\n==========\n9 min read\n·\nListen\nShare\nProse paragraph that is clearly long enough to be body text.";
-        let no_meta = "<html><head></head><body></body></html>";
-        assert_eq!(byline_header(md, no_meta), (md.to_string(), 0));
-        let other_title = r#"<html><head><meta property="og:title" content="Other"/>
-            <meta name="author" content="A"/>
-            <script type="application/ld+json">{"datePublished":"2017-11-11"}</script></head></html>"#;
-        assert_eq!(byline_header(md, other_title), (md.to_string(), 0));
-    }
-
-    // Real content after a title with matching metadata must survive the
-    // byline rule: each body below is short, unpunctuated or listed lines.
-    const BYLINE_META: &str = r#"<html><head><meta property="og:title" content="Title"/>
-        <meta name="author" content="Ann"/>
-        <script type="application/ld+json">{"datePublished":"2020-01-02T03:04:05Z"}</script>
-        </head></html>"#;
-
-    #[test]
-    fn byline_rule_keeps_real_content_after_the_title() {
-        let prose = "A paragraph long enough to be real body text, ending with a full stop.";
-        for body in [
-            "## Background\n### Part one\n## More",
-            "![Hero](https://i.example/h.jpg)\nPhoto credit\nCaption text",
-            "- one\n- two\n- three",
-            "Roses are red\nViolets are blue\nSugar is sweet\nAnd so are you",
-        ] {
-            let md = format!("Title\n==========\n{body}\n{prose}");
-            let (out, dropped) = clean_page_markdown(&md, BYLINE_META, HtmlPick::Readability);
-            assert_eq!(out, md, "dropped {dropped} lines of: {body}");
-        }
-    }
-
-    #[test]
-    fn byline_chrome_after_a_title_is_replaced_end_to_end() {
-        let prose = "A paragraph long enough to be real body text, ending with a full stop.";
-        let md = format!(
-            "[Tag one](https://m.example/tag/1)\n[Tag two](https://m.example/tag/2)\n\
-             [Tag three](https://m.example/tag/3)\nTitle\n==========\n\
-             Ann\n9 min read\nListen\nShare\n{prose}"
-        );
-        let (out, dropped) = clean_page_markdown(&md, BYLINE_META, HtmlPick::Readability);
-        assert_eq!(out, format!("Title\n==========\nAnn · 2020-01-02\n{prose}"));
-        assert_eq!(dropped, 3 + 4);
-    }
-
-    // Only exact whitelist lines go; anything else after the title stays.
-    #[test]
-    fn byline_rule_keeps_setext_headings_prose_and_link_lists() {
-        let prose = "A paragraph long enough to be real body text, ending with a full stop.";
-        for (body, kept) in [
-            ("9 min read\nListen\nSection\n-------", "Section\n-------"),
-            (
-                "9 min read\nListen\nFollowing the market share",
-                "Following the market share",
-            ),
-            (
-                "[Intro](#intro)\n[Setup](#setup)\n[Usage](#usage)",
-                "[Intro](#intro)\n[Setup](#setup)\n[Usage](#usage)",
-            ),
-        ] {
-            let md = format!("Title\n==========\n{body}\n{prose}");
-            let (out, _) = clean_page_markdown(&md, BYLINE_META, HtmlPick::Readability);
-            assert!(out.contains(kept), "lost {kept:?}: {out}");
-            assert!(out.ends_with(prose), "{out}");
-        }
-    }
 
     #[test]
     fn leading_run_with_an_image_or_label_is_kept() {
@@ -2195,44 +1988,104 @@ mod tests {
         assert_eq!(strip_leading_chrome(&nav), (nav.clone(), 0));
     }
 
-    #[test]
-    fn split_link_repair_skips_fenced_code() {
-        let md = "```\n[\n](https://example.com/x)\n```";
-        assert_eq!(clean_markdown_noise(md), md);
-    }
-
-    #[test]
-    fn byline_end_to_end_through_the_converter() {
-        let html = r#"<html><head><meta property="og:title" content="Title"/>
-            <meta name="author" content="Ann"/>
-            <script type="application/ld+json">{"datePublished":"2020-01-02T03:04:05Z"}</script>
-            </head><body><article><h1>Title</h1>
-            <p>Ann</p><p>9 min read</p><p>Listen</p><p>Share</p>
-            <p>A paragraph long enough to be real body text, ending with a full stop and more words to be safe.</p>
-            </article></body></html>"#;
-        let out = html_to_markdown_with_url(html, None);
-        assert!(out.contains("Ann · 2020-01-02"), "{out}");
-        assert!(!out.contains("min read"), "{out}");
-        assert!(out.contains("real body text"), "{out}");
-    }
-
     // Words that stand for article body in the word-count checks below.
     fn body_words(s: &str) -> usize {
         s.split_whitespace().filter(|w| *w == "bodyword").count()
     }
 
-    #[test]
-    fn split_icon_links_with_a_blank_line_between_halves_are_dropped() {
-        let md = "bodyword bodyword\n[\n\n](https://medium.com/m/signin?a=1&operation=register)\nbodyword bodyword";
-        let out = clean_markdown_noise(md);
-        assert!(!out.contains("signin"), "{out}");
-        assert_eq!(body_words(&out), body_words(md), "body words must survive");
+    // The page converted along both selection paths: the default and readability.
+    fn both_paths(html: &str) -> [String; 2] {
+        [false, true].map(|force_readability| {
+            let options = HtmlConversionOptions {
+                force_readability,
+                ..HtmlConversionOptions::default()
+            };
+            html_to_markdown_with_url_and_options(html, None, options)
+        })
     }
 
-    // The repair touches only the exact shape; ordinary text keeps today's
-    // behaviour (blank lines are dropped as before, nothing else moves).
+    // A Medium article head written by hand from the page's structure
+    // (MIK-11319): tag rows, the title, byline controls marked with
+    // `data-testid`, then 300 body words.
+    fn medium_page(publish_date: &str) -> String {
+        let body = "bodyword ".repeat(300);
+        format!(
+            r#"<html><head><title>Software 2.0</title></head><body><article>
+            <div><a href="/tag/ml">Machine Learning</a> <a href="/tag/ai">AI</a> <a href="/tag/sw">Software</a></div>
+            <h1 data-testid="storyTitle">Software 2.0</h1>
+            <div><a href="/@ann"><img data-testid="authorPhoto" alt="Ann" src="https://i.example/a.jpg"></a>
+            <a data-testid="authorName" href="/@ann">Ann</a>
+            <span data-testid="storyReadTime">9 min read</span>
+            <div aria-hidden="true"><span>·</span></div>{publish_date}</div>
+            <a data-testid="headerClapButton" href="https://m.example/signin?vote=1"><svg><path/></svg></a>
+            <a data-testid="headerSocialShareButton" href="https://m.example/share"><svg><path/></svg> Share</a>
+            <button data-testid="audioPlayButton">Listen</button>
+            <p>{body}</p></article></body></html>"#
+        )
+    }
+
     #[test]
-    fn split_link_repair_leaves_ordinary_blocks_alone() {
+    fn medium_byline_collapses_to_one_author_date_line_and_keeps_the_body() {
+        let page = medium_page(r#"<span data-testid="storyPublishDate">Nov 11, 2017</span>"#);
+        for out in both_paths(&page) {
+            assert_eq!(out.matches("Ann · Nov 11, 2017").count(), 1, "{out}");
+            for chrome in ["min read", "signin", "Listen", "Share", "Machine Learning"] {
+                assert!(!out.contains(chrome), "{chrome} survived: {out}");
+            }
+            assert_eq!(body_words(&out), 300, "body words changed: {out}");
+        }
+    }
+
+    #[test]
+    fn medium_byline_stays_when_a_marker_is_missing() {
+        let page = medium_page("");
+        for out in both_paths(&page) {
+            assert!(!out.contains("Ann · "), "{out}");
+            for kept in ["Ann", "9 min read", "Listen"] {
+                assert!(out.contains(kept), "{kept} was dropped: {out}");
+            }
+            assert_eq!(body_words(&out), 300, "body words changed: {out}");
+        }
+    }
+
+    #[test]
+    fn only_icon_only_links_and_lone_separators_are_removed() {
+        let html = r#"<html><body><article><h1>T</h1>
+            <p>bodyword <a href="https://x.example/signin?a=1"><svg><path/></svg></a> bodyword</p>
+            <p><a href="https://x.example/share"><svg><path/></svg> Share</a>
+            <a href="https://x.example/photo"><img src="https://x.example/p.jpg"></a>
+            <span aria-hidden="true">Part of the story</span>
+            <span aria-hidden="true">·</span> bodyword</p></article></body></html>"#;
+        for out in both_paths(html) {
+            assert!(!out.contains("signin"), "{out}");
+            for kept in ["x.example/share", "x.example/photo", "Part of the story"] {
+                assert!(out.contains(kept), "{kept} was dropped: {out}");
+            }
+            assert_eq!(body_words(&out), 3, "{out}");
+        }
+    }
+
+    // Threads marks its nav with role="link" divs only, so nothing identifies
+    // it as navigation and it stays (MIK-11319 CHROME.2).
+    #[test]
+    fn navigation_without_a_structural_marker_stays() {
+        let body = "bodyword ".repeat(100);
+        let html = format!(
+            r#"<html><body><div role="link">Home</div><div role="link">Search</div>
+            <div role="link">Log in</div><h1>zuck</h1><p>{body}</p></body></html>"#
+        );
+        for out in both_paths(&html) {
+            for kept in ["Home", "Search", "Log in", "zuck"] {
+                assert!(out.contains(kept), "{kept} was dropped: {out}");
+            }
+            assert_eq!(body_words(&out), 100, "{out}");
+        }
+    }
+
+    // The markdown cleanup keeps today's behaviour for ordinary text: blank
+    // lines are dropped as before, nothing else moves.
+    #[test]
+    fn markdown_cleanup_leaves_ordinary_blocks_alone() {
         for (md, want) in [
             (
                 "Paragraph one.\n\nParagraph two.",
@@ -2250,61 +2103,6 @@ mod tests {
         ] {
             assert_eq!(clean_markdown_noise(md), want, "{md:?}");
         }
-    }
-
-    // Trimmed from the real Medium head (MIK-11319 CHROME.1), written by hand.
-    #[test]
-    fn medium_head_collapses_to_one_title_author_date_header() {
-        let prose = format!("{} end.", "bodyword ".repeat(300));
-        let md = format!(
-            "Software 2.0\n==========\n[\n![Andrej Karpathy](https://img.example/a.jpeg)\n](/?source=byline)\n\
-             [Andrej Karpathy](/?source=byline)\n9 min read\n·\nNov 11, 2017\n\
-             [\n\n](https://medium.com/m/signin?actionUrl=vote&operation=register)\n\\--\n195\n\
-             [\n\n](https://medium.com/m/signin?actionUrl=repost&operation=register)\n\
-             Listen\nShare\n{prose}"
-        );
-        let html = r#"<html><head><meta property="og:title" content="Software 2.0"/>
-            <meta name="author" content="Andrej Karpathy"/>
-            <script type="application/ld+json">{"datePublished":"2017-11-11T22:18:53Z"}</script>
-            </head></html>"#;
-        let (out, dropped) = clean_page_markdown(&md, html, HtmlPick::Readability);
-        assert_eq!(
-            out,
-            format!("Software 2.0\n==========\nAndrej Karpathy · 2017-11-11\n{prose}")
-        );
-        assert_eq!(dropped, 11);
-        assert_eq!(body_words(&out), body_words(&md), "body words must survive");
-    }
-
-    // Trimmed from the real Threads head (MIK-11319 CHROME.2), written by hand.
-    const THREADS_HEAD: &str = "Mark Zuckerberg (@zuck) • Threads, say more\n](/)\nHome\n](/)\nSearch\n\
-        ](/search)\nCreate\nNotifications\nProfile\nPin\nMore\nMore\nLog in\n\
-        ](/login?show_choice_screen=false)\nBack\nzuck\n==========\n](/@zuck)\nMark Zuckerberg\n";
-
-    #[test]
-    fn threads_nav_before_the_first_heading_is_dropped_on_a_whole_page() {
-        let md = format!("{THREADS_HEAD}{}", "bodyword ".repeat(200));
-        let (out, dropped) = clean_page_markdown(&md, "<html></html>", HtmlPick::Direct);
-        assert!(
-            out.starts_with("Mark Zuckerberg (@zuck) • Threads, say more\nzuck\n==========\n"),
-            "{out}"
-        );
-        assert_eq!(dropped, 14);
-        assert_eq!(body_words(&out), body_words(&md), "body words must survive");
-    }
-
-    #[test]
-    fn threads_nav_stays_on_an_extracted_article_or_with_prose_in_the_run() {
-        let md = format!("{THREADS_HEAD}{}", "bodyword ".repeat(200));
-        let article = clean_page_markdown(&md, "<html></html>", HtmlPick::Readability);
-        assert_eq!(article, (md.clone(), 0));
-        let prose = md.replacen(
-            "Pin\n",
-            "Pin\nPlease log in to see what your friends post.\n",
-            1,
-        );
-        let whole = clean_page_markdown(&prose, "<html></html>", HtmlPick::Direct);
-        assert_eq!(whole, (prose.clone(), 0));
     }
 
     #[test]
@@ -2362,14 +2160,6 @@ mod tests {
             strip_leading_chrome(no_heading),
             (no_heading.to_string(), 0)
         );
-    }
-
-    #[test]
-    fn icon_only_links_split_over_lines_are_dropped() {
-        let md = "before\n[\n](https://medium.com/m/signin?actionUrl=x&operation=register)\nafter";
-        let out = clean_markdown_noise(md);
-        assert!(!out.contains("signin"), "{out}");
-        assert!(out.contains("before") && out.contains("after"));
     }
 
     #[test]
