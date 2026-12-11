@@ -24,7 +24,8 @@ use super::budget;
 use super::quality;
 use super::readability;
 use super::spa_extract;
-use super::structured;use super::{ContentHandler, ConversionResult};
+use super::structured;
+use super::{ContentHandler, ConversionResult};
 
 static HIDDEN_SECTION_SELECTOR: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse("details, noscript, dialog").expect("static hidden section selector")
@@ -357,7 +358,12 @@ where
         }
 
         // Remote fallback either wasn't enabled, had no URL, or failed.
-        warn_thin_output(small_pick_len.is_some(), thin_check_len, html.len(), dropped);
+        warn_thin_output(
+            small_pick_len.is_some(),
+            thin_check_len,
+            html.len(),
+            dropped,
+        );
     }
 
     // Nothing at all from the page body: fall back to its article summary,
@@ -1252,7 +1258,10 @@ fn byline_header(md: &str, html: &str) -> (String, usize) {
     if title != text || author.is_empty() || date.is_empty() {
         return (md.to_string(), 0);
     }
-    let date = date.get(..10).filter(|d| d.as_bytes()[4] == b'-').unwrap_or(date);
+    let date = date
+        .get(..10)
+        .filter(|d| d.as_bytes()[4] == b'-')
+        .unwrap_or(date);
     let mut out: Vec<String> = lines[..after].iter().map(|l| (*l).to_string()).collect();
     out.push(format!("{author} · {date}"));
     out.extend(lines[after + run..].iter().map(|l| (*l).to_string()));
@@ -1900,8 +1909,15 @@ mod tests {
                   First paragraph of the article, long enough to count as prose and stay.";
         let (out, dropped) = byline_header(md, html);
         assert!(dropped >= 8, "{dropped}: {out}");
-        assert!(out.starts_with("Software 2.0\n==========\nAndrej Karpathy · 2017-11-11\n"), "{out}");
-        assert!(out.ends_with("First paragraph of the article, long enough to count as prose and stay."));
+        assert!(
+            out.starts_with("Software 2.0\n==========\nAndrej Karpathy · 2017-11-11\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with(
+                "First paragraph of the article, long enough to count as prose and stay."
+            )
+        );
     }
 
     #[test]
@@ -1946,7 +1962,10 @@ mod tests {
         let no_links = "One\nTwo\nThree\nFour\n# Heading\nBody";
         assert_eq!(strip_leading_chrome(no_links), (no_links.to_string(), 0));
         let no_heading = "[A](u)\n[B](u)\n[C](u)\nBody text without any heading at all.";
-        assert_eq!(strip_leading_chrome(no_heading), (no_heading.to_string(), 0));
+        assert_eq!(
+            strip_leading_chrome(no_heading),
+            (no_heading.to_string(), 0)
+        );
     }
 
     #[test]
