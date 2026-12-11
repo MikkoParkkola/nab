@@ -22,7 +22,7 @@ use crate::util::http_url_on_host;
 use crate::{SafeFetchConfig, SafeRequestOptions};
 
 /// Episodes listed per page; the rest are summarised as a count.
-const MAX_EPISODES: usize = 30;
+const MAX_EPISODES: usize = 20;
 
 /// Markdown header row and separator of the episode table.
 const EPISODE_TABLE_HEAD: &str = "| Season | Episode | Title | Length | Published |
@@ -157,7 +157,7 @@ pub(crate) fn render(
             );
         }
         if total > MAX_EPISODES {
-            let _ = writeln!(md, "\n…and {} more.", total - MAX_EPISODES);
+            let _ = writeln!(md, "\nShowing {MAX_EPISODES} of {total} episodes.");
         }
     }
     media_urls.dedup();
@@ -202,12 +202,13 @@ async fn yle_availability(url: &str) -> Option<YleAvailability> {
 }
 
 /// Episode list from the existing stream provider, for pages that are a
-/// series (SVT `/<slug>`, NRK `/serie/<id>`). Best effort: a provider failure
-/// leaves the page without a list.
+/// series (Yle `/<id>`, SVT `/<slug>`, NRK `/serie/<id>`). Best effort: a
+/// provider failure, or a page without episodes, leaves the page without a list.
 async fn episodes(service: Service, url: &str) -> Option<SeriesInfo> {
     let parsed = url::Url::parse(url).ok()?;
     let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
     let result = match (service, segments.as_slice()) {
+        (Service::Yle, [_]) => YleProvider::new().ok()?.list_series(url).await,
         (Service::Svt, [slug]) if *slug != "video" => {
             SvtProvider::new().ok()?.list_series(url).await
         }

@@ -1,0 +1,6 @@
+{"data":{"listablesBySlug":[{"__typename":"TvShow","slug":"rapport","name":"Rapport","episodes":[
+{"id":"1415266-241","svtId":"eZxx1mv","videoSvtId":"8z77bVN","name":"Fre 4 dec 06:30","slug":"fre-4-dec-06-30","duration":176,"validFrom":"2026-12-04T06:30:00+01:00","validTo":"2026-12-10T23:59:59+01:00","urls":{"svtplay":"/video/eZxx1mv/rapport/fre-4-dec-06-30"}},
+{"id":"1415266-300","svtId":"aBc1234","videoSvtId":"vId1234","name":"Tors 10 dec 19:30","slug":"tors-10-dec-19-30","duration":840,"validFrom":"2026-12-10T19:30:00+01:00","validTo":"2027-01-10T23:59:59+01:00","urls":{"svtplay":"/video/aBc1234/rapport/tors-10-dec-19-30"}},
+{"id":"1415266-310","svtId":"zZz9999","videoSvtId":"vId9999","name":"Fre 11 dec 06:30","slug":"fre-11-dec-06-30","duration":180,"validFrom":"2026-12-11T06:30:00+01:00","validTo":null,"urls":{"svtplay":"/video/zZz9999/rapport/fre-11-dec-06-30"}},
+{"id":"1415266-999","svtId":"fUtUre1","videoSvtId":"vFuture1","name":"Fre 15 jan 19:30","slug":"fre-15-jan-19-30","duration":840,"validFrom":"2027-01-15T19:30:00+01:00","validTo":"2027-02-15T23:59:59+01:00","urls":{"svtplay":"/video/fUtUre1/rapport/fre-15-jan-19-30"}}
+]}]}}

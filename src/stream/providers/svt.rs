@@ -11,6 +11,13 @@ use crate::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo, StreamProvide
 const SVT_API_BASE: &str = "https://api.svt.se/video";
 const SVT_GRAPHQL_BASE: &str = "https://api.svt.se/contento/graphql";
 
+/// Episodes of a show (`TvShow`: a flat list) or a series (`TvSeries`: by
+/// season). The API has no paging and returns every episode, including ones
+/// not out yet or already expired.
+const SERIES_QUERY: &str = r"query($slugs: [String!]!) { listablesBySlug(slugs: $slugs) { __typename slug name
+  ... on TvShow { episodes { id svtId videoSvtId name slug duration validFrom validTo urls { svtplay } } }
+  ... on TvSeries { seasons { id name number episodes { id svtId videoSvtId name slug duration validFrom validTo urls { svtplay } ... on Episode { number positionInSeason } } } } } }";
+
 pub struct SvtProvider {
     client: Client,
 }
@@ -77,42 +84,10 @@ impl SvtProvider {
             .context("Failed to parse SVT video API response")
     }
 
-    async fn fetch_series_info(&self, slug: &str) -> Result<SvtGraphQLResponse> {
-        let query = r"
-            query TitlePage($titleSlugs: [String!]) {
-                listablesBySlug(slugs: $titleSlugs) {
-                    ... on TvShow {
-                        name
-                        id
-                        associatedContent(include: [EPISODE, CLIP]) {
-                            items {
-                                item {
-                                    ... on Episode {
-                                        id
-                                        name
-                                        positionInSeason
-                                        parent {
-                                            ... on Season {
-                                                seasonNumber
-                                            }
-                                        }
-                                        duration
-                                        publishDate
-                                        videoSvtId
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        ";
-
+    async fn fetch_series_text(&self, slug: &str) -> Result<String> {
         let body = serde_json::json!({
-            "query": query,
-            "variables": {
-                "titleSlugs": [slug]
-            }
+            "query": SERIES_QUERY,
+            "variables": { "slugs": [slug] }
         });
 
         let resp = self
@@ -132,9 +107,9 @@ impl SvtProvider {
             ));
         }
 
-        resp.json()
+        resp.text()
             .await
-            .context("Failed to parse SVT GraphQL response")
+            .context("Failed to read SVT GraphQL response")
     }
 }
 
@@ -194,40 +169,8 @@ impl StreamProvider for SvtProvider {
 
     async fn list_series(&self, series_id: &str) -> Result<SeriesInfo> {
         let slug = Self::extract_series_slug(series_id);
-        let graphql_resp = self.fetch_series_info(&slug).await?;
-
-        let show = graphql_resp
-            .data
-            .listables_by_slug
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("Series not found: {slug}"))?;
-
-        let episodes = show
-            .associated_content
-            .unwrap_or_default()
-            .into_iter()
-            .flat_map(|ac| ac.items.unwrap_or_default())
-            .filter_map(|item| {
-                let ep = item.item?;
-                // Sign loss acceptable: episode/season/duration values are non-negative
-                #[allow(clippy::cast_sign_loss)]
-                Some(EpisodeInfo {
-                    id: ep.video_svt_id.unwrap_or(ep.id),
-                    title: ep.name,
-                    episode_number: ep.position_in_season.map(|p| p as u32),
-                    season_number: ep.parent.and_then(|p| p.season_number).map(|s| s as u32),
-                    duration_seconds: ep.duration.map(|d| d as u64),
-                    publish_date: ep.publish_date,
-                })
-            })
-            .collect();
-
-        Ok(SeriesInfo {
-            id: slug,
-            title: show.name,
-            episodes,
-        })
+        let json = self.fetch_series_text(&slug).await?;
+        series_from_json(&slug, &json, time::OffsetDateTime::now_utc())
     }
 }
 
@@ -256,60 +199,146 @@ struct SvtVideoReference {
     redirect: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SvtGraphQLResponse {
-    data: SvtGraphQLData,
+fn parse_time(value: Option<&serde_json::Value>) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(
+        value?.as_str()?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SvtGraphQLData {
-    listables_by_slug: Vec<SvtShow>,
+/// One episode object; `None` when it is not watchable at `now` or has no
+/// name or id. `season` is the season number of a `TvSeries` entry.
+fn episode_from_json(
+    ep: &serde_json::Value,
+    season: Option<u32>,
+    now: time::OffsetDateTime,
+) -> Option<(time::OffsetDateTime, EpisodeInfo)> {
+    let from = parse_time(ep.get("validFrom"))?;
+    // A missing or unparsable end means no known expiry.
+    let expired = parse_time(ep.get("validTo")).is_some_and(|to| to < now);
+    if from > now || expired {
+        return None;
+    }
+    let text = |key: &str| ep.get(key).and_then(serde_json::Value::as_str);
+    let number = |key: &str| {
+        ep.get(key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    Some((
+        from,
+        EpisodeInfo {
+            id: text("videoSvtId").or_else(|| text("svtId"))?.to_string(),
+            title: text("name")?.to_string(),
+            episode_number: number("number"),
+            season_number: season,
+            duration_seconds: ep.get("duration").and_then(serde_json::Value::as_u64),
+            publish_date: text("validFrom").map(str::to_string),
+        },
+    ))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SvtShow {
-    name: String,
-    #[allow(dead_code)]
-    id: String,
-    associated_content: Option<Vec<SvtAssociatedContent>>,
-}
+/// Episodes of the first show or series in a `listablesBySlug` response that
+/// are watchable at `now`, newest first.
+fn series_from_json(slug: &str, json: &str, now: time::OffsetDateTime) -> Result<SeriesInfo> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).context("Failed to parse SVT GraphQL response")?;
+    if let Some(errors) = value.get("errors") {
+        return Err(anyhow!("SVT GraphQL rejected the query: {errors}"));
+    }
+    let show = value
+        .pointer("/data/listablesBySlug/0")
+        .ok_or_else(|| anyhow!("Series not found: {slug}"))?;
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SvtAssociatedContent {
-    items: Option<Vec<SvtContentItem>>,
-}
+    let mut found: Vec<(time::OffsetDateTime, EpisodeInfo)> = Vec::new();
+    for ep in show
+        .get("episodes")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        found.extend(episode_from_json(ep, None, now));
+    }
+    for season in show
+        .get("seasons")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let number = season
+            .get("number")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok());
+        for ep in season
+            .get("episodes")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            found.extend(episode_from_json(ep, number, now));
+        }
+    }
+    found.sort_by_key(|(from, _)| std::cmp::Reverse(*from));
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SvtContentItem {
-    item: Option<SvtEpisode>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SvtEpisode {
-    id: String,
-    name: String,
-    position_in_season: Option<i32>,
-    parent: Option<SvtSeason>,
-    duration: Option<i64>,
-    publish_date: Option<String>,
-    video_svt_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SvtSeason {
-    season_number: Option<i32>,
+    Ok(SeriesInfo {
+        id: slug.to_string(),
+        title: show
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(slug)
+            .to_string(),
+        episodes: found.into_iter().map(|(_, ep)| ep).collect(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn now() -> time::OffsetDateTime {
+        time::OffsetDateTime::parse(
+            "2026-12-11T12:00:00+01:00",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn show_lists_only_watchable_episodes_newest_first() {
+        let json = include_str!("../../../tests/fixtures/nordic/svt-series-tvshow.json");
+        let series = series_from_json("rapport", json, now()).unwrap();
+        assert_eq!(series.title, "Rapport");
+        let titles: Vec<&str> = series.episodes.iter().map(|e| e.title.as_str()).collect();
+        // The 4 Dec episode expired on 10 Dec; the 15 Jan one is not out yet.
+        assert_eq!(titles, ["Fre 11 dec 06:30", "Tors 10 dec 19:30"]);
+        assert_eq!(series.episodes[0].id, "vId9999");
+        assert_eq!(series.episodes[0].duration_seconds, Some(180));
+        assert_eq!(
+            series.episodes[0].publish_date.as_deref(),
+            Some("2026-12-11T06:30:00+01:00")
+        );
+    }
+
+    #[test]
+    fn series_lists_episodes_with_season_and_number() {
+        let json = include_str!("../../../tests/fixtures/nordic/svt-series-tvseries.json");
+        let series = series_from_json("bonusfamiljen", json, now()).unwrap();
+        assert_eq!(series.title, "Bonusfamiljen");
+        assert_eq!(series.episodes.len(), 3);
+        let newest = &series.episodes[0];
+        assert_eq!(
+            (newest.season_number, newest.episode_number),
+            (Some(2), Some(1))
+        );
+    }
+
+    #[test]
+    fn unknown_slug_is_an_error() {
+        let err =
+            series_from_json("nope", r#"{"data":{"listablesBySlug":[]}}"#, now()).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+    }
 
     #[test]
     fn test_extract_video_id() {
