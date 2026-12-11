@@ -2022,37 +2022,73 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn stub_programs_run_while_other_threads_fork() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
 
-        const ETXTBSY: i32 = 26;
+        /// Stops and joins the forking threads however the test ends, so a
+        /// panic does not leave them spawning until the test binary exits.
+        struct Forkers {
+            stop: Arc<AtomicBool>,
+            threads: Vec<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for Forkers {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                for thread in self.threads.drain(..) {
+                    let _ = thread.join();
+                }
+            }
+        }
+
         let stop = Arc::new(AtomicBool::new(false));
-        let forkers: Vec<_> = (0..8)
-            .map(|_| {
-                let stop = Arc::clone(&stop);
-                std::thread::spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        let _ = std::process::Command::new("true").status();
-                    }
+        let launched = Arc::new(AtomicUsize::new(0));
+        let first_error = Arc::new(Mutex::new(None::<String>));
+        let forkers = Forkers {
+            stop: Arc::clone(&stop),
+            threads: (0..8)
+                .map(|_| {
+                    let (stop, launched, first_error) = (
+                        Arc::clone(&stop),
+                        Arc::clone(&launched),
+                        Arc::clone(&first_error),
+                    );
+                    std::thread::spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            match std::process::Command::new("true").status() {
+                                Ok(_) => {
+                                    launched.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    if let Ok(mut first) = first_error.lock() {
+                                        first.get_or_insert_with(|| e.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    })
                 })
-            })
-            .collect();
+                .collect(),
+        };
 
         let dir = tempfile::tempdir().unwrap();
+        let launched_before = launched.load(Ordering::Relaxed);
         let mut busy = 0;
         for i in 0..2000 {
             let stub_dir = dir.path().join(i.to_string());
             std::fs::create_dir(&stub_dir).unwrap();
             let stub = stub_program(&stub_dir, "exit 0");
             match std::process::Command::new(&stub).status() {
-                Err(e) if e.raw_os_error() == Some(ETXTBSY) => busy += 1,
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => busy += 1,
                 other => assert!(other.unwrap().success()),
             }
         }
-        stop.store(true, Ordering::Relaxed);
-        for forker in forkers {
-            forker.join().unwrap();
-        }
+        let competing = launched.load(Ordering::Relaxed) - launched_before;
+        drop(forkers);
+        assert!(
+            competing > 0,
+            "no competing process launched during the loop; first launch error: {:?}",
+            first_error.lock().map(|e| e.clone())
+        );
         assert_eq!(busy, 0, "{busy} of 2000 stub runs failed with ETXTBSY");
     }
 
