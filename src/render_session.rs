@@ -1050,6 +1050,9 @@ pub(crate) mod tests {
         /// As `RedirectOnly`, then the final hop's own 200 response pauses
         /// too, under the same network id, as Chrome does.
         RedirectThenFinal,
+        /// The shown document is a 300 Multiple Choices with no `Location`:
+        /// Chrome displays it, so it is the page, not a redirect hop.
+        MultipleChoices,
     }
 
     /// The URL the mock DOM read reports (`cdp_mock_result`).
@@ -1221,6 +1224,11 @@ pub(crate) mod tests {
                 if script.top_document == TopDocument::RedirectThenFinal {
                     after_navigate.push(shown("frame-main", "loader-1"));
                 }
+            }
+            TopDocument::MultipleChoices => {
+                let mut choices = shown("frame-main", "loader-1");
+                choices["params"]["responseStatusCode"] = json!(300);
+                after_navigate.push(choices);
             }
             TopDocument::Missing => {}
         }
@@ -2217,6 +2225,17 @@ pub(crate) mod tests {
         // pauses under the same network id, so the commit is admitted.
         let script = Peer {
             top_document: TopDocument::RedirectThenFinal,
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn proxy_terminal_300_without_location_renders() {
+        // A 300 with no Location is the document Chrome shows, not a hop.
+        let script = Peer {
+            top_document: TopDocument::MultipleChoices,
             ..Peer::default()
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
