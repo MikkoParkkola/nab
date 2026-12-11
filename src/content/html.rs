@@ -2103,7 +2103,7 @@ mod tests {
             <p>Ann</p><p>9 min read</p><p>Listen</p><p>Share</p>
             <p>A paragraph long enough to be real body text, ending with a full stop and more words to be safe.</p>
             </article></body></html>"#;
-        let out = html_to_markdown(html);
+        let out = html_to_markdown_with_url(html, None);
         assert!(out.contains("Ann · 2020-01-02"), "{out}");
         assert!(!out.contains("min read"), "{out}");
         assert!(out.contains("real body text"), "{out}");
