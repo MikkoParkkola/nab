@@ -206,6 +206,9 @@ http = "1.4.1"
 httparse = "1.10"                   # render proxy heads; already in the tree via hyper
 dirs = "7.0.0"
 rust-mcp-sdk = { version = "0.9", default-features = false, features = ["server", "macros", "stdio", "streamable-http", "hyper-server"] }
+axum = "0.8"                        # the loopback password page of the MCP login tool; already in the tree via rust-mcp-sdk
+subtle = "2.6"                      # constant-time token compare; already in the tree
+zeroize = "1"                       # a typed password is wiped when dropped; already in the tree
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # NATIVE COOKIE DECRYPTION (macOS: AES-128-CBC + PBKDF2-SHA1 + Keychain)

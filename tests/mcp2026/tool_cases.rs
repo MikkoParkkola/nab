@@ -475,11 +475,16 @@ fn login_4_unavailable() -> Check {
         Caps::Absent,
         None,
     );
+    // A client without URL-mode elicitation cannot be asked for a typed
+    // password: the tool says so and names the other routes, and asks nothing.
     let exchange = child.exchange(&message, wire::TWO, Answer::Decline);
-    if !check::has_method(&exchange.before, "elicitation/create") {
-        return Err("elicitation/create absent".into());
+    if check::has_method(&exchange.before, "elicitation/create") {
+        return Err("a password prompt was sent to a client without URL mode".into());
     }
-    check::stdio_success(&exchange).map(|_| ())
+    let body = check::stdio_success(&exchange)?;
+    let result = body.get("result").ok_or("no result in the reply")?;
+    tool_error_2025(result, "1Password")?;
+    tool_error_2025(result, "URL-mode")
 }
 
 #[test]
