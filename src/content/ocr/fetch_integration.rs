@@ -1175,7 +1175,10 @@ mod tests {
         let started = std::time::Instant::now();
         let ocr = enricher.enrich_images(html, &base, &client).await;
         let annotated = enricher.annotate_markdown(&markdown, &ocr);
-        println!("vision call took {:?}; output: {annotated}", started.elapsed());
+        println!(
+            "vision call took {:?}; output: {annotated}",
+            started.elapsed()
+        );
 
         let lower = annotated.to_lowercase();
         assert!(
