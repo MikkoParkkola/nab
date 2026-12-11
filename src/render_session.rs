@@ -663,7 +663,11 @@ impl CdpClient {
         let Some(guard) = &self.guard else {
             return Ok(false);
         };
-        if event.get("method").and_then(Value::as_str) != Some("Fetch.requestPaused") {
+        // Only the render tab's own pauses: another session's frame ids are
+        // not this page's.
+        if event.get("method").and_then(Value::as_str) != Some("Fetch.requestPaused")
+            || event["sessionId"] != guard.session_id.as_str()
+        {
             return Ok(false);
         }
         let params = &event["params"];
@@ -789,6 +793,11 @@ impl CdpClient {
         let Some(guard) = &self.guard else {
             return;
         };
+        // Only the render tab's own events: a child or browser-level frame
+        // that reports the same frame id is not a commit of this page.
+        if frame["sessionId"] != guard.session_id.as_str() {
+            return;
+        }
         let params = &frame["params"];
         let url = match frame["method"].as_str() {
             Some("Page.frameRequestedNavigation")
@@ -2552,6 +2561,26 @@ pub(crate) mod tests {
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
         assert_eq!(r.outcome, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn proxy_other_session_events_are_not_the_page() {
+        // A child session reporting the main frame's id is not the render
+        // tab: its commit is not checked, and its pause is not settled on
+        // the page's session.
+        let commit = json!({
+            "frame": { "id": "frame-main", "loaderId": "loader-child", "url": RENDERED_URL }
+        });
+        let mut commit = mock_cdp_event("Page.frameNavigated", &commit);
+        commit["sessionId"] = json!("child-1");
+        let mut pause = paused_request("child-req", RENDERED_URL, "Document", None, None);
+        pause["sessionId"] = json!("child-1");
+        let r = proxied_render("http://1.1.1.1/page", peer(vec![commit, pause])).await;
+        assert_eq!(r.outcome, Ok(()));
+        assert!(
+            !sent_for(&r.sent, "Fetch.continueRequest", "child-req"),
+            "another session's pause was settled as the page's"
+        );
     }
 
     /// A paused main-frame document record for the SET rule rows.
