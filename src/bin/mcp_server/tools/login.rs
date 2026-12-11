@@ -12,11 +12,12 @@ use serde::{Deserialize, Serialize};
 
 use nab::auth::{Credential, HostCheck, SavedLogin};
 use nab::content::ContentRouter;
-use nab::{AcceleratedClient, OnePasswordAuth};
+use nab::login::login_with_password;
+use nab::{AcceleratedClient, LoginFlow, OnePasswordAuth};
 
 use crate::elicitation::{
     elicit_credential_choice, elicit_credentials, elicit_oauth_url, is_oauth_redirect,
-    oauth_service_name, resolve_login_cookies, run_login_with_credentials,
+    oauth_service_name, resolve_login_cookies,
 };
 use crate::structured::{TOOL_TRUNCATION_LIMIT, truncate_markdown};
 use crate::tools::client::{save_login_session, session_login_client};
@@ -56,13 +57,10 @@ pub struct LoginTool {
 }
 
 impl LoginTool {
-    #[allow(clippy::too_many_lines)]
     pub async fn run(
         &self,
         runtime: Option<Arc<dyn McpServer>>,
     ) -> Result<CallToolResult, CallToolError> {
-        use nab::LoginFlow;
-
         let mut output = format!("🔐 Auto-login: {}\n", self.url);
 
         // P0: Detect OAuth/SSO redirect URLs and use URL elicitation so the
@@ -90,15 +88,9 @@ impl LoginTool {
 
         if !OnePasswordAuth::is_available() {
             // Elicit manual credentials when 1Password is unavailable.
-            let (username, password) = elicit_credentials(runtime.as_ref(), &self.url).await?;
-            return run_login_with_credentials(
-                &self.url,
-                &username,
-                &password,
-                self.session.as_deref(),
-                output,
-            )
-            .await;
+            return self
+                .log_in_with_entered_password(runtime.as_ref(), output)
+                .await;
         }
 
         // Collect all matching logins to detect ambiguity.
@@ -110,15 +102,9 @@ impl LoginTool {
         let index = match all_logins.len() {
             0 => {
                 // No stored credentials — elicit from user.
-                let (username, password) = elicit_credentials(runtime.as_ref(), &self.url).await?;
-                return run_login_with_credentials(
-                    &self.url,
-                    &username,
-                    &password,
-                    self.session.as_deref(),
-                    output,
-                )
-                .await;
+                return self
+                    .log_in_with_entered_password(runtime.as_ref(), output)
+                    .await;
             }
             1 => 0,
             _ => {
@@ -150,11 +136,35 @@ impl LoginTool {
             )));
         }
 
+        self.log_in(runtime.as_ref(), Secret::Saved(login), output)
+            .await
+    }
+
+    /// Ask the user for a username and password, and log in with them.
+    async fn log_in_with_entered_password(
+        &self,
+        runtime: Option<&Arc<dyn McpServer>>,
+        output: String,
+    ) -> Result<CallToolResult, CallToolError> {
+        let (username, password) = elicit_credentials(runtime, &self.url).await?;
+        self.log_in(runtime, Secret::Entered { username, password }, output)
+            .await
+    }
+
+    /// The login itself, the same for a saved and an entered password: the
+    /// supplied cookies, the session's client (or a fresh one), the checked
+    /// login flow, saving the session and the report.
+    async fn log_in(
+        &self,
+        runtime: Option<&Arc<dyn McpServer>>,
+        secret: Secret,
+        mut output: String,
+    ) -> Result<CallToolResult, CallToolError> {
         // P2: When no explicit cookie source was supplied, offer multi-select
         // so the user can choose one or more browser cookie stores to inject
         // into the login request.  An empty selection means no cookies.
         let resolved_cookies =
-            resolve_login_cookies(&self.url, self.cookies.as_deref(), runtime.as_ref()).await?;
+            resolve_login_cookies(&self.url, self.cookies.as_deref(), runtime).await?;
 
         // Build the AcceleratedClient for the login flow.
         // When a session is named, use the session's client and cookie store,
@@ -174,19 +184,34 @@ impl LoginTool {
                 None,
             )
         };
-        // The flow submits exactly the login checked or chosen above.
-        let login_flow = LoginFlow::new(client, true, resolved_cookies).with_login(login);
 
-        let result = login_flow
-            .login(&self.url)
-            .await
-            .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let result = match secret {
+            // The flow submits exactly the login checked or chosen above.
+            Secret::Saved(login) => {
+                LoginFlow::new(client, true, resolved_cookies)
+                    .with_login(login)
+                    .login(&self.url)
+                    .await
+            }
+            Secret::Entered { username, password } => {
+                login_with_password(client, &self.url, &username, &password, resolved_cookies).await
+            }
+        }
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
         if let Some(ref session_name) = self.session {
             save_login_session(session_name, &mut output).await;
         }
 
         login_report(&self.url, &result, output)
     }
+}
+
+/// The password a login uses.
+enum Secret {
+    /// A 1Password login, checked or chosen by the user.
+    Saved(SavedLogin),
+    /// A username and password the user entered.
+    Entered { username: String, password: String },
 }
 
 /// The tool result for a finished login: its outcome (from

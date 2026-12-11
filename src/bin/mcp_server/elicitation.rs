@@ -8,24 +8,18 @@
 //! - Cookie resolution logic that stitches the above together
 
 use std::collections::BTreeMap;
-use std::fmt::Write as FmtWrite;
 use std::sync::Arc;
 
 use rust_mcp_sdk::McpServer;
 use rust_mcp_sdk::schema::{
-    CallToolResult, ElicitFormSchema, ElicitRequestFormParams, ElicitRequestParams,
-    ElicitRequestUrlParams, ElicitResultAction, ElicitResultContent, ElicitResultContentPrimitive,
-    LegacyTitledEnumSchema, PrimitiveSchemaDefinition, StringSchema, TextContent,
-    TitledMultiSelectEnumSchema, TitledMultiSelectEnumSchemaItems,
-    TitledMultiSelectEnumSchemaItemsAnyOfItem, schema_utils::CallToolError,
+    ElicitFormSchema, ElicitRequestFormParams, ElicitRequestParams, ElicitRequestUrlParams,
+    ElicitResultAction, ElicitResultContent, ElicitResultContentPrimitive, LegacyTitledEnumSchema,
+    PrimitiveSchemaDefinition, StringSchema, TitledMultiSelectEnumSchema,
+    TitledMultiSelectEnumSchemaItems, TitledMultiSelectEnumSchemaItemsAnyOfItem,
+    schema_utils::CallToolError,
 };
 
-use nab::content::ContentRouter;
-use nab::{AcceleratedClient, CookieSource};
-
-use crate::structured::truncate_markdown;
-use crate::tools::client::{save_login_session, session_login_client};
-use crate::tools::get_client;
+use nab::CookieSource;
 
 // ─── Elicitation helpers ──────────────────────────────────────────────────────
 
@@ -137,105 +131,6 @@ pub(crate) async fn elicit_credential_choice(
 /// Index named by an option id, if it is one of the `count` offered.
 pub(crate) fn parse_choice(id: &str, count: usize) -> Option<usize> {
     id.parse().ok().filter(|i| *i < count)
-}
-
-/// Perform a credential-based login using a manually-provided username + password.
-///
-/// This path is used when no 1Password entry exists and the user supplies
-/// credentials via elicitation.  The `LoginFlow` cannot be used here because
-/// it pulls credentials from 1Password internally, so we fall back to the
-/// form-submission path (`SubmitTool`-style).
-///
-/// With a named `session`, the login runs on the session's client, the same
-/// checked transport as the 1Password login, so its cookies land in the
-/// session, which is saved once the form is submitted.
-pub(crate) async fn run_login_with_credentials(
-    url: &str,
-    username: &str,
-    password: &str,
-    session: Option<&str>,
-    mut output: String,
-) -> Result<CallToolResult, CallToolError> {
-    // The session's entry is held until the session is saved, so it cannot
-    // be evicted while the login runs.
-    let held;
-    let client = match session {
-        Some(name) => {
-            held = session_login_client(name, url, &mut output).await?;
-            &held.0
-        }
-        None => get_client().await,
-    };
-    submit_credentials(client, url, username, password, &mut output).await?;
-    if let Some(name) = session {
-        save_login_session(name, &mut output).await;
-    }
-    Ok(CallToolResult::text_content(vec![TextContent::from(
-        output,
-    )]))
-}
-
-/// Fetch the login page with `client`, fill its first form with the
-/// credentials and submit it through the checked credential transport; the
-/// outcome and the page it led to are added to `output`.
-async fn submit_credentials(
-    client: &AcceleratedClient,
-    url: &str,
-    username: &str,
-    password: &str,
-    output: &mut String,
-) -> Result<(), CallToolError> {
-    let page = client
-        .fetch(url)
-        .await
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-    // The final URL after redirects: the form is resolved against it, and an
-    // HTTPS page forbids posting the password over HTTP.
-    let page_url = page.url().to_string();
-    let page_html = page
-        .text()
-        .await
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-
-    // The login form, picked as the 1Password login flow picks it: a search
-    // or newsletter form earlier on the page never gets the password.
-    let mut form = nab::Form::find_login_form(&page_html)
-        .map_err(|e| CallToolError::from_message(e.to_string()))?
-        .ok_or_else(|| CallToolError::from_message("No login form found on page"))?;
-    let _ = writeln!(output, "   Form: {} {}", form.method, form.action);
-
-    // Best-effort field injection: typical login forms use username/email + password.
-    form.fields
-        .entry("username".into())
-        .or_insert_with(|| username.to_string());
-    form.fields
-        .entry("email".into())
-        .or_insert_with(|| username.to_string());
-    form.fields.insert("password".into(), password.to_string());
-
-    // Same protections as the 1Password login flow: only to this page's host
-    // and never downgraded to HTTP; a 307/308 resends the form only to the
-    // same origin (or port 80 (http) to port 443 (https)), a 301/302/303 follows as a GET
-    // without it.
-    let response = nab::login::submit_secret_form(client, url, &page_url, &form)
-        .await
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-
-    let _ = writeln!(output, "   Status: {status}\n");
-
-    let router = ContentRouter::new();
-    let conversion = router
-        .convert(body.as_bytes(), "text/html")
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-
-    output.push_str(&truncate_markdown(&conversion.markdown, 4000));
-    Ok(())
 }
 
 /// Extract a string value from the elicitation response content map.
@@ -503,152 +398,5 @@ pub(crate) fn extract_multiselect_field(
                 .collect()
         }
         Some(_) | None => vec![],
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use nab::AcceleratedClient;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    use super::submit_credentials;
-
-    const LOGIN_PAGE: &str = r#"<form method="post" action="/session"><input name="username"><input type="password" name="password"></form>"#;
-
-    /// Reads one request: the head up to the blank line, then as many body
-    /// bytes as its `Content-Length` says, within `deadline`.
-    async fn read_request(stream: &mut tokio::net::TcpStream, deadline: Duration) -> String {
-        let mut request = Vec::new();
-        let read = async {
-            let mut buf = [0_u8; 4096];
-            loop {
-                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&request[..end]);
-                    let length: usize = head
-                        .lines()
-                        .filter_map(|l| l.split_once(':'))
-                        .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
-                        .and_then(|(_, v)| v.trim().parse().ok())
-                        .unwrap_or(0);
-                    if request.len() >= end + 4 + length {
-                        break;
-                    }
-                }
-                match stream.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => request.extend_from_slice(&buf[..n]),
-                }
-            }
-        };
-        let _ = tokio::time::timeout(deadline, read).await;
-        String::from_utf8_lossy(&request).into_owned()
-    }
-
-    /// Serves `/login` (a login form that sets `csrf=t1`) and any other path
-    /// as a plain page, until no connection comes for a second; returns each
-    /// request it read.
-    async fn serve() -> (u16, tokio::task::JoinHandle<Vec<String>>) {
-        serve_login_page(LOGIN_PAGE).await
-    }
-
-    /// [`serve`] with `login_page` as the page at `/login`.
-    async fn serve_login_page(
-        login_page: &'static str,
-    ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let idle = Duration::from_secs(1);
-            let mut requests = Vec::new();
-            while let Ok(Ok((mut stream, _))) = tokio::time::timeout(idle, listener.accept()).await
-            {
-                let request = read_request(&mut stream, idle).await;
-                let (cookie, body) = if request.starts_with("GET /login ") {
-                    ("Set-Cookie: csrf=t1; Path=/\r\n", login_page)
-                } else {
-                    ("", "<p>Welcome</p>")
-                };
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookie}\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(reply.as_bytes()).await;
-                requests.push(request);
-            }
-            requests
-        });
-        (port, server)
-    }
-
-    /// `METHOD /path` of each request head.
-    fn request_lines(heads: &[String]) -> Vec<String> {
-        heads
-            .iter()
-            .map(|head| {
-                head.split_whitespace()
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn an_elicited_login_on_a_session_client_uses_its_checked_transport() {
-        let (port, server) = serve().await;
-        let url = format!("http://127.0.0.1:{port}/login");
-        let entry = nab::session::build_transient_entry(None, Some(&url)).unwrap();
-        let client = AcceleratedClient::from_session(&entry).unwrap();
-
-        let result = submit_credentials(&client, &url, "me", "hunter2", &mut String::new()).await;
-        // The next request on the session carries what the login page set.
-        entry
-            .client()
-            .get(format!("http://127.0.0.1:{port}/check"))
-            .send()
-            .await
-            .unwrap();
-
-        let heads = server.await.unwrap();
-        // The session's SSRF approval refuses the loopback POST before it is
-        // sent; the shared client would have sent the password.
-        assert!(result.is_err());
-        assert_eq!(request_lines(&heads), ["GET /login", "GET /check"]);
-        assert!(heads[1].contains("csrf=t1"), "{}", heads[1]);
-    }
-
-    #[tokio::test]
-    async fn control_an_elicited_login_without_a_session_sends_the_post() {
-        let (port, server) = serve().await;
-        let url = format!("http://127.0.0.1:{port}/login");
-        let client = AcceleratedClient::new_http1_only().unwrap();
-
-        let result = submit_credentials(&client, &url, "me", "hunter2", &mut String::new()).await;
-
-        let requests = server.await.unwrap();
-        assert!(result.is_ok());
-        assert_eq!(request_lines(&requests), ["GET /login", "POST /session"]);
-        let body = requests[1].split_once("\r\n\r\n").map_or("", |(_, b)| b);
-        assert!(body.split('&').any(|f| f == "password=hunter2"), "{body}");
-    }
-
-    #[tokio::test]
-    async fn g5_an_elicited_login_skips_a_search_form_before_the_login_form() {
-        const PAGE: &str = r#"<form method="post" action="/search"><input name="q"></form>
-            <form method="post" action="/session"><input name="username">
-            <input type="password" name="password"></form>"#;
-        let (port, server) = serve_login_page(PAGE).await;
-        let url = format!("http://127.0.0.1:{port}/login");
-        let client = AcceleratedClient::new_http1_only().unwrap();
-
-        let result = submit_credentials(&client, &url, "me", "hunter2", &mut String::new()).await;
-
-        let requests = server.await.unwrap();
-        assert_eq!(request_lines(&requests), ["GET /login", "POST /session"]);
-        assert!(result.is_ok());
     }
 }

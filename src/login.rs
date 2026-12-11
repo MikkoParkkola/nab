@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
-use crate::auth::{Credential, OnePasswordAuth, OtpRetriever, SavedLogin, host_of};
+use crate::auth::{Credential, HostCheck, OnePasswordAuth, OtpRetriever, SavedLogin, host_of};
 use crate::form::Form;
 use crate::http_client::AcceleratedClient;
 use crate::js_engine::JsEngine;
@@ -663,6 +663,7 @@ enum SecretTransport {
 }
 
 impl SecretTransport {
+    #[cfg(test)]
     fn of(url: &str) -> Self {
         Self::AnyScheme.after(url)
     }
@@ -713,21 +714,11 @@ impl<'a> SecretTarget<'a> {
     }
 }
 
-/// Submit a filled login form that carries a user-supplied password, with the
-/// same protections as [`LoginFlow`]: only to the host `login_url` is on,
-/// never over plain HTTP once the login reached HTTPS. A 307/308 reply sends
-/// the form again only to the same origin (or from port 80 (http) to port
-/// 443 (https) on the same host); a 301/302/303 is followed as a GET without
-/// it. `page_url`
-/// is the final URL the form was served from (after any redirects); the form
-/// action is resolved against it, and an HTTPS page forbids an HTTP
-/// submission even when `login_url` was plain HTTP.
-///
-/// # Errors
-///
-/// Fails when the form action or a 307/308 hop leaves the login host or
-/// drops to plain HTTP, or when the request fails.
-pub async fn submit_secret_form(
+/// Test support: submit an already filled form, served at `page_url` in a
+/// login that started at `login_url`, through the checked transport, so the
+/// tests can drive the transport rules without a login page.
+#[cfg(test)]
+async fn submit_secret_form(
     client: &AcceleratedClient,
     login_url: &str,
     page_url: &str,
@@ -739,42 +730,42 @@ pub async fn submit_secret_form(
     post_secret(client, &mut target, &[], &form.encode_urlencoded()).await
 }
 
-/// Log in at `url` with a username and password the user typed in.
-///
-/// RED stand-in: today's elicited-login behaviour, so the tests below show
-/// what the checked login flow must change.
+/// Log in at `url` with a username and password the user typed in, on the
+/// same checked flow as a saved login ([`LoginFlow`]): the login page is
+/// fetched on the checked transport (for a named session every hop is
+/// approved and pinned), `cookies`, a `Cookie:` header value, join the
+/// client's cookie store first, the login form is chosen and its own fields
+/// filled, the password goes only to the login host and stays on HTTPS once
+/// any hop used it, and the reply is checked. An MFA step takes its OTP from
+/// SMS or email, never from 1Password.
 ///
 /// # Errors
 ///
-/// Fails when the page has no login form or the submission is refused.
+/// Fails when the client cannot carry credentials, the page has no login
+/// form, a hop or the submission is refused, or the site rejects the login.
 pub async fn login_with_password(
     client: AcceleratedClient,
     url: &str,
     username: &str,
     password: &str,
-    _cookies: Option<String>,
+    cookies: Option<String>,
 ) -> Result<LoginResult> {
-    let page = client.fetch(url).await?;
-    let page_url = page.url().to_string();
-    let page_html = page.text().await?;
-    let mut form = Form::find_login_form(&page_html)?.context("No login form found on page")?;
-    form.fields
-        .entry("username".into())
-        .or_insert_with(|| username.to_string());
-    form.fields
-        .entry("email".into())
-        .or_insert_with(|| username.to_string());
-    form.fields.insert("password".into(), password.to_string());
-    let response = submit_secret_form(&client, url, &page_url, &form).await?;
-    let final_url = response.url().to_string();
-    let success = response.status().is_success();
-    let body = response.text().await?;
-    Ok(LoginResult {
-        success,
-        final_url,
-        body,
-        message: String::new(),
-    })
+    let host = host_of(url).context("No host in login URL")?;
+    let credential = Credential {
+        title: "Entered login".to_owned(),
+        username: Some(username.to_owned()),
+        password: Some(password.to_owned()),
+        url: None,
+        totp: None,
+        has_totp: false,
+        passkey_credential_id: None,
+    };
+    // No 1Password item: `has_totp` is false, so no TOTP is ever generated.
+    let login = SavedLogin::new(credential, HostCheck::Exact, host, String::new());
+    LoginFlow::new(client, false, cookies)
+        .with_login(login)
+        .login(url)
+        .await
 }
 
 mod secret_post;
@@ -1966,6 +1957,26 @@ mod tests {
         assert_eq!(seen, ["GET /login", "GET /form"]);
         let message = result.expect_err("no password over HTTP").to_string();
         assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn typed_g5_a_search_form_before_the_login_form_never_gets_the_password() {
+        const PAGE: &str = r#"<form method="post" action="search"><input name="q"></form>
+            <form method="post" action="session"><input name="username">
+            <input type="password" name="password"></form>"#;
+        let (port, server) = serve(vec![
+            ("/login", page(PAGE)),
+            ("/session", page("<p>Welcome</p>")),
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = login_with_password(client, &url, "me", "hunter2", None).await;
+
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session"]);
+        assert!(result.unwrap().success);
     }
 
     #[tokio::test]
