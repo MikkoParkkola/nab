@@ -201,12 +201,12 @@ pub fn cmd_mcp_install(cfg: &InstallConfig) -> Result<()> {
     // Check for existing entry.
     if servers.contains_key("nab") && !cfg.force {
         if cfg.dry_run {
-            println!(
+            outln!(
                 "nab is already installed in {}\n  would not change (use --force to overwrite)",
                 config_path.display()
             );
         } else {
-            println!(
+            outln!(
                 "nab is already installed in {}\nUse --force to overwrite.",
                 config_path.display()
             );
@@ -223,7 +223,7 @@ pub fn cmd_mcp_install(cfg: &InstallConfig) -> Result<()> {
     let out = serde_json::to_string_pretty(&root)?;
 
     if cfg.dry_run {
-        println!("Would write to {}:\n\n{}", config_path.display(), out);
+        outln!("Would write to {}:\n\n{}", config_path.display(), out);
         return Ok(());
     }
 
@@ -238,18 +238,18 @@ pub fn cmd_mcp_install(cfg: &InstallConfig) -> Result<()> {
         let backup = config_path.with_extension("nab.bak");
         if let Ok(data) = std::fs::read(&config_path) {
             let _ = std::fs::write(&backup, data);
-            println!("  backup: {}", backup.display());
+            outln!("  backup: {}", backup.display());
         }
     }
 
     std::fs::write(&config_path, out)
         .with_context(|| format!("write {}", config_path.display()))?;
 
-    println!("Installed nab as MCP server for {}.", client.display_name());
-    println!("  config: {}", config_path.display());
-    println!("  binary: {binary}");
-    println!();
-    println!("Restart {} to pick up the change.", client.display_name());
+    outln!("Installed nab as MCP server for {}.", client.display_name());
+    outln!("  config: {}", config_path.display());
+    outln!("  binary: {binary}");
+    outln!();
+    outln!("Restart {} to pick up the change.", client.display_name());
     Ok(())
 }
 
@@ -271,12 +271,12 @@ fn cmd_mcp_install_toml(
     // Check for existing entry.
     if existing.contains("[mcp_servers.nab]") && !force {
         if dry_run {
-            println!(
+            outln!(
                 "nab is already installed in {}\n  would not change (use --force to overwrite)",
                 config_path.display()
             );
         } else {
-            println!(
+            outln!(
                 "nab is already installed in {}\nUse --force to overwrite.",
                 config_path.display()
             );
@@ -300,7 +300,7 @@ fn cmd_mcp_install_toml(
     };
 
     if dry_run {
-        println!("Would write to {}:\n\n{out}", config_path.display());
+        outln!("Would write to {}:\n\n{out}", config_path.display());
         return Ok(());
     }
 
@@ -313,17 +313,17 @@ fn cmd_mcp_install_toml(
         let backup = config_path.with_extension("nab.bak");
         if let Ok(data) = std::fs::read(config_path) {
             let _ = std::fs::write(&backup, data);
-            println!("  backup: {}", backup.display());
+            outln!("  backup: {}", backup.display());
         }
     }
 
     std::fs::write(config_path, out).with_context(|| format!("write {}", config_path.display()))?;
 
-    println!("Installed nab as MCP server for {}.", client.display_name());
-    println!("  config: {}", config_path.display());
-    println!("  binary: {binary}");
-    println!();
-    println!("Restart {} to pick up the change.", client.display_name());
+    outln!("Installed nab as MCP server for {}.", client.display_name());
+    outln!("  config: {}", config_path.display());
+    outln!("  binary: {binary}");
+    outln!();
+    outln!("Restart {} to pick up the change.", client.display_name());
     Ok(())
 }
 

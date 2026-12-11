@@ -135,7 +135,7 @@ pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
             .with_context(|| format!("writing to {}", path.display()))?;
         diag!("Saved to: {}", path.display());
     } else {
-        println!("{formatted}");
+        outln!("{formatted}");
     }
 
     Ok(())

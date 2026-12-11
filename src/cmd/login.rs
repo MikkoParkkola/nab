@@ -31,7 +31,7 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
         );
     }
 
-    println!("🔐 Starting auto-login for: {}", cfg.url);
+    outln!("🔐 Starting auto-login for: {}", cfg.url);
 
     let (client, cookie_header) = create_login_client(&cfg.cookies, &cfg.url)?;
 
@@ -51,14 +51,14 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
 
     if cfg.save_session {
         login_flow.save_session(&cfg.url, cfg.save_session)?;
-        println!("✅ Session saved");
+        outln!("✅ Session saved");
     }
 
-    println!("\n✅ Login successful!");
-    println!("   Final URL: {}", result.final_url);
+    outln!("\n✅ Login successful!");
+    outln!("   Final URL: {}", result.final_url);
 
     if matches!(cfg.format, OutputFormat::Full) {
-        println!("\n📄 Final page content:");
+        outln!("\n📄 Final page content:");
     }
 
     let router = nab::content::ContentRouter::new();
@@ -84,7 +84,7 @@ fn create_login_client(cookies: &str, url: &str) -> Result<(AcceleratedClient, O
     let cookie_header = if header.is_empty() {
         None
     } else {
-        println!("🍪 Loading cookies for {domain}");
+        outln!("🍪 Loading cookies for {domain}");
         Some(header)
     };
 

@@ -403,7 +403,7 @@ fn print_model_hints(out: &mut dyn Write, current: &Version, quiet: bool) -> io:
 #[allow(dead_code, clippy::unnecessary_wraps)]
 fn print_summary(migration_count: usize, quiet: bool) -> Result<()> {
     if !quiet && migration_count > 0 {
-        println!(
+        outln!(
             "({migration_count} migration{} applied)",
             if migration_count == 1 { "" } else { "s" }
         );

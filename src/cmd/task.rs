@@ -90,13 +90,13 @@ pub async fn cmd_task(
             serde_json::from_str(raw).map_err(|e| anyhow::anyhow!("invalid --action JSON: {e}"))?;
         let obs = execute_action(&action, &CmdFetcher { format }).await?;
         if as_json {
-            println!("{}", serde_json::to_string_pretty(&obs)?);
+            outln!("{}", serde_json::to_string_pretty(&obs)?);
         } else {
             if let Some(err) = &obs.error {
                 diag!("[task] rung {} did not complete: {err}", obs.rung);
             }
             if !obs.content.is_empty() {
-                println!("{}", obs.content);
+                outln!("{}", obs.content);
             }
         }
         return Ok(());
@@ -118,9 +118,9 @@ pub async fn cmd_task(
         discovered_apis,
     };
     if as_json {
-        println!("{}", serde_json::to_string_pretty(&outcome)?);
+        outln!("{}", serde_json::to_string_pretty(&outcome)?);
     } else {
-        println!("{}", outcome.content);
+        outln!("{}", outcome.content);
         if !outcome.discovered_apis.is_empty() {
             diag!(
                 "\n[task] {} rung-1 API candidate(s) discovered (use --json to see them)",
