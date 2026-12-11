@@ -568,6 +568,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let _ = child.kill();
+        let _ = child.wait();
         assert!(
             shown.contains("Login details received"),
             "the browser shows the success page, not: {shown:?}"

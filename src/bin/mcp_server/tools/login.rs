@@ -205,7 +205,7 @@ impl LoginTool {
             save_login_session(session_name, &mut output).await;
         }
 
-        redacted_report(&self.url, &result, output, &redact)
+        redacted_report(&self.url, &result, &output, &redact)
     }
 }
 
@@ -213,7 +213,7 @@ impl LoginTool {
 fn redacted_report(
     url: &str,
     result: &nab::LoginResult,
-    output: String,
+    output: &str,
     redact: &Redactor,
 ) -> Result<CallToolResult, CallToolError> {
     let result = nab::LoginResult {
@@ -222,7 +222,7 @@ fn redacted_report(
         body: redact.apply(&result.body),
         message: redact.apply(&result.message),
     };
-    login_report(&redact.apply(url), &result, redact.apply(&output))
+    login_report(&redact.apply(url), &result, redact.apply(output))
 }
 
 /// Hides the password a login used from everything the tool returns: its
@@ -431,7 +431,7 @@ mod tests {
         let call = redacted_report(
             "https://example.com/login",
             &result,
-            format!("typed {password}\n"),
+            &format!("typed {password}\n"),
             &redact,
         )
         .expect("report builds");
