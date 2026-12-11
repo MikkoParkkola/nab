@@ -2018,10 +2018,35 @@ mod tests {
 
     /// Stubs must run even while other test threads fork: a fork that
     /// inherits a stub's open write descriptor makes its exec fail with
-    /// ETXTBSY (MIK-11296).
+    /// ETXTBSY (MIK-11296). The fork storm runs in its own test process, so
+    /// it cannot disturb the rest of the suite (other descriptors inherited
+    /// across fork, such as the telemetry lock, would otherwise flake).
     #[cfg(target_os = "linux")]
     #[test]
     fn stub_programs_run_while_other_threads_fork() {
+        let test_path = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest);
+        let name = format!("{test_path}::stub_programs_survive_a_fork_storm");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{name} in its own process: {}\n{stdout}\n{stderr}",
+            output.status
+        );
+    }
+
+    /// The fork storm behind `stub_programs_run_while_other_threads_fork`;
+    /// run only in its own process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "fork storm: run in its own process by stub_programs_run_while_other_threads_fork"]
+    fn stub_programs_survive_a_fork_storm() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
