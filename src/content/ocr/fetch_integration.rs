@@ -10,6 +10,9 @@
 //! `~/Library/Application Support/nab/cache/ocr/<sha256>.txt`.
 //! Cache TTL: 30 days.  Files older than 30 days are re-OCR'd and overwritten.
 //!
+//! A second, URL-keyed pointer `url-<sha256(url)>.ref` (valid 24 h) names the
+//! content hash, so a repeat fetch of the same image URL skips the download.
+//!
 //! ## Budget
 //!
 //! At most [`MAX_IMAGES_PER_PAGE`] images are OCR'd per fetch call, within
@@ -39,6 +42,11 @@ const MIN_ALT_TEXT_LEN: usize = 20;
 
 /// Cache TTL: 30 days in seconds.
 const CACHE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// How long an image URL's pointer to its cached text stays valid (24 h). The
+/// URL is trusted without a request, so this bounds how stale an image that
+/// changed behind the same URL can be.
+const URL_REF_TTL: Duration = Duration::from_hours(24);
 
 /// Wall-clock budget for the whole OCR stage of one fetch: image downloads
 /// plus recognition. A cold Apple Vision call blocked for 57 s and over 110 s
@@ -191,6 +199,11 @@ impl FetchOcrEnricher {
 
     /// OCR a single image URL, consulting the cache first.
     async fn ocr_url(&self, url: &str, http_client: &reqwest::Client) -> Result<Option<String>> {
+        // URL ref hit: no download at all.
+        if let Some(text) = self.read_url_ref(url) {
+            return Ok(Some(text));
+        }
+
         // Fetch image bytes.
         let bytes = http_client
             .get(url)
@@ -210,6 +223,7 @@ impl FetchOcrEnricher {
 
         // Cache hit?
         if let Some(cached) = read_cache(&cache_path) {
+            self.write_url_ref(url, &hash);
             return Ok(Some(cached));
         }
 
@@ -223,12 +237,54 @@ impl FetchOcrEnricher {
         let text = result.text;
 
         // Persist to cache regardless of whether text is empty.
-        if let Err(e) = std::fs::write(&cache_path, &text) {
-            tracing::debug!("OCR cache write failed for {hash}: {e}");
+        match write_atomic(&cache_path, text.as_bytes()) {
+            Ok(()) => self.write_url_ref(url, &hash),
+            Err(e) => tracing::debug!("OCR cache write failed for {hash}: {e}"),
         }
 
         Ok(Some(text))
     }
+
+    fn url_ref_path(&self, url: &str) -> PathBuf {
+        self.cache_dir
+            .join(format!("url-{}.ref", hex_sha256(url.as_bytes())))
+    }
+
+    /// Text for `url` via its pointer file, or `None` (missing, expired,
+    /// malformed, or its text file gone or stale). Never errors: the caller
+    /// then takes the normal download path.
+    fn read_url_ref(&self, url: &str) -> Option<String> {
+        let path = self.url_ref_path(url);
+        let age = SystemTime::now()
+            .duration_since(std::fs::metadata(&path).ok()?.modified().ok()?)
+            .ok()?;
+        if age > URL_REF_TTL {
+            return None;
+        }
+        let hash = std::fs::read_to_string(&path).ok()?;
+        // The hash becomes a file name: accept exactly 64 hex characters.
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        read_cache(&self.cache_dir.join(format!("{hash}.txt")))
+    }
+
+    /// Point `url` at the content hash whose text is already on disk.
+    fn write_url_ref(&self, url: &str, hash: &str) {
+        if let Err(e) = write_atomic(&self.url_ref_path(url), hash.as_bytes()) {
+            tracing::debug!("OCR URL ref write failed: {e}");
+        }
+    }
+}
+
+/// Write `bytes` to `path` through a same-directory temp file and a rename, so
+/// a concurrent reader never sees a half-written file.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 // ─── Image candidate extraction ───────────────────────────────────────────────
@@ -742,7 +798,7 @@ mod tests {
         ) -> Result<crate::content::ocr::OcrResult, crate::content::ocr::OcrError> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.stall {
-                std::future::pending().await
+                std::future::pending::<()>().await;
             }
             Ok(crate::content::ocr::OcrResult {
                 text: self.text.to_string(),
@@ -923,6 +979,82 @@ mod tests {
         assert!(r.fetch().await.is_empty());
         assert_eq!(count(&r.http_hits), 1, "empty-text image downloaded again");
         assert_eq!(count(&r.engine_calls), 1);
+    }
+
+    /// Engine that fails at once.
+    struct FailEngine;
+
+    #[async_trait::async_trait]
+    impl OcrEngine for FailEngine {
+        fn name(&self) -> &'static str {
+            "fail"
+        }
+        fn supported_languages(&self) -> &'static [&'static str] {
+            &["*"]
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn ocr_image(
+            &self,
+            _bytes: &[u8],
+        ) -> Result<crate::content::ocr::OcrResult, crate::content::ocr::OcrError> {
+            Err(crate::content::ocr::OcrError::Framework("boom".into()))
+        }
+    }
+
+    /// An engine error that arrives in time must not cache anything.
+    #[tokio::test]
+    async fn engine_error_writes_no_ref_or_text() {
+        let mut r = rig("x", false).await;
+        r.enricher = FetchOcrEnricher::with_engine_and_cache(
+            Arc::new(FailEngine),
+            r.cache.path().to_path_buf(),
+            MAX_IMAGES_PER_PAGE,
+        );
+        assert!(r.fetch().await.is_empty());
+        assert_eq!(std::fs::read_dir(r.cache.path()).expect("dir").count(), 0);
+    }
+
+    /// A fresh ref whose text file passed the 30 d TTL falls through.
+    #[tokio::test]
+    async fn fresh_ref_with_expired_text_downloads_again() {
+        let r = rig("hello", false).await;
+        r.fetch().await;
+        let f = std::fs::File::options()
+            .write(true)
+            .open(r.txt_path())
+            .expect("txt exists");
+        f.set_modified(SystemTime::now() - Duration::from_hours(744))
+            .expect("set_modified");
+        drop(f);
+        assert_eq!(r.fetch().await.len(), 1);
+        assert_eq!(count(&r.http_hits), 2);
+    }
+
+    /// A ref that is not valid UTF-8 falls through without a panic.
+    #[tokio::test]
+    async fn non_utf8_url_ref_falls_through() {
+        let r = rig("hello", false).await;
+        std::fs::write(r.ref_path(), [0xff_u8, 0xfe, 0x00]).expect("write");
+        assert_eq!(r.fetch().await.len(), 1);
+        assert_eq!(count(&r.http_hits), 1);
+    }
+
+    /// An old content-cache entry gains a ref on a hit (no OCR), after which
+    /// the next fetch makes no request.
+    #[tokio::test]
+    async fn content_cache_hit_gains_url_ref() {
+        let r = rig("unused", false).await;
+        std::fs::write(r.txt_path(), "old entry").expect("seed txt");
+        assert_eq!(
+            r.fetch().await.get(&r.url).map(String::as_str),
+            Some("old entry")
+        );
+        assert_eq!(count(&r.engine_calls), 0);
+        assert!(r.ref_path().exists(), "hit did not write a ref");
+        r.fetch().await;
+        assert_eq!(count(&r.http_hits), 1);
     }
 
     // ── cache helpers ────────────────────────────────────────────────────────

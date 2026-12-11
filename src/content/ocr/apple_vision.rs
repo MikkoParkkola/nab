@@ -139,10 +139,13 @@ fn run_vision_ocr(image_bytes: &[u8]) -> Result<OcrResult, OcrError> {
     Ok(extract_results(&request))
 }
 
-/// Build a `VNRecognizeTextRequest` configured for high-accuracy recognition.
+/// Build a `VNRecognizeTextRequest` for fast recognition with language correction.
+///
+/// `Accurate` compiles a model for 15-57 s on first use, past the 3 s OCR stage
+/// budget of `nab fetch`, so its result never lands in the cache (MIK-11285).
 fn build_text_request() -> Retained<VNRecognizeTextRequest> {
     let request = VNRecognizeTextRequest::new();
-    request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
+    request.setRecognitionLevel(VNRequestTextRecognitionLevel::Fast);
     request.setUsesLanguageCorrection(true);
     request.setAutomaticallyDetectsLanguage(true);
     request
