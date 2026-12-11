@@ -1162,7 +1162,152 @@ pub(crate) fn html2md_parse(html: &str) -> String {
     for tag in ["script", "style"] {
         custom.insert(tag.into(), Box::new(|| Dropped));
     }
+    custom.insert("table".into(), Box::new(TableOut::default));
+    custom.insert("tr".into(), Box::new(|| RowEnd));
+    for tag in ["td", "th"] {
+        custom.insert(tag.into(), Box::new(|| CellEnd));
+    }
     html2md::parse_html_custom(html, &custom)
+}
+
+/// Widest colspan honoured; a hostile `colspan="999999"` must not size the output.
+const MAX_COLSPAN: usize = 32;
+
+/// Tables in markdown (MIK-11317). html2md pads each cell to its column's
+/// widest cell and re-renders nested tables inside cells, so a layout table
+/// (Hacker News: 33 KB in, 3.6 MB out) explodes. Here a table holding
+/// nested tables or block elements is layout: it is flattened to text, one
+/// line per row. Any other table is data: unpadded `|a|b|` rows, linear in
+/// the input.
+#[derive(Default)]
+struct TableOut {
+    flatten: bool,
+}
+
+fn has_layout_content(node: &html2md::Handle) -> bool {
+    node.children.borrow().iter().any(|child| {
+        matches!(&child.data, html2md::NodeData::Element { name, .. }
+            if matches!(&*name.local, "table" | "div" | "p" | "ul" | "ol" | "li" | "blockquote"
+                | "pre" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"))
+            || has_layout_content(child)
+    })
+}
+
+fn element_children<'a>(node: &'a html2md::Handle, names: &'a [&str]) -> Vec<html2md::Handle> {
+    node.children
+        .borrow()
+        .iter()
+        .filter(|c| {
+            matches!(&c.data, html2md::NodeData::Element { name, .. } if names.contains(&&*name.local))
+        })
+        .cloned()
+        .collect()
+}
+
+fn collect_rows(node: &html2md::Handle, rows: &mut Vec<html2md::Handle>) {
+    for child in node.children.borrow().iter() {
+        if matches!(&child.data, html2md::NodeData::Element { name, .. } if &*name.local == "tr") {
+            rows.push(child.clone());
+        } else {
+            collect_rows(child, rows);
+        }
+    }
+}
+
+/// One cell as a single markdown line: whitespace and `<br>` collapse to a
+/// space, `|` is escaped.
+fn cell_text(cell: &html2md::Handle) -> String {
+    let mut printer = html2md::StructuredPrinter::default();
+    html2md::walk(cell, &mut printer, &std::collections::HashMap::new());
+    printer
+        .data
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('|', "\\|")
+}
+
+fn data_table(table: &html2md::Handle) -> String {
+    let mut trs = Vec::new();
+    collect_rows(table, &mut trs);
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for tr in &trs {
+        let mut row = Vec::new();
+        for cell in element_children(tr, &["td", "th"]) {
+            let span = html2md::common::get_tag_attr(&cell, "colspan")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, MAX_COLSPAN);
+            row.push(cell_text(&cell));
+            row.extend(std::iter::repeat_n(String::new(), span - 1));
+        }
+        if !row.is_empty() {
+            rows.push(row);
+        }
+    }
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut out = String::new();
+    for (i, row) in rows.iter().enumerate() {
+        out.push('|');
+        for col in 0..width {
+            out.push_str(row.get(col).map_or("", String::as_str));
+            out.push('|');
+        }
+        out.push('\n');
+        if i == 0 {
+            out.push('|');
+            out.push_str(&"---|".repeat(width));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+impl html2md::TagHandler for TableOut {
+    fn handle(&mut self, tag: &html2md::Handle, printer: &mut html2md::StructuredPrinter) {
+        self.flatten = has_layout_content(tag);
+        printer.insert_newline();
+        if !self.flatten {
+            printer.insert_newline();
+            printer.append_str(&data_table(tag));
+        }
+    }
+
+    fn after_handle(&mut self, printer: &mut html2md::StructuredPrinter) {
+        if self.flatten {
+            printer.insert_newline();
+        }
+    }
+
+    fn skip_descendants(&self) -> bool {
+        !self.flatten
+    }
+}
+
+/// End of a flattened table row: one line per row.
+struct RowEnd;
+
+impl html2md::TagHandler for RowEnd {
+    fn handle(&mut self, _tag: &html2md::Handle, _printer: &mut html2md::StructuredPrinter) {}
+
+    fn after_handle(&mut self, printer: &mut html2md::StructuredPrinter) {
+        let kept = printer.data.trim_end_matches(' ').len();
+        printer.data.truncate(kept);
+        printer.insert_newline();
+    }
+}
+
+/// End of a flattened table cell: a space before the next cell.
+struct CellEnd;
+
+impl html2md::TagHandler for CellEnd {
+    fn handle(&mut self, _tag: &html2md::Handle, _printer: &mut html2md::StructuredPrinter) {}
+
+    fn after_handle(&mut self, printer: &mut html2md::StructuredPrinter) {
+        if !printer.data.is_empty() && !printer.data.ends_with(['\n', ' ']) {
+            printer.append_str(" ");
+        }
+    }
 }
 
 /// An image as markdown, always: `![alt](src "title")`, escaping the URL
@@ -1507,13 +1652,16 @@ mod table_tests {
 
     /// Hacker News shape: a layout table whose one cell holds a story table.
     fn hn_style(stories: usize) -> String {
+        use std::fmt::Write as _;
         let mut rows = String::new();
         for i in 0..stories {
-            rows.push_str(&format!(
+            write!(
+                rows,
                 "<tr class='athing'><td class='title'><span class='rank'>{i}.</span></td>\
                  <td><a href='https://example.com/{i}'>Story title number {i}</a></td></tr>\
                  <tr><td colspan='2'><span class='subline'>{i} points by someone</span></td></tr>"
-            ));
+            )
+            .unwrap();
         }
         format!(
             "<html><body><table id='hnmain'><tr><td><table>{rows}</table></td></tr>\
@@ -1567,7 +1715,8 @@ mod table_tests {
 
     #[test]
     fn newline_and_br_in_cell_become_a_space() {
-        let md = html2md_parse("<table><tr><th>h</th></tr><tr><td>one<br>two\nthree</td></tr></table>");
+        let md =
+            html2md_parse("<table><tr><th>h</th></tr><tr><td>one<br>two\nthree</td></tr></table>");
         assert!(md.contains("|one two three|"), "{md}");
     }
 
