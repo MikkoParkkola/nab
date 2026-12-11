@@ -2041,9 +2041,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut busy = 0;
         for i in 0..2000 {
-            let sub = dir.path().join(i.to_string());
-            std::fs::create_dir(&sub).unwrap();
-            let stub = stub_program(&sub, "exit 0");
+            let stub_dir = dir.path().join(i.to_string());
+            std::fs::create_dir(&stub_dir).unwrap();
+            let stub = stub_program(&stub_dir, "exit 0");
             match std::process::Command::new(&stub).status() {
                 Err(e) if e.raw_os_error() == Some(ETXTBSY) => busy += 1,
                 other => assert!(other.unwrap().success()),
