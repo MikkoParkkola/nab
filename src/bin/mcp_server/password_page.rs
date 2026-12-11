@@ -4,6 +4,7 @@
 //! it through URL-mode elicitation: the client opens this page in the user's
 //! browser and the password goes from the page straight to nab.
 
+use std::fmt::Write as _;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -53,10 +54,13 @@ impl PasswordPage {
     ) -> io::Result<(Self, oneshot::Receiver<Zeroizing<String>>)> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        let token: String = rand::random::<[u8; 32]>()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let token =
+            rand::random::<[u8; 32]>()
+                .iter()
+                .fold(String::with_capacity(64), |mut hex, b| {
+                    let _ = write!(hex, "{b:02x}");
+                    hex
+                });
         let (tx, rx) = oneshot::channel();
         let (stop, mut stopped) = watch::channel(false);
         let stop = Arc::new(stop);
@@ -82,7 +86,7 @@ impl PasswordPage {
             // A drain bound: a stuck connection must not keep the port bound.
             tokio::select! {
                 _ = serve => {}
-                _ = async {
+                () = async {
                     let _ = done.wait_for(|v| *v).await;
                     tokio::time::sleep(DRAIN).await;
                 } => {}
@@ -248,7 +252,7 @@ mod tests {
     use std::time::Duration;
 
     fn http() -> reqwest::Client {
-        reqwest::Client::builder()
+        nab::tls::reqwest_builder(nab::tls::Alpn::Http1)
             .no_proxy()
             .timeout(Duration::from_secs(5))
             .build()

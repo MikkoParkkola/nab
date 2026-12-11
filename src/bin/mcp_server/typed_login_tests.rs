@@ -108,7 +108,7 @@ fn username_answer() -> ClientMessage {
 fn type_into_page_later(target: String, password: &'static str) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let browser = reqwest::Client::builder()
+        let browser = nab::tls::reqwest_builder(nab::tls::Alpn::Http1)
             .no_proxy()
             .build()
             .expect("client");
