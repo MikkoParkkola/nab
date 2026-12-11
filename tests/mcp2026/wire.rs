@@ -12,7 +12,8 @@ pub const GREATER: &str = "2026-08-01";
 
 pub const TWO: Duration = Duration::from_secs(2);
 pub const LISTENER: Duration = Duration::from_secs(60);
-pub const REMOTE: Duration = Duration::from_secs(180);
+/// A call that waits on a remote host or handles a large body.
+pub const SLOW: Duration = Duration::from_secs(180);
 pub const WATCH: Duration = Duration::from_secs(75);
 pub const READY_CAP: Duration = Duration::from_secs(45);
 
