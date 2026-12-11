@@ -365,6 +365,12 @@ impl Default for MfaHandler {
     }
 }
 
+const BOX_TOP: &str = "┌─────────────────────────────────────────────────────────────────┐";
+const BOX_RULE: &str = "├─────────────────────────────────────────────────────────────────┤";
+const BOX_BLANK: &str = "│                                                                 │";
+const BOX_HELP: &str = "│  Enter code (or press Enter when done, 'c' to cancel):         │";
+const BOX_BOTTOM: &str = "└─────────────────────────────────────────────────────────────────┘";
+
 /// Draw the 2FA prompt box and the `  > ` prompt on `out`.
 fn write_prompt(
     out: &mut impl Write,
@@ -373,18 +379,18 @@ fn write_prompt(
     timeout_secs: u64,
 ) -> io::Result<()> {
     writeln!(out)?;
-    writeln!(out, "┌─────────────────────────────────────────────────────────────────┐")?;
+    writeln!(out, "{BOX_TOP}")?;
     writeln!(out, "│  MicroFetch: 2FA required for {domain:<32} │")?;
-    writeln!(out, "├─────────────────────────────────────────────────────────────────┤")?;
+    writeln!(out, "{BOX_RULE}")?;
     writeln!(out, "│  {instruction:<63} │")?;
-    writeln!(out, "│                                                                 │")?;
+    writeln!(out, "{BOX_BLANK}")?;
     writeln!(
         out,
         "│  Timeout: {timeout_secs:>3}s                                                 │"
     )?;
-    writeln!(out, "├─────────────────────────────────────────────────────────────────┤")?;
-    writeln!(out, "│  Enter code (or press Enter when done, 'c' to cancel):         │")?;
-    writeln!(out, "└─────────────────────────────────────────────────────────────────┘")?;
+    writeln!(out, "{BOX_RULE}")?;
+    writeln!(out, "{BOX_HELP}")?;
+    writeln!(out, "{BOX_BOTTOM}")?;
     write!(out, "  > ")?;
     out.flush()
 }
@@ -534,7 +540,10 @@ mod tests {
         assert!(text.contains("2FA required for example.com"), "{text}");
         assert!(text.contains("Approve in your bank app"), "{text}");
         assert!(text.contains("Timeout:  90s"), "{text}");
-        assert!(text.ends_with("  > "), "the prompt leaves the cursor after the arrow");
+        assert!(
+            text.ends_with("  > "),
+            "the prompt leaves the cursor after the arrow"
+        );
     }
 
     #[test]
