@@ -8,13 +8,13 @@
 //! For Phase 1 the engine is implemented via direct objc2 bindings. The
 //! Vision framework is always available on macOS 13+.
 //!
-//! # Supported languages (`VNRecognizeTextRequestRevision3`)
+//! # Supported languages (Fast level, `VNRecognizeTextRequestRevision3`)
 //!
-//! `en`, `fr`, `it`, `de`, `es`, `pt`, `zh-Hans`, `zh-Hant`, `ja`, `ko`,
-//! `ru`, `uk`, `th`, `vi`, `ar`.
+//! `en`, `fr`, `it`, `de`, `es`, `pt`. The Fast level cannot read CJK,
+//! Cyrillic, Arabic, Thai or Vietnamese; the Accurate level can, but compiles a
+//! model for 15-57 s on first use (MIK-11285).
 //!
-//! Finnish (`fi`) and Swedish (`sv`) are not supported by Apple Vision OCR.
-//! Use `Tesseract` or `PaddleOCR` (Phase 3) for these languages.
+//! Finnish (`fi`) and Swedish (`sv`) are not read at the Fast level.
 
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -28,14 +28,13 @@ use super::{OcrEngine, OcrError, OcrRegion, OcrResult};
 
 // ─── Language constants ───────────────────────────────────────────────────────
 
-/// Languages supported by `VNRecognizeTextRequestRevision3`.
+/// Languages the Fast level of `VNRecognizeTextRequestRevision3` reads.
 ///
-/// Excludes fi and sv — Vision's OCR does not support these.
-/// (Parakeet ASR supports them but OCR is a separate pipeline.)
-const SUPPORTED_LANGUAGES: &[&str] = &[
-    "en", "fr", "it", "de", "es", "pt", "zh-Hans", "zh-Hant", "ja", "ko", "ru", "uk", "th", "vi",
-    "ar",
-];
+/// From `supportedRecognitionLanguages` on a Fast request (macOS, revision 3,
+/// probed 2026-12-11). The Accurate level adds CJK, Cyrillic, Arabic and more,
+/// but its first use compiles a model for 15-57 s, past the fetch OCR budget
+/// (MIK-11285), so those scripts get no text.
+const SUPPORTED_LANGUAGES: &[&str] = &["en", "fr", "it", "de", "es", "pt"];
 
 // ─── Engine struct ────────────────────────────────────────────────────────────
 
@@ -254,19 +253,17 @@ mod tests {
         assert!(engine.is_available());
     }
 
-    /// `supported_languages()` includes key languages and excludes fi/sv.
+    /// `supported_languages()` lists exactly the Fast level's languages.
     #[test]
     fn supported_languages_correct_set() {
         let engine = AppleVisionEngine::new();
         let langs = engine.supported_languages();
 
-        // Must include these key languages
-        for required in &["en", "ja", "zh-Hans", "ko", "ar", "ru"] {
-            assert!(langs.contains(required), "missing language: {required}");
+        assert_eq!(langs, ["en", "fr", "it", "de", "es", "pt"]);
+        // Fast cannot read these, so they must not be advertised.
+        for absent in &["ja", "zh-Hans", "ko", "ar", "ru", "fi", "sv"] {
+            assert!(!langs.contains(absent), "{absent} must not be in list");
         }
-        // Must NOT include — Vision OCR does not support these
-        assert!(!langs.contains(&"fi"), "fi must not be in list");
-        assert!(!langs.contains(&"sv"), "sv must not be in list");
     }
 
     /// `OcrRegion` bounding box is a normalized `[f32; 4]`.
