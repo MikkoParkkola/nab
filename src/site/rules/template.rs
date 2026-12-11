@@ -126,13 +126,52 @@ fn strip_html(html: &str) -> String {
         }
     }
 
-    result
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
+    decode_entities(&result)
+}
+
+/// Decode HTML entities in one pass: named (`&amp;` `&lt;` `&gt;` `&quot;`
+/// `&apos;` `&nbsp;`), decimal (`&#34;`) and hex (`&#x2F;`). One pass keeps
+/// `&amp;lt;` as the literal text `&lt;` instead of decoding it twice.
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp + 1..];
+        let decoded = tail
+            .find(';')
+            .filter(|&semi| semi <= 8)
+            .and_then(|semi| decode_entity(&tail[..semi]).map(|ch| (ch, semi)));
+        if let Some((ch, semi)) = decoded {
+            out.push(ch);
+            rest = &tail[semi + 1..];
+        } else {
+            out.push('&');
+            rest = tail;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The character named by an entity body (the text between `&` and `;`).
+fn decode_entity(body: &str) -> Option<char> {
+    match body {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some(' '),
+        _ => {
+            let digits = body.strip_prefix('#')?;
+            let code = match digits.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => digits.parse().ok()?,
+            };
+            char::from_u32(code)
+        }
+    }
 }
 
 /// Truncate a string to at most `max_chars` characters, cutting at a word
@@ -195,7 +234,9 @@ fn has_unresolved_placeholder(s: &str) -> bool {
     false
 }
 
-/// Remove leading and trailing blank lines from a rendered line list.
+/// Remove leading and trailing blank lines, and collapse runs of blank lines
+/// to one (a template line dropped for a missing field leaves its blank
+/// separators behind).
 fn trim_blank_edges(lines: &[String]) -> String {
     let start = lines.iter().position(|l| !l.trim().is_empty()).unwrap_or(0);
     let end = lines
@@ -207,7 +248,14 @@ fn trim_blank_edges(lines: &[String]) -> String {
         return String::new();
     }
 
-    lines[start..end].join("\n")
+    let mut kept: Vec<&str> = Vec::with_capacity(end - start);
+    for line in &lines[start..end] {
+        let blank = line.trim().is_empty();
+        if !(blank && kept.last().is_some_and(|prev| prev.trim().is_empty())) {
+            kept.push(line);
+        }
+    }
+    kept.join("\n")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -228,6 +276,21 @@ mod tests {
     }
 
     // ── format_number ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn strip_html_decodes_entities_once() {
+        assert_eq!(
+            strip_html("<p>&#34;a&#34; &#x27;b&#X2F; &amp;lt; &nbsp;&bogus; &#xZZ; AT&T</p>"),
+            "\"a\" 'b/ &lt;  &bogus; &#xZZ; AT&T"
+        );
+    }
+
+    #[test]
+    fn dropped_lines_leave_no_run_of_blank_lines() {
+        let f = fields(&[("a", "one")]);
+        let out = render("{a}\n\n### {b}\n\n{b}\n\n---\n\nend", &f, "u");
+        assert_eq!(out, "one\n\n---\n\nend");
+    }
 
     #[test]
     fn format_number_below_thousand() {
