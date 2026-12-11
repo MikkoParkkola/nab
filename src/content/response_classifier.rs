@@ -450,7 +450,7 @@ fn classify_http_response_lower(status: u16, body_lower: &str) -> Option<Respons
 
     if (status == 403
         && (looks_like_login_wall(body_lower) || looks_like_password_gate(body_lower)))
-        || (looks_like_login_wall(body_lower) && looks_like_password_gate(body_lower))
+        || looks_like_login_page(body_lower)
     {
         return Some(ResponseDiagnostic {
             kind: ResponseDiagnosticKind::AuthRequired(AuthRequiredKind::LoginRequired),
@@ -635,6 +635,38 @@ fn looks_like_login_wall(body_lower: &str) -> bool {
             "sign in with",
         ],
     )
+}
+
+/// A login page needs a login-wall phrase and a real password input in the
+/// markup. Script and style text is ignored: bundles embed dialog strings such
+/// as "Sign in with" and "Forgot Password" on ordinary content pages (MIK-11318).
+fn looks_like_login_page(body_lower: &str) -> bool {
+    if !looks_like_login_wall(body_lower) {
+        return false;
+    }
+    let mut markup = String::with_capacity(body_lower.len());
+    let mut rest = body_lower;
+    while let Some(start) = ["<script", "<style"]
+        .iter()
+        .filter_map(|tag| rest.find(tag).map(|i| (i, *tag)))
+        .min_by_key(|(i, _)| *i)
+    {
+        let (i, tag) = start;
+        markup.push_str(&rest[..i]);
+        let close = format!("</{}>", &tag[1..]);
+        rest = rest[i..].find(&close).map_or("", |end| &rest[i + end + close.len()..]);
+    }
+    markup.push_str(rest);
+    looks_like_login_wall(&markup)
+        && contains_any(
+            &markup,
+            &[
+                "type=\"password\"",
+                "autocomplete=\"current-password\"",
+                "name=\"password\"",
+                "id=\"password\"",
+            ],
+        )
 }
 
 fn looks_like_password_gate(body_lower: &str) -> bool {
