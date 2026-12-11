@@ -2040,12 +2040,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pdftotext_output_is_returned_when_the_binary_works() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
-        let stub = dir.path().join("fake-pdftotext");
-        std::fs::write(&stub, "#!/bin/sh\necho recovered words\n").unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stub = stub_program(dir.path(), "echo recovered words");
         let (got, _) = run_pdftotext(stub.as_os_str(), b"%PDF-1.4").unwrap();
         assert!(got.contains("recovered words"), "got: {got}");
     }
@@ -2053,16 +2049,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn implausible_parse_uses_pdftotext_text_and_drops_the_warning() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::tempdir().unwrap();
-        let stub = dir.path().join("fake-pdftotext");
-        std::fs::write(
-            &stub,
-            "#!/bin/sh\necho text only poppler can read\nhead -c 3000 /dev/zero | tr '\\0' a\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stub = stub_program(
+            dir.path(),
+            "echo text only poppler can read\nhead -c 3000 /dev/zero | tr '\\0' a",
+        );
         let pdf = padded_pdf(b"BT\n(tiny) Tj\nET\n", 1_200_000);
 
         let md = convert_pdf(&pdf, "application/pdf", stub.as_os_str())
@@ -2093,15 +2084,131 @@ mod tests {
         assert!(md.contains("pdftotext is not installed"), "got: {md}");
     }
 
-    /// A shell script standing in for `pdftotext`.
+    /// A shell script standing in for `pdftotext`, the only way tests write
+    /// an executable. A short-lived `sh` writes and chmods it, so its write
+    /// descriptor never exists in this process: a fork by another test thread
+    /// cannot inherit it and make the stub's exec fail with ETXTBSY
+    /// (MIK-11296).
     #[cfg(unix)]
     fn stub_program(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::io::Write as _;
 
         let stub = dir.join("fake-pdftotext");
-        std::fs::write(&stub, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&stub)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success(), "could not write {stub:?}");
         stub
+    }
+
+    /// Stubs must run even while other test threads fork: a fork that
+    /// inherits a stub's open write descriptor makes its exec fail with
+    /// ETXTBSY (MIK-11296). The fork storm runs in its own test process, so
+    /// it cannot disturb the rest of the suite (other descriptors inherited
+    /// across fork, such as the telemetry lock, would otherwise flake).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stub_programs_run_while_other_threads_fork() {
+        let test_path = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, rest)| rest);
+        let name = format!("{test_path}::stub_programs_survive_a_fork_storm");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{name} in its own process: {}\n{stdout}\n{stderr}",
+            output.status
+        );
+    }
+
+    /// The fork storm behind `stub_programs_run_while_other_threads_fork`;
+    /// run only in its own process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "fork storm: run in its own process by stub_programs_run_while_other_threads_fork"]
+    fn stub_programs_survive_a_fork_storm() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        /// Stops and joins the forking threads however the test ends, so a
+        /// panic does not leave them spawning until the test binary exits.
+        struct Forkers {
+            stop: Arc<AtomicBool>,
+            threads: Vec<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for Forkers {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                for thread in self.threads.drain(..) {
+                    let _ = thread.join();
+                }
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let launched = Arc::new(AtomicUsize::new(0));
+        let first_error = Arc::new(Mutex::new(None::<String>));
+        let forkers = Forkers {
+            stop: Arc::clone(&stop),
+            threads: (0..8)
+                .map(|_| {
+                    let (stop, launched, first_error) = (
+                        Arc::clone(&stop),
+                        Arc::clone(&launched),
+                        Arc::clone(&first_error),
+                    );
+                    std::thread::spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            match std::process::Command::new("true").status() {
+                                Ok(_) => {
+                                    launched.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    if let Ok(mut first) = first_error.lock() {
+                                        first.get_or_insert_with(|| e.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    })
+                })
+                .collect(),
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let launched_before = launched.load(Ordering::Relaxed);
+        let mut busy = 0;
+        for i in 0..2000 {
+            let stub_dir = dir.path().join(i.to_string());
+            std::fs::create_dir(&stub_dir).unwrap();
+            let stub = stub_program(&stub_dir, "exit 0");
+            match std::process::Command::new(&stub).status() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => busy += 1,
+                other => assert!(other.unwrap().success()),
+            }
+        }
+        let competing = launched.load(Ordering::Relaxed) - launched_before;
+        drop(forkers);
+        assert!(
+            competing > 0,
+            "no competing process launched during the loop; first launch error: {:?}",
+            first_error.lock().map(|e| e.clone())
+        );
+        assert_eq!(busy, 0, "{busy} of 2000 stub runs failed with ETXTBSY");
     }
 
     #[cfg(unix)]
