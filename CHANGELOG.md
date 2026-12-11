@@ -120,12 +120,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
   separate browser context whose TCP traffic all goes through a proxy nab
   starts for that render. The proxy applies the SSRF policy the HTTP path
-  uses, including `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`, to every
-  request, redirect hop and HTTPS tunnel, and connects only to the address it
-  checked, so a name that later resolves elsewhere is not followed. A denied
-  target is refused before the browser is contacted. A denied page or
-  redirect hop fails the render before its DOM is read; a denied sub-resource
-  gets a fixed 403 and the page still renders. Each render may move at most
+  uses, including `NAB_SSRF_ALLOW_PRIVATE` / `NAB_SSRF_ALLOWLIST`, to each
+  plain-HTTP request and to the host and port of each HTTPS tunnel before it
+  connects, and connects only to the address it checked, so a name that later
+  resolves elsewhere is not followed. Traffic inside an HTTPS tunnel is not
+  inspected. A denied target is refused before the browser is contacted. A
+  detected main-frame denial prevents the render from returning DOM; a denied
+  sub-resource gets a fixed 403 and the page still renders. Each render may move at most
   80 MiB through the proxy and hold 32 connections; DNS lookups are bounded
   at 5 seconds, with at most 16 in flight across the process. Before
   navigating, nab checks that the browser's traffic really reaches its proxy
