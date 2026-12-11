@@ -2059,8 +2059,14 @@ mod tests {
         let prose = "A paragraph long enough to be real body text, ending with a full stop.";
         for (body, kept) in [
             ("9 min read\nListen\nSection\n-------", "Section\n-------"),
-            ("9 min read\nListen\nFollowing the market share", "Following the market share"),
-            ("[Intro](#intro)\n[Setup](#setup)\n[Usage](#usage)", "[Intro](#intro)\n[Setup](#setup)\n[Usage](#usage)"),
+            (
+                "9 min read\nListen\nFollowing the market share",
+                "Following the market share",
+            ),
+            (
+                "[Intro](#intro)\n[Setup](#setup)\n[Usage](#usage)",
+                "[Intro](#intro)\n[Setup](#setup)\n[Usage](#usage)",
+            ),
         ] {
             let md = format!("Title\n==========\n{body}\n{prose}");
             let (out, _) = clean_page_markdown(&md, BYLINE_META);
@@ -2076,7 +2082,9 @@ mod tests {
             "[A](https://x/a)\n[B](https://x/b)\n![Photo](https://i.example/p.jpg)\nCaption\n# Heading\n{body}"
         );
         assert_eq!(strip_leading_chrome(&md), (md.clone(), 0));
-        let nav = format!("Home\n[A](https://x/a)\n[B](https://x/b)\n[C](https://x/c)\n# Heading\n{body}");
+        let nav = format!(
+            "Home\n[A](https://x/a)\n[B](https://x/b)\n[C](https://x/c)\n# Heading\n{body}"
+        );
         assert_eq!(strip_leading_chrome(&nav), (nav.clone(), 0));
     }
 
