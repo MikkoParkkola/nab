@@ -8,7 +8,7 @@ pub async fn cmd_validate() -> Result<()> {
     println!("🧪 MicroFetch Validation Suite\n");
     println!("Testing against real websites with fail-fast approach:\n");
 
-    let client = AcceleratedClient::new_adaptive()?;
+    let client = AcceleratedClient::new()?;
 
     // Test 1: Basic fetch
     print!("1️⃣  Basic fetch (example.com)... ");
