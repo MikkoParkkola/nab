@@ -405,6 +405,33 @@ impl ApiRuleProvider {
         (HashMap::new(), refusals)
     }
 
+    /// Fill the fields the primary left missing or empty from the fallbacks,
+    /// returning the fallbacks that were refused.
+    async fn top_up_from_fallbacks(
+        &self,
+        fields: &mut HashMap<String, String>,
+        original_url: &str,
+        client: &AcceleratedClient,
+        cookies: Option<&str>,
+        prefetched_html: Option<&[u8]>,
+    ) -> Vec<(usize, u16)> {
+        let (fb_fields, refusals) = self
+            .apply_fallbacks(
+                original_url,
+                client,
+                cookies,
+                prefetched_html,
+                PrimaryAnswer::Content,
+            )
+            .await;
+        for (k, v) in fb_fields {
+            if fields.get(&k).is_none_or(String::is_empty) {
+                fields.insert(k, v);
+            }
+        }
+        refusals
+    }
+
     /// Whether a fallback has work to do: a field some fallback supplies is
     /// missing or empty after the primary.
     fn fallback_needed(&self, fields: &HashMap<String, String>) -> bool {
@@ -789,21 +816,9 @@ impl SiteProvider for ApiRuleProvider {
                 // supply that the primary left missing or empty (e.g., SE API
                 // returns metadata but not body without an app key).
                 if self.fallback_needed(&f) {
-                    let (fb_fields, refusals) = self
-                        .apply_fallbacks(
-                            url,
-                            client,
-                            cookies,
-                            prefetched_html,
-                            PrimaryAnswer::Content,
-                        )
+                    fallback_refusals = self
+                        .top_up_from_fallbacks(&mut f, url, client, cookies, prefetched_html)
                         .await;
-                    for (k, v) in fb_fields {
-                        if f.get(&k).is_none_or(String::is_empty) {
-                            f.insert(k, v);
-                        }
-                    }
-                    fallback_refusals = refusals;
                 }
                 f
             }
