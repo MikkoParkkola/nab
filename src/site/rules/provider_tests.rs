@@ -625,6 +625,35 @@ async fn fallback_refusal_is_named_when_primary_lacks_the_body() {
 }
 
 #[tokio::test]
+async fn complete_primary_does_not_request_the_fallback() {
+    // The primary supplies every field the template uses: the HTML fallback
+    // must not be requested (a wasted round trip and a false warning).
+    let (port, seen) = serve_api_else_status(r#"{"title":"T","body":"B"}"#, 403).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let content = fallback_fixture_provider(LOCAL_BASE)
+        .extract(&url, &client, None, None)
+        .await
+        .expect("a complete primary succeeds");
+    assert_eq!(content.markdown, "T B");
+    assert_eq!(*seen.lock().unwrap(), ["/api ua=nab-fixture-agent"]);
+}
+
+#[tokio::test]
+async fn incomplete_primary_still_requests_the_fallback() {
+    let (port, seen) = serve_api_else_status(r#"{"title":"Only a title"}"#, 403).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let _ = fallback_fixture_provider(LOCAL_BASE)
+        .extract(&url, &client, None, None)
+        .await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["/api ua=nab-fixture-agent", "/page ua=nab-fixture-agent"]
+    );
+}
+
+#[tokio::test]
 async fn standard_client_requests_keep_the_callers_proxy() {
     // A caller that routes through a proxy (or Tor) must have the primary and
     // the fallback request go through it, never direct.
