@@ -2109,3 +2109,77 @@ fn extract_items_array_errors_on_non_array_value() {
         "expected path in error, got: {err}"
     );
 }
+
+// ── Hacker News item page (MIK-11309) ─────────────────────────────────────
+
+/// The shipped `hackernews.toml` item rule, its Algolia endpoint swapped for a
+/// local server on the standard client.
+fn hackernews_item_on(port: u16) -> ApiRuleProvider {
+    make_provider(
+        &include_str!("defaults/hackernews.toml")
+            .replace(
+                "https://hn.algolia.com/api/v1/items/$1",
+                &format!("http://127.0.0.1:{port}/api"),
+            )
+            .replace("[request]\n", "[request]\nclient = \"standard\"\n"),
+    )
+}
+
+#[tokio::test]
+async fn hackernews_item_renders_up_to_three_top_comments() {
+    let (port, _seen) = serve_api_else_status(
+        r#"{"title":"Y Combinator","author":"pg","points":57,"url":"http://ycombinator.com",
+            "created_at":"2006-10-09","type":"story","children":[
+            {"author":"sama","text":"<p>first comment</p>"},
+            {"author":"dang","text":"<p>second comment</p>"},
+            {"author":"patio11","text":"<p>third comment</p>"},
+            {"author":"extra","text":"<p>fourth comment</p>"}]}"#,
+        404,
+    )
+    .await;
+    let client = AcceleratedClient::new().unwrap();
+    let out = hackernews_item_on(port)
+        .extract(
+            "https://news.ycombinator.com/item?id=1",
+            &client,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .markdown;
+    for expected in [
+        "sama",
+        "first comment",
+        "dang",
+        "second comment",
+        "patio11",
+        "third comment",
+    ] {
+        assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
+    }
+    assert!(!out.contains("fourth comment"), "{out}");
+}
+
+#[tokio::test]
+async fn hackernews_item_without_comments_has_no_comment_heading() {
+    let (port, _seen) = serve_api_else_status(
+        r#"{"title":"Y Combinator","author":"pg","points":57,"url":"http://ycombinator.com",
+            "created_at":"2006-10-09","type":"story","children":[]}"#,
+        404,
+    )
+    .await;
+    let client = AcceleratedClient::new().unwrap();
+    let out = hackernews_item_on(port)
+        .extract(
+            "https://news.ycombinator.com/item?id=1",
+            &client,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .markdown;
+    assert!(!out.contains("Comment"), "{out}");
+    assert!(out.contains("Y Combinator"), "{out}");
+}
