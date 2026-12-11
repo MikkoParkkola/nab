@@ -957,7 +957,8 @@ mod tests {
         assert!(response(false).cap_note().is_none());
     }
 
-    /// A response with the given status, `Content-Range` and body length.
+    /// A response with the given status, `Content-Range` and body length, as
+    /// an undecoded body arrives: its `Content-Length` is the body length.
     fn ranged(
         status: u16,
         content_type: &str,
@@ -965,18 +966,60 @@ mod tests {
         body_len: usize,
         truncated: bool,
     ) -> SafeFetchResponse {
+        let mut headers = vec![("content-length".to_string(), body_len.to_string())];
+        headers.extend(content_range.map(|value| ("content-range".to_string(), value.to_string())));
         SafeFetchResponse {
             status: StatusCode::from_u16(status).unwrap(),
             version: reqwest::Version::HTTP_11,
             url: "http://example.test/".parse().unwrap(),
             content_type: content_type.to_string(),
-            headers: content_range
-                .map(|value| vec![("content-range".to_string(), value.to_string())])
-                .unwrap_or_default(),
+            headers,
             body: Bytes::from(vec![b'x'; body_len]),
             truncated,
             redirect_count: 0,
         }
+    }
+
+    #[test]
+    fn a_content_range_that_is_not_strictly_well_formed_cannot_be_verified() {
+        let cases = [
+            ("signed first byte", "bytes +0-99/100", 100),
+            ("signed total", "bytes 0-99/+100", 100),
+            ("spaces inside the span", "bytes 0 - 99/100", 100),
+            ("trailing junk", "bytes 0-99/100 junk", 100),
+            ("last byte at the total", "bytes 0-100/100", 101),
+        ];
+        for (label, range, len) in cases {
+            let note = ranged(206, "application/pdf", Some(range), len, false).cap_note();
+            assert!(
+                note.as_deref()
+                    .is_some_and(|n| n.contains("cannot be verified")),
+                "{label}: {note:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_206_with_two_content_ranges_cannot_be_verified() {
+        let mut response = ranged(206, "application/pdf", Some("bytes 0-99/100"), 100, false);
+        response
+            .headers
+            .push(("content-range".to_string(), "bytes 0-49/100".to_string()));
+        let note = response.cap_note();
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("cannot be verified")),
+            "{note:?}"
+        );
+    }
+
+    #[test]
+    fn a_206_that_kept_no_bytes_says_so() {
+        let note = ranged(206, "application/pdf", Some("bytes 0-99/1000"), 0, false)
+            .cap_note()
+            .unwrap();
+        assert!(note.contains("no bytes"), "{note}");
+        assert!(!note.contains("0-0"), "{note}");
     }
 
     #[test]
@@ -1068,6 +1111,16 @@ mod tests {
     /// Serves `body` (already encoded, with `extra` headers) and fetches it
     /// through `request_safe` with the given body cap.
     async fn fetch_capped(body: Vec<u8>, extra: &[(&str, &str)], cap: usize) -> SafeFetchResponse {
+        fetch_capped_with_status("HTTP/1.1 200 OK", body, extra, cap).await
+    }
+
+    /// [`fetch_capped`] answering with the given status line.
+    async fn fetch_capped_with_status(
+        status_line: &'static str,
+        body: Vec<u8>,
+        extra: &[(&str, &str)],
+        cap: usize,
+    ) -> SafeFetchResponse {
         let mut headers = vec![("Content-Type".to_string(), "text/plain".to_string())];
         headers.extend(
             extra
@@ -1075,7 +1128,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
         );
         let (base_url, server) = spawn_test_server(1, move |_| TestResponse {
-            status_line: "HTTP/1.1 200 OK",
+            status_line,
             headers: headers.clone(),
             body: body.clone(),
         })
@@ -1140,6 +1193,41 @@ mod tests {
         let exact = fetch_capped(wire, &[("Content-Encoding", "gzip")], 4096).await;
         assert_eq!(exact.body.len(), 4096);
         assert!(!exact.truncated);
+    }
+
+    #[tokio::test]
+    async fn a_decoded_206_is_not_proven_whole_by_its_decoded_length() {
+        // Content-Range counts encoded bytes; this one names the decoded
+        // length, which a decoded-length comparison would wrongly accept.
+        let wire = gzip(&[b'a'; 4096]);
+        let response = fetch_capped_with_status(
+            "HTTP/1.1 206 Partial Content",
+            wire,
+            &[
+                ("Content-Encoding", "gzip"),
+                ("Content-Range", "bytes 0-4095/4096"),
+            ],
+            DEFAULT_MAX_BODY_SIZE,
+        )
+        .await;
+        assert_eq!(response.body.len(), 4096);
+        let note = response.cap_note();
+        assert!(
+            note.as_deref().is_some_and(|n| n.contains("PARTIAL")),
+            "{note:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_undecoded_206_covering_the_whole_body_is_whole() {
+        let response = fetch_capped_with_status(
+            "HTTP/1.1 206 Partial Content",
+            b"0123456789".to_vec(),
+            &[("Content-Range", "bytes 0-9/10")],
+            DEFAULT_MAX_BODY_SIZE,
+        )
+        .await;
+        assert_eq!(response.cap_note(), None);
     }
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::{Arc, Mutex};

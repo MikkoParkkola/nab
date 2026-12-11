@@ -2203,11 +2203,50 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pdftotext_output_that_was_cut_says_nothing_about_pages() {
-        let md = with_pdftotext_printing(
-            "printf 'marker text\\f\\f\\f'\nhead -c 3000000 /dev/zero | tr '\\0' a",
-        );
+        // The kept prefix ends on the third form feed, so it counts as three
+        // pages exactly as whole output would; only the discarded flag may
+        // stop the page statement.
+        let head = "marker text\u{c}\u{c}";
+        let fill = PDFTOTEXT_MAX_OUTPUT - head.len() - 1;
+        let kept = format!("{head}{}\u{c}", "a".repeat(fill));
+        assert_eq!(kept.len(), PDFTOTEXT_MAX_OUTPUT);
+        assert_eq!(form_feed_pages(&kept), Some((3, 2)));
+
+        let md = with_pdftotext_printing(&format!(
+            "printf 'marker text\\f\\f'\nhead -c {fill} /dev/zero | tr '\\0' a\n\
+             printf '\\f'\nhead -c 1000 /dev/zero | tr '\\0' b"
+        ));
         assert!(md.contains("marker text"), "got: {md}");
         assert!(!md.contains(" of 3 pages"), "got: {md}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_agreeing_pdftotext_page_count_is_kept_when_its_text_is_not_used() {
+        // pdftotext finds less text than the built-in reader ("tiny") but
+        // counts the same three pages as the page tree.
+        let dir = tempfile::tempdir().unwrap();
+        let stub = stub_program(dir.path(), "printf 'a\\f\\f\\f'");
+        let result = convert_pdf(&three_page_pdf(), "application/pdf", stub.as_os_str()).unwrap();
+
+        assert!(
+            result.markdown.contains("implausible"),
+            "{}",
+            result.markdown
+        );
+        assert!(
+            result.markdown.contains("no more text"),
+            "{}",
+            result.markdown
+        );
+        assert_eq!(result.page_count, Some(3), "{}", result.markdown);
+        // The pages-with-text line describes pdftotext's text, not the
+        // built-in text shown, so it stays out.
+        assert!(
+            !result.markdown.contains(" of 3 pages"),
+            "{}",
+            result.markdown
+        );
     }
 
     #[test]
@@ -2263,6 +2302,7 @@ mod tests {
             )
         };
         let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::new();
         for (id, body) in [
             (1, "<< /Type /Catalog /Pages 2 0 R >>".to_string()),
             (
@@ -2279,13 +2319,46 @@ mod tests {
                 "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
             ),
         ] {
+            offsets.push((id, pdf.len()));
             pdf.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
         }
+        offsets.push((8, pdf.len()));
         pdf.extend_from_slice(b"8 0 obj\n<< /Length 1200000 >>\nstream\n");
         pdf.extend(std::iter::repeat_n(b'%', 1_200_000));
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
-        pdf.extend_from_slice(b"trailer\n<< /Root 1 0 R /Size 10 >>\nstartxref\n0\n%%EOF\n");
+        // A real cross-reference table: one 20-byte entry per object 0..=9.
+        offsets.sort_unstable();
+        let xref_at = pdf.len();
+        pdf.extend_from_slice(b"xref\n0 10\n0000000000 65535 f \n");
+        for (_, offset) in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Root 1 0 R /Size 10 >>\nstartxref\n{xref_at}\n%%EOF\n")
+                .as_bytes(),
+        );
         pdf
+    }
+
+    #[test]
+    fn the_real_fixture_cross_reference_table_points_at_each_object() {
+        let pdf = real_three_page_pdf();
+        let text = String::from_utf8_lossy(&pdf);
+        let startxref: usize = text
+            .rsplit_once("startxref\n")
+            .and_then(|(_, rest)| rest.lines().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap();
+        assert!(pdf[startxref..].starts_with(b"xref\n0 10\n"));
+        let entries = &text[startxref + "xref\n0 10\n".len()..];
+        for (id, entry) in entries.lines().take(10).enumerate().skip(1) {
+            assert_eq!(entry.len(), 19, "entry {id}: {entry:?}");
+            let offset: usize = entry[..10].parse().unwrap();
+            assert!(
+                pdf[offset..].starts_with(format!("{id} 0 obj").as_bytes()),
+                "object {id} at {offset}"
+            );
+        }
     }
 
     #[test]

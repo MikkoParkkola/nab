@@ -766,3 +766,61 @@ fn fetch_structured_lists_emptied_sections_only_when_present() {
     let map = build_fetch_structured_v2(&params(&[]));
     assert!(!map.contains_key("emptied_sections"));
 }
+
+// ── session-backed fetch of a partial 206 ───────────────────────────────────
+
+/// Serves one `206` carrying the first 100 bytes of a 1000-byte PDF to the
+/// first request, as a proxy for any origin; returns the proxy URL.
+async fn spawn_partial_pdf_proxy() -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0_u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+        }
+        let mut body = b"%PDF-1.4\n".to_vec();
+        body.resize(100, b'%');
+        let mut response = b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/pdf\r\n\
+              Content-Range: bytes 0-99/1000\r\nContent-Length: 100\r\n\
+              Connection: close\r\n\r\n"
+            .to_vec();
+        response.extend_from_slice(&body);
+        stream.write_all(&response).await.unwrap();
+    });
+    (proxy, server)
+}
+
+#[tokio::test]
+async fn a_session_fetch_of_a_partial_206_below_the_cap_warns() {
+    let (proxy, server) = spawn_partial_pdf_proxy().await;
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::http(&proxy).unwrap())
+        .build()
+        .unwrap();
+
+    let page = crate::helpers::fetch_with_session_response(
+        &client,
+        "http://93.184.216.34/doc.pdf",
+        std::time::Instant::now(),
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    assert_eq!(page.body.len(), 100);
+    let note = page.download_note;
+    assert!(
+        note.as_deref()
+            .is_some_and(|n| n.contains("PARTIAL") && n.contains("of 1000")),
+        "{note:?}"
+    );
+}

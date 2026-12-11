@@ -1226,3 +1226,21 @@ fn a_206_covering_the_whole_file_is_saved() {
 
     assert_eq!(fs::read(&path).expect("saved"), body);
 }
+
+#[test]
+fn a_partial_pdf_is_flagged_partial_in_json_and_on_stderr() {
+    let mut body = b"%PDF-1.4\n".to_vec();
+    body.resize(100, b'%');
+    let (json, stderr) = fetch_json(partial_response(
+        "application/pdf",
+        "bytes 0-99/1000",
+        &body,
+    ));
+    assert!(
+        json["truncated"]
+            .as_str()
+            .is_some_and(|n| n.contains("PARTIAL") && n.contains("of 1000")),
+        "{json}"
+    );
+    assert!(stderr.contains("PARTIAL"), "{stderr}");
+}
