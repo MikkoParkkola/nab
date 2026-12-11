@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking (MCP):** the `login` tool no longer returns the signed-in page or
+  a `content` field. Its result is the status (`success` or `failed`), the
+  final URL, the message, and `session` and `session_saved`, with a line that
+  says how to read the page. A site can hide the typed or saved password in
+  the text it serves, in an encoding no filter can list, so the page is now
+  read by a separate `fetch` with the same `session` (the login saves its
+  cookies into that session). A login with no `session` keeps nothing for
+  `fetch`; pass one.
 - **Breaking (library):** `SiteRouter::try_extract` and
   `try_extract_with_html` return `Result<Option<SiteContent>>`. The error is
   the new `site::ReaderRefused` (HTTP 401, 403 or 429), so `nab fetch`,

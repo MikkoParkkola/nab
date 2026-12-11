@@ -103,7 +103,7 @@ impl PasswordPage {
 }
 
 /// HTML-escape a value for element text and attribute context.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -122,9 +122,10 @@ fn form_html(site: &str, username: &str) -> String {
     let (site, username) = (escape(site), escape(username));
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <title>nab: sign in to {site}</title>\
+         <title>nab: password for {site}</title>\
          <style>body{{font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto}}</style>\
-         </head><body><h1>Sign in to <bdi>{site}</bdi></h1>\
+         </head><body><h1>Sign in</h1>\
+         <p>Requested site: <strong><bdi>{site}</bdi></strong></p>\
          <p>Account: <strong><bdi>{username}</bdi></strong></p>\
          <form method=\"post\"><label>Password \
          <input type=\"password\" name=\"password\" required autofocus \
@@ -474,19 +475,26 @@ mod tests {
     async fn concurrent_posts_have_exactly_one_winner() {
         let (page, rx) = page().await;
         let url = page.url().to_owned();
-        let posts = (0..8).map(|i| {
-            let url = url.clone();
-            tokio::spawn(async move {
-                // A loser may find the listener already closed; that is not a win.
-                let sent = http()
-                    .post(&url)
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(format!("password=p{i}"))
-                    .send()
-                    .await;
-                sent.map_or(0, |res| res.status().as_u16())
+        // All eight start together: each waits at the barrier for the others,
+        // and every task is spawned before any result is awaited.
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+        let posts: Vec<_> = (0..8)
+            .map(|i| {
+                let url = url.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    // A loser may find the listener already closed; that is not a win.
+                    let sent = http()
+                        .post(&url)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(format!("password=p{i}"))
+                        .send()
+                        .await;
+                    sent.map_or(0, |res| res.status().as_u16())
+                })
             })
-        });
+            .collect();
         let mut ok = 0;
         for p in posts {
             if p.await.expect("join") == 200 {

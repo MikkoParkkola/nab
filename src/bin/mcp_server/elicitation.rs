@@ -164,7 +164,7 @@ async fn collect_password(
         runtime.request_elicitation(ElicitRequestParams::UrlParams(ElicitRequestUrlParams::new(
             id.clone(),
             format!(
-                "Enter the password for {username} at {site} on the page that opens. \
+                "Enter the password for {username} at the requested site {site} on the page that opens. \
                  It goes to nab directly and never through this chat."
             ),
             page.url().to_owned(),

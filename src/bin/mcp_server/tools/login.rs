@@ -11,7 +11,6 @@ use rust_mcp_sdk::schema::{
 use serde::{Deserialize, Serialize};
 
 use nab::auth::{Credential, HostCheck, SavedLogin};
-use nab::content::ContentRouter;
 use nab::login::login_with_password;
 use nab::{AcceleratedClient, LoginFlow, OnePasswordAuth};
 
@@ -19,21 +18,22 @@ use crate::elicitation::{
     elicit_credential_choice, elicit_credentials, elicit_oauth_url, is_oauth_redirect,
     oauth_service_name, resolve_login_cookies,
 };
-use crate::structured::{TOOL_TRUNCATION_LIMIT, truncate_markdown};
 use crate::tools::client::{save_login_session, session_login_client};
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
 
 #[mcp_tool(
     name = "login",
-    description = "Auto-login to a website using 1Password credentials.
+    description = "Auto-login to a website.
 
-Detects login form, retrieves credentials from 1Password, fills and submits,
-handles MFA/2FA with TOTP. Returns the authenticated page content.
+Detects the login form and signs in with a 1Password login (MFA/2FA with TOTP
+is handled); when no login is saved, asks the user for a username, then for the
+password on a page nab opens in their browser (that needs a local stdio session
+and a client that supports URL-mode elicitation).
 
-Requires: 1Password CLI (op) installed and authenticated.
-
-Returns: Final page content after login (markdown-converted).",
+Returns: the login status (success or failed), the final URL and whether the
+named `session` was saved. It does not return the page: to read the signed-in
+page, call `fetch` with the same `session`.",
     read_only_hint = false,
     open_world_hint = true
 )]
@@ -201,30 +201,35 @@ impl LoginTool {
             }
         }
         .map_err(|e| CallToolError::from_message(redact.apply(&e.to_string())))?;
-        if let Some(ref session_name) = self.session {
-            save_login_session(session_name, &mut output).await;
-        }
+        // `Some((name, saved))` when the login ran in a named session.
+        let session = match self.session {
+            Some(ref name) => {
+                let saved = save_login_session(name, &mut output).await;
+                Some((name.as_str(), saved))
+            }
+            None => None,
+        };
 
-        redacted_report(&self.url, &result, &output, &redact)
+        redacted_report(&self.url, &result, &output, session, &redact)
     }
 }
 
-/// [`login_report`] with the password removed from every part of it.
+/// [`login_report`] with the password removed from the texts a site can
+/// influence: the final URL and the message (errors get the same treatment).
 fn redacted_report(
     url: &str,
     result: &nab::LoginResult,
     output: &str,
+    session: Option<(&str, bool)>,
     redact: &Redactor,
 ) -> Result<CallToolResult, CallToolError> {
     let result = nab::LoginResult {
         success: result.success,
-        final_url: result.final_url.clone(),
-        body: redact.apply(&result.body),
-        message: result.message.clone(),
+        final_url: redact.apply(&result.final_url),
+        body: String::new(),
+        message: redact.apply(&result.message),
     };
-    login_report(&redact.apply(url), &result, redact.apply(output), &|text| {
-        redact.apply(text)
-    })
+    login_report(&redact.apply(url), &result, redact.apply(output), session)
 }
 
 /// Hides the password a login used from everything the tool returns: its
@@ -252,7 +257,7 @@ impl Redactor {
             lower_hex_escapes(&percent_encoded),
             form_encoded,
             percent_encoded,
-            html_escaped(password),
+            crate::password_page::escape(password),
             serde_json::to_string(password)
                 .map(|json| json.trim_matches('"').to_owned())
                 .unwrap_or_default(),
@@ -264,31 +269,9 @@ impl Redactor {
     }
 
     fn apply(&self, text: &str) -> String {
-        let replaced = self.0.iter().fold(text.to_owned(), |text, form| {
+        self.0.iter().fold(text.to_owned(), |text, form| {
             text.replace(form.as_str(), "[redacted]")
-        });
-        let Some(plain) = self.0.last() else {
-            return replaced;
-        };
-        // Any other spelling of the same bytes (odd percent-encoding of
-        // characters that need none, for instance) is caught by comparing
-        // decoded values: a line that decodes to contain the password goes.
-        let hides_password = |line: &str| {
-            let spaced = line.replace('+', " ");
-            [line, spaced.as_str()].into_iter().any(|candidate| {
-                urlencoding::decode(candidate).is_ok_and(|d| d.contains(plain.as_str()))
-            })
-        };
-        replaced
-            .split_inclusive('\n')
-            .map(|line| {
-                if hides_password(line) {
-                    "[redacted: this line contained the login password]\n".to_owned()
-                } else {
-                    line.to_owned()
-                }
-            })
-            .collect()
+        })
     }
 }
 
@@ -310,15 +293,6 @@ fn lower_hex_escapes(text: &str) -> String {
     out
 }
 
-/// `text` as it appears inside HTML text or an attribute.
-fn html_escaped(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
 /// The password a login uses.
 enum Secret {
     /// A 1Password login, checked or chosen by the user.
@@ -330,49 +304,64 @@ enum Secret {
     },
 }
 
-/// The tool result for a finished login: its outcome (from
-/// `LoginResult::success`, with its message), final URL and page, with
-/// `scrub` applied to every text the site supplied, as it is finally shown:
-/// after the page is converted, which can decode entities that hid a
-/// password before.
+/// The tool result for a finished login. It holds only what nab itself
+/// builds: the outcome (from `LoginResult::success`, with its message), the
+/// final URL, whether the named session was saved, and how to read the
+/// page. The page is not returned: a site can hide the password in text it
+/// serves, so the page is read by a separate `fetch` on the saved session
+/// (`fetch` resolves the same session store entry by name:
+/// `tools/client.rs` `resolve_session` and `session_login_client`).
+/// `session` is the session's name and whether it was saved.
 fn login_report(
     url: &str,
     result: &nab::LoginResult,
     mut output: String,
-    scrub: &dyn Fn(&str) -> String,
+    session: Option<(&str, bool)>,
 ) -> Result<CallToolResult, CallToolError> {
-    let final_url = scrub(&result.final_url);
-    let message = scrub(&result.message);
-    let _ = writeln!(output, "   Final URL: {final_url}");
+    let _ = writeln!(output, "   Final URL: {}", result.final_url);
     if result.success {
-        output.push_str("   Status: ✅ Login successful\n\n");
+        output.push_str("   Status: ✅ Login successful\n");
     } else {
-        let _ = writeln!(output, "   Status: ❌ Not logged in: {message}\n");
+        let _ = writeln!(output, "   Status: ❌ Not logged in: {}", result.message);
     }
-
-    let router = ContentRouter::new();
-    let content_type = if result.body.starts_with('<') {
-        "text/html"
-    } else {
-        "text/plain"
-    };
-    let conversion = router
-        .convert(result.body.as_bytes(), content_type)
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-    let markdown = scrub(&truncate_markdown(
-        &conversion.markdown,
-        TOOL_TRUNCATION_LIMIT,
-    ));
-
-    output.push_str(&markdown);
+    match session {
+        Some((name, true)) => {
+            let _ = writeln!(
+                output,
+                "   To read the signed-in page, call `fetch` with session \"{name}\"."
+            );
+        }
+        Some((name, false)) => {
+            let _ = writeln!(
+                output,
+                "   The session \"{name}\" was not saved, so `fetch` cannot reuse this login."
+            );
+        }
+        None => output.push_str(
+            "   No `session` was named, so this login is not kept: pass `session` to `login`, \
+             then `fetch` with the same `session`, to read the page.\n",
+        ),
+    }
 
     let status = if result.success { "success" } else { "failed" };
     let structured = crate::structured::build_structured([
         ("url", serde_json::Value::String(url.to_owned())),
-        ("final_url", serde_json::Value::String(final_url)),
+        (
+            "final_url",
+            serde_json::Value::String(result.final_url.clone()),
+        ),
         ("status", serde_json::Value::String(status.to_owned())),
-        ("message", serde_json::Value::String(message)),
-        ("content", serde_json::Value::String(markdown)),
+        ("message", serde_json::Value::String(result.message.clone())),
+        (
+            "session",
+            session.map_or(serde_json::Value::Null, |(name, _)| {
+                serde_json::Value::String(name.to_owned())
+            }),
+        ),
+        (
+            "session_saved",
+            serde_json::Value::Bool(session.is_some_and(|(_, saved)| saved)),
+        ),
     ]);
     let mut call_result = CallToolResult::text_content(vec![TextContent::from(output)]);
     call_result.structured_content = Some(structured);
@@ -453,11 +442,98 @@ mod tests {
             "https://example.com/login",
             &result,
             "",
+            None,
             &Redactor(Vec::new()),
         )
         .expect("report builds");
         let text = serde_json::to_string(&call.content).expect("content serialises");
         (text, call.structured_content.expect("structured content"))
+    }
+
+    #[test]
+    fn the_result_carries_only_what_nab_builds_never_the_page() {
+        let result = nab::LoginResult {
+            success: true,
+            final_url: "https://example.com/home".to_owned(),
+            body: "<p>Wrong password hunter2 and a secret in base64: aHVudGVyMg==</p>".to_owned(),
+            message: "logged in".to_owned(),
+        };
+        let call = redacted_report(
+            "https://example.com/login",
+            &result,
+            "",
+            Some(("work", true)),
+            &Redactor(Vec::new()),
+        )
+        .expect("report builds");
+        let text = serde_json::to_string(&call.content).expect("content serialises");
+        let structured = call.structured_content.expect("structured content");
+        for shown in [
+            text,
+            serde_json::to_string(&structured).expect("structured"),
+        ] {
+            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(!shown.contains("aHVudGVyMg"), "{shown}");
+        }
+        assert!(!structured.contains_key("content"), "no page content key");
+        assert_eq!(structured["session"], "work");
+        assert_eq!(structured["session_saved"], true);
+    }
+
+    #[test]
+    fn the_result_says_how_to_read_the_page() {
+        let result = nab::LoginResult {
+            success: true,
+            final_url: "https://example.com/home".to_owned(),
+            body: String::new(),
+            message: String::new(),
+        };
+        let say = |session| {
+            let call = redacted_report(
+                "https://example.com/login",
+                &result,
+                "",
+                session,
+                &Redactor(Vec::new()),
+            )
+            .expect("report builds");
+            serde_json::to_string(&call.content).expect("content serialises")
+        };
+        assert!(say(Some(("work", true))).contains("call `fetch` with session"));
+        assert!(say(Some(("work", false))).contains("was not saved"));
+        assert!(say(None).contains("No `session` was named"));
+    }
+
+    /// A login through a named session and a later `fetch` with the same
+    /// name resolve one session-store entry, so the cookies the login set
+    /// are the ones the fetch sends: `session_login_client` (login) and
+    /// `resolve_session` (fetch) both go to `get_or_create(name, ..)` on the
+    /// process-wide store.
+    #[tokio::test]
+    async fn a_fetch_after_a_login_sees_the_login_session() {
+        use crate::tools::client::{resolve_session, session_login_client};
+        let name = "mik11321-login-then-fetch";
+        let url = "https://shop.example/login";
+        let mut note = String::new();
+        let (_client, login_entry) = session_login_client(name, url, &mut note)
+            .await
+            .expect("the login's session");
+        let page = reqwest::Url::parse(url).expect("url");
+        login_entry
+            .jar()
+            .lock()
+            .expect("jar")
+            .parse("sid=abc123; Path=/; Secure", &page)
+            .expect("a cookie the login set");
+
+        let fetch_entry = resolve_session(name, None, "https://shop.example/account")
+            .await
+            .expect("the fetch's session");
+        let jar = fetch_entry.jar().lock().expect("jar");
+        let sid = jar
+            .get("shop.example", "/", "sid")
+            .expect("the session cookie");
+        assert_eq!(sid.value(), "abc123");
     }
 
     #[test]
@@ -487,24 +563,22 @@ mod tests {
             password: zeroize::Zeroizing::new(password.to_owned()),
         };
         let redact = Redactor::for_secret(&secret);
-        // The site echoes it plain, form-encoded, percent-encoded (either
-        // case of the hex digits) and HTML-escaped.
+        // The site echoes it into the final URL and the message: plain,
+        // form-encoded, percent-encoded (either case of the hex digits) and
+        // HTML-escaped.
         let result = nab::LoginResult {
             success: false,
-            final_url:
-                "https://example.com/login?password=p%40ss+w%26rd%2F1&again=p%40%73s%20w%26rd%2F1"
-                    .to_owned(),
-            body: format!(
-                "<p>Wrong password {password}</p><a href=\"/x?p=p%40ss%20w%26rd%2F1\">\
-                 <a href=\"/y?p=p%40ss%20w%26rd%2f1\"><i>p@ss w&amp;rd/1</i>\
-                 <p>numeric: p&#64;ss w&amp;rd/1</p>"
-            ),
-            message: format!("the site said {password}"),
+            final_url: "https://example.com/login?password=p%40ss+w%26rd%2F1\
+                        &b=p%40ss%20w%26rd%2F1&c=p%40ss%20w%26rd%2f1"
+                .to_owned(),
+            body: String::new(),
+            message: format!("the site said {password} / p@ss w&amp;rd/1"),
         };
         let call = redacted_report(
             "https://example.com/login",
             &result,
             &format!("typed {password}\n"),
+            None,
             &redact,
         )
         .expect("report builds");
@@ -517,8 +591,6 @@ mod tests {
                 "p%40ss%20w%26rd%2F1",
                 "p%40ss%20w%26rd%2f1",
                 "p@ss w&amp;rd/1",
-                "p%40%73s",
-                "p&#64;ss",
             ] {
                 assert!(!shown.contains(form), "{form} leaked: {shown}");
             }
@@ -547,10 +619,10 @@ mod tests {
                 let result = nab::LoginResult {
                     success,
                     final_url: "https://example.com/account".to_owned(),
-                    body: "<p>welcome back, your password is safe</p>".to_owned(),
+                    body: String::new(),
                     message: "the account page says abc".to_owned(),
                 };
-                let call = redacted_report("https://example.com/login", &result, "", &redact)
+                let call = redacted_report("https://example.com/login", &result, "", None, &redact)
                     .expect("report builds");
                 let text = serde_json::to_string(&call.content).expect("content serialises");
                 assert!(text.contains(shown), "{password}: {text}");

@@ -386,7 +386,7 @@ Bind to localhost by default. Origin checks and `MCP-Protocol-Version` header va
 - `fetch` — Fetch a URL and convert it to clean markdown, with cookies, focus, token budget, and session
 - `fetch_batch` — Fetch multiple URLs in parallel (HTTP/2 multiplexing, task-augmented async execution)
 - `submit` — Submit a web form with CSRF handling and smart field extraction
-- `login` — Auto-login to a website with 1Password credentials, including TOTP/MFA
+- `login` — Auto-login to a website with a 1Password login (TOTP/MFA included) or a typed password entered on a one-shot local page. Returns the status, final URL and whether the `session` was saved; read the signed-in page with `fetch` and the same `session`
 - `auth_lookup` — Look up 1Password credentials for a URL without exposing the password
 - `fingerprint` — Generate realistic Chrome, Firefox, or Safari browser fingerprint profiles
 - `validate` — Run the validation test suite against real websites (HTTP/2, HTTP/3, TLS 1.3, 1Password)
