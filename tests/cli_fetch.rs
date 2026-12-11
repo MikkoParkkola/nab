@@ -182,6 +182,230 @@ fn fetch_render_requires_configured_cdp_endpoint() {
         .stderr(predicate::str::contains("never auto-launches"));
 }
 
+/// An X Article's body exists only after an authenticated render, so a build
+/// without the `browser` feature must say so up front instead of returning a
+/// thin page, and before any request: every request would go through the
+/// local listener passed as `--proxy`, which must see no connection.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_without_browser_feature_fails_fast_with_the_remedy() {
+    for url in [
+        "https://x.com/i/article/1234567890",
+        "https://twitter.com/i/article/1234567890",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        listener
+            .set_nonblocking(true)
+            .expect("make local listener nonblocking");
+        let proxy = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
+        nab()
+            .args(["fetch", "--cookies", "none", "--proxy", &proxy, url])
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--features browser"))
+            .stderr(predicate::str::contains("--remote-debugging-port"));
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "a request left before the fail-fast for {url}"
+        );
+    }
+}
+
+/// An explicitly requested render mode wins over the article fail-fast: the
+/// external-Chrome render (`--render`) runs and reports its own setup error.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_explicit_render_is_not_blocked_by_the_fail_fast() {
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .env_remove("NAB_BROWSER_CDP_HEADERS")
+        .args([
+            "fetch",
+            "--render",
+            "--cookies",
+            "none",
+            "https://x.com/i/article/1",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("NAB_BROWSER_CDP_WS"))
+        .stderr(predicate::str::contains("--features browser").not());
+}
+
+/// `--raw-html` and `-o <file>` ask for the wire response, not extracted
+/// text, so an article URL is fetched as is (here into a dead proxy).
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_wire_response_routes_are_not_blocked() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("article.png");
+    let file = file.to_str().expect("utf-8 path");
+    for extra in [vec!["--raw-html"], vec!["-o", file]] {
+        let mut args = vec![
+            "fetch",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+        ];
+        args.extend(extra);
+        args.push("https://x.com/i/article/1");
+        nab()
+            .args(&args)
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .stderr(predicate::str::contains("--features browser").not());
+    }
+}
+
+/// A batch never renders, so an article entry fails with the remedy, and
+/// no request goes out for it.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_in_a_batch_fails_that_entry_with_the_remedy() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://twitter.com/i/article/1\n").expect("write batch file");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+    listener
+        .set_nonblocking(true)
+        .expect("make local listener nonblocking");
+    let proxy = format!(
+        "http://{}",
+        listener.local_addr().expect("listener address")
+    );
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--proxy",
+            &proxy,
+            "--format",
+            "compact",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "https://example.invalid/unused",
+        ])
+        .timeout(Duration::from_secs(90))
+        .assert()
+        .stdout(predicate::str::contains("--features browser"));
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "a request left for the batch article entry"
+    );
+}
+
+/// `-o *.md` is text extraction too, so it fails fast like stdout, before
+/// any request to the site.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_to_a_markdown_file_fails_fast() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("article.md");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+    listener
+        .set_nonblocking(true)
+        .expect("make local listener nonblocking");
+    let proxy = format!(
+        "http://{}",
+        listener.local_addr().expect("listener address")
+    );
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--proxy",
+            &proxy,
+            "-o",
+            file.to_str().expect("utf-8 path"),
+            "https://x.com/i/article/1",
+        ])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--features browser"));
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "a request left before the fail-fast"
+    );
+    assert!(!file.exists(), "no file is written");
+}
+
+/// HEAD asks for headers only, not the Article text: neither the single
+/// fetch nor a batch entry takes the article route.
+#[cfg(not(feature = "browser"))]
+#[test]
+fn x_article_head_request_is_not_blocked() {
+    nab()
+        .args([
+            "fetch",
+            "-X",
+            "HEAD",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+            "https://x.com/i/article/1",
+        ])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .stderr(predicate::str::contains("--features browser").not());
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://x.com/i/article/1\n").expect("write batch file");
+    nab()
+        .args([
+            "fetch",
+            "-X",
+            "HEAD",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+            "--format",
+            "compact",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "https://example.invalid/unused",
+        ])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .stdout(predicate::str::contains("--features browser").not());
+}
+
+/// With the `browser` feature a batch still never renders, so an article
+/// entry says to fetch it on its own.
+#[cfg(feature = "browser")]
+#[test]
+fn x_article_in_a_batch_says_to_fetch_it_alone_in_browser_builds() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://x.com/i/article/1\n").expect("write batch file");
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+            "--format",
+            "compact",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "https://example.invalid/unused",
+        ])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .stdout(predicate::str::contains("without --batch"));
+}
+
 #[test]
 fn browser_help_lists_external_cdp_options() {
     nab()
