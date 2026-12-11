@@ -497,6 +497,24 @@ mod tests {
         assert!(rx.await.expect("password").starts_with('p'));
     }
 
+    /// Manual check with a real browser (macOS): run
+    /// `cargo test --bin nab-mcp real_browser -- --ignored --nocapture`, type any
+    /// password in the page that opens and press the button. The test passes when
+    /// the password arrives and the browser shows the success page.
+    #[tokio::test]
+    #[ignore = "needs a person and a browser"]
+    async fn real_browser_submits_the_form() {
+        let (page, rx) = page().await;
+        eprintln!("opening {}", page.url());
+        let _ = std::process::Command::new("open").arg(page.url()).status();
+        let got = tokio::time::timeout(Duration::from_secs(120), rx)
+            .await
+            .expect("no password within 120 s")
+            .expect("password");
+        eprintln!("received a password of {} characters", got.len());
+        assert!(!got.is_empty());
+    }
+
     #[tokio::test]
     async fn dropping_the_page_closes_the_listener() {
         let (page, _rx) = page().await;
