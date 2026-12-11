@@ -2636,7 +2636,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_popup_closed_paused_and_other_children_resumed() {
+    async fn proxy_paused_children_resumed_and_attached_page_closed() {
+        // Real Chrome attaches frames and workers here, not popups (those
+        // are caught by discovery, see `proxy_popup_found_by_discovery_closed`);
+        // a page attached this way is still closed, never resumed.
         let attached = |session: &str, target: &str, kind: &str| {
             let params = json!({
                 "sessionId": session,
@@ -2647,7 +2650,7 @@ pub(crate) mod tests {
         };
         let script = Peer {
             after_navigate: vec![
-                attached("popup-session", "popup-1", "page"),
+                attached("page-session", "page-2", "page"),
                 attached("worker-session", "worker-1", "worker"),
             ],
             ..Peer::default()
@@ -2664,17 +2667,15 @@ pub(crate) mod tests {
             "no paused auto-attach before navigating"
         );
         assert_eq!(r.sent[gate.unwrap_or_default()]["sessionId"], "session-1");
-        // The popup is closed and never resumed; the worker resumes.
-        let closed = index_where(&r.sent, "Target.closeTarget", |p| {
-            p["targetId"] == "popup-1"
-        });
-        assert!(closed.is_some(), "the popup was not closed");
+        // The attached page is closed and never resumed; the worker resumes.
+        let closed = index_where(&r.sent, "Target.closeTarget", |p| p["targetId"] == "page-2");
+        assert!(closed.is_some(), "the attached page was not closed");
         let resumed = |session: &str| {
             r.sent.iter().any(|c| {
                 c["method"] == "Runtime.runIfWaitingForDebugger" && c["sessionId"] == session
             })
         };
-        assert!(!resumed("popup-session"), "the popup was resumed");
+        assert!(!resumed("page-session"), "the attached page was resumed");
         assert!(resumed("worker-session"), "a paused worker was left paused");
     }
 
