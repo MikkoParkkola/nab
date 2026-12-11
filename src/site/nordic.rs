@@ -255,7 +255,7 @@ impl SiteProvider for NordicTvProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::provider::EpisodeInfo;
+    use crate::stream::provider::{Access, EpisodeInfo};
     use crate::stream::providers::yle::YleProvider;
 
     const YLE_HEAD: &str = include_str!("../../tests/fixtures/nordic/yle-head.html");
@@ -263,6 +263,9 @@ mod tests {
     const NRK_HEAD: &str = include_str!("../../tests/fixtures/nordic/nrk-head.html");
     const YLE_NOT_ALLOWED: &str =
         include_str!("../../tests/fixtures/nordic/yle-preview-not-allowed.json");
+    const DR_SHOW: &str = include_str!("../../tests/fixtures/nordic/dr-show.json");
+    const NRK_GEO: &str = include_str!("../../tests/fixtures/nordic/nrk-metadata-geoblocked.json");
+    const SVT_GEO: &str = include_str!("../../tests/fixtures/nordic/svt-video-geoblocked.json");
 
     fn episode(id: &str, title: &str, season: u32, number: u32) -> EpisodeInfo {
         EpisodeInfo {
@@ -289,7 +292,8 @@ mod tests {
         assert!(p.matches("https://areena.yle.fi/1-50552121"));
         assert!(p.matches("https://www.svtplay.se/rapport"));
         assert!(p.matches("https://tv.nrk.no/serie/dagsrevyen"));
-        assert!(!p.matches("https://www.dr.dk/drtv"));
+        assert!(p.matches("https://www.dr.dk/drtv/serie/simon-superkanin_350268"));
+        assert!(!p.matches("https://www.dr.dk/nyheder"));
         assert!(!p.matches("https://evil.example/areena.yle.fi/1-1"));
         assert!(!p.matches("https://example.com"));
     }
@@ -301,7 +305,7 @@ mod tests {
             Service::Yle,
             "https://areena.yle.fi/1-50552121",
             YLE_HEAD,
-            Some(availability),
+            Some(Access::from(availability)),
             None,
         )
         .unwrap();
@@ -362,7 +366,61 @@ mod tests {
     }
 
     #[test]
-    fn page_without_any_title_is_an_error_not_empty_output() {
+    fn geo_block_line_names_the_country_for_each_service() {
+        let svt = SvtProvider::access_from_json(SVT_GEO).unwrap();
+        let out = render(Service::Svt, "https://www.svtplay.se/video/eQn5PMk/x", SVT_HEAD, Some(svt), None)
+            .unwrap();
+        assert!(
+            out.markdown.contains("- Availability: not streamable outside Sweden"),
+            "{}",
+            out.markdown
+        );
+        let nrk = NrkProvider::access_from_json(NRK_GEO).unwrap();
+        let out = render(Service::Nrk, "https://tv.nrk.no/program/NNFA19121226", NRK_HEAD, Some(nrk), None)
+            .unwrap();
+        assert!(
+            out.markdown.contains("- Availability: not streamable outside Norway"),
+            "{}",
+            out.markdown
+        );
+    }
+
+    #[test]
+    fn failed_metadata_call_is_said_plainly() {
+        let out = render(
+            Service::Svt,
+            "https://www.svtplay.se/rapport",
+            SVT_HEAD,
+            Some(Access::Unknown("SVT API error: 401".to_string())),
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.markdown
+                .contains("- Availability: unknown (metadata request failed: SVT API error: 401)"),
+            "{}",
+            out.markdown
+        );
+    }
+
+    #[test]
+    fn dr_show_page_lists_episodes_and_names_the_country() {
+        let page = DrProvider::page_from_json(DR_SHOW).unwrap();
+        let out = render(
+            Service::Dr,
+            "https://www.dr.dk/drtv/serie/simon-superkanin_350268",
+            SVT_HEAD,
+            Some(page.access),
+            page.series.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(out.metadata.platform, "DR TV");
+        assert!(out.markdown.contains("## Episodes (2)"), "{}", out.markdown);
+        assert!(out.markdown.contains("Spisetid hos Bedstemor Ulv"));
+        assert!(out.markdown.contains("| 1 | 48 | Simon Superkanin: Vi har mistet mega uret | 6 min | 2023-03-02"));
+        assert!(out.markdown.contains("not streamable outside Denmark"));
+    }
+
         let err = render(
             Service::Svt,
             "https://www.svtplay.se/x",
