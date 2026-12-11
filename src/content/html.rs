@@ -1902,6 +1902,7 @@ mod table_tests {
 mod tests {
     use super::{
         HtmlConversionOptions, HtmlPick, HtmlSelection, byline_header, clean_markdown_noise,
+        clean_page_markdown,
         detect_empty_spa_shell, html_to_markdown, html_to_markdown_with_url,
         html_to_markdown_with_url_and_fetcher, html_to_markdown_with_url_and_sources,
         is_thin_content, looks_like_client_spa_shell, merge_spa_candidate, pick_html_result,
@@ -1941,8 +1942,61 @@ mod tests {
         assert_eq!(byline_header(md, no_meta), (md.to_string(), 0));
         let other_title = r#"<html><head><meta property="og:title" content="Other"/>
             <meta name="author" content="A"/>
-            <meta property="article:published_time" content="2017-11-11"/></head></html>"#;
+            <script type="application/ld+json">{"datePublished":"2017-11-11"}</script></head></html>"#;
         assert_eq!(byline_header(md, other_title), (md.to_string(), 0));
+    }
+
+    // Real content after a title with matching metadata must survive the
+    // byline rule: each body below is short, unpunctuated or listed lines.
+    const BYLINE_META: &str = r#"<html><head><meta property="og:title" content="Title"/>
+        <meta name="author" content="Ann"/>
+        <script type="application/ld+json">{"datePublished":"2020-01-02T03:04:05Z"}</script>
+        </head></html>"#;
+
+    #[test]
+    fn byline_rule_keeps_real_content_after_the_title() {
+        let prose = "A paragraph long enough to be real body text, ending with a full stop.";
+        for body in [
+            "## Background\n### Part one\n## More",
+            "![Hero](https://i.example/h.jpg)\nPhoto credit\nCaption text",
+            "- one\n- two\n- three",
+            "Roses are red\nViolets are blue\nSugar is sweet\nAnd so are you",
+        ] {
+            let md = format!("Title\n==========\n{body}\n{prose}");
+            let (out, dropped) = clean_page_markdown(&md, BYLINE_META);
+            assert_eq!(out, md, "dropped {dropped} lines of: {body}");
+        }
+    }
+
+    #[test]
+    fn byline_chrome_after_a_title_is_replaced_end_to_end() {
+        let prose = "A paragraph long enough to be real body text, ending with a full stop.";
+        let md = format!(
+            "[Tag one](https://m.example/tag/1)\n[Tag two](https://m.example/tag/2)\n\
+             [Tag three](https://m.example/tag/3)\nTitle\n==========\n\
+             [\n![Ann](https://i.example/a.jpg)\n](/?src=byline)\n[Ann](/?src=byline)\n\
+             9 min read\n·\nJan 2, 2020\nListen\nShare\n{prose}"
+        );
+        let (out, dropped) = clean_page_markdown(&md, BYLINE_META);
+        assert_eq!(out, format!("Title\n==========\nAnn · 2020-01-02\n{prose}"));
+        assert_eq!(dropped, 3 + 9);
+    }
+
+    #[test]
+    fn heading_detection_is_strict_atx_or_setext() {
+        let body = "Body paragraph that is long enough to count as prose text here.";
+        for not_heading in ["#hashtag", "#1 pick of the week", "####### seven", "#"] {
+            let md = format!("[A](https://x/a)\n[B](https://x/b)\n[C](https://x/c)\n{not_heading}\n{body}");
+            assert_eq!(strip_leading_chrome(&md), (md.clone(), 0), "{not_heading}");
+        }
+    }
+
+    #[test]
+    fn leading_run_with_a_prose_line_or_a_loose_bracket_line_is_kept() {
+        let body = "Body paragraph that is long enough to count as prose text here.";
+        let loose = "[A](https://x/a)\n[B](https://x/b)\n[note] see [this](https://x/c) page\n# Heading\n";
+        let md = format!("{loose}{body}");
+        assert_eq!(strip_leading_chrome(&md), (md.clone(), 0));
     }
 
     #[test]
