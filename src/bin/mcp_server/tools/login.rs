@@ -225,7 +225,16 @@ fn redacted_report(
 ) -> Result<CallToolResult, CallToolError> {
     let result = nab::LoginResult {
         success: result.success,
-        final_url: redact.apply(&safe_final_url(url, &result.final_url)),
+        final_url: {
+            let end = safe_final_url(url, &result.final_url);
+            // Redaction must not rewrite the host the same-host check pinned:
+            // if it would change anything, report no final URL at all.
+            if redact.apply(&end) == end {
+                end
+            } else {
+                String::new()
+            }
+        },
         body: String::new(),
         message: redact.apply(&result.message),
     };
@@ -509,6 +518,31 @@ mod tests {
         assert_eq!(safe_final_url(login, "https://evil.test/home?x=1"), "");
         assert_eq!(safe_final_url(login, "not a url"), "");
         assert_eq!(safe_final_url("not a url", "https://example.com/"), "");
+    }
+
+    #[test]
+    fn a_password_that_is_part_of_the_host_does_not_rewrite_the_final_url() {
+        let secret = Secret::Entered {
+            username: "ann".to_owned(),
+            password: zeroize::Zeroizing::new("example".to_owned()),
+        };
+        let result = nab::LoginResult {
+            success: true,
+            final_url: "https://example.com/home".to_owned(),
+            body: String::new(),
+            message: "ok".to_owned(),
+        };
+        let call = redacted_report(
+            "https://example.com/login",
+            &result,
+            "",
+            None,
+            &Redactor::for_secret(&secret),
+        )
+        .expect("report builds");
+        let structured = call.structured_content.expect("structured content");
+        assert_eq!(structured["final_url"], "", "no rewritten host");
+        assert_eq!(structured["status"], "success");
     }
 
     #[test]
