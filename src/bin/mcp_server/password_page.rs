@@ -124,8 +124,8 @@ fn form_html(site: &str, username: &str) -> String {
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <title>nab: sign in to {site}</title>\
          <style>body{{font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto}}</style>\
-         </head><body><h1>Sign in to {site}</h1>\
-         <p>Account: <strong>{username}</strong></p>\
+         </head><body><h1>Sign in to <bdi>{site}</bdi></h1>\
+         <p>Account: <strong><bdi>{username}</bdi></strong></p>\
          <form method=\"post\"><label>Password \
          <input type=\"password\" name=\"password\" required autofocus \
          autocomplete=\"current-password\"></label> <button type=\"submit\">Sign in</button>\
@@ -497,22 +497,79 @@ mod tests {
         assert!(rx.await.expect("password").starts_with('p'));
     }
 
-    /// Manual check with a real browser (macOS): run
-    /// `cargo test --bin nab-mcp real_browser -- --ignored --nocapture`, type any
-    /// password in the page that opens and press the button. The test passes when
-    /// the password arrives and the browser shows the success page.
+    /// A real Chrome submits the form: it sends the real `Origin` and
+    /// `Sec-Fetch-Site` headers, which a fake client cannot. Run with
+    /// `NAB_TEST_CHROME=<chrome binary> cargo test --features browser --bin nab-mcp
+    /// real_chrome -- --ignored --nocapture`.
+    #[cfg(feature = "browser")]
     #[tokio::test]
-    #[ignore = "needs a person and a browser"]
-    async fn real_browser_submits_the_form() {
+    #[ignore = "launches a headless Chrome (NAB_TEST_CHROME)"]
+    async fn real_chrome_submits_the_form() {
+        let chrome = std::env::var("NAB_TEST_CHROME")
+            .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
+        let debug_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("free port")
+            .port();
+        let profile = tempfile::tempdir().expect("chrome profile dir");
+        let mut child = std::process::Command::new(chrome)
+            .arg("--headless=new")
+            .arg(format!("--remote-debugging-port={debug_port}"))
+            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
+            .arg("about:blank")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("launch chrome");
+
+        let mut connected = None;
+        for _ in 0..50 {
+            if let Ok(pair) =
+                chromiumoxide::Browser::connect(format!("http://localhost:{debug_port}")).await
+            {
+                connected = Some(pair);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let (browser, mut handler) = connected.expect("connect to the throwaway chrome");
+        tokio::spawn(
+            async move { while futures::StreamExt::next(&mut handler).await.is_some() {} },
+        );
+
         let (page, rx) = page().await;
-        eprintln!("opening {}", page.url());
-        let _ = std::process::Command::new("open").arg(page.url()).status();
-        let got = tokio::time::timeout(Duration::from_secs(120), rx)
+        let tab = browser.new_page(page.url()).await.expect("open the page");
+        tab.evaluate(
+            "document.querySelector('input[type=password]').value = 'typed-in-chrome'; \
+             document.querySelector('form').requestSubmit(); 'submitted'",
+        )
+        .await
+        .expect("fill and submit");
+        let got = tokio::time::timeout(Duration::from_secs(20), rx)
             .await
-            .expect("no password within 120 s")
+            .expect("no password within 20 s")
             .expect("password");
-        eprintln!("received a password of {} characters", got.len());
-        assert!(!got.is_empty());
+        assert_eq!(got.as_str(), "typed-in-chrome");
+
+        let mut shown = String::new();
+        for _ in 0..50 {
+            shown = tab
+                .evaluate("document.body.innerText")
+                .await
+                .ok()
+                .and_then(|v| v.into_value::<String>().ok())
+                .unwrap_or_default();
+            if shown.contains("Login details received") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let _ = child.kill();
+        assert!(
+            shown.contains("Login details received"),
+            "the browser shows the success page, not: {shown:?}"
+        );
     }
 
     #[tokio::test]
