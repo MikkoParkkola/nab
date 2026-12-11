@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+//! Nordic public-broadcaster pages: Yle Areena, SVT Play and NRK TV.
+//!
+//! These sites are JavaScript shells, so the generic HTML path reports thin
+//! output. Their page heads still carry the programme title, description and
+//! image (Open Graph tags), and the existing stream providers list episodes.
+//! This reader joins the two for `fetch`; it never touches a stream manifest.
+
+use std::fmt::Write as _;
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use scraper::{Html, Selector};
+
+use super::{SiteContent, SiteMetadata, SiteProvider};
+use crate::http_client::AcceleratedClient;
+use crate::stream::provider::{SeriesInfo, StreamProvider};
+use crate::stream::providers::yle::YleAvailability;
+use crate::stream::providers::{NrkProvider, SvtProvider, YleProvider};
+use crate::util::http_url_on_host;
+use crate::{SafeFetchConfig, SafeRequestOptions};
+
+/// Episodes listed per page; the rest are summarised as a count.
+const MAX_EPISODES: usize = 30;
+
+/// Markdown header row and separator of the episode table.
+const EPISODE_TABLE_HEAD: &str = "| Season | Episode | Title | Length | Published |
+|---|---|---|---|---|
+";
+
+/// Which broadcaster a URL belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Service {
+    Yle,
+    Svt,
+    Nrk,
+}
+
+/// Reader for Yle Areena, SVT Play and NRK TV pages.
+pub(crate) struct NordicTvProvider;
+
+impl Service {
+    fn platform(self) -> &'static str {
+        match self {
+            Self::Yle => "Yle Areena",
+            Self::Svt => "SVT Play",
+            Self::Nrk => "NRK TV",
+        }
+    }
+
+    /// Suffix the site appends to `og:title`.
+    fn title_suffix(self) -> &'static str {
+        match self {
+            Self::Yle => " | Yle Areena",
+            Self::Svt => " | SVT Play",
+            Self::Nrk => " - NRK TV",
+        }
+    }
+}
+
+fn service_for(url: &str) -> Option<Service> {
+    if http_url_on_host(url, &["areena.yle.fi", "arenan.yle.fi"]).is_some() {
+        Some(Service::Yle)
+    } else if http_url_on_host(url, &["svtplay.se", "www.svtplay.se"]).is_some() {
+        Some(Service::Svt)
+    } else if http_url_on_host(url, &["tv.nrk.no"]).is_some() {
+        Some(Service::Nrk)
+    } else {
+        None
+    }
+}
+
+/// Content of a `<meta property=…>` tag.
+fn og(doc: &Html, property: &str) -> Option<String> {
+    let selector = Selector::parse(&format!("meta[property=\"{property}\"]")).ok()?;
+    let text = doc
+        .select(&selector)
+        .next()?
+        .value()
+        .attr("content")?
+        .trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn page_title(doc: &Html) -> Option<String> {
+    let selector = Selector::parse("title").ok()?;
+    let text = doc.select(&selector).next()?.text().collect::<String>();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn minutes(seconds: u64) -> String {
+    format!("{} min", seconds.div_ceil(60))
+}
+
+/// Text for one markdown table cell: line breaks become spaces, `|` is escaped.
+fn table_text(text: &str) -> String {
+    text.replace(['\n', '\r'], " ").replace('|', "\\|")
+}
+
+/// Build the markdown for one page from its HTML head, an optional Yle
+/// availability answer and an optional episode list.
+pub(crate) fn render(
+    service: Service,
+    url: &str,
+    html: &str,
+    availability: Option<YleAvailability>,
+    series: Option<&SeriesInfo>,
+) -> Result<SiteContent> {
+    let doc = Html::parse_document(html);
+    let Some(raw_title) = og(&doc, "og:title").or_else(|| page_title(&doc)) else {
+        bail!("{} page has no title in its head", service.platform());
+    };
+    let title = raw_title
+        .strip_suffix(service.title_suffix())
+        .unwrap_or(&raw_title)
+        .to_string();
+    let description = og(&doc, "og:description");
+    let image = og(&doc, "og:image");
+
+    let mut md = format!("# {title}\n\n");
+    if let Some(description) = &description {
+        let _ = write!(md, "{description}\n\n");
+    }
+    let _ = writeln!(md, "- Service: {}", service.platform());
+    match availability {
+        Some(YleAvailability::NotAllowed) => {
+            md.push_str(
+                "- Availability: not streamable outside Finland (Yle answered not_allowed)\n",
+            );
+        }
+        Some(YleAvailability::Gone) => {
+            md.push_str("- Availability: expired (Yle answered gone)\n");
+        }
+        Some(YleAvailability::Streamable) => md.push_str("- Availability: streamable\n"),
+        None => {}
+    }
+    if let Some(image) = &image {
+        let _ = writeln!(md, "- Image: {image}");
+    }
+
+    let mut media_urls: Vec<String> = image.into_iter().collect();
+    if let Some(series) = series.filter(|s| !s.episodes.is_empty()) {
+        let total = series.episodes.len();
+        let _ = write!(md, "\n## Episodes ({total})\n\n{EPISODE_TABLE_HEAD}");
+        for ep in series.episodes.iter().take(MAX_EPISODES) {
+            let cell = |n: Option<u32>| n.map_or_else(String::new, |n| n.to_string());
+            let _ = writeln!(
+                md,
+                "| {} | {} | {} | {} | {} |",
+                cell(ep.season_number),
+                cell(ep.episode_number),
+                table_text(&ep.title),
+                ep.duration_seconds.map_or_else(String::new, minutes),
+                table_text(ep.publish_date.as_deref().unwrap_or(""))
+            );
+        }
+        if total > MAX_EPISODES {
+            let _ = writeln!(md, "\n…and {} more.", total - MAX_EPISODES);
+        }
+    }
+    media_urls.dedup();
+
+    Ok(SiteContent {
+        markdown: md,
+        metadata: SiteMetadata {
+            author: None,
+            title: Some(title),
+            published: None,
+            platform: service.platform().to_string(),
+            canonical_url: url.to_string(),
+            media_urls,
+            engagement: None,
+        },
+    })
+}
+
+async fn fetch_html(client: &AcceleratedClient, url: &str) -> Result<String> {
+    let response = client
+        .request_safe(
+            url,
+            SafeRequestOptions {
+                config: SafeFetchConfig::default(),
+                ..SafeRequestOptions::default()
+            },
+        )
+        .await
+        .with_context(|| format!("failed to fetch '{url}'"))?;
+    Ok(String::from_utf8_lossy(&response.body).into_owned())
+}
+
+/// Yle's playability answer for `url`; `None` when it cannot be had (the page
+/// metadata is still returned).
+async fn yle_availability(url: &str) -> Option<YleAvailability> {
+    YleProvider::new()
+        .ok()?
+        .availability(url)
+        .await
+        .inspect_err(|e| tracing::debug!("Yle availability unknown for {url}: {e:#}"))
+        .ok()
+}
+
+/// Episode list from the existing stream provider, for pages that are a
+/// series (SVT `/<slug>`, NRK `/serie/<id>`). Best effort: a provider failure
+/// leaves the page without a list.
+async fn episodes(service: Service, url: &str) -> Option<SeriesInfo> {
+    let parsed = url::Url::parse(url).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let result = match (service, segments.as_slice()) {
+        (Service::Svt, [slug]) if *slug != "video" => {
+            SvtProvider::new().ok()?.list_series(url).await
+        }
+        (Service::Nrk, ["serie", _]) => NrkProvider::new().ok()?.list_series(url).await,
+        _ => return None,
+    };
+    result
+        .inspect_err(|e| tracing::debug!("episode list unavailable for {url}: {e:#}"))
+        .ok()
+}
+
+#[async_trait]
+impl SiteProvider for NordicTvProvider {
+    fn name(&self) -> &'static str {
+        "nordic-tv"
+    }
+
+    fn matches(&self, url: &str) -> bool {
+        service_for(url).is_some()
+    }
+
+    async fn extract(
+        &self,
+        url: &str,
+        client: &AcceleratedClient,
+        _cookies: Option<&str>,
+        prefetched_html: Option<&[u8]>,
+    ) -> Result<SiteContent> {
+        let service = service_for(url).context("not a Nordic broadcaster URL")?;
+        let html = match prefetched_html {
+            Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            None => fetch_html(client, url).await?,
+        };
+        let availability = if service == Service::Yle {
+            yle_availability(url).await
+        } else {
+            None
+        };
+        let series = episodes(service, url).await;
+        render(service, url, &html, availability, series.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::provider::EpisodeInfo;
+    use crate::stream::providers::yle::YleProvider;
+
+    const YLE_HEAD: &str = include_str!("../../tests/fixtures/nordic/yle-head.html");
+    const SVT_HEAD: &str = include_str!("../../tests/fixtures/nordic/svt-head.html");
+    const NRK_HEAD: &str = include_str!("../../tests/fixtures/nordic/nrk-head.html");
+    const YLE_NOT_ALLOWED: &str =
+        include_str!("../../tests/fixtures/nordic/yle-preview-not-allowed.json");
+
+    fn episode(id: &str, title: &str, season: u32, number: u32) -> EpisodeInfo {
+        EpisodeInfo {
+            id: id.to_string(),
+            title: title.to_string(),
+            episode_number: Some(number),
+            season_number: Some(season),
+            duration_seconds: Some(2640),
+            publish_date: Some("2026-12-11".to_string()),
+        }
+    }
+
+    fn series(title: &str, episodes: Vec<EpisodeInfo>) -> SeriesInfo {
+        SeriesInfo {
+            id: "s".to_string(),
+            title: title.to_string(),
+            episodes,
+        }
+    }
+
+    #[test]
+    fn matches_only_the_three_hosts() {
+        let p = NordicTvProvider;
+        assert!(p.matches("https://areena.yle.fi/1-50552121"));
+        assert!(p.matches("https://www.svtplay.se/rapport"));
+        assert!(p.matches("https://tv.nrk.no/serie/dagsrevyen"));
+        assert!(!p.matches("https://www.dr.dk/drtv"));
+        assert!(!p.matches("https://evil.example/areena.yle.fi/1-1"));
+        assert!(!p.matches("https://example.com"));
+    }
+
+    #[test]
+    fn yle_geo_blocked_page_keeps_metadata_and_says_where_it_plays() {
+        let availability = YleProvider::availability_from_json(YLE_NOT_ALLOWED).unwrap();
+        let out = render(
+            Service::Yle,
+            "https://areena.yle.fi/1-50552121",
+            YLE_HEAD,
+            Some(availability),
+            None,
+        )
+        .unwrap();
+        assert!(out.markdown.contains("Kyllä isä osaa"), "{}", out.markdown);
+        assert!(out.markdown.contains("Tamperelaisen taksikuskin"));
+        assert!(
+            out.markdown.contains(
+                "Availability: not streamable outside Finland (Yle answered not_allowed)"
+            ),
+            "{}",
+            out.markdown
+        );
+        assert_eq!(out.metadata.platform, "Yle Areena");
+    }
+
+    #[test]
+    fn svt_programme_page_lists_episodes() {
+        let list = series(
+            "Rapport",
+            vec![
+                episode("a1", "Rapport 19.30", 2026, 1),
+                episode("a2", "Rapport 21.00", 2026, 2),
+            ],
+        );
+        let out = render(
+            Service::Svt,
+            "https://www.svtplay.se/rapport",
+            SVT_HEAD,
+            None,
+            Some(&list),
+        )
+        .unwrap();
+        assert!(out.markdown.starts_with("# Rapport"), "{}", out.markdown);
+        assert!(out.markdown.contains("Sveriges största nyhetsprogram"));
+        assert!(out.markdown.contains("Rapport 21.00"));
+        assert_eq!(out.metadata.platform, "SVT Play");
+    }
+
+    #[test]
+    fn nrk_series_page_drops_site_suffix_and_lists_episodes() {
+        let list = series("Dagsrevyen", vec![episode("e1", "12. desember", 1, 1)]);
+        let out = render(
+            Service::Nrk,
+            "https://tv.nrk.no/serie/dagsrevyen",
+            NRK_HEAD,
+            None,
+            Some(&list),
+        )
+        .unwrap();
+        assert!(
+            out.markdown.starts_with("# Dagsrevyen\n"),
+            "{}",
+            out.markdown
+        );
+        assert!(!out.markdown.lines().next().unwrap().contains("NRK TV"));
+        assert!(out.markdown.contains("12. desember"));
+        assert_eq!(out.metadata.platform, "NRK TV");
+    }
+
+    #[test]
+    fn page_without_any_title_is_an_error_not_empty_output() {
+        let err = render(
+            Service::Svt,
+            "https://www.svtplay.se/x",
+            "<html><head></head><body></body></html>",
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no title"), "{err}");
+    }
+
+    #[test]
+    fn episode_table_cells_cannot_break_their_row() {
+        let list = series("Rapport", vec![episode("a", "one | two\nthree", 1, 1)]);
+        let out = render(
+            Service::Svt,
+            "https://www.svtplay.se/rapport",
+            SVT_HEAD,
+            None,
+            Some(&list),
+        )
+        .unwrap();
+        assert!(
+            out.markdown.contains("| one \\| two three |"),
+            "{}",
+            out.markdown
+        );
+    }
+}

@@ -138,6 +138,30 @@ const CHECKS: &[Check] = &[
         min_chars: 20,
         needs_title: false,
     },
+    Check {
+        reader: "yle",
+        url: "https://areena.yle.fi/1-50552121",
+        platform: "Yle Areena",
+        marker: None,
+        min_chars: 100,
+        needs_title: true,
+    },
+    Check {
+        reader: "svt",
+        url: "https://www.svtplay.se/rapport",
+        platform: "SVT Play",
+        marker: Some("Rapport"),
+        min_chars: 100,
+        needs_title: true,
+    },
+    Check {
+        reader: "nrk",
+        url: "https://tv.nrk.no/serie/dagsrevyen",
+        platform: "NRK TV",
+        marker: Some("Dagsrevyen"),
+        min_chars: 100,
+        needs_title: true,
+    },
 ];
 
 /// A self post whose text is known (verified from an archived capture), on
