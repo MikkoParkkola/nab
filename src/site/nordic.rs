@@ -7,13 +7,27 @@
 //! image (Open Graph tags), and the existing stream providers list episodes.
 //! This reader joins the two for `fetch`; it never touches a stream manifest.
 
-use anyhow::{Result, bail};
-use async_trait::async_trait;
+use std::fmt::Write as _;
 
-use super::{SiteContent, SiteProvider};
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use scraper::{Html, Selector};
+
+use super::{SiteContent, SiteMetadata, SiteProvider};
 use crate::http_client::AcceleratedClient;
-use crate::stream::provider::SeriesInfo;
+use crate::stream::provider::{SeriesInfo, StreamProvider};
 use crate::stream::providers::yle::YleAvailability;
+use crate::stream::providers::{NrkProvider, SvtProvider, YleProvider};
+use crate::util::http_url_on_host;
+use crate::{SafeFetchConfig, SafeRequestOptions};
+
+/// Episodes listed per page; the rest are summarised as a count.
+const MAX_EPISODES: usize = 30;
+
+/// Markdown header row and separator of the episode table.
+const EPISODE_TABLE_HEAD: &str = "| Season | Episode | Title | Length | Published |
+|---|---|---|---|---|
+";
 
 /// Which broadcaster a URL belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,20 +40,167 @@ pub(crate) enum Service {
 /// Reader for Yle Areena, SVT Play and NRK TV pages.
 pub(crate) struct NordicTvProvider;
 
-fn service_for(_url: &str) -> Option<Service> {
-    None
+impl Service {
+    fn platform(self) -> &'static str {
+        match self {
+            Self::Yle => "Yle Areena",
+            Self::Svt => "SVT Play",
+            Self::Nrk => "NRK TV",
+        }
+    }
+
+    /// Suffix the site appends to `og:title`.
+    fn title_suffix(self) -> &'static str {
+        match self {
+            Self::Yle => " | Yle Areena",
+            Self::Svt => " | SVT Play",
+            Self::Nrk => " - NRK TV",
+        }
+    }
+}
+
+fn service_for(url: &str) -> Option<Service> {
+    if http_url_on_host(url, &["areena.yle.fi", "arenan.yle.fi"]).is_some() {
+        Some(Service::Yle)
+    } else if http_url_on_host(url, &["svtplay.se", "www.svtplay.se"]).is_some() {
+        Some(Service::Svt)
+    } else if http_url_on_host(url, &["tv.nrk.no"]).is_some() {
+        Some(Service::Nrk)
+    } else {
+        None
+    }
+}
+
+/// Content of a `<meta property=…>` tag.
+fn og(doc: &Html, property: &str) -> Option<String> {
+    let selector = Selector::parse(&format!("meta[property=\"{property}\"]")).ok()?;
+    let text = doc
+        .select(&selector)
+        .next()?
+        .value()
+        .attr("content")?
+        .trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn page_title(doc: &Html) -> Option<String> {
+    let selector = Selector::parse("title").ok()?;
+    let text = doc.select(&selector).next()?.text().collect::<String>();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn minutes(seconds: u64) -> String {
+    format!("{} min", seconds.div_ceil(60))
 }
 
 /// Build the markdown for one page from its HTML head, an optional Yle
 /// availability answer and an optional episode list.
 pub(crate) fn render(
-    _service: Service,
-    _url: &str,
-    _html: &str,
-    _availability: Option<YleAvailability>,
-    _series: Option<&SeriesInfo>,
+    service: Service,
+    url: &str,
+    html: &str,
+    availability: Option<YleAvailability>,
+    series: Option<&SeriesInfo>,
 ) -> Result<SiteContent> {
-    bail!("not implemented")
+    let doc = Html::parse_document(html);
+    let Some(raw_title) = og(&doc, "og:title").or_else(|| page_title(&doc)) else {
+        bail!("{} page has no title in its head", service.platform());
+    };
+    let title = raw_title
+        .strip_suffix(service.title_suffix())
+        .unwrap_or(&raw_title)
+        .to_string();
+    let description = og(&doc, "og:description");
+    let image = og(&doc, "og:image");
+
+    let mut md = format!("# {title}\n\n");
+    if let Some(description) = &description {
+        let _ = write!(md, "{description}\n\n");
+    }
+    let _ = writeln!(md, "- Service: {}", service.platform());
+    match availability {
+        Some(YleAvailability::NotAllowed) => {
+            md.push_str(
+                "- Availability: not streamable outside Finland (Yle answered not_allowed)\n",
+            );
+        }
+        Some(YleAvailability::Gone) => {
+            md.push_str("- Availability: expired (Yle answered gone)\n");
+        }
+        Some(YleAvailability::Streamable) => md.push_str("- Availability: streamable\n"),
+        None => {}
+    }
+    if let Some(image) = &image {
+        let _ = writeln!(md, "- Image: {image}");
+    }
+
+    let mut media_urls: Vec<String> = image.into_iter().collect();
+    if let Some(series) = series.filter(|s| !s.episodes.is_empty()) {
+        let total = series.episodes.len();
+        let _ = write!(md, "\n## Episodes ({total})\n\n{EPISODE_TABLE_HEAD}");
+        for ep in series.episodes.iter().take(MAX_EPISODES) {
+            let cell = |n: Option<u32>| n.map_or_else(String::new, |n| n.to_string());
+            let _ = writeln!(
+                md,
+                "| {} | {} | {} | {} | {} |",
+                cell(ep.season_number),
+                cell(ep.episode_number),
+                ep.title.replace('|', "/"),
+                ep.duration_seconds.map_or_else(String::new, minutes),
+                ep.publish_date.as_deref().unwrap_or("")
+            );
+        }
+        if total > MAX_EPISODES {
+            let _ = writeln!(md, "\n…and {} more.", total - MAX_EPISODES);
+        }
+    }
+    media_urls.dedup();
+
+    Ok(SiteContent {
+        markdown: md,
+        metadata: SiteMetadata {
+            author: None,
+            title: Some(title),
+            published: None,
+            platform: service.platform().to_string(),
+            canonical_url: url.to_string(),
+            media_urls,
+            engagement: None,
+        },
+    })
+}
+
+async fn fetch_html(client: &AcceleratedClient, url: &str) -> Result<String> {
+    let response = client
+        .request_safe(
+            url,
+            SafeRequestOptions {
+                config: SafeFetchConfig::default(),
+                ..SafeRequestOptions::default()
+            },
+        )
+        .await
+        .with_context(|| format!("failed to fetch '{url}'"))?;
+    Ok(String::from_utf8_lossy(&response.body).into_owned())
+}
+
+/// Episode list from the existing stream provider, for pages that are a
+/// series (SVT `/<slug>`, NRK `/serie/<id>`). Best effort: a provider failure
+/// leaves the page without a list.
+async fn episodes(service: Service, url: &str) -> Option<SeriesInfo> {
+    let parsed = url::Url::parse(url).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let result = match (service, segments.as_slice()) {
+        (Service::Svt, [slug]) if *slug != "video" => {
+            SvtProvider::new().ok()?.list_series(url).await
+        }
+        (Service::Nrk, ["serie", _]) => NrkProvider::new().ok()?.list_series(url).await,
+        _ => return None,
+    };
+    result
+        .inspect_err(|e| tracing::debug!("episode list unavailable for {url}: {e:#}"))
+        .ok()
 }
 
 #[async_trait]
@@ -54,12 +215,27 @@ impl SiteProvider for NordicTvProvider {
 
     async fn extract(
         &self,
-        _url: &str,
-        _client: &AcceleratedClient,
+        url: &str,
+        client: &AcceleratedClient,
         _cookies: Option<&str>,
-        _prefetched_html: Option<&[u8]>,
+        prefetched_html: Option<&[u8]>,
     ) -> Result<SiteContent> {
-        bail!("not implemented")
+        let service = service_for(url).context("not a Nordic broadcaster URL")?;
+        let html = match prefetched_html {
+            Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            None => fetch_html(client, url).await?,
+        };
+        let availability = if service == Service::Yle {
+            YleProvider::new()?
+                .availability(url)
+                .await
+                .inspect_err(|e| tracing::debug!("Yle availability unknown for {url}: {e:#}"))
+                .ok()
+        } else {
+            None
+        };
+        let series = episodes(service, url).await;
+        render(service, url, &html, availability, series.as_ref())
     }
 }
 
@@ -119,8 +295,9 @@ mod tests {
         assert!(out.markdown.contains("Kyllä isä osaa"), "{}", out.markdown);
         assert!(out.markdown.contains("Tamperelaisen taksikuskin"));
         assert!(
-            out.markdown
-                .contains("Availability: not streamable outside Finland (Yle answered not_allowed)"),
+            out.markdown.contains(
+                "Availability: not streamable outside Finland (Yle answered not_allowed)"
+            ),
             "{}",
             out.markdown
         );
@@ -161,8 +338,12 @@ mod tests {
             Some(&list),
         )
         .unwrap();
-        assert!(out.markdown.starts_with("# Dagsrevyen\n"), "{}", out.markdown);
-        assert!(!out.markdown.contains("NRK TV"));
+        assert!(
+            out.markdown.starts_with("# Dagsrevyen\n"),
+            "{}",
+            out.markdown
+        );
+        assert!(!out.markdown.lines().next().unwrap().contains("NRK TV"));
         assert!(out.markdown.contains("12. desember"));
         assert_eq!(out.metadata.platform, "NRK TV");
     }
