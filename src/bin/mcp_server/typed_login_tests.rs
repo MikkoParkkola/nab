@@ -221,7 +221,10 @@ impl McpServer for FakeClient {
 
 const SITE: &str = "https://example.com/login";
 
-async fn collect(client: &Arc<FakeClient>, deadline: Duration) -> Result<(String, String), String> {
+async fn collect(
+    client: &Arc<FakeClient>,
+    deadline: Duration,
+) -> Result<(String, zeroize::Zeroizing<String>), String> {
     let runtime: Arc<dyn McpServer> = client.clone();
     elicit_credentials_within(Some(&runtime), SITE, deadline)
         .await

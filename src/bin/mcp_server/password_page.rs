@@ -225,8 +225,10 @@ async fn submit(
         return reply(StatusCode::OK, retry);
     }
     let sender = page.slot.lock().expect("password slot").take();
-    match sender {
-        Some(tx) if tx.send(password).is_ok() => {
+    // A failed send (the login already gave up) returns the password, which
+    // is wiped when dropped here.
+    match sender.map(|tx| tx.send(password)) {
+        Some(Ok(())) => {
             page.stop.send_replace(true);
             reply(StatusCode::OK, DONE_HTML.to_owned())
         }
