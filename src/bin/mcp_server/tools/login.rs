@@ -73,21 +73,12 @@ impl LoginTool {
             let service = oauth_service_name(&self.url);
             output.push_str("   Detected OAuth/SSO flow — directing to browser\n");
             let action = elicit_oauth_url(runtime.as_ref(), &self.url, &service).await?;
-            match action {
-                ElicitResultAction::Accept => {
-                    output.push_str("   ✅ OAuth flow completed by user\n");
-                    output.push_str(
-                        "   Note: Reuse the same `session` with the `fetch` tool, or let `fetch` \
-                         use the default browser cookies automatically.\n",
-                    );
-                }
-                ElicitResultAction::Decline | ElicitResultAction::Cancel => {
-                    output.push_str("   ⚠️ OAuth flow cancelled by user\n");
-                }
-            }
-            return Ok(CallToolResult::text_content(vec![TextContent::from(
+            return Ok(oauth_result(
+                &self.url,
+                self.session.as_deref(),
+                action,
                 output,
-            )]));
+            ));
         }
 
         if !OnePasswordAuth::is_available() {
@@ -224,6 +215,25 @@ async fn login_client(
     let entry = nab::session::build_transient_entry(None, Some(url)).map_err(to_error)?;
     let client = AcceleratedClient::from_session(&entry).map_err(to_error)?;
     Ok((client, entry))
+}
+
+/// The tool result for an OAuth/SSO login URL, once the browser prompt was
+/// answered. For now it is only text (MIK-11326 changes that).
+fn oauth_result(
+    _url: &str,
+    _session: Option<&str>,
+    action: ElicitResultAction,
+    mut output: String,
+) -> CallToolResult {
+    match action {
+        ElicitResultAction::Accept => {
+            output.push_str("   The user finished the sign-in in the browser\n");
+        }
+        ElicitResultAction::Decline | ElicitResultAction::Cancel => {
+            output.push_str("   The user cancelled the sign-in\n");
+        }
+    }
+    CallToolResult::text_content(vec![TextContent::from(output)])
 }
 
 /// [`login_report`] with the password removed from the texts a site can
@@ -447,7 +457,133 @@ mod tests {
     use crate::elicitation::parse_choice;
     use nab::auth::{Credential, HostCheck};
 
-    use super::{Redactor, Secret, confirm_text, label_text, redacted_report, safe_final_url};
+    use super::{
+        ElicitResultAction, Redactor, Secret, confirm_text, label_text, oauth_result,
+        redacted_report, safe_final_url,
+    };
+
+    const OAUTH_URL: &str = "https://accounts.example.com/oauth/authorize?client_id=x";
+
+    fn structured_of(call: &rust_mcp_sdk::schema::CallToolResult) -> serde_json::Value {
+        let structured = call
+            .structured_content
+            .clone()
+            .expect("the OAuth branch returns structured content");
+        serde_json::Value::Object(structured)
+    }
+
+    /// MIK-11326.OAUTH.1, .2, .3: the browser was only opened, so the result
+    /// has the password branch's shape and says the login is not verified.
+    #[test]
+    fn an_opened_browser_is_an_unverified_login_with_the_full_shape() {
+        let call = oauth_result(
+            OAUTH_URL,
+            Some("work"),
+            ElicitResultAction::Accept,
+            String::new(),
+        );
+        let structured = structured_of(&call);
+        for key in [
+            "url",
+            "final_url",
+            "status",
+            "message",
+            "session",
+            "session_saved",
+        ] {
+            assert!(structured.get(key).is_some(), "missing {key}: {structured}");
+        }
+        assert_eq!(structured["status"], "unverified");
+        assert_eq!(structured["session_saved"], false);
+        assert_eq!(structured["session"], "work");
+        assert_eq!(structured["url"], OAUTH_URL);
+        let text = serde_json::to_string(&call.content).expect("content serialises");
+        assert!(
+            !text.contains("completed"),
+            "no claim of a finished login: {text}"
+        );
+    }
+
+    #[test]
+    fn a_declined_or_cancelled_oauth_prompt_is_a_failed_login() {
+        for action in [ElicitResultAction::Decline, ElicitResultAction::Cancel] {
+            let call = oauth_result(OAUTH_URL, None, action, String::new());
+            let structured = structured_of(&call);
+            assert_eq!(structured["status"], "failed");
+            assert_eq!(structured["session_saved"], false);
+            assert_eq!(structured["session"], serde_json::Value::Null);
+        }
+    }
+
+    /// MIK-11326.OAUTH.5: when redaction would change the url, none is shown.
+    #[test]
+    fn a_url_the_redaction_would_change_is_returned_empty() {
+        let secret = Secret::Entered {
+            username: "ann".to_owned(),
+            password: zeroize::Zeroizing::new("hunter2".to_owned()),
+        };
+        let result = nab::LoginResult {
+            success: false,
+            final_url: String::new(),
+            body: String::new(),
+            message: "no".to_owned(),
+        };
+        let call = redacted_report(
+            "https://example.com/login?echo=hunter2",
+            &result,
+            "",
+            None,
+            &Redactor::for_secret(&secret),
+        )
+        .expect("report builds");
+        assert_eq!(structured_of_report(&call)["url"], "");
+        let clean = redacted_report(
+            "https://example.com/login",
+            &result,
+            "",
+            None,
+            &Redactor::for_secret(&secret),
+        )
+        .expect("report builds");
+        assert_eq!(
+            structured_of_report(&clean)["url"],
+            "https://example.com/login"
+        );
+    }
+
+    fn structured_of_report(call: &rust_mcp_sdk::schema::CallToolResult) -> serde_json::Value {
+        structured_of(call)
+    }
+
+    /// MIK-11326.OAUTH.6: the hint to read the page comes after a login that
+    /// worked, not after a failed one; `session_saved` does not depend on it.
+    #[test]
+    fn the_fetch_hint_follows_a_successful_login_only() {
+        let report = |success| {
+            let result = nab::LoginResult {
+                success,
+                final_url: "https://example.com/home".to_owned(),
+                body: String::new(),
+                message: "m".to_owned(),
+            };
+            redacted_report(
+                "https://example.com/login",
+                &result,
+                "",
+                Some(("work", true)),
+                &Redactor(Vec::new()),
+            )
+            .expect("report builds")
+        };
+        let text = |call: &rust_mcp_sdk::schema::CallToolResult| {
+            serde_json::to_string(&call.content).expect("content serialises")
+        };
+        let worked = report(true);
+        let failed = report(false);
+        assert!(text(&worked).contains("call `fetch` with session"));
+        assert!(!text(&failed).contains("call `fetch`"), "{}", text(&failed));
+        assert_eq!(structured_of(&failed)["session_saved"], true);
+    }
 
     fn parent() -> HostCheck {
         HostCheck::Confirm {

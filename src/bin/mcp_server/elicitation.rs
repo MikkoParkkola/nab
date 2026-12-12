@@ -171,8 +171,25 @@ async fn collect_password(
             None,
             None,
         )));
-    tokio::pin!(ask);
     let timeout = tokio::time::sleep(deadline);
+    let password = await_password(ask, submitted, timeout).await?;
+    // The completion notice is best effort and capped at two seconds, so a
+    // stalled client cannot keep the login pending.
+    let notice = runtime.notify_elicitation_completed(ElicitCompleteParams { elicitation_id: id });
+    drop(tokio::time::timeout(std::time::Duration::from_secs(2), notice).await);
+    Ok(password)
+}
+
+/// The wait for the password page. It ends when the password arrives, the
+/// user declines or cancels, the client fails, or `timeout` completes.
+async fn await_password(
+    ask: impl std::future::Future<
+        Output = rust_mcp_sdk::error::SdkResult<rust_mcp_sdk::schema::ElicitResult>,
+    >,
+    mut submitted: tokio::sync::oneshot::Receiver<Zeroizing<String>>,
+    timeout: impl std::future::Future<Output = ()>,
+) -> Result<Zeroizing<String>, CallToolError> {
+    tokio::pin!(ask);
     tokio::pin!(timeout);
     let mut page_opened = false;
     loop {
@@ -183,19 +200,9 @@ async fn collect_password(
                 Err(e) => return Err(CallToolError::from_message(e.to_string())),
             },
             password = &mut submitted => {
-                let password = password.map_err(|_| {
+                return password.map_err(|_| {
                     CallToolError::from_message("The password page closed before a password arrived")
-                })?;
-                // Best effort, and bounded: a stalled client must not hold the
-                // password in memory or keep the login pending.
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    runtime.notify_elicitation_completed(ElicitCompleteParams {
-                        elicitation_id: id,
-                    }),
-                )
-                .await;
-                return Ok(password);
+                });
             }
             () = &mut timeout => {
                 return Err(CallToolError::from_message(
@@ -538,7 +545,72 @@ pub(crate) fn extract_multiselect_field(
 
 #[cfg(test)]
 mod tests {
-    use super::{browser_cookie_host, login_origin, resolve_login_cookies};
+    use rust_mcp_sdk::error::SdkResult;
+    use rust_mcp_sdk::schema::{ElicitResult, ElicitResultAction};
+    use zeroize::Zeroizing;
+
+    use super::{await_password, browser_cookie_host, login_origin, resolve_login_cookies};
+
+    fn reply(action: ElicitResultAction) -> SdkResult<ElicitResult> {
+        Ok(ElicitResult {
+            action,
+            content: None,
+            meta: None,
+        })
+    }
+
+    /// A page that already holds a typed password.
+    fn typed(password: &str) -> tokio::sync::oneshot::Receiver<Zeroizing<String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(tx.send(Zeroizing::new(password.to_owned())).is_ok());
+        rx
+    }
+
+    /// MIK-11326.OAUTH.4. The deadline and the password are both ready: the
+    /// deadline wins, in a fixed order. The 200 repeats are only the RED proof
+    /// against an unbiased `select!`, which picks a ready arm at random; the
+    /// biased order does not need them.
+    #[tokio::test]
+    async fn a_password_cannot_win_after_the_deadline() {
+        for _ in 0..200 {
+            let err = await_password(
+                std::future::pending::<SdkResult<ElicitResult>>(),
+                typed("hunter2"),
+                std::future::ready(()),
+            )
+            .await
+            .expect_err("the deadline had passed");
+            assert!(err.to_string().contains("timed out"), "{err}");
+        }
+    }
+
+    /// MIK-11326.OAUTH.4. A cancel and a typed password are both ready: the
+    /// cancel wins. The repeats are the RED proof, as above.
+    #[tokio::test]
+    async fn a_password_cannot_win_after_a_cancel() {
+        for _ in 0..200 {
+            let err = await_password(
+                std::future::ready(reply(ElicitResultAction::Cancel)),
+                typed("hunter2"),
+                std::future::pending::<()>(),
+            )
+            .await
+            .expect_err("the user had cancelled");
+            assert!(err.to_string().contains("cancelled"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_alone_is_returned() {
+        let password = await_password(
+            std::future::ready(reply(ElicitResultAction::Accept)),
+            typed("hunter2"),
+            std::future::pending::<()>(),
+        )
+        .await
+        .expect("the password arrives");
+        assert_eq!(password.as_str(), "hunter2");
+    }
 
     #[test]
     fn the_password_page_names_the_host_the_password_goes_to() {
