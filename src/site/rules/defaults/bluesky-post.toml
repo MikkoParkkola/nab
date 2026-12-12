@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Bluesky post extraction via the keyless public AppView API.
+#
+# Matches bsky.app/profile/HANDLE/post/RKEY.  getPostThread accepts a handle
+# or DID in the at:// URI, so no identity lookup is needed.  The primary
+# response is the post; the same endpoint's .thread.replies gives the replies.
+# Profile URLs are served by bluesky.toml.
+
+[site]
+name = "bluesky-post"
+patterns = [
+    "(?i)^https?://bsky\\.app/profile/[^/?#]+/post/[^/?#]+/?(?:[?#].*)?$",
+]
+
+[rewrite]
+from = "(?i)^https?://bsky\\.app/profile/([^/?#]+)/post/([^/?#]+)/?(?:[?#].*)?$"
+to = "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=at://$1/app.bsky.feed.post/$2&depth=1&parentHeight=0"
+
+[request]
+accept = "application/json"
+
+[json]
+display_name = ".thread.post.author.displayName"
+handle = ".thread.post.author.handle"
+text = ".thread.post.record.text"
+date = ".thread.post.record.createdAt"
+likes = ".thread.post.likeCount"
+reposts = ".thread.post.repostCount"
+replies = ".thread.post.replyCount"
+
+[[fetch_concurrent]]
+prefix = "reply"
+rewrite_from = "(?i)^https?://bsky\\.app/profile/([^/?#]+)/post/([^/?#]+)/?(?:[?#].*)?$"
+rewrite_to = "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=at://$1/app.bsky.feed.post/$2&depth=1&parentHeight=0"
+items_path = ".thread.replies"
+max_items = 5
+accept = "application/json"
+
+[fetch_concurrent.json]
+author = ".post.author.handle"
+text = ".post.record.text"
+likes = ".post.likeCount"
+
+[template]
+format = """
+## {display_name} (@{handle})
+
+{text}
+
+{likes|number} likes · {reposts|number} reposts · {replies|number} replies
+{date}
+
+### Top replies
+
+**@{reply_0_author}** · {reply_0_likes|number} likes
+
+{reply_0_text}
+
+---
+
+**@{reply_1_author}** · {reply_1_likes|number} likes
+
+{reply_1_text}
+
+---
+
+**@{reply_2_author}** · {reply_2_likes|number} likes
+
+{reply_2_text}
+
+---
+
+**@{reply_3_author}** · {reply_3_likes|number} likes
+
+{reply_3_text}
+
+---
+
+**@{reply_4_author}** · {reply_4_likes|number} likes
+
+{reply_4_text}
+
+[View on Bluesky]({original_url})
+"""
+
+[metadata]
+platform = "Bluesky"
+author = "{display_name} (@{handle})"
+title_field = ""
+published_field = "date"
+
+[engagement]
+likes = "likes"
+reposts = "reposts"
+replies = "replies"

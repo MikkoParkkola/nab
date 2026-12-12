@@ -139,6 +139,22 @@ const CHECKS: &[Check] = &[
         needs_title: false,
     },
     Check {
+        reader: "bluesky",
+        url: "https://bsky.app/profile/bsky.app",
+        platform: "Bluesky",
+        marker: Some("### Recent posts"),
+        min_chars: 200,
+        needs_title: false,
+    },
+    Check {
+        reader: "bluesky-post",
+        url: "https://bsky.app/profile/bsky.app/post/3l6oveex3ii2l",
+        platform: "Bluesky",
+        marker: Some("[View on Bluesky]"),
+        min_chars: 50,
+        needs_title: false,
+    },
+    Check {
         reader: "yle",
         url: "https://areena.yle.fi/1-50552121",
         platform: "Yle Areena",

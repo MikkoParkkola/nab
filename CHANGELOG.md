@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Bluesky profile and post URLs (`bsky.app/profile/HANDLE`,
+  `bsky.app/profile/HANDLE/post/ID`) now return the profile text and latest
+  posts, or the post and its top replies, read from Bluesky's public API.
+  Before, `bsky.app` returned a thin page because the site renders in the
+  browser.
+
 ### Changed
 
 - **Breaking (MCP):** the `login` tool no longer returns the signed-in page or

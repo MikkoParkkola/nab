@@ -2306,7 +2306,10 @@ fn bluesky_rules_are_embedded_and_match_their_own_urls() {
         assert!(profile.matches(url), "profile rule should match {url}");
         assert!(!post.matches(url), "post rule must not match {url}");
     }
-    for url in [BSKY_POST, "https://bsky.app/profile/bsky.app/post/3l6oveex3ii2l?x=1"] {
+    for url in [
+        BSKY_POST,
+        "https://bsky.app/profile/bsky.app/post/3l6oveex3ii2l?x=1",
+    ] {
         assert!(post.matches(url), "post rule should match {url}");
         assert!(!profile.matches(url), "profile rule must not match {url}");
     }
@@ -2328,7 +2331,11 @@ fn bluesky_rules_call_the_keyless_appview_with_the_handle() {
     );
     let feed = &profile.config.concurrent_fetches[0];
     assert_eq!(
-        rewrite_url_with(&profile.concurrent_rewrite_froms[0], &feed.rewrite_to, BSKY_PROFILE),
+        rewrite_url_with(
+            &profile.concurrent_rewrite_froms[0],
+            &feed.rewrite_to,
+            BSKY_PROFILE
+        ),
         "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=bsky.app&filter=posts_no_replies&limit=10"
     );
     let post = embedded_provider("bluesky-post");
@@ -2336,7 +2343,11 @@ fn bluesky_rules_call_the_keyless_appview_with_the_handle() {
     assert_eq!(post.rewrite_url(BSKY_POST), thread);
     let replies = &post.config.concurrent_fetches[0];
     assert_eq!(
-        rewrite_url_with(&post.concurrent_rewrite_froms[0], &replies.rewrite_to, BSKY_POST),
+        rewrite_url_with(
+            &post.concurrent_rewrite_froms[0],
+            &replies.rewrite_to,
+            BSKY_POST
+        ),
         thread
     );
 }
@@ -2381,7 +2392,10 @@ fn bluesky_post_renders_text_author_counts_and_top_replies() {
     assert!(out.contains("Bluesky is an open social network."), "{out}");
     assert!(out.contains("Bluesky"), "{out}");
     assert!(out.contains("63.9K"), "{out}");
-    assert!(out.contains("first reply text") && out.contains("alice.test"), "{out}");
+    assert!(
+        out.contains("first reply text") && out.contains("alice.test"),
+        "{out}"
+    );
     assert!(out.contains("second reply text"), "{out}");
     assert!(!out.contains('{'), "unresolved placeholder: {out}");
 }
