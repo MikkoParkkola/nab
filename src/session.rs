@@ -663,9 +663,11 @@ fn write_legacy_session_for_test(name: &str, entry: &SessionEntry, state_dir: &P
 /// snapshot and the file replace, keyed by session name so parallel tests
 /// that save other names are not affected.
 #[cfg(all(test, not(windows)))]
-static SAVE_HOOKS: LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, Arc<dyn Fn() + Send + Sync>>>,
-> = LazyLock::new(Default::default);
+type SaveHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(all(test, not(windows)))]
+static SAVE_HOOKS: LazyLock<std::sync::Mutex<std::collections::HashMap<String, SaveHook>>> =
+    LazyLock::new(Default::default);
 
 #[cfg(all(test, not(windows)))]
 fn run_after_snapshot_hook(name: &str) {
