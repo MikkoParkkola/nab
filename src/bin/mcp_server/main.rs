@@ -339,15 +339,25 @@ fn submit_output_schema() -> ToolOutputSchema {
 /// `session`.
 fn login_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
-    props.insert("url".into(), string_prop("The login URL"));
+    props.insert(
+        "url".into(),
+        string_prop("The login URL; empty when hiding the password would change it"),
+    );
     props.insert(
         "final_url".into(),
         string_prop("Where the login ended, without query or fragment; empty when on another site"),
     );
-    props.insert(
-        "status".into(),
-        string_prop("Login result status (success or failed)"),
-    );
+    props.insert("status".into(), {
+        let mut status = string_prop(
+            "Login result status. Only success confirms a login; unverified means an OAuth \
+             sign-in prompt was accepted and nab did not see the sign-in finish",
+        );
+        status.insert(
+            "enum".into(),
+            serde_json::json!(["success", "failed", "unverified"]),
+        );
+        status
+    });
     props.insert(
         "message".into(),
         string_prop("The login's outcome in words"),

@@ -74,6 +74,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MCP `login` on an OAuth/SSO URL now returns a structured result like every
+  other login, and its status is `"unverified"`, never `"success"`: nab only
+  opens the browser and cannot see the sign-in finish, so `session_saved` is
+  false. A declined or cancelled prompt is `"failed"`. The structured `url` is
+  empty when hiding the password would change it, the hint to `fetch` with the
+  session appears only after a successful login, and a typed password can no
+  longer win over a cancel or the deadline when they arrive together.
 - Two saves of one named MCP session at the same time can no longer leave the
   older cookie snapshot on disk: saves of one session name now run one after
   the other, and saves of different names still run side by side.
