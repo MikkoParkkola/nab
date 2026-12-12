@@ -7,13 +7,14 @@
 //! makes Substack posts first-class and keeps post chrome out of the returned
 //! markdown before budget/focus post-processing runs.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 use url::Url;
 
 use super::{SiteContent, SiteMetadata, SiteProvider};
 use crate::content::readability;
+use crate::content::response_classifier::{ResponseDiagnosticKind, classify_http_response};
 use crate::http_client::AcceleratedClient;
 use crate::{SafeFetchConfig, SafeRequestOptions};
 
@@ -95,10 +96,33 @@ async fn fetch_html(
     Ok(String::from_utf8_lossy(&response.body).into_owned())
 }
 
+/// A browser-challenge interstitial is a sentence or two; a post is hundreds
+/// of words. Below this many extracted characters a page that also carries
+/// challenge markers is the challenge, not the post. (A real post can quote the
+/// wording, and Substack pages reference the challenge-platform script, so the
+/// markers alone prove nothing.)
+const INTERSTITIAL_MAX_CHARS: usize = 500;
+
 fn site_content_from_html(html: &str, url: &str) -> Result<SiteContent> {
-    let article = readability::extract_article(html, url)
-        .with_context(|| format!("Substack article body not found for {url}"))?;
-    let markdown = readability::article_to_markdown(&article);
+    let article = readability::extract_article(html, url);
+    let markdown = article
+        .as_ref()
+        .map(readability::article_to_markdown)
+        .unwrap_or_default();
+    // The status is unknown here, so classify as a 403: the markers decide,
+    // and the length gate above keeps a real post from matching.
+    if markdown.chars().count() < INTERSTITIAL_MAX_CHARS
+        && let Some(challenge) = classify_http_response(403, html)
+        && matches!(challenge.kind, ResponseDiagnosticKind::BrowserChallenge(_))
+    {
+        bail!(
+            "Substack served a browser challenge instead of the post ({}): \
+             retry with `nab fetch --render <url>` or with cookies from a \
+             browser that already passed it",
+            challenge.code()
+        );
+    }
+    let article = article.with_context(|| format!("Substack article body not found for {url}"))?;
     let canonical_url = canonicalize_url(url);
 
     Ok(SiteContent {
