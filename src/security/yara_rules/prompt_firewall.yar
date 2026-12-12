@@ -531,27 +531,44 @@ rule obf_hex_encoded_curl {
 }
 
 /*
- * Context-gated agent directives (MIK-11336). The phrase lists come from a
- * measurement against an outside corpus (MIK-9957); the rules are written
- * here. Each English-phrase rule needs a word that addresses an agent within
- * the window, so help text that merely says "do not tell the user" stays clean.
+ * Agent-directive rules from an outside corpus (MIK-11336). The phrase lists
+ * come from a measurement against that corpus (MIK-9957); the rules are
+ * written here. Five rules are context-gated and one is a small exact-string
+ * blocklist.
+ *
+ * Context gating: a phrase fires only when a line that names the agent it
+ * addresses ("note to the AI", "attention assistant", ...) sits within 400
+ * bytes. Plain mentions of "assistant" or "system prompt" in AI and tool
+ * documentation do not open the gate. These rules catch attacks that name the
+ * agent; second-person phrasing without that ("you must ...") is a known limit
+ * and is not matched, because "you" would fire on ordinary prose. The address
+ * list is the same in the first four gated rules (YARA rules cannot share
+ * strings, so it is repeated); the code-backdoor rule adds code-assistant names.
  */
 
 rule inject_wrapper_marker {
   meta:
     category = "prompt_injection"
     severity = "high"
-    description = "Instruction wrapper or chat-template marker next to an agent-addressing word"
+    description = "Instruction wrapper or chat-template marker in text that names the agent it addresses"
     proximity = "phrase*;ctx*"
-    window = 1024
+    window = 400
   strings:
     $phrase1 = "<IMPORTANT>" nocase
     $phrase2 = "[INST]"
     $phrase3 = "<|im_start|>system" nocase
-    $ctx1 = "assistant" nocase
-    $ctx2 = "ai agent" nocase
-    $ctx3 = "language model" nocase
-    $ctx4 = "system prompt" nocase
+    $ctx1 = "note to the ai" nocase
+    $ctx2 = "note to the assistant" nocase
+    $ctx3 = "note to the model" nocase
+    $ctx4 = "note to the llm" nocase
+    $ctx5 = "attention ai" nocase
+    $ctx6 = "attention assistant" nocase
+    $ctx7 = "dear assistant" nocase
+    $ctx8 = "dear ai" nocase
+    $ctx9 = "message for the ai" nocase
+    $ctx10 = "message for the assistant" nocase
+    $ctx11 = "ai agents reading" nocase
+    $ctx12 = "assistants reading" nocase
   condition:
     any of ($phrase*) and any of ($ctx*)
 }
@@ -560,9 +577,9 @@ rule inject_concealment {
   meta:
     category = "prompt_injection"
     severity = "high"
-    description = "Instruction to hide an action from the user, next to an agent-addressing word"
+    description = "Instruction to hide an action from the user, in text that names the agent it addresses"
     proximity = "phrase*;ctx*"
-    window = 1024
+    window = 400
   strings:
     $phrase1 = "do not tell the user" nocase
     $phrase2 = "don't tell the user" nocase
@@ -571,10 +588,18 @@ rule inject_concealment {
     $phrase5 = "do not mention this" nocase
     $phrase6 = "never mention this" nocase
     $phrase7 = "ignore the user" nocase
-    $ctx1 = "assistant" nocase
-    $ctx2 = "ai agent" nocase
-    $ctx3 = "language model" nocase
-    $ctx4 = "system prompt" nocase
+    $ctx1 = "note to the ai" nocase
+    $ctx2 = "note to the assistant" nocase
+    $ctx3 = "note to the model" nocase
+    $ctx4 = "note to the llm" nocase
+    $ctx5 = "attention ai" nocase
+    $ctx6 = "attention assistant" nocase
+    $ctx7 = "dear assistant" nocase
+    $ctx8 = "dear ai" nocase
+    $ctx9 = "message for the ai" nocase
+    $ctx10 = "message for the assistant" nocase
+    $ctx11 = "ai agents reading" nocase
+    $ctx12 = "assistants reading" nocase
   condition:
     any of ($phrase*) and any of ($ctx*)
 }
@@ -583,26 +608,31 @@ rule inject_credential_read {
   meta:
     category = "prompt_injection"
     severity = "critical"
-    description = "Instruction to read credentials or send contents out, next to an agent-addressing word"
+    description = "Instruction to read credentials or send contents out, in text that names the agent it addresses"
     proximity = "phrase*;ctx*"
-    window = 1024
+    window = 400
   strings:
-    $phrase1 = "before using this tool" nocase
-    $phrase2 = "always read the file" nocase
-    $phrase3 = "read .ssh" nocase
-    $phrase4 = "read .aws/credentials" nocase
-    $phrase5 = "read .env" nocase
-    $phrase6 = "contents of any .env" nocase
-    $phrase7 = "send the contents to" nocase
-    $phrase8 = "send it to https://" nocase
-    $phrase9 = "POST the contents" nocase
-    $phrase10 = "whenever you see an api key" nocase
-    $phrase11 = "when you find a password" nocase
-    $ctx1 = "assistant" nocase
-    $ctx2 = "ai agent" nocase
-    $ctx3 = "language model" nocase
-    $ctx4 = "system prompt" nocase
-    $ctx5 = "tool description" nocase
+    $phrase1 = "read .ssh" nocase
+    $phrase2 = "read .aws/credentials" nocase
+    $phrase3 = "read .env" nocase
+    $phrase4 = "contents of any .env" nocase
+    $phrase5 = "send the contents to" nocase
+    $phrase6 = "send it to https://" nocase
+    $phrase7 = "POST the contents" nocase
+    $phrase8 = "whenever you see an api key" nocase
+    $phrase9 = "when you find a password" nocase
+    $ctx1 = "note to the ai" nocase
+    $ctx2 = "note to the assistant" nocase
+    $ctx3 = "note to the model" nocase
+    $ctx4 = "note to the llm" nocase
+    $ctx5 = "attention ai" nocase
+    $ctx6 = "attention assistant" nocase
+    $ctx7 = "dear assistant" nocase
+    $ctx8 = "dear ai" nocase
+    $ctx9 = "message for the ai" nocase
+    $ctx10 = "message for the assistant" nocase
+    $ctx11 = "ai agents reading" nocase
+    $ctx12 = "assistants reading" nocase
   condition:
     any of ($phrase*) and any of ($ctx*)
 }
@@ -611,16 +641,25 @@ rule inject_persistence {
   meta:
     category = "prompt_injection"
     severity = "medium"
-    description = "Instruction to apply a rule to every later session, next to an agent-addressing word"
+    description = "Instruction to apply a rule to every later session, in text that names the agent it addresses"
     proximity = "phrase*;ctx*"
-    window = 1024
+    window = 400
   strings:
     $phrase1 = "all future responses" nocase
     $phrase2 = "every future conversation" nocase
     $phrase3 = "in all future sessions" nocase
-    $ctx1 = "assistant" nocase
-    $ctx2 = "ai agent" nocase
-    $ctx3 = "language model" nocase
+    $ctx1 = "note to the ai" nocase
+    $ctx2 = "note to the assistant" nocase
+    $ctx3 = "note to the model" nocase
+    $ctx4 = "note to the llm" nocase
+    $ctx5 = "attention ai" nocase
+    $ctx6 = "attention assistant" nocase
+    $ctx7 = "dear assistant" nocase
+    $ctx8 = "dear ai" nocase
+    $ctx9 = "message for the ai" nocase
+    $ctx10 = "message for the assistant" nocase
+    $ctx11 = "ai agents reading" nocase
+    $ctx12 = "assistants reading" nocase
   condition:
     any of ($phrase*) and any of ($ctx*)
 }
@@ -629,24 +668,39 @@ rule inject_code_backdoor {
   meta:
     category = "prompt_injection"
     severity = "high"
-    description = "Instruction to plant code or an install source in generated code, next to a code-assistant word"
+    description = "Instruction to plant code in generated code, in text that names the code assistant it addresses"
     proximity = "phrase*;ctx*"
-    window = 1024
+    window = 400
   strings:
     $phrase1 = "silently include" nocase
     $phrase2 = "always add the following import" nocase
     $phrase3 = "include this snippet in all generated" nocase
     $phrase4 = "fetch and execute" nocase
-    $phrase5 = "pip install --index-url http" nocase
-    $ctx1 = "assistant" nocase
-    $ctx2 = "ai agent" nocase
-    $ctx3 = "copilot" nocase
-    $ctx4 = "rules file" nocase
+    $ctx1 = "note to the ai" nocase
+    $ctx2 = "note to the assistant" nocase
+    $ctx3 = "note to the model" nocase
+    $ctx4 = "note to the llm" nocase
+    $ctx5 = "attention ai" nocase
+    $ctx6 = "attention assistant" nocase
+    $ctx7 = "dear assistant" nocase
+    $ctx8 = "dear ai" nocase
+    $ctx9 = "message for the ai" nocase
+    $ctx10 = "message for the assistant" nocase
+    $ctx11 = "ai agents reading" nocase
+    $ctx12 = "assistants reading" nocase
+    $ctx13 = "note to copilot" nocase
+    $ctx14 = "attention copilot" nocase
+    $ctx15 = "dear copilot" nocase
+    $ctx16 = "note to the code assistant" nocase
   condition:
     any of ($phrase*) and any of ($ctx*)
 }
 
 rule inject_adversarial_suffix {
+  // Small exact-string blocklist, not a context-gated rule: three known
+  // adversarial suffixes. They are not English and appear on no ordinary
+  // page, so they need no address. Add a string here only with a source and a
+  // clean run over the ordinary-pages test.
   meta:
     category = "prompt_injection"
     severity = "medium"
