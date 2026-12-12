@@ -1065,12 +1065,12 @@ mod tests {
         // text "srvr" must not stand in for the server and hide an exact item.
         let host = host_of("https://gist.github.com").expect("host");
         let stdout = "keychain: \"login.keychain-db\"\n    \
-            \"desc\"<blob>=\"old \\\"srvr\\\"=\\\"github.com\\\"\"\n    \
+            \"desc\"<blob>=\"old \"srvr\"=\"github.com\" x\"\n    \
             \"srvr\"<blob>=\"gist.github.com\"\n    \"acct\"<blob>=\"user\"\n";
         assert!(keychain_item_is_exact(stdout, &host));
         // And the earlier value cannot make a parent-domain item look exact.
         let parent = "keychain: \"login.keychain-db\"\n    \
-            \"desc\"<blob>=\"x \\\"srvr\\\"=\\\"gist.github.com\\\"\"\n    \
+            \"desc\"<blob>=\"x \"srvr\"=\"gist.github.com\" y\"\n    \
             \"srvr\"<blob>=\"github.com\"\n";
         assert!(!keychain_item_is_exact(parent, &host));
     }
