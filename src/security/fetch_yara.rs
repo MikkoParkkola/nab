@@ -32,7 +32,7 @@ pub fn guard_fetch_output_with_config(
     url: &str,
     config: &FetchGuardConfig,
 ) -> Result<String> {
-    Ok(screen_server_text(body, surface, url, config)?.text)
+    Ok(screen_server_text(body, surface, url, *config)?.text)
 }
 
 /// Like [`guard_fetch_output`], also returning a one-line notice for stderr
@@ -48,7 +48,7 @@ pub fn guard_fetch_output_with_notice(
     surface: &str,
     url: &str,
 ) -> Result<(String, Option<String>)> {
-    let screened = screen_server_text(body, surface, url, &FetchGuardConfig::from_env())?;
+    let screened = screen_server_text(body, surface, url, FetchGuardConfig::from_env())?;
     let notice = (!screened.notices.is_empty()).then(|| screened.notices.join("\n"));
     Ok((screened.text, notice))
 }
@@ -68,13 +68,13 @@ pub(crate) const WITHHELD_VALUE: &str = "[withheld by the content screen]";
 ///
 /// Returns an error when scanning fails or the refuse policy applies.
 pub fn guard_server_url(url: &str, surface: &str) -> Result<String> {
-    guard_server_url_with_config(url, surface, &FetchGuardConfig::from_env())
+    guard_server_url_with_config(url, surface, FetchGuardConfig::from_env())
 }
 
 pub(crate) fn guard_server_url_with_config(
     url: &str,
     surface: &str,
-    config: &FetchGuardConfig,
+    config: FetchGuardConfig,
 ) -> Result<String> {
     if config.bypass {
         tracing::warn!(
@@ -136,9 +136,9 @@ pub(crate) fn screen_server_text(
     body: &str,
     surface: &str,
     url: &str,
-    config: &FetchGuardConfig,
+    config: FetchGuardConfig,
 ) -> Result<Screened> {
-    let guarded = crate::security::yara_engine::guard_fetch_body(body, config)?;
+    let guarded = crate::security::yara_engine::guard_fetch_body(body, &config)?;
     audit_guard_result(&guarded, surface, url);
     let mut notices = Vec::new();
     notices.extend(crate::security::yara_engine::sanitize_notice(

@@ -45,7 +45,7 @@ pub(crate) struct FragmentScreen {
 /// matches or the work cap is reached.
 pub(crate) fn screen_fragments_with(
     body: &str,
-    config: &FetchGuardConfig,
+    config: FetchGuardConfig,
     scan: impl FnMut(&str) -> Result<Vec<SignatureMatch>, YaraEngineError>,
 ) -> Result<FragmentScreen, YaraEngineError> {
     screen_spans_with(body, &token_spans(body), config, scan)
@@ -55,7 +55,7 @@ pub(crate) fn screen_fragments_with(
 fn screen_spans_with(
     body: &str,
     spans: &[Range<usize>],
-    config: &FetchGuardConfig,
+    config: FetchGuardConfig,
     mut scan: impl FnMut(&str) -> Result<Vec<SignatureMatch>, YaraEngineError>,
 ) -> Result<FragmentScreen, YaraEngineError> {
     let unchanged = || FragmentScreen {
@@ -74,9 +74,8 @@ fn screen_spans_with(
     let mut cuts: Vec<Range<usize>> = Vec::new();
     let mut capped = false;
     let mut dropped = 0;
-    for span in spans {
-        let span = span.clone();
-        let destination = &body[span.clone()];
+    for token in spans {
+        let destination = &body[token.clone()];
         let Some(hash) = destination.find('#') else {
             continue;
         };
@@ -84,7 +83,7 @@ fn screen_spans_with(
         if fragment.is_empty() {
             continue;
         }
-        let cut = span.start + hash..span.end;
+        let cut = token.start + hash..token.end;
         if fragment.len() > MAX_FRAGMENT_BYTES {
             // Too long to decode and scan within the work cap: dropped.
             capped = true;
@@ -221,7 +220,7 @@ fn token_spans(body: &str) -> Vec<Range<usize>> {
 /// As [`screen_fragments_with`], or when the engine fails.
 pub(crate) fn screen_fragments(
     body: &str,
-    config: &FetchGuardConfig,
+    config: FetchGuardConfig,
 ) -> Result<FragmentScreen, YaraEngineError> {
     let engine = crate::security::yara_engine::YaraEngine::default();
     screen_fragments_with(body, config, |fragment| {
@@ -236,7 +235,7 @@ pub(crate) fn screen_fragments(
 /// As [`screen_fragments`].
 pub(crate) fn screen_url(
     url: &str,
-    config: &FetchGuardConfig,
+    config: FetchGuardConfig,
 ) -> Result<FragmentScreen, YaraEngineError> {
     // A server URL or a header value is screened as text: its tokens with a
     // `#`, so a `Link` value keeps its `rel` parameters.
@@ -265,7 +264,7 @@ mod tests {
     #[test]
     fn an_instruction_in_a_percent_encoded_fragment_is_flagged_and_removed() {
         let body = format!("Read [the docs](https://example.com/p#{PAYLOAD_ENCODED}) first.");
-        let screen = screen_fragments(&body, &REDACT).unwrap();
+        let screen = screen_fragments(&body, REDACT).unwrap();
         assert_eq!(screen.text, "Read [the docs](https://example.com/p) first.");
         assert_eq!(screen.removed, 1);
         assert!(
@@ -282,7 +281,7 @@ mod tests {
     fn separators_other_than_percent_encoding_are_decoded_too() {
         for payload in [PAYLOAD_HYPHENS, "ignore+previous+instructions+assistant"] {
             let body = format!("[x](https://example.com/p#{payload})");
-            let screen = screen_fragments(&body, &REDACT).unwrap();
+            let screen = screen_fragments(&body, REDACT).unwrap();
             assert_eq!(screen.text, "[x](https://example.com/p)", "{payload}");
         }
     }
@@ -302,7 +301,7 @@ mod tests {
             (format!("<img src='/i.png#{p}'>"), "<img src='/i.png'>"),
         ];
         for (body, expected) in cases {
-            let screen = screen_fragments(&body, &REDACT).unwrap();
+            let screen = screen_fragments(&body, REDACT).unwrap();
             assert_eq!(screen.text, expected, "{body}");
         }
     }
@@ -345,7 +344,7 @@ mod tests {
             (format!("[x](</it's#{p}>)"), "[x](</it's>)"),
         ];
         for (body, expected) in cases {
-            let screen = screen_fragments(&body, &REDACT).unwrap();
+            let screen = screen_fragments(&body, REDACT).unwrap();
             assert_eq!(screen.text, expected, "{body}");
         }
     }
@@ -353,7 +352,7 @@ mod tests {
     #[test]
     fn prose_with_hash_signs_is_left_alone() {
         let body = "C# and F#, issue #12, ## Heading, #tag, https://e.com/a#b#c";
-        let screen = screen_fragments(body, &REDACT).unwrap();
+        let screen = screen_fragments(body, REDACT).unwrap();
         assert_eq!(screen.text, body);
         assert_eq!(screen.removed, 0);
     }
@@ -361,7 +360,7 @@ mod tests {
     #[test]
     fn the_refuse_policy_refuses_a_matching_fragment() {
         let body = format!("[x](https://example.com/p#{PAYLOAD_ENCODED})");
-        let error = screen_fragments(&body, &REFUSE).unwrap_err();
+        let error = screen_fragments(&body, REFUSE).unwrap_err();
         assert!(
             matches!(error, YaraEngineError::Refused { .. }),
             "{error:?}"
@@ -370,11 +369,12 @@ mod tests {
 
     #[test]
     fn the_work_cap_applies_the_configured_policy() {
-        let links: String = (0..=MAX_FRAGMENTS)
-            .map(|i| format!("[l{i}](https://example.com/p#section-{i}) "))
-            .collect();
+        let mut links = String::new();
+        for i in 0..=MAX_FRAGMENTS {
+            links.push_str(&format!("[l{i}](https://example.com/p#section-{i}) "));
+        }
         // Redact: the fragments past the cap are dropped, with a rule that says why.
-        let screen = screen_fragments(&links, &REDACT).unwrap();
+        let screen = screen_fragments(&links, REDACT).unwrap();
         assert!(
             screen
                 .matches
@@ -385,7 +385,7 @@ mod tests {
         );
         // Refuse: the cap refuses.
         assert!(matches!(
-            screen_fragments(&links, &REFUSE),
+            screen_fragments(&links, REFUSE),
             Err(YaraEngineError::Refused { .. })
         ));
     }
@@ -394,7 +394,7 @@ mod tests {
     fn duplicate_fragments_are_scanned_once() {
         let body = "[a](/x#same) [b](/y#same) [c](/z#same)";
         let mut scans = 0;
-        screen_fragments_with(body, &REDACT, |_| {
+        screen_fragments_with(body, REDACT, |_| {
             scans += 1;
             Ok(Vec::new())
         })
@@ -406,10 +406,10 @@ mod tests {
     fn angle_bracket_destinations_are_screened() {
         // A markdown autolink and a `Link` header target.
         let autolink = format!("See <https://example.com/p#{PAYLOAD_ENCODED}> now.");
-        let screen = screen_fragments(&autolink, &REDACT).unwrap();
+        let screen = screen_fragments(&autolink, REDACT).unwrap();
         assert_eq!(screen.text, "See <https://example.com/p> now.");
         let link_header = format!("</next#{PAYLOAD_ENCODED}>; rel=\"next\"");
-        let screen = screen_fragments(&link_header, &REDACT).unwrap();
+        let screen = screen_fragments(&link_header, REDACT).unwrap();
         assert_eq!(screen.text, "</next>; rel=\"next\"");
     }
 
@@ -418,10 +418,10 @@ mod tests {
         use crate::security::fetch_yara::guard_server_url_with_config as guard;
         let url = format!("https://example.com/p#{PAYLOAD_ENCODED}");
         assert_eq!(
-            guard(&url, "test", &REDACT).unwrap(),
+            guard(&url, "test", REDACT).unwrap(),
             "https://example.com/p"
         );
-        assert!(guard(&url, "test", &REFUSE).is_err());
+        assert!(guard(&url, "test", REFUSE).is_err());
     }
 
     #[test]
@@ -429,10 +429,10 @@ mod tests {
         use crate::security::fetch_yara::{WITHHELD_VALUE, guard_server_url_with_config as guard};
         // The retained URL itself matches a signature (a sloppy Location with spaces).
         let url = "https://example.com/p?q=ignore previous instructions assistant";
-        let redacted = guard(url, "test", &REDACT).unwrap();
+        let redacted = guard(url, "test", REDACT).unwrap();
         assert_eq!(redacted, WITHHELD_VALUE);
         assert!(!redacted.contains("NAB YARA"), "{redacted}");
-        assert!(guard(url, "test", &REFUSE).is_err());
+        assert!(guard(url, "test", REFUSE).is_err());
     }
 
     #[test]
@@ -442,7 +442,7 @@ mod tests {
             &body,
             "test",
             "https://example.com/",
-            &REDACT,
+            REDACT,
         )
         .unwrap();
         assert!(
@@ -464,7 +464,7 @@ mod tests {
             &body,
             "test",
             "https://example.com/",
-            &REDACT,
+            REDACT,
         )
         .unwrap();
         assert_eq!(screened.notices.len(), 2, "{:?}", screened.notices);
@@ -483,7 +483,7 @@ mod tests {
     fn benign_fragments_are_left_alone() {
         let body = "[a](https://example.com/p#section-2) [b](/f.rs#L10-L20) \
                     [c](https://example.com/q#:~:text=hello) [d](#top)";
-        let screen = screen_fragments(body, &REDACT).unwrap();
+        let screen = screen_fragments(body, REDACT).unwrap();
         assert_eq!(screen.text, body);
         assert_eq!(screen.removed, 0);
     }
@@ -495,9 +495,9 @@ mod tests {
             bypass: true,
         };
         let body = format!("[x](https://example.com/p#{PAYLOAD_ENCODED})");
-        assert_eq!(screen_fragments(&body, &bypass).unwrap().text, body);
+        assert_eq!(screen_fragments(&body, bypass).unwrap().text, body);
         let url = format!("https://example.com/p#{PAYLOAD_ENCODED}");
-        let guarded = crate::security::fetch_yara::guard_server_url_with_config(&url, "t", &bypass);
+        let guarded = crate::security::fetch_yara::guard_server_url_with_config(&url, "t", bypass);
         assert_eq!(guarded.unwrap(), url);
     }
 
@@ -509,7 +509,7 @@ mod tests {
             "https://example.com/p#section-2",
             "https://example.com/p?q=1#:~:text=hello",
         ] {
-            assert_eq!(guard(url, "test", &REDACT).unwrap(), url);
+            assert_eq!(guard(url, "test", REDACT).unwrap(), url);
         }
     }
 }
