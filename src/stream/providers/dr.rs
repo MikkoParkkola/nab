@@ -198,6 +198,10 @@ impl DrProvider {
 
     /// The named error for a refused stream request. DR answers 404 "Cannot
     /// find the free offer" when the programme is not offered to this network.
+    fn is_item_id(_s: &str) -> bool {
+        false
+    }
+
     fn videos_error(status: u16, body: &str) -> anyhow::Error {
         if status == 404 {
             anyhow!(
@@ -398,6 +402,55 @@ mod tests {
     }
 
     #[test]
+    fn other_404s_are_not_called_geo_and_never_echo_the_body() {
+        let msg = DrProvider::videos_error(404, "<html>secret-token-123</html>").to_string();
+        assert!(msg.contains("404"), "{msg}");
+        assert!(!msg.contains("Denmark"), "{msg}");
+        assert!(!msg.contains("secret-token-123"), "{msg}");
+        let geo =
+            DrProvider::videos_error(404, "\"Cannot find the free offer.\" secret-9").to_string();
+        assert!(!geo.contains("secret-9"), "{geo}");
+    }
+
+    #[test]
+    fn protected_or_unusable_hls_entries_are_skipped() {
+        let json = r#"[
+            {"accessService":"StandardVideo","deliveryType":"Stream","format":"HLS","url":"https://cdn.example/obj.m3u8","drm":{"type":"Widevine"}},
+            {"accessService":"StandardVideo","deliveryType":"Stream","format":"HLS","url":"https://cdn.example/num.m3u8","drm":1},
+            {"accessService":"StandardVideo","deliveryType":"Stream","format":"HLS","url":"https://cdn.example/fp.m3u8","drm":"FairPlay"},
+            {"accessService":"StandardVideo","deliveryType":"Stream","format":"HLS","url":"","drm":"None"},
+            {"accessService":"StandardVideo","deliveryType":"Stream","format":"HLS","url":"ftp://cdn.example/x.m3u8","drm":null},
+            {"accessService":"StandardVideo","deliveryType":"Stream","format":"HLS","url":"https://cdn.example/clear.m3u8"}
+        ]"#;
+        assert_eq!(
+            DrProvider::stream_url_from_json(json).unwrap(),
+            "https://cdn.example/clear.m3u8"
+        );
+    }
+
+    #[test]
+    fn canonical_item_ids_are_recognised() {
+        assert!(DrProvider::is_item_id(
+            "8b1ddd83-c098-4d75-859e-3cdcb91df6e9"
+        ));
+        for no in [
+            "babylon-berlin_620935",
+            "8b1ddd83c0984d75859e3cdcb91df6e9",
+            "8b1ddd83-c098-4d75-859e-3cdcb91df6eZ",
+            "",
+        ] {
+            assert!(!DrProvider::is_item_id(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_null_top_level_item_falls_back_to_the_legacy_entry_item() {
+        let json = r#"{"item":null,"entries":[{"item":{"id":"legacy","type":"episode","title":"L","customFields":{"IsGeoRestricted":"False"}}}]}"#;
+        let page = DrProvider::page_from_json(json).unwrap();
+        assert_eq!(page.item_id.as_deref(), Some("legacy"));
+    }
+
+    #[test]
     fn page_gives_the_programme_id_description_and_duration() {
         let json = r#"{"path":"/episode/x_1","item":{"id":"ep-1","type":"episode","title":"T","description":"D","duration":2459,"customFields":{"IsGeoRestricted":"False","AvailableFrom":"2020-01-01T00:00:00.0000000+00:00"}},"entries":[{"id":"e","type":"list","title":"l"}]}"#;
         let page = DrProvider::page_from_json(json).unwrap();
@@ -405,6 +458,23 @@ mod tests {
         assert_eq!(page.title.as_deref(), Some("T"));
         assert_eq!(page.description.as_deref(), Some("D"));
         assert_eq!(page.duration_seconds, Some(2459));
+    }
+
+    /// Shape of a real page-API series answer (trimmed from
+    /// api.drtv-platform.dr.dk, 2026-12-12): the item is the season, episodes
+    /// carry the show's UUID as `showId` and no season number of their own.
+    #[test]
+    fn series_page_lists_episodes_by_the_shows_uuid() {
+        let json = r#"{"path":"/serie/babylon-berlin_620931","item":{"id":"747004fa","type":"season","title":"Babylon Berlin","showId":"be29d972","seasonId":"747004fa","seasonNumber":5,"customFields":{"IsGeoRestricted":"True"}},"entries":[{"id":"l","type":"list","items":[{"id":"ep1","type":"episode","title":"Babylon Berlin","showId":"be29d972","seasonId":"747004fa","episodeNumber":1,"duration":2459,"customFields":{"AvailableFrom":"2026-11-27T05:00:00.0000000+00:00"}},{"id":"other","type":"episode","title":"X","showId":"zzz","episodeNumber":1}]}]}"#;
+        let series = DrProvider::page_from_json(json).unwrap().series.unwrap();
+        assert_eq!(series.id, "babylon-berlin_620931");
+        assert_eq!(series.episodes.len(), 1);
+        let ep = &series.episodes[0];
+        assert_eq!(ep.id, "ep1");
+        assert_eq!(ep.season_number, Some(5));
+        assert_eq!(ep.episode_number, Some(1));
+        assert_eq!(ep.duration_seconds, Some(2459));
+        assert_eq!(ep.publish_date.as_deref(), Some("2026-11-27"));
     }
 
     #[test]

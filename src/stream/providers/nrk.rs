@@ -322,8 +322,6 @@ pub(super) fn parse_iso8601_duration(duration: &str) -> Option<u64> {
     if seconds > 0 { Some(seconds) } else { None }
 }
 
-/// Relative `psapi` links of a series' seasons, in the order listed; seasons
-/// marked as having no available episodes are left out.
 /// Whether `segment` looks like an NRK programme id (`NNFA19121226`: four
 /// capital letters, then letters or digits), as opposed to an episode number.
 pub(crate) fn is_prf_id(segment: &str) -> bool {
@@ -332,6 +330,8 @@ pub(crate) fn is_prf_id(segment: &str) -> bool {
         && segment.bytes().take(4).all(|b| b.is_ascii_uppercase())
 }
 
+/// Relative `psapi` links of a series' seasons, in the order listed; seasons
+/// marked as having no available episodes are left out.
 fn season_links(series_json: &str) -> Vec<String> {
     serde_json::from_str::<serde_json::Value>(series_json)
         .ok()

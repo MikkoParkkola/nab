@@ -413,6 +413,23 @@ enum Source {
     Generic,
 }
 
+/// The id a `nab stream` call uses: the second argument, or the first when
+/// that is itself a URL.
+pub fn resolve_stream_id(_source: &str, id: Option<String>) -> Result<String> {
+    Ok(id.unwrap_or_default())
+}
+
+/// A recognised programme URL (scheme optional or upper-case) as a canonical
+/// `https://` URL; bare ids and other text unchanged.
+fn normalise_programme_url(_source: Source, id: &str) -> String {
+    id.to_string()
+}
+
+/// The accepted source names and aliases, for the unrecognised-source message.
+fn source_list() -> String {
+    SOURCE_NAMES.join(", ")
+}
+
 /// Source names `nab stream` accepts; the unrecognised-source message lists these.
 const SOURCE_NAMES: [&str; 5] = ["yle", "svt", "nrk", "dr", "generic"];
 
@@ -548,61 +565,140 @@ mod tests {
     use std::io::{self, Write};
 
     use super::{
-        SOURCE_NAMES, Source, experimental_notice, provider_headers, select_source,
-        service_for_host, write_series_listing, write_stream_info,
+        SOURCE_NAMES, Source, experimental_notice, normalise_programme_url, provider_headers,
+        resolve_stream_id, select_source, service_for_host, source_list, write_series_listing,
+        write_stream_info,
     };
     use nab::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo};
 
-    /// The routing result as text, so a case can name a source by its variant.
-    fn pick(source: &str, id: &str) -> String {
-        format!("{:?}", select_source(source, id))
+    /// The routing result for a source argument and an id.
+    fn pick(source: &str, id: &str) -> Option<Source> {
+        select_source(source, id)
     }
 
     #[test]
     fn source_names_route_to_their_provider() {
         for (name, want) in [
-            ("yle", "Some(Yle)"),
-            ("svt", "Some(Svt)"),
-            ("SVT", "Some(Svt)"),
-            ("nrk", "Some(Nrk)"),
-            ("dr", "Some(Dr)"),
-            ("generic", "Some(Generic)"),
-            ("hls", "Some(Generic)"),
+            ("yle", Source::Yle),
+            ("svt", Source::Svt),
+            ("SVT", Source::Svt),
+            ("nrk", Source::Nrk),
+            ("dr", Source::Dr),
+            ("generic", Source::Generic),
+            ("hls", Source::Generic),
+            ("dash", Source::Generic),
         ] {
-            assert_eq!(pick(name, "x"), want, "{name}");
+            assert_eq!(pick(name, "x"), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_accepted_host_routes_to_its_service() {
+        for (host, path, want) in [
+            ("areena.yle.fi", "/1-50552121", Source::Yle),
+            ("arenan.yle.fi", "/1-50552121", Source::Yle),
+            ("svtplay.se", "/video/x", Source::Svt),
+            ("www.svtplay.se", "/video/x", Source::Svt),
+            ("tv.nrk.no", "/program/NNFA19121326", Source::Nrk),
+            ("radio.nrk.no", "/program/NNFA19121326", Source::Nrk),
+            ("nrk.no", "/tv/program/NNFA19121326", Source::Nrk),
+            ("www.nrk.no", "/tv/program/NNFA19121326", Source::Nrk),
+            ("dr.dk", "/drtv/episode/a_1", Source::Dr),
+            ("www.dr.dk", "/drtv/episode/a_1", Source::Dr),
+        ] {
+            let url = format!("https://{host}{path}");
+            assert_eq!(pick(&url, "x"), Some(want), "as source: {url}");
+            assert_eq!(pick("auto", &url), Some(want), "as id: {url}");
+            assert_eq!(service_for_host(&url), Some(want), "{url}");
+        }
+    }
+
+    #[test]
+    fn news_and_other_pages_on_a_service_host_are_not_playback() {
+        for url in [
+            "https://www.nrk.no/nyheter/",
+            "https://nrk.no/sport/x",
+            "https://www.dr.dk/nyheder/udland/x",
+            "https://dr.dk/",
+        ] {
+            assert_eq!(service_for_host(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn resolve_stream_id_takes_the_url_when_there_is_no_second_argument() {
+        let url = "https://tv.nrk.no/program/NNFA19121326";
+        assert_eq!(resolve_stream_id(url, None).unwrap(), url);
+        assert_eq!(resolve_stream_id("nrk", Some("x".into())).unwrap(), "x");
+        assert_eq!(resolve_stream_id(url, Some("y".into())).unwrap(), "y");
+        let err = resolve_stream_id("svt", None).unwrap_err().to_string();
+        assert!(err.contains("<ID>"), "{err}");
+    }
+
+    #[test]
+    fn programme_urls_are_normalised_but_bare_ids_and_paths_are_not() {
+        for (input, want) in [
+            (
+                "HTTPS://tv.nrk.no/program/NNFA19121326",
+                "https://tv.nrk.no/program/NNFA19121326",
+            ),
+            (
+                "tv.nrk.no/program/NNFA19121326",
+                "https://tv.nrk.no/program/NNFA19121326",
+            ),
+            (
+                "www.dr.dk/drtv/episode/Babylon_1?x=1",
+                "https://www.dr.dk/drtv/episode/Babylon_1?x=1",
+            ),
+            ("NNFA19121326", "NNFA19121326"),
+            ("https://example.com/Foo", "https://example.com/Foo"),
+        ] {
+            assert_eq!(normalise_programme_url(Source::Nrk, input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn unrecognised_source_message_lists_every_name_and_alias() {
+        let list = source_list();
+        for name in ["yle", "svt", "nrk", "dr", "generic", "hls", "dash"] {
+            assert!(list.split(", ").any(|n| n == name), "{name} in {list}");
+            assert!(pick(name, "x").is_some(), "{name}");
         }
     }
 
     #[test]
     fn source_urls_route_by_host() {
         for (url, want) in [
-            ("https://areena.yle.fi/1-50552121", "Some(Yle)"),
-            ("https://www.svtplay.se/video/8opXPGG/a/b", "Some(Svt)"),
-            ("https://svtplay.se/rapport", "Some(Svt)"),
-            ("https://tv.nrk.no/program/NNFA19121226", "Some(Nrk)"),
-            ("https://tv.nrk.no/serie/dagsrevyen", "Some(Nrk)"),
+            ("https://areena.yle.fi/1-50552121", Source::Yle),
+            ("https://www.svtplay.se/video/8opXPGG/a/b", Source::Svt),
+            ("https://svtplay.se/rapport", Source::Svt),
+            ("https://tv.nrk.no/program/NNFA19121226", Source::Nrk),
+            ("https://tv.nrk.no/serie/dagsrevyen", Source::Nrk),
             (
                 "https://www.dr.dk/drtv/episode/fredagstamtam_622464",
-                "Some(Dr)",
+                Source::Dr,
             ),
-            ("https://cdn.example/a.m3u8", "Some(Generic)"),
+            ("https://cdn.example/a.m3u8", Source::Generic),
         ] {
-            assert_eq!(pick(url, "x"), want, "{url}");
+            assert_eq!(pick(url, "x"), Some(want), "{url}");
         }
     }
 
     #[test]
     fn id_urls_route_by_host_when_the_source_is_not_a_name() {
         for (id, want) in [
-            ("https://www.svtplay.se/video/8opXPGG/a/b", "Some(Svt)"),
-            ("https://tv.nrk.no/program/NNFA19121226", "Some(Nrk)"),
+            (
+                "https://www.svtplay.se/video/8opXPGG/a/b",
+                Some(Source::Svt),
+            ),
+            ("https://tv.nrk.no/program/NNFA19121226", Some(Source::Nrk)),
             (
                 "https://www.dr.dk/drtv/episode/fredagstamtam_622464",
-                "Some(Dr)",
+                Some(Source::Dr),
             ),
-            ("1-50552121", "Some(Yle)"),
-            ("https://cdn.example/a.m3u8?x=1", "Some(Generic)"),
-            ("something-else", "None"),
+            ("1-50552121", Some(Source::Yle)),
+            ("https://cdn.example/a.m3u8?x=1", Some(Source::Generic)),
+            ("something-else", None),
         ] {
             assert_eq!(pick("auto", id), want, "{id}");
         }
@@ -617,8 +713,8 @@ mod tests {
             "https://tv.nrk.no@evil.example/program/X",
             "https://evil.example/www.dr.dk/drtv/episode/a_1",
         ] {
-            assert_eq!(pick("auto", url), "None", "as id: {url}");
-            assert_eq!(pick(url, "x"), "Some(Generic)", "as source: {url}");
+            assert_eq!(pick("auto", url), None, "as id: {url}");
+            assert_eq!(pick(url, "x"), Some(Source::Generic), "as source: {url}");
         }
     }
 
@@ -629,7 +725,7 @@ mod tests {
             &["yle", "svt", "nrk", "dr", "generic"][..]
         );
         for name in SOURCE_NAMES {
-            assert_ne!(pick(name, "x"), "None", "{name}");
+            assert_ne!(pick(name, "x"), None, "{name}");
         }
     }
 
