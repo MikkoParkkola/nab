@@ -470,7 +470,19 @@ fn count_pages_with_budget(bytes: &[u8], mut budget: usize) -> usize {
     let mut total = 0;
     let mut root = None;
     let mut cursor = 0;
-    while let Some(span) = next_stream(bytes, cursor) {
+    loop {
+        let span = match walk_stream(bytes, cursor) {
+            Walk::Stream(span) => span,
+            // A stream with no end (its dictionary may even name an object
+            // stream in an escaped form) was never read: the count is unknown.
+            Walk::Unterminated => return 0,
+            Walk::End => break,
+        };
+        // An `endstream` that does not close its object may sit inside the
+        // data, so what follows it could be data read as page objects.
+        if !span.confirmed {
+            return 0;
+        }
         let outside = &bytes[cursor..span.keyword];
         total += count_page_tokens(outside);
         root = last_root_count(outside).or(root);
@@ -564,14 +576,16 @@ fn last_root_count(region: &[u8]) -> Option<usize> {
             continue;
         };
         let dict = &region[open..close];
-        if window_contains(dict, b"/Parent") {
+        // Top-level keys of the root dictionary: `/ParentTree` is not
+        // `/Parent`, and a `/Count` in a nested dictionary is not the root's.
+        if dict_value(dict, b"/Parent").is_some() {
             continue;
         }
-        let Some(c) = find_subsequence(dict, b"/Count") else {
+        let Some(c) = dict_value(dict, b"/Count") else {
             continue;
         };
-        let rest = &dict[c + b"/Count".len()..];
-        let i = skip_pdf_ws(rest, 0);
+        let rest = &dict[c..];
+        let i = skip_ws_comments(rest, 0);
         let digits = rest[i..].iter().take_while(|b| b.is_ascii_digit()).count();
         if let Ok(n) = std::str::from_utf8(&rest[i..i + digits])
             .unwrap_or("")
@@ -590,6 +604,18 @@ struct StreamSpan {
     data_start: usize,
     data_end: usize,
     after: usize,
+    /// The end was fixed by a direct `/Length`, or by an `endstream` that
+    /// closes its object (followed by `endobj` or the end of the file). An
+    /// `endstream` found any other way may sit inside the stream's data.
+    confirmed: bool,
+}
+
+/// What [`walk_stream`] found.
+enum Walk {
+    Stream(StreamSpan),
+    /// A stream keyword whose `endstream` was never found.
+    Unterminated,
+    End,
 }
 
 /// PDF whitespace: NUL, TAB, LF, FF, CR, space.
@@ -604,6 +630,14 @@ fn is_pdf_whitespace(b: u8) -> bool {
 /// A `stream` inside a string, a comment, or a name is not a stream. The walk
 /// ends when a stream has no `endstream`.
 fn next_stream(bytes: &[u8], from: usize) -> Option<StreamSpan> {
+    match walk_stream(bytes, from) {
+        Walk::Stream(span) => Some(span),
+        Walk::Unterminated | Walk::End => None,
+    }
+}
+
+/// [`next_stream`], telling a stream without an end from no stream at all.
+fn walk_stream(bytes: &[u8], from: usize) -> Walk {
     let mut i = from;
     let mut depth = 0i32;
     let mut dict_start = from;
@@ -622,8 +656,8 @@ fn next_stream(bytes: &[u8], from: usize) -> Option<StreamSpan> {
                 if depth == 0 {
                     pending = None;
                 }
-                match parse_literal_string(&bytes[i..]) {
-                    Some((_, n)) => i += n,
+                match skip_literal_string(&bytes[i..]) {
+                    Some(n) => i += n,
                     None => break,
                 }
             }
@@ -650,8 +684,8 @@ fn next_stream(bytes: &[u8], from: usize) -> Option<StreamSpan> {
                 if depth == 0 {
                     pending = None;
                 }
-                match parse_hex_string(&bytes[i..]) {
-                    Some((_, n)) => i += n,
+                match skip_hex_string(&bytes[i..]) {
+                    Some(n) => i += n,
                     None => break,
                 }
             }
@@ -690,13 +724,14 @@ fn next_stream(bytes: &[u8], from: usize) -> Option<StreamSpan> {
                 if &bytes[token_start..i] == b"stream"
                     && let Some((start, end)) = pending
                 {
-                    return stream_span(bytes, token_start, start, end);
+                    return stream_span(bytes, token_start, start, end)
+                        .map_or(Walk::Unterminated, Walk::Stream);
                 }
                 pending = None;
             }
         }
     }
-    None
+    Walk::End
 }
 
 /// Body of a stream whose keyword starts at `keyword`.
@@ -713,10 +748,13 @@ fn stream_span(
     if bytes.get(data_start) == Some(&b'\n') {
         data_start += 1;
     }
-    let data_end =
-        direct_length_end(&bytes[dict_start..dict_end], bytes, data_start).or_else(|| {
-            find_subsequence(&bytes[data_start..], b"endstream").map(|rel| data_start + rel)
-        })?;
+    let (data_end, confirmed) =
+        if let Some(end) = direct_length_end(&bytes[dict_start..dict_end], bytes, data_start) {
+            (end, true)
+        } else {
+            let end = data_start + find_subsequence(&bytes[data_start..], b"endstream")?;
+            (end, closes_object(bytes, end))
+        };
     Some(StreamSpan {
         keyword,
         dict_start,
@@ -724,25 +762,28 @@ fn stream_span(
         data_start,
         data_end,
         after: data_end + b"endstream".len(),
+        confirmed,
     })
+}
+
+/// Whether the `endstream` at `at` is followed by `endobj` (or by nothing).
+fn closes_object(bytes: &[u8], at: usize) -> bool {
+    let rest = &bytes[(at + b"endstream".len()).min(bytes.len())..];
+    let i = skip_ws_comments(rest, 0);
+    i == rest.len() || rest[i..].starts_with(b"endobj")
 }
 
 /// End of the stream body from a direct `/Length` value, when the bytes at
 /// that offset (after an optional EOL) are `endstream`. Data that happens to
 /// contain the word `endstream` then does not cut the body short.
 fn direct_length_end(dict: &[u8], bytes: &[u8], data_start: usize) -> Option<usize> {
-    // The exact name `/Length`, not `/Length1` (font streams carry both).
-    let key = b"/Length";
-    let at = (0..dict.len().saturating_sub(key.len() - 1)).find(|&i| {
-        dict[i..].starts_with(key)
-            && dict
-                .get(i + key.len())
-                .is_none_or(|&b| is_pdf_delimiter_or_ws(b) || b == b'%')
-    })?;
-    let rest = &dict[at + b"/Length".len()..];
-    let i = skip_pdf_ws(rest, 0);
+    // The dictionary's own `/Length` (not `/Length1`, not one in a nested
+    // dictionary, string or comment).
+    let at = dict_value(dict, b"/Length")?;
+    let rest = &dict[at..];
+    let i = skip_ws_comments(rest, 0);
     let digits = rest[i..].iter().take_while(|b| b.is_ascii_digit()).count();
-    let after = skip_pdf_ws(rest, i + digits);
+    let after = skip_ws_comments(rest, i + digits);
     // `12 0 R` is an indirect reference, not a length.
     if digits == 0 || rest.get(after).is_some_and(u8::is_ascii_digit) {
         return None;
@@ -807,19 +848,21 @@ enum StreamFilter {
 /// Read the `/Filter` value: absent, a single `/FlateDecode` (bare or as a
 /// one-element array), or anything else.
 fn object_stream_filter(dict: &[u8]) -> StreamFilter {
-    let Some(at) = dict.windows(b"/Filter".len()).position(|w| w == b"/Filter") else {
+    // The dictionary's own `/Filter`; one in a comment or a nested dictionary
+    // is not the stream's.
+    let Some(at) = dict_value(dict, b"/Filter") else {
         return StreamFilter::None;
     };
-    let rest = &dict[at + b"/Filter".len()..];
-    let mut i = skip_pdf_ws(rest, 0);
+    let rest = &dict[at..];
+    let mut i = skip_ws_comments(rest, 0);
     let in_array = rest.get(i) == Some(&b'[');
     if in_array {
-        i = skip_pdf_ws(rest, i + 1);
+        i = skip_ws_comments(rest, i + 1);
     }
     let Some((name, n)) = pdf_name_at(&rest[i..]) else {
         return StreamFilter::Other;
     };
-    i = skip_pdf_ws(rest, i + n);
+    i = skip_ws_comments(rest, i + n);
     let closed = !in_array || rest.get(i) == Some(&b']');
     if name == b"/FlateDecode" && closed {
         StreamFilter::Flate
@@ -843,16 +886,16 @@ fn count_page_tokens(bytes: &[u8]) -> usize {
                     i += 1;
                 }
             }
-            b'(' => match parse_literal_string(&bytes[i..]) {
-                Some((_, n)) => i += n,
+            b'(' => match skip_literal_string(&bytes[i..]) {
+                Some(n) => i += n,
                 // The rest of this region is the unclosed string.
                 None => break,
             },
             // A dictionary opens with `<<`. Treating the second `<` as a hex
             // string would read through the next `>` and hide the names inside.
             b'<' if bytes.get(i + 1) == Some(&b'<') => i += 2,
-            b'<' => match parse_hex_string(&bytes[i..]) {
-                Some((_, n)) => i += n,
+            b'<' => match skip_hex_string(&bytes[i..]) {
+                Some(n) => i += n,
                 None => break,
             },
             b'/' => {
@@ -862,7 +905,7 @@ fn count_page_tokens(bytes: &[u8]) -> usize {
                 };
                 i += n;
                 if name == b"/Type" {
-                    i = skip_pdf_ws(bytes, i);
+                    i = skip_ws_comments(bytes, i);
                     if let Some((value, n2)) = pdf_name_at(&bytes[i..]) {
                         if value == b"/Page" {
                             count += 1;
@@ -897,6 +940,87 @@ fn skip_pdf_ws(bytes: &[u8], mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// Skip whitespace and `%` comments (a comment runs to the end of the line).
+fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        i = skip_pdf_ws(bytes, i);
+        if bytes.get(i) != Some(&b'%') {
+            return i;
+        }
+        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            i += 1;
+        }
+    }
+}
+
+/// Length of the literal string `(...)` at the start of `bytes`, escapes and
+/// nested parentheses included, without decoding it. `None` when it never
+/// closes. The structure scans need only where a string ends.
+fn skip_literal_string(bytes: &[u8]) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            // The escaped byte goes with the backslash; an escaped `)` or `(`
+            // does not change the depth.
+            b'\\' => i += 1,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Length of the hex string `<...>` at the start of `bytes`; `None` when it
+/// never closes.
+fn skip_hex_string(bytes: &[u8]) -> Option<usize> {
+    bytes[1..]
+        .iter()
+        .position(|&b| b == b'>')
+        .map(|end| end + 2)
+}
+
+/// Where the value of the key `key` starts in the dictionary `dict` (the bytes
+/// from `<<` on), counting only keys of that dictionary itself. Keys inside a
+/// nested dictionary, a string, a hex string or a comment do not count, and
+/// the name must match exactly (`/Length` is not `/Length1`). `None` when the
+/// dictionary has no such key.
+fn dict_value(dict: &[u8], key: &[u8]) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < dict.len() {
+        match dict[i] {
+            b'%' => i = skip_ws_comments(dict, i),
+            b'(' => i += skip_literal_string(&dict[i..])?,
+            b'<' if dict.get(i + 1) == Some(&b'<') => {
+                depth += 1;
+                i += 2;
+            }
+            b'>' if dict.get(i + 1) == Some(&b'>') => {
+                depth = depth.saturating_sub(1);
+                i += 2;
+            }
+            b'<' => i += skip_hex_string(&dict[i..])?,
+            b'/' => {
+                let (name, n) = pdf_name_at(&dict[i..])?;
+                if depth == 1 && name == key {
+                    return Some(i + n);
+                }
+                i += n;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Extract text from PDF byte stream using operator-based scanning.
@@ -3014,5 +3138,33 @@ mod tests {
         pdf.extend_from_slice(b") /Length 5 >>\nstream\nhello\nendstream\n<< /Type /Page >>\n");
         let n = count_pages(&pdf);
         assert!(ok(n, 2), "count {n}, truth 2");
+    }
+
+    #[test]
+    fn accepted_limits_give_no_count_never_a_wrong_one() {
+        // Not fixed, by decision (MIK-10286): each of these is a PDF this reader
+        // does not decode. The count is left out even where a root /Count is
+        // visible, which is safe if less helpful.
+        let payload = b"<< /Type /Page >>\n<< /Type /Page >>\n";
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(payload).unwrap();
+        let deflated = enc.finish().unwrap();
+        let build = |dict: &[u8]| {
+            let mut pdf = b"%PDF-1.5\n<< /Type /Pages /Count 3 >>\n<< /Type /Page >>\n".to_vec();
+            pdf.extend_from_slice(b"<< /Type /ObjStm ");
+            pdf.extend_from_slice(dict);
+            pdf.extend_from_slice(b" >>\nstream\n");
+            pdf.extend_from_slice(&deflated);
+            pdf.extend_from_slice(b"\nendstream\nendobj\n");
+            pdf
+        };
+        // The /Fl abbreviation and an explicit Predictor 1 are refused.
+        assert_eq!(count_pages(&build(b"/Filter /Fl")), 0);
+        assert_eq!(
+            count_pages(&build(
+                b"/Filter /FlateDecode /DecodeParms << /Predictor 1 >>"
+            )),
+            0
+        );
     }
 }
