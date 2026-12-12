@@ -467,12 +467,8 @@ fn count_pages(bytes: &[u8]) -> usize {
 
 fn count_pages_with_budget(bytes: &[u8], budget: usize) -> usize {
     PageScan::scan(bytes, budget)
-        .and_then(|scan| {
-            scan.dicts
-                .iter()
-                .rfind(|d| d.ty.as_deref() == Some(b"/Pages") && !d.has_parent)
-                .and_then(|root| root.count)
-        })
+        .and_then(|scan| scan.root)
+        .flatten()
         .unwrap_or(0)
 }
 
@@ -576,11 +572,19 @@ struct TopDict {
     end: usize,
 }
 
-/// A stream dictionary's `/Length`: a number, or the object that holds it.
+/// A stream dictionary's `/Length`: a number, or the object (number,
+/// generation) that holds it.
 enum Len {
     Direct(usize),
-    Ref(usize),
+    Ref(ObjKey),
 }
+
+type ObjKey = (usize, usize);
+/// The distinct values of the `n g obj <int> endobj` objects, per object.
+type Ints = std::collections::HashMap<ObjKey, std::collections::BTreeSet<usize>>;
+
+/// Containers nested deeper than this make the whole scan give up.
+const MAX_DEPTH: usize = 1024;
 
 enum Val {
     Int(i64),
@@ -606,17 +610,20 @@ enum Cont {
 /// One forward lexical pass over a PDF; see [`PageScan::feed`].
 #[derive(Default)]
 struct PageScan {
-    dicts: Vec<TopDict>,
+    /// The last top-level dictionary closed: the one a `stream` keyword follows.
+    last: Option<TopDict>,
+    /// `/Count` of the last top-level `/Type /Pages` dictionary without
+    /// `/Parent` (`Some(None)`: such a root exists but has no usable count).
+    root: Option<Option<usize>>,
     stack: Vec<Cont>,
-    /// Every revision's value of each `n g obj <int> endobj` object, by `n`.
-    ints: std::collections::HashMap<usize, Vec<usize>>,
+    /// Every revision's value of each `n g obj <int> endobj` outside a stream.
+    ints: Ints,
     /// The last few top-level tokens, to spot `n g obj <int> endobj`.
     recent: Vec<Recent>,
-    /// Streams whose indirect `/Length` object came later in the file:
-    /// (object id, data start, end taken). Checked once the pass is over.
-    pending: Vec<(usize, usize, usize)>,
     /// Decompressed bytes still allowed for object streams.
     budget: usize,
+    /// Length candidates tried so far, bounded by the size of the input.
+    probes: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -668,8 +675,11 @@ impl DictFrame {
             (Some(b"/Length"), [Val::Int(n)]) => {
                 self.dict.length = usize::try_from(*n).ok().map(Len::Direct);
             }
-            (Some(b"/Length"), [Val::Int(n), Val::Int(_), Val::R]) => {
-                self.dict.length = usize::try_from(*n).ok().map(Len::Ref);
+            (Some(b"/Length"), [Val::Int(n), Val::Int(g), Val::R]) => {
+                self.dict.length = usize::try_from(*n)
+                    .ok()
+                    .zip(usize::try_from(*g).ok())
+                    .map(Len::Ref);
             }
             _ => {}
         }
@@ -696,7 +706,10 @@ impl PageScan {
                 f.finish_key();
                 f.dict.end = pos;
                 if self.stack.is_empty() {
-                    self.dicts.push(f.dict);
+                    if f.dict.ty.as_deref() == Some(b"/Pages") && !f.dict.has_parent {
+                        self.root = Some(f.dict.count);
+                    }
+                    self.last = Some(f.dict);
                 }
                 return Ok(());
             }
@@ -710,6 +723,9 @@ impl PageScan {
             Tok::DictOpen | Tok::ArrOpen | Tok::Str | Tok::Word(_) => Val::Other,
         };
         // A nested container is one opaque value of the dictionary around it.
+        if matches!(tok, Tok::DictOpen | Tok::ArrOpen) && self.stack.len() >= MAX_DEPTH {
+            return Err(());
+        }
         if let Some(Cont::Dict(f)) = self.stack.last_mut() {
             f.vals.push(value);
         }
@@ -731,11 +747,12 @@ impl PageScan {
             Tok::Int(n) => Recent::Int(*n),
             Tok::Word(b"obj") => Recent::Obj,
             Tok::Word(b"endobj") => {
-                if let [Recent::Int(n), Recent::Int(_), Recent::Obj, Recent::Int(v)] =
+                if let [Recent::Int(n), Recent::Int(g), Recent::Obj, Recent::Int(v)] =
                     self.recent[self.recent.len().saturating_sub(4)..]
-                    && let (Ok(n), Ok(v)) = (usize::try_from(n), usize::try_from(v))
+                    && let (Ok(n), Ok(g), Ok(v)) =
+                        (usize::try_from(n), usize::try_from(g), usize::try_from(v))
                 {
-                    self.ints.entry(n).or_default().push(v);
+                    self.ints.entry((n, g)).or_default().insert(v);
                 }
                 Recent::Other
             }
@@ -765,12 +782,35 @@ fn endstream_at(bytes: &[u8], pos: usize) -> Option<usize> {
     (bytes.get(p..end)? == b"endstream" && boundary).then_some(end)
 }
 
+/// End of the input that counts: just after the last `%%EOF` that starts a
+/// line and ends one. Bytes after it are not read.
+fn eof_end(bytes: &[u8]) -> usize {
+    (0..=bytes.len().saturating_sub(5))
+        .rev()
+        .find(|&at| {
+            bytes[at..].starts_with(b"%%EOF")
+                && (at == 0 || matches!(bytes[at - 1], b'\r' | b'\n'))
+                && bytes.get(at + 5).is_none_or(|b| matches!(b, b'\r' | b'\n'))
+        })
+        .map_or(bytes.len(), |at| at + 5)
+}
+
 impl PageScan {
-    /// Lex `bytes` up to the last `%%EOF`. `None` when a token is malformed or
-    /// a stream cannot be confirmed.
+    /// Two passes over `bytes` up to the last `%%EOF`. The first cuts streams
+    /// provisionally and only collects the integer objects outside them; the
+    /// second confirms every stream against that index, and must collect the
+    /// very same integers. `None` when a token is malformed, a stream cannot
+    /// be confirmed, or the two passes disagree.
     fn scan(bytes: &[u8], budget: usize) -> Option<PageScan> {
-        let eof = bytes.windows(5).rposition(|w| w == b"%%EOF");
-        let bytes = &bytes[..eof.map_or(bytes.len(), |at| at + 5)];
+        let bytes = &bytes[..eof_end(bytes)];
+        let index = PageScan::lex(bytes, 0, None)?.ints;
+        let scan = PageScan::lex(bytes, budget, Some(&index))?;
+        (scan.ints == index).then_some(scan)
+    }
+
+    /// One lexical pass. With `index`, streams are confirmed and object
+    /// streams are read; without it, streams are cut provisionally.
+    fn lex(bytes: &[u8], budget: usize, index: Option<&Ints>) -> Option<PageScan> {
         let mut scan = PageScan {
             budget,
             ..PageScan::default()
@@ -779,47 +819,25 @@ impl PageScan {
         while let Some(tok) = next_token(bytes, &mut i).ok()? {
             let closes_top = matches!(tok, Tok::DictClose) && scan.stack.len() == 1;
             if matches!(tok, Tok::Word(b"stream")) && after_dict && scan.stack.is_empty() {
-                let (start, end, after) = scan.skip_stream(bytes, i)?;
-                let (ds, de) = scan.dicts.last().map(|d| (d.start, d.end))?;
-                scan.read_objstm(&bytes[ds..de], &bytes[start..end])?;
+                let (start, end, after) = scan.skip_stream(bytes, i, index)?;
+                if index.is_some() {
+                    let (ds, de) = scan.last.as_ref().map(|d| (d.start, d.end))?;
+                    scan.read_objstm(&bytes[ds..de], &bytes[start..end])?;
+                }
                 i = after;
             } else {
                 scan.feed(tok, i).ok()?;
             }
             after_dict = closes_top;
         }
-        scan.stack.is_empty().then_some(())?;
-        for &(id, data_start, taken) in &scan.pending {
-            let hits = scan.length_hits(bytes, data_start, &Len::Ref(id));
-            matches!(hits[..], [(_, end)] if end == taken).then_some(())?;
-        }
-        Some(scan)
-    }
-
-    /// Every distinct end of the stream that a candidate `/Length` lands on,
-    /// as (end of data, end of `endstream`).
-    fn length_hits(&self, bytes: &[u8], data_start: usize, len: &Len) -> Vec<(usize, usize)> {
-        let candidates = match len {
-            Len::Direct(n) => vec![*n],
-            Len::Ref(id) => self.ints.get(id).cloned().unwrap_or_default(),
-        };
-        let mut hits: Vec<(usize, usize)> = candidates
-            .iter()
-            .filter_map(|n| {
-                let at = data_start.checked_add(*n)?;
-                Some((at, endstream_at(bytes, at)?))
-            })
-            .collect();
-        hits.sort_unstable_by_key(|h| h.1);
-        hits.dedup_by_key(|h| h.1);
-        hits
+        scan.stack.is_empty().then_some(scan)
     }
 
     /// When the stream just skipped is an object stream, lex its decoded
     /// objects and append their top-level dictionaries in order. `None` when
     /// it cannot be read in full (other filters, predictors, over budget).
     fn read_objstm(&mut self, stream_dict: &[u8], data: &[u8]) -> Option<()> {
-        if self.dicts.last()?.ty.as_deref() != Some(b"/ObjStm") {
+        if self.last.as_ref()?.ty.as_deref() != Some(b"/ObjStm") {
             return Some(());
         }
         // An escaped name or a string could hide the filter or its predictor.
@@ -846,9 +864,16 @@ impl PageScan {
     }
 
     /// Skip the body of the stream whose `stream` keyword ended at `kw_end`;
-    /// returns (data start, data end, end of `endstream`). A stream is
-    /// confirmed only when exactly one candidate `/Length` lands on `endstream`.
-    fn skip_stream(&mut self, bytes: &[u8], kw_end: usize) -> Option<(usize, usize, usize)> {
+    /// returns (data start, data end, end of `endstream`). With an `index`
+    /// the stream is confirmed only when exactly one distinct candidate
+    /// `/Length` lands on `endstream`; without one, the end is a direct
+    /// `/Length` that lands, else the first `endstream` (a provisional cut).
+    fn skip_stream(
+        &mut self,
+        bytes: &[u8],
+        kw_end: usize,
+        index: Option<&Ints>,
+    ) -> Option<(usize, usize, usize)> {
         let rest = bytes.get(kw_end..)?;
         let eol = if rest.starts_with(b"\r\n") {
             2
@@ -857,28 +882,29 @@ impl PageScan {
         };
         (eol > 0).then_some(())?;
         let data_start = kw_end + eol;
-        let len = self.dicts.last()?.length.as_ref()?;
-        let hits = self.length_hits(bytes, data_start, len);
-        if let [(data_end, end)] = hits[..] {
-            return Some((data_start, data_end, end));
-        }
-        // A `/Length` object that comes later cannot be read yet: take the
-        // first `endstream`, and check it against that object at the end.
-        let Len::Ref(id) = *len else { return None };
-        let mut from = data_start;
-        while let Some(rel) = find_subsequence(bytes.get(from..)?, b"endstream") {
-            if let Some(end) = endstream_at(bytes, from + rel) {
-                self.pending.push((id, data_start, end));
-                let body = &bytes[data_start..from + rel];
-                let trimmed = body
-                    .strip_suffix(b"\r\n")
-                    .or_else(|| body.strip_suffix(b"\n"))
-                    .unwrap_or(body);
-                return Some((data_start, data_start + trimmed.len(), end));
+        let len = self.last.as_ref()?.length.as_ref();
+        let Some(index) = index else {
+            if let Some(Len::Direct(n)) = len
+                && let Some(end) = endstream_at(bytes, data_start.checked_add(*n)?)
+            {
+                return Some((data_start, data_start + n, end));
             }
-            from += rel + 1;
-        }
-        None
+            let at = data_start + find_subsequence(bytes.get(data_start..)?, b"endstream")?;
+            return Some((data_start, at, endstream_at(bytes, at)?));
+        };
+        let values: Vec<usize> = match len? {
+            Len::Direct(n) => vec![*n],
+            Len::Ref(key) => index.get(key)?.iter().copied().collect(),
+        };
+        self.probes += values.len();
+        (self.probes <= bytes.len().saturating_mul(4) + 4096).then_some(())?;
+        let mut hits = values.into_iter().filter_map(|n| {
+            step();
+            let at = data_start.checked_add(n)?;
+            Some((at, endstream_at(bytes, at)?))
+        });
+        let (data_end, end) = hits.next()?;
+        hits.next().is_none().then_some((data_start, data_end, end))
     }
 }
 
@@ -1460,10 +1486,11 @@ fn is_pdf_token_boundary(bytes: &[u8], i: usize, len: usize) -> bool {
 }
 
 fn is_pdf_delimiter_or_ws(b: u8) -> bool {
-    matches!(
-        b,
-        b' ' | b'\t' | b'\n' | b'\r' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'/' | b'<' | b'>'
-    )
+    is_pdf_whitespace(b)
+        || matches!(
+            b,
+            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'/' | b'<' | b'>'
+        )
 }
 
 /// Parse a PDF literal string `(text)`, handling escaped characters and nested parens.
@@ -3716,6 +3743,43 @@ mod tests {
         pdf.extend_from_slice(second.len().to_string().as_bytes());
         pdf.extend_from_slice(b" endobj\n%%EOF\n");
         assert_eq!(count_pages(&pdf), 1);
+    }
+
+    #[test]
+    fn nesting_beyond_the_depth_limit_gives_no_count() {
+        let mut pdf = b"%PDF-1.4\n<< /Type /Pages /Count 3 >>\n".to_vec();
+        pdf.extend_from_slice(&[b'['; 100]);
+        pdf.extend_from_slice(&[b']'; 100]);
+        assert_eq!(count_pages(&pdf), 3);
+        let mut deep = b"%PDF-1.4\n<< /Type /Pages /Count 3 >>\n".to_vec();
+        deep.extend_from_slice(&[b'['; 5000]);
+        deep.extend_from_slice(&[b']'; 5000]);
+        assert_eq!(count_pages(&deep), 0);
+    }
+
+    #[test]
+    fn an_indirect_length_is_keyed_by_object_and_generation() {
+        let build = |defined: &str| {
+            format!(
+                "%PDF-1.4\n<< /Type /Pages /Count 1 >>\n5 0 obj << /Length 6 0 R >>\nstream\nabc\nendstream\nendobj\n{defined} 3 endobj\n%%EOF\n"
+            )
+        };
+        assert_eq!(count_pages(build("6 0 obj").as_bytes()), 1);
+        // Object 6 generation 1 is not object 6 generation 0.
+        assert_eq!(count_pages(build("6 1 obj").as_bytes()), 0);
+    }
+
+    #[test]
+    fn an_integer_object_inside_the_stream_cannot_confirm_that_stream() {
+        // The payload defines its own /Length object (30 = the payload size),
+        // which would make the final `endstream` the end. Integers read from
+        // inside the stream never count, so the stream is not confirmed.
+        let payload = "X\nendstream\n6 0 obj 30 endobj\n";
+        assert_eq!(payload.len(), 30);
+        let pdf = format!(
+            "%PDF-1.4\n<< /Type /Pages /Count 1 >>\n5 0 obj << /Length 6 0 R >>\nstream\n{payload}endstream\nendobj\n%%EOF\n"
+        );
+        assert_eq!(count_pages(pdf.as_bytes()), 0);
     }
 
     #[test]
