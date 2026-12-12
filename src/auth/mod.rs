@@ -570,6 +570,18 @@ pub(crate) fn first_exact_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
         .find(|l| l.host_check == HostCheck::Exact)
 }
 
+/// Whether a `security find-internet-password -g` result is saved for `host`.
+/// The server the returned item names is trusted, not the query, which the
+/// Keychain may have answered with a broader record.
+pub(crate) fn keychain_item_is_exact(stdout: &str, host: &url::Host<String>) -> bool {
+    // Stub (MIK-11340 RED): accepts a parent-domain server too.
+    let server = stdout
+        .lines()
+        .find(|l| l.contains("\"srvr\""))
+        .and_then(|l| l.split('"').nth(3));
+    server.is_some_and(|s| saved_url_matches_host(s, host))
+}
+
 /// First saved browser login whose origin is exactly `host` (a parent-domain
 /// origin needs a confirmation the browser source cannot ask), read from
 /// `sqlite3 -json` output, which keeps tabs and newlines inside values intact.
@@ -941,6 +953,20 @@ mod tests {
         let exact = vec![details("hub", &["https://github.com/login"])];
         let chosen = first_exact_login(logins(exact, "https://github.com")).expect("login");
         assert_eq!(chosen.credential().title, "hub");
+    }
+
+    #[test]
+    fn keychain_item_for_a_parent_domain_is_not_offered() {
+        // MIK-11340.AUTH.1: the Keychain source has no confirmation step either.
+        let host = host_of("https://gist.github.com").expect("host");
+        let item = |server: &str| {
+            format!(
+                "keychain: \"login.keychain-db\"\n    \"srvr\"<blob>=\"{server}\"\n    \"acct\"<blob>=\"user\"\n"
+            )
+        };
+        assert!(!keychain_item_is_exact(&item("github.com"), &host));
+        assert!(keychain_item_is_exact(&item("gist.github.com"), &host));
+        assert!(!keychain_item_is_exact("no server line", &host));
     }
 
     #[test]

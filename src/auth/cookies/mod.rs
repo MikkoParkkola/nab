@@ -906,11 +906,7 @@ impl CredentialRetriever {
             let stdout = String::from_utf8_lossy(&output.stdout);
 
             // Trust the server the returned item is saved for, not the query.
-            let server = stdout
-                .lines()
-                .find(|l| l.contains("\"srvr\""))
-                .and_then(|l| l.split('"').nth(3));
-            if !server.is_some_and(|s| super::saved_url_matches_host(s, host)) {
+            if !super::keychain_item_is_exact(&stdout, host) {
                 return Ok(None);
             }
 
