@@ -67,7 +67,8 @@ pub(crate) struct FetchedPage {
     pub download_note: Option<String>,
 }
 
-/// Fetch via `request_safe` (no cookies) and return the response components.
+/// Fetch via `request_safe` (with the client's own cookies, if it has a cookie
+/// store; a session client sends its session's) and return the response components.
 ///
 /// `ssrf_policy` governs SSRF validation for the request and any redirects.
 /// Callers pass [`nab::SsrfPolicy::deny_all`] for the default locked-down path

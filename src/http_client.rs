@@ -724,8 +724,19 @@ impl AcceleratedClient {
                 "Response received"
             );
 
-            // Handle redirects manually with per-hop SSRF validation
-            if status.is_redirection() && config.max_redirects > 0 {
+            // Handle redirects manually with per-hop SSRF validation. Only the
+            // redirecting statuses with a readable Location are followed; any
+            // other 3xx (300, 304, a redirect with no Location) is the answer.
+            let location = (config.max_redirects > 0
+                && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308))
+            .then(|| {
+                response
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+            })
+            .flatten();
+            if let Some(location) = location {
                 redirect_count += 1;
                 if redirect_count > config.max_redirects {
                     bail!(
@@ -733,12 +744,6 @@ impl AcceleratedClient {
                         config.max_redirects
                     );
                 }
-
-                let location = response
-                    .headers()
-                    .get("location")
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| anyhow::anyhow!("Redirect without Location header"))?;
 
                 // Resolve relative redirect against current URL
                 let next_url = current_url
@@ -810,8 +815,12 @@ impl AcceleratedClient {
                 None,
                 Some((host, pinned_addr)),
             ),
-            (None, SecretTwin::Built(post)) => post.client(Some((host, pinned_addr))),
-            (None, SecretTwin::Opaque) => Ok(self.no_redirect_client.clone()),
+            // Only a named session's twin (it has a hop guard); the Tor client
+            // keeps its own no-redirect client and cookie jar.
+            (None, SecretTwin::Built(post)) if post.guard.is_some() => {
+                post.client(Some((host, pinned_addr)))
+            }
+            (None, _) => Ok(self.no_redirect_client.clone()),
         }
     }
 }
@@ -1689,6 +1698,19 @@ mod tests {
     /// own, so only a connection pinned to the approved address reaches it.
     #[tokio::test]
     async fn mik11286_a_session_redirect_hop_connects_to_the_approved_address() {
+        // A proxy from the environment would carry (and resolve) the hop
+        // itself, so the claim does not hold; stand down, loudly.
+        let carried = hyper_util::client::proxy::matcher::Matcher::from_system()
+            .intercept(&"http://rebind.test/".parse::<http::Uri>().unwrap())
+            .is_some();
+        if carried {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED mik11286 test: a proxy from the environment (HTTP_PROXY, ALL_PROXY) carries rebind.test"
+            );
+            return;
+        }
         let (target_url, target) = spawn_test_server(1, |request| {
             assert!(request.starts_with("GET /next "), "{request}");
             assert!(

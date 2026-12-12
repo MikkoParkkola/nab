@@ -178,6 +178,11 @@ async fn send_checked(
 ) -> Result<SafeFetchResponse, CallToolError> {
     let options = SafeRequestOptions {
         ssrf_policy: nab::SsrfPolicy::from_env(),
+        // The form page is parsed as HTML: never ask for markdown.
+        config: nab::SafeFetchConfig {
+            prefer_markdown: false,
+            ..nab::SafeFetchConfig::default()
+        },
         ..options
     };
     client
