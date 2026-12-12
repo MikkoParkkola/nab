@@ -574,12 +574,11 @@ pub(crate) fn first_exact_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
 /// The server the returned item names is trusted, not the query, which the
 /// Keychain may have answered with a broader record.
 pub(crate) fn keychain_item_is_exact(stdout: &str, host: &url::Host<String>) -> bool {
-    // Stub (MIK-11340 RED): accepts a parent-domain server too.
     let server = stdout
         .lines()
         .find(|l| l.contains("\"srvr\""))
         .and_then(|l| l.split('"').nth(3));
-    server.is_some_and(|s| saved_url_matches_host(s, host))
+    server.is_some_and(|s| host_of(s).as_ref() == Some(host))
 }
 
 /// First saved browser login whose origin is exactly `host` (a parent-domain

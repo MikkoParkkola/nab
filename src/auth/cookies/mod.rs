@@ -869,12 +869,20 @@ impl CredentialRetriever {
 
         if OnePasswordAuth::is_available() {
             let auth = OnePasswordAuth::new(None);
-            if let Ok(logins) = auth.get_all_logins_for_url(url)
-                && let Some(login) = super::first_exact_login(logins)
-            {
-                let cred = login.into_credential();
-                info!("Found credential in 1Password: {}", cred.title);
-                return Ok(Some(cred));
+            if let Ok(logins) = auth.get_all_logins_for_url(url) {
+                // Only a count: enough to explain "not found", no title or user.
+                let skipped = logins
+                    .iter()
+                    .filter(|l| *l.host_check() != super::HostCheck::Exact)
+                    .count();
+                if skipped > 0 {
+                    info!("Skipped {skipped} 1Password login(s) saved for a parent domain");
+                }
+                if let Some(login) = super::first_exact_login(logins) {
+                    let cred = login.into_credential();
+                    info!("Found credential in 1Password: {}", cred.title);
+                    return Ok(Some(cred));
+                }
             }
         }
 
