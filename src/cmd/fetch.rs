@@ -526,6 +526,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         &content_type,
         &body_bytes,
         &raw_text,
+        !cookie_header.is_empty(),
     )
     .await?;
     let vendor = challenge.as_ref().map_or("WAF", challenge_vendor);
@@ -817,7 +818,11 @@ fn proxy_env_var() -> Option<&'static str> {
 /// the cookies of its own browser profile whatever `--cookies` names, and has
 /// no custom request, redirect or output handling. `proxy_env` is the proxy
 /// variable found in the environment, if any.
-fn render_blocker(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String> {
+fn render_blocker(
+    cfg: &FetchConfig,
+    proxy_env: Option<&str>,
+    _session_cookies: bool,
+) -> Option<String> {
     let flag = |name: &str| Some(name.to_string());
     if !cfg.method.eq_ignore_ascii_case("GET") {
         flag("--method")
@@ -858,8 +863,8 @@ fn render_blocker(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String> 
 
 /// A blocking option wins over a missing endpoint, so the message names the
 /// option even when no CDP endpoint is configured.
-fn render_availability(cfg: &FetchConfig) -> RenderAvailability {
-    if let Some(option) = render_blocker(cfg, proxy_env_var()) {
+fn render_availability(cfg: &FetchConfig, session_cookies: bool) -> RenderAvailability {
+    if let Some(option) = render_blocker(cfg, proxy_env_var(), session_cookies) {
         RenderAvailability::Blocked(option)
     } else if super::browser::cdp_configured(cfg.browser_cdp_url.as_deref()) {
         RenderAvailability::Ready
@@ -877,6 +882,7 @@ async fn decide_waf(
     content_type: &str,
     body_bytes: &bytes::Bytes,
     raw_text: &str,
+    session_cookies: bool,
 ) -> Result<WafOutcome> {
     let Some(kind) = kind else {
         return Ok(WafOutcome::Continue);
@@ -909,7 +915,7 @@ async fn decide_waf(
             converted.markdown.chars().count(),
             guard_thin,
         ),
-        render_availability(cfg),
+        render_availability(cfg, session_cookies),
         &cfg.url,
     ))
 }
@@ -1031,7 +1037,11 @@ fn challenge_page_is_empty(
 /// The challenge a browser-rendered page still is, if any: the render result
 /// has no response headers, so the page itself is judged by the same rule as a
 /// fetched one.
-pub(super) fn still_a_challenge(html: &str, markdown: &str) -> Option<nab::waf::ChallengeKind> {
+pub(super) fn still_a_challenge(
+    html: &str,
+    markdown: &str,
+    _quality: Option<&nab::content::quality::QualityScore>,
+) -> Option<nab::waf::ChallengeKind> {
     let kind = nab::waf::detect_challenge(html, std::iter::empty::<(&str, &str)>())?;
     let guard_thin =
         classify_thin_content(Some("text/html"), html.len(), markdown.len(), None).is_some();
@@ -2607,6 +2617,50 @@ mod tests {
     const PAGE_WITH_DATADOME_TAG: &str =
         "<html><head><script src=\"https://js.datadome.co/tags.js\"></script></head></html>";
 
+    /// A Cloudflare interstitial served from the page's own origin, with no
+    /// `challenges.cloudflare.com` reference.
+    const SAME_ORIGIN_CLOUDFLARE_PAGE: &str = "<html><body><script>window._cf_chl_opt={cvId:'3'};\
+        </script><script src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=1\">\
+        </script></body></html>";
+    /// Cloudflare's passive bot-detection script, present on ordinary pages.
+    const CLOUDFLARE_JSD_PAGE: &str = "<html><body><p>Hello.</p><script \
+        src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script></body></html>";
+    const PAGE_MENTIONING_DATADOME_HOST: &str =
+        "<html><body><p>Blocked? Your IP may be listed at captcha-delivery.com.</p></body></html>";
+
+    #[test]
+    fn a_same_origin_cloudflare_interstitial_is_detected_and_whole_page() {
+        let kind = detected(SAME_ORIGIN_CLOUDFLARE_PAGE);
+        assert!(matches!(kind, nab::waf::ChallengeKind::Cloudflare));
+        assert!(super::is_full_page_interstitial(
+            &kind,
+            SAME_ORIGIN_CLOUDFLARE_PAGE
+        ));
+    }
+
+    #[test]
+    fn cloudflares_passive_script_is_not_a_challenge() {
+        assert!(
+            nab::waf::detect_challenge(CLOUDFLARE_JSD_PAGE, std::iter::empty::<(&str, &str)>())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_text_mention_of_the_datadome_host_is_not_an_interstitial() {
+        assert!(
+            nab::waf::detect_challenge(
+                PAGE_MENTIONING_DATADOME_HOST,
+                std::iter::empty::<(&str, &str)>()
+            )
+            .is_none()
+        );
+        // Same text next to a real bot-protection tag: detected, but not a whole page.
+        let tag_and_text = format!("{PAGE_WITH_DATADOME_TAG}{PAGE_MENTIONING_DATADOME_HOST}");
+        let kind = detected(&tag_and_text);
+        assert!(!super::is_full_page_interstitial(&kind, &tag_and_text));
+    }
+
     #[test]
     fn small_page_rule_applies_only_to_whole_page_interstitials() {
         for (page, interstitial) in [
@@ -2646,13 +2700,43 @@ mod tests {
     fn a_rendered_page_is_judged_by_the_same_rule() {
         let markdown_of = |n: usize| "x".repeat(n);
         // An interstitial that stayed an interstitial: still a challenge.
-        assert!(still_a_challenge(CLOUDFLARE_PAGE, &markdown_of(20)).is_some());
-        assert!(still_a_challenge(DATADOME_PAGE, &markdown_of(499)).is_some());
+        assert!(still_a_challenge(CLOUDFLARE_PAGE, &markdown_of(20), None).is_some());
+        assert!(still_a_challenge(DATADOME_PAGE, &markdown_of(499), None).is_some());
         // A real page that merely carries a widget is not.
-        assert!(still_a_challenge(CLOUDFLARE_PAGE, &markdown_of(500)).is_none());
-        assert!(still_a_challenge(LOGIN_WITH_TURNSTILE, &markdown_of(20)).is_none());
+        assert!(still_a_challenge(CLOUDFLARE_PAGE, &markdown_of(500), None).is_none());
+        assert!(still_a_challenge(LOGIN_WITH_TURNSTILE, &markdown_of(20), None).is_none());
         // No challenge marker at all.
-        assert!(still_a_challenge("<html><body>hi</body></html>", "hi").is_none());
+        assert!(still_a_challenge("<html><body>hi</body></html>", "hi", None).is_none());
+    }
+
+    #[test]
+    fn a_rendered_empty_app_shell_with_a_marker_is_still_rejected() {
+        // The fetch path rejects an empty SPA shell (detect_empty_spa_shell);
+        // the rendered page must not slip through on a marker plus 500 chars.
+        let shell = include_str!("../../tests/fixtures/angular-scania-shell.html");
+        let page = format!("{shell}{CLOUDFLARE_PAGE}");
+        let kind = nab::waf::detect_challenge(&page, std::iter::empty::<(&str, &str)>())
+            .expect("marker present");
+        assert!(matches!(kind, nab::waf::ChallengeKind::Cloudflare));
+        let markdown = "Scania Developer Portal ".repeat(40);
+        assert!(still_a_challenge(&page, &markdown, None).is_some());
+    }
+
+    #[test]
+    fn a_rendered_page_with_low_extraction_confidence_counts_as_empty() {
+        // Same input to the thin-content classifier as the fetch path: a page
+        // of 5000+ bytes under 800 chars of low-confidence text.
+        let page = format!("{CLOUDFLARE_PAGE}<p>{}</p>", "y".repeat(6_000));
+        let low = nab::content::quality::QualityScore {
+            confidence: 0.2,
+            content_density: 0.1,
+            structure: 0.1,
+            completeness: 0.1,
+            encoding_quality: 1.0,
+        };
+        let markdown = "z".repeat(700);
+        assert!(still_a_challenge(&page, &markdown, Some(&low)).is_some());
+        assert!(still_a_challenge(&page, &markdown, None).is_none());
     }
 
     fn base_cfg() -> FetchConfig {
@@ -2664,7 +2748,7 @@ mod tests {
 
     #[test]
     fn render_blocker_names_each_option_the_render_would_not_honour() {
-        assert_eq!(render_blocker(&base_cfg(), None), None);
+        assert_eq!(render_blocker(&base_cfg(), None, false), None);
         let cases: [BlockerCase; 16] = [
             ("--method", |c| c.method = "POST".into()),
             ("--data", |c| c.data = Some("x=1".into())),
@@ -2688,20 +2772,82 @@ mod tests {
         for (option, set) in cases {
             let mut cfg = base_cfg();
             set(&mut cfg);
-            assert_eq!(render_blocker(&cfg, None).as_deref(), Some(option));
+            assert_eq!(render_blocker(&cfg, None, false).as_deref(), Some(option));
         }
     }
 
     #[test]
     fn render_blocker_catches_a_proxy_from_the_environment() {
         assert_eq!(
-            render_blocker(&base_cfg(), Some("HTTPS_proxy")).as_deref(),
+            render_blocker(&base_cfg(), Some("HTTPS_proxy"), false).as_deref(),
             Some("HTTPS_proxy")
         );
         // The default cookie source is the only one the render honours.
         let mut cfg = base_cfg();
         cfg.cookies = "AUTO".into();
-        assert_eq!(render_blocker(&cfg, None), None);
+        assert_eq!(render_blocker(&cfg, None, false), None);
+    }
+
+    #[test]
+    fn render_blocker_refuses_a_binary_output_file() {
+        for (path, blocked) in [
+            ("logo.png", true),
+            ("report.PDF", true),
+            ("page.md", false),
+            ("page", false),
+        ] {
+            let mut cfg = base_cfg();
+            cfg.output_file = Some(std::path::PathBuf::from(path));
+            let expected = blocked.then(|| format!("-o {path}"));
+            assert_eq!(render_blocker(&cfg, None, false), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn render_blocker_refuses_when_the_fetch_carried_session_cookies() {
+        // The render carries none of the browser cookies the HTTP request sent.
+        assert_eq!(
+            render_blocker(&base_cfg(), None, true).as_deref(),
+            Some("the browser session cookies this fetch sent")
+        );
+    }
+
+    #[test]
+    fn the_blocked_message_keeps_the_callers_other_options() {
+        let message = fail_message(
+            CLOUDFLARE_PAGE,
+            RenderAvailability::Blocked("--proxy".into()),
+            URL,
+        );
+        // No rebuilt command line that would drop --proxy, --tor, --format ...
+        assert!(!message.contains("nab fetch --cookies"), "{message}");
+        assert!(message.contains("keep every other option"), "{message}");
+        assert!(message.contains("--cookies chrome"), "{message}");
+        assert!(message.contains("brave, firefox or safari"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_recoverable_nextjs_page_with_a_marker_is_left_to_the_normal_path() {
+        // A metadata-only Next.js shell is repaired by chunk recovery later in
+        // cmd_fetch; the challenge decision must not reject it first.
+        let page = format!(
+            "<html><head><script id=\"__NEXT_DATA__\" type=\"application/json\">\
+             {{\"props\":{{\"pageProps\":{{}}}}}}</script></head><body>{CLOUDFLARE_PAGE}\
+             <!-- {} --></body></html>",
+            "p".repeat(6_000)
+        );
+        let kind = detected(&page);
+        let outcome = super::decide_waf(
+            &base_cfg(),
+            Some(&kind),
+            "text/html",
+            &bytes::Bytes::from(page.clone()),
+            &page,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, WafOutcome::Continue);
     }
 
     #[test]

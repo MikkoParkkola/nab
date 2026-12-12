@@ -194,6 +194,29 @@ mod tests {
     }
 
     #[test]
+    fn detects_a_same_origin_cloudflare_challenge() {
+        let html = "<body><script>window._cf_chl_opt = {};</script>\
+            <script src=\"/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1\"></script></body>";
+        assert!(matches!(
+            detect_challenge(html, std::iter::empty::<(&str, &str)>()),
+            Some(ChallengeKind::Cloudflare)
+        ));
+    }
+
+    #[test]
+    fn cloudflare_passive_script_alone_is_not_a_challenge() {
+        let html = "<body><p>Welcome</p>\
+            <script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script></body>";
+        assert!(detect_challenge(html, std::iter::empty::<(&str, &str)>()).is_none());
+    }
+
+    #[test]
+    fn mentioning_the_datadome_host_in_text_is_not_a_challenge() {
+        let html = "<body><p>See captcha-delivery.com for details.</p></body>";
+        assert!(detect_challenge(html, std::iter::empty::<(&str, &str)>()).is_none());
+    }
+
+    #[test]
     fn ignores_clean_html() {
         let html = "<html><body><h1>hi</h1></body></html>";
         assert!(detect_challenge(html, std::iter::empty::<(&str, &str)>()).is_none());

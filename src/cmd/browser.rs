@@ -82,7 +82,11 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     // with next to no content is still a challenge; a real page that merely
     // carries a widget is output as usual.
     if cfg.reject_challenge
-        && let Some(kind) = super::fetch::still_a_challenge(&rendered.html, &converted.markdown)
+        && let Some(kind) = super::fetch::still_a_challenge(
+            &rendered.html,
+            &converted.markdown,
+            converted.quality.as_ref(),
+        )
     {
         bail!(super::fetch::rendered_challenge_message(&kind, &cfg.url));
     }
@@ -106,6 +110,7 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
 
 struct ConvertedBrowserBody {
     markdown: String,
+    quality: Option<nab::content::quality::QualityScore>,
     elapsed_ms: f64,
 }
 
@@ -136,6 +141,7 @@ async fn html_to_markdown(
 
     Ok(ConvertedBrowserBody {
         markdown: result.markdown,
+        quality: result.quality,
         elapsed_ms: result.elapsed_ms,
     })
 }
