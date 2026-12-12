@@ -1143,7 +1143,12 @@ mod tests {
     #[tokio::test]
     async fn a_credential_post_that_cannot_connect_names_the_address_it_was_pinned_to() {
         // A named session pins each approved hop to an address, so a refused
-        // connection can be blamed on it: the message says where nab went.
+        // connection can be blamed on it: the message says where nab went. The
+        // URL is an IP literal, never a DNS answer, so it is not blamed on a
+        // DNS filter. The connection must be direct: stand down under a proxy.
+        if crate::http_client::environment_proxies_loopback() {
+            return;
+        }
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = closed.local_addr().unwrap();
         drop(closed);
@@ -1160,7 +1165,11 @@ mod tests {
             .await
             .expect_err("nothing listens there");
         let text = format!("{error:#}");
-        assert!(text.contains("the name resolved to 127.0.0.1"), "{text}");
+        assert!(
+            text.contains(&format!("connecting to {addr} failed")),
+            "{text}"
+        );
+        assert!(!text.contains("DNS filter"), "{text}");
         // The password never appears in the message.
         assert!(!text.contains("hunter2"), "{text}");
     }

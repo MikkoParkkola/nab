@@ -726,10 +726,9 @@ impl AcceleratedClient {
                 request = request.body(body);
             }
 
-            let response = request
-                .send()
-                .await
-                .map_err(|error| connect_context(error, resolved))?;
+            let response = request.send().await.map_err(|error| {
+                connect_context(error, resolved, current_url.host_str().unwrap_or_default())
+            })?;
             let status = response.status();
             let version = response.version();
 
@@ -822,10 +821,12 @@ impl AcceleratedClient {
     /// no transport spec of its own: its hop client is the session's twin
     /// (its profile, cookie store and TLS), pinned the same way (MIK-11286).
     ///
-    /// The flag says the connection really goes to `pinned_addr`: only for
-    /// nab's own client. A session twin, and a client made from the caller's own
-    /// parts (a proxy, Tor), may reach the host another way, so a message about
-    /// the connection must not name the address for them.
+    /// The flag says the connection really goes to `pinned_addr`, so a message
+    /// about the connection may name it: nab's own client or a named
+    /// session's twin, and only when no proxy carries this URL (a proxy
+    /// resolves the host itself; the per-URL matcher is reqwest's, `NO_PROXY`
+    /// included). A client made from the caller's own parts (a proxy, Tor)
+    /// may reach the host another way, so it never names the address.
     fn pinned_no_redirect_client(
         &self,
         url: &Url,
@@ -841,16 +842,59 @@ impl AcceleratedClient {
                     None,
                     Some((host, pinned_addr)),
                 )?,
-                true,
+                connection_is_pinned(
+                    config.proxy.is_some(),
+                    &hyper_util::client::proxy::matcher::Matcher::from_system(),
+                    url,
+                ),
             )),
             // Only a named session's twin (it has a hop guard); the Tor client
             // keeps its own no-redirect client and cookie jar.
-            (None, SecretTwin::Built(post)) if post.guard.is_some() => {
-                Ok((post.client(Some((host, pinned_addr)))?, false))
-            }
+            (None, SecretTwin::Built(post)) if post.guard.is_some() => Ok((
+                post.client(Some((host, pinned_addr)))?,
+                post.guard
+                    .as_ref()
+                    .is_some_and(|guard| !guard.proxy_carries(url)),
+            )),
             (None, _) => Ok((self.no_redirect_client.clone(), false)),
         }
     }
+}
+
+/// Whether a connection to `url` really goes to the address nab pinned: not
+/// when the client was built with a proxy of its own, nor when the proxy the
+/// environment names (`system`, reqwest's matcher, `NO_PROXY` included)
+/// carries the URL, since a proxy resolves the host itself.
+fn connection_is_pinned(
+    has_own_proxy: bool,
+    system: &hyper_util::client::proxy::matcher::Matcher,
+    url: &Url,
+) -> bool {
+    let _ = (has_own_proxy, system, url); // RED: every direct hop claims its address
+    true
+}
+
+/// Test support: whether the environment's proxy would carry a request to
+/// the loopback fixtures or to a name nothing resolves, so a test that needs
+/// a direct connection stands down, loudly.
+#[cfg(test)]
+pub(crate) fn environment_proxies_loopback() -> bool {
+    let matcher = hyper_util::client::proxy::matcher::Matcher::from_system();
+    let carried = ["http://127.0.0.1/", "http://refused.test/"]
+        .iter()
+        .any(|url| {
+            matcher
+                .intercept(&url.parse::<http::Uri>().unwrap())
+                .is_some()
+        });
+    if carried {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: an environment proxy carries loopback; this test needs a direct connection"
+        );
+    }
+    carried
 }
 
 /// Addresses where DNS filters send blocked names. A client that reaches one
@@ -866,8 +910,12 @@ const DNS_FILTER_SINKHOLES: [std::net::IpAddr; 1] = [std::net::IpAddr::V4(
 /// knows, as with a proxy, so it claims nothing). Naming the address matters:
 /// a DNS filter that sends a blocked name to its own host answers the TLS
 /// handshake with an internal-error alert, which reads like a TLS bug.
-fn describe_connect_failure(resolved: Option<SocketAddr>) -> Option<String> {
+///
+/// `host` is the request's host: an IP literal was never a DNS answer, so a
+/// filter cannot be blamed for it and the message only names the address.
+fn describe_connect_failure(resolved: Option<SocketAddr>, host: &str) -> Option<String> {
     let addr = resolved?;
+    let _ = host; // RED: literals are not told apart yet
     let ip = addr.ip().to_canonical();
     Some(if DNS_FILTER_SINKHOLES.contains(&ip) {
         format!(
@@ -885,10 +933,11 @@ fn describe_connect_failure(resolved: Option<SocketAddr>) -> Option<String> {
 pub(crate) fn connect_context(
     error: reqwest::Error,
     resolved: Option<SocketAddr>,
+    host: &str,
 ) -> anyhow::Error {
     let note = error
         .is_connect()
-        .then(|| describe_connect_failure(resolved))
+        .then(|| describe_connect_failure(resolved, host))
         .flatten();
     match note {
         Some(note) => anyhow::Error::new(error).context(note),
@@ -2390,9 +2439,11 @@ mod tests {
     }
 
     /// A plain client built the way every nab client is (the repo bans
-    /// `reqwest::Client::new`).
+    /// `reqwest::Client::new`), with no proxy: the fixtures are on loopback and
+    /// a proxy from the environment must not carry them.
     fn test_client() -> Client {
         crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+            .no_proxy()
             .build()
             .unwrap()
     }
@@ -2400,7 +2451,8 @@ mod tests {
     #[test]
     fn a_dns_filter_sinkhole_is_named_as_such() {
         for text in ["94.140.14.33:443", "[::ffff:94.140.14.33]:443"] {
-            let said = describe_connect_failure(Some(socket(text))).expect("a message");
+            let said =
+                describe_connect_failure(Some(socket(text)), "blocked.example").expect("a message");
             assert!(said.contains("94.140.14.33"), "{said}");
             assert!(said.contains("DNS filter"), "{said}");
             assert!(said.contains("AdGuard"), "{said}");
@@ -2409,14 +2461,56 @@ mod tests {
 
     #[test]
     fn another_address_is_named_without_blaming_a_filter() {
-        let said = describe_connect_failure(Some(socket("104.21.2.51:443"))).expect("a message");
+        let said = describe_connect_failure(Some(socket("104.21.2.51:443")), "site.example")
+            .expect("a message");
         assert!(said.contains("the name resolved to 104.21.2.51"), "{said}");
         assert!(!said.contains("DNS filter"), "{said}");
     }
 
     #[test]
     fn nothing_is_claimed_when_the_connection_address_is_not_known() {
-        assert_eq!(describe_connect_failure(None), None);
+        assert_eq!(describe_connect_failure(None, "site.example"), None);
+    }
+
+    #[test]
+    fn an_ip_literal_is_not_blamed_on_a_dns_filter() {
+        // A literal never went through DNS: even the filter's own address,
+        // typed in the URL, only gets the plain failure.
+        for (host, text) in [
+            ("94.140.14.33", "94.140.14.33:443"),
+            ("[::ffff:94.140.14.33]", "[::ffff:94.140.14.33]:443"),
+            ("104.21.2.51", "104.21.2.51:443"),
+        ] {
+            let said = describe_connect_failure(Some(socket(text)), host).expect("a message");
+            assert!(said.contains("connecting to"), "{said}");
+            assert!(!said.contains("DNS filter"), "{said}");
+            assert!(!said.contains("the name resolved"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_or_no_proxy_decides_whether_the_connection_is_pinned() {
+        use hyper_util::client::proxy::matcher::Matcher;
+        let site = Url::parse("http://site.example/").unwrap();
+        let proxy = "http://proxy.example:3128";
+        // (environment matcher, client's own proxy, pinned?)
+        let cases = [
+            (Matcher::builder().build(), false, true),
+            (Matcher::builder().all(proxy).build(), false, false),
+            (
+                Matcher::builder().all(proxy).no("site.example").build(),
+                false,
+                true,
+            ),
+            (Matcher::builder().build(), true, false),
+        ];
+        for (matcher, own_proxy, pinned) in cases {
+            assert_eq!(
+                connection_is_pinned(own_proxy, &matcher, &site),
+                pinned,
+                "own proxy {own_proxy}"
+            );
+        }
     }
 
     /// A connection refused on a local port: a real `reqwest` connect error.
@@ -2436,7 +2530,7 @@ mod tests {
     #[tokio::test]
     async fn a_connect_error_keeps_its_cause_and_gains_the_address() {
         let (error, addr) = refused_connect_error().await;
-        let wrapped = connect_context(error, Some(addr));
+        let wrapped = connect_context(error, Some(addr), "refused.test");
         let text = format!("{wrapped:#}");
         assert!(
             text.contains(&format!("the name resolved to {}", addr.ip())),
@@ -2465,13 +2559,16 @@ mod tests {
             depth += 1;
             cause = next;
         }
-        let wrapped = connect_context(error, Some(socket("94.140.14.33:443")));
+        let wrapped = connect_context(error, Some(socket("94.140.14.33:443")), "site.example");
         // No context layer was added.
         assert_eq!(wrapped.chain().count(), depth);
     }
 
     #[tokio::test]
     async fn request_safe_names_the_address_it_resolved_when_the_connection_fails() {
+        if environment_proxies_loopback() {
+            return;
+        }
         let (_, addr) = refused_connect_error().await;
         let url = format!("http://refused.test:{}/x", addr.port());
         let client = AcceleratedClient::new_http1_only().unwrap();

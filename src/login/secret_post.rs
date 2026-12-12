@@ -71,10 +71,9 @@ pub(super) async fn post_secret(
         };
         request = request.headers(extra.clone());
 
-        let response = request
-            .send()
-            .await
-            .map_err(|error| connect_context(error, resolved))?;
+        let response = request.send().await.map_err(|error| {
+            connect_context(error, resolved, url.host_str().unwrap_or_default())
+        })?;
         let Some(next) = next_hop(&url, &response) else {
             return Ok(response);
         };
@@ -108,11 +107,9 @@ pub(super) async fn fetch_login_page(
     for _ in 0..MAX_SECRET_REDIRECTS {
         transport = transport.after(url.as_str());
         let (client, resolved) = hops.for_url(&url)?;
-        let response = client
-            .get(url.as_str())
-            .send()
-            .await
-            .map_err(|error| connect_context(error, resolved))?;
+        let response = client.get(url.as_str()).send().await.map_err(|error| {
+            connect_context(error, resolved, url.host_str().unwrap_or_default())
+        })?;
         let Some(next) = next_hop(&url, &response) else {
             return Ok((response, transport));
         };
