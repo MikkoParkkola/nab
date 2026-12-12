@@ -141,11 +141,18 @@ fn auth_response(creds: Option<(String, String)>) -> Value {
 /// Permissions the render context refuses outright. Best effort, not a
 /// guard: with no grant Chrome would only prompt, and a prompt never blocks
 /// the CDP connection; this makes the answer fixed.
+///
+/// These are `PermissionDescriptor` names, which is what `Browser.setPermission`
+/// takes. Checked against a live headless Chrome 158 over CDP on 2026-12-12:
+/// all seven are accepted, while `clipboardReadWrite` and
+/// `clipboardSanitizedWrite` (names of the `PermissionType` enum that
+/// `Browser.grantPermissions` uses) are rejected as "Invalid
+/// PermissionDescriptor name".
 const DENIED_PERMISSIONS: [&str; 7] = [
     "geolocation",
     "notifications",
-    "clipboardReadWrite",
-    "clipboardSanitizedWrite",
+    "clipboard-read",
+    "clipboard-write",
     "midi",
     "camera",
     "microphone",
@@ -265,7 +272,7 @@ async fn render_target(
             "browserContextId": context,
         });
         if let Err(refused) = client.command("Browser.setPermission", deny, None).await {
-            tracing::debug!("permission {name} not set: {refused:#}");
+            tracing::warn!("permission {name} not denied in the render context: {refused:#}");
         }
     }
 
@@ -3286,8 +3293,8 @@ pub(crate) mod tests {
         for name in [
             "geolocation",
             "notifications",
-            "clipboardReadWrite",
-            "clipboardSanitizedWrite",
+            "clipboard-read",
+            "clipboard-write",
             "midi",
             "camera",
             "microphone",
@@ -3299,6 +3306,25 @@ pub(crate) mod tests {
             });
             assert!(at.is_some() && at < first_nav, "{name} not denied in time");
         }
+    }
+
+    #[test]
+    fn denied_permissions_are_exactly_the_names_chrome_accepted() {
+        // Live check, headless Chrome 158 over CDP, 2026-12-12: each of these
+        // is accepted by `Browser.setPermission`; the old clipboardReadWrite
+        // and clipboardSanitizedWrite were rejected.
+        assert_eq!(
+            DENIED_PERMISSIONS,
+            [
+                "geolocation",
+                "notifications",
+                "clipboard-read",
+                "clipboard-write",
+                "midi",
+                "camera",
+                "microphone",
+            ]
+        );
     }
 
     #[test]
