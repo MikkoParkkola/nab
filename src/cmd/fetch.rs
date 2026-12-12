@@ -1846,12 +1846,30 @@ fn build_client_with_proxy(proxy_url: &str, no_redirect: bool) -> Result<Acceler
 // Re-export from mod.rs for internal use.
 pub(super) use super::non_empty;
 
+/// What `nab fetch` tells the caller when a media URL could not be transcribed
+/// and the page itself is read instead.
+fn media_fallback_notice(_error: &anyhow::Error) -> String {
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         FetchOcrEnricher, FetchResponse, FileOutput, TOR_PROXY_URL, build_client,
         build_fetch_diagnostics, emptied_sections_diagnostic, enrich_with_ocr_using, json_output,
+        media_fallback_notice,
     };
+
+    #[test]
+    fn a_failed_transcription_says_the_page_text_follows() {
+        let notice = media_fallback_notice(&anyhow::anyhow!("yt-dlp could not extract audio"));
+        assert!(notice.contains("could not transcribe"), "{notice}");
+        assert!(
+            notice.contains("yt-dlp could not extract audio"),
+            "{notice}"
+        );
+        assert!(notice.contains("page text"), "{notice}");
+    }
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
     /// times the OCR enricher was constructed (the engine is built with it).

@@ -103,6 +103,9 @@ pub struct MediaFetchResult {
     pub metadata: MediaMetadata,
     /// Raw transcription result including all segments, `RTFx`, model info, etc.
     pub transcription: TranscriptionResult,
+    /// Set when speaker separation was asked for but could not run, so the
+    /// transcript has no speaker labels; says why.
+    pub diarization_note: Option<String>,
 }
 
 // ─── Public API ────────────────────────────────────────────────────────────────
@@ -194,7 +197,22 @@ pub async fn fetch_media_as_markdown(
         markdown,
         metadata,
         transcription: result,
+        diarization_note: None,
     })
+}
+
+/// Run `run(diarize)`; when speaker separation fails, run it once more
+/// without it and return a note saying why the transcript has no speakers.
+/// Any other failure is returned as it is.
+async fn transcribe_with_degrade<F, Fut>(
+    _diarize: bool,
+    _run: F,
+) -> Result<(TranscriptionResult, Option<String>)>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = crate::analyze::Result<TranscriptionResult>>,
+{
+    anyhow::bail!("RED stub")
 }
 
 // ─── Internals ─────────────────────────────────────────────────────────────────
@@ -958,6 +976,136 @@ mod tests {
         // GIVEN a plain HTML article URL
         // THEN it is NOT recognised as media
         assert!(!is_media_url("https://example.com/article"));
+    }
+
+    #[test]
+    fn podcast_hosting_platforms_are_media() {
+        for url in [
+            "https://www.buzzsprout.com/1234567/episodes/12345678-the-title",
+            "https://thatshow.libsyn.com/episode-12",
+            "https://thatshow.simplecast.com/episodes/abc-123",
+            "https://share.transistor.fm/s/abc123",
+            "https://player.captivate.fm/episode/abc-123",
+            "https://thatshow.podbean.com/e/the-title/",
+            "https://player.megaphone.fm/ABC1234567890",
+            "https://art19.com/shows/thatshow/episodes/abc-123",
+            "https://redcircle.com/shows/thatshow/episodes/abc-123",
+            "https://thatshow.fireside.fm/12",
+            "https://pinecast.com/listen/abc-123",
+        ] {
+            assert!(is_media_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn media_hosts_match_the_host_not_the_text() {
+        for url in [
+            "https://m.youtube.com/watch?v=abc",
+            "https://music.youtube.com/watch?v=abc",
+            "youtube.com/watch?v=abc",
+            "HTTPS://WWW.BUZZSPROUT.COM/1/episodes/2",
+        ] {
+            assert!(is_media_url(url), "{url}");
+        }
+        for url in [
+            "https://news.test/article?ref=youtube.com",
+            "https://news.test/post/buzzsprout.com-review",
+            "https://notbuzzsprout.com/post",
+            "https://buzzsprout.com.evil.test/post",
+            "https://user@news.test/#youtube.com",
+        ] {
+            assert!(!is_media_url(url), "{url}");
+        }
+    }
+
+    use crate::analyze::AnalysisError;
+
+    #[tokio::test]
+    async fn diarization_failure_retries_without_it_and_says_so() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (_, note) = transcribe_with_degrade(true, |d| {
+            calls.borrow_mut().push(d);
+            let r = if d {
+                Err(AnalysisError::Diarization("model missing".into()))
+            } else {
+                Ok(make_result(vec![]))
+            };
+            async move { r }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*calls.borrow(), vec![true, false]);
+        let note = note.expect("a note");
+        assert!(note.contains("model missing"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn diarization_success_needs_no_retry_and_no_note() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (_, note) = transcribe_with_degrade(true, |d| {
+            calls.borrow_mut().push(d);
+            async move { Ok(make_result(vec![])) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*calls.borrow(), vec![true]);
+        assert_eq!(note, None);
+    }
+
+    #[tokio::test]
+    async fn other_failures_and_plain_runs_are_not_retried() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let err = transcribe_with_degrade(true, |d| {
+            calls.borrow_mut().push(d);
+            async move { Err(AnalysisError::Whisper("boom".into())) }
+        })
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
+        assert_eq!(*calls.borrow(), vec![true]);
+
+        let calls = std::cell::RefCell::new(Vec::new());
+        let err = transcribe_with_degrade(false, |d| {
+            calls.borrow_mut().push(d);
+            async move { Err(AnalysisError::Diarization("x".into())) }
+        })
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("x"), "{err:#}");
+        assert_eq!(*calls.borrow(), vec![false]);
+    }
+
+    #[test]
+    fn two_speakers_are_attributed_per_segment() {
+        let seg = |text: &str, start: f64, speaker: &str| TranscriptSegment {
+            text: text.to_string(),
+            start,
+            end: start + 2.0,
+            confidence: 0.9,
+            language: None,
+            speaker: Some(speaker.to_string()),
+            words: None,
+        };
+        let result = make_result(vec![
+            seg("Welcome to the show.", 0.0, "SPEAKER_00"),
+            seg("Thanks for having me.", 4.0, "SPEAKER_01"),
+            seg("Let us start.", 9.0, "SPEAKER_00"),
+        ]);
+        let md = format_transcript_markdown(
+            &make_metadata(Some("Interview"), "https://x.test/e"),
+            &result,
+        );
+        assert!(
+            md.contains("**[0:00] SPEAKER_00** Welcome to the show."),
+            "{md}"
+        );
+        assert!(
+            md.contains("**[0:04] SPEAKER_01** Thanks for having me."),
+            "{md}"
+        );
+        assert!(md.contains("**[0:09] SPEAKER_00** Let us start."), "{md}");
     }
 
     #[test]
