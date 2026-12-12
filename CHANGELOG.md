@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The optional `pdf` feature now needs `pdfium-render` 0.9.7 or later, which
+  no longer pulls in the unmaintained `chrono` (RUSTSEC-2026-0543). No build of
+  nab links `chrono` any more, and the dated advisory exception is gone from
+  `.github/osv-scanner.toml`. The `pdf` feature name and its output are
+  unchanged.
 - The fetch screen has six more rules for text that talks to an agent: wrapper
   and chat-template markers, instructions to hide an action from the user,
   instructions to read credentials or send contents out, instructions that
