@@ -658,11 +658,18 @@ pub(crate) fn first_exact_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
 /// The server the returned item names is trusted, not the query, which the
 /// Keychain may have answered with a broader record.
 pub(crate) fn keychain_item_is_exact(stdout: &str, host: &url::Host<String>) -> bool {
-    let server = stdout
+    keychain_attribute(stdout, "srvr").is_some_and(|s| host_of(s).as_ref() == Some(host))
+}
+
+/// The quoted value of one attribute in `security find-internet-password -g`
+/// output (`"srvr"<blob>="host"`), found by the attribute name at the start
+/// of the line, so an earlier value that merely contains the name is skipped.
+pub(crate) fn keychain_attribute<'a>(stdout: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!("\"{name}\"");
+    stdout
         .lines()
-        .find(|l| l.contains("\"srvr\""))
-        .and_then(|l| l.split('"').nth(3));
-    server.is_some_and(|s| host_of(s).as_ref() == Some(host))
+        .find(|l| l.trim_start().starts_with(&key))
+        .and_then(|l| l.split('"').nth(3))
 }
 
 /// First saved browser login whose origin is exactly `host` (a parent-domain

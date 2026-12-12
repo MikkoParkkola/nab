@@ -918,11 +918,7 @@ impl CredentialRetriever {
                 return Ok(None);
             }
 
-            let username = stdout
-                .lines()
-                .find(|l| l.contains("\"acct\""))
-                .and_then(|l| l.split('"').nth(3))
-                .map(String::from);
+            let username = super::keychain_attribute(&stdout, "acct").map(String::from);
 
             let password = stderr
                 .lines()
