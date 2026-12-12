@@ -473,21 +473,34 @@ fn select_source(source: &str, id: &str) -> Result<Option<Source>> {
     if let Some((_, kind)) = SOURCES.iter().find(|(name, _)| *name == lower) {
         return Ok(Some(*kind));
     }
+    // A direct manifest URL is generic, whatever host it is on: a service's
+    // programme API cannot play it. (An explicit provider name above wins.)
     if lower.starts_with("http") {
-        return Ok(Some(service_for_host(source)?.unwrap_or(Source::Generic)));
+        return Ok(Some(if is_manifest_url(source) {
+            Source::Generic
+        } else {
+            service_for_host(source)?.unwrap_or(Source::Generic)
+        }));
+    }
+    if is_manifest_url(id) {
+        return Ok(Some(Source::Generic));
     }
     Ok(if let Some(service) = service_for_host(id)? {
         Some(service)
     } else if id.starts_with("1-") {
         Some(Source::Yle)
-    } else if std::path::Path::new(id.split('?').next().unwrap_or(id))
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("mpd"))
-    {
-        Some(Source::Generic)
     } else {
         None
     })
+}
+
+/// Whether `url` names a stream manifest (`.m3u8` or `.mpd`) by the path
+/// before any query or fragment.
+fn is_manifest_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("mpd"))
 }
 
 /// Request headers a provider's stream download sends: Yle gets its Areena
@@ -759,6 +772,37 @@ mod tests {
             assert_eq!(pick("auto", url), None, "as id: {url}");
             assert_eq!(pick(url, "x"), Some(Source::Generic), "as source: {url}");
         }
+    }
+
+    #[test]
+    fn a_manifest_url_on_a_service_host_is_generic_unless_the_provider_is_named() {
+        for manifest in [
+            "https://tv.nrk.no/x/master.m3u8",
+            "https://tv.nrk.no/x/master.mpd?a=1",
+            "https://www.dr.dk/drtv/x/master.M3U8#t=1",
+            "https://areena.yle.fi/stream/index.m3u8",
+        ] {
+            assert_eq!(
+                pick("auto", manifest),
+                Some(Source::Generic),
+                "id: {manifest}"
+            );
+            assert_eq!(
+                pick(manifest, "x"),
+                Some(Source::Generic),
+                "source: {manifest}"
+            );
+        }
+        // Naming the provider wins, as before.
+        assert_eq!(
+            pick("nrk", "https://tv.nrk.no/x/master.m3u8"),
+            Some(Source::Nrk)
+        );
+        // A programme page whose query merely contains a manifest name is not one.
+        assert_eq!(
+            pick("auto", "https://tv.nrk.no/program/NNFA19121326?u=a.m3u8"),
+            Some(Source::Nrk)
+        );
     }
 
     #[test]

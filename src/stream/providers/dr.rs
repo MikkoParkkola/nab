@@ -138,9 +138,15 @@ impl DrProvider {
             .unwrap_or_else(|| text(item, "id").unwrap_or_default());
         let is_show_page = path.starts_with("/serie/");
         let show_id = if is_show_page {
-            text(item, "showId")
-                .or_else(|| item.pointer("/show/id").and_then(serde_json::Value::as_str))
-                .unwrap_or_else(|| slug.rsplit('_').next().unwrap_or(slug))
+            // A show page's item can be the show itself (its UUID is `id`),
+            // or a season naming the show (`showId`, or `show.id`).
+            if text(item, "type") == Some("show") {
+                text(item, "id")
+            } else {
+                text(item, "showId")
+                    .or_else(|| item.pointer("/show/id").and_then(serde_json::Value::as_str))
+            }
+            .unwrap_or_else(|| slug.rsplit('_').next().unwrap_or(slug))
         } else {
             text(item, "id").unwrap_or_default()
         };
@@ -229,11 +235,16 @@ impl DrProvider {
     /// only that answer is called a likely geo restriction. The body is never
     /// echoed.
     fn videos_error(status: u16, body: &str) -> anyhow::Error {
-        if status == 404
-            && body
-                .to_ascii_lowercase()
-                .contains("cannot find the free offer")
-        {
+        // The answer is a JSON string (or the bare text): decode it and
+        // compare the whole message, so a body that merely mentions the
+        // phrase is not taken for it.
+        let message =
+            serde_json::from_str::<String>(body.trim()).unwrap_or_else(|_| body.trim().to_string());
+        let free_offer_missing = message
+            .trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case("cannot find the free offer");
+        if status == 404 && free_offer_missing {
             anyhow!(
                 "DR has no stream for this programme here (DR answered 404 \"Cannot find the free offer\"). This is likely a geo restriction: DR serves most programmes in Denmark only."
             )
@@ -460,9 +471,46 @@ mod tests {
         assert!(msg.contains("404"), "{msg}");
         assert!(!msg.contains("Denmark"), "{msg}");
         assert!(!msg.contains("secret-token-123"), "{msg}");
-        let geo =
-            DrProvider::videos_error(404, "\"Cannot find the free offer.\" secret-9").to_string();
-        assert!(!geo.contains("secret-9"), "{geo}");
+        let geo = DrProvider::videos_error(404, "\"Cannot find the free offer.\"").to_string();
+        assert!(geo.contains("Denmark") && !geo.contains("secret"), "{geo}");
+        for plain in ["Cannot find the free offer", "cannot find the free offer."] {
+            assert!(
+                DrProvider::videos_error(404, plain)
+                    .to_string()
+                    .contains("Denmark"),
+                "{plain}"
+            );
+        }
+        // A body that only mentions the phrase is not the free-offer answer.
+        let mention = DrProvider::videos_error(
+            404,
+            "{\"error\":\"item gone; Cannot find the free offer elsewhere\"} secret-9",
+        )
+        .to_string();
+        assert!(!mention.contains("Denmark"), "{mention}");
+        assert!(!mention.contains("secret-9"), "{mention}");
+    }
+
+    /// The show UUID is the item's own `id` when the page's item is the show.
+    #[test]
+    fn series_page_whose_item_is_the_show_lists_its_episodes() {
+        let json = r#"{"path":"/serie/x_1","item":{"id":"show-uuid","type":"show","title":"S"},"entries":[{"id":"l","type":"list","items":[{"id":"ep1","type":"episode","title":"E","showId":"show-uuid","episodeNumber":1}]}]}"#;
+        let series = DrProvider::page_from_json(json).unwrap().series.unwrap();
+        assert_eq!(series.episodes.len(), 1);
+        assert_eq!(series.episodes[0].id, "ep1");
+    }
+
+    /// An id from the episode listing is what the playback request names.
+    #[test]
+    fn a_listed_episode_id_is_the_stream_request_item() {
+        let json = r#"{"path":"/serie/x_1","item":{"id":"s","type":"season","title":"S","showId":"sh","seasonId":"s","seasonNumber":1},"entries":[{"items":[{"id":"8b1ddd83-c098-4d75-859e-3cdcb91df6e9","type":"episode","title":"E","showId":"sh","seasonId":"s","episodeNumber":1}]}]}"#;
+        let series = DrProvider::page_from_json(json).unwrap().series.unwrap();
+        let id = &series.episodes[0].id;
+        assert!(DrProvider::is_item_id(id));
+        assert_eq!(
+            DrProvider::videos_url(id).unwrap().path(),
+            format!("/api/items/{id}/videos")
+        );
     }
 
     #[test]
