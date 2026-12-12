@@ -659,6 +659,22 @@ fn write_legacy_session_for_test(name: &str, entry: &SessionEntry, state_dir: &P
     write_session_in(name, entry, state_dir, legacy_session_format()).unwrap();
 }
 
+/// Test hook: code a test runs inside `write_session_in`, between the cookie
+/// snapshot and the file replace, keyed by session name so parallel tests
+/// that save other names are not affected.
+#[cfg(all(test, not(windows)))]
+static SAVE_HOOKS: LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<dyn Fn() + Send + Sync>>>,
+> = LazyLock::new(Default::default);
+
+#[cfg(all(test, not(windows)))]
+fn run_after_snapshot_hook(name: &str) {
+    let hook = SAVE_HOOKS.lock().unwrap().get(name).cloned();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 #[cfg(not(windows))]
 fn write_session_in(name: &str, entry: &SessionEntry, state_dir: &Path, format: u32) -> Result<()> {
     validate_session_name(name)?;
@@ -677,6 +693,8 @@ fn write_session_in(name: &str, entry: &SessionEntry, state_dir: &Path, format: 
             .cloned()
             .collect::<Vec<_>>()
     };
+    #[cfg(all(test, not(windows)))]
+    run_after_snapshot_hook(name);
     let payload = PersistedSessionPayload {
         format,
         profile: entry.profile.clone(),
@@ -1299,6 +1317,68 @@ mod tests {
     }
 
     // ── encrypted persistence ────────────────────────────────────────────────
+
+    /// MIK-11322.SAVE.1: save A takes its snapshot and stalls; the session
+    /// then gains a cookie and save B runs. When A resumes, the file must
+    /// still hold the later state (B's), not A's older snapshot.
+    #[cfg(not(windows))]
+    #[test]
+    fn mik11322_save_1_the_later_snapshot_is_the_file_that_stays() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let state = tempfile::tempdir().unwrap();
+        let name = "mik11322-race";
+        let url: url::Url = "https://a.example/login".parse().unwrap();
+        let entry = build_session_entry(Some("first=1"), Some(url.as_str())).unwrap();
+
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (b_tx, b_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let calls = AtomicUsize::new(0);
+        SAVE_HOOKS.lock().unwrap().insert(
+            name.to_owned(),
+            Arc::new(move || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    paused_tx.send(()).unwrap();
+                    release_rx.lock().unwrap().recv().unwrap();
+                } else {
+                    let _ = b_tx.send(());
+                }
+            }),
+        );
+
+        std::thread::scope(|scope| {
+            let save_a = scope.spawn(|| persist_session_entry_in(name, &entry, state.path()));
+            paused_rx.recv().unwrap();
+            import_cookie_header(&*entry.jar, "later=2", &url);
+            let save_b = scope.spawn(|| persist_session_entry_in(name, &entry, state.path()));
+            // Without serialisation B snapshots at once and replaces the file
+            // while A is still stalled; with it, B waits for A.
+            if b_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                save_b.join().unwrap().unwrap();
+                release_tx.send(()).unwrap();
+            } else {
+                release_tx.send(()).unwrap();
+                save_b.join().unwrap().unwrap();
+            }
+            save_a.join().unwrap().unwrap();
+        });
+        SAVE_HOOKS.lock().unwrap().remove(name);
+
+        let loaded = load_session_entry_in(name, state.path())
+            .unwrap()
+            .expect("the saved session");
+        let sent = loaded
+            .jar
+            .cookies(&url)
+            .expect("cookies for the login page")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(sent.contains("later=2"), "the older snapshot won: {sent}");
+    }
 
     #[cfg(not(windows))]
     #[test]
