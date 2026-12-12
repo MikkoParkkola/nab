@@ -2474,7 +2474,7 @@ mod tests {
         \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"};</script>\n\
         </head></html>";
     const CLOUDFLARE_PAGE: &str = "<html><head><title>Just a moment...</title></head><body>\n\
-        <script src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/orchestrate.js\">\
+        <script src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=1\">\
         </script></body></html>";
     const DATADOME_PAGE: &str =
         "<html><head><script src=\"https://ct.captcha-delivery.com/c.js\"></script></head></html>";

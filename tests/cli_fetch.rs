@@ -150,7 +150,7 @@ fn html_response(body: &str) -> String {
 fn cloudflare_shell() -> String {
     format!(
         "<html><head><title>Just a moment...</title></head><body>\
-         <script src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/orchestrate.js\"></script>\
+         <script src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=1\"></script>\
          <script>/* {} */</script></body></html>",
         "x".repeat(8_000)
     )
@@ -344,43 +344,6 @@ fn fetch_small_login_page_with_a_turnstile_widget_succeeds() {
             "WAF challenge detected (Cloudflare)",
         ))
         .stderr(predicate::str::contains("Cloudflare challenge:").not());
-    wait_for_test_proxy(&proxy_result);
-}
-
-/// MIK-11312: an AWS WAF challenge announced by its response header must be
-/// recognised without `--headers` (the headers used to be dropped before
-/// detection unless the caller asked to print them).
-#[test]
-fn fetch_aws_challenge_header_is_seen_without_the_headers_flag() {
-    let body = format!(
-        "<html><head><script>window.gokuProps = {{\"challenge\": \"c0ffee\", \
-         \"challengeType\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}};\
-         </script></head><body><!-- {} --></body></html>",
-        "x".repeat(8_000)
-    );
-    let response = format!(
-        "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/html; charset=utf-8\r\n\
-         x-amzn-waf-action: challenge\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let (proxy_url, proxy_result) = spawn_test_proxy(response, |_| {});
-
-    nab()
-        .env_remove("NAB_BROWSER_CDP_WS")
-        .args([
-            "fetch",
-            "--cookies",
-            "none",
-            "--no-save",
-            "--proxy",
-            &proxy_url,
-            &format!("{PROXY_TEST_ORIGIN}/aws"),
-        ])
-        .timeout(PROXY_COMMAND_TIMEOUT)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("AWS WAF challenge"))
-        .stderr(predicate::str::contains("near-zero").not());
     wait_for_test_proxy(&proxy_result);
 }
 

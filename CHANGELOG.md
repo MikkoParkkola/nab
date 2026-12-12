@@ -80,8 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marker, such as a login form with a Turnstile widget, is returned as before.
   `--waf-mode replay` still reports its solver error. DataDome challenge pages
   (`captcha-delivery.com`) and Cloudflare challenges served from the page's own
-  origin are now detected, and an AWS WAF challenge announced by its response
-  header is seen without `--headers`. The unused "replay solver returned
+  origin are now detected. The unused "replay solver returned
   algo=..." line is gone.
 - `nab fetch --render` now applies the address flags given to `nab fetch`
   (`--allow-private-ips`, `--allow-private-ip`), as a plain fetch does, instead
