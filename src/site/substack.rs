@@ -257,4 +257,48 @@ mod tests {
             );
         }
     }
+
+    /// Cloudflare's managed-challenge interstitial, as served to a flagged
+    /// client for a Substack post (MIK-11335).
+    const CLOUDFLARE_CHALLENGE: &str = r#"<!DOCTYPE html><html lang="en-US"><head>
+        <title>Just a moment...</title><meta http-equiv="refresh" content="360">
+        </head><body><div class="main-wrapper" role="main"><noscript>
+        <div id="challenge-error-text">Enable JavaScript and cookies to continue</div>
+        </noscript></div>
+        <script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>
+        </body></html>"#;
+
+    #[test]
+    fn a_cloudflare_challenge_is_a_named_error_not_post_content() {
+        let url = "https://astralcodexten.substack.com/p/still-alive";
+        let err = site_content_from_html(CLOUDFLARE_CHALLENGE, url)
+            .expect_err("a challenge page is not a post");
+        let message = err.to_string();
+        assert!(message.contains("browser challenge"), "{message}");
+        assert!(message.contains("cloudflare_challenge"), "{message}");
+        assert!(
+            message.contains("--render"),
+            "names the next step: {message}"
+        );
+    }
+
+    #[test]
+    fn a_long_post_that_quotes_challenge_wording_is_still_read() {
+        let url = "https://writer.substack.com/p/what-a-challenge-page-says";
+        let body = [
+            "The page said Just a moment... and then Enable JavaScript and cookies to continue, which is what a flagged client sees.",
+            "This paragraph and the ones around it make the post far longer than any interstitial, so extraction must keep it whole.",
+            "A real post is hundreds of words; an interstitial is a sentence. The reader tells them apart by how little text came back.",
+            "Substack sits behind Cloudflare, so even a normal post page references the challenge platform script, as injected below.",
+            "A fifth paragraph keeps the extracted markdown comfortably above the five hundred character floor that separates a post from a one-line interstitial.",
+        ];
+        let html = substack_fixture("What a challenge page says", &body, 20).replace(
+            "</body>",
+            r#"<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></body>"#,
+        );
+        let content = site_content_from_html(&html, url).expect("a real post is not a challenge");
+        for paragraph in &body {
+            assert!(content.markdown.contains(paragraph), "{}", content.markdown);
+        }
+    }
 }
