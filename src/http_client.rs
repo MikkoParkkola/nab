@@ -870,8 +870,11 @@ fn connection_is_pinned(
     system: &hyper_util::client::proxy::matcher::Matcher,
     url: &Url,
 ) -> bool {
-    let _ = (has_own_proxy, system, url); // RED: every direct hop claims its address
-    true
+    !has_own_proxy
+        && !url
+            .as_str()
+            .parse::<http::Uri>()
+            .is_ok_and(|uri| system.intercept(&uri).is_some())
 }
 
 /// Test support: whether the environment's proxy would carry a request to
@@ -915,7 +918,13 @@ const DNS_FILTER_SINKHOLES: [std::net::IpAddr; 1] = [std::net::IpAddr::V4(
 /// filter cannot be blamed for it and the message only names the address.
 fn describe_connect_failure(resolved: Option<SocketAddr>, host: &str) -> Option<String> {
     let addr = resolved?;
-    let _ = host; // RED: literals are not told apart yet
+    if host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok()
+    {
+        return Some(format!("connecting to {addr} failed"));
+    }
     let ip = addr.ip().to_canonical();
     Some(if DNS_FILTER_SINKHOLES.contains(&ip) {
         format!(
