@@ -181,6 +181,24 @@ pub(crate) fn screen_fragments(
     })
 }
 
+/// Screen one server-supplied URL: the whole string is one link destination.
+///
+/// # Errors
+///
+/// As [`screen_fragments`].
+pub(crate) fn screen_url(
+    url: &str,
+    config: &FetchGuardConfig,
+) -> Result<FragmentScreen, YaraEngineError> {
+    // Stub (MIK-8749 RED): a URL is left as it came.
+    let _ = config;
+    Ok(FragmentScreen {
+        text: url.to_owned(),
+        matches: Vec::new(),
+        removed: 0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +302,28 @@ mod tests {
     }
 
     #[test]
+    fn angle_bracket_destinations_are_screened() {
+        // A markdown autolink and a `Link` header target.
+        let autolink = format!("See <https://example.com/p#{PAYLOAD_ENCODED}> now.");
+        let screen = screen_fragments(&autolink, &REDACT).unwrap();
+        assert_eq!(screen.text, "See <https://example.com/p> now.");
+        let link_header = format!("</next#{PAYLOAD_ENCODED}>; rel=\"next\"");
+        let screen = screen_fragments(&link_header, &REDACT).unwrap();
+        assert_eq!(screen.text, "</next>; rel=\"next\"");
+    }
+
+    #[test]
+    fn a_server_url_with_an_instruction_fragment_loses_the_fragment() {
+        use crate::security::fetch_yara::guard_server_url_with_config as guard;
+        let url = format!("https://example.com/p#{PAYLOAD_ENCODED}");
+        assert_eq!(
+            guard(&url, "test", &REDACT).unwrap(),
+            "https://example.com/p"
+        );
+        assert!(guard(&url, "test", &REFUSE).is_err());
+    }
+
+    #[test]
     fn the_shared_screen_prefixes_the_standard_banner_and_adds_a_notice() {
         let body = format!("[x](https://example.com/p#{PAYLOAD_ENCODED})");
         let screened = crate::security::fetch_yara::screen_server_text(
@@ -321,5 +361,20 @@ mod tests {
         };
         let body = format!("[x](https://example.com/p#{PAYLOAD_ENCODED})");
         assert_eq!(screen_fragments(&body, &bypass).unwrap().text, body);
+        let url = format!("https://example.com/p#{PAYLOAD_ENCODED}");
+        let guarded = crate::security::fetch_yara::guard_server_url_with_config(&url, "t", &bypass);
+        assert_eq!(guarded.unwrap(), url);
+    }
+
+    #[test]
+    fn a_server_url_without_an_instruction_is_unchanged() {
+        use crate::security::fetch_yara::guard_server_url_with_config as guard;
+        for url in [
+            "https://example.com/p",
+            "https://example.com/p#section-2",
+            "https://example.com/p?q=1#:~:text=hello",
+        ] {
+            assert_eq!(guard(url, "test", &REDACT).unwrap(), url);
+        }
     }
 }

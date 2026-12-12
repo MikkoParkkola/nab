@@ -31,7 +31,7 @@ pub mod yara_engine;
 
 pub use fetch_yara::{
     guard_fetch_bytes, guard_fetch_output, guard_fetch_output_with_config,
-    guard_fetch_output_with_notice,
+    guard_fetch_output_with_notice, guard_server_url,
 };
 pub use ingestion_guard::{
     DetectionReport, DirectiveKind, IngestionGuardError, IngestionPolicy, Sample, Severity, detect,

@@ -53,6 +53,34 @@ pub fn guard_fetch_output_with_notice(
     Ok((screened.text, notice))
 }
 
+/// Screen a server-supplied URL (a final URL, `Location`, `Content-Location`
+/// or a `Link` target); the caller's own request URL never goes through it.
+///
+/// # Errors
+///
+/// Returns an error when scanning fails or the configured policy refuses.
+pub fn guard_server_url(url: &str, surface: &str) -> Result<String> {
+    guard_server_url_with_config(url, surface, &FetchGuardConfig::from_env())
+}
+
+pub(crate) fn guard_server_url_with_config(
+    url: &str,
+    surface: &str,
+    config: &FetchGuardConfig,
+) -> Result<String> {
+    // Instruction text in the path or query, then the fragment.
+    let guarded = crate::security::yara_engine::guard_fetch_body(url, config)?;
+    audit_guard_result(&guarded, surface, url);
+    if guarded.bypassed {
+        return Ok(guarded.body);
+    }
+    let screened = crate::security::hidden_channels::screen_url(&guarded.body, config)?;
+    if screened.removed > 0 {
+        tracing::warn!(surface, "URL fragment screen removed a server URL's fragment");
+    }
+    Ok(screened.text)
+}
+
 /// A server-controlled string after the shared screen, with the notice lines
 /// for what it changed.
 pub(crate) struct Screened {
