@@ -808,8 +808,20 @@ fn rebuild_document_excluding(
     if exclude.is_empty() {
         return original_html.to_string();
     }
-    for id in exclude {
-        if let Some(mut node) = document.tree.get_mut(*id) {
+    // Only the outermost excluded nodes: a node under an already detached
+    // ancestor goes with it.
+    let outermost: Vec<_> = exclude
+        .iter()
+        .copied()
+        .filter(|id| {
+            document
+                .tree
+                .get(*id)
+                .is_some_and(|node| !node.ancestors().any(|a| exclude.contains(&a.id())))
+        })
+        .collect();
+    for id in outermost {
+        if let Some(mut node) = document.tree.get_mut(id) {
             node.detach();
         }
     }
@@ -2617,6 +2629,16 @@ mod tests {
                 !out.contains("</br>") && !out.contains("</img>"),
                 "{name}: {out}"
             );
+        }
+    }
+
+    #[test]
+    fn nested_excluded_nodes_are_dropped_once() {
+        let html = "<html><body><p>keep</p><noscript><div><noscript>in</noscript>out</div></noscript><details><summary>s</summary><details><p>deep</p></details></details></body></html>";
+        let out = strip_hidden_sections(html);
+        assert!(out.contains("keep"));
+        for gone in ["in", "out", "deep", "<noscript", "<details"] {
+            assert!(!out.contains(gone), "{gone} left in {out}");
         }
     }
 
