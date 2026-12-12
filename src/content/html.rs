@@ -926,7 +926,7 @@ pub fn strip_noise_sections(html: &str) -> String {
     let mut noise_ids: std::collections::HashSet<ego_tree::NodeId> = document
         .select(&ATTR_SELECTOR)
         .filter(|el| {
-            if matches!(el.value().name(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+            if is_heading_tag(el.value().name()) {
                 return false;
             }
             let class = el.value().attr("class").unwrap_or("");
@@ -1223,6 +1223,37 @@ fn is_medium_tag_link(href: &str) -> bool {
     })
 }
 
+/// `h1` to `h6`.
+fn is_heading_tag(name: &str) -> bool {
+    matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+static LD_JSON: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("script[type=\"application/ld+json\"]").expect("static ld+json selector")
+});
+static STORY_TITLE: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("[data-testid=\"storyTitle\"]").expect("static title selector")
+});
+static AUTHOR_NAME: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("[data-testid=\"authorName\"]").expect("static author selector")
+});
+static PUBLISH_DATE: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("[data-testid=\"storyPublishDate\"]").expect("static date selector")
+});
+/// Elements that carry article content and are never removed as chrome.
+static CONTENT: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("h1, h2, h3, h4, h5, h6, p, table, article, main")
+        .expect("static content selector")
+});
+
+/// Every JSON-LD block of the page that parses as JSON.
+fn ld_json_values(document: &scraper::Html) -> impl Iterator<Item = serde_json::Value> + '_ {
+    document.select(&LD_JSON).filter_map(|script| {
+        let text: String = script.text().collect();
+        serde_json::from_str(&text).ok()
+    })
+}
+
 /// Whether the page says it is a Medium page: `og:site_name` or
 /// `al:ios:app_name` is "Medium", or its JSON-LD publisher is named "Medium".
 fn has_medium_signal(document: &scraper::Html) -> bool {
@@ -1233,92 +1264,124 @@ fn has_medium_signal(document: &scraper::Html) -> bool {
         )
         .expect("static meta selector")
     });
-    static LD_JSON: LazyLock<Selector> = LazyLock::new(|| {
-        Selector::parse("script[type=\"application/ld+json\"]").expect("static ld+json selector")
-    });
     document.select(&META).next().is_some()
-        || document.select(&LD_JSON).any(|script| {
-            let text: String = script.text().collect();
-            serde_json::from_str::<serde_json::Value>(&text)
-                .is_ok_and(|v| v["publisher"]["name"] == "Medium")
-        })
+        || ld_json_values(document).any(|v| v["publisher"]["name"] == "Medium")
 }
 
-/// The only element carrying `data-testid="id"`; `None` when there are none or
+/// The only element the selector matches; `None` when there are none or
 /// several, so an ambiguous page is never edited.
-fn unique_testid<'a>(document: &'a scraper::Html, id: &str) -> Option<scraper::ElementRef<'a>> {
-    let selector = scraper::Selector::parse(&format!("[data-testid=\"{id}\"]")).ok()?;
-    let mut found = document.select(&selector);
+fn only_element<'a>(
+    document: &'a scraper::Html,
+    selector: &Selector,
+) -> Option<scraper::ElementRef<'a>> {
+    let mut found = document.select(selector);
     let only = found.next()?;
     found.next().is_none().then_some(only)
 }
 
-/// The text of an element with whitespace collapsed. Text nodes are joined
-/// with no separator, so a word split by inline markup stays one word.
-fn joined_text(el: scraper::ElementRef<'_>) -> String {
-    let text: String = el.text().collect();
+/// `text` with runs of whitespace collapsed to single spaces.
+fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `(headline, author name)` from the page's JSON-LD `SocialMediaPosting`.
-fn medium_ld_byline(document: &scraper::Html) -> Option<(String, String)> {
-    static LD_JSON: LazyLock<Selector> = LazyLock::new(|| {
-        Selector::parse("script[type=\"application/ld+json\"]").expect("static ld+json selector")
-    });
-    document.select(&LD_JSON).find_map(|script| {
-        let text: String = script.text().collect();
-        let post: serde_json::Value = serde_json::from_str(&text).ok()?;
-        if post["@type"] != "SocialMediaPosting" {
-            return None;
-        }
-        let headline = post["headline"].as_str()?.trim().to_string();
-        let author = post["author"]["name"].as_str()?.trim().to_string();
-        (!headline.is_empty() && !author.is_empty()).then_some((headline, author))
-    })
+/// The text of an element, collapsed. Text nodes are joined with no separator,
+/// so a word split by inline markup stays one word.
+fn joined_text(el: scraper::ElementRef<'_>) -> String {
+    collapse_whitespace(&el.text().collect::<String>())
+}
+
+/// Whether `a` and `b` are the same element or one sits inside the other.
+fn nested_or_same(a: scraper::ElementRef<'_>, b: scraper::ElementRef<'_>) -> bool {
+    a.id() == b.id()
+        || a.ancestors().any(|n| n.id() == b.id())
+        || b.ancestors().any(|n| n.id() == a.id())
 }
 
 /// The one-line byline edit: `(title, [author, date], "author · date")`.
 ///
-/// Only when JSON-LD gives a headline and an author, and the page has exactly
-/// one story title that is the page's first heading and reads as that
-/// headline, plus exactly one author element and one non-empty date element.
-/// The date is the text Medium prints. Any missing piece gives `None`, so the
-/// author and date are never removed without the line that replaces them.
+/// Only when the page has exactly one story title that is its first heading,
+/// one author element and one date element, and a JSON-LD `SocialMediaPosting`
+/// whose headline is that rendered title and whose author name is the rendered
+/// author text. The author and date elements must be separate from each other
+/// and from the title, hold no heading, paragraph, table, article or main, and
+/// the new line must survive the direct converter's boilerplate filter. The
+/// date is the text Medium prints. Any other case gives `None`, so the author
+/// and date are never removed without the line that replaces them.
 fn byline_edit(
     document: &scraper::Html,
 ) -> Option<(ego_tree::NodeId, [ego_tree::NodeId; 2], String)> {
-    let (headline, author) = medium_ld_byline(document)?;
-    let title = unique_testid(document, "storyTitle")?;
-    let author_el = unique_testid(document, "authorName")?;
-    let date_el = unique_testid(document, "storyPublishDate")?;
-    let is_heading = |name: &str| matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+    let title = only_element(document, &STORY_TITLE)?;
+    let author_el = only_element(document, &AUTHOR_NAME)?;
+    let date_el = only_element(document, &PUBLISH_DATE)?;
     let first_heading = document
         .tree
         .root()
         .descendants()
-        .find(|n| n.value().as_element().is_some_and(|e| is_heading(e.name())))?;
-    let date = joined_text(date_el);
-    (first_heading.id() == title.id() && joined_text(title) == headline && !date.is_empty()).then(
-        || {
-            (
-                title.id(),
-                [author_el.id(), date_el.id()],
-                format!("{author} · {date}"),
-            )
-        },
-    )
+        .find(|n| n.value().as_element().is_some_and(|e| is_heading_tag(e.name())))?;
+    let (title_text, author, date) = (
+        joined_text(title),
+        joined_text(author_el),
+        joined_text(date_el),
+    );
+    let describes_header = ld_json_values(document).any(|post| {
+        let text = |v: &serde_json::Value| v.as_str().map(collapse_whitespace);
+        post["@type"] == "SocialMediaPosting"
+            && text(&post["headline"]).as_deref() == Some(title_text.as_str())
+            && text(&post["author"]["name"]).as_deref() == Some(author.as_str())
+    });
+    let plain = |el: scraper::ElementRef<'_>| {
+        !CONTENT.matches(&el) && el.select(&CONTENT).next().is_none()
+    };
+    let line = format!("{author} · {date}");
+    let ok = first_heading.id() == title.id()
+        && !title_text.is_empty()
+        && !author.is_empty()
+        && !date.is_empty()
+        && describes_header
+        && plain(author_el)
+        && plain(date_el)
+        && !nested_or_same(author_el, date_el)
+        && !nested_or_same(author_el, title)
+        && !nested_or_same(date_el, title)
+        && !is_boilerplate(&line);
+    ok.then(|| (title.id(), [author_el.id(), date_el.id()], line))
 }
 
-/// The parent anchor of `id` when `id` is its only element child and the anchor
-/// holds no other text: removing `id` would leave an empty link.
-fn emptied_anchor(document: &scraper::Html, id: ego_tree::NodeId) -> Option<ego_tree::NodeId> {
-    let parent = document.tree.get(id)?.parent()?;
-    let is_anchor = parent.value().as_element().is_some_and(|e| e.name() == "a");
-    let only_child = parent.children().filter(|c| c.value().is_element()).count() == 1;
-    let no_text = parent
-        .children()
-        .all(|c| c.value().as_text().is_none_or(|t| t.trim().is_empty()));
-    (is_anchor && only_child && no_text).then(|| parent.id())
+/// The anchors left with nothing in them once `removed` is gone: every element
+/// child of the anchor is removed and it has no text of its own. One level.
+fn emptied_anchors(
+    document: &scraper::Html,
+    removed: &std::collections::HashSet<ego_tree::NodeId>,
+) -> Vec<ego_tree::NodeId> {
+    let parents: std::collections::HashSet<_> = removed
+        .iter()
+        .filter_map(|id| document.tree.get(*id)?.parent())
+        .map(|p| p.id())
+        .collect();
+    parents
+        .into_iter()
+        .filter_map(|id| document.tree.get(id))
+        .filter(|parent| {
+            parent.value().as_element().is_some_and(|e| e.name() == "a")
+                && parent.children().all(|c| match c.value() {
+                    scraper::Node::Element(_) => removed.contains(&c.id()),
+                    scraper::Node::Text(t) => t.trim().is_empty(),
+                    _ => true,
+                })
+        })
+        .map(|parent| parent.id())
+        .collect()
+}
+
+/// An empty `<p>` element to hold the byline line; `None` if the parser cannot
+/// supply one, in which case the byline is left as printed.
+fn empty_paragraph() -> Option<scraper::node::Element> {
+    static P: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("p").expect("static paragraph selector"));
+    scraper::Html::parse_fragment("<p></p>")
+        .select(&P)
+        .next()
+        .map(|p| p.value().clone())
 }
 
 /// Remove the page chrome that Medium's own markers identify (MIK-11319).
@@ -1328,9 +1391,9 @@ fn emptied_anchor(document: &scraper::Html, id: ego_tree::NodeId) -> Option<ego_
 /// - anchors that come before the story title in document order and whose
 ///   `source` query is Medium's header-tag attribution,
 /// - the elements carrying one of the [`MEDIUM_CONTROLS`] `data-testid` values,
-///   plus a parent anchor they leave empty (one level, no text of its own), and
-/// - the author and date elements, replaced by one `author · date` text node
-///   after the title when [`byline_edit`] finds every piece.
+/// - the author and date elements, replaced by one `<p>author · date</p>` after
+///   the title when [`byline_edit`] finds every piece, and
+/// - any anchor those removals leave empty (one level, no text of its own).
 ///
 /// An element that is a heading, paragraph, table, article or main, or that
 /// holds a heading, table, article or main, is never removed, even when it
@@ -1341,16 +1404,9 @@ fn emptied_anchor(document: &scraper::Html, id: ego_tree::NodeId) -> Option<ego_
 fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     static ANCHORS: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("a[href]").expect("static anchor selector"));
-    static TITLE: LazyLock<Selector> = LazyLock::new(|| {
-        Selector::parse("[data-testid=\"storyTitle\"]").expect("static title selector")
-    });
     static CONTROLS: LazyLock<Selector> = LazyLock::new(|| {
         let list = MEDIUM_CONTROLS.map(|id| format!("[data-testid=\"{id}\"]"));
         Selector::parse(&list.join(", ")).expect("static controls selector")
-    });
-    static CONTENT: LazyLock<Selector> = LazyLock::new(|| {
-        Selector::parse("h1, h2, h3, h4, h5, h6, p, table, article, main")
-            .expect("static content selector")
     });
     static BLOCKS: LazyLock<Selector> = LazyLock::new(|| {
         Selector::parse("h1, h2, h3, h4, h5, h6, table, article, main")
@@ -1375,7 +1431,7 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     };
     // Tag links sit above the title; one after it is a link in the article.
     let before_title: std::collections::HashSet<ego_tree::NodeId> = document
-        .select(&TITLE)
+        .select(&STORY_TITLE)
         .next()
         .map(|title| {
             document
@@ -1390,34 +1446,34 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     let tags = document.select(&ANCHORS).filter(|a| {
         before_title.contains(&a.id()) && a.value().attr("href").is_some_and(is_medium_tag_link)
     });
-    let mut remove: Vec<ego_tree::NodeId> = tags
+    let mut removed: std::collections::HashSet<ego_tree::NodeId> = tags
         .chain(document.select(&CONTROLS))
         .filter(|el| !holds_content(el))
         .map(|el| el.id())
         .collect();
-    let emptied: Vec<_> = remove
-        .iter()
-        .filter_map(|id| emptied_anchor(&document, *id))
-        .collect();
-    remove.extend(emptied);
-    let byline = byline_edit(&document);
-    if let Some((_, ids, _)) = &byline {
-        remove.extend(ids);
+    // The paragraph must exist before the author and date are taken out.
+    let byline = byline_edit(&document)
+        .and_then(|(title, ids, line)| empty_paragraph().map(|p| (title, ids, line, p)));
+    if let Some((_, ids, _, _)) = &byline {
+        removed.extend(ids);
     }
-    if remove.is_empty() {
+    let emptied = emptied_anchors(&document, &removed);
+    removed.extend(emptied);
+    if removed.is_empty() {
         return std::borrow::Cow::Borrowed(html);
     }
-    for id in remove {
+    for id in removed {
         if let Some(mut node) = document.tree.get_mut(id) {
             node.detach();
         }
     }
-    if let Some((title, _, line)) = byline
+    if let Some((title, _, line, paragraph)) = byline
         && let Some(mut node) = document.tree.get_mut(title)
     {
-        node.insert_after(scraper::Node::Text(scraper::node::Text {
-            text: scraper::StrTendril::from(line.as_str()),
-        }));
+        node.insert_after(scraper::Node::Element(paragraph))
+            .append(scraper::Node::Text(scraper::node::Text {
+                text: scraper::StrTendril::from(line.as_str()),
+            }));
     }
     std::borrow::Cow::Owned(document.html())
 }
@@ -1757,7 +1813,7 @@ fn source_heading_segments(html: &str) -> SourceSections {
     const BOUNDARIES: &[&str] = &["article", "main", "section", "body"];
     const SKIPPED: &[&str] = &["aside", "nav", "footer", "form"];
 
-    let is_heading = |name: &str| matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+    let is_heading = is_heading_tag;
     let is_leaf_candidate = |el: &ElementRef<'_>| {
         let name = el.value().name();
         LEAVES.contains(&name)
@@ -2142,6 +2198,18 @@ mod tests {
         );
         let earlier_heading = medium_page().replace("<article>", "<article><h1>Site name</h1>");
         let no_date = medium_page().replace("Nov 11, 2017", "");
+        // The author element holds more than a name, or does not match JSON-LD.
+        let author_holds_content = medium_page().replace(
+            "<a data-testid=\"authorName\" href=\"/@ann\">Ann</a>",
+            "<div data-testid=\"authorName\">Ann<p>An article paragraph.</p></div>",
+        );
+        let other_author = medium_page().replace(">Ann</a>", ">Bob</a>");
+        let boilerplate_author = medium_page_ld(&LD.replace("\"name\":\"Ann\"", "\"name\":\"Cookie Co\""))
+            .replace(">Ann</a>", ">Cookie Co</a>");
+        let date_inside_author = medium_page().replace(
+            "<a data-testid=\"authorName\" href=\"/@ann\">Ann</a>",
+            "<a data-testid=\"authorName\" href=\"/@ann\">Ann<span data-testid=\"storyPublishDate\">Nov 11, 2017</span></a>",
+        );
         for (case, page) in [
             ("no LD+JSON", no_ld),
             ("headline differs", wrong_headline),
@@ -2149,12 +2217,44 @@ mod tests {
             ("two titles", two_titles),
             ("an earlier heading", earlier_heading),
             ("empty date", no_date),
+            ("author element holds content", author_holds_content),
+            ("author differs from JSON-LD", other_author),
+            ("the line would be filtered", boilerplate_author),
+            ("date inside the author", date_inside_author),
         ] {
             let out = strip_page_chrome(&page);
-            assert!(out.contains("data-testid=\"authorName\""), "{case}: {out}");
-            assert!(out.contains("storyPublishDate"), "{case}: {out}");
+            assert!(out.contains("authorName"), "{case}: {out}");
+            assert!(out.contains("storyPublishDate") || case == "empty date", "{case}: {out}");
             assert!(!out.contains(" · "), "{case}: {out}");
         }
+    }
+
+    // The matching JSON-LD entry may come second; whitespace differences in
+    // the rendered text and in JSON-LD do not matter.
+    #[test]
+    fn the_byline_uses_the_json_ld_entry_that_matches_the_rendered_header() {
+        let other = r#"{"@type":"SocialMediaPosting","headline":"Another post","author":{"name":"Zed"}}"#;
+        let spaced = LD.replace("\"Software 2.0\"", "\" Software  2.0 \"");
+        let page = medium_page()
+            .replace(
+                &format!("<script type=\"application/ld+json\">{LD}</script>"),
+                &format!(
+                    "<script type=\"application/ld+json\">{other}</script>\
+                     <script type=\"application/ld+json\">{spaced}</script>"
+                ),
+            )
+            .replace(">Ann</a>", ">\n   Ann </a>");
+        let out = strip_page_chrome(&page);
+        assert!(out.contains("<p>Ann · Nov 11, 2017</p>"), "{out}");
+        assert!(!out.contains("authorName"), "{out}");
+    }
+
+    #[test]
+    fn the_byline_line_is_escaped_and_is_a_paragraph_of_its_own() {
+        let ld = LD.replace("\"name\":\"Ann\"", "\"name\":\"A <b> & B\"");
+        let page = medium_page_ld(&ld).replace(">Ann</a>", ">A &lt;b&gt; &amp; B</a>");
+        let out = strip_page_chrome(&page);
+        assert!(out.contains("<p>A &lt;b&gt; &amp; B · Nov 11, 2017</p>"), "{out}");
     }
 
     #[test]
@@ -2169,6 +2269,11 @@ mod tests {
             !out.contains("href=\"/@a\"") && out.contains("<div></div>"),
             "{out}"
         );
+        // An anchor whose every element child is removed is empty too.
+        let two = medium(
+            r#"<a href="/@a"><img data-testid="authorPhoto" src="x"><span data-testid="storyReadTime">1 min</span></a><p>b</p>"#,
+        );
+        assert!(!strip_page_chrome(&two).contains("href=\"/@a\""));
         for kept in [
             r#"<a href="/@a"><img data-testid="authorPhoto" src="x"> Ann</a>"#,
             r#"<a href="/@a"><img data-testid="authorPhoto" src="x"><span>x</span></a>"#,
@@ -2334,6 +2439,10 @@ mod tests {
             for chrome in ["min read", "signin", "Listen", "Machine Learning"] {
                 assert!(!out.contains(chrome), "{path}: {chrome} survived: {out}");
             }
+            // The byline is a line of its own, between the title and the body.
+            let lines: Vec<&str> = out.lines().map(str::trim).collect();
+            let at = lines.iter().position(|l| *l == "Ann · Nov 11, 2017");
+            assert!(at.is_some(), "{path}: no byline line: {out}");
             assert_eq!(body_words(&out), 300, "{path}: {out}");
         }
     }
