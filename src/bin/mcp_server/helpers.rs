@@ -54,21 +54,6 @@ pub(crate) fn validate_tool_url(url: &str) -> Result<Url, CallToolError> {
     Ok(parsed)
 }
 
-pub(crate) async fn read_response_capped(
-    response: reqwest::Response,
-) -> Result<bytes::Bytes, CallToolError> {
-    Ok(read_response_flagged(response).await?.0)
-}
-
-/// Like `read_response_capped`, and also says whether the cap cut the body.
-async fn read_response_flagged(
-    response: reqwest::Response,
-) -> Result<(bytes::Bytes, bool), CallToolError> {
-    nab::http_client::read_body_capped(response, nab::DEFAULT_MAX_BODY_SIZE)
-        .await
-        .map_err(|e| CallToolError::from_message(e.to_string()))
-}
-
 /// One fetched response, as the fetch tools consume it.
 pub(crate) struct FetchedPage {
     pub status: reqwest::StatusCode,
@@ -159,58 +144,28 @@ pub(crate) async fn fetch_with_cookies(
     })
 }
 
-/// Fetch a URL using a session-owned `reqwest::Client` whose cookie jar
-/// already contains the session's cookies.
+/// Fetch a URL on a named session's client (see
+/// [`AcceleratedClient::from_session`]), whose cookie store holds the
+/// session's cookies.
 ///
-/// The URL is SSRF-validated before dispatch. Session clients use a redirect
-/// policy that validates every redirect target, and response bodies are capped.
+/// The URL gets the same deny-all check as every tool first. The request then
+/// goes through `request_safe`: every hop, the first included, is approved
+/// under the env SSRF policy and connects to the approved address, and the
+/// body is capped.
 pub(crate) async fn fetch_with_session_response(
-    session_client: &reqwest::Client,
+    session_client: &AcceleratedClient,
     url: &str,
     start: Instant,
 ) -> Result<FetchedPage, CallToolError> {
     validate_tool_url(url)?;
-    let response = session_client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| CallToolError::from_message(e.to_string()))?;
-    let elapsed = start.elapsed();
-    let status = response.status();
-    let version = response.version();
-    let final_url = response.url().clone();
-    let ct = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("text/html")
-        .to_string();
-    let hdrs: Vec<(String, String)> = response
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
-        .collect();
-    let (bytes, truncated) = read_response_flagged(response).await?;
-    // The same partial-206 and cap checks as the `request_safe` paths.
-    let resp = nab::http_client::SafeFetchResponse {
-        status,
-        version,
-        url: final_url,
-        content_type: ct,
-        headers: hdrs,
-        body: bytes,
-        truncated,
-        redirect_count: 0, // not tracked here; cap_note does not read it
-    };
-    let download_note = resp.cap_note();
-    Ok(FetchedPage {
-        status,
-        content_type: resp.content_type,
-        headers: resp.headers,
-        body: resp.body,
-        elapsed,
-        download_note,
-    })
+    fetch_safe_response(
+        session_client,
+        url,
+        &SafeFetchConfig::default(),
+        &nab::SsrfPolicy::from_env(),
+        start,
+    )
+    .await
 }
 
 /// Convert body bytes to markdown asynchronously via `spawn_blocking`.

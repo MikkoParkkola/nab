@@ -3,15 +3,14 @@
 use std::fmt::Write as FmtWrite;
 
 use nab::session::SessionEntry;
+use nab::{AcceleratedClient, SafeFetchResponse, SafeRequestOptions};
 use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent, schema_utils::CallToolError};
 use serde::{Deserialize, Serialize};
 
-use crate::helpers::{
-    convert_body_async, read_response_capped, resolve_cookie_header, validate_tool_url,
-};
+use crate::helpers::{convert_body_async, resolve_cookie_header, validate_tool_url};
 use crate::structured::{TOOL_TRUNCATION_LIMIT, truncate_markdown};
-use crate::tools::client::{build_transient_client, persist_session, resolve_session};
+use crate::tools::client::{build_transient_session, persist_session, resolve_session};
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
 
@@ -54,9 +53,9 @@ impl SubmitTool {
     pub async fn run(&self) -> Result<CallToolResult, CallToolError> {
         let mut output = format!("📝 Submitting form on: {}\n", self.url);
 
-        // Resolve inner reqwest::Client: session-owned or global. The session
-        // entry is held until the session is saved below.
-        let (page_html, inner_client, _session) = self.fetch_page(&mut output).await?;
+        // The session's client (named, else transient). The session entry is
+        // held until the session is saved below.
+        let (page_html, client, _session) = self.fetch_page(&mut output).await?;
 
         let mut forms = nab::Form::parse_all(&page_html)
             .map_err(|e| CallToolError::from_message(e.to_string()))?;
@@ -94,16 +93,24 @@ impl SubmitTool {
         validate_tool_url(&action_url)?;
         let form_data = form.encode_urlencoded();
 
-        let response = inner_client
-            .post(&action_url)
-            .header("Content-Type", form.content_type())
-            .body(form_data)
-            .send()
-            .await
+        let content_type = reqwest::header::HeaderValue::from_str(form.content_type())
             .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::CONTENT_TYPE, content_type);
+        let response = send_checked(
+            &client,
+            &action_url,
+            SafeRequestOptions {
+                method: reqwest::Method::POST,
+                headers,
+                body: Some(form_data.into()),
+                ..SafeRequestOptions::default()
+            },
+        )
+        .await?;
 
-        let status = response.status();
-        let body_bytes = read_response_capped(response).await?;
+        let status = response.status;
+        let body_bytes = response.body;
         if let Some(ref session_name) = self.session {
             persist_session(session_name).await?;
         }
@@ -133,41 +140,48 @@ impl SubmitTool {
         Ok(result)
     }
 
-    /// Fetch the form page and return `(html, reqwest::Client, session)`.
+    /// Fetch the form page and return `(html, client, session)`.
     ///
-    /// Uses the session's cookie-jar client when a session name is set,
-    /// otherwise builds a transient per-call client so cookies and `Set-Cookie`
-    /// state persist across the initial page fetch and the eventual form submit.
-    /// The session's entry is returned to hold until the session is saved, so
-    /// it cannot be evicted first.
+    /// Uses the named session when one is set, otherwise a transient unsaved
+    /// one, so cookies and `Set-Cookie` state persist across the initial page
+    /// fetch and the eventual form submit. The session's entry is returned to
+    /// hold until the session is saved, so it cannot be evicted first.
     async fn fetch_page(
         &self,
         output: &mut String,
-    ) -> Result<(String, reqwest::Client, Option<SessionEntry>), CallToolError> {
+    ) -> Result<(String, AcceleratedClient, SessionEntry), CallToolError> {
         validate_tool_url(&self.url)?;
         let cookie_header = resolve_cookie_header(&self.url, self.cookies.as_deref());
-        if let Some(ref session_name) = self.session {
+        let session = if let Some(ref session_name) = self.session {
             let session = resolve_session(session_name, Some(&cookie_header), &self.url).await?;
-            let session_client = session.client().clone();
             let _ = writeln!(output, "   Session: {session_name}");
-            let resp = session_client
-                .get(&self.url)
-                .send()
-                .await
-                .map_err(|e| CallToolError::from_message(e.to_string()))?;
-            let html_bytes = read_response_capped(resp).await?;
-            let html = String::from_utf8_lossy(&html_bytes).into_owned();
-            Ok((html, session_client, Some(session)))
+            session
         } else {
-            let client = build_transient_client(Some(&cookie_header), &self.url).await?;
-            let resp = client
-                .get(&self.url)
-                .send()
-                .await
-                .map_err(|e| CallToolError::from_message(e.to_string()))?;
-            let html_bytes = read_response_capped(resp).await?;
-            let html = String::from_utf8_lossy(&html_bytes).into_owned();
-            Ok((html, client, None))
-        }
+            build_transient_session(Some(&cookie_header), &self.url)?
+        };
+        let client = AcceleratedClient::from_session(&session)
+            .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let page = send_checked(&client, &self.url, SafeRequestOptions::default()).await?;
+        Ok((page.text_lossy(), client, session))
     }
+}
+
+/// Send on a session's client through `request_safe`: every hop, the first
+/// included, is approved under the env SSRF policy (the policy session
+/// requests have always used) and connects to the approved address
+/// (MIK-11286). The caller has already given the URL the tools' deny-all
+/// check.
+async fn send_checked(
+    client: &AcceleratedClient,
+    url: &str,
+    options: SafeRequestOptions,
+) -> Result<SafeFetchResponse, CallToolError> {
+    let options = SafeRequestOptions {
+        ssrf_policy: nab::SsrfPolicy::from_env(),
+        ..options
+    };
+    client
+        .request_safe(url, options)
+        .await
+        .map_err(|e| CallToolError::from_message(e.to_string()))
 }

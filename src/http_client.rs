@@ -796,20 +796,23 @@ impl AcceleratedClient {
         &self.client
     }
 
+    /// The redirect-free client for one hop of [`Self::request_safe`], pinned
+    /// to the address the SSRF check approved. A named session's client has
+    /// no transport spec of its own: its hop client is the session's twin
+    /// (its profile, cookie store and TLS), pinned the same way (MIK-11286).
     fn pinned_no_redirect_client(&self, url: &Url, pinned_addr: SocketAddr) -> Result<Client> {
-        let Some(config) = &self.safe_client_config else {
-            return Ok(self.no_redirect_client.clone());
-        };
-
         let host = url
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
-
-        config.build(
-            reqwest::redirect::Policy::none(),
-            None,
-            Some((host, pinned_addr)),
-        )
+        match (&self.safe_client_config, &self.secret_twin) {
+            (Some(config), _) => config.build(
+                reqwest::redirect::Policy::none(),
+                None,
+                Some((host, pinned_addr)),
+            ),
+            (None, SecretTwin::Built(post)) => post.client(Some((host, pinned_addr))),
+            (None, SecretTwin::Opaque) => Ok(self.no_redirect_client.clone()),
+        }
     }
 }
 
