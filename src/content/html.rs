@@ -2452,6 +2452,12 @@ mod tests {
             "<h2 data-testid=\"storyTitle\">Software 2.0</h2>",
         );
         assert!(!strip_page_chrome(&title_is_h2).contains(BYLINE_MOVED));
+        // The title is an h2 while the page's one h1 is something else: the
+        // h1 count alone would pass, so the title's own tag must be checked.
+        let h2_title_other_h1 =
+            title_is_h2.replace("<h2>About the sidebar</h2>", "<h1>About the sidebar</h1>");
+        let out = strip_page_chrome(&h2_title_other_h1);
+        assert!(!out.contains(BYLINE_MOVED), "{out}");
     }
 
     #[test]
