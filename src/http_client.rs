@@ -141,6 +141,132 @@ pub enum Redirects {
 #[cfg(test)]
 pub(crate) type GuardLookup = Arc<dyn Fn(&str) -> Vec<SocketAddr> + Send + Sync>;
 
+/// Resolves a name and refuses it unless every answer passes the SSRF policy,
+/// so a connection can only go to an address the policy approved: the checked
+/// answer is the one connected to (MIK-11358).
+struct SsrfResolver {
+    policy: SsrfPolicy,
+    /// Test seam: the lookup to use instead of the system resolver.
+    #[cfg(test)]
+    lookup: Option<GuardLookup>,
+    /// Test seam: answers (a fixture's own socket) exempt from the policy.
+    #[cfg(test)]
+    admit: Vec<SocketAddr>,
+}
+
+impl reqwest::dns::Resolve for SsrfResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let policy = self.policy.clone();
+        let host = name.as_str().to_owned();
+        #[cfg(test)]
+        let lookup = self.lookup.clone();
+        #[cfg(test)]
+        let admit = self.admit.clone();
+        Box::pin(async move {
+            #[cfg(test)]
+            let found = lookup.map(|lookup| lookup(&host));
+            #[cfg(not(test))]
+            let found: Option<Vec<SocketAddr>> = None;
+            let answers: Vec<SocketAddr> = match found {
+                Some(answers) => answers,
+                None => tokio::net::lookup_host((host.as_str(), 0)).await?.collect(),
+            };
+            #[cfg(test)]
+            let unchecked: Vec<SocketAddr> = answers
+                .iter()
+                .filter(|answer| !admit.contains(answer))
+                .copied()
+                .collect();
+            #[cfg(not(test))]
+            let unchecked = answers.clone();
+            if answers.is_empty() || !unchecked.is_empty() {
+                ssrf::check_every_answer(&host, &unchecked, &policy)?;
+            }
+            Ok::<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>(Box::new(
+                answers.into_iter(),
+            ))
+        })
+    }
+}
+
+/// The SSRF guard a client is built with: the resolver that vets every
+/// connection and the check on every redirect hop.
+#[derive(Clone)]
+struct SsrfGuard {
+    policy: SsrfPolicy,
+    resolver: Arc<SsrfResolver>,
+    /// Check a hop's hostname here, by resolving it, rather than leave it to
+    /// the resolver: a proxy resolves names itself, so the resolver never
+    /// sees them. Fails closed when the name does not resolve.
+    resolve_hop_names: bool,
+}
+
+impl SsrfGuard {
+    fn new(policy: SsrfPolicy) -> Self {
+        let resolver = Arc::new(SsrfResolver {
+            policy: policy.clone(),
+            #[cfg(test)]
+            lookup: None,
+            #[cfg(test)]
+            admit: Vec::new(),
+        });
+        Self {
+            policy,
+            resolver,
+            resolve_hop_names: false,
+        }
+    }
+
+    /// The redirect policy of a client that follows up to `max` hops: the
+    /// limit `Policy::limited` would apply, with each hop checked first.
+    fn redirect(&self, max: usize) -> reqwest::redirect::Policy {
+        let policy = self.policy.clone();
+        let resolve_names = self.resolve_hop_names;
+        reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= max {
+                return attempt.error("too many redirects");
+            }
+            match check_redirect_hop(attempt.url(), &policy, resolve_names) {
+                Ok(()) => attempt.follow(),
+                Err(error) => attempt.error(error),
+            }
+        })
+    }
+
+    fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        builder.dns_resolver(Arc::clone(&self.resolver))
+    }
+}
+
+/// Checks one redirect hop: an http(s) scheme, and an address the policy
+/// allows. An IP-literal host skips DNS, so it is checked here; a name is
+/// checked by the resolver unless `resolve_names` asks for it here.
+pub(crate) fn check_redirect_hop(
+    url: &Url,
+    policy: &SsrfPolicy,
+    resolve_names: bool,
+) -> std::result::Result<(), crate::error::NabError> {
+    match url.scheme() {
+        "http" | "https" => {}
+        scheme => {
+            return Err(crate::error::NabError::SsrfBlocked(format!(
+                "disallowed redirect scheme '{scheme}'"
+            )));
+        }
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ssrf::validate_ip_with_policy(ip.into(), policy),
+        Some(url::Host::Ipv6(ip)) => ssrf::validate_ip_with_policy(ip.into(), policy),
+        Some(url::Host::Domain(_)) if resolve_names => {
+            ssrf::validate_url_with_policy(url, policy).map(|_| ())
+        }
+        Some(url::Host::Domain(_)) => Ok(()),
+        None => Err(crate::error::NabError::InvalidUrl(format!(
+            "URL has no host: {url}"
+        ))),
+    }
+}
+
 /// Returns a reqwest `ClientBuilder` with common acceleration settings applied.
 ///
 /// Does NOT set redirect policy - callers must set that themselves.
@@ -160,6 +286,8 @@ struct TransportSpec {
     headers: HeaderMap,
     transport: TransportMode,
     proxy: Option<String>,
+    /// The SSRF guard every client built from this spec carries, if any.
+    guard: Option<SsrfGuard>,
 }
 
 impl TransportSpec {
@@ -168,6 +296,20 @@ impl TransportSpec {
             headers,
             transport,
             proxy: None,
+            guard: None,
+        }
+    }
+
+    fn guarded(mut self, guard: SsrfGuard) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
+    /// The redirect policy of a client that follows up to `max` hops.
+    fn follow(&self, max: usize) -> reqwest::redirect::Policy {
+        match &self.guard {
+            Some(guard) => guard.redirect(max),
+            None => reqwest::redirect::Policy::limited(max),
         }
     }
 
@@ -188,6 +330,9 @@ impl TransportSpec {
         }
         if let Some(jar) = jar {
             builder = builder.cookie_provider(jar);
+        }
+        if let Some(guard) = &self.guard {
+            builder = guard.apply(builder);
         }
         if let Some((host, addr)) = resolve {
             builder = builder.resolve(host, addr);
@@ -388,18 +533,21 @@ impl AcceleratedClient {
     }
 
     /// A client that refuses, under `policy`, every connection and redirect
-    /// hop to a disallowed address (MIK-11358). RED stub: no guard yet.
+    /// hop to a disallowed address (MIK-11358). Use it for any URL that
+    /// untrusted input can influence; [`Self::new`] does no such check.
+    ///
+    /// Every connection resolves its name through the policy, so the address
+    /// checked is the one connected to; an IP-literal host and each redirect
+    /// hop's scheme are checked too. The caller still checks the first URL it
+    /// is given, for a clear early error. A proxy resolves names itself, so
+    /// this client has no say over what it connects to.
     pub fn new_guarded(policy: SsrfPolicy, redirects: Redirects) -> Result<Self> {
-        let _ = policy;
-        match redirects {
-            Redirects::Follow => Self::new(),
-            Redirects::NoFollow => Self::new_no_redirect(),
-        }
+        Self::with_guard(SsrfGuard::new(policy), redirects)
     }
 
     /// Test support: [`Self::new_guarded`] with the DNS lookup replaced by
     /// `lookup`, and the answers in `admit` exempt from the policy (a
-    /// fixture's own socket). RED stub: no guard yet.
+    /// fixture's own socket).
     #[cfg(test)]
     pub(crate) fn new_guarded_for_test(
         policy: SsrfPolicy,
@@ -407,8 +555,38 @@ impl AcceleratedClient {
         lookup: GuardLookup,
         admit: Vec<SocketAddr>,
     ) -> Result<Self> {
-        let _ = (&lookup, &admit);
-        Self::new_guarded(policy, redirects)
+        let mut guard = SsrfGuard::new(policy.clone());
+        guard.resolver = Arc::new(SsrfResolver {
+            policy,
+            lookup: Some(lookup),
+            admit,
+        });
+        Self::with_guard(guard, redirects)
+    }
+
+    fn with_guard(guard: SsrfGuard, redirects: Redirects) -> Result<Self> {
+        let profile = random_profile();
+        let spec =
+            TransportSpec::new(profile.to_headers(), TransportMode::Http2Adaptive).guarded(guard);
+        let jar = new_jar();
+        let main_policy = match redirects {
+            Redirects::Follow => spec.follow(10),
+            Redirects::NoFollow => reqwest::redirect::Policy::none(),
+        };
+        let client = spec.build(main_policy, Some(Arc::clone(&jar)), None)?;
+        let no_redirect_client = match redirects {
+            Redirects::Follow => spec.build(reqwest::redirect::Policy::none(), None, None)?,
+            Redirects::NoFollow => client.clone(),
+        };
+        let secret_twin = spec.secret_twin(&jar);
+        Ok(Self::from_parts(
+            client,
+            no_redirect_client,
+            profile,
+            Some(spec),
+            Some(jar),
+            secret_twin,
+        ))
     }
 
     /// A client whose main client and redirect-checking twin share one
@@ -417,11 +595,7 @@ impl AcceleratedClient {
         let spec = TransportSpec::new(profile.to_headers(), transport);
 
         let jar = new_jar();
-        let client = spec.build(
-            reqwest::redirect::Policy::limited(10),
-            Some(Arc::clone(&jar)),
-            None,
-        )?;
+        let client = spec.build(spec.follow(10), Some(Arc::clone(&jar)), None)?;
         let no_redirect_client = spec.build(reqwest::redirect::Policy::none(), None, None)?;
 
         let secret_twin = spec.secret_twin(&jar);
@@ -636,13 +810,20 @@ impl AcceleratedClient {
         if self.safe_client_config.is_none() {
             return Ok(std::borrow::Cow::Borrowed(&self.client));
         }
-        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        let guard = self
+            .safe_client_config
+            .as_ref()
+            .and_then(|spec| spec.guard.as_ref());
+        let mut builder = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .gzip(true)
             .brotli(true)
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .build()?;
+            .timeout(Duration::from_secs(30));
+        builder = match guard {
+            Some(guard) => guard.apply(builder).redirect(guard.redirect(5)),
+            None => builder.redirect(reqwest::redirect::Policy::limited(5)),
+        };
+        let client = builder.build()?;
         Ok(std::borrow::Cow::Owned(client))
     }
 
