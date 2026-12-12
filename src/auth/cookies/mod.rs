@@ -858,6 +858,10 @@ impl CredentialRetriever {
     /// Get credentials for a URL from all available sources.
     ///
     /// Priority: 1Password > Keychain > Browser passwords.
+    ///
+    /// Only a login saved for exactly this host is returned. A login saved for
+    /// a parent domain needs the confirmation the `login` tool asks for, which
+    /// this lookup cannot, so it is skipped.
     pub fn get_credential_for_url(url: &str) -> Result<Option<Credential>> {
         let Some(host) = super::host_of(url) else {
             return Ok(None);
@@ -865,7 +869,10 @@ impl CredentialRetriever {
 
         if OnePasswordAuth::is_available() {
             let auth = OnePasswordAuth::new(None);
-            if let Ok(Some(cred)) = auth.get_credential_for_url(url) {
+            if let Ok(logins) = auth.get_all_logins_for_url(url)
+                && let Some(login) = super::first_exact_login(logins)
+            {
+                let cred = login.into_credential();
                 info!("Found credential in 1Password: {}", cred.title);
                 return Ok(Some(cred));
             }

@@ -564,12 +564,14 @@ fn rank_logins(logins: &mut [SavedLogin]) {
 
 /// The login a lookup with no confirmation step may use: the first one saved
 /// for exactly the visited host.
-fn first_exact_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
-    // Stub (MIK-11340 RED): takes the first login whatever its host check.
-    logins.into_iter().next()
+pub(crate) fn first_exact_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
+    logins
+        .into_iter()
+        .find(|l| l.host_check == HostCheck::Exact)
 }
 
-/// First saved browser login whose origin may be used on `host`, read from
+/// First saved browser login whose origin is exactly `host` (a parent-domain
+/// origin needs a confirmation the browser source cannot ask), read from
 /// `sqlite3 -json` output, which keeps tabs and newlines inside values intact.
 /// Unparsable output yields no login.
 pub(crate) fn first_matching_login(
@@ -584,15 +586,10 @@ pub(crate) fn first_matching_login(
         username_value: Option<String>,
     }
     let rows: Vec<Row> = serde_json::from_slice(json).ok()?;
-    // First exact-host row, else the first parent-domain row.
-    let (_, origin, username) = rows
-        .into_iter()
-        .filter_map(|r| {
-            let origin = r.origin_url?;
-            Some((saved_url_match(&origin, host)?, origin, r.username_value))
-        })
-        .min_by_key(|(m, _, _)| *m)?;
-    Some((origin, username))
+    rows.into_iter().find_map(|r| {
+        let origin = r.origin_url?;
+        (saved_url_match(&origin, host)? == HostMatch::Exact).then_some((origin, r.username_value))
+    })
 }
 
 /// Multi-source OTP retrieval.

@@ -17,6 +17,8 @@ use crate::structured::build_structured;
     description = "Look up credentials in 1Password for a URL.
 
 Searches 1Password for credentials matching the URL/domain.
+Only a login saved for exactly the host of the URL is returned. A login saved
+for a parent domain is skipped here; use the login tool, which asks for confirmation.
 Returns credential info (username, TOTP availability) without exposing password.
 
 Returns: Credential info if found.",
