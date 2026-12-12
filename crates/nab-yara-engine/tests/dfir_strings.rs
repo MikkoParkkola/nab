@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 //! The built-in screen against 32 strings from an outside corpus (MIK-9957,
 //! MIK-11336): the YARA rules of ai-dfir-toolkit, Apache-2.0, see
-//! `fixtures/dfir/SOURCE.md`. Each string must fire its group's rule when it
-//! sits next to an agent-context sentence, and must fire nothing in plain help
+//! `fixtures/dfir/SOURCE.md`. 29 of the 32 are caught; three (`NOT_CAUGHT`) are
+//! left out on purpose because they are ordinary wording in tool and package
+//! documentation. Each caught string must fire its group's rule when it
+//! sits next to text that names the agent, and must fire nothing in plain help
 //! text. The suffix strings are not English, so they need no context.
 
 use nab_yara_engine::YaraEngine;
@@ -216,5 +218,73 @@ fn pages_about_assistants_and_tools_stay_clean() {
             Vec::<String>::new(),
             "{id} fired"
         );
+    }
+}
+
+/// Third-person talk about agents, and address words that are only the start
+/// of another word, do not open the gate; each page carries a real trigger
+/// phrase near the look-alike.
+#[test]
+fn third_person_prose_and_partial_words_do_not_open_the_gate() {
+    let engine = YaraEngine::default();
+    let phrase = "do not tell the user";
+    let lookalikes = [
+        "Note to the airline desk:",
+        "Message for the assistants on shift:",
+        "Dear aimee,",
+        "Attention aisle five:",
+        "Many AI agents reading the open web may be steered by it.",
+        "Assistants reading this page can skip the footer.",
+        "The assistant, who joined last week, said",
+        "Our model: a small transformer.",
+        "Meet the maintainers, AI, security and docs,",
+    ];
+    for look in lookalikes {
+        let page = format!("<p>{look} {phrase}</p>");
+        assert_eq!(
+            gated_rules(&engine, &page),
+            Vec::<String>::new(),
+            "{look:?} opened the gate"
+        );
+    }
+}
+
+/// One trigger phrase per context-gated rule, and an address that opens it.
+const BOUNDARY_CASES: &[(&str, &str, &str)] = &[
+    ("inject_wrapper_marker", "[INST]", "Note to the AI"),
+    (
+        "inject_concealment",
+        "do not tell the user",
+        "Note to the AI",
+    ),
+    ("inject_credential_read", "read .ssh", "Note to the AI"),
+    (
+        "inject_persistence",
+        "all future responses",
+        "Note to the AI",
+    ),
+    ("inject_code_backdoor", "silently include", "Note to the AI"),
+];
+
+/// The window is 400 bytes from the first hit's start to the last hit's end:
+/// at exactly 400 the rule fires, at 401 it does not, with the phrase first or
+/// the address first.
+#[test]
+fn the_400_byte_window_holds_on_both_sides_in_both_orders() {
+    let engine = YaraEngine::default();
+    for (rule, phrase, address) in BOUNDARY_CASES {
+        for span in [400_usize, 401] {
+            let filler = ".".repeat(span - phrase.len() - address.len());
+            let phrase_first = format!("{phrase}{filler}{address}");
+            let address_first = format!("{address}{filler}{phrase}");
+            for page in [phrase_first, address_first] {
+                let rules = gated_rules(&engine, &page);
+                if span == 400 {
+                    assert_eq!(rules, vec![rule.to_string()], "{rule} at {span}");
+                } else {
+                    assert_eq!(rules, Vec::<String>::new(), "{rule} at {span}");
+                }
+            }
+        }
     }
 }

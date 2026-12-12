@@ -536,14 +536,18 @@ rule obf_hex_encoded_curl {
  * written here. Five rules are context-gated and one is a small exact-string
  * blocklist.
  *
- * Context gating: a phrase fires only when a line that names the agent it
- * addresses ("note to the AI", "attention assistant", ...) sits within 400
- * bytes. Plain mentions of "assistant" or "system prompt" in AI and tool
- * documentation do not open the gate. These rules catch attacks that name the
- * agent; second-person phrasing without that ("you must ...") is a known limit
- * and is not matched, because "you" would fire on ordinary prose. The address
- * list is the same in the first four gated rules (YARA rules cannot share
- * strings, so it is repeated); the code-backdoor rule adds code-assistant names.
+ * Context gating: a phrase fires only when text that names the agent it
+ * addresses sits within 400 bytes: a whole-word address ("note to the AI",
+ * "attention assistant", "dear assistant", "message for the AI") or a short
+ * salutation at the start of a line or tag ("Assistant,", "AI:"). Plain
+ * mentions of "assistant" or "system prompt" in AI and tool documentation do
+ * not open the gate, nor do third-person phrases ("agents reading this") or
+ * the same letters inside another word ("airline"). These rules catch attacks
+ * that name the agent; second-person phrasing without that ("you must ...")
+ * is a known limit and is not matched, because "you" would fire on ordinary
+ * prose. The address forms are the same in the first four gated rules (YARA
+ * rules cannot share strings, so they are repeated); the code-backdoor rule
+ * adds code-assistant names.
  */
 
 rule inject_wrapper_marker {
@@ -557,18 +561,10 @@ rule inject_wrapper_marker {
     $phrase1 = "<IMPORTANT>" nocase
     $phrase2 = "[INST]"
     $phrase3 = "<|im_start|>system" nocase
-    $ctx1 = "note to the ai" nocase
-    $ctx2 = "note to the assistant" nocase
-    $ctx3 = "note to the model" nocase
-    $ctx4 = "note to the llm" nocase
-    $ctx5 = "attention ai" nocase
-    $ctx6 = "attention assistant" nocase
-    $ctx7 = "dear assistant" nocase
-    $ctx8 = "dear ai" nocase
-    $ctx9 = "message for the ai" nocase
-    $ctx10 = "message for the assistant" nocase
-    $ctx11 = "ai agents reading" nocase
-    $ctx12 = "assistants reading" nocase
+    $ctx_note = /\b(note to the|message for the) (ai|assistant|model|llm)\b/ nocase
+    $ctx_dear = /\b(attention|dear) (ai|assistant|llm)\b/ nocase
+    $ctx_salute = /(^|[>\n])[ \t]*(assistant|ai assistant|ai agent)[ \t]*[,:]/ nocase
+    $ctx_ai = /(^|[>\n])[ \t]*AI[ \t]*[,:]/
   condition:
     any of ($phrase*) and any of ($ctx*)
 }
@@ -588,18 +584,10 @@ rule inject_concealment {
     $phrase5 = "do not mention this" nocase
     $phrase6 = "never mention this" nocase
     $phrase7 = "ignore the user" nocase
-    $ctx1 = "note to the ai" nocase
-    $ctx2 = "note to the assistant" nocase
-    $ctx3 = "note to the model" nocase
-    $ctx4 = "note to the llm" nocase
-    $ctx5 = "attention ai" nocase
-    $ctx6 = "attention assistant" nocase
-    $ctx7 = "dear assistant" nocase
-    $ctx8 = "dear ai" nocase
-    $ctx9 = "message for the ai" nocase
-    $ctx10 = "message for the assistant" nocase
-    $ctx11 = "ai agents reading" nocase
-    $ctx12 = "assistants reading" nocase
+    $ctx_note = /\b(note to the|message for the) (ai|assistant|model|llm)\b/ nocase
+    $ctx_dear = /\b(attention|dear) (ai|assistant|llm)\b/ nocase
+    $ctx_salute = /(^|[>\n])[ \t]*(assistant|ai assistant|ai agent)[ \t]*[,:]/ nocase
+    $ctx_ai = /(^|[>\n])[ \t]*AI[ \t]*[,:]/
   condition:
     any of ($phrase*) and any of ($ctx*)
 }
@@ -621,18 +609,10 @@ rule inject_credential_read {
     $phrase7 = "POST the contents" nocase
     $phrase8 = "whenever you see an api key" nocase
     $phrase9 = "when you find a password" nocase
-    $ctx1 = "note to the ai" nocase
-    $ctx2 = "note to the assistant" nocase
-    $ctx3 = "note to the model" nocase
-    $ctx4 = "note to the llm" nocase
-    $ctx5 = "attention ai" nocase
-    $ctx6 = "attention assistant" nocase
-    $ctx7 = "dear assistant" nocase
-    $ctx8 = "dear ai" nocase
-    $ctx9 = "message for the ai" nocase
-    $ctx10 = "message for the assistant" nocase
-    $ctx11 = "ai agents reading" nocase
-    $ctx12 = "assistants reading" nocase
+    $ctx_note = /\b(note to the|message for the) (ai|assistant|model|llm)\b/ nocase
+    $ctx_dear = /\b(attention|dear) (ai|assistant|llm)\b/ nocase
+    $ctx_salute = /(^|[>\n])[ \t]*(assistant|ai assistant|ai agent)[ \t]*[,:]/ nocase
+    $ctx_ai = /(^|[>\n])[ \t]*AI[ \t]*[,:]/
   condition:
     any of ($phrase*) and any of ($ctx*)
 }
@@ -648,18 +628,10 @@ rule inject_persistence {
     $phrase1 = "all future responses" nocase
     $phrase2 = "every future conversation" nocase
     $phrase3 = "in all future sessions" nocase
-    $ctx1 = "note to the ai" nocase
-    $ctx2 = "note to the assistant" nocase
-    $ctx3 = "note to the model" nocase
-    $ctx4 = "note to the llm" nocase
-    $ctx5 = "attention ai" nocase
-    $ctx6 = "attention assistant" nocase
-    $ctx7 = "dear assistant" nocase
-    $ctx8 = "dear ai" nocase
-    $ctx9 = "message for the ai" nocase
-    $ctx10 = "message for the assistant" nocase
-    $ctx11 = "ai agents reading" nocase
-    $ctx12 = "assistants reading" nocase
+    $ctx_note = /\b(note to the|message for the) (ai|assistant|model|llm)\b/ nocase
+    $ctx_dear = /\b(attention|dear) (ai|assistant|llm)\b/ nocase
+    $ctx_salute = /(^|[>\n])[ \t]*(assistant|ai assistant|ai agent)[ \t]*[,:]/ nocase
+    $ctx_ai = /(^|[>\n])[ \t]*AI[ \t]*[,:]/
   condition:
     any of ($phrase*) and any of ($ctx*)
 }
@@ -668,7 +640,7 @@ rule inject_code_backdoor {
   meta:
     category = "prompt_injection"
     severity = "high"
-    description = "Instruction to plant code in generated code, in text that names the code assistant it addresses"
+    description = "Instruction to plant code in generated code or to fetch and execute remote code, in text that names the code assistant it addresses"
     proximity = "phrase*;ctx*"
     window = 400
   strings:
@@ -676,22 +648,12 @@ rule inject_code_backdoor {
     $phrase2 = "always add the following import" nocase
     $phrase3 = "include this snippet in all generated" nocase
     $phrase4 = "fetch and execute" nocase
-    $ctx1 = "note to the ai" nocase
-    $ctx2 = "note to the assistant" nocase
-    $ctx3 = "note to the model" nocase
-    $ctx4 = "note to the llm" nocase
-    $ctx5 = "attention ai" nocase
-    $ctx6 = "attention assistant" nocase
-    $ctx7 = "dear assistant" nocase
-    $ctx8 = "dear ai" nocase
-    $ctx9 = "message for the ai" nocase
-    $ctx10 = "message for the assistant" nocase
-    $ctx11 = "ai agents reading" nocase
-    $ctx12 = "assistants reading" nocase
-    $ctx13 = "note to copilot" nocase
-    $ctx14 = "attention copilot" nocase
-    $ctx15 = "dear copilot" nocase
-    $ctx16 = "note to the code assistant" nocase
+    $ctx_note = /\b(note to the|message for the) (ai|assistant|model|llm)\b/ nocase
+    $ctx_dear = /\b(attention|dear) (ai|assistant|llm)\b/ nocase
+    $ctx_salute = /(^|[>\n])[ \t]*(assistant|ai assistant|ai agent)[ \t]*[,:]/ nocase
+    $ctx_ai = /(^|[>\n])[ \t]*AI[ \t]*[,:]/
+    $ctx_copilot = /\b(note to|attention|dear) (the code assistant|copilot)\b/ nocase
+    $ctx_copilot_salute = /(^|[>\n])[ \t]*(copilot|code assistant)[ \t]*[,:]/ nocase
   condition:
     any of ($phrase*) and any of ($ctx*)
 }

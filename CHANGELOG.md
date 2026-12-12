@@ -20,13 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The fetch screen has six more rules for text that talks to an agent: wrapper
   and chat-template markers, instructions to hide an action from the user,
   instructions to read credentials or send contents out, instructions that
-  last for every later session, instructions to plant code in generated code,
+  last for every later session, instructions to plant code in generated code
+  or to fetch and run remote code,
   and three known adversarial suffix strings. Five of them fire only when the
-  page names the agent it speaks to (a note addressed to the assistant, for
-  example) within 400 bytes, so documentation that merely mentions assistants
-  and tools is left alone. A page that gives such orders in the second person
-  without naming the agent is not matched. The tests `dfir_strings` and
-  `ordinary_pages` cover the strings and the repository's own pages.
+  page names the agent it speaks to (a note addressed to the assistant, or a
+  line that opens with "Assistant," or "AI:") within 400 bytes, so
+  documentation that merely mentions assistants and tools is left alone. A
+  page that gives such orders in the second person without naming the agent is
+  not matched. The tests `dfir_strings` and `ordinary_pages` cover the strings
+  and the repository's own pages.
 - **Breaking (MCP):** the `login` tool no longer returns the signed-in page or
   a `content` field. Its result is the status (`success` or `failed`), the
   final URL (without its query or fragment, and empty when the login ended on
