@@ -6,7 +6,7 @@ use reqwest::Client;
 use serde::Deserialize;
 
 use super::common::{last_path_segment_without_query, segment_after, strip_query};
-use crate::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo, StreamProvider};
+use crate::stream::provider::{Access, EpisodeInfo, SeriesInfo, StreamInfo, StreamProvider};
 
 const SVT_API_BASE: &str = "https://api.svt.se/video";
 const SVT_GRAPHQL_BASE: &str = "https://api.svt.se/contento/graphql";
@@ -60,7 +60,55 @@ impl SvtProvider {
         }
     }
 
-    async fn fetch_video_info(&self, video_id: &str) -> Result<SvtVideoResponse> {
+    /// Whether SVT lets this network watch the video at `/video/<id>/…`.
+    /// Metadata only: no manifest is read.
+    pub(crate) async fn access(&self, url: &str) -> Result<Access> {
+        let id = segment_after(url, "video").ok_or_else(|| anyhow!("not a SVT video URL"))?;
+        Self::access_from_json(&self.fetch_video_text(id).await?)
+    }
+
+    pub(crate) fn access_from_json(json: &str) -> Result<Access> {
+        let value: serde_json::Value =
+            serde_json::from_str(json).context("Failed to parse SVT video API response")?;
+        let blocked = value
+            .pointer("/rights/geoBlockedSweden")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| anyhow!("SVT video API response has no rights.geoBlockedSweden"))?;
+        Ok(if blocked {
+            Access::GeoBlocked {
+                country: "Sweden",
+                source: "SVT answered geoBlockedSweden",
+            }
+        } else {
+            let now = time::OffsetDateTime::now_utc();
+            let at = |key: &str| parse_time(value.pointer(&format!("/rights/{key}")));
+            // The same references `get_stream_info` would accept.
+            let playable_reference = value
+                .get("videoReferences")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|refs| {
+                    refs.iter().any(|r| {
+                        matches!(
+                            r.get("format").and_then(serde_json::Value::as_str),
+                            Some("hls" | "dash-avc")
+                        )
+                    })
+                });
+            if at("validTo").is_some_and(|to| to < now) {
+                Access::Expired {
+                    source: "SVT rights.validTo has passed",
+                }
+            } else if at("validFrom").is_some_and(|from| from > now) {
+                Access::NotPlayable("SVT rights.validFrom is in the future".to_string())
+            } else if !playable_reference {
+                Access::NotPlayable("SVT lists no hls or dash-avc video reference".to_string())
+            } else {
+                Access::Streamable
+            }
+        })
+    }
+
+    async fn fetch_video_text(&self, video_id: &str) -> Result<String> {
         let url = format!("{SVT_API_BASE}/{video_id}");
 
         let resp = self
@@ -79,8 +127,11 @@ impl SvtProvider {
             ));
         }
 
-        resp.json()
-            .await
+        resp.text().await.context("Failed to read SVT video API")
+    }
+
+    async fn fetch_video_info(&self, video_id: &str) -> Result<SvtVideoResponse> {
+        serde_json::from_str(&self.fetch_video_text(video_id).await?)
             .context("Failed to parse SVT video API response")
     }
 

@@ -78,6 +78,27 @@ pub struct EpisodeInfo {
     pub publish_date: Option<String>,
 }
 
+/// What a service's metadata answer says about watching a programme from
+/// here. Shown as one line in `fetch` output; never part of a public type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// Playable.
+    Streamable,
+    /// Limited to one country; `source` names the field or answer that says so.
+    GeoBlocked {
+        country: &'static str,
+        source: &'static str,
+    },
+    /// No longer offered; `source` names the answer.
+    Expired { source: &'static str },
+    /// The service answered, and says it is not playable now (not started,
+    /// no stream listed); the reason.
+    NotPlayable(String),
+    /// No usable answer: the metadata call failed (login wall, block,
+    /// network) or the answer lacks the field; the reason.
+    Unknown(String),
+}
+
 /// Trait for streaming service providers.
 ///
 /// Implementors extract stream metadata from service-specific APIs and
