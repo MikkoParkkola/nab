@@ -33,6 +33,28 @@ fn stream_missing_id_fails() {
 }
 
 #[test]
+fn stream_url_alone_is_enough() {
+    nab()
+        .args(["stream", "https://example.com/stream.m3u8", "--info"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Manifest: https://example.com/stream.m3u8",
+        ));
+}
+
+#[test]
+fn stream_unknown_source_lists_every_name_and_alias() {
+    nab()
+        .args(["stream", "nosuchsource", "x"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "yle, svt, nrk, dr, generic, hls, dash",
+        ));
+}
+
+#[test]
 fn stream_help_shows_all_options() {
     nab()
         .args(["stream", "--help"])

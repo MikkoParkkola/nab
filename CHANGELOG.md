@@ -93,6 +93,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   format, when the browser you selected gave it none. The refusal text after an
   HTTP 401/403 no longer reads as new advice to someone who already passed
   `--cookies`.
+- `nab stream svt`, `nab stream nrk` and `nab stream dr` now run instead of
+  failing with "Unknown source", and an svtplay.se, tv.nrk.no or dr.dk URL
+  picks its service. The URL alone is enough (`nab stream <url>`), and the
+  unknown-source message lists every name and alias. The Yle-only request headers (Areena Referer/Origin,
+  Finnish address, yle.fi cookies) are no longer sent to other services.
+  DR's old stream API is gone, so `nab stream dr` now uses the call DR's web
+  player makes; this is experimental and unverified outside Denmark (from
+  Finland DR answered 404 "Cannot find the free offer", which nab reports as
+  a likely geo restriction). Please report if it works or fails for you.
+  `nab fetch` of a DR page works again (DR moved its page API). `nab fetch` of an NRK
+  `/serie/<series>/sesong/<n>/episode/<id>` URL now shows the availability
+  line, and `nab stream nrk` plays that URL form. `nab stream svt` reads
+  SVT's current video answer, and `nab stream nrk` of a geo-blocked
+  programme says why instead of "No playable content found" (MIK-11331).
 - `nab browser` and the library's browser renders no longer stall when a page
   raises a JavaScript dialog. An alert or a `beforeunload` prompt is accepted;
   a confirm or prompt is dismissed with no text. `nab browser` prints each as
