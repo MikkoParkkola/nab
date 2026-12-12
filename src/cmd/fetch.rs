@@ -1983,140 +1983,84 @@ mod tests {
         }
     }
 
-    /// The llms.txt probe is an extra request, so it must never run when the
-    /// user asked for a specific one: one row per reason it is skipped, plus
-    /// the plain `GET` that it applies to.
+    /// A plain fetch with one change.
+    fn with(change: impl FnOnce(&mut FetchConfig)) -> FetchConfig {
+        let mut cfg = plain_fetch();
+        change(&mut cfg);
+        cfg
+    }
+
+    /// The llms.txt probe is an extra request, so it runs for the plain `GET`
+    /// and for nothing else.
     #[test]
-    fn llms_txt_applies_only_to_a_plain_get() {
+    fn llms_txt_applies_to_a_plain_get() {
         assert!(llms_txt_applies(&plain_fetch(), "", false));
-        let lower = FetchConfig {
-            method: "get".to_string(),
-            ..plain_fetch()
-        };
+        let lower = with(|c| c.method = "get".to_string());
         assert!(
             llms_txt_applies(&lower, "", false),
             "the method is case-blind"
         );
-        // A proxy set in the environment applies to the client too.
-        assert!(!llms_txt_applies(&plain_fetch(), "", true));
+    }
 
+    /// One row per way the request itself is not a plain `GET`: the user asked
+    /// for a specific request, so nab sends no extra one.
+    #[test]
+    fn llms_txt_is_skipped_when_the_request_is_not_plain() {
         let skipped = [
             ("cookies", plain_fetch(), "sid=1"),
-            (
-                "automatic referer",
-                FetchConfig {
-                    auto_referer: true,
-                    ..plain_fetch()
-                },
-                "",
-            ),
-            (
-                "--format json",
-                FetchConfig {
-                    format: OutputFormat::Json,
-                    ..plain_fetch()
-                },
-                "",
-            ),
-            (
-                "--format compact",
-                FetchConfig {
-                    format: OutputFormat::Compact,
-                    ..plain_fetch()
-                },
-                "",
-            ),
-            (
-                "--headers",
-                FetchConfig {
-                    show_headers: true,
-                    ..plain_fetch()
-                },
-                "",
-            ),
-            (
-                "cookie capture",
-                FetchConfig {
-                    capture_cookies: true,
-                    ..plain_fetch()
-                },
-                "",
-            ),
-            (
-                "--diff",
-                FetchConfig {
-                    show_diff: true,
-                    ..plain_fetch()
-                },
-                "",
-            ),
-            (
-                "--links",
-                FetchConfig {
-                    links: true,
-                    ..plain_fetch()
-                },
-                "",
-            ),
+            ("automatic referer", with(|c| c.auto_referer = true), ""),
             (
                 "custom header",
-                FetchConfig {
-                    custom_headers: vec!["X-Test: 1".to_string()],
-                    ..plain_fetch()
-                },
+                with(|c| c.custom_headers = vec!["X-Test: 1".to_string()]),
                 "",
             ),
             (
                 "request body",
-                FetchConfig {
-                    data: Some("a=b".to_string()),
-                    ..plain_fetch()
-                },
+                with(|c| c.data = Some("a=b".to_string())),
                 "",
             ),
             (
                 "another method",
-                FetchConfig {
-                    method: "POST".to_string(),
-                    ..plain_fetch()
-                },
+                with(|c| c.method = "POST".to_string()),
                 "",
             ),
-            (
-                "--no-redirect",
-                FetchConfig {
-                    no_redirect: true,
-                    ..plain_fetch()
-                },
-                "",
-            ),
+            ("--no-redirect", with(|c| c.no_redirect = true), ""),
             (
                 "--proxy",
-                FetchConfig {
-                    proxy: Some("http://127.0.0.1:3128".to_string()),
-                    ..plain_fetch()
-                },
+                with(|c| c.proxy = Some("http://127.0.0.1:3128".to_string())),
                 "",
             ),
-            (
-                "--tor",
-                FetchConfig {
-                    tor: true,
-                    ..plain_fetch()
-                },
-                "",
-            ),
+            ("--tor", with(|c| c.tor = true), ""),
             (
                 "warm-up URL",
-                FetchConfig {
-                    warmup_url: Some("https://s.example/warm".to_string()),
-                    ..plain_fetch()
-                },
+                with(|c| c.warmup_url = Some("https://s.example/warm".to_string())),
                 "",
             ),
         ];
         for (reason, cfg, cookies) in &skipped {
             assert!(!llms_txt_applies(cfg, cookies, false), "{reason}");
+        }
+        // A proxy set in the environment applies to the client too.
+        assert!(!llms_txt_applies(&plain_fetch(), "", true));
+    }
+
+    /// One row per output that needs the page's real response, which a llms.txt
+    /// copy would replace.
+    #[test]
+    fn llms_txt_is_skipped_when_the_output_needs_the_real_response() {
+        let skipped = [
+            ("--format json", with(|c| c.format = OutputFormat::Json)),
+            (
+                "--format compact",
+                with(|c| c.format = OutputFormat::Compact),
+            ),
+            ("--headers", with(|c| c.show_headers = true)),
+            ("cookie capture", with(|c| c.capture_cookies = true)),
+            ("--diff", with(|c| c.show_diff = true)),
+            ("--links", with(|c| c.links = true)),
+        ];
+        for (reason, cfg) in &skipped {
+            assert!(!llms_txt_applies(cfg, "", false), "{reason}");
         }
     }
 
@@ -2149,8 +2093,8 @@ mod tests {
             llms_substitute(copy, |_| Ok(())).expect("a clean copy is used");
         assert_eq!(status.as_u16(), 200);
         assert_eq!(version, "llms.txt");
-        assert!(set_cookies.is_empty());
-        assert!(headers.is_empty());
+        assert_eq!(set_cookies, Vec::<String>::new());
+        assert_eq!(headers, Vec::<(String, String)>::new());
         assert_eq!(content_type, "text/markdown; charset=utf-8");
         assert_eq!(cap_note, None);
         assert_eq!(std::str::from_utf8(&body).unwrap(), copy);
