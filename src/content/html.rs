@@ -2046,7 +2046,14 @@ mod tests {
         ));
         let out = strip_page_chrome(&page);
         assert!(!out.contains("Gone"), "{out}");
-        for kept in ["Tag page", "Byline", "Other", "Encoded", "Escaped", "cited tag link"] {
+        for kept in [
+            "Tag page",
+            "Byline",
+            "Other",
+            "Encoded",
+            "Escaped",
+            "cited tag link",
+        ] {
             assert!(out.contains(kept), "{kept} was dropped: {out}");
         }
     }
