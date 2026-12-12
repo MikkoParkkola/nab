@@ -163,7 +163,7 @@ pub async fn fetch_media_as_markdown(
         let mut m = download_audio(url, &wav_path)
             .await
             .context("audio download via yt-dlp/ffmpeg")?;
-        m.url = url.to_owned();
+        url.clone_into(&mut m.url);
         m
     };
 
