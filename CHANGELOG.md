@@ -50,6 +50,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Media fetch (`nab fetch` of YouTube, podcasts and other audio/video) no
+  longer sends your browser's cookies by default. They are added only after
+  yt-dlp reports a login, age or bot check. nab ignores your yt-dlp config
+  file (`--ignore-config`), so cookie or header options set there no longer
+  apply to media fetches; yt-dlp's own error text is kept, with URL
+  credentials and query strings removed. `uvx` is tried only when `yt-dlp`
+  is missing or reports itself outdated. Apple Podcasts episode URLs work: nab
+  looks the episode up in iTunes and downloads the audio itself (private
+  addresses refused, size capped, plain audio formats only) (MIK-11314).
 - The MCP `login` tool no longer asks for a typed password in a form-mode
   elicitation, which the MCP specification forbids for secrets and which
   showed the password to the client. The username is still asked in a form;

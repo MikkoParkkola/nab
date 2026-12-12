@@ -26,6 +26,7 @@ use tokio::process::Command;
 use tracing::{info, warn};
 
 use crate::analyze::{TranscribeOptions, TranscriptionResult, default_backend};
+use crate::http_client::{AcceleratedClient, SafeFetchConfig};
 
 // ─── URL detection ─────────────────────────────────────────────────────────────
 
@@ -124,19 +125,47 @@ pub struct MediaFetchResult {
 /// - `ffmpeg` is not installed or conversion to 16 kHz mono `WAV` fails.
 /// - No ASR backend is available (run `nab models fetch fluidaudio` first).
 /// - The ASR backend's `transcribe` call fails.
+///
+/// # Apple Podcasts
+///
+/// `podcasts.apple.com` episode URLs (`...?i=<episode id>`) have no yt-dlp
+/// extractor. nab asks the iTunes lookup API for the episode (first by its own
+/// id, then in the show's newest 200), takes the `episodeUrl` audio enclosure,
+/// and downloads it itself through the SSRF-checked fetch (private addresses
+/// refused, redirects validated, 256 MiB cap). Only self-contained audio (MP3,
+/// AAC, MP4/M4A, Ogg, WAV, FLAC, detected from the file's first bytes) is
+/// converted; playlists and anything else are refused. It also fails for a show
+/// page without `?i=`, an episode the lookup does not list, or a lookup answer
+/// over 2 MiB.
 pub async fn fetch_media_as_markdown(
     url: &str,
     language: Option<&str>,
     diarize: bool,
 ) -> Result<MediaFetchResult> {
-    let metadata = extract_metadata(url).await;
+    // yt-dlp has no Apple Podcasts extractor; the iTunes lookup gives the audio URL.
+    let apple = resolve_apple_episode(url).await?;
 
     let temp_dir = tempfile::tempdir().context("create temp dir")?;
     let wav_path = temp_dir.path().join("audio.wav");
 
-    download_audio(url, &wav_path)
-        .await
-        .context("audio download via yt-dlp/ffmpeg")?;
+    let metadata = if let Some(ep) = apple {
+        // yt-dlp never sees the enclosure URL: nab downloads it itself.
+        let raw = temp_dir.path().join("audio_raw.bin");
+        let format = download_apple_audio(&ep.audio_url, &raw).await?;
+        convert_to_wav(&raw, &wav_path, Some(format)).await?;
+        MediaMetadata {
+            title: Some(ep.title),
+            uploader: ep.uploader,
+            duration_string: None,
+            url: url.to_owned(),
+        }
+    } else {
+        let mut m = download_audio(url, &wav_path)
+            .await
+            .context("audio download via yt-dlp/ffmpeg")?;
+        url.clone_into(&mut m.url);
+        m
+    };
 
     let backend = default_backend();
     if !backend.is_available() {
@@ -170,149 +199,73 @@ pub async fn fetch_media_as_markdown(
 
 // ─── Internals ─────────────────────────────────────────────────────────────────
 
-/// Attempt to extract title, uploader, and duration from `url` via yt-dlp.
-///
-/// All fields are `None` on failure — metadata extraction is best-effort.
-async fn extract_metadata(url: &str) -> MediaMetadata {
-    let output = Command::new("yt-dlp")
-        .args([
-            "--no-playlist",
-            "--skip-download",
-            "--print",
-            "%(title)s\n%(uploader)s\n%(duration_string)s",
-            url,
-        ])
-        .output()
-        .await;
+/// Largest ID3 tag the sniffer skips (bytes).
+const MAX_ID3_BYTES: usize = 16 * 1024 * 1024;
 
-    let stdout = match output {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        Ok(o) => {
-            warn!(
-                "yt-dlp metadata failed: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
-            return MediaMetadata {
-                title: None,
-                uploader: None,
-                duration_string: None,
-                url: url.to_owned(),
-            };
+/// ffmpeg demuxer name for a self-contained audio file, read from its first
+/// bytes. Playlists (HLS, concat) and anything unknown are refused, because
+/// their demuxers can open other files or URLs.
+fn sniff_audio_format(head: &[u8]) -> Result<&'static str> {
+    // An ID3 tag can precede MP3 or ADTS AAC frames: skip it (bounded), sniff the frame.
+    if let [b'I', b'D', b'3', _, _, flags, s0, s1, s2, s3, ..] = head {
+        let size = [s0, s1, s2, s3]
+            .iter()
+            .fold(0_usize, |acc, b| (acc << 7) | usize::from(**b & 0x7F));
+        let footer = if flags & 0x10 != 0 { 10 } else { 0 };
+        let tag_len = 10 + size + footer;
+        if tag_len <= MAX_ID3_BYTES
+            && let Some([0xFF, b1, ..]) = head.get(tag_len..)
+            && b1 & 0xF6 == 0xF0
+        {
+            return Ok("aac");
         }
-        Err(e) => {
-            warn!("yt-dlp not found or spawn failed: {e}");
-            return MediaMetadata {
-                title: None,
-                uploader: None,
-                duration_string: None,
-                url: url.to_owned(),
-            };
-        }
+        return Ok("mp3");
+    }
+    let format = match head {
+        [0xFF, b1, ..] if b1 & 0xF6 == 0xF0 => "aac",
+        [0xFF, b1, ..] if b1 & 0xE0 == 0xE0 => "mp3",
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "mov",
+        [b'O', b'g', b'g', b'S', ..] => "ogg",
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'A',
+            b'V',
+            b'E',
+            ..,
+        ] => "wav",
+        [b'f', b'L', b'a', b'C', ..] => "flac",
+        _ => anyhow::bail!(
+            "the Apple episode enclosure is not a plain audio file \
+             (MP3, AAC, MP4/M4A, Ogg, WAV or FLAC); refusing to convert it"
+        ),
     };
+    Ok(format)
+}
 
-    let mut lines = stdout.lines();
-    let title = lines
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "NA")
-        .map(String::from);
-    let uploader = lines
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "NA")
-        .map(String::from);
-    let duration_string = lines
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "NA")
-        .map(String::from);
+/// Longest audio nab converts, in seconds.
+const MAX_AUDIO_SECONDS: u64 = 4 * 60 * 60;
+/// Size of 16 kHz mono 16-bit PCM for [`MAX_AUDIO_SECONDS`]; a WAV this big
+/// means ffmpeg stopped at the duration cap.
+const MAX_WAV_BYTES: u64 = MAX_AUDIO_SECONDS * 16_000 * 2;
 
-    MediaMetadata {
-        title,
-        uploader,
-        duration_string,
-        url: url.to_owned(),
+/// Convert an audio file to 16 kHz mono WAV via ffmpeg. `format` forces the
+/// demuxer; local files only, so a container cannot pull in other protocols.
+/// Output is capped at [`MAX_AUDIO_SECONDS`] and a little over [`MAX_WAV_BYTES`].
+async fn convert_to_wav(input: &Path, output: &Path, format: Option<&str>) -> Result<()> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-protocol_whitelist", "file"]);
+    if let Some(format) = format {
+        cmd.args(["-f", format]);
     }
-}
-
-/// Download audio from `url` to `wav_path` (16 kHz mono WAV).
-///
-/// Tries `yt-dlp` first with browser cookies for sites that require auth
-/// (`YouTube` `PO` token, `Spotify`, etc.). Falls back to
-/// `uvx --from "yt-dlp[default]" yt-dlp` when the system `yt-dlp` binary is absent.
-async fn download_audio(url: &str, wav_path: &Path) -> Result<()> {
-    let temp_base = wav_path
-        .parent()
-        .context("wav_path has no parent directory")?;
-    let temp_audio = temp_base.join("audio_raw.%(ext)s");
-
-    // Build base yt-dlp args: best audio, save as temp_audio.
-    let common_args: &[&str] = &[
-        "--no-playlist",
-        "-f",
-        "bestaudio",
-        "--cookies-from-browser",
-        "brave",
-        "-o",
-        temp_audio.to_str().context("non-UTF-8 temp path")?,
-        url,
-    ];
-
-    let ytdlp_status = run_ytdlp("yt-dlp", common_args).await;
-
-    if ytdlp_status.is_err() {
-        info!("system yt-dlp failed, retrying via uvx");
-        // uvx wraps: uvx --from "yt-dlp[default]" yt-dlp <args>
-        let mut uvx_args = vec!["--from", "yt-dlp[default]", "yt-dlp"];
-        uvx_args.extend(common_args);
-        run_ytdlp("uvx", &uvx_args)
-            .await
-            .context("yt-dlp via uvx also failed")?;
-    }
-
-    // Find the file yt-dlp produced (extension is unknown ahead of time).
-    let downloaded = find_downloaded_audio(temp_base)
-        .context("no audio file produced by yt-dlp — check URL and yt-dlp installation")?;
-
-    convert_to_wav(&downloaded, wav_path).await
-}
-
-/// Invoke `binary` with `args` and return `Ok(())` if it exits successfully.
-async fn run_ytdlp(binary: &str, args: &[&str]) -> Result<()> {
-    let status = Command::new(binary)
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await
-        .with_context(|| format!("spawn {binary}"))?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("{binary} exited with {status}"))
-    }
-}
-
-/// Find the audio file written by yt-dlp in `dir` (skips `audio.wav` itself).
-fn find_downloaded_audio(dir: &Path) -> Option<std::path::PathBuf> {
-    std::fs::read_dir(dir).ok()?.find_map(|entry| {
-        let path = entry.ok()?.path();
-        let name = path.file_name()?.to_str()?;
-        // Exclude our own output file and the raw template.
-        if name == "audio.wav" || name.contains("audio_raw.%(ext)s") {
-            return None;
-        }
-        if name.starts_with("audio_raw.") && path.is_file() {
-            return Some(path);
-        }
-        None
-    })
-}
-
-/// Convert any audio file to 16 kHz mono WAV via ffmpeg.
-async fn convert_to_wav(input: &Path, output: &Path) -> Result<()> {
-    let status = Command::new("ffmpeg")
+    let status = cmd
         .args([
             "-i",
             input.to_str().context("non-UTF-8 input path")?,
@@ -322,6 +275,10 @@ async fn convert_to_wav(input: &Path, output: &Path) -> Result<()> {
             "1",
             "-c:a",
             "pcm_s16le",
+            "-t",
+            &MAX_AUDIO_SECONDS.to_string(),
+            "-fs",
+            &(MAX_WAV_BYTES + 1024 * 1024).to_string(),
             output.to_str().context("non-UTF-8 output path")?,
             "-y",
         ])
@@ -331,11 +288,518 @@ async fn convert_to_wav(input: &Path, output: &Path) -> Result<()> {
         .await
         .context("spawn ffmpeg")?;
 
-    if status.success() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("ffmpeg conversion failed: {status}"))
+    if !status.success() {
+        return Err(anyhow::anyhow!("ffmpeg conversion failed: {status}"));
     }
+    let len = std::fs::metadata(output)
+        .context("read converted WAV")?
+        .len();
+    anyhow::ensure!(
+        !hit_audio_cap(len),
+        "the audio is longer than {} hours; refusing to transcribe a partial file",
+        MAX_AUDIO_SECONDS / 3600
+    );
+    Ok(())
+}
+
+fn hit_audio_cap(wav_len: u64) -> bool {
+    wav_len >= MAX_WAV_BYTES
+}
+
+// ─── yt-dlp attempt policy (MIK-11314) ─────────────────────────────────────────
+
+/// What a failed yt-dlp run's stderr says about the cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
+    /// Login, age or bot check: cookies from the user's browser may help.
+    NeedsLogin,
+    /// The binary reports itself outdated: a fresh one via `uvx` may help.
+    Outdated,
+    Other,
+}
+
+/// A failed yt-dlp run: either it never started or it exited non-zero.
+#[derive(Debug, Clone)]
+struct YtdlpFailure {
+    launch: Launch,
+    program: &'static str,
+    stderr: String,
+}
+
+/// How the yt-dlp process came to fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    /// It ran and exited non-zero.
+    Ran,
+    /// The executable does not exist.
+    Missing,
+    /// The executable exists but could not be started (permissions, ...).
+    Broken,
+}
+
+fn spawn_failure(program: &'static str, e: &std::io::Error) -> YtdlpFailure {
+    spawn_failure_with(program, e, which::which(program).is_ok())
+}
+
+/// `NotFound` means "not installed" only when the program is also off `PATH`;
+/// a program on `PATH` that reports `NotFound` is broken (e.g. a bad shebang).
+fn spawn_failure_with(program: &'static str, e: &std::io::Error, on_path: bool) -> YtdlpFailure {
+    let launch = if e.kind() == std::io::ErrorKind::NotFound && !on_path {
+        Launch::Missing
+    } else {
+        Launch::Broken
+    };
+    YtdlpFailure {
+        launch,
+        program,
+        stderr: e.to_string(),
+    }
+}
+
+/// The next step after a failed attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    WithCookies,
+    ViaUvx,
+    GiveUp,
+}
+
+/// yt-dlp's own login, age and bot-check messages, matched in `ERROR` lines
+/// only. Anything else is reported, never retried.
+const LOGIN_PHRASES: &[&str] = &[
+    "sign in to confirm",
+    "login required",
+    "requires login",
+    "--cookies-from-browser or --cookies",
+    "only works when logged-in",
+    "use --cookies",
+];
+
+/// Lowercased `stderr` lines with every URL token removed, so a keyword inside
+/// an echoed URL never classifies a failure.
+fn lines_without_urls(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .map(|l| {
+            l.split_whitespace()
+                .filter(|t| !t.contains("://"))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        })
+        .collect()
+}
+
+fn classify_stderr(stderr: &str) -> FailureKind {
+    let lines = lines_without_urls(stderr);
+    let login = lines
+        .iter()
+        .filter(|l| l.starts_with("error"))
+        .any(|l| LOGIN_PHRASES.iter().any(|p| l.contains(p)));
+    // yt-dlp's version warning: "WARNING: Your yt-dlp version (...) is older than ...".
+    let outdated = lines.iter().any(|l| {
+        l.starts_with("warning") && l.contains("your yt-dlp version") && l.contains("is older than")
+    });
+    if login {
+        FailureKind::NeedsLogin
+    } else if outdated {
+        FailureKind::Outdated
+    } else {
+        FailureKind::Other
+    }
+}
+
+fn next_attempt(failure: &YtdlpFailure, cookies_used: bool, via_uvx: bool) -> Retry {
+    match failure.launch {
+        Launch::Missing => {
+            return if via_uvx {
+                Retry::GiveUp
+            } else {
+                Retry::ViaUvx
+            };
+        }
+        Launch::Broken => return Retry::GiveUp,
+        Launch::Ran => {}
+    }
+    match classify_stderr(&failure.stderr) {
+        FailureKind::Outdated if !via_uvx => Retry::ViaUvx,
+        FailureKind::NeedsLogin if !cookies_used => Retry::WithCookies,
+        _ => Retry::GiveUp,
+    }
+}
+
+/// Arguments for the single yt-dlp call that prints metadata, downloads audio
+/// and prints the file it wrote (the last stdout line).
+///
+/// `--ignore-config` on every call: the user's yt-dlp config (cookies,
+/// `--add-headers`, ...) must never change what nab sends.
+fn ytdlp_args<'a>(url: &'a str, out: &'a str, cookies: Option<&'a str>) -> Vec<&'a str> {
+    let mut args = vec![
+        "--ignore-config",
+        "--no-playlist",
+        "-f",
+        "bestaudio",
+        "--print",
+        "%(title)s\n%(uploader)s\n%(duration_string)s",
+        "--print",
+        "after_move:filepath",
+        "--no-simulate",
+    ];
+    if let Some(browser) = cookies {
+        args.extend(["--cookies-from-browser", browser]);
+    }
+    args.extend(["-o", out, "--", url]);
+    args
+}
+
+fn parse_metadata(stdout: &str, url: &str) -> MediaMetadata {
+    let mut lines = stdout.lines().map(str::trim);
+    let mut field = || {
+        lines
+            .next()
+            .filter(|s| !s.is_empty() && *s != "NA")
+            .map(String::from)
+    };
+    MediaMetadata {
+        title: field(),
+        uploader: field(),
+        duration_string: field(),
+        url: url.to_owned(),
+    }
+}
+
+fn failure_message(failure: &YtdlpFailure) -> String {
+    let stderr = sanitize_urls(failure.stderr.trim());
+    if failure.launch != Launch::Ran {
+        return format!(
+            "{} could not be started (is it installed?): {stderr}",
+            failure.program
+        );
+    }
+    // yt-dlp's own `ERROR:` lines say what went wrong; warnings are noise.
+    let errors: Vec<&str> = stderr.lines().filter(|l| l.contains("ERROR")).collect();
+    let detail = if errors.is_empty() {
+        stderr.clone()
+    } else {
+        errors.join("\n")
+    };
+    format!("{} failed: {detail}", failure.program)
+}
+
+/// Reduce every `http(s)` URL anywhere in `text` to `scheme://host[:port]` plus
+/// its path. A URL that does not parse becomes `<url>`; a path that looks like
+/// it carries a secret or another URL (quote, space, `http`, `%2F%2F`, `@`, `=`)
+/// becomes `/<redacted>`: an ambiguous span is never kept in part. A URL ends
+/// at whitespace, an angle bracket or the start of the next URL; quotes belong
+/// to the URL, so an apostrophe cannot cut a query short.
+fn sanitize_urls(text: &str) -> String {
+    const SUSPECT_PATH: &[&str] = &[
+        "'", "%27", "\"", " ", "%22", "%20", "http", "%2f%2f", "@", "%40", "=", "%3d",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut starts: Vec<usize> = lower
+        .match_indices("http://")
+        .chain(lower.match_indices("https://"))
+        .map(|(i, _)| i)
+        .collect();
+    starts.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    for (n, &start) in starts.iter().enumerate() {
+        let next = starts.get(n + 1).copied().unwrap_or(text.len());
+        let stop = text[start..]
+            .find(|c: char| c.is_whitespace() || "<>".contains(c))
+            .map_or(text.len(), |i| start + i);
+        let span = &text[start..stop.min(next)];
+        let core = span.trim_end_matches(|c: char| ")],.;:'\"".contains(c));
+        out.push_str(&text[pos..start]);
+        match url::Url::parse(core) {
+            Ok(u) if u.host_str().is_some() => {
+                let path = u.path();
+                let path_lower = path.to_ascii_lowercase();
+                let path = if SUSPECT_PATH.iter().any(|s| path_lower.contains(s)) {
+                    "/<redacted>"
+                } else {
+                    path
+                };
+                let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+                let host = u.host_str().unwrap_or_default();
+                let _ = write!(out, "{}://{host}{port}{path}", u.scheme());
+            }
+            _ => out.push_str("<url>"),
+        }
+        pos = start + core.len();
+    }
+    out.push_str(&text[pos..]);
+    out
+}
+
+/// Largest Apple podcast enclosure nab will download (bytes).
+const APPLE_AUDIO_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Redirect hops allowed for an enclosure: podcast hosts chain 5+ tracking
+/// redirects (podtrac, pdst.fm, ...). Every hop is still SSRF-checked.
+const APPLE_AUDIO_MAX_REDIRECTS: u32 = 10;
+
+fn apple_audio_config() -> SafeFetchConfig {
+    SafeFetchConfig {
+        max_body_size: APPLE_AUDIO_MAX_BYTES,
+        max_redirects: APPLE_AUDIO_MAX_REDIRECTS,
+        prefer_markdown: false,
+    }
+}
+/// Largest iTunes lookup response nab will read (bytes).
+const LOOKUP_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// The enclosure URL from an Apple lookup, accepted only as plain http(s).
+fn apple_audio_url(raw: &str) -> Result<url::Url> {
+    let u = url::Url::parse(raw).context("Apple episode audio URL is not a valid URL")?;
+    anyhow::ensure!(
+        matches!(u.scheme(), "http" | "https"),
+        "Apple episode audio URL must be http or https"
+    );
+    Ok(u)
+}
+
+/// Lookup URLs to try in order: the episode by its own id, then the show's newest 200.
+fn apple_lookup_urls(podcast: u64, episode: u64) -> [String; 2] {
+    [
+        format!("https://itunes.apple.com/lookup?id={episode}"),
+        format!("https://itunes.apple.com/lookup?id={podcast}&entity=podcastEpisode&limit=200"),
+    ]
+}
+
+/// A response body as text; a body cut at the byte cap is an error.
+fn capped_text(body: &[u8], truncated: bool) -> Result<String> {
+    anyhow::ensure!(
+        !truncated,
+        "response exceeds the {LOOKUP_MAX_BYTES} byte cap"
+    );
+    Ok(String::from_utf8_lossy(body).into_owned())
+}
+
+const OUTDATED_NOTICE: &str =
+    "yt-dlp is outdated; update it with `yt-dlp -U` (or `brew upgrade yt-dlp`)";
+
+/// Result of one successful yt-dlp run.
+struct YtdlpRun {
+    stdout: String,
+    stderr: String,
+}
+
+/// Run yt-dlp (or `uvx yt-dlp` when `via_uvx`), keeping stdout and stderr.
+async fn run_ytdlp(via_uvx: bool, args: &[&str]) -> std::result::Result<YtdlpRun, YtdlpFailure> {
+    let program = if via_uvx { "uvx" } else { "yt-dlp" };
+    let mut cmd = if via_uvx {
+        let mut c = Command::new("uvx");
+        c.args(["--from", "yt-dlp[default]", "yt-dlp"]);
+        c
+    } else {
+        Command::new("yt-dlp")
+    };
+    match cmd.args(args).output().await {
+        Err(e) => Err(spawn_failure(program, &e)),
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+            if o.status.success() {
+                Ok(YtdlpRun { stdout, stderr })
+            } else {
+                Err(YtdlpFailure {
+                    launch: Launch::Ran,
+                    program,
+                    stderr,
+                })
+            }
+        }
+    }
+}
+
+/// Download audio from `url` to `wav_path` (16 kHz mono WAV) and return the
+/// metadata yt-dlp printed during the same call.
+///
+/// Public URLs go out without cookies. Only a login, age or bot-check failure
+/// adds the cookies of the user's default browser; only a missing or outdated
+/// system `yt-dlp` falls back to `uvx --from "yt-dlp[default]" yt-dlp`, which
+/// starts without cookies again. Every attempt writes into its own directory,
+/// and the file converted is the one the successful attempt reports.
+async fn download_audio(url: &str, wav_path: &Path) -> Result<MediaMetadata> {
+    let temp_base = wav_path
+        .parent()
+        .context("wav_path has no parent directory")?;
+
+    let mut cookies: Option<&'static str> = None;
+    let mut via_uvx = false;
+    let mut outdated_noted = false;
+    let mut earlier: Option<String> = None;
+    let mut attempt = 0_u32;
+    let (run, attempt_dir) = loop {
+        attempt += 1;
+        let attempt_dir = temp_base.join(format!("attempt{attempt}"));
+        std::fs::create_dir(&attempt_dir).context("create yt-dlp attempt dir")?;
+        let template = attempt_dir.join("audio_raw.%(ext)s");
+        let out = template.to_str().context("non-UTF-8 temp path")?;
+        let args = ytdlp_args(url, out, cookies);
+        let failure = match run_ytdlp(via_uvx, &args).await {
+            Ok(run) => {
+                if !outdated_noted && classify_stderr(&run.stderr) == FailureKind::Outdated {
+                    warn!("{OUTDATED_NOTICE}");
+                }
+                break (run, attempt_dir);
+            }
+            Err(f) => f,
+        };
+        if !outdated_noted && classify_stderr(&failure.stderr) == FailureKind::Outdated {
+            warn!("{OUTDATED_NOTICE}");
+            outdated_noted = true;
+        }
+        match next_attempt(&failure, cookies.is_some(), via_uvx) {
+            Retry::ViaUvx => {
+                let why = failure_message(&failure);
+                info!("{why}; retrying via uvx");
+                earlier = Some(why);
+                via_uvx = true;
+                cookies = None;
+            }
+            Retry::WithCookies => {
+                let Ok(browser) = crate::browser_detect::detect_default_browser() else {
+                    anyhow::bail!(
+                        "{} (a login is needed and no default browser was found for cookies)",
+                        failure_message(&failure)
+                    );
+                };
+                info!(
+                    browser = browser.as_str(),
+                    "login needed, retrying with browser cookies"
+                );
+                cookies = Some(browser.as_str());
+            }
+            Retry::GiveUp => match earlier {
+                Some(why) => anyhow::bail!("{} (earlier: {why})", failure_message(&failure)),
+                None => anyhow::bail!("{}", failure_message(&failure)),
+            },
+        }
+    };
+
+    // yt-dlp prints the final file path last (`after_move:filepath`).
+    let downloaded = run
+        .stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.starts_with(&attempt_dir) && p.is_file())
+        .context(
+            "yt-dlp did not report the audio file it wrote — check URL and yt-dlp installation",
+        )?;
+
+    convert_to_wav(&downloaded, wav_path, None).await?;
+    Ok(parse_metadata(&run.stdout, url))
+}
+
+/// An Apple Podcasts episode resolved through the iTunes lookup API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppleEpisode {
+    audio_url: String,
+    title: String,
+    uploader: Option<String>,
+}
+
+/// `(podcast id, episode id)` from a `podcasts.apple.com/.../id<N>?i=<M>` URL.
+fn parse_apple_ids(url: &str) -> Option<(u64, u64)> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.host_str()? != "podcasts.apple.com" {
+        return None;
+    }
+    let podcast = parsed
+        .path_segments()?
+        .find_map(|seg| seg.strip_prefix("id")?.parse::<u64>().ok())?;
+    let episode = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "i")?
+        .1
+        .parse::<u64>()
+        .ok()?;
+    Some((podcast, episode))
+}
+
+fn pick_apple_episode(lookup_json: &str, episode_id: u64) -> Option<AppleEpisode> {
+    let json: serde_json::Value = serde_json::from_str(lookup_json).ok()?;
+    let ep = json
+        .get("results")?
+        .as_array()?
+        .iter()
+        .find(|r| r.get("trackId").and_then(serde_json::Value::as_u64) == Some(episode_id))?;
+    let text = |key: &str| ep.get(key).and_then(|v| v.as_str()).map(String::from);
+    Some(AppleEpisode {
+        audio_url: text("episodeUrl")?,
+        title: text("trackName")?,
+        uploader: text("collectionName"),
+    })
+}
+
+/// Resolve a `podcasts.apple.com` URL to its audio enclosure through the
+/// iTunes lookup API. `Ok(None)` for every other host.
+async fn resolve_apple_episode(url: &str) -> Result<Option<AppleEpisode>> {
+    let is_apple = url::Url::parse(url).is_ok_and(|u| u.host_str() == Some("podcasts.apple.com"));
+    if !is_apple {
+        return Ok(None);
+    }
+    let (podcast, episode) = parse_apple_ids(url).context(
+        "Apple Podcasts show pages have no single audio file; \
+         use an episode URL (it ends in ?i=<episode id>)",
+    )?;
+    let client = AcceleratedClient::new()?;
+    let cfg = SafeFetchConfig {
+        max_body_size: LOOKUP_MAX_BYTES,
+        prefer_markdown: false,
+        ..SafeFetchConfig::default()
+    };
+    let mut last_err = None;
+    for lookup in apple_lookup_urls(podcast, episode) {
+        let body = match client.fetch_safe(&lookup, &cfg).await {
+            Ok(r) if r.status.is_success() => capped_text(&r.body, r.truncated),
+            Ok(r) => Err(anyhow::anyhow!("HTTP {}", r.status)),
+            Err(e) => Err(e),
+        };
+        match body {
+            Ok(body) => {
+                if let Some(ep) = pick_apple_episode(&body, episode) {
+                    return Ok(Some(ep));
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match last_err {
+        Some(e) => Err(e.context("iTunes lookup for the Apple Podcasts episode failed")),
+        None => anyhow::bail!("episode not found in the iTunes lookup"),
+    }
+}
+
+/// Download an Apple enclosure through nab's SSRF-checked fetch (address
+/// pinned per hop, every redirect validated, size capped) into `dest`.
+/// Returns the ffmpeg demuxer for the file; anything but plain audio is refused.
+async fn download_apple_audio(audio_url: &str, dest: &Path) -> Result<&'static str> {
+    let url = apple_audio_url(audio_url)?;
+    let cfg = apple_audio_config();
+    let resp = AcceleratedClient::new()?
+        .fetch_safe(url.as_str(), &cfg)
+        .await
+        .context("download Apple episode audio")?;
+    anyhow::ensure!(
+        resp.status.is_success(),
+        "Apple episode audio download returned HTTP {}",
+        resp.status
+    );
+    anyhow::ensure!(
+        !resp.truncated,
+        "Apple episode audio exceeds the {APPLE_AUDIO_MAX_BYTES} byte cap"
+    );
+    let format = sniff_audio_format(&resp.body)?;
+    tokio::fs::write(dest, &resp.body)
+        .await
+        .context("write Apple episode audio")?;
+    Ok(format)
 }
 
 // ─── Markdown formatting ───────────────────────────────────────────────────────
@@ -614,5 +1078,366 @@ mod tests {
     #[test]
     fn format_seconds_zero() {
         assert_eq!(format_seconds(0.0), "0:00");
+    }
+
+    // ── yt-dlp attempt policy (MIK-11314) ─────────────────────────────────
+
+    fn failed(stderr: &str) -> YtdlpFailure {
+        YtdlpFailure {
+            launch: Launch::Ran,
+            program: "yt-dlp",
+            stderr: stderr.to_string(),
+        }
+    }
+
+    // ── review round 1 findings ───────────────────────────────────────────
+
+    #[test]
+    fn every_call_ignores_the_users_yt_dlp_config() {
+        // a config can add cookies or `--add-headers "Cookie: ..."`
+        for cookies in [None, Some("firefox")] {
+            let args = ytdlp_args("https://youtu.be/x", "/tmp/a.%(ext)s", cookies);
+            assert_eq!(args.first(), Some(&"--ignore-config"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn playlist_enclosure_is_refused() {
+        // an HLS/concat body can make ffmpeg open other files or URLs
+        let m3u8 = b"#EXTM3U\n#EXTINF:1,\nfile:///etc/passwd\n";
+        assert!(sniff_audio_format(m3u8).is_err());
+        assert!(sniff_audio_format(b"ffconcat version 1.0\nfile x").is_err());
+        assert!(sniff_audio_format(b"").is_err());
+    }
+
+    #[test]
+    fn plain_audio_gets_an_explicit_demuxer() {
+        let ok = |b: &[u8]| sniff_audio_format(b).ok();
+        assert_eq!(ok(b"ID3\x04\0\0\0\0\0\0\xFF\xFB\x90"), Some("mp3"));
+        // an ID3 tag (here 4 bytes) before ADTS AAC frames is still AAC
+        assert_eq!(ok(b"ID3\x04\0\0\0\0\0\x04abcd\xFF\xF1\x50"), Some("aac"));
+        assert_eq!(ok(&[0xFF, 0xFB, 0x90, 0]), Some("mp3"));
+        assert_eq!(ok(&[0xFF, 0xF1, 0x50, 0x80]), Some("aac"));
+        assert_eq!(ok(b"\0\0\0\x20ftypM4A "), Some("mov"));
+        assert_eq!(ok(b"OggS\0\x02"), Some("ogg"));
+        assert_eq!(ok(b"RIFF\x24\0\0\0WAVEfmt "), Some("wav"));
+        assert_eq!(ok(b"fLaC\0\0\0\x22"), Some("flac"));
+    }
+
+    #[test]
+    fn ambiguous_url_spans_keep_only_the_host() {
+        // an apostrophe, an embedded URL or a path secret must not leave a fragment
+        for text in [
+            "failed https://h.example/it's/x?sig=SECRET end",
+            "failed https://h.example/go/http%3A%2F%2Fb.example%2Fx?q=SECRET",
+            "failed https://h.example/a;sig=SECRET?q=1",
+            "failed https://h.example/u@SECRET/x",
+        ] {
+            let out = sanitize_urls(text);
+            assert!(!out.contains("SECRET"), "{out}");
+            assert!(out.contains("https://h.example/<redacted>"), "{out}");
+        }
+        assert_eq!(
+            sanitize_urls("x https://h.example:8443/a/b.mp3?t=1 y"),
+            "x https://h.example:8443/a/b.mp3 y"
+        );
+    }
+
+    #[test]
+    fn vimeo_login_error_gets_the_cookie_retry() {
+        // exact line from yt-dlp 2026.08.19 on a Vimeo URL
+        let s = "WARNING: Your yt-dlp version (2026.01.01) is older than 90 days!\n\
+                 ERROR: [vimeo] 76979871: The web client only works when logged-in. \
+                 Use --cookies, --cookies-from-browser, --netrc, --netrc-cmd or \
+                 --netrc-location to provide account credentials";
+        assert_eq!(classify_stderr(s), FailureKind::NeedsLogin);
+        assert_eq!(next_attempt(&failed(s), false, true), Retry::WithCookies);
+    }
+
+    #[test]
+    fn enclosure_download_allows_a_podcast_tracking_chain() {
+        // podtrac -> pdst.fm -> vpixl -> pscrb.fm -> swap.fm -> host is 6+ hops
+        let cfg = apple_audio_config();
+        assert!(cfg.max_redirects >= 7, "{}", cfg.max_redirects);
+        assert_eq!(cfg.max_body_size, APPLE_AUDIO_MAX_BYTES);
+    }
+
+    #[test]
+    fn a_wav_at_the_duration_cap_is_an_error() {
+        assert!(!hit_audio_cap(MAX_WAV_BYTES - 1));
+        assert!(hit_audio_cap(MAX_WAV_BYTES));
+    }
+
+    #[test]
+    fn every_url_in_the_text_is_sanitised() {
+        let text = "a https://u:p@h1.example/x?k=S1#f,https://h2.example/y?k=S2\t\
+                    http://u2:p2@h3.example/z?k=S3 <https://h4.example/?k=S4>";
+        let out = sanitize_urls(text);
+        for secret in ["u:p", "S1", "S2", "S3", "S4", "u2", "p2", "k="] {
+            assert!(!out.contains(secret), "{secret} in {out}");
+        }
+        for host in ["h1.example/x", "h2.example/y", "h3.example/z", "h4.example"] {
+            assert!(out.contains(host), "{host} missing in {out}");
+        }
+    }
+
+    #[test]
+    fn free_form_errors_are_not_retried() {
+        // only yt-dlp's own phrases count, so a site's wording gives up
+        for s in [
+            "ERROR: Please log in to continue",
+            "ERROR: this build is outdated",
+            "ERROR: age-restricted content",
+        ] {
+            assert_eq!(next_attempt(&failed(s), false, false), Retry::GiveUp, "{s}");
+        }
+    }
+
+    #[test]
+    fn single_result_lookup_finds_an_old_episode() {
+        // the id lookup returns just the episode, however old
+        let one = r#"{"resultCount":1,"results":[{"kind":"podcast-episode",
+            "trackId":7,"trackName":"Old","episodeUrl":"https://cdn.example.com/o.mp3"}]}"#;
+        assert_eq!(
+            pick_apple_episode(one, 7).map(|e| e.title),
+            Some("Old".into())
+        );
+    }
+
+    #[test]
+    fn url_follows_the_end_of_options_marker() {
+        // F1: a URL starting with '-' must not be read as an option
+        let args = ytdlp_args("-oevil", "/tmp/a.%(ext)s", None);
+        let n = args.len();
+        assert_eq!(&args[n - 2..], ["--", "-oevil"], "{args:?}");
+    }
+
+    #[test]
+    fn apple_enclosure_must_be_plain_http() {
+        // F1: only http(s) enclosures are fetched
+        assert!(apple_audio_url("https://cdn.example.com/a.mp3").is_ok());
+        assert!(apple_audio_url("http://cdn.example.com/a.mp3").is_ok());
+        for bad in ["file:///etc/passwd", "ftp://x/a.mp3", "-oevil", "not a url"] {
+            assert!(apple_audio_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn errors_hide_url_secrets() {
+        // F2: signed URLs and credentials never reach the error text
+        let f = failed(
+            "ERROR: unable to download https://user:pw@cdn.example.com/a.mp3?sig=SECRET&x=1#frag: HTTP 403",
+        );
+        let msg = failure_message(&f);
+        for secret in ["user", "pw", "SECRET", "sig=", "frag"] {
+            assert!(!msg.contains(secret), "{secret} in {msg}");
+        }
+        assert!(msg.contains("cdn.example.com/a.mp3"), "{msg}");
+        assert!(msg.contains("HTTP 403"), "{msg}");
+        assert!(!sanitize_urls("see 'https://a.example/p?t=SECRET'.").contains("SECRET"));
+    }
+
+    #[test]
+    fn warning_plus_login_error_still_needs_login() {
+        // F4: the outdated warning must not hide the login error
+        let s = "WARNING: Your yt-dlp version (2024.01.01) is older than 90 days!\n\
+                 ERROR: [youtube] x: Sign in to confirm you're not a bot";
+        assert_eq!(classify_stderr(s), FailureKind::NeedsLogin);
+        assert_eq!(next_attempt(&failed(s), false, false), Retry::WithCookies);
+    }
+
+    #[test]
+    fn keywords_inside_urls_do_not_classify() {
+        // F4: only the words yt-dlp prints count, never a echoed URL
+        for s in [
+            "ERROR: Unsupported URL: https://example.com/login?next=/outdated",
+            "ERROR: unable to download https://example.com/sign-in/age-restricted",
+        ] {
+            assert_eq!(classify_stderr(s), FailureKind::Other, "{s}");
+        }
+    }
+
+    #[test]
+    fn lookup_body_over_the_cap_is_rejected() {
+        // F5
+        assert!(capped_text(b"{}", false).is_ok());
+        assert!(capped_text(b"{}", true).is_err());
+    }
+
+    #[test]
+    fn lookup_tries_the_episode_id_before_the_scan() {
+        // F6: episodes older than the newest 200 are still found
+        let urls = apple_lookup_urls(111, 222);
+        assert_eq!(urls[0], "https://itunes.apple.com/lookup?id=222");
+        assert!(urls[1].contains("id=111") && urls[1].contains("limit=200"));
+    }
+
+    #[test]
+    fn only_a_missing_executable_falls_back_to_uvx() {
+        // F7 and F8
+        use std::io::{Error, ErrorKind};
+        let gone = spawn_failure_with("yt-dlp", &Error::from(ErrorKind::NotFound), false);
+        assert_eq!(next_attempt(&gone, false, false), Retry::ViaUvx);
+        // NotFound from a program that is on PATH is a broken install, not a missing one
+        let broken = spawn_failure_with("yt-dlp", &Error::from(ErrorKind::NotFound), true);
+        assert_eq!(next_attempt(&broken, false, false), Retry::GiveUp);
+        let denied = spawn_failure_with("yt-dlp", &Error::from(ErrorKind::PermissionDenied), false);
+        assert_eq!(next_attempt(&denied, false, false), Retry::GiveUp);
+        let uvx = spawn_failure_with("uvx", &Error::from(ErrorKind::PermissionDenied), false);
+        assert!(failure_message(&uvx).contains("uvx"));
+    }
+
+    #[test]
+    fn args_carry_no_cookies_by_default() {
+        // YTDLP.1: a public URL needs no browser profile
+        let args = ytdlp_args("https://youtu.be/x", "/tmp/a.%(ext)s", None);
+        assert!(!args.contains(&"--cookies-from-browser"), "{args:?}");
+        assert!(!args.contains(&"brave"), "{args:?}");
+    }
+
+    #[test]
+    fn args_add_the_named_browser_when_asked() {
+        let args = ytdlp_args("https://youtu.be/x", "/tmp/a.%(ext)s", Some("firefox"));
+        let i = args.iter().position(|a| *a == "--cookies-from-browser");
+        assert_eq!(i.map(|i| args[i + 1]), Some("firefox"), "{args:?}");
+    }
+
+    #[test]
+    fn args_download_and_print_metadata_in_one_call() {
+        // YTDLP.3: one extraction prints metadata and downloads
+        let args = ytdlp_args("https://youtu.be/x", "/tmp/a.%(ext)s", None);
+        assert!(args.contains(&"--print"), "{args:?}");
+        assert!(args.contains(&"--no-simulate"), "{args:?}");
+        assert!(args.contains(&"bestaudio"), "{args:?}");
+        assert_eq!(args.last(), Some(&"https://youtu.be/x"));
+    }
+
+    #[test]
+    fn classify_login_age_and_bot_messages() {
+        for s in [
+            "ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies-from-browser",
+            "ERROR: [youtube] x: Sign in to confirm your age",
+            "ERROR: [vimeo] x: This video requires login",
+        ] {
+            assert_eq!(classify_stderr(s), FailureKind::NeedsLogin, "{s}");
+        }
+    }
+
+    #[test]
+    fn classify_outdated_and_other() {
+        assert_eq!(
+            classify_stderr("WARNING: Your yt-dlp version (2024.01.01) is older than 90 days!"),
+            FailureKind::Outdated
+        );
+        assert_eq!(
+            classify_stderr("ERROR: Unsupported URL: https://podcasts.apple.com/x"),
+            FailureKind::Other
+        );
+    }
+
+    #[test]
+    fn missing_binary_goes_to_uvx_once() {
+        // YTDLP.2: uvx is for a missing binary
+        let gone = YtdlpFailure {
+            launch: Launch::Missing,
+            program: "yt-dlp",
+            stderr: String::new(),
+        };
+        assert_eq!(next_attempt(&gone, false, false), Retry::ViaUvx);
+        assert_eq!(next_attempt(&gone, false, true), Retry::GiveUp);
+    }
+
+    #[test]
+    fn plain_failure_does_not_retry_via_uvx() {
+        // YTDLP.2: a generic failure is reported, not retried through uvx
+        let f = failed("ERROR: Unsupported URL: https://example.com");
+        assert_eq!(next_attempt(&f, false, false), Retry::GiveUp);
+    }
+
+    #[test]
+    fn outdated_system_binary_goes_to_uvx() {
+        let f =
+            failed("ERROR: x\nWARNING: Your yt-dlp version (2024.01.01) is older than 90 days!");
+        assert_eq!(next_attempt(&f, false, false), Retry::ViaUvx);
+        assert_eq!(next_attempt(&f, false, true), Retry::GiveUp);
+    }
+
+    #[test]
+    fn login_failure_adds_cookies_once() {
+        // YTDLP.1: cookies only after a login/age/bot failure
+        let f = failed("ERROR: Sign in to confirm you're not a bot");
+        assert_eq!(next_attempt(&f, false, false), Retry::WithCookies);
+        assert_eq!(next_attempt(&f, true, false), Retry::GiveUp);
+    }
+
+    #[test]
+    fn error_message_keeps_the_real_stderr() {
+        // YTDLP.2: the user sees yt-dlp's own words
+        let f = failed("WARNING: noise\nERROR: Unsupported URL: https://podcasts.apple.com/x\n");
+        let msg = failure_message(&f);
+        assert!(
+            msg.contains("Unsupported URL: https://podcasts.apple.com/x"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn error_message_names_a_missing_binary() {
+        let gone = YtdlpFailure {
+            launch: Launch::Missing,
+            program: "yt-dlp",
+            stderr: "No such file or directory".to_string(),
+        };
+        let msg = failure_message(&gone);
+        assert!(msg.contains("yt-dlp"), "{msg}");
+        assert!(msg.contains("No such file"), "{msg}");
+    }
+
+    #[test]
+    fn parse_metadata_reads_three_lines_and_drops_na() {
+        let m = parse_metadata("Title\nNA\n3:21\n", "https://youtu.be/x");
+        assert_eq!(m.title.as_deref(), Some("Title"));
+        assert_eq!(m.uploader, None);
+        assert_eq!(m.duration_string.as_deref(), Some("3:21"));
+        assert_eq!(m.url, "https://youtu.be/x");
+    }
+
+    // ── Apple Podcasts (YTDLP.6) ──────────────────────────────────────────
+
+    #[test]
+    fn apple_ids_from_episode_url() {
+        let url = "https://podcasts.apple.com/us/podcast/the-daily/id1200361736?i=1000806946060";
+        assert_eq!(
+            parse_apple_ids(url),
+            Some((1_200_361_736, 1_000_806_946_060))
+        );
+    }
+
+    #[test]
+    fn apple_ids_need_an_episode() {
+        let show = "https://podcasts.apple.com/us/podcast/the-daily/id1200361736";
+        assert_eq!(parse_apple_ids(show), None);
+        assert_eq!(parse_apple_ids("https://example.com/id1?i=2"), None);
+    }
+
+    const LOOKUP: &str = r#"{"resultCount":3,"results":[
+        {"kind":"podcast","trackId":1200361736,"collectionName":"The Daily"},
+        {"kind":"podcast-episode","trackId":1000806946060,"trackName":"A Showdown",
+         "collectionName":"The Daily","episodeUrl":"https://cdn.example.com/a.mp3?x=1"},
+        {"kind":"podcast-episode","trackId":1000806756548,"trackName":"Other",
+         "episodeUrl":"https://cdn.example.com/b.mp3"}]}"#;
+
+    #[test]
+    fn apple_episode_is_picked_by_track_id() {
+        let ep = pick_apple_episode(LOOKUP, 1_000_806_946_060).expect("episode");
+        assert_eq!(ep.audio_url, "https://cdn.example.com/a.mp3?x=1");
+        assert_eq!(ep.title, "A Showdown");
+        assert_eq!(ep.uploader.as_deref(), Some("The Daily"));
+    }
+
+    #[test]
+    fn apple_episode_missing_is_none() {
+        assert_eq!(pick_apple_episode(LOOKUP, 42), None);
+        assert_eq!(pick_apple_episode("not json", 42), None);
     }
 }
