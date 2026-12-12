@@ -2363,7 +2363,7 @@ fn bluesky_profile_renders_name_bio_counts_and_five_or_more_posts() {
     let profile = json!({
         "handle": "bsky.app", "displayName": "Bluesky",
         "description": "official Bluesky account (check username)\n\nBugs: support@bsky.app",
-        "followersCount": 36130450, "followsCount": 61, "postsCount": 936
+        "followersCount": 36_130_450, "followsCount": 61, "postsCount": 936
     });
     let feed = json!({"feed": (0..6).map(|i| json!({"post": {
         "author": {"handle": "bsky.app", "displayName": "Bluesky"},
@@ -2393,7 +2393,7 @@ fn bluesky_post_renders_text_author_counts_and_top_replies() {
         {"post": {"author": {"handle": "bob.test", "displayName": "Bob"},
                   "record": {"text": "second reply text"}, "likeCount": 3}}
     ]}});
-    let out = render_rule(&p, BSKY_POST, &thread, &[thread.clone()]);
+    let out = render_rule(&p, BSKY_POST, &thread, std::slice::from_ref(&thread));
     assert!(out.contains("Bluesky is an open social network."), "{out}");
     assert!(out.contains("Bluesky"), "{out}");
     assert!(out.contains("63.9K"), "{out}");
