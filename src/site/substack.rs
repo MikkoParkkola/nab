@@ -303,8 +303,44 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains("--render https://astralcodexten.substack.com/p/still-alive"),
-            "names the next step with the real URL: {message}"
+            message.contains("--render 'https://astralcodexten.substack.com/p/still-alive'"),
+            "names the next step with the real, shell-quoted URL: {message}"
+        );
+    }
+
+    #[test]
+    fn the_render_advice_quotes_a_url_for_the_shell() {
+        let ampersand = "https://writer.substack.com/p/a-post?a=1&b=2";
+        let message = site_content_from_html(CLOUDFLARE_CHALLENGE, ampersand)
+            .expect_err("a challenge page is not a post")
+            .to_string();
+        assert!(
+            message.contains(&format!("--render '{ampersand}'")),
+            "{message}"
+        );
+        // A single quote closes, escapes and reopens the quoting.
+        let quote = "https://writer.substack.com/p/it's-here";
+        let message = site_content_from_html(CLOUDFLARE_CHALLENGE, quote)
+            .expect_err("a challenge page is not a post")
+            .to_string();
+        assert!(
+            message.contains(r"--render 'https://writer.substack.com/p/it'\''s-here'"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_short_post_that_quotes_the_challenge_markers_in_its_text_is_not_a_challenge() {
+        let url = "https://writer.substack.com/p/what-cf-chl-opt-means";
+        let body = [
+            "The page sets window._cf_chl_opt, loads /orchestrate/chl_page/ and tags nodes cf-chl-widget.",
+        ];
+        let html = substack_fixture("What _cf_chl_opt means", &body, 1);
+        let content = site_content_from_html(&html, url).expect("prose is not a challenge");
+        assert!(
+            content.markdown.contains("_cf_chl_opt"),
+            "{}",
+            content.markdown
         );
     }
 
