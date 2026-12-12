@@ -117,9 +117,12 @@ fn screened_identity(
     final_url: &str,
     title: &str,
 ) -> Result<(String, String)> {
-    let url = nab::security::guard_server_url(final_url, "cli_browser")?;
-    let title = nab::security::guard_fetch_output(title, "cli_browser_title", final_url)?;
-    let _ = request_url;
+    let url = if final_url == request_url {
+        final_url.to_owned()
+    } else {
+        nab::security::guard_server_url(final_url, "cli_browser")?
+    };
+    let title = nab::security::guard_server_url(title, "cli_browser_title")?;
     Ok((url, title))
 }
 
