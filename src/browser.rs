@@ -577,18 +577,9 @@ impl SsrfFetchGuard {
                         &url,
                     )
                 {
-                    debug!("{reason}");
-                    if let Ok(mut slot) = task_guard.credential_refused.lock() {
-                        slot.get_or_insert(reason);
-                    }
-                    let settled = page
-                        .execute(FailRequestParams::new(
-                            request_id,
-                            ErrorReason::BlockedByClient,
-                        ))
-                        .await
-                        .err();
-                    task_guard.note_rejection(settled);
+                    task_guard
+                        .block_credential_request(&page, request_id, reason)
+                        .await;
                     continue;
                 }
                 let check_url = url.clone();
@@ -651,6 +642,29 @@ impl SsrfFetchGuard {
         if let Ok(mut slot) = self.credential_login_url.lock() {
             *slot = Some(login_url.to_owned());
         }
+    }
+
+    /// Record `reason` for [`Self::ensure_clean`] and fail the paused request.
+    async fn block_credential_request(
+        &self,
+        page: &chromiumoxide::Page,
+        request_id: chromiumoxide::cdp::browser_protocol::fetch::RequestId,
+        reason: String,
+    ) {
+        use chromiumoxide::cdp::browser_protocol::fetch::FailRequestParams;
+        use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
+        debug!("{reason}");
+        if let Ok(mut slot) = self.credential_refused.lock() {
+            slot.get_or_insert(reason);
+        }
+        let settled = page
+            .execute(FailRequestParams::new(
+                request_id,
+                ErrorReason::BlockedByClient,
+            ))
+            .await
+            .err();
+        self.note_rejection(settled);
     }
 
     /// Why a paused request must not be sent while credentials are armed:
@@ -1303,6 +1317,7 @@ mod tests {
     }
 
     #[cfg(feature = "browser")]
+    #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
     impl LoginPage for FakePage {
         async fn current_url(&self) -> Option<String> {
             // Each read consumes one scripted URL; the last one stays.
