@@ -147,10 +147,10 @@ pub(crate) fn normalize_pre_blocks(html: &str) -> Cow<'_, str> {
             .or_else(|| language_from_classes(pre.value().classes()))
             .or_else(|| language_from_data(pre))
             .unwrap_or_default();
-        let mut text = block_text(pre);
-        if !lang.is_empty() {
-            text = format!("{OPEN}{lang}{LANG_END}{text}");
-        }
+        // The prefix is written for every block, language or not: a block of
+        // blanks only would otherwise be a whitespace-only text node, which the
+        // readability crate deletes.
+        let text = format!("{OPEN}{lang}{LANG_END}{}", block_text(pre));
         let doomed: Vec<_> = document
             .tree
             .get(id)
