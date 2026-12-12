@@ -1,0 +1,4 @@
+- Source: https://github.com/depalmar/ai-dfir-toolkit, YARA rule files (five of the ten)
+- Licence: Apache-2.0, see LICENSE.txt in this folder (standard licence text)
+- What is stored: strings.txt holds 32 literal strings from those rule files, one per line as GROUP, a tab, then the string. MIK-9957 picked them because nab's built-in rules missed them. The rules themselves are not copied.
+- Stored as .txt test data; never evaluated or executed.
