@@ -1492,6 +1492,24 @@ fn cookie_load_notice(browser: Option<&str>, domain: &str, header: &str) -> Opti
         .then(|| format!("No cookies loaded for {domain} from {browser} (the selected browser)"))
 }
 
+/// What a cookie load prints: the stdout "Loading cookies" line (full output
+/// only) and the stderr notice (every output format; stderr cannot corrupt the
+/// json or compact stdout).
+#[derive(Debug, PartialEq, Eq)]
+struct CookieReport {
+    loading: Option<String>,
+    notice: Option<String>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn cookie_report(cookies: &str, domain: &str, header: &str, format: &OutputFormat) -> CookieReport {
+    let _ = (cookies, domain, header, format);
+    CookieReport {
+        loading: None,
+        notice: None,
+    }
+}
+
 /// The CLI form of [`nab::content::html::emptied_sections_warning`], naming
 /// the flag that shows the full page (MIK-9504).
 fn emptied_sections_diagnostic(headings: &[String]) -> Option<String> {
@@ -1867,8 +1885,8 @@ pub(super) use super::non_empty;
 #[cfg(test)]
 mod tests {
     use super::{
-        FetchOcrEnricher, FetchResponse, FileOutput, TOR_PROXY_URL, build_client,
-        build_fetch_diagnostics, cookie_load_notice, emptied_sections_diagnostic,
+        FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat, TOR_PROXY_URL, build_client,
+        build_fetch_diagnostics, cookie_load_notice, cookie_report, emptied_sections_diagnostic,
         enrich_with_ocr_using, json_output,
     };
 
@@ -1885,6 +1903,51 @@ mod tests {
     fn loaded_cookies_or_no_selected_browser_print_no_notice() {
         assert_eq!(cookie_load_notice(Some("brave"), "reddit.com", "a=1"), None);
         assert_eq!(cookie_load_notice(None, "reddit.com", ""), None);
+    }
+
+    #[test]
+    fn the_notice_goes_to_stderr_in_every_output_format() {
+        for format in [
+            OutputFormat::Full,
+            OutputFormat::Compact,
+            OutputFormat::Json,
+        ] {
+            let report = cookie_report("brave", "reddit.com", "", &format);
+            let notice = report
+                .notice
+                .expect("a selected browser that loaded nothing");
+            assert!(
+                notice.contains("reddit.com") && notice.contains("brave"),
+                "{notice}"
+            );
+            assert_eq!(report.loading, None, "nothing was loaded");
+        }
+    }
+
+    #[test]
+    fn the_loading_line_is_full_output_only() {
+        let full = cookie_report("brave", "reddit.com", "a=1", &OutputFormat::Full);
+        assert_eq!(
+            full.loading.as_deref(),
+            Some("🍪 Loading cookies for reddit.com")
+        );
+        assert_eq!(full.notice, None);
+        for format in [OutputFormat::Compact, OutputFormat::Json] {
+            let report = cookie_report("brave", "reddit.com", "a=1", &format);
+            assert_eq!((report.loading, report.notice), (None, None));
+        }
+    }
+
+    #[test]
+    fn cookies_none_prints_nothing_in_any_format() {
+        for format in [
+            OutputFormat::Full,
+            OutputFormat::Compact,
+            OutputFormat::Json,
+        ] {
+            let report = cookie_report("none", "reddit.com", "", &format);
+            assert_eq!((report.loading, report.notice), (None, None));
+        }
     }
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of

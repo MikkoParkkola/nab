@@ -521,10 +521,10 @@ mod tests {
         );
     }
 
-    /// Collects the message of every warning-or-worse event a closure logs.
-    struct WarningLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+    /// Collects the level and message of every event a closure logs.
+    struct EventLog(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
 
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningLog {
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventLog {
         fn on_event(
             &self,
             event: &tracing::Event<'_>,
@@ -538,21 +538,33 @@ mod tests {
                     }
                 }
             }
-            if *event.metadata().level() <= tracing::Level::WARN {
-                let mut message = Message(String::new());
-                event.record(&mut message);
-                self.0.lock().unwrap().push(message.0);
-            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), message.0));
         }
     }
 
-    /// Runs `f` and returns its result with the warnings it logged, one string each.
-    fn warnings_during<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    /// Runs `f` and returns its result with every event it logged.
+    fn events_during<T>(f: impl FnOnce() -> T) -> (T, Vec<(tracing::Level, String)>) {
         use tracing_subscriber::prelude::*;
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::registry().with(WarningLog(seen.clone()));
+        let subscriber = tracing_subscriber::registry().with(EventLog(seen.clone()));
         let out = tracing::subscriber::with_default(subscriber, f);
-        let warnings = seen.lock().unwrap().clone();
+        let events = seen.lock().unwrap().clone();
+        (out, events)
+    }
+
+    /// Like [`events_during`], keeping only the warning-or-worse messages.
+    fn warnings_during<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let (out, events) = events_during(f);
+        let warnings = events
+            .into_iter()
+            .filter(|(level, _)| *level <= tracing::Level::WARN)
+            .map(|(_, message)| message)
+            .collect();
         (out, warnings)
     }
 
@@ -625,6 +637,41 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         let (_, warnings) = warnings_during(|| decrypt_rows(Vec::new(), None, false));
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// Review round 1 (MIK-11339): the no-key warning names no cookie, so the
+    /// older per-row lines must not name one at any level either.
+    #[test]
+    fn no_log_line_at_any_level_names_a_cookie() {
+        let key = [7u8; 16];
+        let mut events = Vec::new();
+        // No key: the per-row skip line.
+        events.extend(events_during(|| decrypt_rows(vec![encrypted("plain_tok")], None, false)).1);
+        events.extend(
+            events_during(|| decrypt_rich_rows(vec![rich_encrypted("rich_tok")], None, false)).1,
+        );
+        // A key that cannot decrypt these bytes: the failure line.
+        let failed =
+            events_during(|| decrypt_rows(vec![encrypted("failing_tok")], Some(&key), false)).1;
+        events.extend(failed.clone());
+        events.extend(
+            events_during(|| {
+                decrypt_rich_rows(vec![rich_encrypted("failing_rich_tok")], Some(&key), false)
+            })
+            .1,
+        );
+        assert!(!events.is_empty());
+        for (level, line) in &events {
+            assert!(!line.contains("tok"), "{level}: {line}");
+        }
+        // The failure itself is still reported, only without the name.
+        assert!(
+            failed
+                .iter()
+                .any(|(level, line)| *level == tracing::Level::WARN
+                    && line.contains("decryption failed")),
+            "{failed:?}"
+        );
     }
 
     #[test]
