@@ -2390,7 +2390,9 @@ mod tests {
         let page = medium_page_ld(&ld).replace(">Ann</a>", ">A &lt;b&gt; &amp; B</a>");
         let out = strip_page_chrome(&page);
         assert!(out.contains("A &lt;b&gt; &amp; B</a> · <span "), "{out}");
-        assert!(!out.contains("<b>"), "{out}");
+        // The raw JSON-LD in the head keeps its text; the body has no real tag.
+        let body = out.split("</head>").nth(1).unwrap_or_default();
+        assert!(!body.contains("<b>"), "{out}");
     }
 
     #[test]
