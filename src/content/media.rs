@@ -371,6 +371,8 @@ const LOGIN_PHRASES: &[&str] = &[
     "login required",
     "requires login",
     "--cookies-from-browser or --cookies",
+    "only works when logged-in",
+    "use --cookies",
 ];
 
 /// Lowercased `stderr` lines with every URL token removed, so a keyword inside
@@ -534,6 +536,17 @@ fn sanitize_urls(text: &str) -> String {
 
 /// Largest Apple podcast enclosure nab will download (bytes).
 const APPLE_AUDIO_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Redirect hops allowed for an enclosure: podcast hosts chain 5+ tracking
+/// redirects (podtrac, pdst.fm, ...). Every hop is still SSRF-checked.
+const APPLE_AUDIO_MAX_REDIRECTS: u32 = 10;
+
+fn apple_audio_config() -> SafeFetchConfig {
+    SafeFetchConfig {
+        max_body_size: APPLE_AUDIO_MAX_BYTES,
+        max_redirects: APPLE_AUDIO_MAX_REDIRECTS,
+        prefer_markdown: false,
+    }
+}
 /// Largest iTunes lookup response nab will read (bytes).
 const LOOKUP_MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -768,11 +781,7 @@ async fn resolve_apple_episode(url: &str) -> Result<Option<AppleEpisode>> {
 /// Returns the ffmpeg demuxer for the file; anything but plain audio is refused.
 async fn download_apple_audio(audio_url: &str, dest: &Path) -> Result<&'static str> {
     let url = apple_audio_url(audio_url)?;
-    let cfg = SafeFetchConfig {
-        max_body_size: APPLE_AUDIO_MAX_BYTES,
-        prefer_markdown: false,
-        ..SafeFetchConfig::default()
-    };
+    let cfg = apple_audio_config();
     let resp = AcceleratedClient::new()?
         .fetch_safe(url.as_str(), &cfg)
         .await
@@ -1132,6 +1141,25 @@ mod tests {
             sanitize_urls("x https://h.example:8443/a/b.mp3?t=1 y"),
             "x https://h.example:8443/a/b.mp3 y"
         );
+    }
+
+    #[test]
+    fn vimeo_login_error_gets_the_cookie_retry() {
+        // exact line from yt-dlp 2026.08.19 on a Vimeo URL
+        let s = "WARNING: Your yt-dlp version (2026.01.01) is older than 90 days!\n\
+                 ERROR: [vimeo] 76979871: The web client only works when logged-in. \
+                 Use --cookies, --cookies-from-browser, --netrc, --netrc-cmd or \
+                 --netrc-location to provide account credentials";
+        assert_eq!(classify_stderr(s), FailureKind::NeedsLogin);
+        assert_eq!(next_attempt(&failed(s), false, true), Retry::WithCookies);
+    }
+
+    #[test]
+    fn enclosure_download_allows_a_podcast_tracking_chain() {
+        // podtrac -> pdst.fm -> vpixl -> pscrb.fm -> swap.fm -> host is 6+ hops
+        let cfg = apple_audio_config();
+        assert!(cfg.max_redirects >= 7, "{}", cfg.max_redirects);
+        assert_eq!(cfg.max_body_size, APPLE_AUDIO_MAX_BYTES);
     }
 
     #[test]
