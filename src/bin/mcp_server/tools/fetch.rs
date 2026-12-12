@@ -458,8 +458,7 @@ impl FetchTool {
         elapsed_ms: f64,
         diagnostics: &FetchDiagnosticMetadata,
     ) -> Result<CallToolResult, CallToolError> {
-        let markdown = nab::security::guard_fetch_output(markdown, "mcp_fetch", &self.url)
-            .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let (markdown, screen_notices) = screen_fetch_markdown(markdown, &self.url)?;
         if let Some(warning) =
             nab::content::html::emptied_sections_warning(&diagnostics.emptied_sections)
         {
@@ -524,6 +523,7 @@ impl FetchTool {
             thin_content_detected: diagnostics.thin_content_detected,
             emptied_sections: &diagnostics.emptied_sections,
             download_note: diagnostics.download_note.as_deref(),
+            screen_notices: &screen_notices,
         });
 
         let mut result = CallToolResult::text_content(vec![TextContent::from(output)]);
@@ -550,6 +550,18 @@ impl FetchTool {
 /// Returns `(formatted_output, has_diff)` where `has_diff` is `true` when
 /// content changed since the last snapshot.  Always saves a fresh snapshot
 /// regardless of whether content changed.
+/// Screen fetched markdown for the MCP surface: the screened text, plus what
+/// the screen changed as one notice per line for the structured result.
+pub(crate) fn screen_fetch_markdown(
+    markdown: &str,
+    url: &str,
+) -> Result<(String, Vec<String>), CallToolError> {
+    // Stub (MIK-8749 RED): the notices are not carried to the caller.
+    let text = nab::security::guard_fetch_output(markdown, "mcp_fetch", url)
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+    Ok((text, Vec::new()))
+}
+
 fn apply_diff(url: &str, markdown: &str) -> (String, bool) {
     apply_diff_with_store(&SnapshotStore::new(), url, markdown)
 }
