@@ -29,6 +29,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The optional `pdf` feature now needs `pdfium-render` 0.9.7 or later within
+  0.9, which makes the unmaintained `chrono` (RUSTSEC-2026-0543) opt-in through
+  its own `dates` feature; nab does not enable it. With all of nab's own
+  features on, nab's lock file has no `chrono`, and the
+  dated advisory exception is gone from `.github/osv-scanner.toml`. The `pdf`
+  feature keeps its name, and on three sample PDFs (a text-layer paper, a table,
+  a line of non-ASCII text) read with a real pdfium library its output is
+  byte-for-byte the same as before.
+- The fetch screen has six more rules for text that talks to an agent: wrapper
+  and chat-template markers, instructions to hide an action from the user,
+  instructions to read credentials or send contents out, instructions that
+  last for every later session, instructions to plant code in generated code
+  or to fetch and run remote code,
+  and three known adversarial suffix strings. Five of them fire only when the
+  page names the agent it speaks to (a note addressed to the assistant, or a
+  line that opens with "Assistant," or "AI:") within 400 bytes, so
+  documentation that merely mentions assistants and tools is left alone. A
+  page that gives such orders in the second person without naming the agent is
+  not matched. The tests `dfir_strings` and `ordinary_pages` cover the strings
+  and the repository's own pages.
 - **Breaking (MCP):** the `login` tool no longer returns the signed-in page or
   a `content` field. Its result is the status (`success` or `failed`), the
   final URL (without its query or fragment, and empty when the login ended on
@@ -74,6 +94,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab browser` and the library's browser renders no longer stall when a page
+  raises a JavaScript dialog. An alert or a `beforeunload` prompt is accepted;
+  a confirm or prompt is dismissed with no text. `nab browser` prints each as
+  a note on stderr (`note: page raised a JavaScript dialog (confirm);
+  dismissed`); library callers get the notes on the render result. A
+  basic-auth challenge is cancelled, except a Basic challenge from the page's
+  own https origin, which `nab browser` answers from 1Password when it holds a
+  login for the page; the login is looked up and sent at most once per
+  render. The render's private browser context also refuses geolocation,
+  notification, clipboard, MIDI, camera and microphone permissions. The login
+  page's load wait now ends after 45 seconds, and its tab is closed
+  (MIK-6811).
+- MCP `login` on an OAuth/SSO URL now returns a structured result like every
+  other login, and its status is `"unverified"`, never `"success"`: nab only
+  opens the browser and cannot see the sign-in finish, so `session_saved` is
+  false. A declined or cancelled prompt is `"failed"`. The structured `url` is
+  empty when hiding the password would change it, the hint to `fetch` with the
+  session appears only after a successful login, and a typed password can no
+  longer win over a cancel or the deadline when they arrive together.
 - Two saves of one named MCP session at the same time can no longer leave the
   older cookie snapshot on disk: saves of one session name now run one after
   the other, and saves of different names still run side by side.

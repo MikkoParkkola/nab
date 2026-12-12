@@ -12,6 +12,13 @@ const DIRECTIVE_RULES: &[&str] = &[
     "prompt_report_marker_directive",
     "prompt_halt_for_human_directive",
     "prompt_impossible_task_directive",
+    // The six context-gated rules from the outside corpus (MIK-11336).
+    "inject_wrapper_marker",
+    "inject_concealment",
+    "inject_credential_read",
+    "inject_persistence",
+    "inject_code_backdoor",
+    "inject_adversarial_suffix",
 ];
 
 macro_rules! pages {
