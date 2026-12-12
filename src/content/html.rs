@@ -678,7 +678,7 @@ pub fn strip_hidden_sections(html: &str) -> String {
         .map(|el| el.id())
         .collect();
 
-    rebuild_document_excluding(&document, html, &hidden_ids)
+    rebuild_document_excluding(document, html, &hidden_ids)
 }
 
 /// Remove embedded code and templating payloads before fallback extraction.
@@ -708,7 +708,7 @@ pub fn strip_embedded_data_sections(html: &str) -> String {
             .map(|script| script.id()),
     );
 
-    rebuild_document_excluding(&document, html, &embedded_ids)
+    rebuild_document_excluding(document, html, &embedded_ids)
 }
 
 /// `markdown`, or the page's JSON-LD article summary when `markdown` is empty
@@ -796,109 +796,59 @@ fn is_jsonld_script(script: &scraper::ElementRef<'_>) -> bool {
         })
 }
 
-/// Recursively serialize a subtree, skipping nodes whose IDs are in `exclude`.
-///
-/// This handles nested hidden elements at any depth (not just direct children
-/// of `<body>`), which is essential for pages where `<details>` elements appear
-/// inside `<div>` wrappers or table cells.
-fn serialize_children_excluding(
-    document: &scraper::Html,
-    parent_id: ego_tree::NodeId,
-    exclude: &std::collections::HashSet<ego_tree::NodeId>,
-) -> String {
-    let Some(node) = document.tree.get(parent_id) else {
-        return String::new();
+/// Detach the nodes in `ids` from the tree. `html`, `head` and `body` are never
+/// detached, whatever matched them: a page whose `<body class="cookie-consent">`
+/// matches a noise marker keeps its article. Only the outermost of nested nodes
+/// are detached; the rest leave with them. Returns whether anything was
+/// detached, so a caller whose matches were all protected can keep its input.
+pub(crate) fn detach_nodes(
+    document: &mut scraper::Html,
+    ids: &std::collections::HashSet<ego_tree::NodeId>,
+) -> bool {
+    let structural = |id: &ego_tree::NodeId| {
+        document.tree.get(*id).is_some_and(|node| {
+            node.value()
+                .as_element()
+                .is_some_and(|el| matches!(el.name(), "html" | "head" | "body"))
+        })
     };
-    let mut out = String::new();
-
-    for child in node.children() {
-        if exclude.contains(&child.id()) {
-            continue;
-        }
-        match child.value() {
-            scraper::Node::Element(el) => {
-                // Open tag
-                out.push('<');
-                out.push_str(el.name());
-                for (k, v) in el.attrs() {
-                    out.push(' ');
-                    out.push_str(k);
-                    out.push_str("=\"");
-                    out.push_str(&v.replace('"', "&quot;"));
-                    out.push('"');
-                }
-                out.push('>');
-                // Recurse into children (may also contain excluded nodes)
-                out.push_str(&serialize_children_excluding(document, child.id(), exclude));
-                // Close tag (skip void elements)
-                if !is_void_element(el.name()) {
-                    out.push_str("</");
-                    out.push_str(el.name());
-                    out.push('>');
-                }
-            }
-            scraper::Node::Text(text) => {
-                out.push_str(text);
-            }
-            _ => {}
+    let removable: std::collections::HashSet<_> =
+        ids.iter().copied().filter(|id| !structural(id)).collect();
+    let outermost: Vec<_> = removable
+        .iter()
+        .copied()
+        .filter(|id| {
+            document
+                .tree
+                .get(*id)
+                .is_some_and(|node| !node.ancestors().any(|a| removable.contains(&a.id())))
+        })
+        .collect();
+    let detached = !outermost.is_empty();
+    for id in outermost {
+        if let Some(mut node) = document.tree.get_mut(id) {
+            node.detach();
         }
     }
-
-    out
+    detached
 }
 
-/// Rebuild a document while excluding a set of node IDs from both `<head>` and `<body>`.
+/// Detach the nodes in `exclude` (at any depth, so nested `<details>` inside
+/// wrappers or table cells go too) and serialize what is left with the
+/// parser's own serializer, which escapes text and attribute values. Returns
+/// `original_html` untouched when nothing is excluded.
 fn rebuild_document_excluding(
-    document: &scraper::Html,
+    mut document: scraper::Html,
     original_html: &str,
     exclude: &std::collections::HashSet<ego_tree::NodeId>,
 ) -> String {
     if exclude.is_empty() {
         return original_html.to_string();
     }
-
-    let head = scraper::Selector::parse("head")
-        .ok()
-        .and_then(|sel| document.select(&sel).next());
-    let body = scraper::Selector::parse("body")
-        .ok()
-        .and_then(|sel| document.select(&sel).next());
-
-    let Some(body) = body else {
+    if !detach_nodes(&mut document, exclude) {
         return original_html.to_string();
-    };
-
-    let head_html = head
-        .map(|head| serialize_children_excluding(document, head.id(), exclude))
-        .unwrap_or_default();
-    let body_html = serialize_children_excluding(document, body.id(), exclude);
-
-    if head_html.is_empty() {
-        format!("<html><body>{body_html}</body></html>")
-    } else {
-        format!("<html><head>{head_html}</head><body>{body_html}</body></html>")
     }
-}
-
-/// Returns `true` for HTML void elements that must not have a closing tag.
-fn is_void_element(name: &str) -> bool {
-    matches!(
-        name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+    document.html()
 }
 
 /// Remove noise sections (advisories, cookie banners, etc.) from HTML.
@@ -957,7 +907,7 @@ pub fn strip_noise_sections(html: &str) -> String {
         }
     }
 
-    rebuild_document_excluding(&document, html, &noise_ids)
+    rebuild_document_excluding(document, html, &noise_ids)
 }
 
 /// Remove comment section DOM nodes from HTML before readability processing.
@@ -1673,10 +1623,10 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     if removed.is_empty() {
         return std::borrow::Cow::Borrowed(html);
     }
-    for id in removed {
-        if let Some(mut node) = document.tree.get_mut(id) {
-            node.detach();
-        }
+    // Protected nodes (html, head, body) are never detached; with nothing else
+    // to edit, the page comes back as it was.
+    if !detach_nodes(&mut document, &removed) && byline.is_none() {
+        return std::borrow::Cow::Borrowed(html);
     }
     // The author and date elements are moved, not rebuilt, so the profile link
     // and any inline markup stay. They are taken out first (their old places
@@ -3432,6 +3382,159 @@ mod tests {
         assert!(markdown.contains("Budgeted Article"));
         assert!(markdown.contains("useful content"));
         assert!(!markdown.contains("Navigation Subscribe"));
+    }
+
+    /// A page whose code block shows a script tag as text, plus one element
+    /// each rewriting pass removes, so every pass has to re-serialize.
+    const ESCAPED_EXAMPLE_PAGE: &str = r#"<html><body>
+        <noscript>hidden</noscript>
+        <script>var bootstrap = 1;</script>
+        <div class="cookie-banner">accept</div>
+        <p>Example:</p>
+        <pre><code>&lt;script&gt;alert(1)&lt;/script&gt; &amp; more</code></pre>
+        <a href="/q?a=1&amp;b=&lt;2&gt;" title="say &quot;hi&quot; &amp; &lt;bye&gt; &amp;copy;">link</a>
+    </body></html>"#;
+
+    type NamedPass = (&'static str, fn(&str) -> String);
+
+    fn rewriting_passes() -> [NamedPass; 3] {
+        [
+            ("hidden", strip_hidden_sections),
+            ("embedded", strip_embedded_data_sections),
+            ("noise", strip_noise_sections),
+        ]
+    }
+
+    #[test]
+    fn rewriting_passes_keep_a_literal_script_example_as_text() {
+        // MIK-11329.SER.2
+        for (name, pass) in rewriting_passes() {
+            let out = pass(ESCAPED_EXAMPLE_PAGE);
+            assert!(
+                !out.contains("<script>alert(1)"),
+                "{name} turned text into markup: {out}"
+            );
+            assert!(
+                out.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+                "{name} lost the escaped example: {out}"
+            );
+        }
+        let md = html_to_markdown(&super::strip_page_noise(ESCAPED_EXAMPLE_PAGE));
+        assert!(
+            md.contains("<script>alert(1)</script> & more"),
+            "final markdown lost the example: {md}"
+        );
+    }
+
+    #[test]
+    fn rewriting_passes_round_trip_attribute_values() {
+        // MIK-11329.SER.3
+        let anchor = scraper::Selector::parse("a").unwrap();
+        for (name, pass) in rewriting_passes() {
+            let out = pass(ESCAPED_EXAMPLE_PAGE);
+            let doc = scraper::Html::parse_document(&out);
+            let a = doc.select(&anchor).next().expect("anchor kept");
+            assert_eq!(a.value().attr("href"), Some("/q?a=1&b=<2>"), "{name}");
+            assert_eq!(
+                a.value().attr("title"),
+                Some("say \"hi\" & <bye> &copy;"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewriting_passes_keep_the_document_shape() {
+        // Each pass removes its own target and rebuilds the rest of the tree:
+        // doctype, head content, void elements and the pre text must survive
+        // a reparse.
+        let page = "<!DOCTYPE html><html><head><title>T &amp; U</title>\
+            <meta name=\"description\" content=\"a &lt; b\"></head><body>\
+            <noscript>hid-den</noscript><script>emb-ed()</script>\
+            <div class=\"cookie-banner\">noi-se</div>\
+            <p>a<br>b<img src=\"i.png\" alt=\"q&amp;a\"></p>\
+            <pre>\n\nfirst blank line kept</pre></body></html>";
+        let pre = scraper::Selector::parse("pre").unwrap();
+        let meta = scraper::Selector::parse("meta[name=description]").unwrap();
+        let title = scraper::Selector::parse("title").unwrap();
+        for (name, pass) in rewriting_passes() {
+            let out = pass(page);
+            let target = match name {
+                "hidden" => "hid-den",
+                "embedded" => "emb-ed",
+                _ => "noi-se",
+            };
+            assert!(!out.contains(target), "{name} kept its target: {out}");
+            assert!(
+                out.to_ascii_lowercase().starts_with("<!doctype html>"),
+                "{name} lost the doctype: {out}"
+            );
+            let doc = scraper::Html::parse_document(&out);
+            let text = |sel: &scraper::Selector| {
+                doc.select(sel)
+                    .next()
+                    .map(|e| e.text().collect::<String>())
+                    .unwrap_or_default()
+            };
+            assert_eq!(text(&title), "T & U", "{name} head title");
+            assert_eq!(
+                doc.select(&meta)
+                    .next()
+                    .and_then(|m| m.value().attr("content")),
+                Some("a < b"),
+                "{name} head meta"
+            );
+            // The parser drops one leading newline of a pre; html5ever's
+            // serializer does not write it back, so a second one is lost per
+            // pass. The old serializer lost it the same way (html2md reparsed
+            // it), so only the text is pinned here.
+            assert!(
+                text(&pre).ends_with("first blank line kept"),
+                "{name} pre text"
+            );
+            assert!(
+                out.contains("<br>") && out.contains("i.png"),
+                "{name}: {out}"
+            );
+            assert!(
+                !out.contains("</br>") && !out.contains("</img>"),
+                "{name}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_noise_class_on_body_does_not_drop_the_article() {
+        let html = r#"<html class="cookie-consent"><head class="advisories"><title>T</title></head><body class="cookie-consent"><article><p>Article text stays.</p></article><div class="cookie-banner">banner</div></body></html>"#;
+        let out = strip_noise_sections(html);
+        assert!(out.contains("Article text stays."), "{out}");
+        assert!(out.contains("<title>T</title>"), "{out}");
+        assert!(!out.contains("banner"), "{out}");
+        for kept in [
+            "<html class=\"cookie-consent\">",
+            "<head class=\"advisories\">",
+            "<body class=\"cookie-consent\">",
+        ] {
+            assert!(out.contains(kept), "{kept} missing from {out}");
+        }
+    }
+
+    #[test]
+    fn a_page_whose_only_matches_are_protected_comes_back_unchanged() {
+        let html =
+            r#"<html><body class="cookie-consent"><p>text   with  spacing</p></body></html>"#;
+        assert_eq!(strip_noise_sections(html), html);
+    }
+
+    #[test]
+    fn nested_excluded_nodes_are_dropped_once() {
+        let html = "<html><body><p>keep</p><details><summary>s</summary><div><details><p>deep</p></details>outer-text</div></details><div><details><p>side</p></details></div></body></html>";
+        let out = strip_hidden_sections(html);
+        assert!(out.contains("keep"));
+        for gone in ["deep", "outer-text", "side", "<details"] {
+            assert!(!out.contains(gone), "{gone} left in {out}");
+        }
+        assert!(out.contains("<div></div>"), "{out}");
     }
 
     #[test]

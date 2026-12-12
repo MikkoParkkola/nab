@@ -336,74 +336,12 @@ fn extract_wordpress_article(html: &str) -> Option<Article> {
 }
 
 fn strip_selected_noise(html: &str, selector: &Selector) -> String {
-    let document = Html::parse_fragment(html);
-    let excluded_ids = document
-        .select(selector)
-        .map(|el| el.id())
-        .collect::<std::collections::HashSet<_>>();
-
-    serialize_children_excluding(&document, document.root_element().id(), &excluded_ids)
-}
-
-fn serialize_children_excluding(
-    document: &Html,
-    parent_id: ego_tree::NodeId,
-    exclude: &std::collections::HashSet<ego_tree::NodeId>,
-) -> String {
-    let Some(node) = document.tree.get(parent_id) else {
-        return String::new();
-    };
-    let mut out = String::new();
-
-    for child in node.children() {
-        if exclude.contains(&child.id()) {
-            continue;
-        }
-        match child.value() {
-            scraper::Node::Element(el) => {
-                out.push('<');
-                out.push_str(el.name());
-                for (k, v) in el.attrs() {
-                    out.push(' ');
-                    out.push_str(k);
-                    out.push_str("=\"");
-                    out.push_str(&v.replace('"', "&quot;"));
-                    out.push('"');
-                }
-                out.push('>');
-                out.push_str(&serialize_children_excluding(document, child.id(), exclude));
-                if !is_void_element(el.name()) {
-                    out.push_str("</");
-                    out.push_str(el.name());
-                    out.push('>');
-                }
-            }
-            scraper::Node::Text(text) => out.push_str(text),
-            _ => {}
-        }
-    }
-
-    out
-}
-
-fn is_void_element(name: &str) -> bool {
-    matches!(
-        name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+    let mut document = Html::parse_fragment(html);
+    let excluded_ids: std::collections::HashSet<_> =
+        document.select(selector).map(|el| el.id()).collect();
+    crate::content::html::detach_nodes(&mut document, &excluded_ids);
+    // The parser's serializer escapes text and attribute values (MIK-11329).
+    document.root_element().inner_html()
 }
 
 fn escape_html_text(text: &str) -> String {
@@ -659,6 +597,29 @@ mod tests {
 
     static DIV_SELECTOR: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("div").expect("static div selector"));
+
+    /// MIK-11329: the noise strip re-serializes the tree, so decoded text and
+    /// attribute values must be escaped again.
+    #[test]
+    fn strip_selected_noise_keeps_escaped_text_and_attributes() {
+        let html = r#"<div class="x">gone</div><pre>&lt;b&gt;bold&lt;/b&gt; &amp; co</pre><a href="/q?a=1&amp;b=&lt;2&gt;">l</a>"#;
+        let out = strip_selected_noise(html, &DIV_SELECTOR);
+        assert!(!out.contains("gone"));
+        assert!(!out.contains("<b>bold"), "text became markup: {out}");
+        let doc = Html::parse_fragment(&out);
+        let anchor = Selector::parse("a").unwrap();
+        let href = doc
+            .select(&anchor)
+            .next()
+            .and_then(|a| a.value().attr("href"));
+        assert_eq!(href, Some("/q?a=1&b=<2>"));
+        let pre = Selector::parse("pre").unwrap();
+        let pre_text = doc
+            .select(&pre)
+            .next()
+            .map(|p| p.text().collect::<String>());
+        assert_eq!(pre_text.as_deref(), Some("<b>bold</b> & co"));
+    }
 
     /// MIK-9752 review: indentation between elements is not text, so it
     /// cannot force the plain-text fallback that drops headings and links.
