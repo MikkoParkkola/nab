@@ -887,6 +887,10 @@ fn render_availability(cfg: &FetchConfig, session_cookies: bool) -> RenderAvaila
 /// Decide what a detected challenge means for this fetch, from the page as
 /// converted to markdown. The conversion is local and repeated later by the
 /// normal path; it only runs for a challenge in `Auto` mode, which is rare.
+///
+/// `can_recover` is true for markdown output, the only path that runs Next.js
+/// chunk recovery and applies the thin-content guard. Raw HTML and link lists
+/// keep their own length check: only a whole-page interstitial is judged there.
 async fn decide_waf(
     cfg: &FetchConfig,
     kind: Option<&nab::waf::ChallengeKind>,
@@ -894,7 +898,7 @@ async fn decide_waf(
     body_bytes: &bytes::Bytes,
     raw_text: &str,
     session_cookies: bool,
-    _can_recover: bool,
+    can_recover: bool,
 ) -> Result<WafOutcome> {
     let Some(kind) = kind else {
         return Ok(WafOutcome::Continue);
@@ -903,9 +907,14 @@ async fn decide_waf(
         return Ok(WafOutcome::Continue);
     }
     // A metadata-only Next.js shell is repaired by chunk recovery in the normal
-    // path below; a real interstitial carries no `__NEXT_DATA__`, so leave this
-    // page to that path, as before.
-    if body_bytes.len() > 5_000 && nab::content::spa_extract::is_nextjs_metadata_only(raw_text) {
+    // path below, so a widget marker on it must not reject it first. A
+    // confirmed whole-page interstitial is never exempted: it may carry an empty
+    // `__NEXT_DATA__` too, and nothing recovers it.
+    if can_recover
+        && !is_full_page_interstitial(kind, raw_text)
+        && body_bytes.len() > 5_000
+        && nab::content::spa_extract::is_nextjs_metadata_only(raw_text)
+    {
         return Ok(WafOutcome::Continue);
     }
     let converted = convert_body_to_markdown(
@@ -916,14 +925,15 @@ async fn decide_waf(
         cfg.html_options,
     )
     .await?;
-    let guard_thin = extraction_exit_error(
-        Some(content_type),
-        raw_text,
-        body_bytes.len(),
-        &converted.markdown,
-        converted.quality.as_ref(),
-    )
-    .is_some();
+    let guard_thin = can_recover
+        && extraction_exit_error(
+            Some(content_type),
+            raw_text,
+            body_bytes.len(),
+            &converted.markdown,
+            converted.quality.as_ref(),
+        )
+        .is_some();
     Ok(waf_outcome(
         Some(kind),
         cfg.waf_mode,
@@ -934,7 +944,6 @@ async fn decide_waf(
             guard_thin,
         ),
         render_availability(cfg, session_cookies),
-        &cfg.url,
     ))
 }
 
@@ -948,7 +957,6 @@ fn waf_outcome(
     mode: WafMode,
     empty: bool,
     render: RenderAvailability,
-    url: &str,
 ) -> WafOutcome {
     let Some(kind) = kind else {
         return WafOutcome::Continue;
@@ -960,13 +968,11 @@ fn waf_outcome(
         RenderAvailability::Ready => WafOutcome::Render,
         RenderAvailability::NoCdp => WafOutcome::Fail(challenge_message(
             kind,
-            url,
             "this page needs a real browser, and nab cannot read it without one.",
             true,
         )),
         RenderAvailability::Blocked(option) => WafOutcome::Fail(challenge_message(
             kind,
-            url,
             &format!(
                 "this page needs a real browser, and the browser render cannot honour {option}, so nab did not hand it over."
             ),
@@ -975,24 +981,16 @@ fn waf_outcome(
     }
 }
 
-/// Single-quote a value for a shell command line.
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', r"'\''"))
-}
-
-/// The error for a challenge nab cannot get past, with the next commands.
-fn challenge_message(
-    kind: &nab::waf::ChallengeKind,
-    url: &str,
-    lead: &str,
-    offer_render: bool,
-) -> String {
-    let quoted = shell_quote(url);
+/// The error for a challenge nab cannot get past, with the next steps. It names
+/// no replacement command: a rebuilt command line would drop the caller's other
+/// options, and once a CDP endpoint is configured the render runs by itself.
+fn challenge_message(kind: &nab::waf::ChallengeKind, lead: &str, offer_cdp: bool) -> String {
     let mut steps = Vec::new();
-    if offer_render {
-        steps.push(format!(
-            "nab fetch --render {quoted}  (needs NAB_BROWSER_CDP_WS set to a local Chrome CDP endpoint, or --browser-cdp-url)"
-        ));
+    if offer_cdp {
+        steps.push(
+            "set NAB_BROWSER_CDP_WS to a local Chrome CDP endpoint (or pass --browser-cdp-url), then run the same command again, keeping every option: nab renders the page itself"
+                .to_string(),
+        );
     }
     steps.push(
         "pass the challenge in your own browser, then run the same command again with --cookies chrome (brave, firefox or safari also work in place of chrome) and keep every other option"
@@ -1008,10 +1006,9 @@ fn challenge_message(
 }
 
 /// The error when the browser render still returned the challenge page.
-pub(super) fn rendered_challenge_message(kind: &nab::waf::ChallengeKind, url: &str) -> String {
+pub(super) fn rendered_challenge_message(kind: &nab::waf::ChallengeKind) -> String {
     challenge_message(
         kind,
-        url,
         "the browser render returned the challenge page again, so nab did not print it.",
         false,
     )
@@ -2198,7 +2195,7 @@ mod tests {
         RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, emptied_sections_diagnostic,
         enrich_with_ocr_using, json_output, render_blocker, rendered_challenge_message,
-        resolve_waf, shell_quote, still_a_challenge, waf_outcome,
+        resolve_waf, still_a_challenge, waf_outcome,
     };
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
@@ -2497,22 +2494,16 @@ mod tests {
         for page in [CLOUDFLARE_PAGE, DATADOME_PAGE, AWS_CHALLENGE_PAGE] {
             let kind = detected(page);
             assert_eq!(
-                waf_outcome(
-                    Some(&kind),
-                    WafMode::Auto,
-                    true,
-                    RenderAvailability::Ready,
-                    URL
-                ),
+                waf_outcome(Some(&kind), WafMode::Auto, true, RenderAvailability::Ready),
                 WafOutcome::Render,
                 "{kind:?}"
             );
         }
     }
 
-    fn fail_message(page: &str, render: RenderAvailability, url: &str) -> String {
+    fn fail_message(page: &str, render: RenderAvailability) -> String {
         let kind = detected(page);
-        match waf_outcome(Some(&kind), WafMode::Auto, true, render, url) {
+        match waf_outcome(Some(&kind), WafMode::Auto, true, render) {
             WafOutcome::Fail(message) => message,
             other => panic!("expected Fail, got {other:?}"),
         }
@@ -2525,7 +2516,7 @@ mod tests {
             (DATADOME_PAGE, "DataDome"),
             (AWS_CHALLENGE_PAGE, "AWS WAF"),
         ] {
-            let message = fail_message(page, RenderAvailability::NoCdp, URL);
+            let message = fail_message(page, RenderAvailability::NoCdp);
             assert!(message.contains(vendor), "{message}");
             // Once a CDP endpoint is configured the render runs by itself, so
             // the step is to configure it and rerun: no replacement command.
@@ -2553,7 +2544,6 @@ mod tests {
         let message = fail_message(
             CLOUDFLARE_PAGE,
             RenderAvailability::Blocked("--proxy".into()),
-            URL,
         );
         assert!(message.contains("cannot honour --proxy"), "{message}");
         assert!(message.contains("Cloudflare challenge"), "{message}");
@@ -2566,24 +2556,9 @@ mod tests {
     }
 
     #[test]
-    fn challenge_messages_never_contain_the_url() {
-        // The message used to interpolate the URL into a command line; it names
-        // no replacement command now, so nothing from the URL can reach a shell.
-        let url = "https://example.org/a b?x=$(touch pwned)&y='q';`id`";
-        for availability in [
-            RenderAvailability::NoCdp,
-            RenderAvailability::Blocked("--tor".into()),
-        ] {
-            let message = fail_message(CLOUDFLARE_PAGE, availability, url);
-            assert!(!message.contains("pwned"), "{message}");
-            assert!(!message.contains("example.org"), "{message}");
-        }
-    }
-
-    #[test]
     fn a_rendered_challenge_is_reported_without_offering_the_render_again() {
         let kind = detected(CLOUDFLARE_PAGE);
-        let message = rendered_challenge_message(&kind, URL);
+        let message = rendered_challenge_message(&kind);
         assert!(
             message.contains("returned the challenge page again"),
             "{message}"
@@ -2601,7 +2576,7 @@ mod tests {
             RenderAvailability::Blocked("--tor".into()),
         ] {
             assert_eq!(
-                waf_outcome(Some(&kind), WafMode::Auto, false, render, URL),
+                waf_outcome(Some(&kind), WafMode::Auto, false, render),
                 WafOutcome::Continue
             );
         }
@@ -2612,13 +2587,13 @@ mod tests {
         let kind = detected(CLOUDFLARE_PAGE);
         for mode in [WafMode::Off, WafMode::Replay, WafMode::Js, WafMode::Browser] {
             assert_eq!(
-                waf_outcome(Some(&kind), mode, true, RenderAvailability::Ready, URL),
+                waf_outcome(Some(&kind), mode, true, RenderAvailability::Ready),
                 WafOutcome::Continue,
                 "{mode:?}"
             );
         }
         assert_eq!(
-            waf_outcome(None, WafMode::Auto, true, RenderAvailability::Ready, URL),
+            waf_outcome(None, WafMode::Auto, true, RenderAvailability::Ready),
             WafOutcome::Continue
         );
     }
@@ -2855,7 +2830,6 @@ mod tests {
         let message = fail_message(
             CLOUDFLARE_PAGE,
             RenderAvailability::Blocked("--proxy".into()),
-            URL,
         );
         // No rebuilt command line that would drop --proxy, --tor, --format ...
         assert!(!message.contains("nab fetch --cookies"), "{message}");

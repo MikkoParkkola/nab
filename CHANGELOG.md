@@ -70,18 +70,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a proxy from a flag or from `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`,
   `--tor`, any `--cookies` value other than the default `auto`, browser
   cookies the fetch itself sent, `--headers`, custom headers or body, raw HTML,
-  a binary `-o` file and similar); then, and without an
-  endpoint, it stops with an error that names the challenge and the commands to
-  try (`nab fetch --render`, which is offered only when nothing blocks it, or
-  the same command again with `--cookies` from a browser). A page that is
-  still a challenge after the
-  render is an error, never output; a rendered page with real content is
-  printed as usual. A page with real content that merely carries a challenge
+  a binary `-o` file and similar); then, and without an endpoint, it stops with
+  an error that names the challenge, the option that blocked the render, and
+  the next step: set up a CDP endpoint and run the same command again, or run
+  it again with `--cookies` from a browser. A page that is still a challenge
+  after the render is an error, never output; a rendered page with real content
+  is printed as usual. A page with real content that merely carries a challenge
   marker, such as a login form with a Turnstile widget, is returned as before.
   `--waf-mode replay` still reports its solver error. DataDome challenge pages
-  (`captcha-delivery.com`) and Cloudflare challenges served from the page's own
-  origin are now detected. The unused "replay solver returned
-  algo=..." line is gone.
+  (a script or iframe from `captcha-delivery.com`) and Cloudflare challenges
+  served from the page's own origin are now detected, from the page's markup,
+  not from text that merely quotes their names. The unused "replay solver
+  returned algo=..." line is gone.
 - `nab fetch --render` now applies the address flags given to `nab fetch`
   (`--allow-private-ips`, `--allow-private-ip`), as a plain fetch does, instead
   of the environment's policy alone. A private address is still refused

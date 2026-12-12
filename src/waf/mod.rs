@@ -109,27 +109,76 @@ where
 }
 
 /// Markup only a Cloudflare challenge page carries, served from the page's own
-/// origin or hosted: the `orchestrate/chl_page` script, the `_cf_chl_opt`
-/// options object and the `cf-chl-` form fields. Cloudflare's passive
-/// `challenge-platform/scripts/jsd` script is on ordinary pages and is not one.
+/// origin or hosted. Read from markup roles, never from text on the page (a
+/// support article may quote these names):
+/// * a `<script src>` pointing at `/orchestrate/chl_page/`;
+/// * an inline `<script>` that sets `_cf_chl_opt` or loads that path;
+/// * an `id`, `name` or `class` value containing `cf-chl-`.
+///
+/// Cloudflare's passive `challenge-platform/scripts/jsd` script is on ordinary
+/// pages and is not one.
 fn has_cloudflare_challenge_markup(html: &str) -> bool {
-    html.contains("/orchestrate/chl_page/")
-        || html.contains("_cf_chl_opt")
-        || html.contains("cf-chl-")
+    // An ordinary page has none of the names: skip the parse.
+    if !(html.contains("_cf_chl_opt")
+        || html.contains("/orchestrate/chl_page/")
+        || html.contains("cf-chl-"))
+    {
+        return false;
+    }
+    let document = scraper::Html::parse_document(html);
+    let (Ok(scripts), Ok(named)) = (
+        scraper::Selector::parse("script"),
+        scraper::Selector::parse("[id], [name], [class]"),
+    ) else {
+        return false;
+    };
+    let in_script = document
+        .select(&scripts)
+        .any(|script| match script.value().attr("src") {
+            Some(src) => src.contains("/orchestrate/chl_page/"),
+            None => {
+                let code: String = script.text().collect();
+                code.contains("_cf_chl_opt") || code.contains("/orchestrate/chl_page/")
+            }
+        });
+    in_script
+        || document.select(&named).any(|element| {
+            ["id", "name", "class"]
+                .into_iter()
+                .filter_map(|attribute| element.value().attr(attribute))
+                .any(|value| value.contains("cf-chl-"))
+        })
 }
 
-/// Whether `host` appears as the URL of a resource (`src=`, `href=`) inside a
-/// tag, not as text on the page.
-fn has_resource_url(html: &str, host: &str) -> bool {
-    html.match_indices(host).any(|(at, _)| {
-        let before = &html[..at];
-        let Some(tag_start) = before.rfind('<') else {
-            return false;
-        };
-        let in_tag = before.rfind('>').is_none_or(|end| end < tag_start);
-        let tag = &before[tag_start..];
-        in_tag && (tag.contains("src=") || tag.contains("href="))
+/// Whether a `<script src>` or `<iframe src>` loads from `domain` or one of its
+/// subdomains: judged on the parsed URL's host, not on the text of the page, so
+/// a link, a quoted URL or a lookalike host does not count.
+fn has_resource_url(html: &str, domain: &str) -> bool {
+    if !html.contains(domain) {
+        return false;
+    }
+    let document = scraper::Html::parse_document(html);
+    let Ok(resources) = scraper::Selector::parse("script[src], iframe[src]") else {
+        return false;
+    };
+    document.select(&resources).any(|element| {
+        element
+            .value()
+            .attr("src")
+            .and_then(url_host)
+            .is_some_and(|host| host == domain || host.ends_with(&format!(".{domain}")))
     })
+}
+
+/// The lowercase host of an absolute or protocol-relative URL.
+fn url_host(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("//")
+        .or_else(|| url.split_once("://").map(|(_, rest)| rest))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
 }
 
 /// Whether the page is a whole-page interstitial, not a real page that only

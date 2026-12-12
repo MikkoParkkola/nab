@@ -88,7 +88,7 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
             converted.quality.as_ref(),
         )
     {
-        bail!(super::fetch::rendered_challenge_message(&kind, &cfg.url));
+        bail!(super::fetch::rendered_challenge_message(&kind));
     }
     let guarded =
         nab::security::guard_fetch_output(&converted.markdown, "cli_browser", &rendered.final_url)?;
