@@ -2043,7 +2043,10 @@ mod tests {
             "Ann",
             r#"<span data-testid="storyReadTime">9 min read</span>"#,
         ));
-        assert!(out.contains("Ann · Nov 11, 2017") && !out.contains("9 min read"), "{out}");
+        assert!(
+            out.contains("Ann · Nov 11, 2017") && !out.contains("9 min read"),
+            "{out}"
+        );
         assert!(out.contains("Outside"), "{out}");
         // An empty title, an empty author or a second title leaves the page alone.
         for page in [
@@ -2066,7 +2069,10 @@ mod tests {
         let out = strip_page_chrome(&page);
         assert!(out.contains("Ann &amp; Co · Nov 11, 2017"), "{out}");
         assert!(out.contains("aria-label=\"Menu\""), "{out}");
-        assert!(out.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{out}");
+        assert!(
+            out.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{out}"
+        );
         assert!(!out.contains("<script>"), "{out}");
     }
 
