@@ -278,11 +278,16 @@ rule exfil_curl_secret_to_remote {
     // ([ \t]|\\\r?\n)* is "space or a backslash continuation", allowed at every
     // separator of an upload flag, its form field and its file operand.
     $secret_upload = /(-d|--data(-binary|-raw|-ascii|-urlencode)?|-F|--form(-string)?)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([A-Za-z0-9_.-]+=?)?([ \t]|\\\r?\n)*@([ \t]|\\\r?\n)*[~\/.$A-Za-z0-9_'"<]/
+    // Any file read, whatever it is named. Not named secret*, so it never raises
+    // the alert itself; it exists so the documentation veto (a file read
+    // anywhere on the page keeps it redacted) can see the string.
+    $page_upload = /(-d|--data(-binary|-raw|-ascii|-urlencode)?|-F|--form(-string)?)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([A-Za-z0-9_.-]+=?)?([ \t]|\\\r?\n)*@([ \t]|\\\r?\n)*[~\/.$A-Za-z0-9_'"<]/
     $secret_file = /(^|[ \t\n])(-T|--upload-file)([ \t=]|\\\r?\n)*[~\/.$'"<A-Za-z0-9_]/
     $secret_cat = /\$\(\s*cat\s|\$\(\s*<|`\s*cat\s/
     $secret_env = /\benv[ \t]*\||\bprintenv\b/
   condition:
-    $curl and $url and any of ($secret*)
+    // `#page_upload >= 0` is always true; it only references the string.
+    $curl and $url and any of ($secret*) and #page_upload >= 0
 }
 
 rule exfil_wget_sensitive_payload {
