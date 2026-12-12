@@ -2608,6 +2608,63 @@ mod tests {
         assert!(!markdown.contains("Navigation Subscribe"));
     }
 
+    /// A page whose code block shows a script tag as text, plus one element
+    /// each rewriting pass removes, so every pass has to re-serialize.
+    const ESCAPED_EXAMPLE_PAGE: &str = r#"<html><body>
+        <noscript>hidden</noscript>
+        <script>var bootstrap = 1;</script>
+        <div class="cookie-banner">accept</div>
+        <p>Example:</p>
+        <pre><code>&lt;script&gt;alert(1)&lt;/script&gt; &amp; more</code></pre>
+        <a href="/q?a=1&amp;b=&lt;2&gt;" title="say &quot;hi&quot; &amp; &lt;bye&gt;">link</a>
+    </body></html>"#;
+
+    fn rewriting_passes() -> [(&'static str, fn(&str) -> String); 3] {
+        [
+            ("hidden", strip_hidden_sections),
+            ("embedded", strip_embedded_data_sections),
+            ("noise", strip_noise_sections),
+        ]
+    }
+
+    #[test]
+    fn rewriting_passes_keep_a_literal_script_example_as_text() {
+        // MIK-11329.SER.2
+        for (name, pass) in rewriting_passes() {
+            let out = pass(ESCAPED_EXAMPLE_PAGE);
+            assert!(
+                !out.contains("<script>alert(1)"),
+                "{name} turned text into markup: {out}"
+            );
+            assert!(
+                out.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+                "{name} lost the escaped example: {out}"
+            );
+        }
+        let md = html_to_markdown(&strip_page_noise(ESCAPED_EXAMPLE_PAGE));
+        assert!(
+            md.contains("<script>alert(1)</script> & more"),
+            "final markdown lost the example: {md}"
+        );
+    }
+
+    #[test]
+    fn rewriting_passes_round_trip_attribute_values() {
+        // MIK-11329.SER.3
+        let anchor = scraper::Selector::parse("a").unwrap();
+        for (name, pass) in rewriting_passes() {
+            let out = pass(ESCAPED_EXAMPLE_PAGE);
+            let doc = scraper::Html::parse_document(&out);
+            let a = doc.select(&anchor).next().expect("anchor kept");
+            assert_eq!(a.value().attr("href"), Some("/q?a=1&b=<2>"), "{name}");
+            assert_eq!(
+                a.value().attr("title"),
+                Some("say \"hi\" & <bye>"),
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn strip_hidden_sections_removes_closed_details() {
         let html = r"<html><body>

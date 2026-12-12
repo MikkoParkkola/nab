@@ -660,6 +660,23 @@ mod tests {
     static DIV_SELECTOR: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("div").expect("static div selector"));
 
+    /// MIK-11329: the noise strip re-serializes the tree, so decoded text and
+    /// attribute values must be escaped again.
+    #[test]
+    fn strip_selected_noise_keeps_escaped_text_and_attributes() {
+        let html = r#"<div class="x">gone</div><pre>&lt;b&gt;bold&lt;/b&gt; &amp; co</pre><a href="/q?a=1&amp;b=&lt;2&gt;">l</a>"#;
+        let out = strip_selected_noise(html, &DIV_SELECTOR);
+        assert!(!out.contains("gone"));
+        assert!(!out.contains("<b>bold"), "text became markup: {out}");
+        let doc = Html::parse_fragment(&out);
+        let anchor = Selector::parse("a").unwrap();
+        let href = doc
+            .select(&anchor)
+            .next()
+            .and_then(|a| a.value().attr("href"));
+        assert_eq!(href, Some("/q?a=1&b=<2>"));
+    }
+
     /// MIK-9752 review: indentation between elements is not text, so it
     /// cannot force the plain-text fallback that drops headings and links.
     #[test]
