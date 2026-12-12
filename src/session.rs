@@ -675,9 +675,30 @@ fn run_after_snapshot_hook(name: &str) {
     }
 }
 
+/// One lock per session name, so two saves of the same name cannot take their
+/// snapshots in one order and replace the file in the other (MIK-11322). The
+/// map gains one small entry per name; the store bounds the names, so there
+/// is no eviction. It serialises saves within this process only: a second
+/// process writing the same session file is out of scope. The section never
+/// awaits, so a std mutex is safe; saves of different names do not wait on
+/// each other.
+#[cfg(not(windows))]
+static SAVE_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
 #[cfg(not(windows))]
 fn write_session_in(name: &str, entry: &SessionEntry, state_dir: &Path, format: u32) -> Result<()> {
     validate_session_name(name)?;
+    let name_lock = SAVE_LOCKS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session save lock map poisoned"))?
+        .entry(name.to_owned())
+        .or_default()
+        .clone();
+    let _saving = name_lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("session save lock poisoned"))?;
     ensure_private_dir(state_dir)?;
     let session_dir = session_dir_for_state_dir(state_dir);
     ensure_private_dir(&session_dir)?;
@@ -1317,6 +1338,38 @@ mod tests {
     }
 
     // ── encrypted persistence ────────────────────────────────────────────────
+
+    /// MIK-11322.SAVE.2: a save of one name stalled mid-way does not hold up
+    /// the save of another name.
+    #[cfg(not(windows))]
+    #[test]
+    fn mik11322_save_2_saves_of_different_names_do_not_block_each_other() {
+        use std::sync::mpsc;
+
+        let state = tempfile::tempdir().unwrap();
+        let entry = build_session_entry(Some("sid=1"), Some("https://a.example/")).unwrap();
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        SAVE_HOOKS.lock().unwrap().insert(
+            "mik11322-slow".to_owned(),
+            Arc::new(move || {
+                paused_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            }),
+        );
+
+        std::thread::scope(|scope| {
+            let slow =
+                scope.spawn(|| persist_session_entry_in("mik11322-slow", &entry, state.path()));
+            paused_rx.recv().unwrap();
+            // The slow save is stalled holding its own name's lock.
+            persist_session_entry_in("mik11322-other", &entry, state.path()).unwrap();
+            release_tx.send(()).unwrap();
+            slow.join().unwrap().unwrap();
+        });
+        SAVE_HOOKS.lock().unwrap().remove("mik11322-slow");
+    }
 
     /// MIK-11322.SAVE.1: save A takes its snapshot and stalls; the session
     /// then gains a cookie and save B runs. When A resumes, the file must
