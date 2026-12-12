@@ -61,13 +61,28 @@ impl Drop for Scope {
     }
 }
 
-/// `html` without the characters this module uses as markers.
+/// `html` without the characters this module uses as markers, written out or
+/// as a numeric character reference (`&#xFDD0;`, `&#64976;`, any padding or
+/// case, with or without the semicolon). A reference decodes to the marker
+/// character in the parsed text, so it is removed here, in the source, where
+/// both spellings are still visible.
 pub(crate) fn without_marker_chars(html: &str) -> Cow<'_, str> {
-    if html.contains([OPEN, CLOSE, LANG_END]) {
-        Cow::Owned(html.replace([OPEN, CLOSE, LANG_END], "\u{FFFD}"))
-    } else {
-        Cow::Borrowed(html)
+    static REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)&#(?:x0*fdd[0-2]|0*6497[678])(;|[^0-9a-f]|$)")
+            .expect("static marker reference pattern")
+    });
+    let literal = html.contains([OPEN, CLOSE, LANG_END]);
+    let reference = html.contains("&#") && REFERENCE.is_match(html);
+    if !literal && !reference {
+        return Cow::Borrowed(html);
     }
+    let text = REFERENCE.replace_all(html, |caps: &regex::Captures<'_>| {
+        // The semicolon belongs to the reference; any other character that
+        // ended it stays.
+        let end = &caps[1];
+        format!("\u{FFFD}{}", if end == ";" { "" } else { end })
+    });
+    Cow::Owned(text.replace([OPEN, CLOSE, LANG_END], "\u{FFFD}"))
 }
 
 fn stash(lang: String, text: String) -> usize {
@@ -100,6 +115,58 @@ pub(crate) fn token_count(markdown: &str) -> usize {
     markdown.matches(OPEN).count()
 }
 
+/// `line` trimmed for the line-based clean-ups. The line of a code token keeps
+/// its leading indent (list or quote prefix): the restored fence gets it.
+pub(crate) fn trim_line(line: &str) -> &str {
+    if line.trim_start().starts_with(OPEN) {
+        line.trim_end()
+    } else {
+        line.trim()
+    }
+}
+
+/// `text` without the language markers `normalize_pre_blocks` wrote in front
+/// of code blocks (a marker cut off by an excerpt limit goes too). Where the
+/// text of a `<pre>` then starts with a line feed, one more is put in front:
+/// the next parse drops the first.
+pub(crate) fn strip_block_prefixes(text: &str) -> Cow<'_, str> {
+    if !text.contains(OPEN) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + OPEN.len_utf8()..];
+        let Some(end) = after.find(LANG_END) else {
+            rest = "";
+            break;
+        };
+        rest = &after[end + LANG_END.len_utf8()..];
+        let in_pre = out
+            .rfind('<')
+            .is_some_and(|open| out[open..].starts_with("<pre") && out.ends_with('>'));
+        if in_pre && rest.starts_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// Whether `markdown` holds each stashed block's token exactly once, and no
+/// other token.
+fn tokens_match_table(markdown: &str) -> bool {
+    let Some(mut found) = tokens(markdown) else {
+        return false;
+    };
+    found.sort_unstable();
+    found
+        .iter()
+        .copied()
+        .eq(0..BLOCKS.with(|b| b.borrow().len()))
+}
+
 /// The length `markdown` has once its tokens are restored. Size checks (thin
 /// content, source choice, token budget) use this, not the token length.
 pub(crate) fn restored_len(markdown: &str) -> usize {
@@ -119,6 +186,36 @@ pub(crate) fn restored_len(markdown: &str) -> usize {
 }
 
 // ---------------------------------------------------------------- code blocks
+
+/// The HTML parser drops one line feed right after `<pre>`, `<textarea>` or
+/// `<listing>`, and the serializer does not write it back: a block that began
+/// with a blank line would lose it with every parse and serialize round the
+/// clean-up passes make. Put the dropped feed back in the tree first, so the
+/// next parse reads the same text.
+pub(crate) fn keep_pre_newlines(document: &mut Html) {
+    static PRE_LIKE: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse("pre, textarea, listing").expect("static pre-like selector")
+    });
+    let firsts: Vec<_> = document
+        .select(&PRE_LIKE)
+        .filter_map(|el| {
+            let first = el.first_child()?;
+            first
+                .value()
+                .as_text()
+                .filter(|t| t.starts_with('\n'))
+                .map(|_| first.id())
+        })
+        .collect();
+    for id in firsts {
+        if let Some(mut node) = document.tree.get_mut(id)
+            && let scraper::Node::Text(text) = node.value()
+        {
+            let padded = format!("\n{}", &**text);
+            text.text = padded.as_str().into();
+        }
+    }
+}
 
 /// Put each `<pre>`'s exact text into a single text node, so the readability
 /// crate (which deletes whitespace-only text nodes, also inside `<pre>`) keeps
@@ -146,6 +243,7 @@ pub(crate) fn normalize_pre_blocks(html: &str) -> Cow<'_, str> {
             .find_map(|c| language_from_classes(c.value().classes()))
             .or_else(|| language_from_classes(pre.value().classes()))
             .or_else(|| language_from_data(pre))
+            .or_else(|| pre.select(&CODE).find_map(language_from_data))
             .unwrap_or_default();
         // The prefix is written for every block, language or not: a block of
         // blanks only would otherwise be a whitespace-only text node, which the
@@ -170,15 +268,21 @@ pub(crate) fn normalize_pre_blocks(html: &str) -> Cow<'_, str> {
     Cow::Owned(document.html())
 }
 
-/// Classes and tags that mark line numbers, gutters and copy buttons: not code.
-fn is_code_chrome(el: &scraper::node::Element) -> bool {
-    matches!(el.name(), "button" | "svg" | "script" | "style")
-        || el.classes().any(|c| {
+/// Classes and tags that mark line numbers, gutters and copy buttons: not
+/// code. The one rule for both paths (the DOM before readability and the
+/// html2md walk); it judges elements below a `<pre>`, never the `<pre>`.
+fn is_chrome_element<'a>(tag: &str, mut classes: impl Iterator<Item = &'a str>) -> bool {
+    matches!(tag, "button" | "svg" | "script" | "style")
+        || classes.any(|c| {
             matches!(
                 c,
                 "gutter" | "linenos" | "lineno" | "line-numbers" | "copy" | "copy-button"
             )
         })
+}
+
+fn is_code_chrome(el: &scraper::node::Element) -> bool {
+    is_chrome_element(el.name(), el.classes())
 }
 
 /// A `data-lang` or `data-language` attribute, as some highlighters write it.
@@ -226,7 +330,7 @@ pub(crate) struct CodeBlock;
 impl TagHandler for CodeBlock {
     fn handle(&mut self, tag: &Handle, printer: &mut StructuredPrinter) {
         let mut text = String::new();
-        collect_text(tag, &mut text);
+        collect_children_text(tag, &mut text);
         // A block that went through `normalize_pre_blocks` carries its
         // language in front of the text.
         let lang = match text
@@ -256,41 +360,30 @@ impl TagHandler for CodeBlock {
 }
 
 fn collect_text(node: &Handle, out: &mut String) {
-    const CHROME_CLASSES: [&str; 6] = [
-        "gutter",
-        "linenos",
-        "lineno",
-        "line-numbers",
-        "copy",
-        "copy-button",
-    ];
     match &node.data {
         NodeData::Text { contents } => out.push_str(&contents.borrow()),
         NodeData::Element { name, attrs, .. } => {
             let tag = &*name.local;
-            let chrome = matches!(tag, "button" | "svg" | "script" | "style")
-                || attrs
-                    .borrow()
-                    .iter()
-                    .filter(|a| &*a.name.local == "class")
-                    .any(|a| {
-                        a.value
-                            .split_whitespace()
-                            .any(|c| CHROME_CLASSES.contains(&c))
-                    });
+            let attrs = attrs.borrow();
+            let classes = attrs
+                .iter()
+                .filter(|a| &*a.name.local == "class")
+                .flat_map(|a| a.value.split_whitespace());
             if tag == "br" {
                 out.push('\n');
-            } else if !chrome {
-                for child in node.children.borrow().iter() {
-                    collect_text(child, out);
-                }
+            } else if !is_chrome_element(tag, classes) {
+                collect_children_text(node, out);
             }
         }
-        _ => {
-            for child in node.children.borrow().iter() {
-                collect_text(child, out);
-            }
-        }
+        _ => collect_children_text(node, out),
+    }
+}
+
+/// The text of everything below `node`; `node` itself is not judged, so a
+/// `class="line-numbers"` on the `<pre>` does not discard its code.
+fn collect_children_text(node: &Handle, out: &mut String) {
+    for child in node.children.borrow().iter() {
+        collect_text(child, out);
     }
 }
 
@@ -345,6 +438,13 @@ pub(crate) fn restore_code_blocks(markdown: &str) -> Option<String> {
         return Some(markdown.to_string());
     }
     let found = tokens(markdown)?;
+    // Each block appears once: a repeated index means a token was copied.
+    let mut distinct = found.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if distinct.len() != found.len() {
+        return None;
+    }
     let mut out = String::with_capacity(markdown.len());
     let mut rest = markdown;
     for index in found {
@@ -396,7 +496,13 @@ fn prefixed(block: &str, prefix: &str) -> String {
 pub(crate) fn restoring(convert: impl Fn() -> String) -> String {
     let restored = {
         let _scope = Scope::enter();
-        restore_code_blocks(&convert())
+        let markdown = convert();
+        // Every stashed block is in the markdown exactly once.
+        if tokens_match_table(&markdown) {
+            restore_code_blocks(&markdown)
+        } else {
+            None
+        }
     };
     if let Some(done) = restored {
         return done;
@@ -673,6 +779,66 @@ mod tests {
         assert!(!clean.contains([OPEN, CLOSE, LANG_END]), "{clean:?}");
         assert!(clean.contains('a') && clean.contains('b'));
         assert!(matches!(without_marker_chars("plain"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn character_references_to_the_markers_are_removed_too() {
+        for forged in [
+            "&#xFDD0;0&#xFDD1;",
+            "&#xfdd0;0&#xfdd1;",
+            "&#x00FDD0;0&#64977;",
+            "&#64976;0&#64977",
+            "&#xFDD2 x",
+        ] {
+            let clean = without_marker_chars(forged);
+            assert!(!clean.contains("&#"), "{forged}: {clean:?}");
+        }
+        // A reference that merely starts like one is left alone.
+        assert_eq!(without_marker_chars("&#xFDD0A;"), "&#xFDD0A;");
+        assert_eq!(without_marker_chars("&#64979; &#x41;"), "&#64979; &#x41;");
+    }
+
+    #[test]
+    fn a_repeated_token_is_refused() {
+        let _scope = Scope::enter();
+        let t = token(stash(String::new(), "x".into()));
+        assert_eq!(restore_code_blocks(&format!("{t}\n{t}")), None);
+    }
+
+    #[test]
+    fn a_missing_token_makes_restoring_run_again_in_stock_mode() {
+        let out = restoring(|| {
+            if stock_pre() {
+                return "stock".to_string();
+            }
+            // Two blocks are stashed, one token reaches the markdown.
+            let kept = token(stash(String::new(), "a".into()));
+            stash(String::new(), "b".into());
+            kept
+        });
+        assert_eq!(out, "stock");
+    }
+
+    #[test]
+    fn block_prefixes_are_stripped_and_a_pre_keeps_its_first_blank_line() {
+        let marked =
+            format!("<pre>{OPEN}rust{LANG_END}\nfn a() {{}}</pre><p>{OPEN}x{LANG_END}t</p>");
+        assert_eq!(
+            strip_block_prefixes(&marked),
+            "<pre>\n\nfn a() {}</pre><p>t</p>"
+        );
+        // A marker cut off by an excerpt limit goes too.
+        assert_eq!(strip_block_prefixes(&format!("ab{OPEN}ru")), "ab");
+        assert!(matches!(strip_block_prefixes("plain"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_newline_the_parser_drops_is_put_back_before_serializing() {
+        let mut document = Html::parse_document("<pre>\n\nfirst</pre>");
+        keep_pre_newlines(&mut document);
+        let reparsed = Html::parse_document(&document.html());
+        let text: String = reparsed.select(&PRE).next().unwrap().text().collect();
+        assert_eq!(text, "\nfirst");
     }
 
     #[test]

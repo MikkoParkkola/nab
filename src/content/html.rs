@@ -304,12 +304,13 @@ where
     // text node first (see `readability::extract_article`).
     // Try readability extraction with real URL (or fallback placeholder)
     let effective_url = url.unwrap_or("https://example.com");
-    let readability = readability::extract_article(&cleaned_html, effective_url).map(|article| {
-        (
-            readability::article_to_markdown_raw(&article),
-            article.source,
-        )
-    });
+    let readability =
+        readability::extract_article_marked(&cleaned_html, effective_url).map(|article| {
+            (
+                readability::article_to_markdown_raw(&article),
+                article.source,
+            )
+        });
 
     // Direct html2md on cleaned HTML (preserves tables, lists, etc.)
     let direct_md = html_to_markdown_raw(&cleaned_html);
@@ -883,6 +884,7 @@ fn rebuild_document_excluding(
     if !detach_nodes(&mut document, exclude) {
         return original_html.to_string();
     }
+    md_blocks::keep_pre_newlines(&mut document);
     document.html()
 }
 
@@ -962,7 +964,8 @@ pub fn strip_noise_sections(html: &str) -> String {
 /// fallback is always valid and cannot fail to parse.
 #[must_use]
 pub fn strip_comment_sections(html: &str) -> String {
-    let document = scraper::Html::parse_document(html);
+    let mut document = scraper::Html::parse_document(html);
+    md_blocks::keep_pre_newlines(&mut document);
 
     // We can't mutate the scraper DOM, so we serialize element HTML of everything
     // EXCEPT comment containers, then reconstruct a valid document.
@@ -1707,6 +1710,7 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
         }));
         line.append_id(date);
     }
+    md_blocks::keep_pre_newlines(&mut document);
     std::borrow::Cow::Owned(document.html())
 }
 
@@ -1958,7 +1962,7 @@ fn html_to_markdown_raw(html: &str) -> String {
 
     let lines: Vec<&str> = md
         .lines()
-        .map(str::trim)
+        .map(md_blocks::trim_line)
         .filter(|l| !l.is_empty())
         .filter(|l| !is_boilerplate(l))
         .collect();

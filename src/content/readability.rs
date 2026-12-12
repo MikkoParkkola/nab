@@ -96,6 +96,22 @@ pub enum ArticleSource {
 /// Returns `Some(Article)` if extraction succeeds, `None` if the page
 /// doesn't look like an article (e.g., homepage, search results).
 pub fn extract_article(html: &str, url: &str) -> Option<Article> {
+    let mut article = extract_article_marked(html, url)?;
+    // The markers belong to nab's own conversion; callers get plain text.
+    for text in [
+        &mut article.content_html,
+        &mut article.text_content,
+        &mut article.excerpt,
+    ] {
+        *text = super::md_blocks::strip_block_prefixes(text).into_owned();
+    }
+    Some(article)
+}
+
+/// [`extract_article`] with each code block's language marker still in front
+/// of its text, which the markdown conversion reads (the readability crate
+/// drops the class that carried the language).
+pub(crate) fn extract_article_marked(html: &str, url: &str) -> Option<Article> {
     // The converter's marker characters never come from the page, and each
     // code block becomes one text node: the readability crate deletes the
     // whitespace-only text nodes inside `<pre>` otherwise.
@@ -158,7 +174,7 @@ pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
     let md = crate::content::html::html2md_parse_raw(&article.content_html);
     let lines: Vec<&str> = md
         .lines()
-        .map(str::trim)
+        .map(super::md_blocks::trim_line)
         .filter(|line| !line.is_empty())
         .collect();
     let md_result = lines.join("\n\n");
@@ -356,6 +372,7 @@ fn strip_selected_noise(html: &str, selector: &Selector) -> String {
         document.select(selector).map(|el| el.id()).collect();
     crate::content::html::detach_nodes(&mut document, &excluded_ids);
     // The parser's serializer escapes text and attribute values (MIK-11329).
+    super::md_blocks::keep_pre_newlines(&mut document);
     document.root_element().inner_html()
 }
 
@@ -389,12 +406,11 @@ fn extract_with_readability_crate(html: &str, url: &str) -> Option<Article> {
         .trim()
         .to_string();
 
-    // For title, prefer h1 from extracted content over page title
-    let title = if let Some(h1_title) = extract_h1_from_html(&product.content) {
-        h1_title
-    } else {
-        product.title
-    };
+    // The one title resolver reads the page itself (the crate drops every h1
+    // from its content); then an h1 of the content, then the crate's title.
+    let title = heading_title(&Html::parse_document(html))
+        .or_else(|| extract_h1_from_html(&product.content))
+        .unwrap_or(product.title);
 
     Some(Article {
         title,
@@ -784,7 +800,7 @@ mod tests {
         let html = format!(
             "<html><body><article><h2>Heading</h2><p>{words}</p><pre><code class=\"language-rust\">fn a() {{\n    1\n}}\n</code></pre><p>{words}</p></article></body></html>"
         );
-        let article = extract_article(&html, "https://example.org/a").expect("article");
+        let article = extract_article_marked(&html, "https://example.org/a").expect("article");
         assert!(
             article
                 .content_html
