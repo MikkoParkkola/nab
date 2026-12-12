@@ -2317,6 +2317,11 @@ fn bluesky_rules_are_embedded_and_match_their_own_urls() {
         "https://bsky.app/hashtag/rust",
         "https://bsky.app/profile/bsky.app/follows",
         "https://example.com/profile/bsky.app",
+        // A handle or key with query syntax must never reach the API URL.
+        "https://bsky.app/profile/a&limit=100",
+        "https://bsky.app/profile/a%26limit=100",
+        "https://bsky.app/profile/bsky.app/post/abc&depth=9",
+        "https://bsky.app/profile/a&b/post/3l6oveex3ii2l",
     ] {
         assert!(!profile.matches(url) && !post.matches(url), "{url}");
     }

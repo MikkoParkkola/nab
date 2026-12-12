@@ -9,11 +9,11 @@
 [site]
 name = "bluesky-post"
 patterns = [
-    "(?i)^https?://bsky\\.app/profile/[^/?#]+/post/[^/?#]+/?(?:[?#].*)?$",
+    "(?i)^https?://bsky\\.app/profile/[A-Za-z0-9.:-]+/post/[A-Za-z0-9]+/?(?:[?#].*)?$",
 ]
 
 [rewrite]
-from = "(?i)^https?://bsky\\.app/profile/([^/?#]+)/post/([^/?#]+)/?(?:[?#].*)?$"
+from = "(?i)^https?://bsky\\.app/profile/([A-Za-z0-9.:-]+)/post/([A-Za-z0-9]+)/?(?:[?#].*)?$"
 to = "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=at://$1/app.bsky.feed.post/$2&depth=1&parentHeight=0"
 
 [request]
@@ -30,7 +30,7 @@ replies = ".thread.post.replyCount"
 
 [[fetch_concurrent]]
 prefix = "reply"
-rewrite_from = "(?i)^https?://bsky\\.app/profile/([^/?#]+)/post/([^/?#]+)/?(?:[?#].*)?$"
+rewrite_from = "(?i)^https?://bsky\\.app/profile/([A-Za-z0-9.:-]+)/post/([A-Za-z0-9]+)/?(?:[?#].*)?$"
 rewrite_to = "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=at://$1/app.bsky.feed.post/$2&depth=1&parentHeight=0"
 items_path = ".thread.replies"
 max_items = 5

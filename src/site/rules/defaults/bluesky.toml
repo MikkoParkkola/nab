@@ -9,11 +9,11 @@
 [site]
 name = "bluesky"
 patterns = [
-    "(?i)^https?://bsky\\.app/profile/[^/?#]+/?(?:[?#].*)?$",
+    "(?i)^https?://bsky\\.app/profile/[A-Za-z0-9.:-]+/?(?:[?#].*)?$",
 ]
 
 [rewrite]
-from = "(?i)^https?://bsky\\.app/profile/([^/?#]+)/?(?:[?#].*)?$"
+from = "(?i)^https?://bsky\\.app/profile/([A-Za-z0-9.:-]+)/?(?:[?#].*)?$"
 to = "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=$1"
 
 [request]
@@ -30,7 +30,7 @@ created = ".createdAt"
 
 [[fetch_concurrent]]
 prefix = "post"
-rewrite_from = "(?i)^https?://bsky\\.app/profile/([^/?#]+)/?(?:[?#].*)?$"
+rewrite_from = "(?i)^https?://bsky\\.app/profile/([A-Za-z0-9.:-]+)/?(?:[?#].*)?$"
 rewrite_to = "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=$1&filter=posts_no_replies&limit=10"
 items_path = ".feed"
 max_items = 10
