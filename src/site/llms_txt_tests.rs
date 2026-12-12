@@ -119,10 +119,15 @@ impl Site {
         }
     }
 
-    async fn serve(&self, url: &str) -> Option<Fetched> {
+    fn serve(&self, url: &str) -> Option<Fetched> {
         self.calls.lock().unwrap().push(url.to_string());
         let (_, body) = self.files.iter().find(|(u, _)| *u == url)?;
         Some(fetched(url, body))
+    }
+
+    /// The fetcher `extract` takes: an owned URL in, a ready answer out.
+    fn fetcher(&self) -> impl Fn(String) -> std::future::Ready<Option<Fetched>> + '_ {
+        move |url| std::future::ready(self.serve(&url))
     }
 
     fn calls(&self) -> Vec<String> {
@@ -134,7 +139,7 @@ impl Site {
 async fn the_root_page_is_the_llms_txt_with_a_source_line() {
     let site = Site::new(vec![(LLMS, "# S\n- [A](/docs/a.md)\n")]);
     let cache = Cache::default();
-    let fetch = async |url: &str| site.serve(url).await;
+    let fetch = site.fetcher();
     let content = extract("https://s.example/", &cache, Instant::now(), &fetch)
         .await
         .expect("root served from llms.txt");
@@ -157,7 +162,7 @@ async fn a_listed_page_is_read_from_its_markdown_copy() {
         ("https://s.example/docs/a.md", "# A\nbody of a\n"),
     ]);
     let cache = Cache::default();
-    let fetch = async |url: &str| site.serve(url).await;
+    let fetch = site.fetcher();
     let content = extract("https://s.example/docs/a", &cache, Instant::now(), &fetch)
         .await
         .expect("markdown copy used");
@@ -174,7 +179,7 @@ async fn a_listed_page_is_read_from_its_markdown_copy() {
 async fn an_unlisted_page_falls_through_to_the_normal_fetch() {
     let site = Site::new(vec![(LLMS, "# S\n- [A](/docs/a.md)\n")]);
     let cache = Cache::default();
-    let fetch = async |url: &str| site.serve(url).await;
+    let fetch = site.fetcher();
     let content = extract("https://s.example/other", &cache, Instant::now(), &fetch).await;
     assert!(content.is_none());
 }
@@ -183,7 +188,7 @@ async fn an_unlisted_page_falls_through_to_the_normal_fetch() {
 async fn one_llms_txt_fetch_per_host_found_or_not() {
     let found = Site::new(vec![(LLMS, "# S\n")]);
     let cache = Cache::default();
-    let fetch = async |url: &str| found.serve(url).await;
+    let fetch = found.fetcher();
     let now = Instant::now();
     for page in [
         "https://s.example/",
@@ -196,7 +201,7 @@ async fn one_llms_txt_fetch_per_host_found_or_not() {
 
     let none = Site::new(Vec::new());
     let cache = Cache::default();
-    let fetch = async |url: &str| none.serve(url).await;
+    let fetch = none.fetcher();
     for page in ["https://t.example/", "https://t.example/x"] {
         assert!(extract(page, &cache, now, &fetch).await.is_none());
     }
@@ -207,7 +212,7 @@ async fn one_llms_txt_fetch_per_host_found_or_not() {
 async fn a_verdict_expires_after_the_ttl() {
     let site = Site::new(vec![(LLMS, "# S\n")]);
     let cache = Cache::default();
-    let fetch = async |url: &str| site.serve(url).await;
+    let fetch = site.fetcher();
     let start = Instant::now();
     let _ = extract("https://s.example/", &cache, start, &fetch).await;
     let _ = extract("https://s.example/", &cache, start + CACHE_TTL / 2, &fetch).await;
@@ -221,7 +226,7 @@ async fn a_verdict_expires_after_the_ttl() {
 async fn other_schemes_are_never_fetched() {
     let site = Site::new(Vec::new());
     let cache = Cache::default();
-    let fetch = async |url: &str| site.serve(url).await;
+    let fetch = site.fetcher();
     for page in ["ftp://s.example/", "file:///etc/passwd", "not a url"] {
         assert!(
             extract(page, &cache, Instant::now(), &fetch)
@@ -229,7 +234,7 @@ async fn other_schemes_are_never_fetched() {
                 .is_none()
         );
     }
-    assert!(site.calls().is_empty());
+    assert_eq!(site.calls(), Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -238,9 +243,10 @@ async fn the_cache_forgets_everything_when_it_fills() {
     let now = Instant::now();
     for n in 0..=CACHE_HOSTS {
         let origin = format!("https://h{n}.example");
-        let _ = cache
-            .get(&origin, now, async || Some("# x".to_string()))
-            .await;
+        cache.store(&origin, now, Some(Arc::new("# x".to_string())));
     }
     assert!(cache.hosts.lock().unwrap().len() <= CACHE_HOSTS);
+    // The newest host survived the clearing; the first did not.
+    assert!(cache.lookup("https://h256.example", now).is_some());
+    assert!(cache.lookup("https://h0.example", now).is_none());
 }

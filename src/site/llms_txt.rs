@@ -10,6 +10,7 @@
 //! entry is a one-line summary, not the page.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -85,6 +86,15 @@ pub(crate) fn linked_urls(body: &str, base: &str) -> Vec<String> {
     urls
 }
 
+/// Whether `url` names a markdown file (`.md`, any case).
+fn is_markdown(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| {
+        std::path::Path::new(url.path())
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    })
+}
+
 /// How `page_url` is served by the llms.txt at `llms_url` with `body`.
 pub(crate) fn plan(page_url: &str, llms_url: &str, body: &str) -> Use {
     let Ok(mut page) = Url::parse(page_url) else {
@@ -99,7 +109,7 @@ pub(crate) fn plan(page_url: &str, llms_url: &str, body: &str) -> Use {
     let copy = linked_urls(body, llms_url).into_iter().find(|link| {
         let same_site = Url::parse(link)
             .is_ok_and(|l| Url::parse(&page).is_ok_and(|p| l.origin() == p.origin()));
-        same_site && link.ends_with(".md") && (*link == page || *link == with_md)
+        same_site && is_markdown(link) && (*link == page || *link == with_md)
     });
     copy.map_or(Use::Skip, Use::Markdown)
 }
@@ -124,32 +134,38 @@ pub(crate) fn eligible(cookies: Option<&str>, prefetched: bool) -> bool {
     !prefetched && cookies.is_none_or(|c| c.trim().is_empty())
 }
 
-/// Per-host verdicts: the llms.txt body, or `None` for a host that serves none.
+/// One host's verdict: when it was taken, and the llms.txt body, or `None`
+/// for a host that serves none.
+type Verdict = (Instant, Option<Arc<String>>);
+
+/// Per-host verdicts, keyed by origin.
+type HostCache = Mutex<HashMap<String, Verdict>>;
+
+/// Per-host verdicts. Its two calls are plain functions, so no lock is ever
+/// held across the request in between.
 #[derive(Default)]
 pub(crate) struct Cache {
-    hosts: Mutex<HashMap<String, (Instant, Option<Arc<String>>)>>,
+    hosts: HostCache,
 }
 
 impl Cache {
-    /// The verdict for `origin`, calling `fetch` once when there is none or
-    /// it is older than [`CACHE_TTL`] at `now`.
-    pub(crate) async fn get<F>(&self, origin: &str, now: Instant, fetch: F) -> Option<Arc<String>>
-    where
-        F: AsyncFnOnce() -> Option<String>,
-    {
-        if let Some((stamp, verdict)) = self.hosts.lock().ok()?.get(origin)
-            && now.saturating_duration_since(*stamp) < CACHE_TTL
-        {
-            return verdict.clone();
-        }
-        // The lock is not held across the request.
-        let verdict = fetch().await.map(Arc::new);
-        let mut hosts = self.hosts.lock().ok()?;
+    /// The verdict for `origin` when there is a fresh one (younger than
+    /// [`CACHE_TTL`] at `now`): `Some(None)` is a host known to serve none.
+    pub(crate) fn lookup(&self, origin: &str, now: Instant) -> Option<Option<Arc<String>>> {
+        let hosts = self.hosts.lock().ok()?;
+        let (stamp, verdict) = hosts.get(origin)?;
+        (now.saturating_duration_since(*stamp) < CACHE_TTL).then(|| verdict.clone())
+    }
+
+    /// Records the verdict for `origin`; a full cache is cleared first.
+    pub(crate) fn store(&self, origin: &str, now: Instant, verdict: Option<Arc<String>>) {
+        let Ok(mut hosts) = self.hosts.lock() else {
+            return;
+        };
         if hosts.len() >= CACHE_HOSTS && !hosts.contains_key(origin) {
             hosts.clear();
         }
-        hosts.insert(origin.to_string(), (now, verdict.clone()));
-        verdict
+        hosts.insert(origin.to_string(), (now, verdict));
     }
 }
 
@@ -175,15 +191,18 @@ fn content(source: &str, body: &str) -> SiteContent {
     }
 }
 
-/// The site's llms.txt as the content of `page_url`, if it applies.
-pub(crate) async fn extract<F>(
+/// The site's llms.txt as the content of `page_url`, if it applies. `fetch`
+/// takes an owned URL, so the futures it returns hold no borrow across an
+/// await and the whole call can be spawned.
+pub(crate) async fn extract<F, Fut>(
     page_url: &str,
     cache: &Cache,
     now: Instant,
     fetch: &F,
 ) -> Option<SiteContent>
 where
-    F: AsyncFn(&str) -> Option<Fetched>,
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Option<Fetched>>,
 {
     let page = Url::parse(page_url).ok()?;
     if !matches!(page.scheme(), "http" | "https") {
@@ -191,22 +210,29 @@ where
     }
     let origin = page.origin().ascii_serialization();
     let llms_url = format!("{origin}/llms.txt");
-    let index = cache
-        .get(&origin, now, async || {
-            let fetched = fetch(&llms_url).await?;
-            accept(&llms_url, &fetched, true)
-        })
-        .await?;
+    let index = if let Some(known) = cache.lookup(&origin, now) {
+        known
+    } else {
+        let fetched = fetch(llms_url.clone()).await;
+        let verdict = fetched
+            .and_then(|f| accept(&llms_url, &f, true))
+            .map(Arc::new);
+        cache.store(&origin, now, verdict.clone());
+        verdict
+    }?;
     match plan(page_url, &llms_url, &index) {
         Use::Index => Some(content(&llms_url, &index)),
         Use::Markdown(copy) => {
-            let fetched = fetch(&copy).await?;
+            let fetched = fetch(copy.clone()).await?;
             let body = accept(&copy, &fetched, false)?;
             Some(content(&copy, &body))
         }
         Use::Skip => None,
     }
 }
+
+/// The one cache for live requests, shared by the whole process.
+static CACHE: OnceLock<Cache> = OnceLock::new();
 
 /// [`extract`] for a live request, through the shared client: SSRF-checked,
 /// DNS-pinned and redirect-validated, text only, small and quick.
@@ -219,14 +245,14 @@ pub(crate) async fn from_site(
     if !eligible(cookies, prefetched) {
         return None;
     }
-    static CACHE: OnceLock<Cache> = OnceLock::new();
     let config = SafeFetchConfig {
         max_body_size: MAX_BODY,
         prefer_markdown: true,
         ..SafeFetchConfig::default()
     };
-    let fetch = async |url: &str| {
-        let response = tokio::time::timeout(FETCH_TIMEOUT, client.fetch_safe(url, &config))
+    let config = &config;
+    let fetch = |url: String| async move {
+        let response = tokio::time::timeout(FETCH_TIMEOUT, client.fetch_safe(&url, config))
             .await
             .ok()?
             .ok()?;
