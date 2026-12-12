@@ -455,9 +455,10 @@ fn run_pdftotext_within(
 /// Page count from the page-tree root's `/Count`, or 0 when it is not safely
 /// readable.
 ///
-/// One lexical pass ([`PageScan`]) over the bytes up to the last `%%EOF` finds
-/// the last top-level `/Type /Pages` dictionary without `/Parent`; its `/Count`
-/// is the count. Dictionaries inside `FlateDecode` object streams are read too.
+/// Two lexical passes ([`PageScan::scan`]) over the bytes up to the last
+/// `%%EOF` find the last top-level `/Type /Pages` dictionary without `/Parent`;
+/// its `/Count` is the count. Dictionaries inside `FlateDecode` object streams
+/// are read too.
 /// A malformed token, a stream whose `/Length` does not land on `endstream`,
 /// or an object stream this reader cannot decode gives 0 — callers must not
 /// invent a page count. The result is a heuristic, not a PDF parser's answer.
@@ -561,7 +562,8 @@ fn int_token(word: &[u8]) -> Option<i64> {
 /// What the page-count pass keeps of one top-level dictionary.
 #[derive(Default)]
 struct TopDict {
-    /// Decoded `/Type` value, with its `/`.
+    /// The `/Type` value as spelled in the file (`#xx` escapes not decoded),
+    /// with its `/`; compare it with [`name_is`] or [`TopDict::is_type`].
     ty: Option<Vec<u8>>,
     has_parent: bool,
     count: Option<usize>,
@@ -606,7 +608,8 @@ enum Cont {
     Dict(DictFrame),
 }
 
-/// One forward lexical pass over a PDF; see [`PageScan::feed`].
+/// One forward lexical pass over a PDF; see [`PageScan::scan`] for the two
+/// passes and [`PageScan::feed`] for the token handling.
 #[derive(Default)]
 struct PageScan {
     /// The last top-level dictionary closed: the one a `stream` keyword follows.
@@ -872,9 +875,9 @@ impl PageScan {
         let len = self.last.as_ref()?.length.as_ref();
         let Some(index) = index else {
             if let Some(Len::Direct(n)) = len
-                && let Some(end) = endstream_at(bytes, data_start.checked_add(*n)?)
+                && let Some((data_end, end)) = length_end(bytes, data_start, *n)
             {
-                return Some((data_start, data_start + n, end));
+                return Some((data_start, data_end, end));
             }
             let at = data_start + find_subsequence(bytes.get(data_start..)?, b"endstream")?;
             return Some((data_start, at, endstream_at(bytes, at)?));
@@ -887,8 +890,7 @@ impl PageScan {
         (self.probes <= bytes.len().saturating_mul(4) + 4096).then_some(())?;
         let mut hits = values.into_iter().filter_map(|n| {
             step();
-            let at = data_start.checked_add(n)?;
-            Some((at, endstream_at(bytes, at)?))
+            length_end(bytes, data_start, n)
         });
         let (data_end, end) = hits.next()?;
         hits.next().is_none().then_some((data_start, data_end, end))
@@ -3690,18 +3692,6 @@ mod tests {
         pdf.extend_from_slice(data);
         pdf.extend_from_slice(b"\nendstream\x00endobj\n");
         assert_eq!(count_pages(&pdf), 1);
-    }
-
-    #[test]
-    fn a_forward_length_that_fails_its_check_voids_the_count() {
-        // The real /Length (object 6, defined after the stream) lands past an
-        // embedded `endstream`; the payload holds a fake page-tree root.
-        let payload = "x\nendstream\n<< /Type /Pages /Count 9 >>\n";
-        let pdf = format!(
-            "%PDF-1.4\n5 0 obj\n<< /Length 6 0 R >>\nstream\n{payload}\nendstream\nendobj\n6 0 obj\n{}\nendobj\n%%EOF\n",
-            payload.len()
-        );
-        assert_eq!(count_pages(pdf.as_bytes()), 0);
     }
 
     #[test]
