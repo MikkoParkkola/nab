@@ -326,3 +326,88 @@ fn a_title_split_over_inline_elements_has_no_added_spaces() {
     let md = html_to_markdown_with_url(html, Some("https://example.org/p"));
     assert_eq!(headings_with(&md, "Real Title"), 1, "{md}");
 }
+
+// ---- round 2 review findings (#519) -------------------------------------
+
+#[test]
+fn a_pre_with_a_line_numbers_class_keeps_its_code() {
+    // The class sits on the pre itself; only gutters inside it are chrome.
+    let html = article_page(
+        "<pre class=\"line-numbers\"><code>x = 1\ny = 2</code><span class=\"linenos\">1 2</span></pre>",
+    );
+    for md in both(&html) {
+        assert!(md.contains("```\nx = 1\ny = 2\n```"), "{md:?}");
+        assert!(!md.contains("1 2"), "gutter text in the code: {md:?}");
+    }
+}
+
+#[test]
+fn a_numeric_character_reference_cannot_forge_a_code_token() {
+    let html = article_page(
+        "<p>refs &#xFDD0;0&#xFDD1; and &#64976;1&#64977; here</p><pre><code>a = 1\n\n    b = 2\n</code></pre>",
+    );
+    for md in both(&html) {
+        assert_eq!(md.matches("```").count(), 2, "one fenced block: {md:?}");
+        assert!(md.contains("```\na = 1\n\n    b = 2\n```"), "{md:?}");
+        assert!(md.contains("refs") && md.contains("here"), "{md:?}");
+    }
+}
+
+#[test]
+fn leading_blank_lines_of_a_pre_survive_the_cleanup_passes() {
+    // `<noscript>` makes the clean-up passes rebuild the document.
+    let html = article_page(
+        "<noscript>x</noscript><pre>\n\nfirst\nsecond</pre><p>after the block, enough words to count.</p>",
+    );
+    for md in both(&html) {
+        assert!(md.contains("```\n\nfirst\nsecond\n```"), "{md:?}");
+    }
+}
+
+#[test]
+fn a_code_block_in_a_list_item_stays_in_the_item() {
+    let html =
+        "<html><body><ul><li>item<pre>a = 1\nb = 2</pre></li><li>next</li></ul></body></html>";
+    let md = html_to_markdown(html);
+    let fence: Vec<&str> = md
+        .lines()
+        .skip_while(|l| !l.trim_start().starts_with("```"))
+        .take(4)
+        .collect();
+    assert_eq!(fence.len(), 4, "{md:?}");
+    for line in fence {
+        assert!(
+            line.starts_with(' '),
+            "line left the list item: {line:?}\n{md}"
+        );
+    }
+}
+
+#[test]
+fn the_generic_article_title_comes_from_the_one_resolver() {
+    let html = "<html><head><title>Real Title | Site</title></head><body>\
+        <header><h1>Site Name</h1></header>\
+        <article><h1>Real Title</h1><p>Body paragraph long enough to be the article text for the extractor, with plenty of words in it. More words follow so the extractor sees a real article here, and a few more for good measure.</p></article>\
+        </body></html>";
+    let article =
+        nab::content::readability::extract_article(html, "https://example.org/p").expect("article");
+    assert_eq!(article.title, "Real Title");
+}
+
+#[test]
+fn the_public_article_carries_no_internal_markers() {
+    let html = article_page("<pre><code class=\"language-rust\">fn a() {}\n</code></pre>");
+    let article = nab::content::readability::extract_article(&html, "https://example.org/p")
+        .expect("article");
+    for (name, text) in [
+        ("content_html", &article.content_html),
+        ("text_content", &article.text_content),
+        ("excerpt", &article.excerpt),
+    ] {
+        assert!(
+            !text.contains(['\u{FDD0}', '\u{FDD1}', '\u{FDD2}']),
+            "{name} holds a marker: {text:?}"
+        );
+    }
+    assert!(article.content_html.contains("fn a() {}"));
+}
