@@ -735,6 +735,46 @@ fn extraction_exit_error(
     None
 }
 
+/// What a detected WAF challenge means for this fetch.
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)] // wired in by the fix commit
+enum WafOutcome {
+    /// Keep the normal fetch result (explicit mode, no challenge, or real content).
+    Continue,
+    /// Hand the URL to the render path (`--render`).
+    Render,
+    /// Stop with this message.
+    Fail(String),
+}
+
+/// Decide what a detected challenge means in `Auto` mode.
+///
+/// Only a challenge whose page extracted to almost nothing (`thin`) is acted
+/// on: detection can misfire on real pages, which keep today's result.
+#[allow(dead_code)] // wired in by the fix commit
+fn waf_outcome(
+    kind: Option<&nab::waf::ChallengeKind>,
+    mode: WafMode,
+    thin: bool,
+    cdp_configured: bool,
+    url: &str,
+) -> WafOutcome {
+    let _ = (kind, mode, thin, cdp_configured, url);
+    WafOutcome::Continue
+}
+
+/// Carry out a [`WafOutcome`]: `true` when the render ran and produced the
+/// output, `false` to carry on with the normal fetch result.
+#[allow(dead_code)] // wired in by the fix commit
+async fn resolve_waf<R, Fut>(outcome: WafOutcome, render: R) -> Result<bool>
+where
+    R: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let _ = (outcome, render);
+    Ok(false)
+}
+
 /// Authed DOM-render path: inject the user's existing browser session cookies
 /// into a CDP browser context BEFORE navigation, wait for the post-hydration
 /// XHR to paint, convert the rendered DOM to markdown, and print it.
@@ -1849,8 +1889,9 @@ pub(super) use super::non_empty;
 #[cfg(test)]
 mod tests {
     use super::{
-        FetchOcrEnricher, FetchResponse, FileOutput, TOR_PROXY_URL, build_client,
-        build_fetch_diagnostics, emptied_sections_diagnostic, enrich_with_ocr_using, json_output,
+        FetchOcrEnricher, FetchResponse, FileOutput, TOR_PROXY_URL, WafMode, WafOutcome,
+        build_client, build_fetch_diagnostics, emptied_sections_diagnostic, enrich_with_ocr_using,
+        json_output, resolve_waf, waf_outcome,
     };
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
@@ -2123,6 +2164,117 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    // ── WAF challenge outcome (MIK-11312) ─────────────────────────────────
+
+    const AWS_CHALLENGE_PAGE: &str = "<html><head>\n\
+        <script src=\"https://zz9.awswaf.com/a/b/challenge.js\"></script>\n\
+        <script>window.gokuProps = {\"challenge\": \"c0ffee\", \"challengeType\": \
+        \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"};</script>\n\
+        </head></html>";
+    const CLOUDFLARE_PAGE: &str = "<html><head><title>Just a moment...</title></head><body>\n\
+        <script src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/orchestrate.js\">\
+        </script></body></html>";
+    const DATADOME_PAGE: &str =
+        "<html><head><script src=\"https://js.datadome.co/captcha.js\"></script></head></html>";
+    const URL: &str = "https://example.org/page";
+
+    fn detected(html: &str) -> nab::waf::ChallengeKind {
+        nab::waf::detect_challenge(html, std::iter::empty::<(&str, &str)>())
+            .expect("fixture is a challenge")
+    }
+
+    #[test]
+    fn waf_outcome_thin_challenge_renders_when_a_cdp_endpoint_is_configured() {
+        for page in [CLOUDFLARE_PAGE, DATADOME_PAGE, AWS_CHALLENGE_PAGE] {
+            let kind = detected(page);
+            assert_eq!(
+                waf_outcome(Some(&kind), WafMode::Auto, true, true, URL),
+                WafOutcome::Render,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn waf_outcome_thin_challenge_without_cdp_fails_with_the_next_step() {
+        for (page, vendor) in [
+            (CLOUDFLARE_PAGE, "Cloudflare"),
+            (DATADOME_PAGE, "DataDome"),
+            (AWS_CHALLENGE_PAGE, "AWS WAF"),
+        ] {
+            let kind = detected(page);
+            let WafOutcome::Fail(message) =
+                waf_outcome(Some(&kind), WafMode::Auto, true, false, URL)
+            else {
+                panic!("{vendor}: expected Fail");
+            };
+            assert!(message.contains(vendor), "{message}");
+            assert!(
+                message.contains(&format!("nab fetch --render {URL}")),
+                "{message}"
+            );
+            assert!(message.contains("NAB_BROWSER_CDP_WS"), "{message}");
+            assert!(message.contains("--cookies"), "{message}");
+            for internal in ["replay solver", "vendor not implemented", "near-zero"] {
+                assert!(!message.contains(internal), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn waf_outcome_keeps_the_result_when_the_page_has_real_content() {
+        let kind = detected(CLOUDFLARE_PAGE);
+        for cdp in [false, true] {
+            assert_eq!(
+                waf_outcome(Some(&kind), WafMode::Auto, false, cdp, URL),
+                WafOutcome::Continue
+            );
+        }
+    }
+
+    #[test]
+    fn waf_outcome_honours_explicit_modes_and_missing_challenges() {
+        let kind = detected(CLOUDFLARE_PAGE);
+        for mode in [WafMode::Off, WafMode::Replay, WafMode::Js, WafMode::Browser] {
+            assert_eq!(
+                waf_outcome(Some(&kind), mode, true, true, URL),
+                WafOutcome::Continue,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            waf_outcome(None, WafMode::Auto, true, true, URL),
+            WafOutcome::Continue
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_waf_runs_the_render_only_for_render() {
+        let calls = std::cell::Cell::new(0);
+        let render = || async {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        assert!(resolve_waf(WafOutcome::Render, render).await.unwrap());
+        assert_eq!(calls.get(), 1);
+        assert!(!resolve_waf(WafOutcome::Continue, render).await.unwrap());
+        let err = resolve_waf(WafOutcome::Fail("stop here".into()), render)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "stop here");
+        assert_eq!(calls.get(), 1, "Continue and Fail must not render");
+    }
+
+    #[tokio::test]
+    async fn resolve_waf_propagates_a_render_failure() {
+        let err = resolve_waf(WafOutcome::Render, || async {
+            Err(anyhow::anyhow!("render broke"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "render broke");
     }
 
     #[test]
