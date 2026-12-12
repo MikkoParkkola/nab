@@ -799,8 +799,12 @@ fn is_jsonld_script(script: &scraper::ElementRef<'_>) -> bool {
 /// Detach the nodes in `ids` from the tree. `html`, `head` and `body` are never
 /// detached, whatever matched them: a page whose `<body class="cookie-consent">`
 /// matches a noise marker keeps its article. Only the outermost of nested nodes
-/// are detached; the rest leave with them.
-fn detach_nodes(document: &mut scraper::Html, ids: &std::collections::HashSet<ego_tree::NodeId>) {
+/// are detached; the rest leave with them. Returns whether anything was
+/// detached, so a caller whose matches were all protected can keep its input.
+pub(crate) fn detach_nodes(
+    document: &mut scraper::Html,
+    ids: &std::collections::HashSet<ego_tree::NodeId>,
+) -> bool {
     let structural = |id: &ego_tree::NodeId| {
         document.tree.get(*id).is_some_and(|node| {
             node.value()
@@ -820,11 +824,13 @@ fn detach_nodes(document: &mut scraper::Html, ids: &std::collections::HashSet<eg
                 .is_some_and(|node| !node.ancestors().any(|a| removable.contains(&a.id())))
         })
         .collect();
+    let detached = !outermost.is_empty();
     for id in outermost {
         if let Some(mut node) = document.tree.get_mut(id) {
             node.detach();
         }
     }
+    detached
 }
 
 /// Detach the nodes in `exclude` (at any depth, so nested `<details>` inside
@@ -839,7 +845,9 @@ fn rebuild_document_excluding(
     if exclude.is_empty() {
         return original_html.to_string();
     }
-    detach_nodes(&mut document, exclude);
+    if !detach_nodes(&mut document, exclude) {
+        return original_html.to_string();
+    }
     document.html()
 }
 
@@ -1250,7 +1258,9 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     if remove.is_empty() {
         return std::borrow::Cow::Borrowed(html);
     }
-    detach_nodes(&mut document, &remove);
+    if !detach_nodes(&mut document, &remove) {
+        return std::borrow::Cow::Borrowed(html);
+    }
     std::borrow::Cow::Owned(document.html())
 }
 
@@ -2672,6 +2682,20 @@ mod tests {
         assert!(out.contains("Article text stays."), "{out}");
         assert!(out.contains("<title>T</title>"), "{out}");
         assert!(!out.contains("banner"), "{out}");
+        for kept in [
+            "<html class=\"cookie-consent\">",
+            "<head class=\"advisories\">",
+            "<body class=\"cookie-consent\">",
+        ] {
+            assert!(out.contains(kept), "{kept} missing from {out}");
+        }
+    }
+
+    #[test]
+    fn a_page_whose_only_matches_are_protected_comes_back_unchanged() {
+        let html =
+            r#"<html><body class="cookie-consent"><p>text   with  spacing</p></body></html>"#;
+        assert_eq!(strip_noise_sections(html), html);
     }
 
     #[test]
