@@ -429,7 +429,7 @@ pub fn sanitize_notice(received: usize, guarded: &GuardedBody) -> Option<String>
     ))
 }
 
-fn sanitized_banner(matches: &[SignatureMatch]) -> String {
+pub(crate) fn sanitized_banner(matches: &[SignatureMatch]) -> String {
     format!(
         "[NAB YARA SANITIZED: {} signature match(es); rules: {}]\n\n",
         matches.len(),

@@ -25,6 +25,7 @@
 //! `NAB_WEBMCP_OPT_IN` allow-list.
 
 pub mod fetch_yara;
+pub(crate) mod hidden_channels;
 pub mod ingestion_guard;
 pub mod yara_engine;
 

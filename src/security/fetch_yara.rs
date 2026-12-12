@@ -32,13 +32,12 @@ pub fn guard_fetch_output_with_config(
     url: &str,
     config: &FetchGuardConfig,
 ) -> Result<String> {
-    let guarded = crate::security::yara_engine::guard_fetch_body(body, config)?;
-    audit_guard_result(&guarded, surface, url);
-    Ok(guarded.body)
+    Ok(screen_server_text(body, surface, url, config)?.text)
 }
 
 /// Like [`guard_fetch_output`], also returning a one-line notice for stderr
 /// when the screen redacted part of the body (bytes received and kept, rules).
+/// A removed URL fragment adds its own line to the notice.
 ///
 /// # Errors
 ///
@@ -49,11 +48,63 @@ pub fn guard_fetch_output_with_notice(
     surface: &str,
     url: &str,
 ) -> Result<(String, Option<String>)> {
-    let guarded =
-        crate::security::yara_engine::guard_fetch_body(body, &FetchGuardConfig::from_env())?;
+    let screened = screen_server_text(body, surface, url, &FetchGuardConfig::from_env())?;
+    let notice = (!screened.notices.is_empty()).then(|| screened.notices.join("\n"));
+    Ok((screened.text, notice))
+}
+
+/// A server-controlled string after the shared screen, with the notice lines
+/// for what it changed.
+pub(crate) struct Screened {
+    pub text: String,
+    pub notices: Vec<String>,
+}
+
+/// The one screen every surface applies to server-controlled text: the YARA
+/// body guard, then the hidden channels (URL fragments). `config` carries
+/// `NAB_YARA_BYPASS` and the refuse policy for both.
+///
+/// # Errors
+///
+/// Returns an error when scanning fails or the configured policy refuses.
+pub(crate) fn screen_server_text(
+    body: &str,
+    surface: &str,
+    url: &str,
+    config: &FetchGuardConfig,
+) -> Result<Screened> {
+    let guarded = crate::security::yara_engine::guard_fetch_body(body, config)?;
     audit_guard_result(&guarded, surface, url);
-    let notice = crate::security::yara_engine::sanitize_notice(body.len(), &guarded);
-    Ok((guarded.body, notice))
+    let mut notices = Vec::new();
+    notices.extend(crate::security::yara_engine::sanitize_notice(
+        body.len(),
+        &guarded,
+    ));
+    if guarded.bypassed {
+        return Ok(Screened {
+            text: guarded.body,
+            notices,
+        });
+    }
+    let fragments = crate::security::hidden_channels::screen_fragments(&guarded.body, config)?;
+    let mut text = fragments.text;
+    if fragments.removed > 0 {
+        tracing::warn!(
+            surface,
+            url,
+            removed = fragments.removed,
+            "URL fragment screen removed fragments"
+        );
+        text = format!(
+            "{}{text}",
+            crate::security::yara_engine::sanitized_banner(&fragments.matches)
+        );
+        notices.push(format!(
+            "⚠️  URL fragment screen removed {} fragment(s) that looked like instructions",
+            fragments.removed
+        ));
+    }
+    Ok(Screened { text, notices })
 }
 
 /// Scan bytes that are about to be written to a file unchanged.
