@@ -1481,24 +1481,29 @@ fn extract_title(html: &str) -> Option<String> {
 
 /// A page title after the content screen; `None` when the screen refuses it.
 fn screen_title(title: Option<String>, url: &str) -> Option<String> {
-    // Stub (MIK-8749 RED): the title is used as the page gave it.
-    let _ = url;
-    title
+    let title = title?;
+    nab::security::guard_fetch_output(&title, "cli_title", url).ok()
 }
 
 /// A response header value as it may be printed: the URL-bearing headers
 /// (`Location`, `Content-Location`, `Link`) go through the content screen.
 fn screen_header_value(name: &str, value: &str, url: &str) -> String {
-    // Stub (MIK-8749 RED): every value is printed as the server sent it.
-    let _ = (name, url);
-    value.to_owned()
+    const REFUSED: &str = "[withheld by the content screen]";
+    let screened = match name.to_ascii_lowercase().as_str() {
+        "location" | "content-location" => nab::security::guard_server_url(value, "cli_header"),
+        "link" => nab::security::guard_fetch_output(value, "cli_header", url),
+        _ => return value.to_owned(),
+    };
+    screened.unwrap_or_else(|_| REFUSED.to_owned())
 }
 
 /// A stored diff baseline after the content screen: an older nab saved it
 /// unscreened, and a diff prints lines of it.
 fn screened_snapshot(old: &ContentSnapshot) -> ContentSnapshot {
-    // Stub (MIK-8749 RED): the baseline is diffed as stored.
-    old.clone()
+    let text = nab::security::guard_fetch_output(&old.text, "cli_diff_baseline", &old.url)
+        .unwrap_or_else(|_| String::new());
+    let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(old.timestamp);
+    ContentSnapshot::new(&old.url, &text, at)
 }
 
 /// The CLI form of [`nab::content::html::emptied_sections_warning`], naming

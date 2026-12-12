@@ -111,8 +111,9 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
 
 /// The rendered page's final URL and title after the content screen.
 fn screened_identity(final_url: &str, title: &str) -> Result<(String, String)> {
-    // Stub (MIK-8749 RED): both are printed as the page gave them.
-    Ok((final_url.to_owned(), title.to_owned()))
+    let url = nab::security::guard_server_url(final_url, "cli_browser")?;
+    let title = nab::security::guard_fetch_output(title, "cli_browser_title", final_url)?;
+    Ok((url, title))
 }
 
 struct ConvertedBrowserBody {
