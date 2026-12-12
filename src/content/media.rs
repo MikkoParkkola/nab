@@ -25,7 +25,7 @@ use anyhow::{Context, Result};
 use tokio::process::Command;
 use tracing::{info, warn};
 
-use crate::analyze::{TranscribeOptions, TranscriptionResult, default_backend};
+use crate::analyze::{AnalysisError, TranscribeOptions, TranscriptionResult, default_backend};
 use crate::http_client::{AcceleratedClient, SafeFetchConfig};
 
 // ─── URL detection ─────────────────────────────────────────────────────────────
@@ -44,6 +44,18 @@ const MEDIA_HOSTS: &[&str] = &[
     "dailymotion.com",
     "rumble.com",
     "bitchute.com",
+    // Podcast hosting platforms: their episode pages are player shells.
+    "buzzsprout.com",
+    "libsyn.com",
+    "simplecast.com",
+    "transistor.fm",
+    "captivate.fm",
+    "podbean.com",
+    "megaphone.fm",
+    "art19.com",
+    "redcircle.com",
+    "fireside.fm",
+    "pinecast.com",
 ];
 
 /// File extensions (before the query string) that indicate a direct media file.
@@ -56,7 +68,8 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 /// should transcribe rather than render as HTML.
 ///
 /// Matches on:
-/// - Known video/audio hosting platforms (case-insensitive host check).
+/// - Known video/audio hosting platforms: the URL's parsed host is one of them
+///   or a subdomain of one (never a mention in the path or query).
 /// - Direct media file extensions in the URL path (before the query string).
 ///
 /// # Examples
@@ -70,12 +83,34 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 /// ```
 #[must_use]
 pub fn is_media_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    if MEDIA_HOSTS.iter().any(|h| lower.contains(h)) {
+    if on_media_host(url) {
         return true;
     }
+    let lower = url.to_lowercase();
     let path_part = lower.split('?').next().unwrap_or(&lower);
     MEDIA_EXTENSIONS.iter().any(|ext| path_part.ends_with(ext))
+}
+
+/// Whether the host of `url` (scheme optional) is a [`MEDIA_HOSTS`] entry or
+/// a subdomain of one.
+fn on_media_host(url: &str) -> bool {
+    // A scheme is a `://` before any path, query or fragment character.
+    let has_scheme = url
+        .find("://")
+        .is_some_and(|i| !url[..i].contains(['/', '?', '#']));
+    let with_scheme = if has_scheme {
+        url.to_owned()
+    } else {
+        format!("https://{url}")
+    };
+    url::Url::parse(&with_scheme)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|host| {
+            MEDIA_HOSTS
+                .iter()
+                .any(|h| host == *h || host.strip_suffix(h).is_some_and(|p| p.ends_with('.')))
+        })
 }
 
 // ─── Metadata ──────────────────────────────────────────────────────────────────
@@ -178,18 +213,17 @@ pub async fn fetch_media_as_markdown(
         );
     }
 
-    let opts = TranscribeOptions {
-        language: language.map(String::from),
-        word_timestamps: true,
-        diarize,
-        ..Default::default()
-    };
-
     info!(url, backend = backend.name(), "transcribing media");
-    let result = backend
-        .transcribe(&wav_path, opts)
-        .await
-        .context("transcription failed")?;
+    let (result, diarization_note) = transcribe_with_degrade(diarize, |diarize| {
+        let opts = TranscribeOptions {
+            language: language.map(String::from),
+            word_timestamps: true,
+            diarize,
+            ..Default::default()
+        };
+        backend.transcribe(&wav_path, opts)
+    })
+    .await?;
 
     let markdown = format_transcript_markdown(&metadata, &result);
 
@@ -197,7 +231,7 @@ pub async fn fetch_media_as_markdown(
         markdown,
         metadata,
         transcription: result,
-        diarization_note: None,
+        diarization_note,
     })
 }
 
@@ -205,14 +239,24 @@ pub async fn fetch_media_as_markdown(
 /// without it and return a note saying why the transcript has no speakers.
 /// Any other failure is returned as it is.
 async fn transcribe_with_degrade<F, Fut>(
-    _diarize: bool,
-    _run: F,
+    diarize: bool,
+    mut run: F,
 ) -> Result<(TranscriptionResult, Option<String>)>
 where
     F: FnMut(bool) -> Fut,
     Fut: std::future::Future<Output = crate::analyze::Result<TranscriptionResult>>,
 {
-    anyhow::bail!("RED stub")
+    match run(diarize).await {
+        Ok(result) => Ok((result, None)),
+        Err(AnalysisError::Diarization(why)) if diarize => {
+            let result = run(false).await.context("transcription failed")?;
+            let note = format!(
+                "speaker separation was not available ({why}); the transcript has no speaker labels"
+            );
+            Ok((result, Some(note)))
+        }
+        Err(e) => Err(anyhow::Error::new(e).context("transcription failed")),
+    }
 }
 
 // ─── Internals ─────────────────────────────────────────────────────────────────
@@ -1017,8 +1061,6 @@ mod tests {
             assert!(!is_media_url(url), "{url}");
         }
     }
-
-    use crate::analyze::AnalysisError;
 
     #[tokio::test]
     async fn diarization_failure_retries_without_it_and_says_so() {
