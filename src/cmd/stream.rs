@@ -98,33 +98,18 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     };
 
     // Select provider based on source
-    let provider: Box<dyn StreamProvider> = match cfg.source.to_lowercase().as_str() {
-        "yle" => Box::new(YleProvider::new()?),
-        "generic" | "hls" | "dash" => Box::new(GenericHlsProvider::new()),
-        url if url.starts_with("http") => {
-            if is_areena_url(url) {
-                Box::new(YleProvider::new()?)
-            } else {
-                Box::new(GenericHlsProvider::new())
-            }
-        }
-        _ => {
-            if is_areena_url(&cfg.id) || cfg.id.starts_with("1-") {
-                Box::new(YleProvider::new()?)
-            } else if std::path::Path::new(cfg.id.split('?').next().unwrap_or(&cfg.id))
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("mpd"))
-            {
-                Box::new(GenericHlsProvider::new())
-            } else {
-                anyhow::bail!(
-                    "Unknown source: '{}'.\n\
-                     Available sources: yle, svt, nrk, dr, generic\n\
-                     Or pass a direct stream URL (http/https with .m3u8/.mpd extension)",
-                    cfg.source
-                );
-            }
-        }
+    let Some(kind) = select_source(&cfg.source, &cfg.id) else {
+        anyhow::bail!(
+            "Unknown source: '{}'.\n\
+             Available sources: {}\n\
+             Or pass a direct stream URL (http/https with .m3u8/.mpd extension)",
+            cfg.source,
+            SOURCE_NAMES.join(", ")
+        );
+    };
+    let provider: Box<dyn StreamProvider> = match kind {
+        Source::Yle => Box::new(YleProvider::new()?),
+        Source::Generic => Box::new(GenericHlsProvider::new()),
     };
 
     diag!("🎬 Provider: {}", provider.name());
@@ -158,21 +143,9 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     }
 
     // Build stream config
-    let mut headers = HashMap::new();
-    headers.insert("Referer".to_string(), "https://areena.yle.fi".to_string());
-    headers.insert("Origin".to_string(), "https://areena.yle.fi".to_string());
+    let mut headers: HashMap<String, String> = provider_headers(kind);
 
     if provider.name() == "yle" {
-        use rand::RngExt;
-        let mut rng = rand::rng();
-        let ip = format!(
-            "91.{}.{}.{}",
-            rng.random_range(152..160),
-            rng.random_range(0..256),
-            rng.random_range(1..255)
-        );
-        headers.insert("X-Forwarded-For".to_string(), ip);
-
         if cfg.cookies.to_lowercase() == "none" {
             diag!(
                 "🌍 Using Finnish IP for geo access. Add --cookies to enable authenticated content."
@@ -426,6 +399,61 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     Ok(())
 }
 
+/// Which stream provider a `nab stream` call runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Yle,
+    Generic,
+}
+
+/// Source names `nab stream` accepts; the unrecognised-source message lists these.
+const SOURCE_NAMES: [&str; 2] = ["yle", "generic"];
+
+/// Pick the provider from the `source` argument, and from `id` when the source
+/// is not a known name. `None` means nothing routes.
+fn select_source(source: &str, id: &str) -> Option<Source> {
+    match source.to_lowercase().as_str() {
+        "yle" => Some(Source::Yle),
+        "generic" | "hls" | "dash" => Some(Source::Generic),
+        url if url.starts_with("http") => Some(if is_areena_url(url) {
+            Source::Yle
+        } else {
+            Source::Generic
+        }),
+        _ => {
+            if is_areena_url(id) || id.starts_with("1-") {
+                Some(Source::Yle)
+            } else if std::path::Path::new(id.split('?').next().unwrap_or(id))
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("mpd"))
+            {
+                Some(Source::Generic)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Request headers a provider's stream download sends.
+fn provider_headers(source: Source) -> std::collections::HashMap<String, String> {
+    use rand::RngExt;
+    let mut headers = std::collections::HashMap::new();
+    headers.insert("Referer".to_string(), "https://areena.yle.fi".to_string());
+    headers.insert("Origin".to_string(), "https://areena.yle.fi".to_string());
+    if source == Source::Yle {
+        let mut rng = rand::rng();
+        let ip = format!(
+            "91.{}.{}.{}",
+            rng.random_range(152..160),
+            rng.random_range(0..256),
+            rng.random_range(1..255)
+        );
+        headers.insert("X-Forwarded-For".to_string(), ip);
+    }
+    headers
+}
+
 /// Get arguments for media players to read from stdin
 fn get_player_stdin_args(player: &str) -> Vec<&'static str> {
     match player {
@@ -496,8 +524,100 @@ fn is_areena_url(url: &str) -> bool {
 mod tests {
     use std::io::{self, Write};
 
-    use super::{is_areena_url, write_series_listing, write_stream_info};
+    use super::{
+        SOURCE_NAMES, Source, is_areena_url, provider_headers, select_source, write_series_listing,
+        write_stream_info,
+    };
     use nab::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo};
+
+    /// The routing result as text, so a case can name a source by its variant.
+    fn pick(source: &str, id: &str) -> String {
+        format!("{:?}", select_source(source, id))
+    }
+
+    #[test]
+    fn source_names_route_to_their_provider() {
+        for (name, want) in [
+            ("yle", "Some(Yle)"),
+            ("svt", "Some(Svt)"),
+            ("SVT", "Some(Svt)"),
+            ("nrk", "Some(Nrk)"),
+            ("dr", "Some(Dr)"),
+            ("generic", "Some(Generic)"),
+            ("hls", "Some(Generic)"),
+        ] {
+            assert_eq!(pick(name, "x"), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn source_urls_route_by_host() {
+        for (url, want) in [
+            ("https://areena.yle.fi/1-50552121", "Some(Yle)"),
+            ("https://www.svtplay.se/video/8opXPGG/a/b", "Some(Svt)"),
+            ("https://svtplay.se/rapport", "Some(Svt)"),
+            ("https://tv.nrk.no/program/NNFA19121226", "Some(Nrk)"),
+            ("https://tv.nrk.no/serie/dagsrevyen", "Some(Nrk)"),
+            (
+                "https://www.dr.dk/drtv/episode/fredagstamtam_622464",
+                "Some(Dr)",
+            ),
+            ("https://cdn.example/a.m3u8", "Some(Generic)"),
+        ] {
+            assert_eq!(pick(url, "x"), want, "{url}");
+        }
+    }
+
+    #[test]
+    fn id_urls_route_by_host_when_the_source_is_not_a_name() {
+        for (id, want) in [
+            ("https://www.svtplay.se/video/8opXPGG/a/b", "Some(Svt)"),
+            ("https://tv.nrk.no/program/NNFA19121226", "Some(Nrk)"),
+            (
+                "https://www.dr.dk/drtv/episode/fredagstamtam_622464",
+                "Some(Dr)",
+            ),
+            ("1-50552121", "Some(Yle)"),
+            ("https://cdn.example/a.m3u8?x=1", "Some(Generic)"),
+            ("something-else", "None"),
+        ] {
+            assert_eq!(pick("auto", id), want, "{id}");
+        }
+    }
+
+    #[test]
+    fn lookalike_hosts_do_not_route_to_a_service() {
+        for url in [
+            "https://evil.example/svtplay.se/video/x",
+            "https://svtplay.se.evil.example/video/x",
+            "https://evil.example/?u=https://tv.nrk.no/program/X",
+            "https://tv.nrk.no@evil.example/program/X",
+            "https://evil.example/www.dr.dk/drtv/episode/a_1",
+        ] {
+            assert_eq!(pick("auto", url), "None", "as id: {url}");
+            assert_eq!(pick(url, "x"), "Some(Generic)", "as source: {url}");
+        }
+    }
+
+    #[test]
+    fn unrecognised_source_message_lists_exactly_the_routed_names() {
+        assert_eq!(
+            &SOURCE_NAMES[..],
+            &["yle", "svt", "nrk", "dr", "generic"][..]
+        );
+        for name in SOURCE_NAMES {
+            assert_ne!(pick(name, "x"), "None", "{name}");
+        }
+    }
+
+    #[test]
+    fn only_yle_sends_yle_headers() {
+        let yle = provider_headers(Source::Yle);
+        assert_eq!(yle["Referer"], "https://areena.yle.fi");
+        assert_eq!(yle["Origin"], "https://areena.yle.fi");
+        assert!(yle["X-Forwarded-For"].starts_with("91."));
+        assert!(provider_headers(Source::Generic).is_empty());
+    }
 
     #[test]
     fn is_areena_url_checks_the_host_only() {
