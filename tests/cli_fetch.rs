@@ -178,7 +178,9 @@ fn fetch_thin_cloudflare_challenge_names_the_next_step() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("Cloudflare challenge"))
-        .stderr(predicate::str::contains("nab fetch --render"))
+        .stderr(predicate::str::contains("cannot honour --proxy"))
+        .stderr(predicate::str::contains("nab fetch --cookies chrome"))
+        .stderr(predicate::str::contains("nab fetch --render").not())
         .stderr(predicate::str::contains("near-zero").not())
         .stderr(predicate::str::contains("vendor not implemented").not())
         .stderr(predicate::str::contains("replay solver").not());
@@ -212,7 +214,7 @@ fn fetch_small_datadome_interstitial_names_the_next_step() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("DataDome challenge"))
-        .stderr(predicate::str::contains("nab fetch --render"));
+        .stderr(predicate::str::contains("cannot honour --proxy"));
     wait_for_test_proxy(&proxy_result);
 }
 
@@ -241,42 +243,74 @@ fn fetch_challenge_is_not_rendered_when_a_proxy_is_set() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("Cloudflare challenge"))
-        .stderr(predicate::str::contains("while --proxy is set"))
+        .stderr(predicate::str::contains("cannot honour --proxy"))
+        .stderr(predicate::str::contains("browser render failed").not());
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: a proxy set through the environment blocks the automatic render
+/// as well: the render would ignore it and expose the caller's address.
+#[test]
+fn fetch_challenge_is_not_rendered_when_the_environment_sets_a_proxy() {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&cloudflare_shell()), |_| {});
+
+    let mut command = nab();
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "http_proxy",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .env(
+            "NAB_BROWSER_CDP_WS",
+            "ws://127.0.0.1:9/devtools/browser/none",
+        )
+        .env("HTTP_PROXY", &proxy_url)
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            &format!("{PROXY_TEST_ORIGIN}/challenge"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Cloudflare challenge"))
+        .stderr(predicate::str::contains("cannot honour HTTP_PROXY"))
         .stderr(predicate::str::contains("browser render failed").not());
     wait_for_test_proxy(&proxy_result);
 }
 
 /// MIK-11312: `--render` takes nab fetch's own SSRF policy, so a private
 /// address is refused before any browser is involved unless the caller opts
-/// out with `--allow-private-ips`; with the opt-out the render gets as far as
-/// the (closed) CDP endpoint.
+/// out for it; with the scoped opt-out the render gets as far as the (closed)
+/// CDP endpoint. Loopback stays blocked under every opt-out.
 #[test]
 fn fetch_render_refuses_a_private_address_without_the_opt_out() {
     let cdp = "ws://127.0.0.1:9/devtools/browser/none";
-    nab()
-        .env("NAB_BROWSER_CDP_WS", cdp)
-        .env_remove("NAB_SSRF_ALLOW_PRIVATE")
-        .env_remove("NAB_SSRF_ALLOWLIST")
-        .args(["fetch", "--render", "http://127.0.0.1:9/page"])
-        .timeout(PROXY_COMMAND_TIMEOUT)
-        .assert()
-        .failure()
+    let render = |extra: &[&str]| {
+        let mut command = nab();
+        command
+            .env("NAB_BROWSER_CDP_WS", cdp)
+            .env_remove("NAB_SSRF_ALLOW_PRIVATE")
+            .env_remove("NAB_SSRF_ALLOWLIST")
+            .args(["fetch", "--render"])
+            .args(extra)
+            .arg("http://10.1.2.3/page")
+            .timeout(PROXY_COMMAND_TIMEOUT);
+        command.assert().failure()
+    };
+
+    render(&[])
         .stderr(predicate::str::contains("SSRF blocked"))
         .stderr(predicate::str::contains("failed to connect to CDP").not());
-
-    nab()
-        .env("NAB_BROWSER_CDP_WS", cdp)
-        .env_remove("NAB_SSRF_ALLOW_PRIVATE")
-        .env_remove("NAB_SSRF_ALLOWLIST")
-        .args([
-            "fetch",
-            "--render",
-            "--allow-private-ips",
-            "http://127.0.0.1:9/page",
-        ])
-        .timeout(PROXY_COMMAND_TIMEOUT)
-        .assert()
-        .failure()
+    render(&["--allow-private-ip", "10.1.2.3/32"])
+        .stderr(predicate::str::contains("failed to connect to CDP"))
         .stderr(predicate::str::contains("SSRF blocked").not());
 }
 

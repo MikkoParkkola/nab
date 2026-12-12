@@ -57,12 +57,6 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     .await?;
 
     // Checked before anything is converted or printed.
-    if cfg.reject_challenge
-        && let Some(kind) =
-            nab::waf::detect_challenge(&rendered.html, std::iter::empty::<(&str, &str)>())
-    {
-        bail!(super::fetch::rendered_challenge_message(&kind, &cfg.url));
-    }
     if cfg.detect_labyrinth
         && let Ok(parsed_url) = url::Url::parse(&rendered.final_url)
     {
@@ -83,6 +77,15 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
         cfg.html_options,
     )
     .await?;
+    // Checked before anything is printed. The rendered page is judged by the
+    // same rule as the fetched one: only a whole-page interstitial or a result
+    // with next to no content is still a challenge; a real page that merely
+    // carries a widget is output as usual.
+    if cfg.reject_challenge
+        && let Some(kind) = super::fetch::still_a_challenge(&rendered.html, &converted.markdown)
+    {
+        bail!(super::fetch::rendered_challenge_message(&kind, &cfg.url));
+    }
     let guarded =
         nab::security::guard_fetch_output(&converted.markdown, "cli_browser", &rendered.final_url)?;
     let markdown = apply_browser_output_token_budget(&guarded, cfg.max_output_tokens);

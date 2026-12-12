@@ -92,8 +92,12 @@ where
         return Some(ChallengeKind::Cloudflare);
     }
 
-    // 3. DataDome.
-    if html.contains(".datadome.co") || html.contains("dd_cookie_test") {
+    // 3. DataDome. A challenge page loads its script and iframe from
+    // `captcha-delivery.com`; `.datadome.co` is the bot-protection tag.
+    if html.contains("captcha-delivery.com")
+        || html.contains(".datadome.co")
+        || html.contains("dd_cookie_test")
+    {
         return Some(ChallengeKind::DataDome);
     }
 
@@ -174,6 +178,16 @@ mod tests {
     #[test]
     fn detects_datadome() {
         let html = r#"<script src="https://js.datadome.co/boot.js"></script>"#;
+        let kind =
+            detect_challenge(html, std::iter::empty::<(&str, &str)>()).expect("datadome detected");
+        assert!(matches!(kind, ChallengeKind::DataDome));
+    }
+
+    #[test]
+    fn detects_datadome_challenge_page_host() {
+        // A real DataDome interstitial loads from captcha-delivery.com.
+        let html = r#"<html><head><script src="https://ct.captcha-delivery.com/c.js"></script></head>
+            <body><iframe src="https://geo.captcha-delivery.com/interstitial/?x=1"></iframe></body></html>"#;
         let kind =
             detect_challenge(html, std::iter::empty::<(&str, &str)>()).expect("datadome detected");
         assert!(matches!(kind, ChallengeKind::DataDome));
