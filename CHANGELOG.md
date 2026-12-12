@@ -269,10 +269,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MCP `fetch` tool reports what the screen changed in a new optional
   `screen_notices` result field (one line each), so truncating or focusing the
   markdown cannot hide it. The new public function
-  `nab::security::guard_server_url` screens a server-supplied URL (a final
-  URL, `Location`, `Content-Location` or a `Link` target); the caller's own
-  request URL never goes through it. Files saved unchanged are not screened
-  this way (they are only scanned as bytes).
+  `nab::security::guard_server_url` screens a server-supplied URL or short
+  value (a final URL, `Location`, `Content-Location`, a `Link` target, a
+  header value, a title or heading): it removes an instruction-bearing
+  fragment, or returns a fixed placeholder when the value still matches a
+  signature, and never carries the body banner; the caller's own request URL
+  never goes through it. The new public method `ContentSnapshot::screened`
+  screens a stored diff baseline (an older nab saved it unscreened); a
+  baseline the screen refuses is reported and not diffed. Files saved unchanged
+  are not screened this way (they are only scanned as bytes).
 - Browser renders (`nab browser`, including through `--cdp-url` /
   `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
   separate browser context whose TCP traffic all goes through a proxy nab
