@@ -26,6 +26,11 @@
 
 pub mod fetch_yara;
 pub mod ingestion_guard;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "wired into the shared screen once PR A has landed")
+)]
+pub(crate) mod lookalike;
 pub mod yara_engine;
 
 pub use fetch_yara::{
