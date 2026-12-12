@@ -78,11 +78,31 @@ class UpdateNabFormulaTest < Minitest::Test
                    "duplicate checksum for nab-x86_64-apple-darwin")
   end
 
-  def test_formula_without_platform_blocks_fails
-    File.write(@formula, "class Nab < Formula\nend\n")
-    _out, err, status = run_script("0.14.0")
-    refute status.success?
-    assert_includes err, "no nab-aarch64-apple-darwin block"
+  def test_formula_missing_the_final_platform_block_fails_and_keeps_bytes
+    text = File.read(@formula)
+    cut = text.index(/^\s*on_intel do\n\s*url ".*x86_64-unknown-linux-gnu/)
+    File.write(@formula, text[0...cut] + "  end\nend\n")
+    assert_refused("0.14.0", GOOD_SUMS, "no nab-x86_64-unknown-linux-gnu block")
+    refute(Dir.children(@dir).any? { |f| f.include?(".tmp") }, "temp file left behind")
+  end
+
+  def test_prerelease_tag_notices_and_changes_nothing
+    %w[0.15.0-alpha2 0.15.0-rc.10 0.15.0+build5].each do |v|
+      before = File.read(@formula)
+      out, err, status = run_script(v)
+      assert status.success?, err
+      assert_includes out, "::notice::#{v}"
+      assert_equal before, File.read(@formula)
+    end
+  end
+
+  def test_garbage_version_fails
+    assert_refused("v0.14", GOOD_SUMS, "invalid version: v0.14")
+  end
+
+  def test_older_plain_release_is_refused
+    File.write(@formula, File.read(@formula).sub("v0.1.0/nab-aarch64-apple-darwin", "v0.14.10/nab-aarch64-apple-darwin"))
+    assert_refused("0.14.9", GOOD_SUMS, "refusing to downgrade to v0.14.9")
   end
 
   def test_refuses_downgrade

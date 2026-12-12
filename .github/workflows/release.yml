@@ -318,6 +318,7 @@ jobs:
           path: homebrew-tap
 
       - name: Update formula from the release checksums
+        id: update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -326,8 +327,16 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --pattern checksums-sha256.txt --dir "$RUNNER_TEMP"
           ruby scripts/release/update-nab-formula.rb \
             homebrew-tap/Formula/nab.rb "$VERSION" "$RUNNER_TEMP/checksums-sha256.txt"
+          # A prerelease tag leaves the stable formula alone (the script prints
+          # a notice); the steps below only run when the formula changed.
+          if git -C homebrew-tap diff --quiet -- Formula/nab.rb; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Validate formula
+        if: steps.update.outputs.changed == 'true'
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
@@ -342,13 +351,10 @@ jobs:
           git -C homebrew-tap diff --check -- Formula/nab.rb
 
       - name: Publish formula
+        if: steps.update.outputs.changed == 'true'
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          if git -C homebrew-tap diff --quiet -- Formula/nab.rb; then
-            echo "Formula/nab.rb already at ${VERSION}."
-            exit 0
-          fi
           git -C homebrew-tap config user.name github-actions[bot]
           git -C homebrew-tap config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git -C homebrew-tap commit -m "nab ${VERSION}" -- Formula/nab.rb

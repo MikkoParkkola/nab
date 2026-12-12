@@ -11,7 +11,16 @@ formula, version, checksums = ARGV
 abort "usage: update-nab-formula.rb FORMULA VERSION CHECKSUMS" unless formula && version && checksums
 abort "formula not found: #{formula}" unless File.file?(formula)
 abort "checksums not found: #{checksums}" unless File.file?(checksums)
-abort "invalid version: #{version}" unless Gem::Version.correct?(version)
+triple = ->(v) { v.match(/\A(\d+)\.(\d+)\.(\d+)\z/)&.captures&.map(&:to_i) }
+
+# Only plain X.Y.Z releases go into the stable formula; a prerelease or build
+# tag is skipped on purpose, with exit 0.
+unless triple.(version)
+  abort "invalid version: #{version}" unless version.match?(/\A\d+\.\d+\.\d+[-+]\S+\z/)
+
+  puts "::notice::#{version} is not a plain release, so the stable tap formula keeps its version."
+  exit 0
+end
 
 assets = %w[
   nab-aarch64-apple-darwin
@@ -32,7 +41,8 @@ content = File.read(formula)
 # A retried or delayed job for an older tag must not overwrite a newer formula.
 url_re = %r{releases/download/v([^/"]+)/}
 content.scan(url_re).flatten.each do |v|
-  next unless Gem::Version.correct?(v) && Gem::Version.new(v) > Gem::Version.new(version)
+  t = triple.(v)
+  next unless t && (t <=> triple.(version)) == 1
 
   abort "formula already at newer version v#{v}; refusing to downgrade to v#{version}"
 end
@@ -49,5 +59,10 @@ stale = content.scan(url_re).flatten.reject { |v| v == version }
 abort "download URL still at another version: v#{stale.first}" unless stale.empty?
 
 tmp = "#{formula}.tmp#{Process.pid}"
-File.write(tmp, content)
-File.rename(tmp, formula)
+begin
+  File.open(tmp, File::WRONLY | File::CREAT | File::EXCL, 0o644) { |f| f.write(content) }
+  File.rename(tmp, formula)
+rescue StandardError
+  File.delete(tmp) if File.exist?(tmp)
+  raise
+end
