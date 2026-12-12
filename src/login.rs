@@ -60,7 +60,7 @@ impl LoginFlow {
             return Ok(Some(login.clone()));
         }
         match self.one_password {
-            Some(ref op) => Ok(op.get_all_logins_for_url(url)?.into_iter().next()),
+            Some(ref op) => Ok(pick_login(op.get_all_logins_for_url(url)?)),
             None => Ok(None),
         }
     }
@@ -817,6 +817,12 @@ pub async fn login_with_password(
 mod secret_post;
 use secret_post::{fetch_login_page, post_secret};
 
+/// The login a lookup with no user confirmation may use.
+fn pick_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
+    // Stub (MIK-11345 RED): takes the first login whatever its host check.
+    logins.into_iter().next()
+}
+
 /// Refuse to submit a password or OTP anywhere but the host the login started
 /// on, or over plain HTTP once the flow has used HTTPS: the credential was
 /// approved for that host, and another host or a downgrade hands it out.
@@ -923,6 +929,33 @@ mod tests {
         let title = used.map(|l| l.credential().title.clone());
         assert_eq!(title, Some("Test Site".to_string()));
         assert!(flow.resolve_login("https://other.example").is_err());
+    }
+
+    #[test]
+    fn lookup_without_confirmation_never_picks_a_parent_domain_login() {
+        let login = |title: &str, check: HostCheck| {
+            let credential = Credential {
+                title: title.to_owned(),
+                username: None,
+                password: Some("secret".to_owned()),
+                url: None,
+                totp: None,
+                has_totp: false,
+                passkey_credential_id: None,
+            };
+            let host = host_of("https://gist.github.com").unwrap();
+            SavedLogin::new(credential, check, host, title.to_owned())
+        };
+        let parent = || HostCheck::Confirm {
+            saved_host: "github.com".to_owned(),
+            visited_host: "gist.github.com".to_owned(),
+        };
+        // Parent-only: nothing is used.
+        assert!(pick_login(vec![login("parent", parent())]).is_none());
+        // An exact row is used even when a parent row ranks ahead of it.
+        let chosen = pick_login(vec![login("parent", parent()), login("exact", HostCheck::Exact)])
+            .expect("exact login");
+        assert_eq!(chosen.credential().title, "exact");
     }
 
     #[test]
