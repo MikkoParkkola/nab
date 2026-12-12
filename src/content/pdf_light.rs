@@ -3049,17 +3049,15 @@ mod tests {
     }
 
     // ---- MIK-10286: crafted PDFs. Each fixture must give the true count or
-    // 0 (unknown), never a wrong non-zero count. `ok` states that rule.
-    fn ok(count: usize, truth: usize) -> bool {
-        count == truth || count == 0
-    }
+    // 0 (unknown), never a wrong non-zero count; the asserts below name the
+    // exact result each fixture is meant to give.
 
     #[test]
     fn a_comment_between_type_and_page_does_not_hide_the_page() {
         // True count: 2. A comment sits between the two names of one page.
         let pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Type % note\n /Page >>\n";
         let n = count_pages(pdf);
-        assert!(ok(n, 2), "count {n}, truth 2");
+        assert_eq!(n, 2, "a comment between the names must not hide a page");
     }
 
     #[test]
@@ -3069,7 +3067,7 @@ mod tests {
         // the endstream search is left.
         let pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Length 9 0 R >>\nstream\nendstream\n<< /Type /Page >>\nendstream\n";
         let n = count_pages(pdf);
-        assert!(ok(n, 1), "count {n}, truth 1");
+        assert_eq!(n, 0, "an unresolved indirect /Length gives no count");
     }
 
     #[test]
@@ -3083,13 +3081,14 @@ mod tests {
         pdf.extend_from_slice(data);
         pdf.extend_from_slice(b"\nendstream\n");
         let n = count_pages(&pdf);
-        assert!(ok(n, 1), "count {n}, truth 1");
+        assert_eq!(n, 1, "the real /Length covers the embedded endstream");
     }
 
     #[test]
     fn a_commented_filter_does_not_stand_in_for_the_real_filter_chain() {
-        // True count: 3 (one outside, two inside). The real chain is two
-        // FlateDecode passes; a comment ahead of it names a single one.
+        // Two FlateDecode passes are not decoded by this reader, so the count
+        // is unknown (0). A comment ahead of the real filter names a single
+        // pass; reading that would give a wrong 1 where the file has 3.
         let payload = b"<< /Type /Page >>\n<< /Type /Page >>\n";
         let deflate = |data: &[u8]| {
             let mut enc =
@@ -3102,7 +3101,7 @@ mod tests {
         pdf.extend_from_slice(&twice);
         pdf.extend_from_slice(b"\nendstream\n");
         let n = count_pages(&pdf);
-        assert!(ok(n, 3), "count {n}, truth 3");
+        assert_eq!(n, 0, "two decoding passes are not read: no count");
     }
 
     #[test]
@@ -3126,7 +3125,7 @@ mod tests {
             1 0 obj << /Type /Pages /ParentTree 9 0 R /Count 1 >> endobj\n\
             %%EOF\n";
         let n = count_pages(pdf);
-        assert!(ok(n, 1), "count {n}, truth 1");
+        assert_eq!(n, 1, "the last root says one page");
     }
 
     #[test]
@@ -3137,7 +3136,7 @@ mod tests {
         pdf.extend_from_slice(&vec![b'a'; 4 * 1024 * 1024]);
         pdf.extend_from_slice(b") /Length 5 >>\nstream\nhello\nendstream\n<< /Type /Page >>\n");
         let n = count_pages(&pdf);
-        assert!(ok(n, 2), "count {n}, truth 2");
+        assert_eq!(n, 2, "a large string changes nothing");
     }
 
     #[test]
@@ -3166,5 +3165,135 @@ mod tests {
             )),
             0
         );
+    }
+
+    #[test]
+    fn an_indirect_length_is_resolved_before_an_endstream_in_the_data_is_trusted() {
+        // True count: 1. The data holds a real-looking `endstream` + `endobj`
+        // and a fake page after it; the stream's length is object 6.
+        let data = b"abc\nendstream\nendobj\n<< /Type /Page >>\n0123456789";
+        let mut pdf =
+            b"%PDF-1.4\n<< /Type /Page >>\n5 0 obj\n<< /Length 6 0 R >>\nstream\n".to_vec();
+        pdf.extend_from_slice(data);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n6 0 obj\n");
+        pdf.extend_from_slice(data.len().to_string().as_bytes());
+        pdf.extend_from_slice(b"\nendobj\n");
+        assert_eq!(count_pages(&pdf), 1);
+        // An indirect length that is never defined: no count.
+        let unresolved = b"%PDF-1.4\n<< /Type /Page >>\n5 0 obj\n<< /Length 6 0 R >>\nstream\nabc\nendstream\nendobj\n";
+        assert_eq!(count_pages(unresolved), 0);
+    }
+
+    #[test]
+    fn a_comment_between_type_and_pages_still_finds_the_last_root() {
+        // True count: 2 (the second revision's root). The new root has a
+        // comment between its /Type and /Pages.
+        let pdf = b"%PDF-1.4\n\
+            1 0 obj << /Type /Pages /Count 3 >> endobj\n\
+            3 0 obj << /Type /Page >> endobj\n\
+            4 0 obj << /Type /Page >> endobj\n\
+            5 0 obj << /Type /Page >> endobj\n\
+            %%EOF\n\
+            1 0 obj << /Type % revised\n /Pages /Count 2 >> endobj\n\
+            %%EOF\n";
+        assert_eq!(count_pages(pdf), 2);
+    }
+
+    #[test]
+    fn a_count_that_is_not_a_whole_integer_is_not_a_root() {
+        // True count: 2 (the two leaves). An indirect reference or a real
+        // number is not a page count.
+        let reference =
+            b"%PDF-1.4\n<< /Type /Pages /Count 12 0 R >>\n<< /Type /Page >>\n<< /Type /Page >>\n";
+        assert_eq!(count_pages(reference), 2);
+        let real =
+            b"%PDF-1.4\n<< /Type /Pages /Count 3.5 >>\n<< /Type /Page >>\n<< /Type /Page >>\n";
+        assert_eq!(count_pages(real), 2);
+    }
+
+    /// A stream dictionary with `extra` before its real `/Length`, over data
+    /// that holds an `endstream` after three bytes and a fake page after it.
+    fn crafted_length_pdf(extra: &str, length_token: &str) -> Vec<u8> {
+        let data = b"abc\nendstream\n<< /Type /Page >>\n0123456789";
+        let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< ".to_vec();
+        pdf.extend_from_slice(extra.as_bytes());
+        pdf.extend_from_slice(format!(" /Length {length_token} >>\nstream\n").as_bytes());
+        pdf.extend_from_slice(data);
+        pdf.extend_from_slice(b"\nendstream\n");
+        pdf
+    }
+
+    #[test]
+    fn a_name_in_an_array_or_in_value_position_is_not_a_key() {
+        let len = "abc\nendstream\n<< /Type /Page >>\n0123456789"
+            .len()
+            .to_string();
+        // True count: 1. `/Length 3` sits inside an array / is the value of
+        // /Subtype; neither is the stream's /Length (the last one is).
+        let in_array = crafted_length_pdf("/Aux [/Length 3]", &len);
+        assert_eq!(count_pages(&in_array), 1);
+        let as_value = crafted_length_pdf("/Subtype /Length 3", &len);
+        assert_eq!(count_pages(&as_value), 1);
+    }
+
+    #[test]
+    fn a_length_or_endstream_that_is_not_a_whole_token_is_not_trusted() {
+        // True count: 1. "3x" is not a number; the first `endstream` is
+        // followed by a page dictionary, so the end is not established (0).
+        let n = count_pages(&crafted_length_pdf("", "3x"));
+        assert_eq!(n, 0, "a /Length that is not an integer gives no count");
+        // "endstreamX" is not the keyword.
+        let pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Length 3 >>\nstream\nabc\nendstreamX\n<< /Type /Page >>\nendstream\nendobj\n";
+        assert_eq!(count_pages(pdf), 0);
+    }
+
+    #[test]
+    fn a_malformed_end_of_file_gives_no_count() {
+        // An unclosed string hides the rest of the file; an open dictionary at
+        // the end is cut off. Either way the count so far is not the count.
+        let string = b"%PDF-1.4\n<< /Type /Page >>\n(never closed\n<< /Type /Page >>\n";
+        assert_eq!(count_pages(string), 0);
+        let dict = b"%PDF-1.4\n<< /Type /Page >>\n<< /Type /Page >>\n<< /Open ";
+        assert_eq!(count_pages(dict), 0);
+    }
+
+    #[test]
+    fn escaped_key_names_are_read_as_the_names_they_spell() {
+        // True count: 2. The subtree node writes /Parent as /Par#65nt; reading
+        // it raw would take its /Count 1 for the root's.
+        let pdf = b"%PDF-1.4\n\
+            1 0 obj << /Type /Pages /Count 2 >> endobj\n\
+            2 0 obj << /Type /Pages /Par#65nt 1 0 R /Count 1 >> endobj\n\
+            3 0 obj << /Type /Page >> endobj\n\
+            4 0 obj << /Type /Page >> endobj\n";
+        assert_eq!(count_pages(pdf), 2);
+        // An escaped /Length is the stream's /Length (here it lands on the
+        // embedded endstream, so a direct /Length that is read raw would be
+        // skipped and the first endstream trusted instead; both must agree).
+        let len = "abc\nendstream\n<< /Type /Page >>\n0123456789"
+            .len()
+            .to_string();
+        let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Len#67th ".to_vec();
+        pdf.extend_from_slice(len.as_bytes());
+        pdf.extend_from_slice(
+            b" >>\nstream\nabc\nendstream\n<< /Type /Page >>\n0123456789\nendstream\n",
+        );
+        assert_eq!(count_pages(&pdf), 1);
+    }
+
+    #[test]
+    fn a_single_flate_object_stream_is_read() {
+        // Control for the unsupported-filter cases: one FlateDecode pass is
+        // decoded, so the pages inside count.
+        let payload = b"<< /Type /Page >>\n<< /Type /Page >>\n";
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(payload).unwrap();
+        let deflated = enc.finish().unwrap();
+        let mut pdf =
+            b"%PDF-1.5\n<< /Type /Page >>\n<< /Type /ObjStm /Filter /FlateDecode >>\nstream\n"
+                .to_vec();
+        pdf.extend_from_slice(&deflated);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        assert_eq!(count_pages(&pdf), 3);
     }
 }
