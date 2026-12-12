@@ -1961,14 +1961,18 @@ mod tests {
     }
 
     // A Medium article written by hand from the page's structure (MIK-11319):
-    // two tag links carrying Medium's attribution, a title, an author and date
-    // (content that must stay), the marked controls, then 300 body words.
-    fn medium_page() -> String {
+    // two tag links carrying Medium's attribution, JSON-LD naming the headline
+    // and author, a title, an author and date, controls shaped like the real
+    // ones (a button holding an icon and a labelled paragraph), 300 body words.
+    const LD: &str = r#"{"@type":"SocialMediaPosting","headline":"Software 2.0","datePublished":"2017-11-11T22:18:53Z","author":{"@type":"Person","name":"Ann"},"publisher":{"name":"Medium"}}"#;
+
+    fn medium_page_ld(ld: &str) -> String {
         let body = "bodyword ".repeat(300);
         let tag = "https://medium.com/tag/t?source=post_page---header_tags--abc---x";
         format!(
             r#"<html><head><title>Software 2.0</title>
-            <meta property="og:site_name" content="Medium"/></head><body><article>
+            <meta property="og:site_name" content="Medium"/>
+            <script type="application/ld+json">{ld}</script></head><body><article>
             <div><a href="{tag}">Machine Learning</a></div>
             <div><a href="{tag}">Programming</a></div>
             <div><h1 data-testid="storyTitle">Software 2.0</h1>
@@ -1977,10 +1981,14 @@ mod tests {
             <span data-testid="storyReadTime">9 min read</span>
             <span data-testid="storyPublishDate">Nov 11, 2017</span></div>
             <a data-testid="headerClapButton" href="https://m.example/signin?vote=1"><svg><path/></svg></a>
-            <a data-testid="headerSocialShareButton" href="https://m.example/share"><svg><path/></svg> Share</a>
-            <button data-testid="audioPlayButton">Listen</button></div>
+            <button data-testid="headerSocialShareButton"><svg><path/></svg><div><p>Share</p></div></button>
+            <button data-testid="audioPlayButton"><svg><path/></svg><div><p>Listen</p></div></button></div>
             <p>{body}</p></article></body></html>"#
         )
+    }
+
+    fn medium_page() -> String {
+        medium_page_ld(LD)
     }
 
     #[test]
@@ -1993,6 +2001,82 @@ mod tests {
                 assert!(out.contains(kept), "{kept} was dropped: {out}");
             }
             assert_eq!(body_words(&out), 300, "body words changed: {out}");
+        }
+    }
+
+    #[test]
+    fn medium_byline_becomes_one_author_date_line() {
+        for out in both_paths(&medium_page()) {
+            assert_eq!(out.matches("Ann · Nov 11, 2017").count(), 1, "{out}");
+            assert_eq!(out.matches("Ann").count(), 1, "author repeated: {out}");
+            assert_eq!(out.matches("Nov 11, 2017").count(), 1, "date repeated: {out}");
+            assert!(!out.contains("](/@ann)"), "avatar link survived: {out}");
+            for chrome in ["Listen", "Share", "min read"] {
+                assert!(!out.contains(chrome), "{chrome} survived: {out}");
+            }
+            assert_eq!(body_words(&out), 300, "body words changed: {out}");
+        }
+    }
+
+    // Without every piece the byline is left exactly as the page prints it.
+    #[test]
+    fn the_byline_stays_unless_every_piece_is_present_and_matches() {
+        let no_ld = medium_page_ld(r#"{"publisher":{"name":"Medium"}}"#);
+        let wrong_headline = medium_page_ld(&LD.replace("\"headline\":\"Software 2.0\"", "\"headline\":\"Other\""));
+        let no_author = medium_page_ld(&LD.replace(",\"author\":{\"@type\":\"Person\",\"name\":\"Ann\"}", ""));
+        let two_titles = medium_page().replace(
+            "<p>bodyword",
+            "<h2 data-testid=\"storyTitle\">Again</h2><p>bodyword",
+        );
+        let earlier_heading = medium_page().replace(
+            "<article>",
+            "<article><h1>Site name</h1>",
+        );
+        let no_date = medium_page().replace("Nov 11, 2017", "");
+        for (case, page) in [
+            ("no LD+JSON", no_ld),
+            ("headline differs", wrong_headline),
+            ("no author", no_author),
+            ("two titles", two_titles),
+            ("an earlier heading", earlier_heading),
+            ("empty date", no_date),
+        ] {
+            let out = strip_page_chrome(&page);
+            assert!(out.contains("data-testid=\"authorName\""), "{case}: {out}");
+            assert!(out.contains("storyPublishDate"), "{case}: {out}");
+            assert!(!out.contains(" · "), "{case}: {out}");
+        }
+    }
+
+    #[test]
+    fn an_anchor_emptied_by_removing_a_marked_element_goes_one_level_only() {
+        let gone = medium(r#"<a href="/@a"><img data-testid="authorPhoto" src="x"></a><p>b</p>"#);
+        assert!(!strip_page_chrome(&gone).contains("href=\"/@a\""));
+        let nested = medium(r#"<div><a href="/@a"><img data-testid="authorPhoto" src="x"></a></div><p>b</p>"#);
+        let out = strip_page_chrome(&nested);
+        assert!(!out.contains("href=\"/@a\"") && out.contains("<div></div>"), "{out}");
+        for kept in [
+            r#"<a href="/@a"><img data-testid="authorPhoto" src="x"> Ann</a>"#,
+            r#"<a href="/@a"><img data-testid="authorPhoto" src="x"><span>x</span></a>"#,
+        ] {
+            let out = strip_page_chrome(&medium(&format!("{kept}<p>b</p>")));
+            assert!(out.contains("href=\"/@a\"") && !out.contains("authorPhoto"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_label_inside_a_marked_button_goes_but_other_content_guards_stay() {
+        let button = medium(
+            r#"<button data-testid="audioPlayButton"><svg/><div><p>Listen</p></div></button><p>b</p>"#,
+        );
+        assert!(!strip_page_chrome(&button).contains("Listen"));
+        for body in [
+            r#"<div data-testid="headerClapButton"><p>Text</p></div>"#,
+            r#"<button data-testid="headerBookmarkButton"><h2>H</h2></button>"#,
+            r#"<button data-testid="headerBookmarkButton"><table><tr><td>x</td></tr></table></button>"#,
+        ] {
+            let page = medium(body);
+            assert_eq!(strip_page_chrome(&page), page, "{body}");
         }
     }
 
