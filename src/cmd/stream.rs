@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use nab::stream::StreamProvider;
 use nab::stream::providers::{DrProvider, NrkProvider, SvtProvider, YleProvider};
 
 use super::{resolve_browser_name, resolve_cookie_source};
@@ -80,7 +81,7 @@ fn write_series_listing<W: std::io::Write>(
 #[allow(clippy::too_many_lines)] // 323 lines — backend dispatch (ffmpeg/native/streamlink) is inherently branchy
 pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     use nab::stream::{
-        StreamBackend, StreamProvider, StreamQuality,
+        StreamBackend, StreamQuality,
         backend::StreamConfig,
         backends::{FfmpegBackend, NativeHlsBackend},
         providers::GenericHlsProvider,
@@ -587,18 +588,24 @@ fn canonical_url(url: &str) -> Option<url::Url> {
 /// text.
 fn service_for_host(url: &str) -> Option<Source> {
     let url = canonical_url(url)?;
-    let url = url.as_str();
-    if YleProvider::matches_url(url) {
-        Some(Source::Yle)
-    } else if SvtProvider::matches_url(url) {
-        Some(Source::Svt)
-    } else if NrkProvider::matches_url(url) {
-        Some(Source::Nrk)
-    } else if DrProvider::matches_url(url) {
-        Some(Source::Dr)
-    } else {
-        None
-    }
+    // A provider that cannot be built (no HTTP client) cannot run either, so
+    // it simply does not match.
+    let providers: [(Source, Option<Box<dyn StreamProvider>>); 4] = [
+        (Source::Yle, boxed(YleProvider::new())),
+        (Source::Svt, boxed(SvtProvider::new())),
+        (Source::Nrk, boxed(NrkProvider::new())),
+        (Source::Dr, boxed(DrProvider::new())),
+    ];
+    providers
+        .into_iter()
+        .find(|(_, p)| p.as_ref().is_some_and(|p| p.matches(url.as_str())))
+        .map(|(source, _)| source)
+}
+
+fn boxed<P: StreamProvider + 'static>(provider: Result<P>) -> Option<Box<dyn StreamProvider>> {
+    provider
+        .ok()
+        .map(|p| Box::new(p) as Box<dyn StreamProvider>)
 }
 
 #[cfg(test)]

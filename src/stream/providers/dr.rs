@@ -224,14 +224,6 @@ impl DrProvider {
             })
     }
 
-    /// Whether `url` is a DR TV page. `nab stream` routes on this.
-    pub fn matches_url(url: &str) -> bool {
-        crate::util::http_url_on_host(url, &["dr.dk", "www.dr.dk"]).is_some_and(|u| {
-            let path = u.path();
-            path.starts_with("/drtv") || path.starts_with("/tv")
-        })
-    }
-
     /// The named error for a refused stream request. DR answers 404 "Cannot
     /// find the free offer" when the programme is not offered to this network;
     /// only that answer is called a likely geo restriction. The body is never
@@ -264,7 +256,10 @@ impl StreamProvider for DrProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        Self::matches_url(url)
+        crate::util::http_url_on_host(url, &["dr.dk", "www.dr.dk"]).is_some_and(|u| {
+            let path = u.path();
+            path.starts_with("/drtv") || path.starts_with("/tv")
+        })
     }
 
     /// Experimental (owner decision 2026-12-12): the stream call is the DRTV

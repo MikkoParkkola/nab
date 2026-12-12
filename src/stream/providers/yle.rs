@@ -76,11 +76,6 @@ impl YleProvider {
         Ok(Self { client })
     }
 
-    /// Whether `url` is an Areena page. `nab stream` routes on this.
-    pub fn matches_url(url: &str) -> bool {
-        crate::util::http_url_on_host(url, &["areena.yle.fi", "arenan.yle.fi"]).is_some()
-    }
-
     fn preview_url(program_id: &str) -> String {
         format!(
             "{YLE_API_BASE}/{program_id}.json?language=fin&ssl=true&countryCode=FI&host=areenaylefi&app_id={YLE_APP_ID}&app_key={YLE_APP_KEY}&isPortabilityRegion=true"
@@ -335,7 +330,7 @@ impl StreamProvider for YleProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        Self::matches_url(url)
+        crate::util::http_url_on_host(url, &["areena.yle.fi", "arenan.yle.fi"]).is_some()
     }
 
     async fn get_stream_info(&self, id: &str) -> Result<StreamInfo> {
