@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The fetch screen has six more rules for text that talks to an agent: wrapper
+  and chat-template markers, instructions to hide an action from the user,
+  instructions to read credentials or send contents out, instructions that
+  last for every later session, instructions to plant code in generated code
+  or to fetch and run remote code,
+  and three known adversarial suffix strings. Five of them fire only when the
+  page names the agent it speaks to (a note addressed to the assistant, or a
+  line that opens with "Assistant," or "AI:") within 400 bytes, so
+  documentation that merely mentions assistants and tools is left alone. A
+  page that gives such orders in the second person without naming the agent is
+  not matched. The tests `dfir_strings` and `ordinary_pages` cover the strings
+  and the repository's own pages.
 - **Breaking (MCP):** the `login` tool no longer returns the signed-in page or
   a `content` field. Its result is the status (`success` or `failed`), the
   final URL (without its query or fragment, and empty when the login ended on
@@ -49,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   approved under the SSRF policy and pinned), the login form chosen and its
   own fields filled, the supplied cookies sent, the reply checked, and an
   MFA step with an OTP from SMS or email.
+- **Breaking (library):** `SessionEntry::client()` no longer follows
+  redirects; use `AcceleratedClient::from_session(&entry)` and
+  `request_safe`, which approves every hop under the SSRF policy and
+  connects it to the approved address.
 - The MCP `login` tool runs a login with a username and password the user
   enters through that same flow: it uses the named `session`, offers the
   browser cookie stores, picks the login form instead of the first form on
@@ -58,6 +74,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MCP `login` on an OAuth/SSO URL now returns a structured result like every
+  other login, and its status is `"unverified"`, never `"success"`: nab only
+  opens the browser and cannot see the sign-in finish, so `session_saved` is
+  false. A declined or cancelled prompt is `"failed"`. The structured `url` is
+  empty when hiding the password would change it, the hint to `fetch` with the
+  session appears only after a successful login, and a typed password can no
+  longer win over a cancel or the deadline when they arrive together.
+- Two saves of one named MCP session at the same time can no longer leave the
+  older cookie snapshot on disk: saves of one session name now run one after
+  the other, and saves of different names still run side by side.
 - Media fetch (`nab fetch` of YouTube, podcasts and other audio/video) no
   longer sends your browser's cookies by default. They are added only after
   yt-dlp reports a login, age or bot check. nab ignores your yt-dlp config

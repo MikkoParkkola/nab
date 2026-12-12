@@ -20,7 +20,10 @@ EE_FILES = (Path("examples/scan_html.rs"),)
 
 # Vendored third-party test data keeps its own licence: skipped by the EE
 # rules, but each folder must ship a LICENSE file and never the PolyForm SPDX.
-THIRD_PARTY_PATHS = (Path("crates/nab-yara-engine/tests/fixtures/spikestrip"),)
+THIRD_PARTY_PATHS = (
+    Path("crates/nab-yara-engine/tests/fixtures/spikestrip"),
+    Path("crates/nab-yara-engine/tests/fixtures/dfir"),
+)
 
 COMMENTABLE_EXTENSIONS = {".rs", ".toml", ".yar"}
 NON_COMMENTABLE_EXTENSIONS = {".json"}

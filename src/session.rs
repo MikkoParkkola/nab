@@ -26,11 +26,17 @@
 //!
 //! ```rust,no_run
 //! use nab::session::SessionStore;
+//! use nab::{AcceleratedClient, SafeRequestOptions};
 //!
 //! # async fn example() -> anyhow::Result<()> {
 //! let store = SessionStore::new();
 //! let entry = store.get_or_create("github", None, None).await?;
-//! // Use entry.client() for requests — cookies persist automatically.
+//! // Every hop is SSRF-checked and pinned; cookies persist automatically.
+//! let client = AcceleratedClient::from_session(&entry)?;
+//! let page = client
+//!     .request_safe("https://github.com/", SafeRequestOptions::default())
+//!     .await?;
+//! # let _ = page;
 //! # Ok(())
 //! # }
 //! ```
@@ -57,7 +63,6 @@ use tempfile::NamedTempFile;
 use tokio::sync::RwLock;
 
 use crate::fingerprint::{BrowserProfile, random_profile};
-use crate::ssrf::{DEFAULT_MAX_REDIRECTS, validate_redirect_target_with_policy};
 
 #[cfg(not(test))]
 const NAB_STATE_DIR: &str = ".nab";
@@ -98,7 +103,11 @@ pub struct SessionEntry {
 }
 
 impl SessionEntry {
-    /// The HTTP client built against this session's cookie store.
+    /// The HTTP client built against this session's cookie store. It does not
+    /// follow redirects: send through `AcceleratedClient::request_safe` (via
+    /// `AcceleratedClient::from_session`), which approves each hop and pins it
+    /// to the approved address on a direct connection (a request an environment
+    /// proxy carries is approved but not pinned: the proxy resolves the host).
     #[must_use]
     pub fn client(&self) -> &Client {
         &self.client
@@ -547,33 +556,15 @@ fn decrypt_session_payload(
     serde_json::from_slice(&plaintext).context("Failed to deserialize decrypted session payload")
 }
 
-/// How a session's own client follows redirects: a bounded chain, each hop
-/// checked against the SSRF policy.
-fn session_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= DEFAULT_MAX_REDIRECTS as usize {
-            return attempt.error(format!(
-                "too many redirects (>{DEFAULT_MAX_REDIRECTS}) in session request"
-            ));
-        }
-        // Session redirects honour the env-level SSRF opt-out
-        // (NAB_SSRF_ALLOW_PRIVATE / NAB_SSRF_ALLOWLIST). Per-call MCP/CLI
-        // overrides do not flow through this reqwest redirect closure.
-        let ssrf_policy = crate::ssrf::SsrfPolicy::from_env();
-        if let Err(error) = validate_redirect_target_with_policy(attempt.url(), &ssrf_policy) {
-            return attempt.error(error.to_string());
-        }
-        attempt.follow()
-    })
-}
-
-/// The one place a session's reqwest client is built; `redirect` and the
-/// optional `pinned` host address are the only things that vary between the
-/// session's own client and any twin.
+/// The one place a session's reqwest client is built; the optional `pinned`
+/// host address is the only thing that varies between the session's own
+/// client and any twin. No session client follows redirects: a request on a
+/// session goes through `AcceleratedClient::request_safe`, which approves
+/// and pins every hop (MIK-11286), so a caller that skips it gets the 3xx,
+/// never an unchecked hop.
 fn build_reqwest_client(
     profile: &BrowserProfile,
     jar: Arc<SessionJar>,
-    redirect: reqwest::redirect::Policy,
     pinned: Option<(&str, std::net::SocketAddr)>,
 ) -> Result<Client> {
     let mut builder = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
@@ -588,7 +579,7 @@ fn build_reqwest_client(
         .default_headers(profile.to_headers())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .redirect(redirect)
+        .redirect(reqwest::redirect::Policy::none())
         .http2_adaptive_window(true)
         .cookie_provider(jar);
     if let Some((host, addr)) = pinned {
@@ -606,7 +597,7 @@ pub(crate) fn build_secret_twin(
     jar: Arc<SessionJar>,
     pinned: Option<(&str, std::net::SocketAddr)>,
 ) -> Result<Client> {
-    build_reqwest_client(profile, jar, reqwest::redirect::Policy::none(), pinned)
+    build_reqwest_client(profile, jar, pinned)
 }
 
 /// Build a new [`SessionEntry`] with an optional seed cookie string.
@@ -618,7 +609,7 @@ fn build_session_entry(seed_cookies: Option<&str>, seed_url: Option<&str>) -> Re
         seed_jar(&jar, cookie_str, seed_url)?;
     }
 
-    let client = build_reqwest_client(&profile, Arc::clone(&jar), session_redirect_policy(), None)?;
+    let client = build_reqwest_client(&profile, Arc::clone(&jar), None)?;
     Ok(SessionEntry {
         client,
         profile,
@@ -659,9 +650,49 @@ fn write_legacy_session_for_test(name: &str, entry: &SessionEntry, state_dir: &P
     write_session_in(name, entry, state_dir, legacy_session_format()).unwrap();
 }
 
+/// Test hook: code a test runs inside `write_session_in`, between the cookie
+/// snapshot and the file replace, keyed by session name so parallel tests
+/// that save other names are not affected.
+#[cfg(all(test, not(windows)))]
+type SaveHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(all(test, not(windows)))]
+static SAVE_HOOKS: LazyLock<std::sync::Mutex<std::collections::HashMap<String, SaveHook>>> =
+    LazyLock::new(Default::default);
+
+#[cfg(all(test, not(windows)))]
+fn run_after_snapshot_hook(name: &str) {
+    let hook = SAVE_HOOKS.lock().unwrap().get(name).cloned();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// One lock per session name, so two saves of the same name cannot take their
+/// snapshots in one order and replace the file in the other (MIK-11322). The
+/// map gains one small entry per distinct session name, so it is bounded by
+/// the names in use and is not pruned. It serialises saves within this
+/// process only: a second process writing the same session file is out of
+/// scope. The section never awaits, so a std mutex is safe; saves of
+/// different names do not wait on each other. The locks guard ordering only
+/// and hold no state, so a poisoned one is simply taken over.
+#[cfg(not(windows))]
+static SAVE_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
 #[cfg(not(windows))]
 fn write_session_in(name: &str, entry: &SessionEntry, state_dir: &Path, format: u32) -> Result<()> {
     validate_session_name(name)?;
+    let name_lock = SAVE_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(name.to_owned())
+        .or_default()
+        .clone();
+    let _saving = name_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     ensure_private_dir(state_dir)?;
     let session_dir = session_dir_for_state_dir(state_dir);
     ensure_private_dir(&session_dir)?;
@@ -677,6 +708,8 @@ fn write_session_in(name: &str, entry: &SessionEntry, state_dir: &Path, format: 
             .cloned()
             .collect::<Vec<_>>()
     };
+    #[cfg(all(test, not(windows)))]
+    run_after_snapshot_hook(name);
     let payload = PersistedSessionPayload {
         format,
         profile: entry.profile.clone(),
@@ -756,12 +789,7 @@ fn read_session_in(name: &str, state_dir: &Path) -> Result<StoredSession> {
     .context("Failed to rebuild session cookie store from persisted payload")?;
 
     let jar = Arc::new(SessionJar::new(cookie_store));
-    let client = build_reqwest_client(
-        &payload.profile,
-        Arc::clone(&jar),
-        session_redirect_policy(),
-        None,
-    )?;
+    let client = build_reqwest_client(&payload.profile, Arc::clone(&jar), None)?;
     Ok(StoredSession::Loaded(Box::new(SessionEntry {
         client,
         profile: payload.profile,
@@ -1299,6 +1327,163 @@ mod tests {
     }
 
     // ── encrypted persistence ────────────────────────────────────────────────
+
+    /// Lets a stalled writer go when dropped, so a failed assertion or a
+    /// panic in a test never leaves a save thread waiting.
+    #[cfg(not(windows))]
+    struct Release(std::sync::mpsc::Sender<()>);
+
+    #[cfg(not(windows))]
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// Stall the calling save until released, for at most ten seconds.
+    #[cfg(not(windows))]
+    fn pause_until_released(
+        paused: &std::sync::mpsc::Sender<()>,
+        release: &std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    ) {
+        paused.send(()).unwrap();
+        release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stalled save was never released");
+    }
+
+    /// MIK-11322.SAVE.2: a save of one name stalled mid-way does not hold up
+    /// the save of another name.
+    #[cfg(not(windows))]
+    #[test]
+    fn mik11322_save_2_saves_of_different_names_do_not_block_each_other() {
+        use std::sync::mpsc;
+
+        let state = tempfile::tempdir().unwrap();
+        let entry = build_session_entry(Some("sid=1"), Some("https://a.example/")).unwrap();
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        SAVE_HOOKS.lock().unwrap().insert(
+            "mik11322-slow".to_owned(),
+            Arc::new(move || pause_until_released(&paused_tx, &release_rx)),
+        );
+
+        std::thread::scope(|scope| {
+            let release = Release(release_tx);
+            let (entry, dir) = (&entry, state.path());
+            let slow = scope.spawn(move || persist_session_entry_in("mik11322-slow", entry, dir));
+            paused_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the slow save never reached its snapshot");
+            // The slow save is stalled holding its own name's lock.
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let other = scope.spawn(move || {
+                let saved = persist_session_entry_in("mik11322-other", entry, dir);
+                let _ = done_tx.send(());
+                saved
+            });
+            let finished = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(release);
+            slow.join().unwrap().unwrap();
+            other.join().unwrap().unwrap();
+            assert!(finished, "a save of another name waited on the stalled one");
+        });
+        SAVE_HOOKS.lock().unwrap().remove("mik11322-slow");
+    }
+
+    /// MIK-11322.SAVE.1: save A takes its snapshot and stalls; the session
+    /// then gains a cookie and save B runs. When A resumes, the file must
+    /// still hold the later state (B's), not A's older snapshot.
+    #[cfg(not(windows))]
+    #[test]
+    fn mik11322_save_1_the_later_snapshot_is_the_file_that_stays() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let state = tempfile::tempdir().unwrap();
+        let name = "mik11322-race";
+        let url: url::Url = "https://a.example/login".parse().unwrap();
+        let entry = build_session_entry(Some("first=1"), Some(url.as_str())).unwrap();
+        let session_file = session_file_path(&session_dir_for_state_dir(state.path()), name);
+
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (b_tx, b_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let calls = AtomicUsize::new(0);
+        // Checked at the snapshot point itself, so no timing is assumed:
+        // save A holds the name's lock there, and by the time save B gets to
+        // its own snapshot, A has already replaced the file.
+        let a_held_the_lock = Arc::new(AtomicBool::new(false));
+        let file_existed_at_b = Arc::new(AtomicBool::new(false));
+        SAVE_HOOKS.lock().unwrap().insert(
+            name.to_owned(),
+            Arc::new({
+                let (a_held_the_lock, file_existed_at_b) =
+                    (a_held_the_lock.clone(), file_existed_at_b.clone());
+                move || {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let locks = SAVE_LOCKS.lock().unwrap();
+                        let held = locks.get(name).is_some_and(|lock| lock.try_lock().is_err());
+                        a_held_the_lock.store(held, Ordering::SeqCst);
+                        drop(locks);
+                        pause_until_released(&paused_tx, &release_rx);
+                    } else {
+                        file_existed_at_b.store(session_file.exists(), Ordering::SeqCst);
+                        let _ = b_tx.send(());
+                    }
+                }
+            }),
+        );
+
+        std::thread::scope(|scope| {
+            let release = Release(release_tx);
+            let (entry, dir) = (&entry, state.path());
+            let save_a = scope.spawn(move || persist_session_entry_in(name, entry, dir));
+            paused_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("save A never reached its snapshot");
+            import_cookie_header(&*entry.jar, "later=2", &url);
+            let save_b = scope.spawn(move || persist_session_entry_in(name, entry, dir));
+            // Without the lock B reaches its snapshot at once and replaces the
+            // file while A is stalled; with it B waits for A. The wait only
+            // decides how soon A is let go: the checks below do not depend on it.
+            let b_early = b_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+            let mut save_b = Some(save_b);
+            let mut b_done = None;
+            if b_early {
+                b_done = Some(save_b.take().unwrap().join().unwrap());
+            }
+            drop(release);
+            let b_done = b_done.unwrap_or_else(|| save_b.take().unwrap().join().unwrap());
+            save_a.join().unwrap().unwrap();
+            b_done.unwrap();
+        });
+        SAVE_HOOKS.lock().unwrap().remove(name);
+
+        assert!(
+            a_held_the_lock.load(Ordering::SeqCst),
+            "save A did not hold the session's lock at its snapshot"
+        );
+        assert!(
+            file_existed_at_b.load(Ordering::SeqCst),
+            "save B snapshotted before save A had replaced the file"
+        );
+        let loaded = load_session_entry_in(name, state.path())
+            .unwrap()
+            .expect("the saved session");
+        let sent = loaded
+            .jar
+            .cookies(&url)
+            .expect("cookies for the login page")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(sent.contains("later=2"), "the older snapshot won: {sent}");
+    }
 
     #[cfg(not(windows))]
     #[test]

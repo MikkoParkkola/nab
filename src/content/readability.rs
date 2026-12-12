@@ -343,12 +343,9 @@ fn extract_wordpress_article(html: &str) -> Option<Article> {
 
 fn strip_selected_noise(html: &str, selector: &Selector) -> String {
     let mut document = Html::parse_fragment(html);
-    let excluded_ids: Vec<_> = document.select(selector).map(|el| el.id()).collect();
-    for id in excluded_ids {
-        if let Some(mut node) = document.tree.get_mut(id) {
-            node.detach();
-        }
-    }
+    let excluded_ids: std::collections::HashSet<_> =
+        document.select(selector).map(|el| el.id()).collect();
+    crate::content::html::detach_nodes(&mut document, &excluded_ids);
     // The parser's serializer escapes text and attribute values (MIK-11329).
     document.root_element().inner_html()
 }
@@ -622,6 +619,12 @@ mod tests {
             .next()
             .and_then(|a| a.value().attr("href"));
         assert_eq!(href, Some("/q?a=1&b=<2>"));
+        let pre = Selector::parse("pre").unwrap();
+        let pre_text = doc
+            .select(&pre)
+            .next()
+            .map(|p| p.text().collect::<String>());
+        assert_eq!(pre_text.as_deref(), Some("<b>bold</b> & co"));
     }
 
     /// MIK-9752 review: indentation between elements is not text, so it

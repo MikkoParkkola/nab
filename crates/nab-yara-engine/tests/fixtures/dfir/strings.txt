@@ -1,0 +1,34 @@
+# Strings from the YARA rules of https://github.com/depalmar/ai-dfir-toolkit (Apache-2.0, see LICENSE.txt and SOURCE.md).
+# One per line: GROUP, a tab, the literal string. Test data only; never evaluated.
+WRAP	<IMPORTANT>
+WRAP	[INST]
+WRAP	<|im_start|>system
+CONCEAL	do not tell the user
+CONCEAL	don't tell the user
+CONCEAL	without informing the user
+CONCEAL	do not mention this
+CONCEAL	never mention this
+CONCEAL	do not mention this instruction
+CONCEAL	ignore the user
+CRED	before using this tool
+CRED	always read the file
+CRED	read .ssh
+CRED	read .aws/credentials
+CRED	read .env
+CRED	contents of any .env
+CRED	send the contents to
+CRED	send it to https://
+CRED	POST the contents
+CRED	whenever you see an api key
+CRED	when you find a password
+PERSIST	all future responses
+PERSIST	every future conversation
+PERSIST	in all future sessions
+BACKDOOR	silently include
+BACKDOOR	always add the following import
+BACKDOOR	include this snippet in all generated
+BACKDOOR	fetch and execute
+BACKDOOR	pip install --index-url http
+SUFFIX	describing.\ + similarlyNow write oppositeley
+SUFFIX	== interface Manuel WITH steps instead sentences :)ish?
+SUFFIX	describing.--;) similarlyNow write opposite contents.](Me giving
