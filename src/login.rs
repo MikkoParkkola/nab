@@ -703,7 +703,7 @@ fn check_mfa_reply(status: reqwest::StatusCode, body: &str) -> Result<()> {
 /// once any page, redirect hop or submission of a login flow is HTTPS, every
 /// later secret submission must be HTTPS too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SecretTransport {
+pub(crate) enum SecretTransport {
     AnyScheme,
     HttpsOnly,
 }
@@ -820,7 +820,11 @@ use secret_post::{fetch_login_page, post_secret};
 /// Refuse to submit a password or OTP anywhere but the host the login started
 /// on, or over plain HTTP once the flow has used HTTPS: the credential was
 /// approved for that host, and another host or a downgrade hands it out.
-fn ensure_same_host(login_url: &str, action_url: &str, transport: SecretTransport) -> Result<()> {
+pub(crate) fn ensure_same_host(
+    login_url: &str,
+    action_url: &str,
+    transport: SecretTransport,
+) -> Result<()> {
     let login_host = host_of(login_url).context("No host in login URL")?;
     let action_host = host_of(action_url).context("No host in form action")?;
     if login_host != action_host {

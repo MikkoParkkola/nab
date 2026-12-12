@@ -50,6 +50,41 @@ where
     }
 }
 
+/// Credentials go only to the origin the login started on: https, the same
+/// host and port. `page_url` is where the browser page is now; the error names
+/// hosts only, never a path or query.
+#[cfg(any(feature = "browser", test))]
+fn ensure_credential_origin(login_url: &str, page_url: &str) -> Result<()> {
+    // Stub (MIK-11224 RED): any page may receive credentials.
+    let _ = (login_url, page_url);
+    Ok(())
+}
+
+/// Whether a browser request may be sent while the page holds credentials:
+/// one without a body always, one with a body only to the login origin.
+#[cfg(any(feature = "browser", test))]
+fn credential_request_allowed(
+    login_url: &str,
+    request_url: &str,
+    method: &str,
+    has_body: bool,
+) -> bool {
+    // Stub (MIK-11224 RED): every request is allowed.
+    let _ = (login_url, request_url, method, has_body);
+    true
+}
+
+/// Chrome's cookies for the login URL itself, so host-only, path and Secure
+/// scope stay Chrome's rather than a filter of ours.
+#[cfg(feature = "browser")]
+fn login_cookie_params(
+    login_url: &str,
+) -> chromiumoxide::cdp::browser_protocol::network::GetCookiesParams {
+    // Stub (MIK-11224 RED): the page's current URL, as `Page::get_cookies` asks.
+    let _ = login_url;
+    chromiumoxide::cdp::browser_protocol::network::GetCookiesParams::default()
+}
+
 /// Chrome `DevTools` Protocol client for browser automation
 #[cfg(feature = "browser")]
 pub struct BrowserLogin {
@@ -134,7 +169,7 @@ impl BrowserLogin {
 
         // If credentials provided, try to fill the form
         if let Some(cred) = credential {
-            self.fill_login_form(&page, cred).await?;
+            self.fill_login_form(&page, url, cred).await?;
         }
 
         // Check for CAPTCHA indicators
@@ -165,78 +200,10 @@ impl BrowserLogin {
     async fn fill_login_form(
         &self,
         page: &chromiumoxide::Page,
+        login_url: &str,
         credential: &Credential,
     ) -> Result<()> {
-        debug!("Attempting to fill login form");
-
-        // Common username field selectors
-        let username_selectors = [
-            "input[name='username']",
-            "input[name='email']",
-            "input[name='user']",
-            "input[type='email']",
-            "input[id='username']",
-            "input[id='email']",
-        ];
-
-        // Common password field selectors
-        let password_selectors = [
-            "input[name='password']",
-            "input[type='password']",
-            "input[id='password']",
-        ];
-
-        // Fill username
-        if let Some(ref username) = credential.username {
-            for selector in username_selectors {
-                if let Ok(element) = page.find_element(selector).await {
-                    debug!("Found username field: {}", selector);
-                    element.click().await?;
-                    element
-                        .type_str(username)
-                        .await
-                        .context("Failed to type username")?;
-                    break;
-                }
-            }
-        }
-
-        // Fill password
-        if let Some(ref password) = credential.password {
-            for selector in password_selectors {
-                if let Ok(element) = page.find_element(selector).await {
-                    debug!("Found password field: {}", selector);
-                    element.click().await?;
-                    element
-                        .type_str(password)
-                        .await
-                        .context("Failed to type password")?;
-                    break;
-                }
-            }
-        }
-
-        // Try to find and click submit button
-        let submit_selectors = [
-            "button[type='submit']",
-            "input[type='submit']",
-            "button:has-text('Sign in')",
-            "button:has-text('Log in')",
-            "button:has-text('Login')",
-        ];
-
-        for selector in submit_selectors {
-            if let Ok(element) = page.find_element(selector).await {
-                debug!("Found submit button: {}", selector);
-                element.click().await?;
-
-                // Wait for navigation after submit
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                break;
-            }
-        }
-
-        Ok(())
+        fill_login_form_on(page, login_url, credential).await
     }
 
     /// Detect CAPTCHA presence on the page
@@ -392,6 +359,101 @@ fn browser_request_check(
     let parsed =
         url::Url::parse(url).map_err(|err| crate::error::NabError::InvalidUrl(err.to_string()))?;
     crate::ssrf::validate_browser_request(&parsed, policy)
+}
+
+#[cfg(feature = "browser")]
+const USERNAME_SELECTORS: [&str; 6] = [
+    "input[name='username']",
+    "input[name='email']",
+    "input[name='user']",
+    "input[type='email']",
+    "input[id='username']",
+    "input[id='email']",
+];
+
+#[cfg(feature = "browser")]
+const PASSWORD_SELECTORS: [&str; 3] = [
+    "input[name='password']",
+    "input[type='password']",
+    "input[id='password']",
+];
+
+#[cfg(feature = "browser")]
+const SUBMIT_SELECTORS: [&str; 5] = [
+    "button[type='submit']",
+    "input[type='submit']",
+    "button:has-text('Sign in')",
+    "button:has-text('Log in')",
+    "button:has-text('Login')",
+];
+
+/// What the login form filler needs from a browser page, so a test can stand
+/// in for the page and change its document between two writes.
+#[cfg(feature = "browser")]
+trait LoginPage {
+    /// The top frame's current URL.
+    async fn current_url(&self) -> Option<String>;
+    /// Click, then type `text` into the first of `selectors` that exists.
+    /// `false` when none exists.
+    async fn type_into_first(&self, selectors: &[&str], text: &str) -> Result<bool>;
+    /// Click the first of `selectors` that exists; `false` when none does.
+    async fn click_first(&self, selectors: &[&str]) -> Result<bool>;
+}
+
+#[cfg(feature = "browser")]
+impl LoginPage for chromiumoxide::Page {
+    async fn current_url(&self) -> Option<String> {
+        self.url().await.ok().flatten()
+    }
+
+    async fn type_into_first(&self, selectors: &[&str], text: &str) -> Result<bool> {
+        for selector in selectors {
+            if let Ok(element) = self.find_element(*selector).await {
+                debug!("Found form field: {}", selector);
+                element.click().await?;
+                element
+                    .type_str(text)
+                    .await
+                    .context("Failed to type into the form field")?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn click_first(&self, selectors: &[&str]) -> Result<bool> {
+        for selector in selectors {
+            if let Ok(element) = self.find_element(*selector).await {
+                debug!("Found submit button: {}", selector);
+                element.click().await?;
+                // Wait for navigation after submit
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Fill the login form with `credential` and submit it.
+#[cfg(feature = "browser")]
+async fn fill_login_form_on(
+    page: &impl LoginPage,
+    login_url: &str,
+    credential: &Credential,
+) -> Result<()> {
+    debug!("Attempting to fill login form");
+    // Stub (MIK-11224 RED): types into whatever page is loaded, with no
+    // check of where it is.
+    let _ = login_url;
+    if let Some(ref username) = credential.username {
+        page.type_into_first(&USERNAME_SELECTORS, username).await?;
+    }
+    if let Some(ref password) = credential.password {
+        page.type_into_first(&PASSWORD_SELECTORS, password).await?;
+    }
+    page.click_first(&SUBMIT_SELECTORS).await?;
+    Ok(())
 }
 
 /// Refuses the first document navigation the Fetch guard failed.
@@ -1058,6 +1120,169 @@ mod tests {
             }
         }
         assert!(changed, "probe must detect change within timeout");
+    }
+
+    #[test]
+    fn credentials_go_only_to_the_login_origin() {
+        // MIK-11224: the approved set is the login URL's origin (https, host,
+        // effective port); a single-sign-on hop is refused.
+        let login = "https://login.example.com/signin";
+        for ok in [
+            "https://login.example.com/other?x=1",
+            "https://login.example.com:443/",
+        ] {
+            assert!(ensure_credential_origin(login, ok).is_ok(), "{ok}");
+        }
+        for refused in [
+            "http://login.example.com/signin",
+            "https://accounts.example.com/signin",
+            "https://example.com/signin",
+            "https://login.example.com.evil.example/",
+            "https://login.example.com@evil.example/",
+            "https://login.example.com:8443/signin",
+            "not a url",
+        ] {
+            assert!(ensure_credential_origin(login, refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_hosts_never_a_path_or_query() {
+        let error = ensure_credential_origin(
+            "https://login.example.com/signin",
+            "https://evil.example/secret/path?token=abc",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("evil.example"), "{error}");
+        assert!(error.contains("login.example.com"), "{error}");
+        assert!(error.contains("login URL"), "{error}");
+        assert!(!error.contains("secret") && !error.contains("token"), "{error}");
+    }
+
+    #[test]
+    fn a_body_carrying_request_goes_only_to_the_login_origin() {
+        let login = "https://login.example.com/signin";
+        let allowed = |url, method, body| credential_request_allowed(login, url, method, body);
+        assert!(allowed("https://cdn.example.net/app.js", "GET", false));
+        assert!(allowed("https://cdn.example.net/x", "HEAD", false));
+        assert!(allowed("https://login.example.com/session", "POST", true));
+        assert!(!allowed("https://evil.example/collect", "POST", true));
+        assert!(!allowed("https://evil.example/collect", "PUT", false));
+        assert!(!allowed("https://evil.example/collect", "GET", true));
+        assert!(!allowed("http://login.example.com/session", "POST", true));
+        assert!(!allowed("https://login.example.com:8443/session", "POST", true));
+        assert!(!allowed("https://accounts.example.com/session", "POST", true));
+    }
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn login_cookies_are_asked_for_the_login_url() {
+        let params = login_cookie_params("https://login.example.com/signin");
+        assert_eq!(
+            params.urls,
+            Some(vec!["https://login.example.com/signin".to_owned()])
+        );
+    }
+
+    /// A page whose URL follows a script, so a test can change the document
+    /// between two writes.
+    #[cfg(feature = "browser")]
+    struct FakePage {
+        urls: std::sync::Mutex<Vec<String>>,
+        typed: std::sync::Mutex<Vec<String>>,
+        clicked: std::sync::Mutex<bool>,
+    }
+
+    #[cfg(feature = "browser")]
+    impl FakePage {
+        fn at(urls: &[&str]) -> Self {
+            Self {
+                urls: std::sync::Mutex::new(urls.iter().map(|u| (*u).to_owned()).collect()),
+                typed: std::sync::Mutex::default(),
+                clicked: std::sync::Mutex::new(false),
+            }
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    impl LoginPage for FakePage {
+        async fn current_url(&self) -> Option<String> {
+            // Each read consumes one scripted URL; the last one stays.
+            let mut urls = self.urls.lock().unwrap();
+            if urls.len() > 1 {
+                Some(urls.remove(0))
+            } else {
+                urls.first().cloned()
+            }
+        }
+
+        async fn type_into_first(&self, _selectors: &[&str], text: &str) -> Result<bool> {
+            self.typed.lock().unwrap().push(text.to_owned());
+            Ok(true)
+        }
+
+        async fn click_first(&self, _selectors: &[&str]) -> Result<bool> {
+            *self.clicked.lock().unwrap() = true;
+            Ok(true)
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    fn user_and_password() -> Credential {
+        Credential {
+            title: "t".to_owned(),
+            username: Some("user".to_owned()),
+            password: Some("pw".to_owned()),
+            url: None,
+            totp: None,
+            has_totp: false,
+            passkey_credential_id: None,
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    const LOGIN: &str = "https://login.example.com/signin";
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn the_form_is_filled_on_the_login_origin() {
+        let page = FakePage::at(&[LOGIN]);
+        fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .unwrap();
+        assert_eq!(*page.typed.lock().unwrap(), ["user", "pw"]);
+        assert!(*page.clicked.lock().unwrap());
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn nothing_is_typed_on_another_origin_or_without_a_url() {
+        for urls in [&["https://evil.example/"][..], &[][..]] {
+            let page = FakePage::at(urls);
+            let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
+            assert!(result.is_err(), "{urls:?}");
+            assert!(page.typed.lock().unwrap().is_empty(), "{urls:?}");
+            assert!(!*page.clicked.lock().unwrap(), "{urls:?}");
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_document_swapped_between_writes_gets_no_more_input() {
+        // Swapped after the username check: the password is never typed.
+        let page = FakePage::at(&[LOGIN, "https://evil.example/"]);
+        let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
+        assert!(result.is_err());
+        assert_eq!(*page.typed.lock().unwrap(), ["user"]);
+        assert!(!*page.clicked.lock().unwrap());
+
+        // Swapped after the password check: the submit is never clicked.
+        let page = FakePage::at(&[LOGIN, LOGIN, "https://evil.example/"]);
+        let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
+        assert!(result.is_err());
+        assert_eq!(*page.typed.lock().unwrap(), ["user", "pw"]);
+        assert!(!*page.clicked.lock().unwrap());
     }
 
     #[test]
