@@ -76,15 +76,35 @@ pub(crate) fn guard_server_url_with_config(
     surface: &str,
     config: &FetchGuardConfig,
 ) -> Result<String> {
-    // Instruction text in the path or query, then the fragment.
-    let guarded = crate::security::yara_engine::guard_fetch_body(url, config)?;
-    audit_guard_result(&guarded, surface, url);
-    if guarded.bypassed {
-        return Ok(guarded.body);
+    if config.bypass {
+        tracing::warn!(
+            surface,
+            "NAB_YARA_BYPASS=1 active; server URL screen bypassed"
+        );
+        return Ok(url.to_owned());
     }
-    let screened = crate::security::hidden_channels::screen_url(&guarded.body, config)?;
+    // Only the host is logged: the URL is the server's text, and a tracing
+    // event reaches stderr.
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "unparseable".to_owned());
+    // The fragment first (removed, never the body banner), then the value
+    // that is left.
+    let screened = crate::security::hidden_channels::screen_url(url, config)?;
+    let kept = crate::security::yara_engine::YaraEngine::default().scan(screened.text.as_bytes())?;
+    if !kept.matches.is_empty() {
+        if config.action == crate::security::yara_engine::FetchGuardAction::Refuse {
+            return Err(crate::security::yara_engine::YaraEngineError::Refused {
+                matches: kept.matches,
+            }
+            .into());
+        }
+        tracing::warn!(surface, host, "a server URL matched a signature and was withheld");
+        return Ok(WITHHELD_VALUE.to_owned());
+    }
     if screened.removed > 0 {
-        tracing::warn!(surface, "URL fragment screen removed a server URL's fragment");
+        tracing::warn!(surface, host, "URL fragment screen removed a server URL's fragment");
     }
     Ok(screened.text)
 }

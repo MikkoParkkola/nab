@@ -231,10 +231,9 @@ pub(crate) fn screen_url(
     url: &str,
     config: &FetchGuardConfig,
 ) -> Result<FragmentScreen, YaraEngineError> {
-    let engine = crate::security::yara_engine::YaraEngine::default();
-    screen_spans_with(url, &[0..url.len()], config, |fragment| {
-        Ok(engine.scan(fragment.as_bytes())?.matches)
-    })
+    // A server URL or a header value is screened as text: its tokens with a
+    // `#`, so a `Link` value keeps its `rel` parameters.
+    screen_fragments(url, config)
 }
 
 #[cfg(test)]
