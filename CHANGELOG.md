@@ -26,7 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ...); `--no-diarize` turns that off, and if the speaker model is missing
   nab says so and gives the plain transcript. When a media URL cannot be
   transcribed, `nab fetch` now says so on stderr before it shows the page
-  text (MIK-7508).
+  text (MIK-7508). Library callers: `nab::content::media::MediaFetchResult`
+  has a new public field, `diarization_note`, which is set when speaker
+  separation was asked for but could not run.
 
 ### Changed
 
