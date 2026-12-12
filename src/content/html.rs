@@ -1313,11 +1313,11 @@ fn byline_edit(
     let title = only_element(document, &STORY_TITLE)?;
     let author_el = only_element(document, &AUTHOR_NAME)?;
     let date_el = only_element(document, &PUBLISH_DATE)?;
-    let first_heading = document
-        .tree
-        .root()
-        .descendants()
-        .find(|n| n.value().as_element().is_some_and(|e| is_heading_tag(e.name())))?;
+    let first_heading = document.tree.root().descendants().find(|n| {
+        n.value()
+            .as_element()
+            .is_some_and(|e| is_heading_tag(e.name()))
+    })?;
     let (title_text, author, date) = (
         joined_text(title),
         joined_text(author_el),
@@ -1329,9 +1329,8 @@ fn byline_edit(
             && text(&post["headline"]).as_deref() == Some(title_text.as_str())
             && text(&post["author"]["name"]).as_deref() == Some(author.as_str())
     });
-    let plain = |el: scraper::ElementRef<'_>| {
-        !CONTENT.matches(&el) && el.select(&CONTENT).next().is_none()
-    };
+    let plain =
+        |el: scraper::ElementRef<'_>| !CONTENT.matches(&el) && el.select(&CONTENT).next().is_none();
     let line = format!("{author} · {date}");
     let ok = first_heading.id() == title.id()
         && !title_text.is_empty()
@@ -2204,8 +2203,9 @@ mod tests {
             "<div data-testid=\"authorName\">Ann<p>An article paragraph.</p></div>",
         );
         let other_author = medium_page().replace(">Ann</a>", ">Bob</a>");
-        let boilerplate_author = medium_page_ld(&LD.replace("\"name\":\"Ann\"", "\"name\":\"Cookie Co\""))
-            .replace(">Ann</a>", ">Cookie Co</a>");
+        let boilerplate_author =
+            medium_page_ld(&LD.replace("\"name\":\"Ann\"", "\"name\":\"Cookie Co\""))
+                .replace(">Ann</a>", ">Cookie Co</a>");
         let date_inside_author = medium_page().replace(
             "<a data-testid=\"authorName\" href=\"/@ann\">Ann</a>",
             "<a data-testid=\"authorName\" href=\"/@ann\">Ann<span data-testid=\"storyPublishDate\">Nov 11, 2017</span></a>",
@@ -2224,7 +2224,10 @@ mod tests {
         ] {
             let out = strip_page_chrome(&page);
             assert!(out.contains("authorName"), "{case}: {out}");
-            assert!(out.contains("storyPublishDate") || case == "empty date", "{case}: {out}");
+            assert!(
+                out.contains("storyPublishDate") || case == "empty date",
+                "{case}: {out}"
+            );
             assert!(!out.contains(" · "), "{case}: {out}");
         }
     }
@@ -2233,7 +2236,8 @@ mod tests {
     // the rendered text and in JSON-LD do not matter.
     #[test]
     fn the_byline_uses_the_json_ld_entry_that_matches_the_rendered_header() {
-        let other = r#"{"@type":"SocialMediaPosting","headline":"Another post","author":{"name":"Zed"}}"#;
+        let other =
+            r#"{"@type":"SocialMediaPosting","headline":"Another post","author":{"name":"Zed"}}"#;
         let spaced = LD.replace("\"Software 2.0\"", "\" Software  2.0 \"");
         let page = medium_page()
             .replace(
@@ -2254,7 +2258,10 @@ mod tests {
         let ld = LD.replace("\"name\":\"Ann\"", "\"name\":\"A <b> & B\"");
         let page = medium_page_ld(&ld).replace(">Ann</a>", ">A &lt;b&gt; &amp; B</a>");
         let out = strip_page_chrome(&page);
-        assert!(out.contains("<p>A &lt;b&gt; &amp; B · Nov 11, 2017</p>"), "{out}");
+        assert!(
+            out.contains("<p>A &lt;b&gt; &amp; B · Nov 11, 2017</p>"),
+            "{out}"
+        );
     }
 
     #[test]
