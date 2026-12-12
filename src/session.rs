@@ -650,9 +650,49 @@ fn write_legacy_session_for_test(name: &str, entry: &SessionEntry, state_dir: &P
     write_session_in(name, entry, state_dir, legacy_session_format()).unwrap();
 }
 
+/// Test hook: code a test runs inside `write_session_in`, between the cookie
+/// snapshot and the file replace, keyed by session name so parallel tests
+/// that save other names are not affected.
+#[cfg(all(test, not(windows)))]
+type SaveHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(all(test, not(windows)))]
+static SAVE_HOOKS: LazyLock<std::sync::Mutex<std::collections::HashMap<String, SaveHook>>> =
+    LazyLock::new(Default::default);
+
+#[cfg(all(test, not(windows)))]
+fn run_after_snapshot_hook(name: &str) {
+    let hook = SAVE_HOOKS.lock().unwrap().get(name).cloned();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// One lock per session name, so two saves of the same name cannot take their
+/// snapshots in one order and replace the file in the other (MIK-11322). The
+/// map gains one small entry per distinct session name, so it is bounded by
+/// the names in use and is not pruned. It serialises saves within this
+/// process only: a second process writing the same session file is out of
+/// scope. The section never awaits, so a std mutex is safe; saves of
+/// different names do not wait on each other. The locks guard ordering only
+/// and hold no state, so a poisoned one is simply taken over.
+#[cfg(not(windows))]
+static SAVE_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
 #[cfg(not(windows))]
 fn write_session_in(name: &str, entry: &SessionEntry, state_dir: &Path, format: u32) -> Result<()> {
     validate_session_name(name)?;
+    let name_lock = SAVE_LOCKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(name.to_owned())
+        .or_default()
+        .clone();
+    let _saving = name_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     ensure_private_dir(state_dir)?;
     let session_dir = session_dir_for_state_dir(state_dir);
     ensure_private_dir(&session_dir)?;
@@ -668,6 +708,8 @@ fn write_session_in(name: &str, entry: &SessionEntry, state_dir: &Path, format: 
             .cloned()
             .collect::<Vec<_>>()
     };
+    #[cfg(all(test, not(windows)))]
+    run_after_snapshot_hook(name);
     let payload = PersistedSessionPayload {
         format,
         profile: entry.profile.clone(),
@@ -1285,6 +1327,163 @@ mod tests {
     }
 
     // ── encrypted persistence ────────────────────────────────────────────────
+
+    /// Lets a stalled writer go when dropped, so a failed assertion or a
+    /// panic in a test never leaves a save thread waiting.
+    #[cfg(not(windows))]
+    struct Release(std::sync::mpsc::Sender<()>);
+
+    #[cfg(not(windows))]
+    impl Drop for Release {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// Stall the calling save until released, for at most ten seconds.
+    #[cfg(not(windows))]
+    fn pause_until_released(
+        paused: &std::sync::mpsc::Sender<()>,
+        release: &std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    ) {
+        paused.send(()).unwrap();
+        release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the stalled save was never released");
+    }
+
+    /// MIK-11322.SAVE.2: a save of one name stalled mid-way does not hold up
+    /// the save of another name.
+    #[cfg(not(windows))]
+    #[test]
+    fn mik11322_save_2_saves_of_different_names_do_not_block_each_other() {
+        use std::sync::mpsc;
+
+        let state = tempfile::tempdir().unwrap();
+        let entry = build_session_entry(Some("sid=1"), Some("https://a.example/")).unwrap();
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        SAVE_HOOKS.lock().unwrap().insert(
+            "mik11322-slow".to_owned(),
+            Arc::new(move || pause_until_released(&paused_tx, &release_rx)),
+        );
+
+        std::thread::scope(|scope| {
+            let release = Release(release_tx);
+            let (entry, dir) = (&entry, state.path());
+            let slow = scope.spawn(move || persist_session_entry_in("mik11322-slow", entry, dir));
+            paused_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the slow save never reached its snapshot");
+            // The slow save is stalled holding its own name's lock.
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let other = scope.spawn(move || {
+                let saved = persist_session_entry_in("mik11322-other", entry, dir);
+                let _ = done_tx.send(());
+                saved
+            });
+            let finished = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(release);
+            slow.join().unwrap().unwrap();
+            other.join().unwrap().unwrap();
+            assert!(finished, "a save of another name waited on the stalled one");
+        });
+        SAVE_HOOKS.lock().unwrap().remove("mik11322-slow");
+    }
+
+    /// MIK-11322.SAVE.1: save A takes its snapshot and stalls; the session
+    /// then gains a cookie and save B runs. When A resumes, the file must
+    /// still hold the later state (B's), not A's older snapshot.
+    #[cfg(not(windows))]
+    #[test]
+    fn mik11322_save_1_the_later_snapshot_is_the_file_that_stays() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let state = tempfile::tempdir().unwrap();
+        let name = "mik11322-race";
+        let url: url::Url = "https://a.example/login".parse().unwrap();
+        let entry = build_session_entry(Some("first=1"), Some(url.as_str())).unwrap();
+        let session_file = session_file_path(&session_dir_for_state_dir(state.path()), name);
+
+        let (paused_tx, paused_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (b_tx, b_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let calls = AtomicUsize::new(0);
+        // Checked at the snapshot point itself, so no timing is assumed:
+        // save A holds the name's lock there, and by the time save B gets to
+        // its own snapshot, A has already replaced the file.
+        let a_held_the_lock = Arc::new(AtomicBool::new(false));
+        let file_existed_at_b = Arc::new(AtomicBool::new(false));
+        SAVE_HOOKS.lock().unwrap().insert(
+            name.to_owned(),
+            Arc::new({
+                let (a_held_the_lock, file_existed_at_b) =
+                    (a_held_the_lock.clone(), file_existed_at_b.clone());
+                move || {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let locks = SAVE_LOCKS.lock().unwrap();
+                        let held = locks.get(name).is_some_and(|lock| lock.try_lock().is_err());
+                        a_held_the_lock.store(held, Ordering::SeqCst);
+                        drop(locks);
+                        pause_until_released(&paused_tx, &release_rx);
+                    } else {
+                        file_existed_at_b.store(session_file.exists(), Ordering::SeqCst);
+                        let _ = b_tx.send(());
+                    }
+                }
+            }),
+        );
+
+        std::thread::scope(|scope| {
+            let release = Release(release_tx);
+            let (entry, dir) = (&entry, state.path());
+            let save_a = scope.spawn(move || persist_session_entry_in(name, entry, dir));
+            paused_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("save A never reached its snapshot");
+            import_cookie_header(&*entry.jar, "later=2", &url);
+            let save_b = scope.spawn(move || persist_session_entry_in(name, entry, dir));
+            // Without the lock B reaches its snapshot at once and replaces the
+            // file while A is stalled; with it B waits for A. The wait only
+            // decides how soon A is let go: the checks below do not depend on it.
+            let b_early = b_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+            let mut save_b = Some(save_b);
+            let mut b_done = None;
+            if b_early {
+                b_done = Some(save_b.take().unwrap().join().unwrap());
+            }
+            drop(release);
+            let b_done = b_done.unwrap_or_else(|| save_b.take().unwrap().join().unwrap());
+            save_a.join().unwrap().unwrap();
+            b_done.unwrap();
+        });
+        SAVE_HOOKS.lock().unwrap().remove(name);
+
+        assert!(
+            a_held_the_lock.load(Ordering::SeqCst),
+            "save A did not hold the session's lock at its snapshot"
+        );
+        assert!(
+            file_existed_at_b.load(Ordering::SeqCst),
+            "save B snapshotted before save A had replaced the file"
+        );
+        let loaded = load_session_entry_in(name, state.path())
+            .unwrap()
+            .expect("the saved session");
+        let sent = loaded
+            .jar
+            .cookies(&url)
+            .expect("cookies for the login page")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(sent.contains("later=2"), "the older snapshot won: {sent}");
+    }
 
     #[cfg(not(windows))]
     #[test]
