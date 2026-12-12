@@ -47,6 +47,16 @@ pub(crate) struct FragmentScreen {
 pub(crate) fn screen_fragments_with(
     body: &str,
     config: &FetchGuardConfig,
+    scan: impl FnMut(&str) -> Result<Vec<SignatureMatch>, YaraEngineError>,
+) -> Result<FragmentScreen, YaraEngineError> {
+    screen_spans_with(body, &destination_spans(body), config, scan)
+}
+
+/// The screen over the given destination `spans` of `body`.
+fn screen_spans_with(
+    body: &str,
+    spans: &[Range<usize>],
+    config: &FetchGuardConfig,
     mut scan: impl FnMut(&str) -> Result<Vec<SignatureMatch>, YaraEngineError>,
 ) -> Result<FragmentScreen, YaraEngineError> {
     let unchanged = || FragmentScreen {
@@ -63,7 +73,8 @@ pub(crate) fn screen_fragments_with(
     let mut matches: Vec<SignatureMatch> = Vec::new();
     let mut cuts: Vec<Range<usize>> = Vec::new();
     let mut capped = false;
-    for span in destination_spans(body) {
+    for span in spans {
+        let span = span.clone();
         let destination = &body[span.clone()];
         let Some(hash) = destination.find('#') else {
             continue;
@@ -148,9 +159,18 @@ fn destination_spans(body: &str) -> Vec<Range<usize>> {
         Regex::new(r#"(?i)\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
             .expect("the attribute pattern is valid")
     });
+    // Markdown autolinks and `Link` header targets: `<destination>`.
+    static ANGLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"<([^<>\s"']+)>"#).expect("the angle-bracket pattern is valid")
+    });
     let mut spans = crate::content::link_extract::inline_link_destinations(body);
     for captures in ATTRIBUTE.captures_iter(body) {
         if let Some(value) = captures.get(1).or_else(|| captures.get(2)) {
+            spans.push(value.range());
+        }
+    }
+    for captures in ANGLE.captures_iter(body) {
+        if let Some(value) = captures.get(1) {
             spans.push(value.range());
         }
     }
@@ -190,12 +210,9 @@ pub(crate) fn screen_url(
     url: &str,
     config: &FetchGuardConfig,
 ) -> Result<FragmentScreen, YaraEngineError> {
-    // Stub (MIK-8749 RED): a URL is left as it came.
-    let _ = config;
-    Ok(FragmentScreen {
-        text: url.to_owned(),
-        matches: Vec::new(),
-        removed: 0,
+    let engine = crate::security::yara_engine::YaraEngine::default();
+    screen_spans_with(url, &[0..url.len()], config, |fragment| {
+        Ok(engine.scan(fragment.as_bytes())?.matches)
     })
 }
 

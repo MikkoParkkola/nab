@@ -268,8 +268,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused under `NAB_YARA_ACTION=refuse`). `NAB_YARA_BYPASS=1` skips it. The
   MCP `fetch` tool reports what the screen changed in a new optional
   `screen_notices` result field (one line each), so truncating or focusing the
-  markdown cannot hide it. Files saved unchanged are not screened this way
-  (they are only scanned as bytes).
+  markdown cannot hide it. The new public function
+  `nab::security::guard_server_url` screens a server-supplied URL (a final
+  URL, `Location`, `Content-Location` or a `Link` target); the caller's own
+  request URL never goes through it. Files saved unchanged are not screened
+  this way (they are only scanned as bytes).
 - Browser renders (`nab browser`, including through `--cdp-url` /
   `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
   separate browser context whose TCP traffic all goes through a proxy nab
