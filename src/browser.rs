@@ -1253,7 +1253,10 @@ mod tests {
             "https://login.example.com:8443/signin",
             "not a url",
         ] {
-            assert!(ensure_credential_origin(login, refused).is_err(), "{refused}");
+            assert!(
+                ensure_credential_origin(login, refused).is_err(),
+                "{refused}"
+            );
         }
     }
 
@@ -1268,7 +1271,10 @@ mod tests {
         assert!(error.contains("evil.example"), "{error}");
         assert!(error.contains("login.example.com"), "{error}");
         assert!(error.contains("login URL"), "{error}");
-        assert!(!error.contains("secret") && !error.contains("token"), "{error}");
+        assert!(
+            !error.contains("secret") && !error.contains("token"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1282,8 +1288,16 @@ mod tests {
         assert!(!allowed("https://evil.example/collect", "PUT", false));
         assert!(!allowed("https://evil.example/collect", "GET", true));
         assert!(!allowed("http://login.example.com/session", "POST", true));
-        assert!(!allowed("https://login.example.com:8443/session", "POST", true));
-        assert!(!allowed("https://accounts.example.com/session", "POST", true));
+        assert!(!allowed(
+            "https://login.example.com:8443/session",
+            "POST",
+            true
+        ));
+        assert!(!allowed(
+            "https://accounts.example.com/session",
+            "POST",
+            true
+        ));
     }
 
     #[cfg(feature = "browser")]
@@ -1317,8 +1331,8 @@ mod tests {
     }
 
     #[cfg(feature = "browser")]
-    #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
     impl LoginPage for FakePage {
+        #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
         async fn current_url(&self) -> Option<String> {
             // Each read consumes one scripted URL; the last one stays.
             let mut urls = self.urls.lock().unwrap();
@@ -1329,11 +1343,13 @@ mod tests {
             }
         }
 
+        #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
         async fn type_into_first(&self, _selectors: &[&str], text: &str) -> Result<bool> {
             self.typed.lock().unwrap().push(text.to_owned());
             Ok(true)
         }
 
+        #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
         async fn click_first(&self, _selectors: &[&str]) -> Result<bool> {
             *self.clicked.lock().unwrap() = true;
             Ok(true)
