@@ -254,8 +254,8 @@ fn oauth_result(
     let (status, message) = match action {
         ElicitResultAction::Accept => (
             LoginStatus::Unverified,
-            "The browser was opened for the sign-in. nab did not check that a login happened: \
-             call `fetch` with the same `session` to confirm.",
+            "The browser was opened for the sign-in. nab did not see it finish, so this is \
+             not a confirmed login.",
         ),
         ElicitResultAction::Decline | ElicitResultAction::Cancel => {
             (LoginStatus::Failed, "OAuth flow cancelled by user")
@@ -276,6 +276,15 @@ fn oauth_result(
     )
 }
 
+/// `text` as is, or empty when hiding the password would change it.
+fn blank_if_redacted(redact: &Redactor, text: &str) -> String {
+    if redact.apply(text) == text {
+        text.to_owned()
+    } else {
+        String::new()
+    }
+}
+
 /// [`login_report`] with the password removed from the texts a site can
 /// influence: the final URL and the message (errors get the same treatment).
 fn redacted_report(
@@ -287,25 +296,13 @@ fn redacted_report(
 ) -> Result<CallToolResult, CallToolError> {
     let result = nab::LoginResult {
         success: result.success,
-        final_url: {
-            let end = safe_final_url(url, &result.final_url);
-            // Redaction must not rewrite the host the same-host check pinned:
-            // if it would change anything, report no final URL at all.
-            if redact.apply(&end) == end {
-                end
-            } else {
-                String::new()
-            }
-        },
+        final_url: blank_if_redacted(redact, &safe_final_url(url, &result.final_url)),
         body: String::new(),
         message: redact.apply(&result.message),
     };
-    // Like the final URL: when redaction would rewrite the login URL, show none.
-    let shown_url = if redact.apply(url) == url {
-        url.to_owned()
-    } else {
-        String::new()
-    };
+    // Redaction must not rewrite a URL (the host the same-host check pinned,
+    // or the login URL): if it would change anything, none is reported.
+    let shown_url = blank_if_redacted(redact, url);
     login_report(
         &shown_url,
         &result,
@@ -430,26 +427,28 @@ fn login_report(
             let _ = writeln!(output, "   Status: ⚠️ Not verified: {}", result.message);
         }
     }
-    match session {
-        // The pointer to `fetch` belongs after a login that worked.
-        Some((name, true)) if status == LoginStatus::Success => {
-            let _ = writeln!(
-                output,
-                "   To read the signed-in page, call `fetch` with session \"{name}\"."
-            );
-        }
-        Some((_, true)) => {}
-        Some((name, false)) => {
-            let _ = writeln!(
-                output,
-                "   The session \"{name}\" was not saved to disk; `fetch` in this server can \
+    // How to read the signed-in page is said only after a login that worked,
+    // never after a failed or an unverified one.
+    if status == LoginStatus::Success {
+        match session {
+            Some((name, true)) => {
+                let _ = writeln!(
+                    output,
+                    "   To read the signed-in page, call `fetch` with session \"{name}\"."
+                );
+            }
+            Some((name, false)) => {
+                let _ = writeln!(
+                    output,
+                    "   The session \"{name}\" was not saved to disk; `fetch` in this server can \
                  still use it while it stays in memory."
-            );
-        }
-        None => output.push_str(
-            "   No `session` was named, so this login is not kept: pass `session` to `login`, \
+                );
+            }
+            None => output.push_str(
+                "   No `session` was named, so this login is not kept: pass `session` to `login`, \
              then `fetch` with the same `session`, to read the page.\n",
-        ),
+            ),
+        }
     }
 
     let status = status.as_str();
@@ -558,10 +557,14 @@ mod tests {
         assert_eq!(structured["session"], "work");
         assert_eq!(structured["url"], OAUTH_URL);
         let text = serde_json::to_string(&call.content).expect("content serialises");
-        assert!(
-            !text.contains("completed"),
-            "no claim of a finished login: {text}"
-        );
+        assert!(text.contains("Not verified"), "{text}");
+        assert!(text.contains("not a confirmed login"), "{text}");
+        for claim in ["finished", "completed", "successful", "fetch", "session"] {
+            assert!(
+                !text.contains(claim),
+                "{claim:?} in an unverified result: {text}"
+            );
+        }
     }
 
     #[test]
@@ -572,6 +575,12 @@ mod tests {
             assert_eq!(structured["status"], "failed");
             assert_eq!(structured["session_saved"], false);
             assert_eq!(structured["session"], serde_json::Value::Null);
+            let text = serde_json::to_string(&call.content).expect("content serialises");
+            assert!(
+                text.contains("Not logged in: OAuth flow cancelled by user"),
+                "{text}"
+            );
+            assert!(!text.contains("fetch"), "{text}");
         }
     }
 

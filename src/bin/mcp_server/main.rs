@@ -347,13 +347,17 @@ fn login_output_schema() -> ToolOutputSchema {
         "final_url".into(),
         string_prop("Where the login ended, without query or fragment; empty when on another site"),
     );
-    props.insert(
-        "status".into(),
-        string_prop(
-            "Login result status: success, failed, or unverified (an OAuth sign-in was opened in \
-             the browser, but nab did not check that a login happened)",
-        ),
-    );
+    props.insert("status".into(), {
+        let mut status = string_prop(
+            "Login result status. Only success confirms a login; unverified means an OAuth \
+             sign-in was opened in the browser and nab did not see it finish",
+        );
+        status.insert(
+            "enum".into(),
+            serde_json::json!(["success", "failed", "unverified"]),
+        );
+        status
+    });
     props.insert(
         "message".into(),
         string_prop("The login's outcome in words"),

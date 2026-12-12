@@ -152,7 +152,7 @@ async fn collect_password(
     username: &str,
     deadline: std::time::Duration,
 ) -> Result<Zeroizing<String>, CallToolError> {
-    let (page, mut submitted) = PasswordPage::start(site, username).await.map_err(|e| {
+    let (page, submitted) = PasswordPage::start(site, username).await.map_err(|e| {
         CallToolError::from_message(format!(
             "nab could not start its local password page (listener error: {:?}). {OTHER_ROUTES}",
             e.kind()
@@ -340,12 +340,9 @@ pub(crate) fn oauth_service_name(url: &str) -> String {
         .to_string()
 }
 
-/// Send a URL elicitation to guide the user through an OAuth/SSO flow.
-///
-/// The 2025-11-25 protocol's `ElicitRequestUrlParams` lets the client open a
-/// URL directly in the user's browser rather than showing a form.  After the
-/// user completes the OAuth flow the server can capture the resulting cookies
-/// via a follow-up form elicitation.
+/// Send a URL elicitation asking the user to complete an OAuth/SSO sign-in
+/// in their browser. Only the answer to the prompt comes back (the user
+/// accepted, declined or cancelled): nab does not see the sign-in finish.
 ///
 /// Returns the elicitation result action so the caller can branch on
 /// accept/cancel.
@@ -370,8 +367,7 @@ pub(crate) async fn elicit_oauth_url(
             elicitation_id,
             format!(
                 "OAuth login required for {service_name}. \
-                     Please complete the sign-in in your browser. \
-                     The page will reload once authentication is complete."
+                     Please complete the sign-in in your browser."
             ),
             oauth_url.to_string(),
             None,
