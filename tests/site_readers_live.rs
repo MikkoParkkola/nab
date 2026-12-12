@@ -138,6 +138,26 @@ const CHECKS: &[Check] = &[
         min_chars: 20,
         needs_title: false,
     },
+    // An entry's own author line: `**@handle** replied` for a reply, and a
+    // `**@handle** · date` line starting a post. The heading is `## @…`, so
+    // the markers are produced only by an extracted entry, and the line
+    // anchors keep post text that merely contains them from passing.
+    Check {
+        reader: "bluesky",
+        url: "https://bsky.app/profile/bsky.app",
+        platform: "Bluesky",
+        marker: Some("\n**@"),
+        min_chars: 200,
+        needs_title: false,
+    },
+    Check {
+        reader: "bluesky-post",
+        url: "https://bsky.app/profile/bsky.app/post/3l6oveex3ii2l",
+        platform: "Bluesky",
+        marker: Some("\n**@"),
+        min_chars: 200,
+        needs_title: false,
+    },
     Check {
         reader: "yle",
         url: "https://areena.yle.fi/1-50552121",

@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Bluesky post extraction via the keyless public AppView API.
+#
+# Matches bsky.app/profile/HANDLE/post/RKEY.  getPostThread accepts a handle
+# or DID in the at:// URI, so no identity lookup is needed.  One request
+# returns the post and its replies; the first five replies are read from it by
+# index.  Profile URLs are served by bluesky.toml.
+
+[site]
+name = "bluesky-post"
+patterns = [
+    "(?i)^https?://bsky\\.app/profile/[A-Za-z0-9.:-]+/post/[A-Za-z0-9]+/?(?:[?#].*)?$",
+]
+
+[rewrite]
+from = "(?i)^https?://bsky\\.app/profile/([A-Za-z0-9.:-]+)/post/([A-Za-z0-9]+)/?(?:[?#].*)?$"
+to = "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=at://$1/app.bsky.feed.post/$2&depth=1&parentHeight=0"
+
+[request]
+accept = "application/json"
+
+[json]
+display_name = ".thread.post.author.displayName"
+handle = ".thread.post.author.handle"
+text = ".thread.post.record.text"
+date = ".thread.post.record.createdAt"
+likes = ".thread.post.likeCount"
+reposts = ".thread.post.repostCount"
+replies = ".thread.post.replyCount"
+reply_0_author = ".thread.replies[0].post.author.handle"
+reply_0_text = ".thread.replies[0].post.record.text"
+reply_0_likes = ".thread.replies[0].post.likeCount"
+reply_1_author = ".thread.replies[1].post.author.handle"
+reply_1_text = ".thread.replies[1].post.record.text"
+reply_1_likes = ".thread.replies[1].post.likeCount"
+reply_2_author = ".thread.replies[2].post.author.handle"
+reply_2_text = ".thread.replies[2].post.record.text"
+reply_2_likes = ".thread.replies[2].post.likeCount"
+reply_3_author = ".thread.replies[3].post.author.handle"
+reply_3_text = ".thread.replies[3].post.record.text"
+reply_3_likes = ".thread.replies[3].post.likeCount"
+reply_4_author = ".thread.replies[4].post.author.handle"
+reply_4_text = ".thread.replies[4].post.record.text"
+reply_4_likes = ".thread.replies[4].post.likeCount"
+
+# Every line below drops on its own when its field is missing, so a post
+# without a display name or with fewer than 5 replies leaves no empty heading.
+[template]
+format = """
+## @{handle}
+
+{display_name}
+
+{text}
+
+{likes|number} likes · {reposts|number} reposts · {replies|number} replies
+{date}
+
+**@{reply_0_author}** replied
+
+{reply_0_text}
+
+{reply_0_likes|number} likes
+
+**@{reply_1_author}** replied
+
+{reply_1_text}
+
+{reply_1_likes|number} likes
+
+**@{reply_2_author}** replied
+
+{reply_2_text}
+
+{reply_2_likes|number} likes
+
+**@{reply_3_author}** replied
+
+{reply_3_text}
+
+{reply_3_likes|number} likes
+
+**@{reply_4_author}** replied
+
+{reply_4_text}
+
+{reply_4_likes|number} likes
+
+[View on Bluesky]({original_url})
+"""
+
+[metadata]
+platform = "Bluesky"
+author = "@{handle}"
+title_field = ""
+published_field = "date"
+
+[engagement]
+likes = "likes"
+reposts = "reposts"
+replies = "replies"
