@@ -132,15 +132,14 @@ fn has_cloudflare_challenge_markup(html: &str) -> bool {
     ) else {
         return false;
     };
-    let in_script = document
-        .select(&scripts)
-        .any(|script| match script.value().attr("src") {
-            Some(src) => src.contains("/orchestrate/chl_page/"),
-            None => {
-                let code: String = script.text().collect();
-                code.contains("_cf_chl_opt") || code.contains("/orchestrate/chl_page/")
-            }
-        });
+    let in_script = document.select(&scripts).any(|script| {
+        if let Some(src) = script.value().attr("src") {
+            src.contains("/orchestrate/chl_page/")
+        } else {
+            let code: String = script.text().collect();
+            code.contains("_cf_chl_opt") || code.contains("/orchestrate/chl_page/")
+        }
+    });
     in_script
         || document.select(&named).any(|element| {
             ["id", "name", "class"]
@@ -227,7 +226,7 @@ pub fn solve_replay(kind: &ChallengeKind) -> Result<SolvedChallenge, WafError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChallengeKind, detect_challenge, solve_replay};
+    use super::{ChallengeKind, detect_challenge, is_whole_page_interstitial, solve_replay};
 
     const AWS_FIXTURE: &str = r#"
         <html><head>
