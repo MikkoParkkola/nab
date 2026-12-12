@@ -337,6 +337,26 @@ impl SsrfGuard {
         })
     }
 
+    /// `builder` guarded for a client that follows up to `max` redirects: the
+    /// guard's resolver, and the hop check on every redirect.
+    pub(crate) fn guarded(
+        &self,
+        builder: reqwest::ClientBuilder,
+        max: usize,
+    ) -> reqwest::ClientBuilder {
+        self.apply(builder).redirect(self.redirect(max))
+    }
+
+    /// Checks the first URL a request is about to go to, for a clear early
+    /// error (the redirect check and the resolver cover what follows).
+    pub(crate) fn check_url_str(&self, url: &str) -> Result<()> {
+        let url: Url = url
+            .parse()
+            .map_err(|e| anyhow::anyhow!("Invalid URL '{url}': {e}"))?;
+        self.check_hop(&url)?;
+        Ok(())
+    }
+
     /// The guard's resolver on `builder`, where the client resolves names.
     pub(crate) fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         if self.names.resolver_applies() {
