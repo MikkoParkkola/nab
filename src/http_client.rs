@@ -152,6 +152,26 @@ pub enum Route {
     Tor,
 }
 
+impl Route {
+    /// The route the environment asks for: the proxy named by `HTTPS_PROXY`,
+    /// `HTTP_PROXY` or `ALL_PROXY` (either case), or direct. `NO_PROXY` is not
+    /// consulted: a proxy named here carries every request.
+    #[must_use]
+    pub fn from_env() -> Self {
+        [
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "https_proxy",
+            "http_proxy",
+            "all_proxy",
+        ]
+        .iter()
+        .find_map(|name| std::env::var(name).ok())
+        .map_or(Self::Direct, Self::Proxy)
+    }
+}
+
 /// The DNS lookup a guarded client resolves names with, in tests.
 #[cfg(test)]
 pub(crate) type GuardLookup = Arc<dyn Fn(&str) -> Vec<SocketAddr> + Send + Sync>;
@@ -259,6 +279,18 @@ impl SsrfGuard {
             builder
         }
     }
+}
+
+/// The guard's resolver on a builder that is not an `AcceleratedClient`
+/// builder (a provider's own client): connections resolve through `policy`
+/// on `route`, as in [`AcceleratedClient::new_guarded`]. Its redirect policy
+/// calls [`check_redirect_hop`] with `matches!(route, Route::Proxy(_))`.
+pub(crate) fn guard_resolver(
+    builder: reqwest::ClientBuilder,
+    policy: &SsrfPolicy,
+    route: &Route,
+) -> reqwest::ClientBuilder {
+    SsrfGuard::new(policy.clone(), route).apply(builder)
 }
 
 /// Checks one redirect hop: an http(s) scheme, and an address the policy
@@ -565,7 +597,27 @@ impl AcceleratedClient {
     /// the proxy resolves names: see [`Route`] for what is checked then.
     /// [`Self::check_url`] checks the first URL, for a clear early error.
     pub fn new_guarded(policy: SsrfPolicy, redirects: Redirects, route: Route) -> Result<Self> {
-        Self::with_guard(SsrfGuard::new(policy, &route), redirects, &route)
+        Self::with_guard(
+            SsrfGuard::new(policy, &route),
+            redirects,
+            &route,
+            TransportMode::Http2Adaptive,
+        )
+    }
+
+    /// [`Self::new_guarded`] forcing HTTP/1.1, as [`Self::new_http1_only`]
+    /// does for [`Self::new`].
+    pub fn new_guarded_http1_only(
+        policy: SsrfPolicy,
+        redirects: Redirects,
+        route: Route,
+    ) -> Result<Self> {
+        Self::with_guard(
+            SsrfGuard::new(policy, &route),
+            redirects,
+            &route,
+            TransportMode::Http1Only,
+        )
     }
 
     /// Check `url`, the first URL a request is about to be sent to, the way
@@ -606,13 +658,22 @@ impl AcceleratedClient {
             lookup: Some(lookup),
             admit,
         });
-        Self::with_guard(guard, redirects, &Route::Direct)
+        Self::with_guard(
+            guard,
+            redirects,
+            &Route::Direct,
+            TransportMode::Http2Adaptive,
+        )
     }
 
-    fn with_guard(guard: SsrfGuard, redirects: Redirects, route: &Route) -> Result<Self> {
+    fn with_guard(
+        guard: SsrfGuard,
+        redirects: Redirects,
+        route: &Route,
+        transport: TransportMode,
+    ) -> Result<Self> {
         let profile = random_profile();
-        let mut spec =
-            TransportSpec::new(profile.to_headers(), TransportMode::Http2Adaptive).guarded(guard);
+        let mut spec = TransportSpec::new(profile.to_headers(), transport).guarded(guard);
         match route {
             Route::Direct => {}
             Route::Proxy(url) => spec = spec.via_proxy(url),

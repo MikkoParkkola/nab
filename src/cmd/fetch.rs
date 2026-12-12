@@ -1810,19 +1810,10 @@ pub(super) fn build_client(
     } else {
         nab::Redirects::Follow
     };
-    let env_proxy = || {
-        std::env::var("HTTPS_PROXY")
-            .ok()
-            .or_else(|| std::env::var("HTTP_PROXY").ok())
-            .or_else(|| std::env::var("ALL_PROXY").ok())
-            .or_else(|| std::env::var("https_proxy").ok())
-            .or_else(|| std::env::var("http_proxy").ok())
-            .or_else(|| std::env::var("all_proxy").ok())
-    };
     let route = match proxy {
         Some(url) => nab::Route::Proxy(url.to_owned()),
         None if tor => nab::Route::Tor,
-        None => env_proxy().map_or(nab::Route::Direct, nab::Route::Proxy),
+        None => nab::Route::from_env(),
     };
 
     match AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, route) {

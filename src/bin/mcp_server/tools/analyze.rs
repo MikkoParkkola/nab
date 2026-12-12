@@ -255,7 +255,11 @@ async fn apply_active_reading(
         .ok_or_else(|| CallToolError::from_message("MCP runtime required for active reading"))?;
 
     let sampler = McpLlmSampler::new(runtime.clone());
-    let client = match nab::AcceleratedClient::new() {
+    let client = match nab::AcceleratedClient::new_guarded(
+        nab::SsrfPolicy::from_env(),
+        nab::Redirects::Follow,
+        nab::Route::from_env(),
+    ) {
         Ok(c) => Arc::new(c),
         Err(e) => {
             tracing::warn!("active reading: could not create HTTP client: {e}");
