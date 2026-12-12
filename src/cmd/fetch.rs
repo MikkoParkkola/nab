@@ -813,6 +813,13 @@ fn proxy_env_var() -> Option<&'static str> {
         .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
 }
 
+/// The proxy URL from the environment, by the same selection as
+/// [`proxy_env_var`]: what `build_client` connects through, and what makes the
+/// browser render unsafe to offer.
+fn env_proxy() -> Option<String> {
+    proxy_env_var().and_then(|name| std::env::var(name).ok())
+}
+
 /// The first option on this fetch that the render path would not honour. The
 /// render is a plain GET through the browser: it ignores a proxy or Tor, from
 /// a flag or the environment (and would expose the caller's address), sends
@@ -2139,7 +2146,7 @@ pub(super) fn build_client(
     let proxy_url = proxy
         .map(String::from)
         .or_else(|| tor.then(|| TOR_PROXY_URL.to_owned()))
-        .or_else(|| proxy_env_var().and_then(|name| std::env::var(name).ok()));
+        .or_else(env_proxy);
 
     if let Some(ref purl) = proxy_url {
         match build_client_with_proxy(purl, no_redirect) {
