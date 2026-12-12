@@ -68,6 +68,8 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all --check
+      - name: Release formula updater tests (Ruby stdlib)
+        run: ruby scripts/release/update-nab-formula_test.rb
 
   clippy:
     name: Clippy

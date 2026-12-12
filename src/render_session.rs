@@ -20,6 +20,10 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 /// Bound on waiting for settlement replies, and separately on cleanup.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long the end of a render waits for Chrome's replies to dialog and auth
+/// answers, so their notes are complete.
+const REPLY_GRACE: Duration = Duration::from_secs(1);
+
 /// Default bound on one whole render; a caller may set its own in
 /// [`BrowserRenderOptions::render_timeout`]. Cleanup has its own deadline
 /// after it.
@@ -49,13 +53,172 @@ pub struct BrowserRenderOptions {
     /// behind the optional `browser` feature, and this module serves the CLI
     /// without it.
     pub cookies: Vec<Value>,
+    /// Looks up basic-auth credentials for a page URL, called only when the
+    /// page's own origin challenges over https (see [`auth_scope_ok`]). `None`
+    /// cancels every challenge. A lookup (1Password) may block, so it runs
+    /// off the async workers.
+    pub basic_auth: Option<BasicAuthLookup>,
 }
+
+/// Returns `(username, password)` for the page URL it is given, if known.
+pub type BasicAuthLookup = std::sync::Arc<dyn Fn(&str) -> Option<(String, String)> + Send + Sync>;
+
+/// The JS dialog kinds Chrome reports (`Page.javascriptDialogOpening.type`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+    BeforeUnload,
+    /// A kind this nab does not know: treated like the cautious answer.
+    Other,
+}
+
+impl DialogKind {
+    fn parse(kind: &str) -> Self {
+        match kind {
+            "alert" => Self::Alert,
+            "confirm" => Self::Confirm,
+            "prompt" => Self::Prompt,
+            "beforeunload" => Self::BeforeUnload,
+            _ => Self::Other,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Alert => "alert",
+            Self::Confirm => "confirm",
+            Self::Prompt => "prompt",
+            Self::BeforeUnload => "beforeunload",
+            Self::Other => "unknown",
+        }
+    }
+
+    /// The fixed policy for an unattended render. An alert only informs, and
+    /// accepting a `beforeunload` lets the page navigate (dismissing it would
+    /// keep it from leaving); a confirm or prompt asks the user to decide, so
+    /// it is dismissed with no text. Nothing is ever typed into a prompt.
+    fn accepts(self) -> bool {
+        matches!(self, Self::Alert | Self::BeforeUnload)
+    }
+}
+
+/// The note for a dialog Chrome confirmed was answered.
+fn dialog_note(kind: DialogKind) -> String {
+    let verb = if kind.accepts() {
+        "accepted"
+    } else {
+        "dismissed"
+    };
+    format!("page raised a JavaScript dialog ({}); {verb}", kind.label())
+}
+
+/// The note for a dialog Chrome refused the answer to.
+fn dialog_failed_note(kind: DialogKind) -> String {
+    format!(
+        "page raised a JavaScript dialog ({}); it could not be answered",
+        kind.label()
+    )
+}
+
+/// A command sent without waiting whose reply only adds a note: it never
+/// fails the render.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reply {
+    Dialog(DialogKind),
+    Auth,
+}
+
+/// Whether a challenge may be answered with credentials: a Basic challenge
+/// raised by the origin server itself (`source` exactly `Server`), from the
+/// render's own target origin (scheme, host and port), over https. Anything
+/// else (a Digest or NTLM challenge, a proxy, an unknown or missing source,
+/// plain http, another origin such as a redirect target) is cancelled.
+fn auth_scope_ok(challenge_origin: &str, source: &str, scheme: &str, target_url: &str) -> bool {
+    if source != "Server" || !scheme.eq_ignore_ascii_case("basic") {
+        return false;
+    }
+    let (Ok(challenge), Ok(target)) = (
+        url::Url::parse(challenge_origin),
+        url::Url::parse(target_url),
+    ) else {
+        return false;
+    };
+    challenge.scheme() == "https" && challenge.origin() == target.origin()
+}
+
+/// How long the credential lookup (it may start `op`) gets before the
+/// challenge is cancelled.
+const AUTH_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Extra time, past the lookup's own bound, for its thread to finish and be
+/// joined. Only a lookup that ignores the bound (one that is not an `op` call)
+/// can use it up.
+const AUTH_LOOKUP_GRACE: Duration = Duration::from_secs(2);
+
+/// Runs the lookup on a blocking thread, bound by `limit`. Every `op` call it
+/// makes is killed and reaped at the bound (see
+/// [`crate::auth::with_op_deadline`]), so the thread ends with it and no
+/// process or thread outlives the render. `None` when it finds nothing, fails
+/// or finishes after the bound.
+async fn lookup_credentials(
+    find: BasicAuthLookup,
+    target: String,
+    limit: Duration,
+) -> Option<(String, String)> {
+    let deadline = std::time::Instant::now() + limit;
+    let work = tokio::task::spawn_blocking(move || {
+        let found = crate::auth::with_op_deadline(deadline, || find(&target));
+        // An answer that comes after the bound is too late to use.
+        found.filter(|_| std::time::Instant::now() < deadline)
+    });
+    tokio::time::timeout(limit + AUTH_LOOKUP_GRACE, work)
+        .await
+        .ok()?
+        .ok()?
+}
+
+/// The `Fetch.continueWithAuth` response: the credentials when the scope and
+/// the lookup both allow, else a cancel.
+fn auth_response(creds: Option<(String, String)>) -> Value {
+    match creds {
+        Some((user, pass)) => json!({
+            "response": "ProvideCredentials", "username": user, "password": pass
+        }),
+        None => json!({ "response": "CancelAuth" }),
+    }
+}
+
+/// Permissions the render context refuses outright. Best effort, not a
+/// guard: with no grant Chrome would only prompt, and a prompt never blocks
+/// the CDP connection; this makes the answer fixed.
+///
+/// These are `PermissionDescriptor` names, which is what `Browser.setPermission`
+/// takes. Checked against a live headless Chrome 158 over CDP on 2026-12-12:
+/// all seven are accepted, while `clipboardReadWrite` and
+/// `clipboardSanitizedWrite` (names of the `PermissionType` enum that
+/// `Browser.grantPermissions` uses) are rejected as "Invalid
+/// `PermissionDescriptor` name".
+const DENIED_PERMISSIONS: [&str; 7] = [
+    "geolocation",
+    "notifications",
+    "clipboard-read",
+    "clipboard-write",
+    "midi",
+    "camera",
+    "microphone",
+];
 
 /// The rendered page.
 pub struct BrowserRenderResult {
     pub final_url: String,
     pub title: String,
     pub html: String,
+    /// One note per event worth telling the caller about: a JS dialog nab
+    /// answered (or could not), credentials the site rejected, a permission
+    /// Chrome would not deny.
+    pub notes: Vec<String>,
 }
 
 /// Renders `options.url` in a fresh proxied browser context over its own
@@ -103,6 +266,11 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
 
     let mut context_id = None;
     let rendered = render_target(&mut client, &options, &proxy, &mut context_id).await;
+    if rendered.is_ok() {
+        // Chrome's replies to the dialog and auth answers carry their notes.
+        client.await_replies().await;
+    }
+    let notes = std::mem::take(&mut client.notes);
     // Every relay ends before the context is disposed, so nothing the page
     // started is still moving while it goes away. Running out of budget up
     // to this point fails the render, even after its last check passed.
@@ -121,6 +289,7 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
         final_url: dom.url,
         title: dom.title,
         html: dom.html,
+        notes,
     })
 }
 
@@ -152,6 +321,21 @@ async fn render_target(
     client
         .command("Browser.setDownloadBehavior", no_downloads, None)
         .await?;
+    // The render context refuses every sensitive permission up front. A
+    // Chrome that does not know a name just skips it.
+    for name in DENIED_PERMISSIONS {
+        let deny = json!({
+            "permission": { "name": name },
+            "setting": "denied",
+            "browserContextId": context,
+        });
+        if let Err(refused) = client.command("Browser.setPermission", deny, None).await {
+            tracing::warn!("permission {name} not denied in the render context: {refused:#}");
+            client.notes.push(format!(
+                "permission {name} not denied in the render context"
+            ));
+        }
+    }
 
     let create = json!({ "url": "about:blank", "browserContextId": context });
     let target = client.command("Target.createTarget", create, None).await?;
@@ -236,6 +420,8 @@ async fn drive_render(
         target_id: target_id.to_string(),
         context_id: context_id.to_string(),
         main_frame,
+        target_url: options.url.clone(),
+        basic_auth: options.basic_auth.clone(),
     });
     // A popup (a link or form target, not only `window.open`) is a new
     // top-level tab, never an auto-attach child of this page: only
@@ -270,7 +456,7 @@ async fn drive_render(
     client
         .command(
             "Fetch.enable",
-            json!({ "patterns": patterns, "handleAuthRequests": false }),
+            json!({ "patterns": patterns, "handleAuthRequests": true }),
             session,
         )
         .await?;
@@ -597,6 +783,17 @@ struct CdpClient {
     commits: Vec<(String, String)>,
     /// URLs the main frame navigated to or was asked to, from CDP events.
     main_frame_urls: Vec<String>,
+    /// Notes for the caller, in order (see [`BrowserRenderResult::notes`]).
+    notes: Vec<String>,
+    /// Commands sent without waiting whose replies only add a note, by id.
+    replies: HashMap<u64, Reply>,
+    /// The credential lookup runs at most once per render, a miss included:
+    /// whether it ran, and what it found.
+    credentials_asked: bool,
+    credentials: Option<(String, String)>,
+    /// Credentials already went to the site once in this render: a second
+    /// challenge means they were wrong, and is cancelled.
+    credentials_sent: bool,
     /// Reads, writes and request checks past this fail with the timeout error.
     deadline: tokio::time::Instant,
 }
@@ -611,6 +808,10 @@ struct RequestGuard {
     context_id: String,
     /// The page's main frame id, from `Page.getFrameTree`.
     main_frame: String,
+    /// The URL the render was asked for: the only origin that may be
+    /// answered with credentials.
+    target_url: String,
+    basic_auth: Option<BasicAuthLookup>,
 }
 
 impl CdpClient {
@@ -624,6 +825,11 @@ impl CdpClient {
             documents: Vec::new(),
             commits: Vec::new(),
             main_frame_urls: Vec::new(),
+            notes: Vec::new(),
+            replies: HashMap::new(),
+            credentials_asked: false,
+            credentials: None,
+            credentials_sent: false,
             deadline,
         }
     }
@@ -775,6 +981,116 @@ impl CdpClient {
         Ok(true)
     }
 
+    /// Answers a JS dialog the render tab raised by the fixed policy (see
+    /// [`DialogKind::accepts`]). Anything left unanswered stalls the page's
+    /// load and every `Runtime.evaluate` after it. The note is recorded when
+    /// Chrome's reply arrives (see [`Self::note_reply`]), so it says what
+    /// happened. Best effort: the page may close its own dialog first, and
+    /// Chrome's "no dialog showing" reply must not fail a good render.
+    /// `Ok(false)` for any other frame.
+    async fn gate_dialog(&mut self, frame: &Value) -> Result<bool> {
+        if frame["method"] != "Page.javascriptDialogOpening" {
+            return Ok(false);
+        }
+        let Some(guard) = &self.guard else {
+            return Ok(false);
+        };
+        if frame["sessionId"] != guard.session_id.as_str() {
+            return Ok(false);
+        }
+        let session = guard.session_id.clone();
+        let kind = DialogKind::parse(frame["params"]["type"].as_str().unwrap_or_default());
+        let answer = json!({ "accept": kind.accepts() });
+        let id = self
+            .send_command("Page.handleJavaScriptDialog", answer, Some(&session))
+            .await?;
+        self.replies.insert(id, Reply::Dialog(kind));
+        Ok(true)
+    }
+
+    /// Answers a basic-auth challenge. Credentials go out only for a Basic
+    /// challenge in scope (see [`auth_scope_ok`]), at most once per render,
+    /// and the lookup runs at most once (a miss is remembered too). Anything
+    /// else, including a second challenge after the credentials were sent
+    /// (they were wrong), is cancelled, so no challenge is ever left to wait.
+    /// `Ok(false)` for any other frame.
+    async fn gate_auth(&mut self, frame: &Value) -> Result<bool> {
+        if frame["method"] != "Fetch.authRequired" {
+            return Ok(false);
+        }
+        let Some(guard) = &self.guard else {
+            return Ok(false);
+        };
+        if frame["sessionId"] != guard.session_id.as_str() {
+            return Ok(false);
+        }
+        let params = &frame["params"];
+        let challenge = &params["authChallenge"];
+        let in_scope = auth_scope_ok(
+            challenge["origin"].as_str().unwrap_or_default(),
+            challenge["source"].as_str().unwrap_or_default(),
+            challenge["scheme"].as_str().unwrap_or_default(),
+            &guard.target_url,
+        );
+        let lookup = guard.basic_auth.clone().filter(|_| in_scope);
+        let target = guard.target_url.clone();
+        let session = guard.session_id.clone();
+        let request = params["requestId"].clone();
+        let mut creds = None;
+        if let Some(find) = lookup {
+            if self.credentials_sent {
+                self.notes.push(
+                    "cancelled: credentials were already sent once for this page".to_string(),
+                );
+            } else {
+                let left = self
+                    .deadline
+                    .saturating_duration_since(tokio::time::Instant::now());
+                let limit = AUTH_LOOKUP_TIMEOUT.min(left);
+                if !self.credentials_asked {
+                    self.credentials_asked = true;
+                    self.credentials = lookup_credentials(find, target, limit).await;
+                }
+                creds = self.credentials.clone();
+                self.credentials_sent = creds.is_some();
+            }
+        }
+        let answer = json!({ "requestId": request, "authChallengeResponse": auth_response(creds) });
+        let id = self
+            .send_command("Fetch.continueWithAuth", answer, Some(&session))
+            .await?;
+        self.replies.insert(id, Reply::Auth);
+        Ok(true)
+    }
+
+    /// Takes the reply to a command sent without waiting. A refusal only adds
+    /// a note, because it can mean the page or request went away first.
+    /// Returns whether `frame` was such a reply.
+    fn note_reply(&mut self, frame: &Value) -> bool {
+        let Some(id) = frame.get("id").and_then(Value::as_u64) else {
+            return false;
+        };
+        let Some(reply) = self.replies.remove(&id) else {
+            return false;
+        };
+        let refused = frame.get("error");
+        match reply {
+            Reply::Dialog(kind) => self.notes.push(if refused.is_some() {
+                dialog_failed_note(kind)
+            } else {
+                dialog_note(kind)
+            }),
+            Reply::Auth => {
+                if let Some(error) = refused {
+                    tracing::debug!("authentication answer not accepted: {error}");
+                    self.notes
+                        .push("an authentication answer was not accepted".to_string());
+                }
+            }
+        }
+        true
+    }
+
     /// Sends a browser-level `Target.closeTarget` without waiting; its reply
     /// is dropped unread.
     async fn close_target(&mut self, target: &Value) -> Result<()> {
@@ -836,8 +1152,15 @@ impl CdpClient {
             }
             return Ok(None);
         }
+        if self.note_reply(&frame) {
+            return Ok(None);
+        }
         self.note_main_frame_url(&frame);
-        if self.gate_attached(&frame).await? || self.gate_created(&frame).await? {
+        if self.gate_attached(&frame).await?
+            || self.gate_created(&frame).await?
+            || self.gate_dialog(&frame).await?
+            || self.gate_auth(&frame).await?
+        {
             return Ok(None);
         }
         if self.settle_paused(&frame).await? {
@@ -874,6 +1197,24 @@ impl CdpClient {
             }
         }
         Ok(())
+    }
+
+    /// Waits briefly for Chrome's replies to the dialog and auth answers still
+    /// outstanding, so their notes are in before the caller takes them. Best
+    /// effort: a reply that never comes, or a read that fails, just ends the
+    /// wait; it never fails the render.
+    async fn await_replies(&mut self) {
+        let until = (tokio::time::Instant::now() + REPLY_GRACE).min(self.deadline);
+        while !self.replies.is_empty() {
+            let Ok(Some(frame)) = self.read_before(until).await else {
+                break;
+            };
+            match self.handle_frame(frame).await {
+                Ok(Some(frame)) => self.buffer(frame),
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
     }
 
     /// Waits, bounded, for the reply to every settlement sent so far, so a
@@ -1180,6 +1521,10 @@ pub(crate) mod tests {
         first_read: Option<ReadFailure>,
         /// Each DOM read's title is `read-<n>`, counting from 1.
         numbered_reads: bool,
+        /// A JS dialog `(type, message)` the page raises on load. Like Chrome,
+        /// the peer then holds the load event and the DOM read's reply until
+        /// it receives `Page.handleJavaScriptDialog`.
+        dialog: Option<(&'static str, &'static str)>,
     }
 
     /// How a DOM read's evaluation fails.
@@ -1419,6 +1764,37 @@ pub(crate) mod tests {
         after_navigate
     }
 
+    /// What the peer does on top of the mock reply to DOM read number `reads`
+    /// (counting from 1): events sent before it, a numbered title, a failure.
+    fn shape_dom_read(
+        script: &Peer,
+        cmd: &Value,
+        reads: usize,
+        reply: &mut Value,
+        outgoing: &mut Vec<Value>,
+    ) {
+        if reads == 1 {
+            outgoing.extend(script.before_dom.iter().cloned());
+        }
+        if script.new_document_each_read {
+            outgoing.extend(admitted_document(&format!("loader-read-{reads}")));
+        }
+        if script.numbered_reads {
+            reply["result"]["result"]["value"]["title"] = json!(format!("read-{reads}"));
+        }
+        match script.first_read.filter(|_| reads == 1) {
+            Some(ReadFailure::Throws) => {
+                reply["result"]["exceptionDetails"] = json!({ "text": "Uncaught" });
+            }
+            Some(ReadFailure::Refused) => {
+                let gone =
+                    json!({ "code": -32000, "message": "Cannot find context with specified id" });
+                *reply = json!({ "id": cmd["id"], "error": gone });
+            }
+            None => {}
+        }
+    }
+
     pub(crate) async fn spawn_scripted_cdp(script: Peer) -> ScriptedCdp {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("ws://{}", listener.local_addr().unwrap());
@@ -1437,6 +1813,7 @@ pub(crate) mod tests {
                 .filter_map(|event| event["params"]["requestId"].as_str().map(String::from))
                 .collect();
             let mut load_due = false;
+            let mut dialog_open = false;
             let mut proxy_server = String::new();
             while let Some(Ok(frame)) = ws.next().await {
                 let Message::Text(body) = frame else {
@@ -1467,35 +1844,28 @@ pub(crate) mod tests {
                             .iter()
                             .filter(|c| c["method"] == method)
                             .count();
-                        if reads == 1 {
-                            outgoing.extend(script.before_dom.iter().cloned());
-                        }
-                        if script.new_document_each_read {
-                            outgoing.extend(admitted_document(&format!("loader-read-{reads}")));
-                        }
-                        if script.numbered_reads {
-                            reply["result"]["result"]["value"]["title"] =
-                                json!(format!("read-{reads}"));
-                        }
-                        match script.first_read.filter(|_| reads == 1) {
-                            Some(ReadFailure::Throws) => {
-                                reply["result"]["exceptionDetails"] = json!({ "text": "Uncaught" });
-                            }
-                            Some(ReadFailure::Refused) => {
-                                let gone = json!({ "code": -32000, "message": "Cannot find context with specified id" });
-                                reply = json!({ "id": cmd["id"], "error": gone });
-                            }
-                            None => {}
-                        }
+                        shape_dom_read(&script, &cmd, reads, &mut reply, &mut outgoing);
                     }
-                    outgoing.push(reply);
+                    // A page stuck behind a dialog never answers its DOM read.
+                    if !(dialog_open && method == "Runtime.evaluate") {
+                        outgoing.push(reply);
+                    }
                     if method == "Page.navigate" {
                         outgoing.extend(after_navigate.iter().cloned());
                         load_due = true;
+                        if let Some((kind, message)) = script.dialog {
+                            let opening =
+                                json!({ "type": kind, "message": message, "url": RENDERED_URL });
+                            outgoing.push(mock_cdp_event("Page.javascriptDialogOpening", &opening));
+                            dialog_open = true;
+                        }
+                    }
+                    if method == "Page.handleJavaScriptDialog" {
+                        dialog_open = false;
                     }
                     // Like Chrome, the page loads only once its paused
                     // requests are settled.
-                    if load_due && unsettled.is_empty() {
+                    if load_due && unsettled.is_empty() && !dialog_open {
                         outgoing.push(mock_cdp_event("Page.loadEventFired", &json!({})));
                         load_due = false;
                     }
@@ -1632,6 +2002,7 @@ pub(crate) mod tests {
             page_load_timeout: TEST_LOAD_TIMEOUT,
             render_timeout,
             cookies: Vec::new(),
+            basic_auth: None,
         }
     }
 
@@ -1650,6 +2021,7 @@ pub(crate) mod tests {
             page_load_timeout: TEST_LOAD_TIMEOUT,
             render_timeout,
             cookies: Vec::new(),
+            basic_auth: None,
         })
         .await
         .map(|_| ())
@@ -2957,5 +3329,510 @@ pub(crate) mod tests {
         for (url, local) in cases {
             assert_eq!(require_local_cdp(url).is_ok(), local, "{url}");
         }
+    }
+
+    // ── dialogs, basic auth and permissions (MIK-6811) ───────────────────
+
+    /// A dialog test's peer: short bounds, so a client that never answers
+    /// the dialog fails the assertion quickly instead of hanging.
+    fn dialog_peer(kind: &'static str) -> Peer {
+        Peer {
+            dialog: Some((kind, "a message")),
+            render_timeout: Some(Duration::from_secs(2)),
+            ..Peer::default()
+        }
+    }
+
+    /// The `accept` flag of every `Page.handleJavaScriptDialog` sent.
+    fn dialog_answers(sent: &[Value]) -> Vec<Option<bool>> {
+        sent.iter()
+            .filter(|cmd| cmd["method"] == "Page.handleJavaScriptDialog")
+            .map(|cmd| cmd["params"]["accept"].as_bool())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn dialog_on_load_is_answered_by_policy_and_the_render_finishes() {
+        for (kind, accept) in [
+            ("alert", true),
+            ("confirm", false),
+            ("prompt", false),
+            ("beforeunload", true),
+            ("somethingnew", false),
+        ] {
+            let r = proxied_render("http://1.1.1.1/page", dialog_peer(kind)).await;
+            assert_eq!(r.outcome, Ok(()), "{kind}: the render must not wedge");
+            assert_eq!(dialog_answers(&r.sent), vec![Some(accept)], "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dialog_of_another_session_is_left_alone() {
+        let foreign = json!({ "type": "alert", "message": "m", "url": RENDERED_URL });
+        let mut event = mock_cdp_event("Page.javascriptDialogOpening", &foreign);
+        event["sessionId"] = json!("session-9");
+        let script = Peer {
+            after_navigate: vec![event],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+        assert_eq!(dialog_answers(&r.sent), Vec::<Option<bool>>::new());
+    }
+
+    /// A basic-auth challenge for the main frame, raised on load, from a
+    /// server (the common case).
+    fn auth_challenge(origin: &str) -> Value {
+        auth_challenge_with(origin, "auth-1", Some("Server"), "basic")
+    }
+
+    /// A challenge with a chosen request id, `source` (absent when `None`)
+    /// and scheme.
+    fn auth_challenge_with(
+        origin: &str,
+        request_id: &str,
+        source: Option<&str>,
+        scheme: &str,
+    ) -> Value {
+        let mut challenge = json!({ "origin": origin, "scheme": scheme, "realm": "r" });
+        if let Some(source) = source {
+            challenge["source"] = json!(source);
+        }
+        let params = json!({
+            "requestId": request_id,
+            "frameId": "frame-main",
+            "resourceType": "Document",
+            "request": { "url": format!("{origin}/page"), "method": "GET", "headers": {} },
+            "authChallenge": challenge,
+        });
+        mock_cdp_event("Fetch.authRequired", &params)
+    }
+
+    /// Every `Fetch.continueWithAuth` sent: its request id, session and
+    /// response object.
+    fn auth_answers(sent: &[Value]) -> Vec<(Value, Value, Value)> {
+        sent.iter()
+            .filter(|cmd| cmd["method"] == "Fetch.continueWithAuth")
+            .map(|cmd| {
+                (
+                    cmd["params"]["requestId"].clone(),
+                    cmd["sessionId"].clone(),
+                    cmd["params"]["authChallengeResponse"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn fetch_domain_hands_auth_challenges_to_nab() {
+        let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        assert_eq!(r.outcome, Ok(()));
+        let enable = index_where(&r.sent, "Fetch.enable", |p| p["handleAuthRequests"] == true);
+        assert!(enable.is_some(), "Fetch.enable must set handleAuthRequests");
+    }
+
+    #[tokio::test]
+    async fn auth_challenge_without_credentials_is_cancelled() {
+        let script = Peer {
+            after_navigate: vec![auth_challenge("http://1.1.1.1")],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+        let answers = auth_answers(&r.sent);
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers[0].0, "auth-1");
+        assert_eq!(answers[0].1, "session-1");
+        assert_eq!(answers[0].2["response"], "CancelAuth");
+    }
+
+    #[tokio::test]
+    async fn setting_the_render_context_denies_every_permission_before_navigating() {
+        let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        assert_eq!(r.outcome, Ok(()));
+        let first_nav = index_where(&r.sent, "Page.navigate", |_| true);
+        for name in [
+            "geolocation",
+            "notifications",
+            "clipboard-read",
+            "clipboard-write",
+            "midi",
+            "camera",
+            "microphone",
+        ] {
+            let at = index_where(&r.sent, "Browser.setPermission", |p| {
+                p["permission"]["name"] == name
+                    && p["setting"] == "denied"
+                    && p["browserContextId"] == "ctx-1"
+            });
+            assert!(at.is_some() && at < first_nav, "{name} not denied in time");
+        }
+    }
+
+    #[test]
+    fn denied_permissions_are_exactly_the_names_chrome_accepted() {
+        // Live check, headless Chrome 158 over CDP, 2026-12-12: each of these
+        // is accepted by `Browser.setPermission`; the old clipboardReadWrite
+        // and clipboardSanitizedWrite were rejected.
+        assert_eq!(
+            DENIED_PERMISSIONS,
+            [
+                "geolocation",
+                "notifications",
+                "clipboard-read",
+                "clipboard-write",
+                "midi",
+                "camera",
+                "microphone",
+            ]
+        );
+    }
+
+    #[test]
+    fn dialog_policy_table() {
+        for (kind, parsed, accept) in [
+            ("alert", DialogKind::Alert, true),
+            ("beforeunload", DialogKind::BeforeUnload, true),
+            ("confirm", DialogKind::Confirm, false),
+            ("prompt", DialogKind::Prompt, false),
+            ("", DialogKind::Other, false),
+            ("Alert", DialogKind::Other, false),
+        ] {
+            assert_eq!(DialogKind::parse(kind), parsed, "{kind:?}");
+            assert_eq!(parsed.accepts(), accept, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn auth_scope_needs_a_basic_server_challenge_over_https_from_the_targets_origin() {
+        let target = "https://site.example/app/page?x=1";
+        for (origin, source, scheme, ok) in [
+            ("https://site.example", "Server", "basic", true),
+            ("https://site.example", "Server", "Basic", true),
+            ("https://site.example:443", "Server", "basic", true),
+            ("http://site.example", "Server", "basic", false),
+            ("https://site.example:8443", "Server", "basic", false),
+            ("https://other.example", "Server", "basic", false),
+            ("https://sub.site.example", "Server", "basic", false),
+            ("not a url", "Server", "basic", false),
+            ("", "Server", "basic", false),
+            // Only exactly `Server` is a server: a proxy, an unknown value
+            // and a missing source all cancel.
+            ("https://site.example", "Proxy", "basic", false),
+            ("https://site.example", "server", "basic", false),
+            ("https://site.example", "Gateway", "basic", false),
+            ("https://site.example", "", "basic", false),
+            // Not Basic: Digest, NTLM, Negotiate and no scheme at all.
+            ("https://site.example", "Server", "digest", false),
+            ("https://site.example", "Server", "ntlm", false),
+            ("https://site.example", "Server", "negotiate", false),
+            ("https://site.example", "Server", "", false),
+        ] {
+            assert_eq!(
+                auth_scope_ok(origin, source, scheme, target),
+                ok,
+                "{origin} {source:?} {scheme:?}"
+            );
+        }
+        // A plain-http target never gets credentials, even from its own origin.
+        assert!(!auth_scope_ok(
+            "http://site.example",
+            "Server",
+            "basic",
+            "http://site.example/"
+        ));
+    }
+
+    #[test]
+    fn auth_response_provides_or_cancels() {
+        let given = auth_response(Some(("u".into(), "p".into())));
+        assert_eq!(given["response"], "ProvideCredentials");
+        assert_eq!(given["username"], "u");
+        assert_eq!(given["password"], "p");
+        assert_eq!(auth_response(None)["response"], "CancelAuth");
+    }
+
+    /// Renders `url` against `script` with a credential lookup that records
+    /// whether it was called.
+    async fn render_with_lookup(
+        url: &str,
+        script: Peer,
+    ) -> (
+        Result<BrowserRenderResult>,
+        Vec<Value>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = called.clone();
+        let lookup: BasicAuthLookup = std::sync::Arc::new(move |_| {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            Some(("user".to_string(), "secret".to_string()))
+        });
+        let (cdp_url, log, _, _) = spawn_scripted_cdp(script).await;
+        let mut options = test_options(url, cdp_url, TEST_RENDER_TIMEOUT);
+        options.basic_auth = Some(lookup);
+        let result = render(options).await;
+        let sent = log.lock().unwrap().clone();
+        (result, sent, called)
+    }
+
+    #[tokio::test]
+    async fn auth_challenge_from_the_target_origin_gets_the_credentials() {
+        let script = Peer {
+            after_navigate: vec![auth_challenge("https://1.1.1.1")],
+            ..Peer::default()
+        };
+        let (result, sent, called) = render_with_lookup("https://1.1.1.1/page", script).await;
+        assert!(result.is_ok());
+        assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+        let answers = auth_answers(&sent);
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers[0].0, "auth-1");
+        assert_eq!(answers[0].1, "session-1");
+        assert_eq!(answers[0].2["response"], "ProvideCredentials");
+        assert_eq!(answers[0].2["username"], "user");
+        assert_eq!(answers[0].2["password"], "secret");
+    }
+
+    #[tokio::test]
+    async fn auth_challenge_out_of_scope_is_cancelled_without_a_lookup() {
+        for (target, origin) in [
+            // Plain http, even from the target's own origin.
+            ("http://1.1.1.1/page", "http://1.1.1.1"),
+            // Another origin than the render's target.
+            ("https://1.1.1.1/page", "https://8.8.8.8"),
+            ("https://1.1.1.1/page", "https://1.1.1.1:8443"),
+        ] {
+            let script = Peer {
+                after_navigate: vec![auth_challenge(origin)],
+                ..Peer::default()
+            };
+            let (result, sent, called) = render_with_lookup(target, script).await;
+            assert!(result.is_ok(), "{target} {origin}");
+            assert!(
+                !called.load(std::sync::atomic::Ordering::SeqCst),
+                "{target} {origin}: credentials looked up"
+            );
+            let answers = auth_answers(&sent);
+            assert_eq!(answers.len(), 1, "{target} {origin}");
+            assert_eq!(answers[0].2["response"], "CancelAuth", "{target} {origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wrong_credentials_are_sent_once_and_looked_up_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let lookups = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = lookups.clone();
+        let lookup: BasicAuthLookup = std::sync::Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(("user".to_string(), "wrong".to_string()))
+        });
+        let again = ["auth-1", "auth-2", "auth-3"]
+            .map(|id| auth_challenge_with("https://1.1.1.1", id, Some("Server"), "basic"));
+        let script = Peer {
+            after_navigate: again.to_vec(),
+            ..Peer::default()
+        };
+        let (cdp_url, log, _, _) = spawn_scripted_cdp(script).await;
+        let mut options = test_options("https://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
+        options.basic_auth = Some(lookup);
+        let rendered = render(options).await.unwrap();
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(lookups.load(Ordering::SeqCst), 1, "one lookup per render");
+        let answers = auth_answers(&sent);
+        let kinds: Vec<&Value> = answers.iter().map(|a| &a.2["response"]).collect();
+        assert_eq!(kinds, ["ProvideCredentials", "CancelAuth", "CancelAuth"]);
+        let ids: Vec<&Value> = answers.iter().map(|a| &a.0).collect();
+        assert_eq!(ids, ["auth-1", "auth-2", "auth-3"]);
+        assert!(
+            rendered
+                .notes
+                .iter()
+                .any(|n| n.contains("already sent once")),
+            "{:?}",
+            rendered.notes
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_finds_nothing_is_remembered() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let lookups = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = lookups.clone();
+        let lookup: BasicAuthLookup = std::sync::Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        let challenges = ["auth-1", "auth-2"]
+            .map(|id| auth_challenge_with("https://1.1.1.1", id, Some("Server"), "basic"));
+        let script = Peer {
+            after_navigate: challenges.to_vec(),
+            ..Peer::default()
+        };
+        let (cdp_url, log, _, _) = spawn_scripted_cdp(script).await;
+        let mut options = test_options("https://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
+        options.basic_auth = Some(lookup);
+        render(options).await.unwrap();
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        let answers = auth_answers(&sent);
+        assert!(answers.iter().all(|a| a.2["response"] == "CancelAuth"));
+        assert_eq!(answers.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_slow_lookup_is_cut_off_and_a_fast_one_returns() {
+        let slow: BasicAuthLookup = std::sync::Arc::new(|_| {
+            std::thread::sleep(Duration::from_millis(400));
+            Some(("u".to_string(), "p".to_string()))
+        });
+        let started = std::time::Instant::now();
+        let found =
+            lookup_credentials(slow, "https://s.example/".into(), Duration::from_millis(50)).await;
+        assert_eq!(found, None);
+        // An answer that arrives after the bound is dropped, not used.
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let fast: BasicAuthLookup = std::sync::Arc::new(|url| {
+            assert_eq!(url, "https://s.example/");
+            Some(("u".to_string(), "p".to_string()))
+        });
+        let found =
+            lookup_credentials(fast, "https://s.example/".into(), Duration::from_secs(5)).await;
+        assert_eq!(found, Some(("u".to_string(), "p".to_string())));
+    }
+
+    /// A lookup that runs `op` past its deadline must not leave the process
+    /// running: its blocking thread would otherwise hold up runtime shutdown.
+    /// The fake `op` records its pid, then sleeps far longer than the deadline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lookup_past_its_deadline_kills_the_op_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("echo $$ > {}; exec sleep 5", pid_file.display());
+        let find: BasicAuthLookup = std::sync::Arc::new(move |_| {
+            let mut fake_op = std::process::Command::new("sh");
+            fake_op.args(["-c", &script]);
+            // Every `op` call of the real lookup goes through `op_output`.
+            let _ = crate::auth::op_output(&mut fake_op);
+            None
+        });
+        let started = std::time::Instant::now();
+        let found = lookup_credentials(
+            find,
+            "https://s.example/".into(),
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!(found, None);
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(
+            !alive,
+            "the op process {} outlived its deadline",
+            pid.trim()
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn a_dialog_chrome_refuses_to_answer_is_noted_and_does_not_fail_the_render() {
+        let script = Peer {
+            reject: vec!["Page.handleJavaScriptDialog"],
+            ..dialog_peer("alert")
+        };
+        let (cdp_url, _, _, _) = spawn_scripted_cdp(script).await;
+        let options = test_options("http://1.1.1.1/page", cdp_url, Duration::from_secs(2));
+        let rendered = render(options)
+            .await
+            .expect("a refused answer must not fail");
+        assert_eq!(
+            rendered.notes,
+            vec!["page raised a JavaScript dialog (alert); it could not be answered"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_permission_chrome_will_not_deny_is_noted_and_the_render_goes_on() {
+        let script = Peer {
+            reject: vec!["Browser.setPermission"],
+            ..Peer::default()
+        };
+        let (cdp_url, _, _, _) = spawn_scripted_cdp(script).await;
+        let options = test_options("http://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
+        let rendered = render(options).await.unwrap();
+        for name in DENIED_PERMISSIONS {
+            let note = format!("permission {name} not denied in the render context");
+            assert!(
+                rendered.notes.contains(&note),
+                "{note}: {:?}",
+                rendered.notes
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_auth_answer_chrome_refuses_is_noted_and_does_not_fail_the_render() {
+        let script = Peer {
+            after_navigate: vec![auth_challenge("http://1.1.1.1")],
+            reject: vec!["Fetch.continueWithAuth"],
+            ..Peer::default()
+        };
+        let (cdp_url, _, _, _) = spawn_scripted_cdp(script).await;
+        let options = test_options("http://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
+        let rendered = render(options)
+            .await
+            .expect("a refused answer must not fail");
+        assert!(
+            rendered.notes.iter().any(|n| n.contains("not accepted")),
+            "{:?}",
+            rendered.notes
+        );
+    }
+
+    #[tokio::test]
+    async fn digest_and_sourceless_challenges_are_cancelled_without_a_lookup() {
+        for (source, scheme) in [
+            (Some("Server"), "digest"),
+            (Some("Server"), "ntlm"),
+            (Some("Proxy"), "basic"),
+            (Some("Weird"), "basic"),
+            (None, "basic"),
+        ] {
+            let challenge = auth_challenge_with("https://1.1.1.1", "auth-1", source, scheme);
+            let script = Peer {
+                after_navigate: vec![challenge],
+                ..Peer::default()
+            };
+            let (result, sent, called) = render_with_lookup("https://1.1.1.1/page", script).await;
+            assert!(result.is_ok(), "{source:?} {scheme}");
+            assert!(
+                !called.load(std::sync::atomic::Ordering::SeqCst),
+                "{source:?} {scheme}: credentials looked up"
+            );
+            let answers = auth_answers(&sent);
+            assert_eq!(answers.len(), 1, "{source:?} {scheme}");
+            assert_eq!(
+                answers[0].2["response"], "CancelAuth",
+                "{source:?} {scheme}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handled_dialogs_are_reported_on_the_result() {
+        let (cdp_url, _, _, _) = spawn_scripted_cdp(dialog_peer("confirm")).await;
+        let options = test_options("http://1.1.1.1/page", cdp_url, Duration::from_secs(2));
+        let rendered = render(options).await.unwrap();
+        assert_eq!(
+            rendered.notes,
+            vec!["page raised a JavaScript dialog (confirm); dismissed".to_string()]
+        );
     }
 }

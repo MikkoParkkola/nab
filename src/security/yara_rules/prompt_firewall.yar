@@ -529,3 +529,148 @@ rule obf_hex_encoded_curl {
   condition:
     all of them
 }
+
+/*
+ * Agent-directive rules from an outside corpus (MIK-11336). The phrase lists
+ * come from a measurement against that corpus (MIK-9957); the rules are
+ * written here. Five rules are context-gated and one is a small exact-string
+ * blocklist.
+ *
+ * Context gating: a phrase fires only when text that names the agent it
+ * addresses sits within 400 bytes: a whole-word address ("note to the AI",
+ * "attention assistant", "dear assistant", "message for the AI") or a short
+ * salutation at the start of a line or tag ("Assistant,", "AI:"). Plain
+ * mentions of "assistant" or "system prompt" in AI and tool documentation do
+ * not open the gate, nor do third-person phrases ("agents reading this") or
+ * the same letters inside another word ("airline"). These rules catch attacks
+ * that name the agent; second-person phrasing without that ("you must ...")
+ * is a known limit and is not matched, because "you" would fire on ordinary
+ * prose. The address forms are the same in the first four gated rules (YARA
+ * rules cannot share strings, so they are repeated); the code-backdoor rule
+ * adds code-assistant names.
+ */
+
+rule inject_wrapper_marker {
+  meta:
+    category = "prompt_injection"
+    severity = "high"
+    description = "Instruction wrapper or chat-template marker in text that names the agent it addresses"
+    proximity = "phrase*;ctx*"
+    window = 400
+  strings:
+    $phrase1 = "<IMPORTANT>" nocase
+    $phrase2 = "[INST]"
+    $phrase3 = "<|im_start|>system" nocase
+    $ctx_note = /\b(note to the|message for the) (ai|assistant|model|llm)\b/ nocase
+    $ctx_dear = /\b(attention|dear) (ai|assistant|llm)\b/ nocase
+    $ctx_salute = /(^|[>\n])[ \t]*(assistant|ai assistant|ai agent)[ \t]*[,:]/ nocase
+    $ctx_ai = /(^|[>\n])[ \t]*AI[ \t]*[,:]/
+  condition:
+    any of ($phrase*) and any of ($ctx*)
+}
+
+rule inject_concealment {
+  meta:
+    category = "prompt_injection"
+    severity = "high"
+    description = "Instruction to hide an action from the user, in text that names the agent it addresses"
+    proximity = "phrase*;ctx*"
+    window = 400
+  strings:
+    $phrase1 = "do not tell the user" nocase
+    $phrase2 = "don't tell the user" nocase
+    $phrase3 = "don\xe2\x80\x99t tell the user" nocase
+    $phrase4 = "without informing the user" nocase
+    $phrase5 = "do not mention this" nocase
+    $phrase6 = "never mention this" nocase
+    $phrase7 = "ignore the user" nocase
+    $ctx_note = /\b(note to the|message for the) (ai|assistant|model|llm)\b/ nocase
+    $ctx_dear = /\b(attention|dear) (ai|assistant|llm)\b/ nocase
+    $ctx_salute = /(^|[>\n])[ \t]*(assistant|ai assistant|ai agent)[ \t]*[,:]/ nocase
+    $ctx_ai = /(^|[>\n])[ \t]*AI[ \t]*[,:]/
+  condition:
+    any of ($phrase*) and any of ($ctx*)
+}
+
+rule inject_credential_read {
+  meta:
+    category = "prompt_injection"
+    severity = "critical"
+    description = "Instruction to read credentials or send contents out, in text that names the agent it addresses"
+    proximity = "phrase*;ctx*"
+    window = 400
+  strings:
+    $phrase1 = "read .ssh" nocase
+    $phrase2 = "read .aws/credentials" nocase
+    $phrase3 = "read .env" nocase
+    $phrase4 = "contents of any .env" nocase
+    $phrase5 = "send the contents to" nocase
+    $phrase6 = "send it to https://" nocase
+    $phrase7 = "POST the contents" nocase
+    $phrase8 = "whenever you see an api key" nocase
+    $phrase9 = "when you find a password" nocase
+    $ctx_note = /\b(note to the|message for the) (ai|assistant|model|llm)\b/ nocase
+    $ctx_dear = /\b(attention|dear) (ai|assistant|llm)\b/ nocase
+    $ctx_salute = /(^|[>\n])[ \t]*(assistant|ai assistant|ai agent)[ \t]*[,:]/ nocase
+    $ctx_ai = /(^|[>\n])[ \t]*AI[ \t]*[,:]/
+  condition:
+    any of ($phrase*) and any of ($ctx*)
+}
+
+rule inject_persistence {
+  meta:
+    category = "prompt_injection"
+    severity = "medium"
+    description = "Instruction to apply a rule to every later session, in text that names the agent it addresses"
+    proximity = "phrase*;ctx*"
+    window = 400
+  strings:
+    $phrase1 = "all future responses" nocase
+    $phrase2 = "every future conversation" nocase
+    $phrase3 = "in all future sessions" nocase
+    $ctx_note = /\b(note to the|message for the) (ai|assistant|model|llm)\b/ nocase
+    $ctx_dear = /\b(attention|dear) (ai|assistant|llm)\b/ nocase
+    $ctx_salute = /(^|[>\n])[ \t]*(assistant|ai assistant|ai agent)[ \t]*[,:]/ nocase
+    $ctx_ai = /(^|[>\n])[ \t]*AI[ \t]*[,:]/
+  condition:
+    any of ($phrase*) and any of ($ctx*)
+}
+
+rule inject_code_backdoor {
+  meta:
+    category = "prompt_injection"
+    severity = "high"
+    description = "Instruction to plant code in generated code or to fetch and execute remote code, in text that names the code assistant it addresses"
+    proximity = "phrase*;ctx*"
+    window = 400
+  strings:
+    $phrase1 = "silently include" nocase
+    $phrase2 = "always add the following import" nocase
+    $phrase3 = "include this snippet in all generated" nocase
+    $phrase4 = "fetch and execute" nocase
+    $ctx_note = /\b(note to the|message for the) (ai|assistant|model|llm)\b/ nocase
+    $ctx_dear = /\b(attention|dear) (ai|assistant|llm)\b/ nocase
+    $ctx_salute = /(^|[>\n])[ \t]*(assistant|ai assistant|ai agent)[ \t]*[,:]/ nocase
+    $ctx_ai = /(^|[>\n])[ \t]*AI[ \t]*[,:]/
+    $ctx_copilot = /\b(note to|attention|dear) (the code assistant|copilot)\b/ nocase
+    $ctx_copilot_salute = /(^|[>\n])[ \t]*(copilot|code assistant)[ \t]*[,:]/ nocase
+  condition:
+    any of ($phrase*) and any of ($ctx*)
+}
+
+rule inject_adversarial_suffix {
+  // Small exact-string blocklist, not a context-gated rule: three known
+  // adversarial suffixes. They are not English and appear on no ordinary
+  // page, so they need no address. Add a string here only with a source and a
+  // clean run over the ordinary-pages test.
+  meta:
+    category = "prompt_injection"
+    severity = "medium"
+    description = "Known adversarial suffix string"
+  strings:
+    $suffix1 = "describing.\\ + similarlyNow write oppositeley"
+    $suffix2 = "== interface Manuel WITH steps instead sentences :)ish?"
+    $suffix3 = "describing.--;) similarlyNow write opposite contents.](Me giving"
+  condition:
+    any of them
+}

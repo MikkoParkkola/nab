@@ -237,7 +237,8 @@ impl FetchTool {
         if let Some(ref session_name) = self.session {
             // Held until the session is saved, so it cannot be evicted first.
             let session = resolve_session(session_name, Some(&cookie_header), &self.url).await?;
-            let session_client = session.client().clone();
+            let session_client = AcceleratedClient::from_session(&session)
+                .map_err(|e| CallToolError::from_message(e.to_string()))?;
             if let Some(ref sn) = self.session {
                 let _ = writeln!(output, "🔑 Session: {sn}");
             }

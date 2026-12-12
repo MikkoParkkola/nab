@@ -281,3 +281,81 @@ jobs:
 
       - name: Publish to MCP Registry
         run: ./mcp-publisher publish
+
+  # Homebrew is the README's main install route, so a release that leaves the
+  # tap on the previous version is a failed release (MIK-11334: the tap sat at
+  # 0.13.3 after 0.14.0). Same secret name as trvl's release workflow: a PAT with
+  # contents:write on MikkoParkkola/homebrew-tap only. Unlike trvl, a missing
+  # token FAILS the job rather than skipping it, so the lag cannot be silent.
+  # Sibling of `publish`: a tap failure shows red without undoing crates.io.
+  tap:
+    name: Update Homebrew tap
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      # Only the tap checkout below keeps push credentials.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require the tap token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "::error::secret HOMEBREW_TAP_TOKEN is not set; the Homebrew tap was NOT updated for ${GITHUB_REF_NAME}."
+            exit 1
+          fi
+
+      - name: Checkout Homebrew tap
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: MikkoParkkola/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: homebrew-tap
+
+      - name: Update formula from the release checksums
+        id: update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          gh release download "$GITHUB_REF_NAME" --pattern checksums-sha256.txt --dir "$RUNNER_TEMP"
+          ruby scripts/release/update-nab-formula.rb \
+            homebrew-tap/Formula/nab.rb "$VERSION" "$RUNNER_TEMP/checksums-sha256.txt"
+          # A prerelease tag leaves the stable formula alone (the script prints
+          # a notice); the steps below only run when the formula changed.
+          if git -C homebrew-tap diff --quiet -- Formula/nab.rb; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate formula
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          ruby -c homebrew-tap/Formula/nab.rb
+          # One URL per platform, not a count: a stale platform must fail.
+          for asset in nab-aarch64-apple-darwin nab-x86_64-apple-darwin nab-aarch64-unknown-linux-gnu nab-x86_64-unknown-linux-gnu; do
+            if ! grep -Fq "/download/v${VERSION}/${asset}\"" homebrew-tap/Formula/nab.rb; then
+              echo "::error::formula has no v${VERSION} URL for ${asset}"
+              exit 1
+            fi
+          done
+          git -C homebrew-tap diff --check -- Formula/nab.rb
+
+      - name: Publish formula
+        if: steps.update.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          git -C homebrew-tap config user.name github-actions[bot]
+          git -C homebrew-tap config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git -C homebrew-tap commit -m "nab ${VERSION}" -- Formula/nab.rb
+          git -C homebrew-tap push origin HEAD:main
