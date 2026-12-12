@@ -209,6 +209,12 @@ mod tests {
         )
     }
 
+    /// The markdown converter escapes `_` (`snake\_case`); compare on the text
+    /// a reader sees.
+    fn unescaped(markdown: &str) -> String {
+        markdown.replace('\\', "")
+    }
+
     fn body_ratio(markdown: &str, body: &[&str]) -> f64 {
         let body_chars: usize = body.iter().map(|part| part.len()).sum();
         #[allow(clippy::cast_precision_loss)]
@@ -355,7 +361,7 @@ mod tests {
         let html = substack_fixture("What _cf_chl_opt means", &body, 1);
         let content = site_content_from_html(&html, url).expect("prose is not a challenge");
         assert!(
-            content.markdown.contains("_cf_chl_opt"),
+            unescaped(&content.markdown).contains("_cf_chl_opt"),
             "{}",
             content.markdown
         );
@@ -409,8 +415,9 @@ mod tests {
         );
         assert!(has_active_challenge_marker(&html));
         let content = site_content_from_html(&html, url).expect("a real post is not a challenge");
+        let text = unescaped(&content.markdown);
         for paragraph in &body {
-            assert!(content.markdown.contains(paragraph), "{}", content.markdown);
+            assert!(text.contains(paragraph), "{}", content.markdown);
         }
     }
 }
