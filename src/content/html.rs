@@ -2020,7 +2020,7 @@ fn page_title(html: &str) -> Option<String> {
     document
         .select(&HEADER_HEADING)
         .filter(|h| !in_ancestor(h, &["nav", "aside", "footer"]))
-        .filter_map(|h| {
+        .find_map(|h| {
             let text = visible(h);
             let qualifies = in_ancestor(&h, &["article", "main"])
                 || lead
@@ -2028,7 +2028,6 @@ fn page_title(html: &str) -> Option<String> {
                     .is_some_and(|l| l.eq_ignore_ascii_case(&text));
             (qualifies && !text.is_empty()).then_some(text)
         })
-        .next()
 }
 
 /// Returns `true` if a line looks like web boilerplate.

@@ -68,10 +68,10 @@ pub(crate) fn normalize_pre_blocks(html: &str) -> Cow<'_, str> {
             .map(|pre| pre.children().map(|c| c.id()).collect())
             .unwrap_or_default();
         for child in doomed {
-            if Some(child) != code {
-                if let Some(mut node) = document.tree.get_mut(child) {
-                    node.detach();
-                }
+            if Some(child) != code
+                && let Some(mut node) = document.tree.get_mut(child)
+            {
+                node.detach();
             }
         }
         if code.is_some() {
@@ -253,7 +253,7 @@ pub(crate) fn restoring(convert: impl Fn() -> String) -> String {
         return done;
     }
     tracing::warn!("a code block placeholder was damaged; converting with stock <pre> handling");
-    with_stock_pre(|| convert())
+    with_stock_pre(convert)
 }
 
 thread_local! {
@@ -289,7 +289,7 @@ fn fenced(lang: &str, text: &str) -> String {
 }
 
 fn decode_hex(hex: &str) -> Option<String> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return None;
     }
     let bytes: Option<Vec<u8>> = (0..hex.len())
