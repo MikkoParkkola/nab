@@ -1299,8 +1299,9 @@ fn nested_or_same(a: scraper::ElementRef<'_>, b: scraper::ElementRef<'_>) -> boo
 
 /// The one-line byline edit: `(title, [author, date], "author · date")`.
 ///
-/// Only when the page has exactly one story title that is its first heading,
-/// one author element and one date element, and a JSON-LD `SocialMediaPosting`
+/// Only when the page has exactly one story title that is an `h1` and the
+/// page's only `h1` (a sidebar `h2` above it does not matter), one author
+/// element and one date element, and a JSON-LD `SocialMediaPosting`
 /// whose headline is that rendered title and whose author name is the rendered
 /// author text. The author and date elements must be separate from each other
 /// and from the title, hold no heading, paragraph, table, article or main, and
@@ -1313,11 +1314,12 @@ fn byline_edit(
     let title = only_element(document, &STORY_TITLE)?;
     let author_el = only_element(document, &AUTHOR_NAME)?;
     let date_el = only_element(document, &PUBLISH_DATE)?;
-    let first_heading = document.tree.root().descendants().find(|n| {
-        n.value()
-            .as_element()
-            .is_some_and(|e| is_heading_tag(e.name()))
-    })?;
+    let h1_count = document
+        .tree
+        .root()
+        .descendants()
+        .filter(|n| n.value().as_element().is_some_and(|e| e.name() == "h1"))
+        .count();
     let (title_text, author, date) = (
         joined_text(title),
         joined_text(author_el),
@@ -1332,7 +1334,8 @@ fn byline_edit(
     let plain =
         |el: scraper::ElementRef<'_>| !CONTENT.matches(&el) && el.select(&CONTENT).next().is_none();
     let line = format!("{author} · {date}");
-    let ok = first_heading.id() == title.id()
+    let ok = title.value().name() == "h1"
+        && h1_count == 1
         && !title_text.is_empty()
         && !author.is_empty()
         && !date.is_empty()
@@ -1346,29 +1349,52 @@ fn byline_edit(
     ok.then(|| (title.id(), [author_el.id(), date_el.id()], line))
 }
 
-/// The anchors left with nothing in them once `removed` is gone: every element
-/// child of the anchor is removed and it has no text of its own. One level.
+/// Whether `anchor` has nothing left once `removed` is gone: no text, and only
+/// plain `div` and `span` wrappers (no image, icon, heading or other content).
+fn is_left_empty(
+    anchor: ego_tree::NodeRef<'_, scraper::Node>,
+    removed: &std::collections::HashSet<ego_tree::NodeId>,
+) -> bool {
+    let mut stack: Vec<_> = anchor.children().collect();
+    while let Some(node) = stack.pop() {
+        if removed.contains(&node.id()) {
+            continue;
+        }
+        match node.value() {
+            scraper::Node::Text(t) if !t.trim().is_empty() => return false,
+            scraper::Node::Element(e) if matches!(e.name(), "div" | "span") => {
+                stack.extend(node.children());
+            }
+            scraper::Node::Element(_) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The anchors left empty by removing `removed`: the nearest enclosing anchor
+/// of each removed element, when [`is_left_empty`]. A link that still has text,
+/// an image or any other content stays.
 fn emptied_anchors(
     document: &scraper::Html,
     removed: &std::collections::HashSet<ego_tree::NodeId>,
 ) -> Vec<ego_tree::NodeId> {
-    let parents: std::collections::HashSet<_> = removed
+    let anchors: std::collections::HashSet<_> = removed
         .iter()
-        .filter_map(|id| document.tree.get(*id)?.parent())
-        .map(|p| p.id())
+        .filter_map(|id| {
+            document
+                .tree
+                .get(*id)?
+                .ancestors()
+                .find(|n| n.value().as_element().is_some_and(|e| e.name() == "a"))
+        })
+        .map(|a| a.id())
         .collect();
-    parents
+    anchors
         .into_iter()
         .filter_map(|id| document.tree.get(id))
-        .filter(|parent| {
-            parent.value().as_element().is_some_and(|e| e.name() == "a")
-                && parent.children().all(|c| match c.value() {
-                    scraper::Node::Element(_) => removed.contains(&c.id()),
-                    scraper::Node::Text(t) => t.trim().is_empty(),
-                    _ => true,
-                })
-        })
-        .map(|parent| parent.id())
+        .filter(|anchor| is_left_empty(*anchor, removed))
+        .map(|anchor| anchor.id())
         .collect()
 }
 
@@ -2133,11 +2159,12 @@ mod tests {
         format!(
             r#"<html><head><title>Software 2.0</title>
             <meta property="og:site_name" content="Medium"/>
-            <script type="application/ld+json">{ld}</script></head><body><article>
+            <script type="application/ld+json">{ld}</script></head><body>
+            <aside><h2>About the sidebar</h2></aside><article>
             <div><a href="{tag}">Machine Learning</a></div>
             <div><a href="{tag}">Programming</a></div>
             <div><h1 data-testid="storyTitle">Software 2.0</h1>
-            <div><a href="/@ann"><img data-testid="authorPhoto" alt="Ann" src="https://i.example/a.jpg"></a>
+            <div><a href="/@ann"><div><div><img data-testid="authorPhoto" alt="Ann" src="https://i.example/a.jpg"/><div></div></div></div></a>
             <a data-testid="authorName" href="/@ann">Ann</a>
             <span data-testid="storyReadTime">9 min read</span>
             <span data-testid="storyPublishDate">Nov 11, 2017</span></div>
@@ -2265,7 +2292,7 @@ mod tests {
     }
 
     #[test]
-    fn an_anchor_emptied_by_removing_a_marked_element_goes_one_level_only() {
+    fn an_anchor_left_empty_by_removing_a_marked_element_goes() {
         let gone = medium(r#"<a href="/@a"><img data-testid="authorPhoto" src="x"></a><p>b</p>"#);
         assert!(!strip_page_chrome(&gone).contains("href=\"/@a\""));
         let nested = medium(
@@ -2276,22 +2303,49 @@ mod tests {
             !out.contains("href=\"/@a\"") && out.contains("<div></div>"),
             "{out}"
         );
+        // Plain wrappers around the marked element do not keep the link alive,
+        // as on the real page (anchor, div, div, image, empty div).
+        let wrapped = medium(
+            r#"<a href="/@a"><div><div><img data-testid="authorPhoto" src="x"><div></div></div></div></a><p>b</p>"#,
+        );
+        assert!(!strip_page_chrome(&wrapped).contains("href=\"/@a\""));
         // An anchor whose every element child is removed is empty too.
         let two = medium(
             r#"<a href="/@a"><img data-testid="authorPhoto" src="x"><span data-testid="storyReadTime">1 min</span></a><p>b</p>"#,
         );
         assert!(!strip_page_chrome(&two).contains("href=\"/@a\""));
+        // Text, another image, or any other content keeps the link.
         for kept in [
             r#"<a href="/@a"><img data-testid="authorPhoto" src="x"> Ann</a>"#,
             r#"<a href="/@a"><img data-testid="authorPhoto" src="x"><span>x</span></a>"#,
+            r#"<a href="/@a"><div><img data-testid="authorPhoto" src="x"><img src="y"></div></a>"#,
+            r#"<a href="/@a"><div><img data-testid="authorPhoto" src="x"></div><svg></svg></a>"#,
+            r#"<a href="/@a"><div><img data-testid="authorPhoto" src="x"><h3>H</h3></div></a>"#,
         ] {
             let page = medium(&format!("{kept}<p>b</p>"));
             let out = strip_page_chrome(&page);
             assert!(
                 out.contains("href=\"/@a\"") && !out.contains("authorPhoto"),
-                "{out}"
+                "{kept}: {out}"
             );
         }
+    }
+
+    // A sidebar heading above the story title does not stop the byline; a
+    // second h1 does.
+    #[test]
+    fn the_byline_needs_the_title_to_be_the_only_h1() {
+        let page = medium_page();
+        assert!(page.contains("<h2>About the sidebar</h2>"));
+        assert!(strip_page_chrome(&page).contains("<p>Ann · Nov 11, 2017</p>"));
+        let second_h1 = page.replace("<h2>About the sidebar</h2>", "<h1>Another title</h1>");
+        let out = strip_page_chrome(&second_h1);
+        assert!(!out.contains("<p>Ann ·"), "{out}");
+        let title_is_h2 = page.replace(
+            "<h1 data-testid=\"storyTitle\">Software 2.0</h1>",
+            "<h2 data-testid=\"storyTitle\">Software 2.0</h2>",
+        );
+        assert!(!strip_page_chrome(&title_is_h2).contains("<p>Ann ·"));
     }
 
     #[test]
