@@ -21,7 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.9, which no longer pulls in the unmaintained `chrono` (RUSTSEC-2026-0543).
   With all of nab's own features on, nab's lock file has no `chrono`, and the
   dated advisory exception is gone from `.github/osv-scanner.toml`. The `pdf`
-  feature keeps its name.
+  feature keeps its name, and on three sample PDFs (a text-layer paper, a table,
+  a line of non-ASCII text) read with a real pdfium library its output is
+  byte-for-byte the same as before.
 - The fetch screen has six more rules for text that talks to an agent: wrapper
   and chat-template markers, instructions to hide an action from the user,
   instructions to read credentials or send contents out, instructions that
