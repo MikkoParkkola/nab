@@ -225,6 +225,32 @@ pub async fn request_impersonated(
     })
 }
 
+/// What the impersonation client does with one redirect hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HopAction {
+    /// Follow it on the impersonation client, with its cookies.
+    Follow,
+    /// Stop here; the hand-off fetches it with no credentials.
+    Stop,
+    /// Refuse the redirect.
+    Refuse,
+}
+
+/// The decision for one hop: `hops` already followed, the target's scheme
+/// and host. Pure, so the redirect rules are testable without a TLS server.
+fn hop_action(hops: usize, scheme: Option<&str>, host: Option<&str>) -> HopAction {
+    // Stub: refuse everything (MIK-9897 moves the policy's rules here).
+    let _ = (hops, scheme, host);
+    HopAction::Refuse
+}
+
+/// The headers of the hand-off request: only what a browser navigation sends
+/// for the page itself. Never a cookie nor any credential header.
+fn handoff_headers() -> reqwest::header::HeaderMap {
+    // Stub: no headers at all (MIK-9897 moves the Accept line here).
+    reqwest::header::HeaderMap::new()
+}
+
 /// An off-domain redirect the impersonation policy stopped at.
 #[derive(Debug)]
 struct StoppedHop {
@@ -437,6 +463,193 @@ mod tests {
     fn handoff_prefers_html_like_a_browser_navigation() {
         assert!(HANDOFF_ACCEPT.starts_with("text/html"));
         assert!(!HANDOFF_ACCEPT.contains("markdown"));
+    }
+
+    /// MIK-9897.AC1: the request that follows a redirect off the impersonation
+    /// domains carries no cookie and no credential header.
+    #[test]
+    fn the_handoff_request_carries_no_credentials() {
+        use reqwest::header::{ACCEPT, AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
+        let headers = handoff_headers();
+        assert_eq!(headers.get(ACCEPT).unwrap(), HANDOFF_ACCEPT);
+        for name in [COOKIE, AUTHORIZATION, PROXY_AUTHORIZATION] {
+            assert!(
+                !headers.contains_key(&name),
+                "{name} must not cross origins"
+            );
+        }
+        assert_eq!(headers.len(), 1, "only Accept: {headers:?}");
+    }
+
+    /// MIK-9897.AC2, a minimal slice of curl's redirect cases as data rows:
+    /// which hops are followed with credentials, which hand off without them,
+    /// which are refused, and what method each status leaves (301, 302 and
+    /// 303 turn a POST into a GET; 307 and 308 keep it; a plaintext hop is
+    /// refused, as curl's `--proto-redir` does for https to http).
+    #[test]
+    fn redirect_hops_follow_curls_rules() {
+        use HopAction::{Follow, Refuse, Stop};
+        use ImpersonatedMethod::{Get, Post};
+        // (case, hops used, scheme, host, status, method now, action, method after)
+        let rows = [
+            (
+                "in-domain 301 turns a POST into a GET",
+                0,
+                "https",
+                "www.linkedin.com",
+                301,
+                Post,
+                Follow,
+                Get,
+            ),
+            (
+                "in-domain 302 turns a POST into a GET",
+                0,
+                "https",
+                "www.linkedin.com",
+                302,
+                Post,
+                Follow,
+                Get,
+            ),
+            (
+                "in-domain 303 turns a POST into a GET",
+                0,
+                "https",
+                "de.linkedin.com",
+                303,
+                Post,
+                Follow,
+                Get,
+            ),
+            (
+                "in-domain 307 keeps the POST",
+                0,
+                "https",
+                "www.linkedin.com",
+                307,
+                Post,
+                Follow,
+                Post,
+            ),
+            (
+                "in-domain 308 keeps the POST",
+                0,
+                "https",
+                "www.linkedin.com",
+                308,
+                Post,
+                Follow,
+                Post,
+            ),
+            (
+                "in-domain 301 keeps a GET",
+                0,
+                "https",
+                "www.linkedin.com",
+                301,
+                Get,
+                Follow,
+                Get,
+            ),
+            (
+                "off-domain hop stops for the hand-off",
+                0,
+                "https",
+                "evil.example",
+                302,
+                Get,
+                Stop,
+                Get,
+            ),
+            (
+                "a lookalike host is off-domain",
+                0,
+                "https",
+                "linkedin.com.evil.example",
+                302,
+                Get,
+                Stop,
+                Get,
+            ),
+            (
+                "a suffix lookalike is off-domain",
+                0,
+                "https",
+                "notlinkedin.com",
+                301,
+                Get,
+                Stop,
+                Get,
+            ),
+            (
+                "https to http is refused",
+                0,
+                "http",
+                "www.linkedin.com",
+                302,
+                Get,
+                Refuse,
+                Get,
+            ),
+            (
+                "a plaintext off-domain hop is refused",
+                0,
+                "http",
+                "evil.example",
+                302,
+                Get,
+                Refuse,
+                Get,
+            ),
+            (
+                "a non-http scheme is refused",
+                0,
+                "ftp",
+                "www.linkedin.com",
+                302,
+                Get,
+                Refuse,
+                Get,
+            ),
+            (
+                "the eleventh hop is refused",
+                MAX_REDIRECTS,
+                "https",
+                "www.linkedin.com",
+                302,
+                Get,
+                Refuse,
+                Get,
+            ),
+            (
+                "the tenth hop is still allowed",
+                MAX_REDIRECTS - 1,
+                "https",
+                "www.linkedin.com",
+                302,
+                Get,
+                Follow,
+                Get,
+            ),
+        ];
+        for (case, hops, scheme, host, status, method, action, after) in rows {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert_eq!(hop_action(hops, Some(scheme), Some(host)), action, "{case}");
+            if action == Follow {
+                assert_eq!(method_after(method, status), after, "{case}");
+            }
+        }
+        assert_eq!(
+            hop_action(0, None, Some("www.linkedin.com")),
+            Refuse,
+            "no scheme"
+        );
+        assert_eq!(
+            hop_action(0, Some("https"), None),
+            Stop,
+            "no host is not in-domain"
+        );
     }
 
     #[tokio::test]
