@@ -20,6 +20,45 @@ const TRUSTED: &[(&str, &str)] = &[
     ),
 ];
 
+/// Production files that build a raw reqwest client (`reqwest_builder(`)
+/// without the SSRF guard, with the reason it only reaches hosts it names
+/// itself. A file that applies the guard (`SsrfGuard`) needs no entry.
+const RAW_BUILDERS: &[(&str, &str)] = &[
+    ("src/tls.rs", "defines reqwest_builder"),
+    (
+        "src/session.rs",
+        "session clients follow no redirects; a send goes through request_safe, which approves and pins every hop",
+    ),
+    (
+        "src/stream/providers/dr.rs",
+        "fixed broadcaster API hosts; a URL only supplies an ID",
+    ),
+    (
+        "src/stream/providers/svt.rs",
+        "fixed broadcaster API hosts; a URL only supplies an ID",
+    ),
+    (
+        "src/stream/providers/nrk.rs",
+        "fixed broadcaster API hosts; a URL only supplies an ID",
+    ),
+    (
+        "src/stream/providers/yle.rs",
+        "fixed broadcaster API hosts; a URL only supplies an ID",
+    ),
+    (
+        "src/analyze/vision.rs",
+        "posts to the model API host it names",
+    ),
+    (
+        "src/analyze/transcribe.rs",
+        "posts to the user's own configured transcription endpoint, often local by design",
+    ),
+    (
+        "src/cmd/models.rs",
+        "downloads from hard-coded huggingface.co model URLs",
+    ),
+];
+
 /// Constructors that build a client with no SSRF guard.
 const UNGUARDED: &[&str] = &[
     "AcceleratedClient::new(",
@@ -80,7 +119,20 @@ fn every_production_client_is_built_guarded() {
             continue;
         }
         let text = std::fs::read_to_string(&file).expect("read source file");
-        for (number, line) in production_lines(&text).into_iter().enumerate() {
+        let production = production_lines(&text);
+        let uses_raw_builder = production
+            .iter()
+            .any(|line| !line.trim_start().starts_with("//") && line.contains("reqwest_builder("));
+        let applies_guard = production.iter().any(|line| line.contains("SsrfGuard"));
+        if uses_raw_builder
+            && !applies_guard
+            && !RAW_BUILDERS.iter().any(|(path, _)| *path == relative)
+        {
+            offenders.push(format!(
+                "{relative}: builds a raw reqwest client; apply SsrfGuard or add it to RAW_BUILDERS with the reason"
+            ));
+        }
+        for (number, line) in production.into_iter().enumerate() {
             let code = line.trim_start();
             if code.starts_with("//") {
                 continue;
@@ -106,7 +158,7 @@ fn every_production_client_is_built_guarded() {
 #[test]
 fn the_allow_list_names_files_that_exist() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for (path, _) in TRUSTED {
+    for (path, _) in TRUSTED.iter().chain(RAW_BUILDERS) {
         assert!(
             root.join(path).is_file(),
             "{path} is on the allow-list but missing"
