@@ -74,12 +74,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The light PDF reader no longer reports a wrong page count for a PDF built to
-  mislead it (a comment between `/Type` and `/Page`, an `endstream` inside the
-  data, a `/Length` or `/Filter` hidden in a comment or a nested dictionary,
-  names written with `#` escapes). It gives the true count or none. A stream
-  whose length cannot be checked now gives no count, so a damaged or hand-made
-  PDF may show no page count where it showed one before.
+- The light PDF reader's page count is a heuristic: it now reads the page-tree
+  root's `/Count` in one pass over the file and gives no count when anything
+  looks off. Crafted files that no longer produce a wrong count: a comment
+  between `/Type` and `/Page`, an `endstream` inside the data, a `/Length` or
+  `/Filter` hidden in a comment or a nested dictionary, names written with `#`
+  escapes, and a fake page tree inside a string or after the last `%%EOF`. A
+  damaged or hand-made PDF may show no page count where it showed one before.
 - MCP `login` on an OAuth/SSO URL now returns a structured result like every
   other login, and its status is `"unverified"`, never `"success"`: nab only
   opens the browser and cannot see the sign-in finish, so `session_saved` is
