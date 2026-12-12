@@ -652,7 +652,8 @@ mod tests {
             })
             .1,
         );
-        assert!(!events.is_empty());
+        // Two no-key warnings and two failure warnings at the least.
+        assert!(events.len() >= 4, "{events:?}");
         for (level, line) in &events {
             assert!(!line.contains("tok"), "{level}: {line}");
         }

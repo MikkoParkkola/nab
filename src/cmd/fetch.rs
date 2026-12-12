@@ -289,7 +289,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     let domain = super::extract_domain(&cfg.url);
 
     let cookie_header = super::resolve_cookie_header(&cfg.cookies, &domain);
-    let report = cookie_report(&cfg.cookies, &domain, &cookie_header, &cfg.format);
+    let report = cookie_report(&cfg.cookies, &domain, &cookie_header, cfg.format);
     if let Some(line) = &report.loading {
         write_stdout_line(line)?;
     }
@@ -1497,7 +1497,7 @@ struct CookieReport {
     notice: Option<String>,
 }
 
-fn cookie_report(cookies: &str, domain: &str, header: &str, format: &OutputFormat) -> CookieReport {
+fn cookie_report(cookies: &str, domain: &str, header: &str, format: OutputFormat) -> CookieReport {
     let loading = (matches!(format, OutputFormat::Full) && !header.is_empty())
         .then(|| format!("🍪 Loading cookies for {domain}"));
     let notice = cookie_load_notice(
@@ -1911,7 +1911,7 @@ mod tests {
             OutputFormat::Compact,
             OutputFormat::Json,
         ] {
-            let report = cookie_report("brave", "reddit.com", "", &format);
+            let report = cookie_report("brave", "reddit.com", "", format);
             let notice = report
                 .notice
                 .expect("a selected browser that loaded nothing");
@@ -1925,14 +1925,14 @@ mod tests {
 
     #[test]
     fn the_loading_line_is_full_output_only() {
-        let full = cookie_report("brave", "reddit.com", "a=1", &OutputFormat::Full);
+        let full = cookie_report("brave", "reddit.com", "a=1", OutputFormat::Full);
         assert_eq!(
             full.loading.as_deref(),
             Some("🍪 Loading cookies for reddit.com")
         );
         assert_eq!(full.notice, None);
         for format in [OutputFormat::Compact, OutputFormat::Json] {
-            let report = cookie_report("brave", "reddit.com", "a=1", &format);
+            let report = cookie_report("brave", "reddit.com", "a=1", format);
             assert_eq!((report.loading, report.notice), (None, None));
         }
     }
@@ -1944,7 +1944,7 @@ mod tests {
             OutputFormat::Compact,
             OutputFormat::Json,
         ] {
-            let report = cookie_report("none", "reddit.com", "", &format);
+            let report = cookie_report("none", "reddit.com", "", format);
             assert_eq!((report.loading, report.notice), (None, None));
         }
     }
