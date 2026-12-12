@@ -954,8 +954,11 @@ mod tests {
         // Parent-only: nothing is used.
         assert!(pick_login(vec![login("parent", parent())]).is_none());
         // An exact row is used even when a parent row ranks ahead of it.
-        let chosen = pick_login(vec![login("parent", parent()), login("exact", HostCheck::Exact)])
-            .expect("exact login");
+        let chosen = pick_login(vec![
+            login("parent", parent()),
+            login("exact", HostCheck::Exact),
+        ])
+        .expect("exact login");
         assert_eq!(chosen.credential().title, "exact");
     }
 
