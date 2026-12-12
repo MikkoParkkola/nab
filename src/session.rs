@@ -26,11 +26,17 @@
 //!
 //! ```rust,no_run
 //! use nab::session::SessionStore;
+//! use nab::{AcceleratedClient, SafeRequestOptions};
 //!
 //! # async fn example() -> anyhow::Result<()> {
 //! let store = SessionStore::new();
 //! let entry = store.get_or_create("github", None, None).await?;
-//! // Use entry.client() for requests — cookies persist automatically.
+//! // Every hop is SSRF-checked and pinned; cookies persist automatically.
+//! let client = AcceleratedClient::from_session(&entry)?;
+//! let page = client
+//!     .request_safe("https://github.com/", SafeRequestOptions::default())
+//!     .await?;
+//! # let _ = page;
 //! # Ok(())
 //! # }
 //! ```
@@ -57,7 +63,6 @@ use tempfile::NamedTempFile;
 use tokio::sync::RwLock;
 
 use crate::fingerprint::{BrowserProfile, random_profile};
-use crate::ssrf::{DEFAULT_MAX_REDIRECTS, validate_redirect_target_with_policy};
 
 #[cfg(not(test))]
 const NAB_STATE_DIR: &str = ".nab";
@@ -98,7 +103,11 @@ pub struct SessionEntry {
 }
 
 impl SessionEntry {
-    /// The HTTP client built against this session's cookie store.
+    /// The HTTP client built against this session's cookie store. It does not
+    /// follow redirects: send through `AcceleratedClient::request_safe` (via
+    /// `AcceleratedClient::from_session`), which approves each hop and pins it
+    /// to the approved address on a direct connection (a request an environment
+    /// proxy carries is approved but not pinned: the proxy resolves the host).
     #[must_use]
     pub fn client(&self) -> &Client {
         &self.client
@@ -547,33 +556,15 @@ fn decrypt_session_payload(
     serde_json::from_slice(&plaintext).context("Failed to deserialize decrypted session payload")
 }
 
-/// How a session's own client follows redirects: a bounded chain, each hop
-/// checked against the SSRF policy.
-fn session_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= DEFAULT_MAX_REDIRECTS as usize {
-            return attempt.error(format!(
-                "too many redirects (>{DEFAULT_MAX_REDIRECTS}) in session request"
-            ));
-        }
-        // Session redirects honour the env-level SSRF opt-out
-        // (NAB_SSRF_ALLOW_PRIVATE / NAB_SSRF_ALLOWLIST). Per-call MCP/CLI
-        // overrides do not flow through this reqwest redirect closure.
-        let ssrf_policy = crate::ssrf::SsrfPolicy::from_env();
-        if let Err(error) = validate_redirect_target_with_policy(attempt.url(), &ssrf_policy) {
-            return attempt.error(error.to_string());
-        }
-        attempt.follow()
-    })
-}
-
-/// The one place a session's reqwest client is built; `redirect` and the
-/// optional `pinned` host address are the only things that vary between the
-/// session's own client and any twin.
+/// The one place a session's reqwest client is built; the optional `pinned`
+/// host address is the only thing that varies between the session's own
+/// client and any twin. No session client follows redirects: a request on a
+/// session goes through `AcceleratedClient::request_safe`, which approves
+/// and pins every hop (MIK-11286), so a caller that skips it gets the 3xx,
+/// never an unchecked hop.
 fn build_reqwest_client(
     profile: &BrowserProfile,
     jar: Arc<SessionJar>,
-    redirect: reqwest::redirect::Policy,
     pinned: Option<(&str, std::net::SocketAddr)>,
 ) -> Result<Client> {
     let mut builder = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
@@ -588,7 +579,7 @@ fn build_reqwest_client(
         .default_headers(profile.to_headers())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .redirect(redirect)
+        .redirect(reqwest::redirect::Policy::none())
         .http2_adaptive_window(true)
         .cookie_provider(jar);
     if let Some((host, addr)) = pinned {
@@ -606,7 +597,7 @@ pub(crate) fn build_secret_twin(
     jar: Arc<SessionJar>,
     pinned: Option<(&str, std::net::SocketAddr)>,
 ) -> Result<Client> {
-    build_reqwest_client(profile, jar, reqwest::redirect::Policy::none(), pinned)
+    build_reqwest_client(profile, jar, pinned)
 }
 
 /// Build a new [`SessionEntry`] with an optional seed cookie string.
@@ -618,7 +609,7 @@ fn build_session_entry(seed_cookies: Option<&str>, seed_url: Option<&str>) -> Re
         seed_jar(&jar, cookie_str, seed_url)?;
     }
 
-    let client = build_reqwest_client(&profile, Arc::clone(&jar), session_redirect_policy(), None)?;
+    let client = build_reqwest_client(&profile, Arc::clone(&jar), None)?;
     Ok(SessionEntry {
         client,
         profile,
@@ -756,12 +747,7 @@ fn read_session_in(name: &str, state_dir: &Path) -> Result<StoredSession> {
     .context("Failed to rebuild session cookie store from persisted payload")?;
 
     let jar = Arc::new(SessionJar::new(cookie_store));
-    let client = build_reqwest_client(
-        &payload.profile,
-        Arc::clone(&jar),
-        session_redirect_policy(),
-        None,
-    )?;
+    let client = build_reqwest_client(&payload.profile, Arc::clone(&jar), None)?;
     Ok(StoredSession::Loaded(Box::new(SessionEntry {
         client,
         profile: payload.profile,

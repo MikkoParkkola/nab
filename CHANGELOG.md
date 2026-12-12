@@ -49,6 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   approved under the SSRF policy and pinned), the login form chosen and its
   own fields filled, the supplied cookies sent, the reply checked, and an
   MFA step with an OTP from SMS or email.
+- **Breaking (library):** `SessionEntry::client()` no longer follows
+  redirects; use `AcceleratedClient::from_session(&entry)` and
+  `request_safe`, which approves every hop under the SSRF policy and
+  connects it to the approved address.
 - The MCP `login` tool runs a login with a username and password the user
   enters through that same flow: it uses the named `session`, offers the
   browser cookie stores, picks the login form instead of the first form on
