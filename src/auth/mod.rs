@@ -31,6 +31,87 @@ fn mcp_cli_command() -> OsString {
     std::env::var_os(MCP_CLI_BIN_ENV).unwrap_or_else(|| OsString::from("mcp-cli"))
 }
 
+thread_local! {
+    /// The time by which every `op` call on this thread must be done, when
+    /// the caller set one with [`with_op_deadline`].
+    static OP_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Puts the previous bound back, also when the guarded work panics (the
+/// thread may be a pooled one that runs other work next).
+struct RestoreOpDeadline(Option<std::time::Instant>);
+
+impl Drop for RestoreOpDeadline {
+    fn drop(&mut self) {
+        OP_DEADLINE.with(|bound| bound.set(self.0));
+    }
+}
+
+/// Runs `f` with every `op` call made through [`op_output`] on this thread
+/// bound by `deadline`: a call still running then is killed and reaped, so no
+/// `op` process, and no thread waiting on one, outlives the caller's patience.
+pub(crate) fn with_op_deadline<T>(deadline: std::time::Instant, f: impl FnOnce() -> T) -> T {
+    let _restore = RestoreOpDeadline(OP_DEADLINE.with(|bound| bound.replace(Some(deadline))));
+    f()
+}
+
+/// Runs an `op` command to completion and captures its output. Without a
+/// bound from [`with_op_deadline`] this is `Command::output`; with one, the
+/// command is killed when the bound passes and the call fails with `TimedOut`.
+pub(crate) fn op_output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    }
+
+    let Some(deadline) = OP_DEADLINE.with(std::cell::Cell::get) else {
+        return cmd.output();
+    };
+    let late = || {
+        Error::new(
+            ErrorKind::TimedOut,
+            "`op` did not finish before its deadline",
+        )
+    };
+    // Already out of time: do not start another process.
+    if Instant::now() >= deadline {
+        return Err(late());
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(std::process::Output {
+                status,
+                stdout: stdout.join().unwrap_or_default(),
+                stderr: stderr.join().unwrap_or_default(),
+            });
+        }
+        if Instant::now() >= deadline {
+            // Kill, then reap: the process is gone when this returns.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(late());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// OTP (One-Time Password) with source information.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OtpCode {
@@ -226,9 +307,7 @@ impl OnePasswordAuth {
     /// Check if 1Password CLI is available and authenticated.
     #[must_use]
     pub fn is_available() -> bool {
-        Command::new(op_command())
-            .args(["account", "list"])
-            .output()
+        op_output(Command::new(op_command()).args(["account", "list"]))
             .is_ok_and(|o| o.status.success())
     }
 
@@ -269,7 +348,7 @@ impl OnePasswordAuth {
             cmd.args(["--vault", vault]);
         }
 
-        let output = cmd.output().context("Failed to run 'op item list'")?;
+        let output = op_output(&mut cmd).context("Failed to run 'op item list'")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             warn!("1Password search failed: {}", stderr);
@@ -314,10 +393,9 @@ impl OnePasswordAuth {
     fn fetch_item(item_id: &str) -> Result<Option<OpItem>> {
         debug!("Getting 1Password item details: {}", item_id);
 
-        let output = Command::new(op_command())
-            .args(["item", "get", item_id, "--format=json"])
-            .output()
-            .context("Failed to run 'op item get'")?;
+        let output =
+            op_output(Command::new(op_command()).args(["item", "get", item_id, "--format=json"]))
+                .context("Failed to run 'op item get'")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -562,7 +640,27 @@ fn rank_logins(logins: &mut [SavedLogin]) {
     logins.sort_by_key(|l| l.host_check != HostCheck::Exact);
 }
 
-/// First saved browser login whose origin may be used on `host`, read from
+/// The login a lookup with no confirmation step may use: the first one saved
+/// for exactly the visited host.
+pub(crate) fn first_exact_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
+    logins
+        .into_iter()
+        .find(|l| l.host_check == HostCheck::Exact)
+}
+
+/// Whether a `security find-internet-password -g` result is saved for `host`.
+/// The server the returned item names is trusted, not the query, which the
+/// Keychain may have answered with a broader record.
+pub(crate) fn keychain_item_is_exact(stdout: &str, host: &url::Host<String>) -> bool {
+    let server = stdout
+        .lines()
+        .find(|l| l.contains("\"srvr\""))
+        .and_then(|l| l.split('"').nth(3));
+    server.is_some_and(|s| host_of(s).as_ref() == Some(host))
+}
+
+/// First saved browser login whose origin is exactly `host` (a parent-domain
+/// origin needs a confirmation the browser source cannot ask), read from
 /// `sqlite3 -json` output, which keeps tabs and newlines inside values intact.
 /// Unparsable output yields no login.
 pub(crate) fn first_matching_login(
@@ -577,15 +675,10 @@ pub(crate) fn first_matching_login(
         username_value: Option<String>,
     }
     let rows: Vec<Row> = serde_json::from_slice(json).ok()?;
-    // First exact-host row, else the first parent-domain row.
-    let (_, origin, username) = rows
-        .into_iter()
-        .filter_map(|r| {
-            let origin = r.origin_url?;
-            Some((saved_url_match(&origin, host)?, origin, r.username_value))
-        })
-        .min_by_key(|(m, _, _)| *m)?;
-    Some((origin, username))
+    rows.into_iter().find_map(|r| {
+        let origin = r.origin_url?;
+        (saved_url_match(&origin, host)? == HostMatch::Exact).then_some((origin, r.username_value))
+    })
 }
 
 /// Multi-source OTP retrieval.
@@ -903,6 +996,62 @@ mod tests {
             ("parent2".to_owned(), parent),
         ];
         assert_eq!(ranked(items, "https://gist.github.com"), expected);
+    }
+
+    fn logins(items: Vec<OpItem>, visited: &str) -> Vec<SavedLogin> {
+        let host = host_of(visited).expect("host");
+        let mut logins: Vec<_> = items
+            .into_iter()
+            .filter_map(|item| login_from_details(item, &host))
+            .collect();
+        rank_logins(&mut logins);
+        logins
+    }
+
+    #[test]
+    fn a_lookup_without_confirmation_never_uses_a_parent_domain_login() {
+        // MIK-11340.AUTH.1 / AUTH.2: a parent-domain login alone, and beside an
+        // exact one.
+        let parent_only = vec![details("parent", &["https://github.com"])];
+        assert!(first_exact_login(logins(parent_only, "https://gist.github.com")).is_none());
+
+        let both = vec![
+            details("parent", &["https://github.com"]),
+            details("exact", &["https://gist.github.com"]),
+        ];
+        let chosen = first_exact_login(logins(both, "https://gist.github.com")).expect("login");
+        assert_eq!(chosen.credential().title, "exact");
+        assert_eq!(chosen.host_check(), &HostCheck::Exact);
+    }
+
+    #[test]
+    fn a_lookup_without_confirmation_keeps_an_exact_login() {
+        // MIK-11340.AUTH.3
+        let exact = vec![details("hub", &["https://github.com/login"])];
+        let chosen = first_exact_login(logins(exact, "https://github.com")).expect("login");
+        assert_eq!(chosen.credential().title, "hub");
+    }
+
+    #[test]
+    fn keychain_item_for_a_parent_domain_is_not_offered() {
+        // MIK-11340.AUTH.1: the Keychain source has no confirmation step either.
+        let host = host_of("https://gist.github.com").expect("host");
+        let item = |server: &str| {
+            format!(
+                "keychain: \"login.keychain-db\"\n    \"srvr\"<blob>=\"{server}\"\n    \"acct\"<blob>=\"user\"\n"
+            )
+        };
+        assert!(!keychain_item_is_exact(&item("github.com"), &host));
+        assert!(keychain_item_is_exact(&item("gist.github.com"), &host));
+        assert!(!keychain_item_is_exact("no server line", &host));
+    }
+
+    #[test]
+    fn browser_login_rows_never_offer_a_parent_domain_origin() {
+        // MIK-11340.AUTH.1: the browser source has no confirmation step either.
+        let host = host_of("https://gist.github.com").expect("host");
+        let parent_only = br#"[{"origin_url": "https://github.com/", "username_value": "parent"}]"#;
+        assert_eq!(first_matching_login(parent_only, &host), None);
     }
 
     #[test]

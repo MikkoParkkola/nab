@@ -14,9 +14,12 @@ use crate::structured::build_structured;
 
 #[mcp_tool(
     name = "auth_lookup",
-    description = "Look up credentials in 1Password for a URL.
+    description = "Look up credentials for a URL: 1Password first, then the macOS Keychain, then browser passwords.
 
-Searches 1Password for credentials matching the URL/domain.
+Searches for credentials matching the URL/domain.
+Only a login saved for exactly the host of the URL is returned, from any source. A login
+saved for a parent domain is skipped here; use the login tool, which asks for confirmation.
+Requires the 1Password CLI to be signed in, even for the other sources.
 Returns credential info (username, TOTP availability) without exposing password.
 
 Returns: Credential info if found.",
