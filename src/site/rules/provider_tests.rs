@@ -2263,3 +2263,125 @@ async fn hackernews_item_decodes_entities_and_leaves_no_blank_slots() {
     // HNTXT.2: the two missing comment slots leave no run of blank lines.
     assert!(!out.contains("\n\n\n"), "{out:?}");
 }
+
+// ── Bluesky profile and post rules (MIK-11316) ────────────────────────────
+
+/// The embedded rule `name`; fails on an assertion when it is not registered.
+fn embedded_provider(name: &str) -> ApiRuleProvider {
+    let (_, toml) = crate::site::rules::embedded_rules()
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .unwrap_or_else(|| panic!("no embedded rule named {name}"));
+    make_provider(toml)
+}
+
+/// Fields from the primary response plus every `[[fetch_concurrent]]` list,
+/// rendered through the rule's template; each response is recorded JSON.
+fn render_rule(
+    p: &ApiRuleProvider,
+    original_url: &str,
+    primary: &serde_json::Value,
+    lists: &[serde_json::Value],
+) -> String {
+    let mut fields = p.extract_fields(primary);
+    for (cf, list) in p.config.concurrent_fetches.iter().zip(lists) {
+        fields.extend(expand_items(list, cf).expect("list resolves"));
+    }
+    crate::site::rules::template::render(&p.config.template.format, &fields, original_url)
+}
+
+const BSKY_PROFILE: &str = "https://bsky.app/profile/bsky.app";
+const BSKY_POST: &str = "https://bsky.app/profile/bsky.app/post/3l6oveex3ii2l";
+
+#[test]
+fn bluesky_rules_are_embedded_and_match_their_own_urls() {
+    let profile = embedded_provider("bluesky");
+    let post = embedded_provider("bluesky-post");
+    for url in [
+        BSKY_PROFILE,
+        "https://bsky.app/profile/bsky.app/",
+        "https://bsky.app/profile/alice.bsky.social?ref=x",
+        "https://bsky.app/profile/did:plc:z72i7hdynmk6r22z27h6tvur",
+    ] {
+        assert!(profile.matches(url), "profile rule should match {url}");
+        assert!(!post.matches(url), "post rule must not match {url}");
+    }
+    for url in [BSKY_POST, "https://bsky.app/profile/bsky.app/post/3l6oveex3ii2l?x=1"] {
+        assert!(post.matches(url), "post rule should match {url}");
+        assert!(!profile.matches(url), "profile rule must not match {url}");
+    }
+    for url in [
+        "https://bsky.app/hashtag/rust",
+        "https://bsky.app/profile/bsky.app/follows",
+        "https://example.com/profile/bsky.app",
+    ] {
+        assert!(!profile.matches(url) && !post.matches(url), "{url}");
+    }
+}
+
+#[test]
+fn bluesky_rules_call_the_keyless_appview_with_the_handle() {
+    let profile = embedded_provider("bluesky");
+    assert_eq!(
+        profile.rewrite_url(BSKY_PROFILE),
+        "https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor=bsky.app"
+    );
+    let feed = &profile.config.concurrent_fetches[0];
+    assert_eq!(
+        rewrite_url_with(&profile.concurrent_rewrite_froms[0], &feed.rewrite_to, BSKY_PROFILE),
+        "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=bsky.app&filter=posts_no_replies&limit=10"
+    );
+    let post = embedded_provider("bluesky-post");
+    let thread = "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=at://bsky.app/app.bsky.feed.post/3l6oveex3ii2l&depth=1&parentHeight=0";
+    assert_eq!(post.rewrite_url(BSKY_POST), thread);
+    let replies = &post.config.concurrent_fetches[0];
+    assert_eq!(
+        rewrite_url_with(&post.concurrent_rewrite_froms[0], &replies.rewrite_to, BSKY_POST),
+        thread
+    );
+}
+
+#[test]
+fn bluesky_profile_renders_name_bio_counts_and_five_or_more_posts() {
+    let p = embedded_provider("bluesky");
+    let profile = json!({
+        "handle": "bsky.app", "displayName": "Bluesky",
+        "description": "official Bluesky account (check username)\n\nBugs: support@bsky.app",
+        "followersCount": 36130450, "followsCount": 61, "postsCount": 936
+    });
+    let feed = json!({"feed": (0..6).map(|i| json!({"post": {
+        "author": {"handle": "bsky.app", "displayName": "Bluesky"},
+        "record": {"text": format!("post number {i}"), "createdAt": "2026-12-11T16:38:45.225Z"},
+        "likeCount": 1200 + i, "repostCount": 7, "replyCount": 3
+    }})).collect::<Vec<_>>()});
+    let out = render_rule(&p, BSKY_PROFILE, &profile, &[feed]);
+    assert!(out.contains("Bluesky"), "{out}");
+    assert!(out.contains("official Bluesky account"), "{out}");
+    assert!(out.contains("36.1M"), "{out}");
+    for i in 0..6 {
+        assert!(out.contains(&format!("post number {i}")), "post {i}: {out}");
+    }
+    assert!(!out.contains('{'), "unresolved placeholder: {out}");
+}
+
+#[test]
+fn bluesky_post_renders_text_author_counts_and_top_replies() {
+    let p = embedded_provider("bluesky-post");
+    let thread = json!({"thread": {"post": {
+        "author": {"handle": "bsky.app", "displayName": "Bluesky"},
+        "record": {"text": "Bluesky is an open social network.", "createdAt": "2024-10-17T07:06:51.491Z"},
+        "likeCount": 63886, "repostCount": 9586, "replyCount": 8793
+    }, "replies": [
+        {"post": {"author": {"handle": "alice.test", "displayName": "Alice"},
+                  "record": {"text": "first reply text"}, "likeCount": 12}},
+        {"post": {"author": {"handle": "bob.test", "displayName": "Bob"},
+                  "record": {"text": "second reply text"}, "likeCount": 3}}
+    ]}});
+    let out = render_rule(&p, BSKY_POST, &thread, &[thread.clone()]);
+    assert!(out.contains("Bluesky is an open social network."), "{out}");
+    assert!(out.contains("Bluesky"), "{out}");
+    assert!(out.contains("63.9K"), "{out}");
+    assert!(out.contains("first reply text") && out.contains("alice.test"), "{out}");
+    assert!(out.contains("second reply text"), "{out}");
+    assert!(!out.contains('{'), "unresolved placeholder: {out}");
+}
