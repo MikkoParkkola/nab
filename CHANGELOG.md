@@ -69,6 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty when hiding the password would change it, the hint to `fetch` with the
   session appears only after a successful login, and a typed password can no
   longer win over a cancel or the deadline when they arrive together.
+- Two saves of one named MCP session at the same time can no longer leave the
+  older cookie snapshot on disk: saves of one session name now run one after
+  the other, and saves of different names still run side by side.
 - Media fetch (`nab fetch` of YouTube, podcasts and other audio/video) no
   longer sends your browser's cookies by default. They are added only after
   yt-dlp reports a login, age or bot check. nab ignores your yt-dlp config
