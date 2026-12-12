@@ -449,7 +449,7 @@ enum Commands {
 
     /// Stream media from various providers
     Stream {
-        /// Provider or URL (yle, youtube, or direct URL)
+        /// Provider or URL: yle, svt, nrk, dr (experimental), generic, or a direct stream URL
         source: String,
 
         /// Program/video ID or URL

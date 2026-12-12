@@ -62,9 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failing with "Unknown source", and an svtplay.se, tv.nrk.no or dr.dk URL
   picks its service. The Yle-only request headers (Areena Referer/Origin,
   Finnish address, yle.fi cookies) are no longer sent to other services.
-  DR playback is not supported: DR's old stream API is gone and nab cannot
-  get a stream from the current one, so `nab stream dr` says so; `nab fetch`
-  of a DR page works again (DR moved its page API). `nab fetch` of an NRK
+  DR's old stream API is gone, so `nab stream dr` now uses the call DR's web
+  player makes; this is experimental and unverified outside Denmark (from
+  Finland DR answered 404 "Cannot find the free offer", which nab reports as
+  a likely geo restriction). Please report if it works or fails for you.
+  `nab fetch` of a DR page works again (DR moved its page API). `nab fetch` of an NRK
   `/serie/<series>/sesong/<n>/episode/<id>` URL now shows the availability
   line, and `nab stream nrk` plays that URL form (MIK-11331).
 - Media fetch (`nab fetch` of YouTube, podcasts and other audio/video) no

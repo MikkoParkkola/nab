@@ -89,8 +89,11 @@ impl DrProvider {
     pub(crate) fn page_from_json(json: &str) -> Result<DrPage> {
         let value: serde_json::Value =
             serde_json::from_str(json).context("Failed to parse DR page API response")?;
+        // The page API puts the item at the top level (current host) or under
+        // the first entry (the older host's shape).
         let item = value
-            .pointer("/entries/0/item")
+            .pointer("/item")
+            .or_else(|| value.pointer("/entries/0/item"))
             .ok_or_else(|| anyhow!("DR page API response has no item"))?;
         let flag = item.pointer("/customFields/IsGeoRestricted");
         let restricted = flag.and_then(|f| {
@@ -148,25 +151,62 @@ impl DrProvider {
             title: text(item, "title").map(str::to_string),
             series,
             access,
-            item_id: None,
-            description: None,
-            duration_seconds: None,
+            item_id: text(item, "id").map(str::to_string),
+            description: text(item, "description").map(str::to_string),
+            duration_seconds: number(item, "duration"),
         })
     }
 
-    /// The anonymous stream request for item `item_id`.
-    fn videos_url(_item_id: &str) -> Result<url::Url> {
-        todo!("RED stub")
+    /// The anonymous stream request for item `item_id`, shaped like the DRTV
+    /// web player's own call. `geoLocation` is `dk`: the API takes only
+    /// dk, eu or abroad, and DR serves most programmes in Denmark only.
+    fn videos_url(item_id: &str) -> Result<url::Url> {
+        let mut url = url::Url::parse(DR_PAGE_API)?;
+        url.path_segments_mut()
+            .map_err(|()| anyhow!("DR API URL cannot take a path"))?
+            .pop()
+            .extend(["items", item_id, "videos"]);
+        url.query_pairs_mut()
+            .append_pair("delivery", "stream")
+            .append_pair("device", "web_browser")
+            .append_pair("resolution", "HD-1080")
+            .append_pair("sub", "Anonymous2")
+            .append_pair("geoLocation", "dk")
+            .append_pair("lang", "da");
+        Ok(url)
     }
 
-    /// The HLS stream URL to play from the `/items/<id>/videos` answer.
-    fn stream_url_from_json(_json: &str) -> Result<String> {
-        todo!("RED stub")
+    /// The HLS stream URL to play from the `/items/<id>/videos` answer: the
+    /// first clear (no DRM) standard-video HLS stream.
+    fn stream_url_from_json(json: &str) -> Result<String> {
+        let entries: serde_json::Value =
+            serde_json::from_str(json).context("Failed to parse DR stream answer")?;
+        entries
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| {
+                text(e, "accessService") == Some("StandardVideo")
+                    && text(e, "deliveryType") == Some("Stream")
+                    && text(e, "format") == Some("HLS")
+                    && text(e, "drm").is_none_or(|d| d.eq_ignore_ascii_case("none"))
+            })
+            .and_then(|e| text(e, "url"))
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("DR listed no clear HLS stream for this programme"))
     }
 
-    /// The named error for a refused stream request.
-    fn videos_error(_status: u16, _body: &str) -> anyhow::Error {
-        todo!("RED stub")
+    /// The named error for a refused stream request. DR answers 404 "Cannot
+    /// find the free offer" when the programme is not offered to this network.
+    fn videos_error(status: u16, body: &str) -> anyhow::Error {
+        if status == 404 {
+            anyhow!(
+                "DR has no stream for this programme here (DR answered 404: {}). This is likely a geo restriction: DR serves most programmes in Denmark only.",
+                body.trim().trim_matches('"')
+            )
+        } else {
+            anyhow!("DR stream request failed: HTTP {status}")
+        }
     }
 }
 
@@ -189,17 +229,40 @@ impl StreamProvider for DrProvider {
         })
     }
 
-    /// DR playback is not supported: nothing verified returns a stream. The old
-    /// mu-online API is gone (404), and DR's current stream call
-    /// (`/items/<id>/videos`) answered 404 "Cannot find the free offer" to a
-    /// plain client without a DRTV player session. `nab fetch` still gives
-    /// title, episodes and availability from the page API.
+    /// Experimental (owner decision 2026-12-12): the stream call is the DRTV
+    /// web player's anonymous one, built from its bundle; it is untested by
+    /// the maintainers outside Denmark, where it answered 404 "Cannot find the
+    /// free offer". The title and length come from the page API.
     async fn get_stream_info(&self, id: &str) -> Result<StreamInfo> {
-        Self::page_path(id)?;
-        Err(anyhow!(
-            "DR playback is not supported: nab cannot get a stream from DR (its stream call needs a DRTV player session). \
-             `nab fetch <url>` shows the title, episodes and availability."
-        ))
+        let page = self.page(id).await?;
+        let item_id = page
+            .item_id
+            .ok_or_else(|| anyhow!("DR page {id} has no programme id"))?;
+        let resp = self
+            .client
+            .get(Self::videos_url(&item_id)?)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .context("DR stream request failed")?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .context("Failed to read DR stream answer")?;
+        if !status.is_success() {
+            return Err(Self::videos_error(status.as_u16(), &body));
+        }
+        Ok(StreamInfo {
+            id: item_id,
+            title: page.title.unwrap_or_default(),
+            description: page.description,
+            duration_seconds: page.duration_seconds,
+            manifest_url: Self::stream_url_from_json(&body)?,
+            is_live: false,
+            qualities: vec![],
+            thumbnail_url: None,
+        })
     }
 
     async fn list_series(&self, series_id: &str) -> Result<SeriesInfo> {

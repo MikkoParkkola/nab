@@ -464,8 +464,10 @@ fn provider_headers(source: Source) -> std::collections::HashMap<String, String>
 }
 
 /// Note shown before a run on a source whose playback is not verified.
-fn experimental_notice(_source: Source) -> Option<&'static str> {
-    None
+fn experimental_notice(source: Source) -> Option<&'static str> {
+    (source == Source::Dr).then_some(
+        "DR playback is experimental and untested by the maintainers; if it works or fails for you, please report it at https://github.com/MikkoParkkola/nab/issues",
+    )
 }
 
 /// Get arguments for media players to read from stdin
