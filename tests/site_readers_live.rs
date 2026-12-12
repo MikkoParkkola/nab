@@ -413,26 +413,35 @@ fn only_a_named_challenge_on_a_runner_limited_reader_is_expected() {
 }
 
 /// The probe's expected-state wording is the production error, not a copy: an
-/// interstitial through the real reader, logged the way the router logs it.
+/// interstitial goes through the real router (offline, as prefetched html) and
+/// the probe judges what the router actually returned and logged.
 #[tokio::test]
-async fn the_probe_recognises_the_substack_readers_own_challenge_error() {
-    use nab::site::SiteProvider as _;
+async fn the_probe_recognises_the_routers_own_substack_challenge_outcome() {
     let url = "https://astralcodexten.substack.com/p/still-alive";
     let interstitial = r#"<html><head><title>Just a moment...</title></head><body><noscript><div class="h2"><span id="challenge-error-text">Enable JavaScript and cookies to continue</span></div></noscript><script>window._cf_chl_opt={cvId:'3'};</script></body></html>"#;
     let client = AcceleratedClient::new().expect("client");
-    let err = nab::site::substack::SubstackProvider
-        .extract(url, &client, None, Some(interstitial.as_bytes()))
-        .await
-        .expect_err("an interstitial is not a post");
-    let logged = format!("Site provider substack failed for {url}: {err:#}");
+
+    // A scoped subscriber, so this does not depend on (or disturb) a global one.
+    let log = Captured::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_ansi(false)
+        .finish();
+    let _scoped = tracing::subscriber::set_default(subscriber);
+    let outcome = SiteRouter::new()
+        .try_extract_with_html(url, &client, None, Some(interstitial.as_bytes()))
+        .await;
+    let logged = log.take();
+
     let substack = CHECKS.iter().find(|c| c.reader == "substack").unwrap();
-    assert!(is_runner_challenge(
-        substack,
-        &(Ok(None), logged.clone()),
-        true
-    ));
     assert!(
-        logged.contains("--render https://astralcodexten.substack.com/p/still-alive"),
+        is_runner_challenge(substack, &(outcome, logged.clone()), true),
+        "the router's logged warning must be the reader's own error: {logged}"
+    );
+    assert!(
+        logged.contains("--render 'https://astralcodexten.substack.com/p/still-alive'"),
         "{logged}"
     );
 }

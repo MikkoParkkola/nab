@@ -100,16 +100,32 @@ async fn fetch_html(
 /// active challenge marker is the challenge, not the post.
 const INTERSTITIAL_MAX_CHARS: usize = 500;
 
-/// Whether `html` carries a marker only an ACTIVE Cloudflare interstitial has:
-/// the `_cf_chl_opt` settings object, the `/orchestrate/chl_page/` script path
-/// or a `cf-chl-` element. The passive `cdn-cgi/challenge-platform/scripts/jsd`
-/// script is not one: Substack sits behind Cloudflare, so ordinary posts, login
-/// pages and paywall teasers all reference it.
+/// Whether `html` loads an ACTIVE Cloudflare interstitial: a `<script>` whose
+/// `src` or body holds the `_cf_chl_opt` settings object, the
+/// `/orchestrate/chl_page/` path or a `cf-chl-` name. Only script elements
+/// count, never text: a post about Cloudflare may quote all three. The passive
+/// `cdn-cgi/challenge-platform/scripts/jsd` script is not a marker either:
+/// Substack sits behind Cloudflare, so ordinary posts, login pages and paywall
+/// teasers all reference it.
 fn has_active_challenge_marker(html: &str) -> bool {
-    let html = html.to_ascii_lowercase();
-    ["_cf_chl_opt", "/orchestrate/chl_page/", "cf-chl-"]
-        .iter()
-        .any(|marker| html.contains(marker))
+    let Ok(script) = scraper::Selector::parse("script") else {
+        return false;
+    };
+    scraper::Html::parse_document(html)
+        .select(&script)
+        .any(|element| {
+            let src = element.value().attr("src").unwrap_or_default();
+            let code = element.text().collect::<String>();
+            let loaded = format!("{src}\n{code}").to_ascii_lowercase();
+            ["_cf_chl_opt", "/orchestrate/chl_page/", "cf-chl-"]
+                .iter()
+                .any(|marker| loaded.contains(marker))
+        })
+}
+
+/// `value` as one single-quoted shell word.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
 }
 
 fn site_content_from_html(html: &str, url: &str) -> Result<SiteContent> {
@@ -122,8 +138,9 @@ fn site_content_from_html(html: &str, url: &str) -> Result<SiteContent> {
         // The weekly live probe matches this wording (tests/site_readers_live.rs).
         bail!(
             "Substack served a Cloudflare browser challenge instead of the post: \
-             retry with `nab fetch --render {url}` or with cookies from a \
-             browser that already passed it"
+             retry with `nab fetch --render {}` or with cookies from a \
+             browser that already passed it",
+            shell_quote(url)
         );
     }
     let article = article.with_context(|| format!("Substack article body not found for {url}"))?;
@@ -383,11 +400,13 @@ mod tests {
             "A fifth paragraph keeps the extracted markdown comfortably above the five hundred character floor that separates a post from a one-line interstitial.",
             "A post about Cloudflare may even quote the settings object, window._cf_chl_opt, from the page it describes.",
         ];
+        // An embedded page script that does carry a marker (say, a captured
+        // page pasted into the post's markup): the marker is there, so only the
+        // length gate keeps this a post.
         let html = substack_fixture("What a challenge page says", &body, 20).replace(
             "</body>",
-            r#"<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></body>"#,
+            "<script>window._cf_chl_opt={cvId:'3'};</script></body>",
         );
-        // The markers are present, so only the length gate keeps this a post.
         assert!(has_active_challenge_marker(&html));
         let content = site_content_from_html(&html, url).expect("a real post is not a challenge");
         for paragraph in &body {
