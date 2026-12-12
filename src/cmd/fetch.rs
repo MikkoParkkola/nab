@@ -148,8 +148,9 @@ impl FetchConfig {
 /// Turnstile, `DataDome`, …).
 ///
 /// * `Off`  — never attempt to solve; surface the challenge as-is.
-/// * `Auto` — detect and pick the cheapest tier that works
-///   (replay → js → browser). Default.
+/// * `Auto` — detect a challenge page that extracted to almost nothing:
+///   render it when a CDP endpoint is configured, otherwise fail with the
+///   next command to run. Default.
 /// * `Replay` — replay-mode only; fail fast if replay cannot solve it.
 /// * `Js`   — force the JS interpreter path (requires `js-dom-full`).
 /// * `Browser` — open the default browser and wait for user solve.
@@ -264,18 +265,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 "--render/--interactive cannot be combined with --batch; use `nab browser <url>` for single-page browser rendering"
             ));
         }
-        let browser_cfg = super::browser::BrowserConfig {
-            url: cfg.url.clone(),
-            format: cfg.format,
-            output_file: cfg.output_file.clone(),
-            max_body: cfg.max_body,
-            max_output_tokens: cfg.max_output_tokens,
-            cdp_url: cfg.browser_cdp_url.clone(),
-            headers_env: cfg.browser_headers_env.clone(),
-            wait_ms: cfg.browser_wait_ms,
-            html_options: cfg.html_options,
-        };
-        return super::browser::cmd_browser(&browser_cfg).await;
+        return super::browser::cmd_browser(&browser_config(cfg)).await;
     }
 
     // Handle batch mode
@@ -429,44 +419,31 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         diag!("⚠️  {note}");
     }
 
-    // ── WAF challenge detection + tiered solver ───────────────────────────
-    // The CLI flag defaults to Auto: when a challenge is detected we
-    // attempt replay-mode first (cheap, native), then optionally the JS
-    // interpreter (local), and finally the default-browser escape hatch.
-    // This runs before any content conversion so no WAF interstitial
-    // leaks into the caller's output.
+    // ── WAF challenge detection ───────────────────────────────────────────
+    // `--waf-mode replay` tries the replay solver now. In Auto mode the
+    // challenge is only recorded: once the page has been converted, a
+    // challenge page that extracted to almost nothing goes to the render
+    // path or fails with the next step (see `waf_outcome`). This runs before
+    // any content conversion so no WAF interstitial leaks into the output of
+    // the explicit modes.
+    let mut challenge = None;
     if !matches!(cfg.waf_mode, WafMode::Off) && content_type.contains("html") {
         let header_slice: Vec<(&str, &str)> = response_headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         if let Some(kind) = nab::waf::detect_challenge(&raw_text, header_slice.iter().copied()) {
-            let vendor = match &kind {
-                nab::waf::ChallengeKind::AwsWaf(_) => "AWS WAF",
-                nab::waf::ChallengeKind::Cloudflare => "Cloudflare",
-                nab::waf::ChallengeKind::DataDome => "DataDome",
-            };
             diag!(
-                "⚠️  WAF challenge detected ({vendor}), mode={}…",
+                "⚠️  WAF challenge detected ({}), mode={}…",
+                challenge_vendor(&kind),
                 cfg.waf_mode.as_str()
             );
-            // Replay tier.
-            if matches!(cfg.waf_mode, WafMode::Auto | WafMode::Replay) {
-                match nab::waf::solve_replay(&kind) {
-                    Ok(solved) => {
-                        diag!(
-                            "   replay solver returned algo={} iterations={}",
-                            solved.algo,
-                            solved.iterations
-                        );
-                    }
-                    Err(e) => {
-                        diag!("   replay solver failed: {e}");
-                        if matches!(cfg.waf_mode, WafMode::Replay) {
-                            return Err(anyhow::anyhow!("waf replay failed: {e}"));
-                        }
-                    }
-                }
+            // Replay tier (explicit `--waf-mode replay` only).
+            if matches!(cfg.waf_mode, WafMode::Replay)
+                && let Err(e) = nab::waf::solve_replay(&kind)
+            {
+                diag!("   replay solver failed: {e}");
+                return Err(anyhow::anyhow!("waf replay failed: {e}"));
             }
             // JS tier (placeholder — full Promise-driven executor lives in
             // the js-engine module; the CLI defers running it until the
@@ -490,6 +467,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                     diag!("   (build lacks browser-launcher feature — cannot open browser)");
                 }
             }
+            challenge = Some(kind);
         }
     }
 
@@ -644,6 +622,32 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let body_text = apply_output_token_budget(&body_text, cfg.max_output_tokens);
 
+    // Challenge page with next to no readable text: hand it to the render
+    // path (CDP configured) or fail with the next step, ahead of save/print.
+    // "Next to no text" means the thin-content guard fires, or fewer than 500
+    // characters came out: a small interstitial (about 2 KB for DataDome) sits
+    // below the guard's size floor yet holds no content. A real page that only
+    // carries a challenge marker has far more text and keeps its result.
+    let thin = challenge.is_some()
+        && (extraction_exit_error(
+            Some(&content_type),
+            &raw_text,
+            body_len,
+            &body_text,
+            quality.as_ref(),
+        )
+        .is_some()
+            || body_text.chars().count() < MIN_CHALLENGE_PAGE_TEXT_CHARS);
+    let waf = waf_outcome(
+        challenge.as_ref(),
+        cfg.waf_mode,
+        thin,
+        super::browser::cdp_configured(cfg.browser_cdp_url.as_deref()),
+        &cfg.url,
+    );
+    if resolve_waf(waf, || super::browser::cmd_browser(&browser_config(cfg))).await? {
+        return Ok(());
+    }
     // The note goes in front of rendered markdown only: the checks above judge
     // the page itself, JSON carries it as a field, and raw HTML or a link list
     // must stay as the server sent them (stderr has the note for those). What
@@ -733,6 +737,89 @@ fn extraction_exit_error(
         });
     }
     None
+}
+
+/// The external-CDP render request for this fetch (`--render`, and the
+/// automatic escalation of a thin challenge page).
+fn browser_config(cfg: &FetchConfig) -> super::browser::BrowserConfig {
+    super::browser::BrowserConfig {
+        url: cfg.url.clone(),
+        format: cfg.format,
+        output_file: cfg.output_file.clone(),
+        max_body: cfg.max_body,
+        max_output_tokens: cfg.max_output_tokens,
+        cdp_url: cfg.browser_cdp_url.clone(),
+        headers_env: cfg.browser_headers_env.clone(),
+        wait_ms: cfg.browser_wait_ms,
+        html_options: cfg.html_options,
+    }
+}
+
+/// Fewer extracted characters than this on a detected challenge page means
+/// the page holds no content, whatever its size.
+const MIN_CHALLENGE_PAGE_TEXT_CHARS: usize = 500;
+
+/// What a detected WAF challenge means for this fetch.
+#[derive(Debug, PartialEq, Eq)]
+enum WafOutcome {
+    /// Keep the normal fetch result (explicit mode, no challenge, or real content).
+    Continue,
+    /// Hand the URL to the render path (`--render`).
+    Render,
+    /// Stop with this message.
+    Fail(String),
+}
+
+/// Decide what a detected challenge means in `Auto` mode.
+///
+/// Only a challenge whose page extracted to almost nothing (`thin`) is acted
+/// on: detection can misfire on real pages, which keep today's result. Explicit
+/// modes (`off`, `replay`, `js`, `browser`) keep their own behaviour.
+fn waf_outcome(
+    kind: Option<&nab::waf::ChallengeKind>,
+    mode: WafMode,
+    thin: bool,
+    cdp_configured: bool,
+    url: &str,
+) -> WafOutcome {
+    let Some(kind) = kind else {
+        return WafOutcome::Continue;
+    };
+    if mode != WafMode::Auto || !thin {
+        return WafOutcome::Continue;
+    }
+    if cdp_configured {
+        return WafOutcome::Render;
+    }
+    WafOutcome::Fail(format!(
+        "{} challenge: this page needs a real browser, and nab cannot read it without one.\n\
+         Try:\n\
+         1. nab fetch --render {url}  (set NAB_BROWSER_CDP_WS to a local Chrome CDP endpoint, or pass --browser-cdp-url)\n\
+         2. Visit the page in your browser, then run nab again with --cookies chrome|brave|firefox|safari",
+        challenge_vendor(kind)
+    ))
+}
+
+fn challenge_vendor(kind: &nab::waf::ChallengeKind) -> &'static str {
+    match kind {
+        nab::waf::ChallengeKind::AwsWaf(_) => "AWS WAF",
+        nab::waf::ChallengeKind::Cloudflare => "Cloudflare",
+        nab::waf::ChallengeKind::DataDome => "DataDome",
+    }
+}
+
+/// Carry out a [`WafOutcome`]: `true` when the render ran and produced the
+/// output, `false` to carry on with the normal fetch result.
+async fn resolve_waf<R, Fut>(outcome: WafOutcome, render: R) -> Result<bool>
+where
+    R: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    match outcome {
+        WafOutcome::Continue => Ok(false),
+        WafOutcome::Render => render().await.map(|()| true),
+        WafOutcome::Fail(message) => Err(anyhow::anyhow!(message)),
+    }
 }
 
 /// Authed DOM-render path: inject the user's existing browser session cookies
@@ -1179,11 +1266,18 @@ async fn maybe_fallback_cookie_profiles(
         }
         FallbackResult::Exhausted { tried } => {
             let names: Vec<&str> = tried.iter().copied().map(cookie_source_name).collect();
-            tracing::warn!(
-                tried = ?names,
-                "all fallback browser profiles still returned a challenge; \
-                 returning the original response"
-            );
+            if names.is_empty() {
+                tracing::warn!(
+                    "no fallback browser profile has cookies for this domain; \
+                     returning the original response"
+                );
+            } else {
+                tracing::warn!(
+                    tried = ?names,
+                    "all fallback browser profiles still returned a challenge; \
+                     returning the original response"
+                );
+            }
             Ok(initial)
         }
     }
@@ -1849,8 +1943,9 @@ pub(super) use super::non_empty;
 #[cfg(test)]
 mod tests {
     use super::{
-        FetchOcrEnricher, FetchResponse, FileOutput, TOR_PROXY_URL, build_client,
-        build_fetch_diagnostics, emptied_sections_diagnostic, enrich_with_ocr_using, json_output,
+        FetchOcrEnricher, FetchResponse, FileOutput, TOR_PROXY_URL, WafMode, WafOutcome,
+        build_client, build_fetch_diagnostics, emptied_sections_diagnostic, enrich_with_ocr_using,
+        json_output, resolve_waf, waf_outcome,
     };
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
@@ -2123,6 +2218,117 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    // ── WAF challenge outcome (MIK-11312) ─────────────────────────────────
+
+    const AWS_CHALLENGE_PAGE: &str = "<html><head>\n\
+        <script src=\"https://zz9.awswaf.com/a/b/challenge.js\"></script>\n\
+        <script>window.gokuProps = {\"challenge\": \"c0ffee\", \"challengeType\": \
+        \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"};</script>\n\
+        </head></html>";
+    const CLOUDFLARE_PAGE: &str = "<html><head><title>Just a moment...</title></head><body>\n\
+        <script src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/orchestrate.js\">\
+        </script></body></html>";
+    const DATADOME_PAGE: &str =
+        "<html><head><script src=\"https://js.datadome.co/captcha.js\"></script></head></html>";
+    const URL: &str = "https://example.org/page";
+
+    fn detected(html: &str) -> nab::waf::ChallengeKind {
+        nab::waf::detect_challenge(html, std::iter::empty::<(&str, &str)>())
+            .expect("fixture is a challenge")
+    }
+
+    #[test]
+    fn waf_outcome_thin_challenge_renders_when_a_cdp_endpoint_is_configured() {
+        for page in [CLOUDFLARE_PAGE, DATADOME_PAGE, AWS_CHALLENGE_PAGE] {
+            let kind = detected(page);
+            assert_eq!(
+                waf_outcome(Some(&kind), WafMode::Auto, true, true, URL),
+                WafOutcome::Render,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn waf_outcome_thin_challenge_without_cdp_fails_with_the_next_step() {
+        for (page, vendor) in [
+            (CLOUDFLARE_PAGE, "Cloudflare"),
+            (DATADOME_PAGE, "DataDome"),
+            (AWS_CHALLENGE_PAGE, "AWS WAF"),
+        ] {
+            let kind = detected(page);
+            let WafOutcome::Fail(message) =
+                waf_outcome(Some(&kind), WafMode::Auto, true, false, URL)
+            else {
+                panic!("{vendor}: expected Fail");
+            };
+            assert!(message.contains(vendor), "{message}");
+            assert!(
+                message.contains(&format!("nab fetch --render {URL}")),
+                "{message}"
+            );
+            assert!(message.contains("NAB_BROWSER_CDP_WS"), "{message}");
+            assert!(message.contains("--cookies"), "{message}");
+            for internal in ["replay solver", "vendor not implemented", "near-zero"] {
+                assert!(!message.contains(internal), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn waf_outcome_keeps_the_result_when_the_page_has_real_content() {
+        let kind = detected(CLOUDFLARE_PAGE);
+        for cdp in [false, true] {
+            assert_eq!(
+                waf_outcome(Some(&kind), WafMode::Auto, false, cdp, URL),
+                WafOutcome::Continue
+            );
+        }
+    }
+
+    #[test]
+    fn waf_outcome_honours_explicit_modes_and_missing_challenges() {
+        let kind = detected(CLOUDFLARE_PAGE);
+        for mode in [WafMode::Off, WafMode::Replay, WafMode::Js, WafMode::Browser] {
+            assert_eq!(
+                waf_outcome(Some(&kind), mode, true, true, URL),
+                WafOutcome::Continue,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            waf_outcome(None, WafMode::Auto, true, true, URL),
+            WafOutcome::Continue
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_waf_runs_the_render_only_for_render() {
+        let calls = std::cell::Cell::new(0);
+        let render = || async {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        assert!(resolve_waf(WafOutcome::Render, render).await.unwrap());
+        assert_eq!(calls.get(), 1);
+        assert!(!resolve_waf(WafOutcome::Continue, render).await.unwrap());
+        let err = resolve_waf(WafOutcome::Fail("stop here".into()), render)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "stop here");
+        assert_eq!(calls.get(), 1, "Continue and Fail must not render");
+    }
+
+    #[tokio::test]
+    async fn resolve_waf_propagates_a_render_failure() {
+        let err = resolve_waf(WafOutcome::Render, || async {
+            Err(anyhow::anyhow!("render broke"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "render broke");
     }
 
     #[test]

@@ -288,7 +288,9 @@ enum Commands {
         detect_labyrinth: bool,
 
         /// WAF challenge handling strategy: off, auto, replay, js, browser.
-        /// `auto` (default) detects WAF challenges and picks the best solver.
+        /// `auto` (default) detects a WAF challenge page that extracted to
+        /// almost nothing and renders it when a CDP endpoint is configured,
+        /// otherwise stops with the command to run next.
         #[arg(long, default_value = "auto")]
         waf_mode: String,
 

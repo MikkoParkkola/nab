@@ -173,6 +173,12 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
     Ok(())
 }
 
+/// Whether a CDP endpoint is configured (flag or `NAB_BROWSER_CDP_WS`), i.e.
+/// whether the render path can run without further setup.
+pub(super) fn cdp_configured(explicit: Option<&str>) -> bool {
+    resolve_cdp_url(explicit).is_ok()
+}
+
 fn resolve_cdp_url(explicit: Option<&str>) -> Result<String> {
     if let Some(url) = explicit
         && !url.trim().is_empty()

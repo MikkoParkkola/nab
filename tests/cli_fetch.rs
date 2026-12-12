@@ -138,6 +138,115 @@ fn http_response(status: &str, body: &str) -> String {
     )
 }
 
+fn html_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A Cloudflare interstitial shell: a challenge script plus enough inline
+/// script to read as a large page that extracts to almost nothing.
+fn cloudflare_shell() -> String {
+    format!(
+        "<html><head><title>Just a moment...</title></head><body>\
+         <script src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/orchestrate.js\"></script>\
+         <script>/* {} */</script></body></html>",
+        "x".repeat(8_000)
+    )
+}
+
+/// MIK-11312: a detected challenge whose page extracts to almost nothing ends
+/// in an error that names the challenge and the next step, not in the generic
+/// "near-zero content" error or the internal solver wording.
+#[test]
+fn fetch_thin_cloudflare_challenge_names_the_next_step() {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&cloudflare_shell()), |_| {});
+
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/challenge"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Cloudflare challenge"))
+        .stderr(predicate::str::contains("nab fetch --render"))
+        .stderr(predicate::str::contains("near-zero").not())
+        .stderr(predicate::str::contains("vendor not implemented").not())
+        .stderr(predicate::str::contains("replay solver").not());
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: a small challenge interstitial (a typical DataDome page is about
+/// 2 KB, under the thin-content size floor) with almost no text is still a
+/// challenge, not content.
+#[test]
+fn fetch_small_datadome_interstitial_names_the_next_step() {
+    let body = format!(
+        "<html><head><script src=\"https://js.datadome.co/captcha.js\"></script></head>\
+         <body><p>Please enable JavaScript to continue.</p><!-- {} --></body></html>",
+        "x".repeat(1_800)
+    );
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&body), |_| {});
+
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/interstitial"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("DataDome challenge"))
+        .stderr(predicate::str::contains("nab fetch --render"));
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: challenge detection can misfire on a real page (a login form
+/// with a Turnstile widget). Real content keeps today's result: exit 0.
+#[test]
+fn fetch_real_page_with_a_challenge_marker_still_succeeds() {
+    let paragraph = "This guide explains how the release pipeline publishes each artefact, \
+        who approves it, and what to check afterwards before announcing it to users.";
+    let body = format!(
+        "<html><head><title>Release guide</title></head><body><article><h1>Release guide</h1>{}\
+         <div class=\"cf-turnstile\" data-sitekey=\"x\"></div></article></body></html>",
+        format!("<p>{paragraph}</p>").repeat(12)
+    );
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&body), |_| {});
+
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/guide"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("release pipeline publishes"));
+    wait_for_test_proxy(&proxy_result);
+}
+
 #[test]
 fn external_network_tests_are_explicitly_opt_in() {
     assert!(!net_tests_enabled_for(None));
