@@ -140,9 +140,15 @@ pub enum Redirects {
 /// How a guarded client reaches the network ([`AcceleratedClient::new_guarded`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// Straight to the destination: the client resolves names itself, so its
-    /// resolver vets every connection.
+    /// Straight to the destination, whatever the environment says: the client
+    /// resolves names itself, so its resolver vets every connection.
     Direct,
+    /// What the environment says: the proxy named by `HTTPS_PROXY`,
+    /// `HTTP_PROXY` or `ALL_PROXY` for the URLs it carries (`NO_PROXY`
+    /// decides, per URL, as for any client), a direct connection for the
+    /// rest. A name a proxy carries is checked by resolving it locally; any
+    /// other is vetted by the client's resolver.
+    Environment,
     /// Through this proxy, which resolves names itself: a name is checked
     /// here, by resolving it locally, and fails closed when it does not
     /// resolve.
@@ -150,26 +156,6 @@ pub enum Route {
     /// Through Tor ([`TOR_PROXY_URL`]), which resolves names remotely by
     /// design: only a URL's scheme and an IP-literal host can be checked.
     Tor,
-}
-
-impl Route {
-    /// The route the environment asks for: the proxy named by `HTTPS_PROXY`,
-    /// `HTTP_PROXY` or `ALL_PROXY` (either case), or direct. `NO_PROXY` is not
-    /// consulted: a proxy named here carries every request.
-    #[must_use]
-    pub fn from_env() -> Self {
-        [
-            "HTTPS_PROXY",
-            "HTTP_PROXY",
-            "ALL_PROXY",
-            "https_proxy",
-            "http_proxy",
-            "all_proxy",
-        ]
-        .iter()
-        .find_map(|name| std::env::var(name).ok())
-        .map_or(Self::Direct, Self::Proxy)
-    }
 }
 
 /// The DNS lookup a guarded client resolves names with, in tests.
