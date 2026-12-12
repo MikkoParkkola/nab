@@ -88,6 +88,39 @@ pub async fn fetch_impersonated(
     request_impersonated(ImpersonatedMethod::Get, url, cookies, extra_headers, None).await
 }
 
+/// The request for `url`, with the top-level-navigation hints wreq's emulation
+/// does not set:
+///   - Upgrade-Insecure-Requests: every Chrome top-level nav
+///   - Sec-Fetch-User: ?1                — user-initiated nav
+///   - Cache-Control / Pragma           — cold-load nav (typed URL)
+///
+/// `body` is only used for POST.
+fn navigation_request(
+    client: &rquest::Client,
+    method: ImpersonatedMethod,
+    url: &str,
+    body: Option<Vec<u8>>,
+) -> rquest::RequestBuilder {
+    match method {
+        ImpersonatedMethod::Get => client
+            .get(url)
+            .header("upgrade-insecure-requests", "1")
+            .header("sec-fetch-user", "?1")
+            .header("cache-control", "max-age=0"),
+        ImpersonatedMethod::Post => {
+            let mut req = client
+                .post(url)
+                .header("upgrade-insecure-requests", "1")
+                .header("sec-fetch-user", "?1")
+                .header("cache-control", "no-cache");
+            if let Some(payload) = body {
+                req = req.body(payload);
+            }
+            req
+        }
+    }
+}
+
 /// Send a request using TLS fingerprint impersonation. GET or POST.
 ///
 /// `body` is only used for POST. Pass `None` for GET. Caller is responsible
@@ -160,29 +193,7 @@ pub async fn request_impersonated(
     // wreq's Chrome emulation already sets the canonical Chrome 137 versions of
     // these. Overriding them here creates a header/TLS-fingerprint mismatch that
     // LinkedIn (and others) reject with HTTP 999.
-    //
-    // We only ADD top-level-navigation hints that wreq does not set:
-    //   - Upgrade-Insecure-Requests: every Chrome top-level nav
-    //   - Sec-Fetch-User: ?1                — user-initiated nav
-    //   - Cache-Control / Pragma           — cold-load nav (typed URL)
-    let mut request = match method {
-        ImpersonatedMethod::Get => client
-            .get(url)
-            .header("upgrade-insecure-requests", "1")
-            .header("sec-fetch-user", "?1")
-            .header("cache-control", "max-age=0"),
-        ImpersonatedMethod::Post => {
-            let mut req = client
-                .post(url)
-                .header("upgrade-insecure-requests", "1")
-                .header("sec-fetch-user", "?1")
-                .header("cache-control", "no-cache");
-            if let Some(payload) = body {
-                req = req.body(payload);
-            }
-            req
-        }
-    };
+    let mut request = navigation_request(&client, method, url, body);
 
     if let Some(cookie_val) = cookies {
         request = request.header("Cookie", cookie_val);
@@ -245,9 +256,7 @@ impl HopAction {
     fn refusal(self) -> Option<&'static str> {
         match self {
             Self::TooManyHops => Some("too many redirects"),
-            Self::NotHttps => {
-                Some("refusing a plaintext redirect from the impersonation client")
-            }
+            Self::NotHttps => Some("refusing a plaintext redirect from the impersonation client"),
             Self::Follow | Self::Stop => None,
         }
     }
@@ -504,22 +513,27 @@ mod tests {
         assert_eq!(headers.len(), 1, "only Accept: {headers:?}");
     }
 
-    /// MIK-9897.AC2, a minimal slice of curl's redirect cases as data rows:
-    /// which hops are followed with credentials, which hand off without them,
-    /// which are refused, and what method each status leaves (301, 302 and
-    /// 303 turn a POST into a GET; 307 and 308 keep it; a plaintext hop is
-    /// refused, as curl's `--proto-redir` does for https to http).
-    ///
-    /// The https-only rows follow curl's `--proto-redir` and the ten-hop cap
-    /// follows its `--max-redirs`. The domain rows (follow in-domain, hand
-    /// off elsewhere without credentials) are nab policy, not curl behaviour.
-    #[test]
-    fn redirect_hops_follow_curls_rules() {
+    /// The redirect table of `redirect_hops_follow_curls_rules`, kept out of
+    /// the test body.
+    mod curl_rows {
+        use super::*;
         use HopAction::{Follow, NotHttps, Stop, TooManyHops};
         use ImpersonatedMethod::{Get, Post};
-        // (case, hops used, scheme, host, status, method now, action, method
-        // after: Some only for a followed hop, None where nothing is followed)
-        let rows = [
+
+        /// (case, hops used, scheme, host, status, method now, action, method
+        /// after: Some only for a followed hop, None where nothing is followed)
+        type Row = (
+            &'static str,
+            usize,
+            &'static str,
+            &'static str,
+            u16,
+            ImpersonatedMethod,
+            HopAction,
+            Option<ImpersonatedMethod>,
+        );
+
+        pub(super) const ROWS: [Row; 15] = [
             (
                 "in-domain 301 turns a POST into a GET",
                 0,
@@ -671,7 +685,21 @@ mod tests {
                 Some(Get),
             ),
         ];
-        for (case, hops, scheme, host, status, method, action, after) in rows {
+    }
+
+    /// MIK-9897.AC2, a minimal slice of curl's redirect cases as data rows:
+    /// which hops are followed with credentials, which hand off without them,
+    /// which are refused, and what method each status leaves (301, 302 and
+    /// 303 turn a POST into a GET; 307 and 308 keep it; a plaintext hop is
+    /// refused, as curl's `--proto-redir` does for https to http).
+    ///
+    /// The https-only rows follow curl's `--proto-redir` and the ten-hop cap
+    /// follows its `--max-redirs`. The domain rows (follow in-domain, hand
+    /// off elsewhere without credentials) are nab policy, not curl behaviour.
+    #[test]
+    fn redirect_hops_follow_curls_rules() {
+        use HopAction::{Follow, NotHttps, Stop};
+        for (case, hops, scheme, host, status, method, action, after) in curl_rows::ROWS {
             let status = StatusCode::from_u16(status).unwrap();
             let got = hop_action(hops, Some(scheme), Some(host));
             assert_eq!(got, action, "{case}");
