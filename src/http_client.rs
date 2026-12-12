@@ -834,6 +834,28 @@ impl AcceleratedClient {
     }
 }
 
+/// Addresses where DNS filters send blocked names. A client that reaches one
+/// gets a refused or broken TLS handshake from the filter, which reads like a
+/// TLS bug. Each entry needs evidence (MIK-9873: AdGuard's block host, whose
+/// reverse name is `dns.adguard-dns.com`).
+const DNS_FILTER_SINKHOLES: [std::net::IpAddr; 1] = [std::net::IpAddr::V4(
+    std::net::Ipv4Addr::new(94, 140, 14, 33),
+)];
+
+/// RED stub: what to tell the user about a connection that failed to the
+/// address nab resolved the host to (`None`: nab does not know the address the
+/// connection used, so it claims nothing).
+#[allow(dead_code)]
+fn describe_connect_failure(_resolved: Option<SocketAddr>) -> Option<String> {
+    None
+}
+
+/// RED stub: adds [`describe_connect_failure`]'s text to a connect error.
+#[allow(dead_code)]
+fn connect_context(error: reqwest::Error, _resolved: Option<SocketAddr>) -> anyhow::Error {
+    anyhow::Error::new(error)
+}
+
 pub(crate) fn validate_redirect_target_and_pin_with_policy(
     url: &Url,
     policy: &SsrfPolicy,
@@ -2320,6 +2342,133 @@ mod tests {
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(resp.text_lossy(), "pinned resolution worked");
         server.await.unwrap();
+    }
+
+    /// The address the failed connection went to, for the messages below.
+    fn socket(text: &str) -> SocketAddr {
+        text.parse().expect("socket address")
+    }
+
+    #[test]
+    fn a_dns_filter_sinkhole_is_named_as_such() {
+        for text in ["94.140.14.33:443", "[::ffff:94.140.14.33]:443"] {
+            let said = describe_connect_failure(Some(socket(text))).expect("a message");
+            assert!(said.contains("94.140.14.33"), "{said}");
+            assert!(said.contains("DNS filter"), "{said}");
+            assert!(said.contains("AdGuard"), "{said}");
+        }
+    }
+
+    #[test]
+    fn another_address_is_named_without_blaming_a_filter() {
+        let said = describe_connect_failure(Some(socket("104.21.2.51:443"))).expect("a message");
+        assert!(said.contains("the name resolved to 104.21.2.51"), "{said}");
+        assert!(!said.contains("DNS filter"), "{said}");
+    }
+
+    #[test]
+    fn nothing_is_claimed_when_the_connection_address_is_not_known() {
+        assert_eq!(describe_connect_failure(None), None);
+    }
+
+    /// A connection refused on a local port: a real `reqwest` connect error.
+    async fn refused_connect_error() -> (reqwest::Error, SocketAddr) {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let error = Client::new()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect_err("nothing listens there");
+        assert!(error.is_connect(), "{error:?}");
+        (error, addr)
+    }
+
+    #[tokio::test]
+    async fn a_connect_error_keeps_its_cause_and_gains_the_address() {
+        let (error, addr) = refused_connect_error().await;
+        let wrapped = connect_context(error, Some(addr));
+        let text = format!("{wrapped:#}");
+        assert!(
+            text.contains(&format!("the name resolved to {}", addr.ip())),
+            "{text}"
+        );
+        // Callers walk the cause chain looking for the reqwest error.
+        assert!(
+            wrapped
+                .chain()
+                .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some())
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_that_is_not_a_connect_error_is_left_alone() {
+        // A request that cannot even be built: no connection is attempted.
+        let error = Client::new()
+            .get("not a url")
+            .send()
+            .await
+            .expect_err("a request with no valid URL fails");
+        assert!(!error.is_connect(), "{error:?}");
+        let mut depth = 1;
+        let mut cause: &dyn std::error::Error = &error;
+        while let Some(next) = cause.source() {
+            depth += 1;
+            cause = next;
+        }
+        let wrapped = connect_context(error, Some(socket("94.140.14.33:443")));
+        // No context layer was added.
+        assert_eq!(wrapped.chain().count(), depth);
+    }
+
+    #[tokio::test]
+    async fn request_safe_names_the_address_it_resolved_when_the_connection_fails() {
+        let (_, addr) = refused_connect_error().await;
+        let url = format!("http://refused.test:{}/x", addr.port());
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let error = client
+            .request_safe_with_validators(
+                &url,
+                SafeRequestOptions::default(),
+                move |_| Ok(addr),
+                move |_| Ok(addr),
+            )
+            .await
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("the name resolved to 127.0.0.1"), "{text}");
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some()),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_nab_does_not_pin_claims_no_address() {
+        // A client made from the caller's own parts connects its own way, so the
+        // address nab resolved is not the one used: no claim.
+        let (_, addr) = refused_connect_error().await;
+        let url = format!("http://refused.test:{}/x", addr.port());
+        let plain = Client::new();
+        let no_redirect = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let client = AcceleratedClient::from_clients(plain, no_redirect).unwrap();
+        let error = client
+            .request_safe_with_validators(
+                &url,
+                SafeRequestOptions::default(),
+                move |_| Ok(addr),
+                move |_| Ok(addr),
+            )
+            .await
+            .unwrap_err();
+        let text = format!("{error:#}");
+        assert!(!text.contains("the name resolved to"), "{text}");
     }
 
     #[tokio::test]
