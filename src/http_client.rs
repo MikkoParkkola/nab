@@ -128,6 +128,19 @@ impl SecretPost {
     }
 }
 
+/// Whether a guarded client follows redirects ([`AcceleratedClient::new_guarded`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Redirects {
+    /// Follow redirects, checking every hop.
+    Follow,
+    /// Do not follow redirects.
+    NoFollow,
+}
+
+/// The DNS lookup a guarded client resolves names with, in tests.
+#[cfg(test)]
+pub(crate) type GuardLookup = Arc<dyn Fn(&str) -> Vec<SocketAddr> + Send + Sync>;
+
 /// Returns a reqwest `ClientBuilder` with common acceleration settings applied.
 ///
 /// Does NOT set redirect policy - callers must set that themselves.
@@ -372,6 +385,30 @@ impl AcceleratedClient {
     /// Create a client that forces HTTP/1.1 for origin servers with HTTP/2 issues.
     pub fn new_http1_only() -> Result<Self> {
         Self::with_spec(random_profile(), TransportMode::Http1Only)
+    }
+
+    /// A client that refuses, under `policy`, every connection and redirect
+    /// hop to a disallowed address (MIK-11358). RED stub: no guard yet.
+    pub fn new_guarded(policy: SsrfPolicy, redirects: Redirects) -> Result<Self> {
+        let _ = policy;
+        match redirects {
+            Redirects::Follow => Self::new(),
+            Redirects::NoFollow => Self::new_no_redirect(),
+        }
+    }
+
+    /// Test support: [`Self::new_guarded`] with the DNS lookup replaced by
+    /// `lookup`, and the answers in `admit` exempt from the policy (a
+    /// fixture's own socket). RED stub: no guard yet.
+    #[cfg(test)]
+    pub(crate) fn new_guarded_for_test(
+        policy: SsrfPolicy,
+        redirects: Redirects,
+        lookup: GuardLookup,
+        admit: Vec<SocketAddr>,
+    ) -> Result<Self> {
+        let _ = (&lookup, &admit);
+        Self::new_guarded(policy, redirects)
     }
 
     /// A client whose main client and redirect-checking twin share one
@@ -1677,6 +1714,162 @@ mod tests {
                 "disallowed redirect scheme '{scheme}'"
             ))),
         }
+    }
+
+    // ─── MIK-11358: guarded clients ──────────────────────────────────────
+
+    /// A lookup that knows one name, so a test controls where it resolves.
+    fn lookup_to(name: &'static str, addr: SocketAddr) -> GuardLookup {
+        Arc::new(
+            move |host: &str| {
+                if host == name { vec![addr] } else { Vec::new() }
+            },
+        )
+    }
+
+    /// A listener standing in for a protected target: a guarded client must
+    /// never reach it.
+    async fn protected_target() -> (TcpListener, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind protected target");
+        let addr = listener.local_addr().expect("protected target address");
+        (listener, addr)
+    }
+
+    async fn saw_no_connection(listener: &TcpListener) -> bool {
+        tokio::time::timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err()
+    }
+
+    fn error_chain(error: &dyn std::error::Error) -> String {
+        let mut text = error.to_string();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            text.push_str(": ");
+            text.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        text
+    }
+
+    #[tokio::test]
+    async fn a_guarded_client_refuses_a_name_that_resolves_to_loopback() {
+        let (target, addr) = protected_target().await;
+        let client = AcceleratedClient::new_guarded_for_test(
+            SsrfPolicy::deny_all(),
+            Redirects::Follow,
+            lookup_to("blocked.test", addr),
+            Vec::new(),
+        )
+        .expect("guarded client");
+
+        let error = client
+            .inner()
+            .get(format!("http://blocked.test:{}/", addr.port()))
+            .send()
+            .await
+            .expect_err("the name resolves to loopback: refused");
+
+        assert!(
+            error_chain(&error).contains("denied"),
+            "not an SSRF refusal: {}",
+            error_chain(&error)
+        );
+        assert!(saw_no_connection(&target).await, "the target was reached");
+    }
+
+    #[tokio::test]
+    async fn a_guarded_client_connects_to_an_answer_the_fixture_admits() {
+        let (base, server) =
+            spawn_test_server(1, |_| TestResponse::ok("hello", "text/plain")).await;
+        let addr: SocketAddr = base.trim_start_matches("http://").parse().expect("addr");
+        let client = AcceleratedClient::new_guarded_for_test(
+            SsrfPolicy::deny_all(),
+            Redirects::Follow,
+            lookup_to("fixture.test", addr),
+            vec![addr],
+        )
+        .expect("guarded client");
+
+        let body = client
+            .inner()
+            .get(format!("http://fixture.test:{}/", addr.port()))
+            .send()
+            .await
+            .expect("admitted answer connects")
+            .text()
+            .await
+            .expect("body");
+
+        assert_eq!(body, "hello");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_guarded_client_refuses_a_redirect_to_a_loopback_literal() {
+        let (target, target_addr) = protected_target().await;
+        let location = format!("http://{target_addr}/");
+        let (base, server) = spawn_test_server(1, move |_| TestResponse::redirect(&location)).await;
+        let addr: SocketAddr = base.trim_start_matches("http://").parse().expect("addr");
+        let client = AcceleratedClient::new_guarded_for_test(
+            SsrfPolicy::deny_all(),
+            Redirects::Follow,
+            lookup_to("hop.test", addr),
+            vec![addr],
+        )
+        .expect("guarded client");
+
+        let error = client
+            .inner()
+            .get(format!("http://hop.test:{}/", addr.port()))
+            .send()
+            .await
+            .expect_err("the hop targets loopback: refused");
+
+        assert!(
+            error_chain(&error).contains("denied"),
+            "not an SSRF refusal: {}",
+            error_chain(&error)
+        );
+        assert!(saw_no_connection(&target).await, "the target was reached");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_guarded_client_refuses_a_redirect_to_a_name_that_resolves_to_loopback() {
+        let (target, target_addr) = protected_target().await;
+        let location = format!("http://inner.test:{}/", target_addr.port());
+        let (base, server) = spawn_test_server(1, move |_| TestResponse::redirect(&location)).await;
+        let addr: SocketAddr = base.trim_start_matches("http://").parse().expect("addr");
+        let lookup: GuardLookup = Arc::new(move |host: &str| match host {
+            "hop.test" => vec![addr],
+            "inner.test" => vec![target_addr],
+            _ => Vec::new(),
+        });
+        let client = AcceleratedClient::new_guarded_for_test(
+            SsrfPolicy::deny_all(),
+            Redirects::Follow,
+            lookup,
+            vec![addr],
+        )
+        .expect("guarded client");
+
+        let error = client
+            .inner()
+            .get(format!("http://hop.test:{}/", addr.port()))
+            .send()
+            .await
+            .expect_err("the hop's name resolves to loopback: refused");
+
+        assert!(
+            error_chain(&error).contains("denied"),
+            "not an SSRF refusal: {}",
+            error_chain(&error)
+        );
+        assert!(saw_no_connection(&target).await, "the target was reached");
+        server.abort();
     }
 
     // ─── Existing tests ──────────────────────────────────────────────────
