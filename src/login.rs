@@ -727,6 +727,13 @@ fn is_https(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
 }
 
+/// The effective port: the explicit one, else the scheme's default.
+fn port_of(url: &str) -> Option<u16> {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+}
+
 /// Where a secret-bearing form goes: the page the login started on, the
 /// form action, the body's content type and the schemes still allowed.
 struct SecretTarget<'a> {
@@ -830,6 +837,12 @@ pub(crate) fn ensure_same_host(
     if login_host != action_host {
         anyhow::bail!(
             "Refusing to submit credentials to {action_host}: the login started on {login_host}"
+        );
+    }
+    if port_of(login_url) != port_of(action_url) {
+        anyhow::bail!(
+            "Refusing to submit credentials to {action_host} on another port: \
+             the login started on {login_host}"
         );
     }
     if transport.after(login_url) == SecretTransport::HttpsOnly && !is_https(action_url) {

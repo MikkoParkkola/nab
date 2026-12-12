@@ -55,9 +55,13 @@ where
 /// hosts only, never a path or query.
 #[cfg(any(feature = "browser", test))]
 fn ensure_credential_origin(login_url: &str, page_url: &str) -> Result<()> {
-    // Stub (MIK-11224 RED): any page may receive credentials.
-    let _ = (login_url, page_url);
-    Ok(())
+    use crate::login::{SecretTransport, ensure_same_host};
+    ensure_same_host(login_url, page_url, SecretTransport::HttpsOnly).map_err(|refusal| {
+        anyhow::anyhow!(
+            "{refusal}; only the login URL's origin (https, same host and port) gets \
+             credentials, so a single sign-on login on another host is not supported"
+        )
+    })
 }
 
 /// Whether a browser request may be sent while the page holds credentials:
@@ -69,9 +73,8 @@ fn credential_request_allowed(
     method: &str,
     has_body: bool,
 ) -> bool {
-    // Stub (MIK-11224 RED): every request is allowed.
-    let _ = (login_url, request_url, method, has_body);
-    true
+    let bodyless = matches!(method, "GET" | "HEAD") && !has_body;
+    bodyless || ensure_credential_origin(login_url, request_url).is_ok()
 }
 
 /// Chrome's cookies for the login URL itself, so host-only, path and Secure
@@ -80,9 +83,9 @@ fn credential_request_allowed(
 fn login_cookie_params(
     login_url: &str,
 ) -> chromiumoxide::cdp::browser_protocol::network::GetCookiesParams {
-    // Stub (MIK-11224 RED): the page's current URL, as `Page::get_cookies` asks.
-    let _ = login_url;
-    chromiumoxide::cdp::browser_protocol::network::GetCookiesParams::default()
+    chromiumoxide::cdp::browser_protocol::network::GetCookiesParams::builder()
+        .url(login_url)
+        .build()
 }
 
 /// Chrome `DevTools` Protocol client for browser automation
@@ -169,6 +172,8 @@ impl BrowserLogin {
 
         // If credentials provided, try to fill the form
         if let Some(cred) = credential {
+            // From here a request with a body may go only to the login origin.
+            guard.arm_credentials(url);
             self.fill_login_form(&page, url, cred).await?;
         }
 
@@ -183,8 +188,9 @@ impl BrowserLogin {
             tokio::time::sleep(Duration::from_mins(1)).await;
         }
 
-        // Extract cookies after successful login
-        let cookies = self.extract_cookies(&page).await?;
+        // Extract cookies after successful login: Chrome's own answer for the
+        // login URL, so another host's cookies never ride along.
+        let cookies = self.login_cookies(&page, url).await?;
         // A navigation refused during form submission or the CAPTCHA wait
         // fails the login rather than returning its cookies.
         guard.ensure_clean()?;
@@ -235,19 +241,23 @@ impl BrowserLogin {
             .await
             .context("Failed to get cookies from browser")?;
 
-        let cookies = cdp_cookies
-            .into_iter()
-            .map(|c| Cookie {
-                name: c.name,
-                value: c.value,
-                domain: c.domain,
-                path: c.path,
-                secure: c.secure,
-                http_only: c.http_only,
-            })
-            .collect();
+        Ok(cdp_cookies.into_iter().map(Cookie::from_cdp).collect())
+    }
 
-        Ok(cookies)
+    /// The cookies Chrome would send to `login_url`, whatever page the tab is
+    /// on now: host-only, path and Secure scope are Chrome's.
+    async fn login_cookies(
+        &self,
+        page: &chromiumoxide::Page,
+        login_url: &str,
+    ) -> Result<Vec<Cookie>> {
+        let cdp_cookies = page
+            .execute(login_cookie_params(login_url))
+            .await
+            .context("Failed to get cookies from browser")?
+            .result
+            .cookies;
+        Ok(cdp_cookies.into_iter().map(Cookie::from_cdp).collect())
     }
 
     /// Format cookies as HTTP Cookie header value
@@ -435,7 +445,20 @@ impl LoginPage for chromiumoxide::Page {
     }
 }
 
-/// Fill the login form with `credential` and submit it.
+/// Refuse unless the top frame is still on the login origin. Called right
+/// before every write, so a document swapped in after an earlier check gets
+/// nothing more. The URL read and the key events are not atomic; a swap in
+/// that gap is the residual risk named in the MIK-11224 design.
+#[cfg(feature = "browser")]
+async fn ensure_page_on_login_origin(page: &impl LoginPage, login_url: &str) -> Result<()> {
+    let Some(current) = page.current_url().await else {
+        anyhow::bail!("the browser page has no URL, so no credentials were typed");
+    };
+    ensure_credential_origin(login_url, &current)
+}
+
+/// Fill the login form with `credential` and submit it, only while the page
+/// is on the login origin.
 #[cfg(feature = "browser")]
 async fn fill_login_form_on(
     page: &impl LoginPage,
@@ -443,15 +466,15 @@ async fn fill_login_form_on(
     credential: &Credential,
 ) -> Result<()> {
     debug!("Attempting to fill login form");
-    // Stub (MIK-11224 RED): types into whatever page is loaded, with no
-    // check of where it is.
-    let _ = login_url;
     if let Some(ref username) = credential.username {
+        ensure_page_on_login_origin(page, login_url).await?;
         page.type_into_first(&USERNAME_SELECTORS, username).await?;
     }
     if let Some(ref password) = credential.password {
+        ensure_page_on_login_origin(page, login_url).await?;
         page.type_into_first(&PASSWORD_SELECTORS, password).await?;
     }
+    ensure_page_on_login_origin(page, login_url).await?;
     page.click_first(&SUBMIT_SELECTORS).await?;
     Ok(())
 }
@@ -468,6 +491,12 @@ struct SsrfFetchGuard {
     /// The first settlement command Chrome rejected; it fails the render as
     /// on the raw-CDP path, since the request's fate is then unknown.
     rejected: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Set once credentials may be typed: the login URL whose origin is the
+    /// only place a request with a body may go from then on.
+    credential_login_url: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// The first body-carrying request refused while armed: its host and the
+    /// reason, never a path or query.
+    credential_refused: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     policy: crate::ssrf::SsrfPolicy,
 }
 
@@ -499,6 +528,8 @@ impl SsrfFetchGuard {
         let guard = Self {
             blocked: std::sync::Arc::default(),
             rejected: std::sync::Arc::default(),
+            credential_login_url: std::sync::Arc::default(),
+            credential_refused: std::sync::Arc::default(),
             policy: crate::ssrf::SsrfPolicy::from_env(),
         };
         let mut events = page
@@ -539,6 +570,27 @@ impl SsrfFetchGuard {
                     PausedStep::CheckRedirect(url) => (url, RequestStage::Response),
                 };
                 let policy = task_guard.policy.clone();
+                if matches!(stage, RequestStage::Request)
+                    && let Some(reason) = task_guard.credential_refusal(
+                        &event.request.method,
+                        event.request.has_post_data.unwrap_or(false),
+                        &url,
+                    )
+                {
+                    debug!("{reason}");
+                    if let Ok(mut slot) = task_guard.credential_refused.lock() {
+                        slot.get_or_insert(reason);
+                    }
+                    let settled = page
+                        .execute(FailRequestParams::new(
+                            request_id,
+                            ErrorReason::BlockedByClient,
+                        ))
+                        .await
+                        .err();
+                    task_guard.note_rejection(settled);
+                    continue;
+                }
                 let check_url = url.clone();
                 // The check may resolve DNS; keep it off the async workers.
                 let allowed = tokio::task::spawn_blocking(move || {
@@ -592,9 +644,40 @@ impl SsrfFetchGuard {
         Ok(())
     }
 
+    /// From now on, refuse any request that carries a body unless it goes to
+    /// the login URL's origin over https. Called once credentials may be
+    /// typed. A replayed 307/308 carries a body, so it is covered too.
+    fn arm_credentials(&self, login_url: &str) {
+        if let Ok(mut slot) = self.credential_login_url.lock() {
+            *slot = Some(login_url.to_owned());
+        }
+    }
+
+    /// Why a paused request must not be sent while credentials are armed:
+    /// the host and the reason only.
+    fn credential_refusal(&self, method: &str, has_body: bool, url: &str) -> Option<String> {
+        let login_url = self.credential_login_url.lock().ok()?.clone()?;
+        if credential_request_allowed(&login_url, url, method, has_body) {
+            return None;
+        }
+        let host = crate::auth::host_of(url)
+            .map_or_else(|| "an unknown host".to_owned(), |h| h.to_string());
+        Some(format!(
+            "refused a {method} request to {host}: credentials go only to the login URL's origin"
+        ))
+    }
+
     /// Fail if a document navigation was refused, with the HTTP path's SSRF
     /// error, or if Chrome rejected a settlement.
     fn ensure_clean(&self) -> Result<()> {
+        let refused = self
+            .credential_refused
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(reason) = refused {
+            anyhow::bail!("browser login stopped: {reason}");
+        }
         let blocked = self.blocked.lock().ok().and_then(|slot| slot.clone());
         if let Some(url) = blocked {
             self.check(&url)?;
@@ -716,6 +799,20 @@ pub struct Cookie {
     pub path: String,
     pub secure: bool,
     pub http_only: bool,
+}
+
+#[cfg(feature = "browser")]
+impl Cookie {
+    fn from_cdp(c: chromiumoxide::cdp::browser_protocol::network::Cookie) -> Self {
+        Self {
+            name: c.name,
+            value: c.value,
+            domain: c.domain,
+            path: c.path,
+            secure: c.secure,
+            http_only: c.http_only,
+        }
+    }
 }
 
 /// Build injectable [`Cookie`]s for `target_url` from a flat name→value map.
