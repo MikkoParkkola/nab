@@ -503,6 +503,7 @@ fn whole_integer(bytes: &[u8], i: usize) -> Option<usize> {
 
 /// One lexical token of the page-count pass. Strings and comments are
 /// consumed whole; names keep their raw spelling (compare with [`name_is`]).
+#[derive(Clone, Copy)]
 enum Tok<'a> {
     DictOpen,
     DictClose,
@@ -864,9 +865,6 @@ impl PageScan {
         // A `/Length` object that comes later cannot be read yet: take the
         // first `endstream`, and check it against that object at the end.
         let Len::Ref(id) = *len else { return None };
-        if self.ints.contains_key(&id) {
-            return None;
-        }
         let mut from = data_start;
         while let Some(rel) = find_subsequence(bytes.get(from..)?, b"endstream") {
             if let Some(end) = endstream_at(bytes, from + rel) {
@@ -885,7 +883,6 @@ impl PageScan {
 }
 
 struct StreamSpan {
-    keyword: usize,
     dict_start: usize,
     dict_end: usize,
     data_start: usize,
@@ -1051,7 +1048,6 @@ fn stream_span(
             (end, end + b"endstream".len())
         };
     Some(StreamSpan {
-        keyword,
         dict_start,
         dict_end,
         data_start,
@@ -1145,8 +1141,8 @@ fn skip_pdf_ws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// Test hook: counts the scanning steps of the structure walks, so a test can
-/// assert that cost grows linearly with the input without timing anything.
+// Test hook: counts the scanning steps of the structure walks, so a test can
+// assert that cost grows linearly with the input without timing anything.
 #[cfg(test)]
 thread_local! {
     static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1968,39 +1964,30 @@ mod tests {
     // ─── Page counting ────────────────────────────────────────────────────
 
     #[test]
-    fn count_pages_returns_1_for_single_page_pdf_fragment() {
-        // GIVEN: PDF fragment with one /Type /Page entry
+    fn count_pages_gives_0_for_a_single_page_fragment_without_a_root() {
+        // Leaf entries alone are not a page count (MIK-10286): no root, no count.
         let bytes = b"%PDF-1.4\n/Type /Page\n";
-        // WHEN: counting pages
-        let count = count_pages(bytes);
-        // THEN: one page detected
-        assert_eq!(count, 1);
+        assert_eq!(count_pages(bytes), 0);
     }
 
     #[test]
-    fn count_pages_returns_3_for_three_page_entries() {
-        // GIVEN: PDF fragment with three /Type /Page entries
+    fn count_pages_gives_0_for_page_entries_without_a_root() {
         let bytes = b"%PDF-1.4\n/Type /Page\n/Type /Page\n/Type /Page\n";
-        // WHEN: counting pages
-        let count = count_pages(bytes);
-        // THEN: three pages detected
-        assert_eq!(count, 3);
+        assert_eq!(count_pages(bytes), 0);
     }
 
     #[test]
     fn count_pages_handles_compact_nospace_variant() {
-        // GIVEN: PDF fragment with compact /Type/Page
-        let bytes = b"%PDF-1.4\n/Type/Page\n/Type/Page\n";
-        // WHEN: counting pages
-        let count = count_pages(bytes);
-        // THEN: two pages detected
-        assert_eq!(count, 2);
+        // GIVEN: a root written without spaces between names
+        let bytes = b"%PDF-1.4\n<< /Type/Pages/Count 2 >>\n";
+        assert_eq!(count_pages(bytes), 2);
     }
 
     #[test]
     fn count_pages_does_not_count_the_pages_tree_node() {
-        // /Type /Pages is the tree node. Only /Type /Page is a leaf.
-        let bytes = b"%PDF-1.4\n/Type /Pages\n/Type /Page\n/Type /Page\n";
+        // The root's /Count is the answer; its own /Type /Pages and the
+        // leaves below it are not added to it.
+        let bytes = b"%PDF-1.4\n<< /Type /Pages /Count 2 >>\n<< /Type /Page /Parent 1 0 R >>\n<< /Type /Page /Parent 1 0 R >>\n";
         assert_eq!(count_pages(bytes), 2);
     }
 
@@ -2069,19 +2056,19 @@ mod tests {
     fn count_pages_ignores_a_stream_word_inside_a_string() {
         // The bytes `stream` in metadata are not a content stream. Page
         // dictionaries after them must still count.
-        let pdf = b"%PDF-1.4\n<< /Title (stream) >>\n<< /Type /Page >>\n<< /Type /Page >>\n<< /Length 5 >>\nstream\nhello\nendstream\n";
+        let pdf = b"%PDF-1.4\n<< /Title (stream) >>\n<< /Type /Pages /Count 2 >>\n<< /Length 5 >>\nstream\nhello\nendstream\n";
         assert_eq!(count_pages(pdf), 2);
     }
 
     #[test]
     fn count_pages_ignores_type_page_inside_strings_and_comments() {
-        let bytes = b"%PDF-1.4\n% /Type /Page\n/Title (/Type /Page)\n/Type\n/Page\n";
+        let bytes = b"%PDF-1.4\n% /Type /Pages /Count 9\n<< /Title (/Type /Pages /Count 8) /Type\n/Pages /Count 1 >>\n";
         assert_eq!(count_pages(bytes), 1);
     }
 
     #[test]
     fn count_pages_reads_object_stream_after_a_nearby_image_name() {
-        let payload = b"<< /Type /Page >>\n<< /Type /Page >>\n";
+        let payload = b"<< /Type /Pages /Count 2 >>\n";
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(payload).unwrap();
         let compressed = enc.finish().unwrap();
@@ -2101,7 +2088,7 @@ mod tests {
     fn count_pages_reads_a_stream_whose_dictionary_ends_with_nested_closers() {
         // `>>>>` is two closers with no space. A one-byte backward scan
         // counts the overlapping pair and rejects the stream.
-        let payload = b"<< /Type /Page >>\n<< /Type /Page >>\n";
+        let payload = b"<< /Type /Pages /Count 2 >>\n";
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(payload).unwrap();
         let compressed = enc.finish().unwrap();
@@ -2118,7 +2105,7 @@ mod tests {
 
     #[test]
     fn count_pages_reads_a_stream_after_a_comment() {
-        let payload = b"<< /Type /Page >>\n";
+        let payload = b"<< /Type /Pages /Count 1 >>\n";
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(payload).unwrap();
         let compressed = enc.finish().unwrap();
@@ -2135,13 +2122,16 @@ mod tests {
 
     #[test]
     fn count_pages_ignores_a_fake_dictionary_inside_a_string() {
-        let pdf = b"%PDF-1.4\n<< /Title (<< >> stream) >>\n<< /Type /Page >>\n<< /Type /Page >>\n<< /Length 5 >>\nstream\nhello\nendstream\n";
+        let pdf = b"%PDF-1.4\n<< /Title (<< >> stream) >>\n<< /Type /Pages /Count 2 >>\n<< /Length 5 >>\nstream\nhello\nendstream\n";
         assert_eq!(count_pages(pdf), 2);
     }
 
     #[test]
-    fn count_pages_accepts_form_feed_between_type_and_page() {
-        assert_eq!(count_pages(b"%PDF-1.4\n/Type\x0c/Page\n"), 1);
+    fn count_pages_accepts_form_feed_between_type_and_pages() {
+        assert_eq!(
+            count_pages(b"%PDF-1.4\n<< /Type\x0c/Pages /Count 1 >>\n"),
+            1
+        );
     }
 
     #[test]
@@ -2169,7 +2159,8 @@ mod tests {
 
     #[test]
     fn handler_keeps_the_word_gap_and_reports_one_real_page() {
-        let pdf = b"%PDF-1.4\n/Type /Page\nBT\n[(Hello) -298 (world)] TJ\nET\n%%EOF";
+        let pdf =
+            b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\nBT\n[(Hello) -298 (world)] TJ\nET\n%%EOF";
         let result = PdfLightHandler.to_markdown(pdf, "application/pdf").unwrap();
         assert_eq!(result.page_count, Some(1));
         assert!(
@@ -2356,7 +2347,7 @@ mod tests {
     // ─── Loud failures and the pdftotext fallback ─────────────────────────
 
     fn padded_pdf(text_block: &[u8], pad: usize) -> Vec<u8> {
-        let mut pdf = b"%PDF-1.4\n/Type /Page\n".to_vec();
+        let mut pdf = b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\n".to_vec();
         pdf.extend_from_slice(text_block);
         pdf.extend(std::iter::repeat_n(b'%', pad));
         pdf.extend_from_slice(b"\n%%EOF");
@@ -3057,7 +3048,7 @@ mod tests {
     #[test]
     fn pdf_light_handler_extracts_text_from_simple_pdf() {
         // GIVEN: minimal well-formed PDF fragment with BT/ET block
-        let pdf = b"%PDF-1.4\n/Type /Page\nBT\n(Test document) Tj\nET\n%%EOF";
+        let pdf = b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\n/Type /Page\nBT\n(Test document) Tj\nET\n%%EOF";
         let handler = PdfLightHandler;
         // WHEN: converting to markdown
         let result = handler.to_markdown(pdf, "application/pdf").unwrap();
@@ -3204,8 +3195,7 @@ mod tests {
     #[test]
     fn count_pages_is_unknown_for_a_corrupt_or_chained_object_stream() {
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        enc.write_all(b"<< /Type /Page >>\n<< /Type /Page >>\n")
-            .unwrap();
+        enc.write_all(b"<< /Type /Pages /Count 3 >>\n").unwrap();
         let compressed = enc.finish().unwrap();
         let build = |filter: &[u8], body: &[u8]| {
             let mut pdf = b"%PDF-1.5\n<< /Type /Page >>\n<< /Type /ObjStm /Filter ".to_vec();
@@ -3240,8 +3230,7 @@ mod tests {
         // Raw deflate (no zlib header) cut short is unknown as well.
         let mut raw =
             flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-        raw.write_all(b"<< /Type /Page >>\n<< /Type /Page >>\n")
-            .unwrap();
+        raw.write_all(b"<< /Type /Pages /Count 3 >>\n").unwrap();
         let raw = raw.finish().unwrap();
         assert_eq!(count_pages(&build(b"/FlateDecode", &raw)), 3);
         assert_eq!(
@@ -3295,7 +3284,7 @@ mod tests {
 
     #[test]
     fn count_pages_is_unknown_when_the_byte_budget_is_spent() {
-        let payload = b"<< /Type /Page >>\n<< /Type /Page >>\n";
+        let payload = b"<< /Type /Pages /Count 3 >>\n";
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(payload).unwrap();
         let compressed = enc.finish().unwrap();
@@ -3319,11 +3308,11 @@ mod tests {
     // exact result each fixture is meant to give.
 
     #[test]
-    fn a_comment_between_type_and_page_does_not_hide_the_page() {
-        // True count: 2. A comment sits between the two names of one page.
-        let pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Type % note\n /Page >>\n";
+    fn a_comment_between_type_and_pages_does_not_hide_the_root() {
+        // True count: 2. A comment sits between the two names of the root.
+        let pdf = b"%PDF-1.4\n<< /Type % note\n /Pages /Count 2 >>\n";
         let n = count_pages(pdf);
-        assert_eq!(n, 2, "a comment between the names must not hide a page");
+        assert_eq!(n, 2, "a comment between the names must not hide the root");
     }
 
     #[test]
@@ -3340,8 +3329,9 @@ mod tests {
     fn a_nested_length_does_not_cut_the_stream_short() {
         // True count: 1. The first /Length belongs to a nested dictionary and
         // lands on the embedded endstream; the real /Length covers all of the data.
-        let data = b"abc\nendstream\n<< /Type /Page >>\n0123456789012345";
-        let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Aux << /Length 3 >> /Length ".to_vec();
+        let data = b"abc\nendstream\n<< /Type /Pages /Count 9 >>\n0123456789012345";
+        let mut pdf =
+            b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\n<< /Aux << /Length 3 >> /Length ".to_vec();
         pdf.extend_from_slice(data.len().to_string().as_bytes());
         pdf.extend_from_slice(b" >>\nstream\n");
         pdf.extend_from_slice(data);
@@ -3398,7 +3388,7 @@ mod tests {
     fn a_long_string_in_the_structure_scan_is_skipped_not_misread() {
         // True count: 2. A large string must not change the count (finding 1:
         // the scan decodes strings it only needs to skip).
-        let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Title (".to_vec();
+        let mut pdf = b"%PDF-1.4\n<< /Type /Pages /Count 2 >>\n<< /Title (".to_vec();
         pdf.extend_from_slice(&vec![b'a'; 4 * 1024 * 1024]);
         pdf.extend_from_slice(b") /Length 5 >>\nstream\nhello\nendstream\n<< /Type /Page >>\n");
         let n = count_pages(&pdf);
@@ -3437,16 +3427,17 @@ mod tests {
     fn an_indirect_length_is_resolved_before_an_endstream_in_the_data_is_trusted() {
         // True count: 1. The data holds a real-looking `endstream` + `endobj`
         // and a fake page after it; the stream's length is object 6.
-        let data = b"abc\nendstream\nendobj\n<< /Type /Page >>\n0123456789";
+        let data = b"abc\nendstream\nendobj\n<< /Type /Pages /Count 9 >>\n0123456789";
         let mut pdf =
-            b"%PDF-1.4\n<< /Type /Page >>\n5 0 obj\n<< /Length 6 0 R >>\nstream\n".to_vec();
+            b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\n5 0 obj\n<< /Length 6 0 R >>\nstream\n"
+                .to_vec();
         pdf.extend_from_slice(data);
         pdf.extend_from_slice(b"\nendstream\nendobj\n6 0 obj\n");
         pdf.extend_from_slice(data.len().to_string().as_bytes());
         pdf.extend_from_slice(b"\nendobj\n");
         assert_eq!(count_pages(&pdf), 1);
         // An indirect length that is never defined: no count.
-        let unresolved = b"%PDF-1.4\n<< /Type /Page >>\n5 0 obj\n<< /Length 6 0 R >>\nstream\nabc\nendstream\nendobj\n";
+        let unresolved = b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\n5 0 obj\n<< /Length 6 0 R >>\nstream\nabc\nendstream\nendobj\n";
         assert_eq!(count_pages(unresolved), 0);
     }
 
@@ -3467,21 +3458,21 @@ mod tests {
 
     #[test]
     fn a_count_that_is_not_a_whole_integer_is_not_a_root() {
-        // True count: 2 (the two leaves). An indirect reference or a real
-        // number is not a page count.
+        // No count: an indirect reference or a real number is not a page count,
+        // and the leaves are not counted in its place.
         let reference =
             b"%PDF-1.4\n<< /Type /Pages /Count 12 0 R >>\n<< /Type /Page >>\n<< /Type /Page >>\n";
-        assert_eq!(count_pages(reference), 2);
+        assert_eq!(count_pages(reference), 0);
         let real =
             b"%PDF-1.4\n<< /Type /Pages /Count 3.5 >>\n<< /Type /Page >>\n<< /Type /Page >>\n";
-        assert_eq!(count_pages(real), 2);
+        assert_eq!(count_pages(real), 0);
     }
 
     /// A stream dictionary with `extra` before its real `/Length`, over data
     /// that holds an `endstream` after three bytes and a fake page after it.
     fn crafted_length_pdf(extra: &str, length_token: &str) -> Vec<u8> {
-        let data = b"abc\nendstream\n<< /Type /Page >>\n0123456789";
-        let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< ".to_vec();
+        let data = b"abc\nendstream\n<< /Type /Pages /Count 9 >>\n0123456789";
+        let mut pdf = b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\n<< ".to_vec();
         pdf.extend_from_slice(extra.as_bytes());
         pdf.extend_from_slice(format!(" /Length {length_token} >>\nstream\n").as_bytes());
         pdf.extend_from_slice(data);
@@ -3491,7 +3482,7 @@ mod tests {
 
     #[test]
     fn a_name_in_an_array_or_in_value_position_is_not_a_key() {
-        let len = "abc\nendstream\n<< /Type /Page >>\n0123456789"
+        let len = "abc\nendstream\n<< /Type /Pages /Count 9 >>\n0123456789"
             .len()
             .to_string();
         // True count: 1. `/Length 3` sits inside an array / is the value of
@@ -3536,13 +3527,13 @@ mod tests {
         // An escaped /Length is the stream's /Length (here it lands on the
         // embedded endstream, so a direct /Length that is read raw would be
         // skipped and the first endstream trusted instead; both must agree).
-        let len = "abc\nendstream\n<< /Type /Page >>\n0123456789"
+        let len = "abc\nendstream\n<< /Type /Pages /Count 9 >>\n0123456789"
             .len()
             .to_string();
-        let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Len#67th ".to_vec();
+        let mut pdf = b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\n<< /Len#67th ".to_vec();
         pdf.extend_from_slice(len.as_bytes());
         pdf.extend_from_slice(
-            b" >>\nstream\nabc\nendstream\n<< /Type /Page >>\n0123456789\nendstream\n",
+            b" >>\nstream\nabc\nendstream\n<< /Type /Pages /Count 9 >>\n0123456789\nendstream\n",
         );
         assert_eq!(count_pages(&pdf), 1);
     }
@@ -3551,7 +3542,7 @@ mod tests {
     fn a_single_flate_object_stream_is_read() {
         // Control for the unsupported-filter cases: one FlateDecode pass is
         // decoded, so the pages inside count.
-        let payload = b"<< /Type /Page >>\n<< /Type /Page >>\n";
+        let payload = b"<< /Type /Pages /Count 2 >>\n";
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(payload).unwrap();
         let deflated = enc.finish().unwrap();
@@ -3562,7 +3553,7 @@ mod tests {
         .into_bytes();
         pdf.extend_from_slice(&deflated);
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
-        assert_eq!(count_pages(&pdf), 3);
+        assert_eq!(count_pages(&pdf), 2);
     }
 
     #[test]
@@ -3633,8 +3624,8 @@ mod tests {
         // True count: 1. The real length object 6 says the data length;
         // lookalike definitions of object 6 come after it, in a comment and a
         // string, and must not override it.
-        let data = b"abc\nendstream\n<< /Type /Page >>\n0123456789";
-        let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n".to_vec();
+        let data = b"abc\nendstream\n<< /Type /Pages /Count 9 >>\n0123456789";
+        let mut pdf = b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\n".to_vec();
         pdf.extend_from_slice(b"6 0 obj\n");
         pdf.extend_from_slice(data.len().to_string().as_bytes());
         pdf.extend_from_slice(b"\nendobj\n");
@@ -3662,10 +3653,10 @@ mod tests {
 
     #[test]
     fn an_escaped_pages_or_page_name_is_read_as_what_it_spells() {
-        // True count: 2 (two pages, one written /Pa#67e). A root whose /Type
-        // is /Pa#67es counts as a root.
-        let leaves = b"%PDF-1.4\n<< /Type /Page >>\n<< /Type /Pa#67e >>\n";
-        assert_eq!(count_pages(leaves), 2);
+        // True count: 4 (a root whose /Type is /Pa#67es), and a root whose
+        // /Count key is written /Cou#6et.
+        let escaped_key = b"%PDF-1.4\n<< /Type /Pages /Cou#6et 2 >>\n";
+        assert_eq!(count_pages(escaped_key), 2);
         let root = b"%PDF-1.4\n<< /Type /Pa#67es /Count 4 >>\n<< /Type /Page >>\n";
         assert_eq!(count_pages(root), 4);
     }
@@ -3676,7 +3667,7 @@ mod tests {
         // unmatched parenthesis or `<<` there must not cost the count.
         let tail = [&b"(stray"[..], &b"<< stray"[..], &b"\x00\x00<<"[..]];
         for junk in tail {
-            let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Type /Page >>\n%%EOF\n".to_vec();
+            let mut pdf = b"%PDF-1.4\n<< /Type /Pages /Count 2 >>\n%%EOF\n".to_vec();
             pdf.extend_from_slice(junk);
             assert_eq!(count_pages(&pdf), 2, "junk {junk:?}");
         }
@@ -3689,7 +3680,8 @@ mod tests {
         let plus = b"%PDF-1.4\n<< /Type /Pages /Count +3 >>\n";
         assert_eq!(count_pages(plus), 3);
         let data = b"abc";
-        let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Length\x0c3 >>\nstream\n".to_vec();
+        let mut pdf =
+            b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\n<< /Length\x0c3 >>\nstream\n".to_vec();
         pdf.extend_from_slice(data);
         pdf.extend_from_slice(b"\nendstream\x00endobj\n");
         assert_eq!(count_pages(&pdf), 1);
@@ -3713,7 +3705,8 @@ mod tests {
         // (an incremental update); each stream is confirmed by its own value.
         let (first, second) = (b"abc".as_slice(), b"abcdefghij".as_slice());
         let mut pdf =
-            b"%PDF-1.4\n<< /Type /Page >>\n5 0 obj << /Length 6 0 R >>\nstream\n".to_vec();
+            b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\n5 0 obj << /Length 6 0 R >>\nstream\n"
+                .to_vec();
         pdf.extend_from_slice(first);
         pdf.extend_from_slice(b"\nendstream\nendobj\n6 0 obj ");
         pdf.extend_from_slice(first.len().to_string().as_bytes());
