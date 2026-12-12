@@ -22,7 +22,9 @@
 //! `complete` only after the last
 //! probe, so a run that stopped early is never read as a full one.
 //!
-//! Readers that need a login are listed in `MANUAL_ONLY`.
+//! Readers that need a login are listed in `MANUAL_ONLY`. Readers whose host
+//! challenges the runner's network but not a residential one are listed in
+//! `RUNNER_LIMITED`; their named challenge is shown as `blocked`, not broken.
 //!
 //! Run: `cargo test --test site_readers_live -- --ignored --nocapture`
 
@@ -281,6 +283,21 @@ fn outside_code_fences(body: &str) -> String {
     prose
 }
 
+/// Readers whose host challenges the GitHub runner's network but serves
+/// residential ones (checked from a Mac and from Spark, 2026-12-12). For them
+/// the reader's named browser-challenge error is the expected state on the
+/// runner: it is printed as `blocked`, never as a pass, and files no report.
+/// Any other failure of these readers is still broken.
+const RUNNER_LIMITED: &[&str] = &["substack"];
+
+/// Whether the router answered `check` with the reader's named challenge: no
+/// content, and the reader's logged warning names the browser challenge.
+fn is_runner_challenge(check: &Check, (routed, log): &(Routed, String)) -> bool {
+    RUNNER_LIMITED.contains(&check.reader)
+        && matches!(routed, Ok(None))
+        && log.contains("served a browser challenge")
+}
+
 /// `Some(observation)` when the reader is broken, `None` when it passes.
 fn judge(check: &Check, (routed, log): (Routed, String)) -> Option<String> {
     let content = match routed {
@@ -358,6 +375,23 @@ fn judge_reddit((routed, log): (Routed, String)) -> Result<&'static str, String>
 }
 
 #[test]
+fn only_a_named_challenge_on_a_runner_limited_reader_is_expected() {
+    let substack = CHECKS.iter().find(|c| c.reader == "substack").unwrap();
+    let github = CHECKS.iter().find(|c| c.reader == "github").unwrap();
+    let challenge = "WARN substack: Substack served a browser challenge instead of the post";
+    let named = || (Ok(None), challenge.to_string());
+    assert!(is_runner_challenge(substack, &named()));
+    // Another reader's challenge is a broken reader.
+    assert!(!is_runner_challenge(github, &named()));
+    // A silent empty result, or any other failure, is still broken.
+    assert!(!is_runner_challenge(substack, &(Ok(None), String::new())));
+    assert!(!is_runner_challenge(
+        substack,
+        &(Err(anyhow::anyhow!("boom")), challenge.to_string())
+    ));
+}
+
+#[test]
 fn every_rule_reader_is_probed_or_manual() {
     for (name, _) in nab::site::rules::embedded_rules() {
         assert!(
@@ -427,7 +461,15 @@ async fn every_no_login_reader_reads_its_known_page() {
 
     let mut broken = Vec::new();
     for check in CHECKS {
-        match judge(check, route(&router, check.url, &client, log).await) {
+        let routed = route(&router, check.url, &client, log).await;
+        if is_runner_challenge(check, &routed) {
+            println!(
+                "blocked {:<16} {} (named Cloudflare challenge; expected from the runner)",
+                check.reader, check.url
+            );
+            continue;
+        }
+        match judge(check, routed) {
             None => println!("ok      {:<16} {}", check.reader, check.url),
             Some(observed) => {
                 write_report(&report_dir, check.reader, check.url, &observed);
