@@ -882,7 +882,10 @@ fn describe_connect_failure(resolved: Option<SocketAddr>) -> Option<String> {
 /// Adds [`describe_connect_failure`]'s text to a connect error. The error
 /// itself stays in the cause chain, where callers look for it; an error that is
 /// not a connect error is returned as it was.
-fn connect_context(error: reqwest::Error, resolved: Option<SocketAddr>) -> anyhow::Error {
+pub(crate) fn connect_context(
+    error: reqwest::Error,
+    resolved: Option<SocketAddr>,
+) -> anyhow::Error {
     let note = error
         .is_connect()
         .then(|| describe_connect_failure(resolved))
