@@ -351,7 +351,7 @@ const DOC_PAGES: &[DocPage] = &[
             "```\n>>> x = int(input(\"Please enter an integer: \"))\n",
         ],
         headings: &["More Control Flow Tools"],
-        absent: &["ifx<0", "x=0"],
+        absent: &["ifx<0", ">>> x=int(", "elifx==0"],
     },
     DocPage {
         name: "html-rust-blog",
