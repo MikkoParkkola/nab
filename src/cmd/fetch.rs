@@ -527,6 +527,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         &body_bytes,
         &raw_text,
         !cookie_header.is_empty(),
+        markdown && !cfg.links,
     )
     .await?;
     let vendor = challenge.as_ref().map_or("WAF", challenge_vendor);
@@ -893,6 +894,7 @@ async fn decide_waf(
     body_bytes: &bytes::Bytes,
     raw_text: &str,
     session_cookies: bool,
+    _can_recover: bool,
 ) -> Result<WafOutcome> {
     let Some(kind) = kind else {
         return Ok(WafOutcome::Continue);
@@ -2525,11 +2527,15 @@ mod tests {
         ] {
             let message = fail_message(page, RenderAvailability::NoCdp, URL);
             assert!(message.contains(vendor), "{message}");
+            // Once a CDP endpoint is configured the render runs by itself, so
+            // the step is to configure it and rerun: no replacement command.
+            assert!(!message.contains("nab fetch --render"), "{message}");
+            assert!(message.contains("NAB_BROWSER_CDP_WS"), "{message}");
+            assert!(message.contains("--browser-cdp-url"), "{message}");
             assert!(
-                message.contains(&format!("nab fetch --render '{URL}'")),
+                message.contains("run the same command again, keeping every option"),
                 "{message}"
             );
-            assert!(message.contains("NAB_BROWSER_CDP_WS"), "{message}");
             assert!(
                 message.contains("run the same command again with --cookies chrome"),
                 "{message}"
@@ -2560,15 +2566,18 @@ mod tests {
     }
 
     #[test]
-    fn challenge_messages_quote_the_url_for_the_shell() {
+    fn challenge_messages_never_contain_the_url() {
+        // The message used to interpolate the URL into a command line; it names
+        // no replacement command now, so nothing from the URL can reach a shell.
         let url = "https://example.org/a b?x=$(touch pwned)&y='q';`id`";
-        let message = fail_message(CLOUDFLARE_PAGE, RenderAvailability::NoCdp, url);
-        let quoted = "'https://example.org/a b?x=$(touch pwned)&y='\\''q'\\'';`id`'";
-        assert!(
-            message.contains(&format!("nab fetch --render {quoted}")),
-            "{message}"
-        );
-        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        for availability in [
+            RenderAvailability::NoCdp,
+            RenderAvailability::Blocked("--tor".into()),
+        ] {
+            let message = fail_message(CLOUDFLARE_PAGE, availability, url);
+            assert!(!message.contains("pwned"), "{message}");
+            assert!(!message.contains("example.org"), "{message}");
+        }
     }
 
     #[test]
@@ -2746,6 +2755,28 @@ mod tests {
         assert!(still_a_challenge(&page, &markdown, None).is_none());
     }
 
+    #[test]
+    fn the_fetch_and_rendered_classifiers_agree_on_the_same_pages() {
+        // (page, extracted chars, is it an empty challenge page?)
+        let cases = [
+            (CLOUDFLARE_PAGE, 20, true),
+            (CLOUDFLARE_PAGE, 500, false),
+            (SAME_ORIGIN_CLOUDFLARE_PAGE, 10, true),
+            (DATADOME_PAGE, 499, true),
+            (DATADOME_PAGE, 500, false),
+            (LOGIN_WITH_TURNSTILE, 10, false),
+            (PAGE_WITH_DATADOME_TAG, 10, false),
+            (CLOUDFLARE_JSD_PAGE, 10, false),
+        ];
+        for (page, chars, empty) in cases {
+            let on_fetch = nab::waf::detect_challenge(page, std::iter::empty::<(&str, &str)>())
+                .is_some_and(|kind| challenge_page_is_empty(&kind, page, chars, false));
+            let on_render = still_a_challenge(page, &"x".repeat(chars), None).is_some();
+            assert_eq!(on_fetch, empty, "fetch: {page} / {chars}");
+            assert_eq!(on_render, empty, "render: {page} / {chars}");
+        }
+    }
+
     fn base_cfg() -> FetchConfig {
         FetchConfig::for_url(URL.to_string(), crate::OutputFormat::Full)
     }
@@ -2833,28 +2864,74 @@ mod tests {
         assert!(message.contains("brave, firefox or safari"), "{message}");
     }
 
-    #[tokio::test]
-    async fn a_recoverable_nextjs_page_with_a_marker_is_left_to_the_normal_path() {
-        // A metadata-only Next.js shell is repaired by chunk recovery later in
-        // cmd_fetch; the challenge decision must not reject it first.
-        let page = format!(
+    /// A metadata-only Next.js shell (empty `pageProps`), padded past 5 KB, with
+    /// `marker` inside the body.
+    fn nextjs_shell_with(marker: &str) -> String {
+        format!(
             "<html><head><script id=\"__NEXT_DATA__\" type=\"application/json\">\
-             {{\"props\":{{\"pageProps\":{{}}}}}}</script></head><body>{CLOUDFLARE_PAGE}\
+             {{\"props\":{{\"pageProps\":{{}}}}}}</script></head><body>{marker}\
              <!-- {} --></body></html>",
             "p".repeat(6_000)
-        );
-        let kind = detected(&page);
-        let outcome = super::decide_waf(
+        )
+    }
+
+    async fn decide_for(page: &str, can_recover: bool) -> WafOutcome {
+        let kind = detected(page);
+        super::decide_waf(
             &base_cfg(),
             Some(&kind),
             "text/html",
-            &bytes::Bytes::from(page.clone()),
-            &page,
+            &bytes::Bytes::from(page.to_string()),
+            page,
             false,
+            can_recover,
         )
         .await
-        .unwrap();
-        assert_eq!(outcome, WafOutcome::Continue);
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_recoverable_nextjs_shell_with_only_a_widget_is_left_to_chunk_recovery() {
+        // Chunk recovery runs for markdown output: a widget marker on such a
+        // shell must not be rejected before it.
+        let page = nextjs_shell_with(LOGIN_WITH_TURNSTILE);
+        assert_eq!(decide_for(&page, true).await, WafOutcome::Continue);
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_interstitial_is_never_exempted_by_a_nextjs_shell() {
+        // The interstitial carries an empty __NEXT_DATA__ too. Whether or not
+        // chunk recovery can run (it cannot under --raw-html or --links), it is
+        // a whole-page challenge and must reach the decision.
+        let page = nextjs_shell_with(CLOUDFLARE_PAGE);
+        for can_recover in [true, false] {
+            assert_ne!(
+                decide_for(&page, can_recover).await,
+                WafOutcome::Continue,
+                "can_recover={can_recover}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_html_of_a_thin_widget_page_keeps_its_result() {
+        // --raw-html and --links ask for the page itself and keep their own
+        // length check: only a confirmed whole-page interstitial is judged, not
+        // a thin app shell that merely carries a widget marker.
+        let page = nextjs_shell_with(LOGIN_WITH_TURNSTILE);
+        assert_eq!(decide_for(&page, false).await, WafOutcome::Continue);
+        let plain = format!("{LOGIN_WITH_TURNSTILE}<!-- {} -->", "q".repeat(6_000));
+        assert_eq!(decide_for(&plain, false).await, WafOutcome::Continue);
+    }
+
+    #[tokio::test]
+    async fn raw_html_of_a_small_interstitial_is_still_rejected() {
+        // The 500-character rule needs the page's own text, so it is judged on
+        // a conversion even when the output is raw HTML.
+        assert_ne!(
+            decide_for(SAME_ORIGIN_CLOUDFLARE_PAGE, false).await,
+            WafOutcome::Continue
+        );
     }
 
     #[test]

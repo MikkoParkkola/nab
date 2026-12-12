@@ -257,6 +257,66 @@ mod tests {
     }
 
     #[test]
+    fn datadome_resource_may_have_spaces_around_the_equals_sign() {
+        let html = "<head><script src = \"https://ct.captcha-delivery.com/c.js\"></script></head>";
+        let kind = detect_challenge(html, std::iter::empty::<(&str, &str)>()).expect("detected");
+        assert!(matches!(kind, ChallengeKind::DataDome));
+        assert!(is_whole_page_interstitial(&kind, html));
+    }
+
+    #[test]
+    fn datadome_iframe_and_protocol_relative_urls_count() {
+        let html =
+            "<body><iframe src='//geo.captcha-delivery.com/interstitial/?a=1'></iframe></body>";
+        let kind = detect_challenge(html, std::iter::empty::<(&str, &str)>()).expect("detected");
+        assert!(is_whole_page_interstitial(&kind, html));
+    }
+
+    #[test]
+    fn a_link_to_the_datadome_host_is_not_a_challenge() {
+        let html =
+            "<body><p>Report it <a href=\"https://geo.captcha-delivery.com/x\">here</a></p></body>";
+        assert!(detect_challenge(html, std::iter::empty::<(&str, &str)>()).is_none());
+    }
+
+    #[test]
+    fn a_lookalike_host_is_not_the_datadome_host() {
+        let html = "<script src=\"https://notcaptcha-delivery.com/c.js\"></script>\
+            <script src=\"https://captcha-delivery.com.evil.test/c.js\"></script>";
+        assert!(detect_challenge(html, std::iter::empty::<(&str, &str)>()).is_none());
+    }
+
+    #[test]
+    fn cloudflare_markers_quoted_in_text_are_not_a_challenge() {
+        // A support article that quotes the names a challenge page uses.
+        let html = "<body><h1>Fixing a verification loop</h1><p>The page sets \
+            <code>window._cf_chl_opt</code>, loads the orchestrate/chl_page script \
+            <code>/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1</code> \
+            and renders cf-chl- fields.</p>\
+            <a href=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\">link</a></body>";
+        assert!(detect_challenge(html, std::iter::empty::<(&str, &str)>()).is_none());
+    }
+
+    #[test]
+    fn cloudflare_markers_in_markup_roles_are_detected() {
+        for html in [
+            // inline options object
+            "<script>var x=1;window._cf_chl_opt = {cvId:'3'};</script>",
+            // script src, with spaces around the equals sign
+            "<script src = \"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\"></script>",
+            // script added by an inline script
+            "<script>const s=document.createElement('script');s.src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?z=1\";document.head.append(s);</script>",
+            // challenge form field
+            "<form><input type=\"hidden\" name=\"cf-chl-bypass\" value=\"1\"></form>",
+        ] {
+            let kind = detect_challenge(html, std::iter::empty::<(&str, &str)>())
+                .unwrap_or_else(|| panic!("not detected: {html}"));
+            assert!(matches!(kind, ChallengeKind::Cloudflare), "{html}");
+            assert!(is_whole_page_interstitial(&kind, html), "{html}");
+        }
+    }
+
+    #[test]
     fn ignores_clean_html() {
         let html = "<html><body><h1>hi</h1></body></html>";
         assert!(detect_challenge(html, std::iter::empty::<(&str, &str)>()).is_none());
