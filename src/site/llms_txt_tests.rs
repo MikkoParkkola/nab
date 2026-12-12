@@ -375,3 +375,66 @@ async fn links_resolve_against_where_the_llms_txt_was_really_read() {
     assert_eq!(content.source, "https://s.example/sub/a.md");
     assert!(content.markdown.contains("body of a"));
 }
+
+#[test]
+fn a_long_line_of_link_openers_stays_linear() {
+    // One `[`, thousands of `](x`, a single `)` at the end: each `](` used to
+    // take everything up to that `)` again, so the targets grew quadratically.
+    let line = format!("[a{})", "](x".repeat(2_000));
+    let body = format!("# S\n{line}\n");
+    let urls = linked_urls(&body, LLMS);
+    let bytes: usize = urls.iter().map(String::len).sum();
+    assert!(urls.len() <= 1, "{} targets", urls.len());
+    assert!(bytes <= 2 * line.len() + 64, "{bytes} bytes of targets");
+}
+
+#[test]
+fn a_closing_bracket_without_an_opening_one_is_not_a_link() {
+    assert_eq!(
+        linked_urls("# S\nplain ](/docs/a.md) text\n", LLMS),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_code_span_closes_only_on_a_run_of_the_same_length() {
+    // The double-backtick span holds a lone backtick and a link-shaped text.
+    let body = "# S\n- ``a`b [x](/y)`` and [ok](/z)\n- `[c](/c)` then [d](/d)\n";
+    assert_eq!(
+        linked_urls(body, LLMS),
+        vec!["https://s.example/z", "https://s.example/d"]
+    );
+}
+
+#[test]
+fn a_web_page_served_as_text_is_not_a_llms_txt() {
+    for page in [
+        &b"<!DOCTYPE html>\n<html><body>Not found</body></html>"[..],
+        b"  \n<!doctype HTML><html>",
+        b"<HTML lang=\"en\"><head>",
+    ] {
+        assert_eq!(decode_text(page), None, "{page:?}");
+    }
+    // A markdown file that mentions html later is fine.
+    assert!(decode_text(b"# S\nsee <html> tags\n").is_some());
+}
+
+#[tokio::test]
+async fn a_lookup_that_runs_out_of_time_is_remembered_as_not_served() {
+    let cache = Cache::default();
+    let never = |_url: String| std::future::pending::<Option<Fetched>>();
+    let now = Instant::now();
+    let found = extract_bounded(
+        "https://s.example/page",
+        &cache,
+        now,
+        &never,
+        Duration::from_millis(20),
+    )
+    .await;
+    assert!(found.is_none());
+    assert!(matches!(
+        cache.lookup("https://s.example", now),
+        Cached::NotServed
+    ));
+}

@@ -227,6 +227,12 @@ fn llms_txt_applies(cfg: &FetchConfig, cookie_header: &str, env_proxy: bool) -> 
         && cfg.warmup_url.is_none()
 }
 
+/// RED stub: the real helper is the one `build_client` uses.
+#[allow(dead_code)]
+fn env_proxy_from(_get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    None
+}
+
 /// Whether a proxy is set in the environment, in any variable the HTTP client
 /// reads (`get` looks a variable up). An empty value counts as unset.
 fn env_proxy_set(get: impl Fn(&str) -> Option<String>) -> bool {
@@ -1937,7 +1943,8 @@ mod tests {
     use super::{
         FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat, TOR_PROXY_URL,
         WafMode, build_client, build_fetch_diagnostics, emptied_sections_diagnostic,
-        enrich_with_ocr_using, env_proxy_set, json_output, llms_substitute, llms_txt_applies,
+        enrich_with_ocr_using, env_proxy_from, env_proxy_set, json_output, llms_substitute,
+        llms_txt_applies,
     };
 
     /// A plain `GET` of one URL with every option at its default.
@@ -2062,6 +2069,38 @@ mod tests {
         for (reason, cfg) in &skipped {
             assert!(!llms_txt_applies(cfg, "", false), "{reason}");
         }
+    }
+
+    /// The proxy the client takes from the environment: the first non-empty
+    /// variable, in the client's own order.
+    #[test]
+    fn env_proxy_uses_the_clients_variable_order_and_skips_empty_values() {
+        assert_eq!(env_proxy_from(|_: &str| None), None);
+        let all = |name: &str| Some(format!("p-{name}"));
+        assert_eq!(env_proxy_from(all).as_deref(), Some("p-HTTPS_PROXY"));
+        let order = [
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "https_proxy",
+            "http_proxy",
+            "all_proxy",
+        ];
+        for (at, expected) in order.iter().enumerate() {
+            let only_later = |name: &str| order[at..].contains(&name).then(|| format!("p-{name}"));
+            assert_eq!(env_proxy_from(only_later), Some(format!("p-{expected}")));
+        }
+        // An empty or blank value is skipped, not used.
+        let empty_first = |name: &str| match name {
+            "HTTPS_PROXY" => Some(String::new()),
+            "HTTP_PROXY" => Some("  ".to_string()),
+            "ALL_PROXY" => Some("http://127.0.0.1:3128".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            env_proxy_from(empty_first).as_deref(),
+            Some("http://127.0.0.1:3128")
+        );
     }
 
     /// The HTTP client reads these variables, so a probe sent through it would

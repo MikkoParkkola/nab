@@ -372,6 +372,25 @@ pub(crate) fn usable(status: u16, truncated: bool, content_type: &str) -> bool {
     status == 200 && !truncated && !content_type.to_ascii_lowercase().contains("html")
 }
 
+/// RED stub: the real function also records "not served" when the deadline
+/// passes, so the next lookup in the process does not ask again.
+#[allow(dead_code)]
+pub(crate) async fn extract_bounded<F, Fut>(
+    page_url: &str,
+    cache: &Cache,
+    now: Instant,
+    fetch: &F,
+    limit: Duration,
+) -> Option<Found>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Option<Fetched>>,
+{
+    tokio::time::timeout(limit, extract(page_url, cache, now, fetch))
+        .await
+        .ok()?
+}
+
 #[cfg(test)]
 #[path = "llms_txt_tests.rs"]
 mod tests;
