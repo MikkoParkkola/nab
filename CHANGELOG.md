@@ -82,6 +82,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A failed connection now says which address the name resolved to
+  (`the name resolved to 104.21.2.51; connecting to 104.21.2.51:443 failed`),
+  and names AdGuard's block address (94.140.14.33) as a DNS filter that
+  probably blocks the site. Before, a filtered site failed with
+  `received fatal alert: InternalError`, which reads as a TLS bug. Requests that
+  go through a proxy or Tor name no address, because the proxy resolves the
+  host (MIK-9873).
 - `nab browser` and the library's browser renders no longer stall when a page
   raises a JavaScript dialog. An alert or a `beforeunload` prompt is accepted;
   a confirm or prompt is dismissed with no text. `nab browser` prints each as

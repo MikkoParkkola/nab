@@ -705,7 +705,11 @@ impl AcceleratedClient {
         let mut request_headers = options.headers.clone();
 
         loop {
-            let request_client = self.pinned_no_redirect_client(&current_url, pinned_addr)?;
+            let (request_client, pinned) =
+                self.pinned_no_redirect_client(&current_url, pinned_addr)?;
+            // The address a failed connection can be blamed on, when the
+            // connection really goes to it.
+            let resolved = pinned.then_some(pinned_addr);
             let mut request = request_client
                 .request(method.clone(), current_url.as_str())
                 .headers(request_headers.clone());
@@ -722,7 +726,10 @@ impl AcceleratedClient {
                 request = request.body(body);
             }
 
-            let response = request.send().await?;
+            let response = request
+                .send()
+                .await
+                .map_err(|error| connect_context(error, resolved))?;
             let status = response.status();
             let version = response.version();
 
@@ -814,22 +821,34 @@ impl AcceleratedClient {
     /// to the address the SSRF check approved. A named session's client has
     /// no transport spec of its own: its hop client is the session's twin
     /// (its profile, cookie store and TLS), pinned the same way (MIK-11286).
-    fn pinned_no_redirect_client(&self, url: &Url, pinned_addr: SocketAddr) -> Result<Client> {
+    ///
+    /// The flag says the connection really goes to `pinned_addr`: only for
+    /// nab's own client. A session twin, and a client made from the caller's own
+    /// parts (a proxy, Tor), may reach the host another way, so a message about
+    /// the connection must not name the address for them.
+    fn pinned_no_redirect_client(
+        &self,
+        url: &Url,
+        pinned_addr: SocketAddr,
+    ) -> Result<(Client, bool)> {
         let host = url
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
         match (&self.safe_client_config, &self.secret_twin) {
-            (Some(config), _) => config.build(
-                reqwest::redirect::Policy::none(),
-                None,
-                Some((host, pinned_addr)),
-            ),
+            (Some(config), _) => Ok((
+                config.build(
+                    reqwest::redirect::Policy::none(),
+                    None,
+                    Some((host, pinned_addr)),
+                )?,
+                true,
+            )),
             // Only a named session's twin (it has a hop guard); the Tor client
             // keeps its own no-redirect client and cookie jar.
             (None, SecretTwin::Built(post)) if post.guard.is_some() => {
-                post.client(Some((host, pinned_addr)))
+                Ok((post.client(Some((host, pinned_addr)))?, false))
             }
-            (None, _) => Ok(self.no_redirect_client.clone()),
+            (None, _) => Ok((self.no_redirect_client.clone(), false)),
         }
     }
 }
@@ -842,18 +861,36 @@ const DNS_FILTER_SINKHOLES: [std::net::IpAddr; 1] = [std::net::IpAddr::V4(
     std::net::Ipv4Addr::new(94, 140, 14, 33),
 )];
 
-/// RED stub: what to tell the user about a connection that failed to the
-/// address nab resolved the host to (`None`: nab does not know the address the
-/// connection used, so it claims nothing).
-#[allow(dead_code)]
-fn describe_connect_failure(_resolved: Option<SocketAddr>) -> Option<String> {
-    None
+/// What to tell the user about a connection that failed, from the address nab
+/// resolved the host to (`None`: the connection did not use an address nab
+/// knows, as with a proxy, so it claims nothing). Naming the address matters:
+/// a DNS filter that sends a blocked name to its own host answers the TLS
+/// handshake with an internal-error alert, which reads like a TLS bug.
+fn describe_connect_failure(resolved: Option<SocketAddr>) -> Option<String> {
+    let addr = resolved?;
+    let ip = addr.ip().to_canonical();
+    Some(if DNS_FILTER_SINKHOLES.contains(&ip) {
+        format!(
+            "the name resolved to {ip}, a known DNS-filter block address (AdGuard): \
+             your DNS filter probably blocks this site"
+        )
+    } else {
+        format!("the name resolved to {ip}; connecting to {addr} failed")
+    })
 }
 
-/// RED stub: adds [`describe_connect_failure`]'s text to a connect error.
-#[allow(dead_code)]
-fn connect_context(error: reqwest::Error, _resolved: Option<SocketAddr>) -> anyhow::Error {
-    anyhow::Error::new(error)
+/// Adds [`describe_connect_failure`]'s text to a connect error. The error
+/// itself stays in the cause chain, where callers look for it; an error that is
+/// not a connect error is returned as it was.
+fn connect_context(error: reqwest::Error, resolved: Option<SocketAddr>) -> anyhow::Error {
+    let note = error
+        .is_connect()
+        .then(|| describe_connect_failure(resolved))
+        .flatten();
+    match note {
+        Some(note) => anyhow::Error::new(error).context(note),
+        None => anyhow::Error::new(error),
+    }
 }
 
 pub(crate) fn validate_redirect_target_and_pin_with_policy(
