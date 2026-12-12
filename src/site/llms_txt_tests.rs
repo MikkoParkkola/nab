@@ -96,16 +96,18 @@ fn accept_needs_the_same_host_and_for_the_llms_txt_a_title() {
 }
 
 #[test]
-fn only_a_cookieless_unfetched_request_consults_llms_txt() {
-    assert!(eligible(None, false));
-    assert!(eligible(Some(""), false));
-    assert!(!eligible(Some("sid=1"), false));
-    assert!(!eligible(None, true));
+fn only_a_cookieless_request_consults_llms_txt() {
+    assert!(eligible(None));
+    assert!(eligible(Some("")));
+    assert!(eligible(Some("  ")));
+    assert!(!eligible(Some("sid=1")));
 }
 
 /// A fetcher serving `files`, recording every URL it was asked for.
 struct Site {
     files: Vec<(&'static str, &'static str)>,
+    /// URLs that answer from another address: `(asked, answered from)`.
+    moved: Vec<(&'static str, &'static str)>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -113,14 +115,25 @@ impl Site {
     fn new(files: Vec<(&'static str, &'static str)>) -> Self {
         Self {
             files,
+            moved: Vec::new(),
             calls: Mutex::new(Vec::new()),
         }
+    }
+
+    fn with_redirect(mut self, asked: &'static str, answered_from: &'static str) -> Self {
+        self.moved.push((asked, answered_from));
+        self
     }
 
     fn serve(&self, url: &str) -> Option<Fetched> {
         self.calls.lock().unwrap().push(url.to_string());
         let (_, body) = self.files.iter().find(|(u, _)| *u == url)?;
-        Some(fetched(url, body))
+        let end = self
+            .moved
+            .iter()
+            .find(|(asked, _)| *asked == url)
+            .map_or(url, |(_, to)| *to);
+        Some(fetched(end, body))
     }
 
     /// The fetcher `extract` takes: an owned URL in, a ready answer out.
@@ -149,8 +162,7 @@ async fn the_root_page_is_the_llms_txt_with_a_source_line() {
         content.markdown
     );
     assert!(content.markdown.contains("# S"));
-    assert_eq!(content.metadata.platform, "llms.txt");
-    assert_eq!(content.metadata.canonical_url, LLMS);
+    assert_eq!(content.source, LLMS);
 }
 
 #[tokio::test]
@@ -241,7 +253,11 @@ async fn the_cache_forgets_everything_when_it_fills() {
     let now = Instant::now();
     for n in 0..=CACHE_HOSTS {
         let origin = format!("https://h{n}.example");
-        cache.store(&origin, now, Some(Arc::new("# x".to_string())));
+        let index = Index {
+            url: format!("{origin}/llms.txt"),
+            body: "# x".to_string(),
+        };
+        cache.store(&origin, now, Some(Arc::new(index)));
     }
     assert!(cache.hosts.lock().unwrap().len() <= CACHE_HOSTS);
     // The newest host survived the clearing; the first did not.
@@ -340,4 +356,22 @@ fn links_in_images_and_code_are_not_page_links() {
             "https://s.example/docs/with%20space.md",
         ]
     );
+}
+
+#[tokio::test]
+async fn links_resolve_against_where_the_llms_txt_was_really_read() {
+    // The llms.txt answers from a sub-path (a redirect); its relative link
+    // belongs to that path, and the copy is named by its final address.
+    let site = Site::new(vec![
+        (LLMS, "# S\n- [A](a.md)\n"),
+        ("https://s.example/sub/a.md", "# A\nbody of a\n"),
+    ])
+    .with_redirect(LLMS, "https://s.example/sub/llms.txt");
+    let cache = Cache::default();
+    let fetch = site.fetcher();
+    let content = extract("https://s.example/sub/a", &cache, Instant::now(), &fetch)
+        .await
+        .expect("the copy is found through the redirected index");
+    assert_eq!(content.source, "https://s.example/sub/a.md");
+    assert!(content.markdown.contains("body of a"));
 }

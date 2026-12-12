@@ -4,10 +4,11 @@
 //! it links a markdown copy of the requested page.
 //!
 //! Runs after every site reader (a matching reader always wins) and before
-//! the generic fetch. Automatic: one extra request per host and process, the
-//! verdict (found or not served) cached for [`CACHE_TTL`]. A page that is
-//! only listed, with no markdown copy, is fetched the usual way: its llms.txt
-//! entry is a one-line summary, not the page.
+//! the generic fetch. Automatic: for lookups one after another, one extra
+//! request per host and process, the verdict (found or not served) cached for
+//! [`CACHE_TTL`]; two lookups for one host at the same moment may both ask. A
+//! page that is only listed, with no markdown copy, is fetched the usual way:
+//! its llms.txt entry is a one-line summary, not the page.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -16,7 +17,6 @@ use std::time::{Duration, Instant};
 
 use url::Url;
 
-use super::{SiteContent, SiteMetadata};
 use crate::http_client::{AcceleratedClient, SafeFetchConfig};
 
 /// How long a host's verdict is kept.
@@ -25,11 +25,31 @@ pub(crate) const CACHE_TTL: Duration = Duration::from_secs(3600);
 /// Hosts kept at once; the map is cleared when it fills.
 pub(crate) const CACHE_HOSTS: usize = 256;
 
-/// Bound on one llms.txt or markdown-copy request, redirects included.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+/// One bound for the whole optional lookup: the llms.txt and, if it applies,
+/// the markdown copy, redirects included.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Largest body read from one of those requests.
 const MAX_BODY: usize = 512 * 1024;
+
+/// A page served from llms.txt: where it was read, and the text for the
+/// fetch pipeline, with the source named on its first line so every output
+/// shows where it came from.
+#[derive(Debug)]
+pub struct Found {
+    /// The URL the text was read from, after redirects.
+    pub source: String,
+    /// The markdown, starting with the `> Source: llms.txt (...)` line.
+    pub markdown: String,
+}
+
+/// A site's llms.txt as read: the URL it really came from, which relative
+/// links resolve against, and its text.
+#[derive(Debug)]
+pub(crate) struct Index {
+    pub url: String,
+    pub body: String,
+}
 
 /// What a fetch of one URL returned: the URL it ended on, after redirects,
 /// and the decoded body. Status, size and time bounds are the fetcher's job.
@@ -57,46 +77,97 @@ pub(crate) fn has_title(body: &str) -> bool {
         .is_some_and(|line| line.starts_with("# "))
 }
 
-/// Every http(s) link target in `body`, resolved against `base`, fragments
-/// dropped, in order. Links that only point inside the file (`#...`) and
-/// other schemes are left out.
+/// Every http(s) page link in `body`, resolved against `base` (the URL the
+/// file was really read from), fragments dropped, in order. Left out: links
+/// that only point inside the file (`#...`), other schemes, images
+/// (`![alt](src)`), and anything in a code fence or an inline code span. A
+/// destination may be wrapped in angle brackets, which allows spaces.
 pub(crate) fn linked_urls(body: &str, base: &str) -> Vec<String> {
     let Ok(base) = Url::parse(base) else {
         return Vec::new();
     };
     let mut urls = Vec::new();
-    for part in body.split("](").skip(1) {
-        let Some(target) = part
-            .split(')')
-            .next()
-            .and_then(|inside| inside.split_whitespace().next())
-        else {
-            continue;
-        };
-        if target.starts_with('#') {
+    let mut in_fence = false;
+    for line in body.lines() {
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            in_fence = !in_fence;
             continue;
         }
-        if let Ok(mut url) = base.join(target)
-            && matches!(url.scheme(), "http" | "https")
-        {
-            url.set_fragment(None);
-            urls.push(url.to_string());
+        if in_fence {
+            continue;
+        }
+        for destination in link_destinations(line) {
+            if destination.starts_with('#') {
+                continue;
+            }
+            if let Ok(mut url) = base.join(&destination)
+                && matches!(url.scheme(), "http" | "https")
+            {
+                url.set_fragment(None);
+                urls.push(url.to_string());
+            }
         }
     }
     urls
 }
 
-/// Whether `url` names a markdown file (`.md`, any case).
-fn is_markdown(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|url| {
-        std::path::Path::new(url.path())
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-    })
+/// The destinations of the inline links `[text](destination "title")` in one
+/// line, skipping code spans and images.
+fn link_destinations(line: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut in_code = false;
+    for (at, c) in line.char_indices() {
+        if c == '`' {
+            in_code = !in_code;
+            continue;
+        }
+        if c != ']' || in_code || !line[at + 1..].starts_with('(') {
+            continue;
+        }
+        // `![alt](src)` is an image: look at what precedes the `[` that opened.
+        let image = line[..at]
+            .rfind('[')
+            .is_some_and(|open| line[..open].ends_with('!'));
+        let inside = &line[at + 2..];
+        let Some(end) = inside.find(')') else {
+            continue;
+        };
+        if image {
+            continue;
+        }
+        let raw = inside[..end].trim();
+        let target = match raw.strip_prefix('<') {
+            Some(angled) => angled.split('>').next().unwrap_or_default(),
+            None => raw.split_whitespace().next().unwrap_or_default(),
+        };
+        if !target.is_empty() {
+            found.push(target.to_string());
+        }
+    }
+    found
 }
 
-/// How `page_url` is served by the llms.txt at `llms_url` with `body`.
-pub(crate) fn plan(page_url: &str, llms_url: &str, body: &str) -> Use {
+/// The path of the markdown copy of the page at `path`: `.html` becomes `.md`,
+/// a trailing slash is dropped, anything else gets `.md` appended. `None` for
+/// the site root (it has no copy) and for a path that already is markdown.
+fn markdown_path(path: &str) -> Option<String> {
+    let lower = path.to_ascii_lowercase();
+    if path == "/" || lower.ends_with(".md") {
+        return None;
+    }
+    // ASCII lowercasing keeps byte offsets, so `lower` indexes `path`.
+    for page_ext in [".html", ".htm"] {
+        if let Some(stem) = lower.strip_suffix(page_ext) {
+            return Some(format!("{}.md", &path[..stem.len()]));
+        }
+    }
+    Some(format!("{}.md", path.trim_end_matches('/')))
+}
+
+/// How `page_url` is served by the llms.txt read from `index_url` with `body`.
+/// Relative links in the file resolve against `index_url`, the address it was
+/// really read from (after any redirect).
+pub(crate) fn plan(page_url: &str, index_url: &str, body: &str) -> Use {
     let Ok(mut page) = Url::parse(page_url) else {
         return Use::Skip;
     };
@@ -104,14 +175,19 @@ pub(crate) fn plan(page_url: &str, llms_url: &str, body: &str) -> Use {
     if page.path() == "/" && page.query().is_none() {
         return Use::Index;
     }
-    let page = page.to_string();
-    let with_md = format!("{page}.md");
-    let copy = linked_urls(body, llms_url).into_iter().find(|link| {
-        let same_site = Url::parse(link)
-            .is_ok_and(|l| Url::parse(&page).is_ok_and(|p| l.origin() == p.origin()));
-        same_site && is_markdown(link) && (*link == page || *link == with_md)
-    });
-    copy.map_or(Use::Skip, Use::Markdown)
+    // A page that is itself markdown, or the root with a query, is just
+    // fetched. Otherwise its copy is the same URL with `.md` on the path.
+    let Some(path) = markdown_path(page.path()) else {
+        return Use::Skip;
+    };
+    let mut copy = page.clone();
+    copy.set_path(&path);
+    let copy = copy.to_string();
+    if linked_urls(body, index_url).contains(&copy) {
+        Use::Markdown(copy)
+    } else {
+        Use::Skip
+    }
 }
 
 /// The body of `fetched` when it may stand for `requested`: same host after
@@ -121,22 +197,21 @@ pub(crate) fn accept(requested: &str, fetched: &Fetched, need_title: bool) -> Op
     if host(requested)? != host(&fetched.url)? {
         return None;
     }
-    if need_title && !has_title(&fetched.body) {
+    if fetched.body.trim().is_empty() || (need_title && !has_title(&fetched.body)) {
         return None;
     }
     Some(fetched.body.clone())
 }
 
 /// Whether a request may consult llms.txt at all: no cookies (the caller
-/// wants the logged-in page, and cookies never go to another path) and no
-/// page already fetched.
-pub(crate) fn eligible(cookies: Option<&str>, prefetched: bool) -> bool {
-    !prefetched && cookies.is_none_or(|c| c.trim().is_empty())
+/// wants the logged-in page, and cookies never go to another path).
+pub(crate) fn eligible(cookies: Option<&str>) -> bool {
+    cookies.is_none_or(|c| c.trim().is_empty())
 }
 
-/// One host's verdict: when it was taken, and the llms.txt body, or `None`
+/// One host's verdict: when it was taken, and the llms.txt as read, or `None`
 /// for a host that serves none.
-type Verdict = (Instant, Option<Arc<String>>);
+type Verdict = (Instant, Option<Arc<Index>>);
 
 /// Per-host verdicts, keyed by origin.
 type HostCache = Mutex<HashMap<String, Verdict>>;
@@ -156,7 +231,7 @@ pub(crate) enum Cached {
     /// The site was asked and serves no usable llms.txt.
     NotServed,
     /// The site's llms.txt.
-    Served(Arc<String>),
+    Served(Arc<Index>),
 }
 
 impl Cache {
@@ -175,7 +250,7 @@ impl Cache {
     }
 
     /// Records the verdict for `origin`; a full cache is cleared first.
-    pub(crate) fn store(&self, origin: &str, now: Instant, verdict: Option<Arc<String>>) {
+    pub(crate) fn store(&self, origin: &str, now: Instant, verdict: Option<Arc<Index>>) {
         let Ok(mut hosts) = self.hosts.lock() else {
             return;
         };
@@ -186,25 +261,11 @@ impl Cache {
     }
 }
 
-/// The content for a page served from llms.txt, with its source named on the
-/// first line so every caller shows where it came from.
-fn content(source: &str, body: &str) -> SiteContent {
-    let title = body
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .and_then(|line| line.strip_prefix("# "))
-        .map(|t| t.trim().to_string());
-    SiteContent {
+/// The page text with its source named on the first line.
+fn found(source: &str, body: &str) -> Found {
+    Found {
+        source: source.to_string(),
         markdown: format!("> Source: llms.txt ({source})\n\n{body}"),
-        metadata: SiteMetadata {
-            author: None,
-            title,
-            published: None,
-            platform: "llms.txt".to_string(),
-            canonical_url: source.to_string(),
-            media_urls: Vec::new(),
-            engagement: None,
-        },
     }
 }
 
@@ -216,7 +277,7 @@ pub(crate) async fn extract<F, Fut>(
     cache: &Cache,
     now: Instant,
     fetch: &F,
-) -> Option<SiteContent>
+) -> Option<Found>
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Option<Fetched>>,
@@ -228,23 +289,26 @@ where
     let origin = page.origin().ascii_serialization();
     let llms_url = format!("{origin}/llms.txt");
     let index = match cache.lookup(&origin, now) {
-        Cached::Served(body) => body,
+        Cached::Served(index) => index,
         Cached::NotServed => return None,
         Cached::Unknown => {
-            let fetched = fetch(llms_url.clone()).await;
-            let verdict = fetched
-                .and_then(|f| accept(&llms_url, &f, true))
-                .map(Arc::new);
+            let verdict = fetch(llms_url.clone()).await.and_then(|fetched| {
+                let body = accept(&llms_url, &fetched, true)?;
+                Some(Arc::new(Index {
+                    url: fetched.url,
+                    body,
+                }))
+            });
             cache.store(&origin, now, verdict.clone());
             verdict?
         }
     };
-    match plan(page_url, &llms_url, &index) {
-        Use::Index => Some(content(&llms_url, &index)),
+    match plan(page_url, &index.url, &index.body) {
+        Use::Index => Some(found(&index.url, &index.body)),
         Use::Markdown(copy) => {
             let fetched = fetch(copy.clone()).await?;
             let body = accept(&copy, &fetched, false)?;
-            Some(content(&copy, &body))
+            Some(found(&fetched.url, &body))
         }
         Use::Skip => None,
     }
@@ -255,15 +319,16 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 
 /// [`extract`] for a live request, through the shared client: SSRF-checked
 /// (always the default policy: a private-network site has no llms.txt step),
-/// DNS-pinned and redirect-validated, text only, small and quick. Any failure
-/// is `None`; this never changes how the page is fetched afterwards. Not
-/// stable API: public only so the `nab fetch` command can reach it.
+/// DNS-pinned and redirect-validated, text only, small, and bound by one
+/// short deadline for the whole lookup. Any failure is `None`; this never
+/// changes how the page is fetched afterwards. Not stable API: public only so
+/// the `nab fetch` command can reach it.
 pub async fn from_site(
     page_url: &str,
     client: &AcceleratedClient,
     cookies: Option<&str>,
-) -> Option<SiteContent> {
-    if !eligible(cookies, false) {
+) -> Option<Found> {
+    if !eligible(cookies) {
         return None;
     }
     let config = SafeFetchConfig {
@@ -273,35 +338,36 @@ pub async fn from_site(
     };
     let config = &config;
     let fetch = |url: String| async move {
-        let response = tokio::time::timeout(FETCH_TIMEOUT, client.fetch_safe(&url, config))
-            .await
-            .ok()?
-            .ok()?;
-        let text = !response.content_type.to_ascii_lowercase().contains("html");
-        (response.status.is_success() && text).then(|| Fetched {
+        let response = client.fetch_safe(&url, config).await.ok()?;
+        let truncated = response.cap_note().is_some();
+        if !usable(response.status.as_u16(), truncated, &response.content_type) {
+            return None;
+        }
+        Some(Fetched {
             url: response.url.to_string(),
-            body: String::from_utf8_lossy(&response.body).into_owned(),
+            body: decode_text(&response.body)?,
         })
     };
-    extract(
+    let lookup = extract(
         page_url,
         CACHE.get_or_init(Cache::default),
         Instant::now(),
         &fetch,
-    )
-    .await
+    );
+    tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await.ok()?
 }
 
-/// RED stub: the real check rejects empty, blank and non-text bodies.
-#[allow(dead_code)]
+/// The text of a response body: valid UTF-8, not blank, and no NUL byte (a
+/// binary file). Anything else is not a usable llms.txt or markdown copy.
 pub(crate) fn decode_text(bytes: &[u8]) -> Option<String> {
-    Some(String::from_utf8_lossy(bytes).into_owned())
+    let text = std::str::from_utf8(bytes).ok()?;
+    (!text.trim().is_empty() && !text.contains('\0')).then(|| text.to_string())
 }
 
-/// RED stub: the real check wants a complete 200 that is not HTML.
-#[allow(dead_code)]
-pub(crate) fn usable(_status: u16, _truncated: bool, _content_type: &str) -> bool {
-    true
+/// Whether a response may stand for the page: a complete `200` (not a `206`
+/// partial answer, not cut at the size cap) that is not a web page.
+pub(crate) fn usable(status: u16, truncated: bool, content_type: &str) -> bool {
+    status == 200 && !truncated && !content_type.to_ascii_lowercase().contains("html")
 }
 
 #[cfg(test)]

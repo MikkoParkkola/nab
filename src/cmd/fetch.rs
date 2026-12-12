@@ -197,34 +197,68 @@ impl std::str::FromStr for WafMode {
     }
 }
 
-/// Whether the llms.txt step may run for this fetch: a plain `GET` that asks
-/// for nothing else. An explicit choice means the user wants exactly the
-/// request they described, so nab sends no extra one: cookies, custom headers
-/// or a body, `--no-redirect`, a proxy or Tor, and a warm-up all rule it out.
-fn llms_txt_applies(cfg: &FetchConfig, cookie_header: &str, _env_proxy: bool) -> bool {
+/// Whether the request is a plain `GET` of the page: no cookies, custom
+/// headers, body, automatic referer or `--no-redirect`.
+fn plain_get_request(cfg: &FetchConfig, cookie_header: &str) -> bool {
     cfg.method.eq_ignore_ascii_case("GET")
         && cookie_header.is_empty()
         && cfg.custom_headers.is_empty()
         && cfg.data.is_none()
+        && !cfg.auto_referer
         && !cfg.no_redirect
+}
+
+/// Whether the llms.txt step may run for this fetch: a plain `GET` shown as
+/// plain markdown, that asks for nothing else. An explicit choice means the
+/// user wants exactly the request they described, so nab sends no extra one:
+/// a proxy (named, in the environment, or Tor), a warm-up, and any output that
+/// needs the real response (`--headers`, cookie capture, `--diff`, `--links`,
+/// JSON or compact output) all rule it out.
+fn llms_txt_applies(cfg: &FetchConfig, cookie_header: &str, env_proxy: bool) -> bool {
+    plain_get_request(cfg, cookie_header)
+        && matches!(cfg.format, OutputFormat::Full)
+        && !cfg.show_headers
+        && !cfg.capture_cookies
+        && !cfg.show_diff
+        && !cfg.links
         && cfg.proxy.is_none()
         && !cfg.tor
+        && !env_proxy
         && cfg.warmup_url.is_none()
 }
 
-/// RED stub: the real check sees every proxy variable the client reads.
-fn env_proxy_set(_get: impl Fn(&str) -> Option<String>) -> bool {
-    false
+/// Whether a proxy is set in the environment, in any variable the HTTP client
+/// reads (`get` looks a variable up). An empty value counts as unset.
+fn env_proxy_set(get: impl Fn(&str) -> Option<String>) -> bool {
+    [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| get(name).is_some_and(|value| !value.trim().is_empty()))
 }
 
-/// RED stub: the real function turns a screened copy into the response tuple
-/// the normal pipeline takes.
-#[allow(dead_code)]
+/// The response the normal pipeline takes for a llms.txt copy, or `None` when
+/// the copy fails `screen` (the same security screen the pipeline applies):
+/// then the page is fetched the usual way, with no error and no notice.
 fn llms_substitute(
-    _markdown: &str,
-    _screen: impl FnOnce(&str) -> Result<()>,
+    markdown: &str,
+    screen: impl FnOnce(&str) -> Result<()>,
 ) -> Option<FetchResponseTuple> {
-    None
+    screen(markdown).ok()?;
+    Some((
+        reqwest::StatusCode::OK,
+        "llms.txt".to_string(),
+        Vec::new(),
+        "text/markdown; charset=utf-8".to_string(),
+        Vec::new(),
+        bytes::Bytes::from(markdown.to_owned()),
+        None,
+    ))
 }
 
 #[allow(clippy::too_many_lines)] // Orchestration function; splitting would hurt readability
@@ -378,24 +412,15 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // rules are routing directives, so they also skip API providers and fall
     // through to the lower-level fetch path. Cookies + impersonation still
     // apply via fetch_safe/manual request below.
-    if !cfg.raw_html && !is_head && !force_browser_engine && file_destination.is_none() {
+    let plain_markdown_get =
+        !cfg.raw_html && !is_head && !force_browser_engine && file_destination.is_none();
+    if plain_markdown_get {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);
-        let mut site_content = site_router
+        if let Some(site_content) = site_router
             .try_extract(&cfg.url, &client, cookie_opt)
-            .await?;
-        // No reader produced the page: the site's own llms.txt may. Only for a
-        // plain request, and it never changes the outcome of the fetch below.
-        if site_content.is_none()
-            && llms_txt_applies(
-                cfg,
-                &cookie_header,
-                env_proxy_set(|name| std::env::var(name).ok()),
-            )
+            .await?
         {
-            site_content = nab::site::llms_txt::from_site(&cfg.url, &client, cookie_opt).await;
-        }
-        if let Some(site_content) = site_content {
             let (markdown, screen_notice) = nab::security::guard_fetch_output_with_notice(
                 &site_content.markdown,
                 "cli_fetch_site_provider",
@@ -414,6 +439,28 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             return Ok(());
         }
     }
+
+    // No reader produced the page: the site's own llms.txt may supply it. It
+    // only supplies a substitute body: the fetch below is skipped, and the
+    // normal pipeline (conversion, screen, save, output) handles the text as
+    // it would any response. A refused, failed or slow lookup is silent.
+    let llms_copy = if plain_markdown_get
+        && llms_txt_applies(
+            cfg,
+            &cookie_header,
+            env_proxy_set(|name| std::env::var(name).ok()),
+        ) {
+        let found =
+            nab::site::llms_txt::from_site(&cfg.url, &client, non_empty(&cookie_header)).await;
+        found.and_then(|found| {
+            llms_substitute(&found.markdown, |text| {
+                nab::security::guard_fetch_output_with_notice(text, "cli_fetch", &cfg.url)
+                    .map(|_| ())
+            })
+        })
+    } else {
+        None
+    };
 
     // FETCH-STEP: generic-fetch
     let markdown = !cfg.raw_html;
@@ -447,14 +494,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let start = Instant::now();
 
-    let is_simple_get = cfg.method.eq_ignore_ascii_case("GET")
-        && cookie_header.is_empty()
-        && cfg.custom_headers.is_empty()
-        && cfg.data.is_none()
-        && !cfg.auto_referer
-        && !cfg.no_redirect;
+    let is_simple_get = plain_get_request(cfg, &cookie_header);
 
-    let fetched = if is_simple_get {
+    let fetched = if let Some(copy) = llms_copy {
+        copy
+    } else if is_simple_get {
         execute_safe_get(&client, &cfg.url, cfg.show_headers, &cfg.ssrf_policy).await?
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
@@ -908,12 +952,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
         }
     }
 
-    let is_simple_get = cfg.method.eq_ignore_ascii_case("GET")
-        && cookie_header.is_empty()
-        && cfg.custom_headers.is_empty()
-        && cfg.data.is_none()
-        && !cfg.auto_referer
-        && !cfg.no_redirect;
+    let is_simple_get = plain_get_request(cfg, &cookie_header);
 
     let fetched = if is_simple_get {
         execute_safe_get(&client, &cfg.url, cfg.show_headers, &cfg.ssrf_policy).await?

@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
-//! The order `nab fetch` tries its content sources in is one fixed sequence:
-//! the `// FETCH-STEP: <name>` markers in `src/cmd/fetch.rs` and the table in
-//! `docs/fetch-order.md` both list it, and this test pins both to it. Moving a
-//! step in the code, or editing the table without the code, fails here.
+//! The order `nab fetch` documents for its content sources.
+//!
+//! What these tests prove, and no more: the `// FETCH-STEP: <name>` comment
+//! markers in `src/cmd/fetch.rs` appear in the documented order, and the step
+//! table in `docs/fetch-order.md` lists the same names in the same order. They
+//! do not run the fetch and do not prove that each marker sits on the code of
+//! its step: a marker moved with its code, or code moved away from its marker,
+//! is caught only in review. They catch a reordered or renamed marker, and a
+//! table edited without the markers.
 
 use std::fs;
 use std::path::Path;
