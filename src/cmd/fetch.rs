@@ -197,6 +197,21 @@ impl std::str::FromStr for WafMode {
     }
 }
 
+/// Whether the llms.txt step may run for this fetch: a plain `GET` that asks
+/// for nothing else. An explicit choice means the user wants exactly the
+/// request they described, so nab sends no extra one: cookies, custom headers
+/// or a body, `--no-redirect`, a proxy or Tor, and a warm-up all rule it out.
+fn llms_txt_applies(cfg: &FetchConfig, cookie_header: &str) -> bool {
+    cfg.method.eq_ignore_ascii_case("GET")
+        && cookie_header.is_empty()
+        && cfg.custom_headers.is_empty()
+        && cfg.data.is_none()
+        && !cfg.no_redirect
+        && cfg.proxy.is_none()
+        && !cfg.tor
+        && cfg.warmup_url.is_none()
+}
+
 #[allow(clippy::too_many_lines)] // Orchestration function; splitting would hurt readability
 pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // `-o logo.png` asks for the file itself, not its text: skip every path
@@ -351,10 +366,15 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     if !cfg.raw_html && !is_head && !force_browser_engine && file_destination.is_none() {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);
-        if let Some(site_content) = site_router
+        let mut site_content = site_router
             .try_extract(&cfg.url, &client, cookie_opt)
-            .await?
-        {
+            .await?;
+        // No reader produced the page: the site's own llms.txt may. Only for a
+        // plain request, and it never changes the outcome of the fetch below.
+        if site_content.is_none() && llms_txt_applies(cfg, &cookie_header) {
+            site_content = nab::site::llms_txt::from_site(&cfg.url, &client, cookie_opt).await;
+        }
+        if let Some(site_content) = site_content {
             let (markdown, screen_notice) = nab::security::guard_fetch_output_with_notice(
                 &site_content.markdown,
                 "cli_fetch_site_provider",

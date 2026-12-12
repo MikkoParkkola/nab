@@ -247,6 +247,18 @@ async fn the_cache_forgets_everything_when_it_fills() {
     }
     assert!(cache.hosts.lock().unwrap().len() <= CACHE_HOSTS);
     // The newest host survived the clearing; the first did not.
-    assert!(cache.lookup("https://h256.example", now).is_some());
-    assert!(cache.lookup("https://h0.example", now).is_none());
+    assert!(matches!(
+        cache.lookup("https://h256.example", now),
+        Cached::Served(_)
+    ));
+    assert!(matches!(
+        cache.lookup("https://h0.example", now),
+        Cached::Unknown
+    ));
+    // A host stored as serving none is remembered as such.
+    cache.store("https://none.example", now, None);
+    assert!(matches!(
+        cache.lookup("https://none.example", now),
+        Cached::NotServed
+    ));
 }

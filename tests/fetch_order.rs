@@ -41,8 +41,9 @@ fn fetch_order_doc_lists_the_same_steps() {
         .lines()
         .filter_map(|line| {
             let cells: Vec<&str> = line.split('|').map(str::trim).collect();
-            // `| 1 | step-name | what it does |`
-            (cells.len() >= 4 && cells[1].parse::<u8>().is_ok()).then_some(cells[2])
+            // `| 1 | step-name | what it does |`; `then`, not `then_some`:
+            // a line with no `|` has no third cell to index.
+            (cells.len() >= 4 && cells[1].parse::<u8>().is_ok()).then(|| cells[2])
         })
         .collect();
     assert_eq!(steps, ORDER, "step rows in docs/fetch-order.md");

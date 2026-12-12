@@ -148,13 +148,30 @@ pub(crate) struct Cache {
     hosts: HostCache,
 }
 
+/// What the cache knows about one host.
+#[derive(Debug)]
+pub(crate) enum Cached {
+    /// No fresh verdict: ask the site.
+    Unknown,
+    /// The site was asked and serves no usable llms.txt.
+    NotServed,
+    /// The site's llms.txt.
+    Served(Arc<String>),
+}
+
 impl Cache {
-    /// The verdict for `origin` when there is a fresh one (younger than
-    /// [`CACHE_TTL`] at `now`): `Some(None)` is a host known to serve none.
-    pub(crate) fn lookup(&self, origin: &str, now: Instant) -> Option<Option<Arc<String>>> {
-        let hosts = self.hosts.lock().ok()?;
-        let (stamp, verdict) = hosts.get(origin)?;
-        (now.saturating_duration_since(*stamp) < CACHE_TTL).then(|| verdict.clone())
+    /// The fresh verdict for `origin`, if any (younger than [`CACHE_TTL`] at
+    /// `now`).
+    pub(crate) fn lookup(&self, origin: &str, now: Instant) -> Cached {
+        let Ok(hosts) = self.hosts.lock() else {
+            return Cached::Unknown;
+        };
+        match hosts.get(origin) {
+            Some((stamp, verdict)) if now.saturating_duration_since(*stamp) < CACHE_TTL => {
+                verdict.clone().map_or(Cached::NotServed, Cached::Served)
+            }
+            _ => Cached::Unknown,
+        }
     }
 
     /// Records the verdict for `origin`; a full cache is cleared first.
@@ -210,16 +227,18 @@ where
     }
     let origin = page.origin().ascii_serialization();
     let llms_url = format!("{origin}/llms.txt");
-    let index = if let Some(known) = cache.lookup(&origin, now) {
-        known
-    } else {
-        let fetched = fetch(llms_url.clone()).await;
-        let verdict = fetched
-            .and_then(|f| accept(&llms_url, &f, true))
-            .map(Arc::new);
-        cache.store(&origin, now, verdict.clone());
-        verdict
-    }?;
+    let index = match cache.lookup(&origin, now) {
+        Cached::Served(body) => body,
+        Cached::NotServed => return None,
+        Cached::Unknown => {
+            let fetched = fetch(llms_url.clone()).await;
+            let verdict = fetched
+                .and_then(|f| accept(&llms_url, &f, true))
+                .map(Arc::new);
+            cache.store(&origin, now, verdict.clone());
+            verdict?
+        }
+    };
     match plan(page_url, &llms_url, &index) {
         Use::Index => Some(content(&llms_url, &index)),
         Use::Markdown(copy) => {
@@ -234,15 +253,17 @@ where
 /// The one cache for live requests, shared by the whole process.
 static CACHE: OnceLock<Cache> = OnceLock::new();
 
-/// [`extract`] for a live request, through the shared client: SSRF-checked,
-/// DNS-pinned and redirect-validated, text only, small and quick.
-pub(crate) async fn from_site(
+/// [`extract`] for a live request, through the shared client: SSRF-checked
+/// (always the default policy: a private-network site has no llms.txt step),
+/// DNS-pinned and redirect-validated, text only, small and quick. Any failure
+/// is `None`; this never changes how the page is fetched afterwards. Not
+/// stable API: public only so the `nab fetch` command can reach it.
+pub async fn from_site(
     page_url: &str,
     client: &AcceleratedClient,
     cookies: Option<&str>,
-    prefetched: bool,
 ) -> Option<SiteContent> {
-    if !eligible(cookies, prefetched) {
+    if !eligible(cookies, false) {
         return None;
     }
     let config = SafeFetchConfig {

@@ -40,7 +40,8 @@ pub mod google;
 pub mod hackernews;
 pub mod lesswrong;
 pub mod linkedin;
-mod llms_txt;
+#[doc(hidden)]
+pub mod llms_txt;
 mod nordic;
 pub mod rules;
 pub mod substack;
@@ -296,9 +297,7 @@ impl SiteRouter {
         prefetched_html: Option<&[u8]>,
     ) -> Result<Option<SiteContent>> {
         let Some(provider) = self.providers.iter().find(|p| p.matches(url)) else {
-            // No reader for this site: its own llms.txt may serve the page
-            // (the root, or a page it links a markdown copy of).
-            return Ok(llms_txt::from_site(url, client, cookies, prefetched_html.is_some()).await);
+            return Ok(None);
         };
         tracing::debug!("Matched site provider: {}", provider.name());
         match provider
