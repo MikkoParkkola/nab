@@ -153,17 +153,20 @@ impl DrProvider {
                     _ => None,
                 })
         });
-        let from = item
+        let raw_from = item
             .pointer("/customFields/AvailableFrom")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|d| {
-                time::OffsetDateTime::parse(d, &time::format_description::well_known::Rfc3339).ok()
-            });
+            .and_then(serde_json::Value::as_str);
+        let from = raw_from.and_then(|d| {
+            time::OffsetDateTime::parse(d, &time::format_description::well_known::Rfc3339).ok()
+        });
         let access = match restricted {
             Some(true) => Access::GeoBlocked {
                 country: "Denmark",
                 source: "DR marked it IsGeoRestricted",
             },
+            Some(false) if raw_from.is_some() && from.is_none() => {
+                Access::Unknown("DR AvailableFrom is not a date".to_string())
+            }
             Some(false) if from.is_some_and(|f| f > time::OffsetDateTime::now_utc()) => {
                 Access::NotPlayable("DR AvailableFrom is in the future".to_string())
             }

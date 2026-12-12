@@ -102,11 +102,13 @@ impl NrkProvider {
         } else if playability == Some("playable") {
             Access::Streamable
         } else if let Some(state) = playability {
-            let why = value
+            let message = value
                 .pointer("/nonPlayable/endUserMessage")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(state);
-            Access::NotPlayable(format!("NRK says {state}: {why}"))
+                .and_then(serde_json::Value::as_str);
+            Access::NotPlayable(match message {
+                Some(m) => format!("NRK says {state}: {m}"),
+                None => format!("NRK says {state}"),
+            })
         } else {
             Access::Unknown("NRK metadata has no playability".to_string())
         })

@@ -119,9 +119,8 @@ pub(crate) fn render_with(
     let doc = Html::parse_document(html);
     let Some(raw_title) = og(&doc, "og:title")
         .or_else(|| page_title(&doc))
-        .or_else(|| api_title.map(str::to_string))
-        .or_else(|| series.map(|s| s.title.clone()))
-        .filter(|t| !t.is_empty())
+        .or_else(|| api_title.filter(|t| !t.is_empty()).map(str::to_string))
+        .or_else(|| series.map(|s| s.title.clone()).filter(|t| !t.is_empty()))
     else {
         bail!("{} page has no title in its head", service.platform());
     };
@@ -257,9 +256,10 @@ fn lookup(service: Service, url: &str) -> Lookup {
         .unwrap_or_default();
     match (service, segments.as_slice()) {
         (Service::Dr, _) if DrProvider::page_path(url).is_ok() => Lookup::DrPage,
-        (Service::Svt, ["video", ..]) => Lookup::SvtVideo,
+        (Service::Svt, ["video", _, ..]) => Lookup::SvtVideo,
+        (Service::Svt, ["video"]) => Lookup::Nothing,
         (Service::Svt, [_]) | (Service::Nrk, ["serie", _]) => Lookup::SeriesList,
-        (Service::Nrk, ["program", ..]) => Lookup::NrkProgramme,
+        (Service::Nrk, ["program", _, ..]) => Lookup::NrkProgramme,
         (Service::Yle, [_]) => Lookup::YleProgramme,
         _ => Lookup::Nothing,
     }
@@ -690,6 +690,14 @@ mod tests {
             Lookup::SeriesList
         );
         assert_eq!(l(Service::Svt, "https://www.svtplay.se/"), Lookup::Nothing);
+        assert_eq!(
+            l(Service::Svt, "https://www.svtplay.se/video"),
+            Lookup::Nothing
+        );
+        assert_eq!(
+            l(Service::Nrk, "https://tv.nrk.no/program"),
+            Lookup::Nothing
+        );
         assert_eq!(
             l(Service::Nrk, "https://tv.nrk.no/program/NNFA19121226"),
             Lookup::NrkProgramme
