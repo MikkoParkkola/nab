@@ -149,9 +149,9 @@ readability = { version = "0.3", default-features = false }  # Mozilla-style art
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
 
-# PDF extraction (optional - requires pdfium dynamic library). 0.9.7 or later:
-# it keeps chrono (RUSTSEC-2026-0543, unmaintained) behind its off-by-default
-# `dates` feature; 0.9.4 to 0.9.6 pull it in always (MIK-9747).
+# PDF extraction (optional - requires pdfium dynamic library). 0.9.7 or later
+# within 0.9: it keeps chrono (RUSTSEC-2026-0543, unmaintained) behind its
+# off-by-default `dates` feature; 0.9.4 to 0.9.6 pull it in always (MIK-9747).
 pdfium-render = { version = "0.9.7", default-features = true, optional = true }
 
 # FlateDecode (zlib) inflation for the default-build light PDF extractor.
