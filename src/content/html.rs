@@ -1975,95 +1975,10 @@ fn with_page_title(markdown: String, cleaned_html: &str) -> String {
     format!("# {title}\n\n{markdown}")
 }
 
-/// The page's visible title: its first `h1` outside navigation, else a heading
-/// in a `<header>` that sits in `article` or `main`, or that repeats the lead
-/// of the `<title>` tag (so site branding is never taken for the title).
+/// The page's visible title, from the one resolver the extractor also uses
+/// ([`readability::heading_title`]).
 fn page_title(html: &str) -> Option<String> {
-    static H1: LazyLock<Selector> = LazyLock::new(|| Selector::parse("h1").expect("static h1"));
-    static HEADER_HEADING: LazyLock<Selector> = LazyLock::new(|| {
-        Selector::parse("header h1, header h2, header h3").expect("static header heading")
-    });
-    static TITLE: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse("title").expect("static title"));
-
-    let document = scraper::Html::parse_document(html);
-    let in_ancestor = |el: &scraper::ElementRef<'_>, names: &[&str]| {
-        el.ancestors()
-            .filter_map(scraper::ElementRef::wrap)
-            .any(|a| names.contains(&a.value().name()))
-    };
-    // Text as a browser shows it, without permalink anchors (`¶`, `#`),
-    // whitespace collapsed. Adjacent text nodes join without a space; a line
-    // break is one.
-    let visible = |el: scraper::ElementRef<'_>| {
-        let mut text = String::new();
-        for node in el.descendants() {
-            let in_permalink = node
-                .ancestors()
-                .filter_map(scraper::ElementRef::wrap)
-                .any(|a| {
-                    a.value().name() == "a"
-                        && a.value().attr("class").is_some_and(|c| {
-                            c.split_whitespace()
-                                .any(|c| matches!(c, "headerlink" | "anchor" | "permalink"))
-                        })
-                });
-            if in_permalink {
-                continue;
-            }
-            match node.value() {
-                scraper::Node::Text(chunk) => text.push_str(chunk),
-                scraper::Node::Element(e) if e.name() == "br" => text.push(' '),
-                _ => {}
-            }
-        }
-        text.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
-    let in_main = |el: &scraper::ElementRef<'_>| {
-        el.ancestors()
-            .filter_map(scraper::ElementRef::wrap)
-            .any(|a| {
-                matches!(a.value().name(), "article" | "main")
-                    || a.value().attr("role") == Some("main")
-            })
-    };
-    let chrome = |el: &scraper::ElementRef<'_>| in_ancestor(el, &["nav", "aside", "footer"]);
-
-    let lead = document.select(&TITLE).next().map(|t| {
-        let full = visible(t);
-        [" | ", " — ", " – ", " - ", " · "]
-            .iter()
-            .filter_map(|sep| full.find(sep))
-            .min()
-            .map_or(full.clone(), |at| full[..at].to_string())
-    });
-    let text_of = |h: scraper::ElementRef<'_>| Some(visible(h)).filter(|t| !t.is_empty());
-    // Ranked: the article's own h1, a heading in the article's header, a
-    // header heading that repeats the lead of the title tag, then any h1
-    // outside navigation and mastheads.
-    document
-        .select(&H1)
-        .filter(|h| !chrome(h) && in_main(h))
-        .find_map(text_of)
-        .or_else(|| {
-            document
-                .select(&HEADER_HEADING)
-                .filter(|h| !chrome(h) && in_main(h))
-                .find_map(text_of)
-        })
-        .or_else(|| {
-            document
-                .select(&HEADER_HEADING)
-                .filter(|h| !chrome(h))
-                .filter_map(text_of)
-                .find(|t| lead.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(t)))
-        })
-        .or_else(|| {
-            document
-                .select(&H1)
-                .filter(|h| !chrome(h) && !in_ancestor(h, &["header"]))
-                .find_map(text_of)
-        })
+    readability::heading_title(&scraper::Html::parse_document(html))
 }
 
 /// Returns `true` if a line looks like web boilerplate.

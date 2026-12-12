@@ -21,13 +21,15 @@ use crate::content::html::handlers;
 /// Marks a code block in the markdown: `OPEN`, the block's index, `CLOSE`.
 /// The text of the block stays in a per-conversion table ([`Scope`]), so the
 /// line-based clean-ups see a short token, never the code. The marker
-/// characters are private-use code points; [`without_marker_chars`] removes
-/// them from the page first, so page text can never forge a token.
-const OPEN: char = '\u{E000}';
-const CLOSE: char = '\u{E001}';
+/// characters are Unicode noncharacters (U+FDD0 to U+FDEF are never assigned
+/// and not meant for interchange), so icon fonts' private-use characters pass
+/// through untouched; [`without_marker_chars`] replaces the three used here
+/// in the page first, so page text can never forge a token.
+const OPEN: char = '\u{FDD0}';
+const CLOSE: char = '\u{FDD1}';
 /// Ends the language in front of a block's text between
 /// [`normalize_pre_blocks`] and the `<pre>` handler.
-const LANG_END: char = '\u{E002}';
+const LANG_END: char = '\u{FDD2}';
 
 static PRE: LazyLock<Selector> = LazyLock::new(|| Selector::parse("pre").expect("static pre"));
 static CODE: LazyLock<Selector> = LazyLock::new(|| Selector::parse("code").expect("static code"));

@@ -17,7 +17,7 @@
 
 use std::sync::LazyLock;
 
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Selector};
 
 static H1_SELECTOR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("h1").expect("static h1 selector"));
@@ -557,14 +557,124 @@ fn is_unlikely_candidate(element: &scraper::element_ref::ElementRef) -> bool {
         || combined.contains("comment")
 }
 
-/// Extract title from document (`<title>`, `<h1>`, or `OpenGraph`).
-fn extract_title(document: &Html) -> String {
-    // Try <h1> first
-    if let Some(h1) = document.select(&H1_SELECTOR).next() {
-        let title = h1.text().collect::<Vec<_>>().join(" ").trim().to_string();
-        if !title.is_empty() {
-            return title;
+/// Where a heading sits decides whether it can be the page title.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// Inside `article`, `main` or `role="main"`.
+    Article,
+    /// In navigation, an aside or a footer: never a title.
+    Chrome,
+    /// Anywhere else.
+    Other,
+}
+
+fn place_of(el: ElementRef<'_>) -> Place {
+    let mut in_article = false;
+    for ancestor in el.ancestors().filter_map(ElementRef::wrap) {
+        let name = ancestor.value().name();
+        if matches!(name, "nav" | "aside" | "footer") {
+            return Place::Chrome;
         }
+        in_article |=
+            matches!(name, "article" | "main") || ancestor.value().attr("role") == Some("main");
+    }
+    if in_article {
+        Place::Article
+    } else {
+        Place::Other
+    }
+}
+
+fn in_masthead(el: ElementRef<'_>) -> bool {
+    el.ancestors()
+        .filter_map(ElementRef::wrap)
+        .any(|a| a.value().name() == "header")
+}
+
+/// What a reader sees of `el`: permalink anchors left out, text nodes joined
+/// as they are (no space invented between neighbours), `<br>` as a space.
+fn shown_text(el: ElementRef<'_>) -> String {
+    let is_permalink = |a: &scraper::node::Element| {
+        a.name() == "a"
+            && a.classes()
+                .any(|c| matches!(c, "headerlink" | "anchor" | "permalink"))
+    };
+    let mut text = String::new();
+    for node in el.descendants() {
+        let hidden = node
+            .ancestors()
+            .filter_map(|a| a.value().as_element())
+            .any(is_permalink);
+        if hidden {
+            continue;
+        }
+        match node.value() {
+            scraper::Node::Text(chunk) => text.push_str(chunk),
+            scraper::Node::Element(e) if e.name() == "br" => text.push(' '),
+            _ => {}
+        }
+    }
+    normalize_whitespace(&text)
+}
+
+/// The text of a `<title>` before its first site-name separator.
+fn title_lead(document: &Html) -> Option<String> {
+    let full = shown_text(document.select(&TITLE_SELECTOR).next()?);
+    let cut = [" | ", " — ", " – ", " - ", " · "]
+        .iter()
+        .filter_map(|sep| full.find(sep))
+        .min();
+    Some(cut.map_or(full.clone(), |at| full[..at].to_string()))
+}
+
+/// The page's own title, as a heading: the one resolver for the article's
+/// `title` and for the `# Title` line nab puts on top of the markdown.
+/// Ranked, first match wins:
+/// 1. an `h1` inside the article (`article`, `main`, `role="main"`);
+/// 2. a heading of a `<header>` inside the article;
+/// 3. a `<header>` heading equal to the lead of the `<title>` tag, so site
+///    branding is not taken for the title;
+/// 4. any other `h1` that is outside navigation, asides, footers and headers.
+pub(crate) fn heading_title(document: &Html) -> Option<String> {
+    static HEADER_HEADING: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse("header h1, header h2, header h3").expect("static header heading")
+    });
+    let non_empty = |el: ElementRef<'_>| Some(shown_text(el)).filter(|t| !t.is_empty());
+    let lead = title_lead(document);
+
+    let article_h1 = document
+        .select(&H1_SELECTOR)
+        .filter(|h| place_of(*h) == Place::Article)
+        .find_map(non_empty);
+    let article_header = || {
+        document
+            .select(&HEADER_HEADING)
+            .filter(|h| place_of(*h) == Place::Article)
+            .find_map(non_empty)
+    };
+    let branded_header = || {
+        document
+            .select(&HEADER_HEADING)
+            .filter(|h| place_of(*h) != Place::Chrome)
+            .filter_map(non_empty)
+            .find(|t| lead.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(t)))
+    };
+    let plain_h1 = || {
+        document
+            .select(&H1_SELECTOR)
+            .filter(|h| place_of(*h) == Place::Other && !in_masthead(*h))
+            .find_map(non_empty)
+    };
+    article_h1
+        .or_else(article_header)
+        .or_else(branded_header)
+        .or_else(plain_h1)
+}
+
+/// Extract title from document (a heading, `<title>`, or `OpenGraph`).
+fn extract_title(document: &Html) -> String {
+    if let Some(title) = heading_title(document) {
+        return title;
     }
 
     // Try <title>
@@ -634,6 +744,54 @@ mod tests {
             .next()
             .map(|p| p.text().collect::<String>());
         assert_eq!(pre_text.as_deref(), Some("<b>bold</b> & co"));
+    }
+
+    /// MIK-11333 review: one resolver for the title. The article's own `h1`
+    /// beats a masthead heading, a header heading may stand in when it repeats
+    /// the lead of the `<title>` tag, and text nodes join without a space.
+    #[test]
+    fn heading_title_ranks_the_articles_own_heading_first() {
+        let title_of = |html: &str| heading_title(&Html::parse_document(html));
+        assert_eq!(
+            title_of(
+                "<body><header><h1>Site</h1></header><main><h1>Real <span>T</span>itle</h1></main></body>"
+            )
+            .as_deref(),
+            Some("Real Title")
+        );
+        assert_eq!(
+            title_of(
+                "<head><title>Post | Site</title></head><body><header><h2>Site</h2></header><header><h2>Post</h2></header></body>"
+            )
+            .as_deref(),
+            Some("Post")
+        );
+        assert_eq!(
+            title_of("<body><nav><h1>Menu</h1></nav><div><h1>Plain</h1></div></body>").as_deref(),
+            Some("Plain")
+        );
+        assert_eq!(
+            title_of("<body><header><h1>Only masthead</h1></header></body>"),
+            None
+        );
+    }
+
+    /// MIK-11333 review: the language marker written in front of a code
+    /// block's text passes through the readability crate's parse and clean-up.
+    #[test]
+    fn a_code_language_survives_the_readability_crate() {
+        let words = "word ".repeat(60);
+        let html = format!(
+            "<html><body><article><h2>Heading</h2><p>{words}</p><pre><code class=\"language-rust\">fn a() {{\n    1\n}}\n</code></pre><p>{words}</p></article></body></html>"
+        );
+        let article = extract_article(&html, "https://example.org/a").expect("article");
+        assert!(
+            article
+                .content_html
+                .contains("\u{FDD0}rust\u{FDD2}fn a() {\n    1\n}\n"),
+            "{}",
+            article.content_html
+        );
     }
 
     /// MIK-11333 review: an article that holds a code block never takes the

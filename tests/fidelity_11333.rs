@@ -140,10 +140,10 @@ fn pre_in_a_table_cell_keeps_its_text_as_a_fenced_block() {
 
 #[test]
 fn a_page_that_breaks_the_code_placeholders_still_keeps_its_code() {
-    // The page text carries the private-use characters the converter uses
+    // The page text carries the noncharacters the converter uses
     // internally, in a shape that cannot be decoded. The whole pipeline then
     // converts again with the stock handling and no code is dropped.
-    let html = "<html><body><article><p>Intro paragraph that is long enough to count as article text for the extractor, stray \u{E000}x\u{E002}zz\u{E001} marks.</p>\
+    let html = "<html><body><article><p>Intro paragraph that is long enough to count as article text for the extractor, stray \u{FDD0}x\u{FDD2}zz\u{FDD1} marks.</p>\
         <pre><code>let a = 1;\n    let b = 2;</code></pre>\
         <p>Closing paragraph that is also long enough to count as article text for the extractor.</p></article></body></html>";
     for md in [
@@ -186,7 +186,7 @@ fn a_language_label_that_is_a_filtered_word_does_not_delete_the_code() {
 #[test]
 fn a_page_with_the_converters_private_characters_keeps_exact_code() {
     let html = article_page(
-        "<p>stray \u{E000}0\u{E001} and \u{E000}x\u{E002}zz\u{E001} marks</p>\
+        "<p>stray \u{FDD0}0\u{FDD1} and \u{FDD0}x\u{FDD2}zz\u{FDD1} marks</p>\
          <pre><code>def f():\n\n    return 1\n</code></pre>",
     );
     for md in both(&html) {
@@ -204,7 +204,7 @@ fn a_literal_token_equal_to_a_valid_index_is_not_taken_for_a_code_block() {
     // code block. The text must stay text, the real block must appear once,
     // and the conversion must fall back rather than guess.
     let html = article_page(
-        "<p>literal \u{E000}0\u{E001} token</p>\
+        "<p>literal \u{FDD0}0\u{FDD1} token</p>\
          <pre><code>a = 1\n\n    b = 2\n</code></pre>",
     );
     for md in both(&html) {
@@ -213,6 +213,23 @@ fn a_literal_token_equal_to_a_valid_index_is_not_taken_for_a_code_block() {
         assert!(md.contains("literal"), "text dropped: {md:?}");
         assert!(md.contains("token"), "text dropped: {md:?}");
         assert!(md.contains("a = 1\n\n    b = 2"), "code not exact: {md:?}");
+    }
+}
+
+#[test]
+fn the_language_of_a_code_block_survives_the_article_path() {
+    let html = article_page("<pre><code class=\"language-rust\">fn a() {}\n</code></pre>");
+    for md in both(&html) {
+        assert!(md.contains("```rust\nfn a() {}\n```"), "{md:?}");
+    }
+}
+
+#[test]
+fn icon_font_private_use_characters_are_left_alone() {
+    let html = article_page("<p>icon \u{E900} here</p><pre><code>x = 1\n</code></pre>");
+    for md in both(&html) {
+        assert!(md.contains('\u{E900}'), "icon character lost: {md:?}");
+        assert!(md.contains("x = 1"), "{md:?}");
     }
 }
 
