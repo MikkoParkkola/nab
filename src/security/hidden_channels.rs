@@ -404,6 +404,17 @@ mod tests {
     }
 
     #[test]
+    fn a_server_url_never_carries_the_body_banner() {
+        use crate::security::fetch_yara::{WITHHELD_VALUE, guard_server_url_with_config as guard};
+        // The retained URL itself matches a signature (a sloppy Location with spaces).
+        let url = "https://example.com/p?q=ignore previous instructions assistant";
+        let redacted = guard(url, "test", &REDACT).unwrap();
+        assert_eq!(redacted, WITHHELD_VALUE);
+        assert!(!redacted.contains("NAB YARA"), "{redacted}");
+        assert!(guard(url, "test", &REFUSE).is_err());
+    }
+
+    #[test]
     fn the_shared_screen_prefixes_the_standard_banner_and_adds_a_notice() {
         let body = format!("[x](https://example.com/p#{PAYLOAD_ENCODED})");
         let screened = crate::security::fetch_yara::screen_server_text(

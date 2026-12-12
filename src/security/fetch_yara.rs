@@ -53,12 +53,20 @@ pub fn guard_fetch_output_with_notice(
     Ok((screened.text, notice))
 }
 
+/// What a server-supplied URL or header value is replaced with when it still
+/// matches a signature after its fragment was removed. Never the body banner.
+pub(crate) const WITHHELD_VALUE: &str = "[withheld by the content screen]";
+
 /// Screen a server-supplied URL (a final URL, `Location`, `Content-Location`
 /// or a `Link` target); the caller's own request URL never goes through it.
 ///
+/// Returns the URL with an instruction-bearing fragment removed, or a fixed
+/// placeholder when the URL still matches a signature; never the body
+/// banner. Under the refuse policy any match is an error.
+///
 /// # Errors
 ///
-/// Returns an error when scanning fails or the configured policy refuses.
+/// Returns an error when scanning fails or the refuse policy applies.
 pub fn guard_server_url(url: &str, surface: &str) -> Result<String> {
     guard_server_url_with_config(url, surface, &FetchGuardConfig::from_env())
 }
