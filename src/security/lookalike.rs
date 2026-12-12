@@ -183,9 +183,34 @@ const CONFUSABLE: &[(char, char)] = &[
 /// listed domain, and for a host on the listed domain itself or below it.
 #[must_use]
 pub(crate) fn lookalike_of(host: &str) -> Option<&'static str> {
-    // Stub (MIK-8749 RED): nothing is a lookalike.
-    let _ = (host, WELL_KNOWN, CONFUSABLE);
-    None
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let (unicode, decoded) = idna::domain_to_unicode(&host);
+    // No IDN label: an ASCII host is never a homograph.
+    if decoded.is_err() || unicode == host {
+        return None;
+    }
+    let skeleton: String = unicode
+        .chars()
+        .map(|c| {
+            CONFUSABLE
+                .iter()
+                .find(|(from, _)| *from == c)
+                .map_or(c, |(_, to)| *to)
+        })
+        .collect();
+    // A plain IDN (no lookalike character), or one that stays non-ASCII.
+    if skeleton == unicode || !skeleton.is_ascii() {
+        return None;
+    }
+    let own = crate::util::registered_domain(&host)?;
+    let imitated = crate::util::registered_domain(&skeleton)?;
+    if own == imitated {
+        return None;
+    }
+    WELL_KNOWN
+        .iter()
+        .find(|domain| **domain == imitated)
+        .copied()
 }
 
 #[cfg(test)]
