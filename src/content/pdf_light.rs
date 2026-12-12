@@ -633,49 +633,37 @@ enum Recent {
     Other,
 }
 
-/// `#xx`-decoded spelling of a raw name.
-fn decode_name(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut i = 0;
-    while i < raw.len() {
-        let pair = raw.get(i + 1).zip(raw.get(i + 2));
-        match pair.and_then(|(&h, &l)| Some((hex_digit(h)?, hex_digit(l)?))) {
-            Some((h, l)) if raw[i] == b'#' => {
-                out.push((h << 4) | l);
-                i += 3;
-            }
-            _ => {
-                out.push(raw[i]);
-                i += 1;
-            }
-        }
+impl TopDict {
+    /// Whether `/Type` spells the name `want` (`#xx` escapes decoded).
+    fn is_type(&self, want: &[u8]) -> bool {
+        self.ty.as_deref().is_some_and(|v| name_is(v, want))
     }
-    out
 }
 
 impl DictFrame {
     /// A name is the value of the pending key only while that key has none;
     /// otherwise it starts the next key.
     fn name(&mut self, raw: &[u8]) {
-        let name = decode_name(raw);
         if self.key.is_some() && self.vals.is_empty() {
-            self.vals.push(Val::Name(name));
+            self.vals.push(Val::Name(raw.to_vec()));
         } else {
             self.finish_key();
-            self.key = Some(name);
+            self.key = Some(raw.to_vec());
         }
     }
 
     fn finish_key(&mut self) {
         let vals = std::mem::take(&mut self.vals);
-        match (self.key.take().as_deref(), vals.as_slice()) {
-            (Some(b"/Type"), [Val::Name(v)]) => self.dict.ty = Some(v.clone()),
-            (Some(b"/Parent"), _) => self.dict.has_parent = true,
-            (Some(b"/Count"), [Val::Int(n)]) => self.dict.count = usize::try_from(*n).ok(),
-            (Some(b"/Length"), [Val::Int(n)]) => {
+        let Some(key) = self.key.take() else { return };
+        let is = |want: &[u8]| name_is(&key, want);
+        match vals.as_slice() {
+            [Val::Name(v)] if is(b"/Type") => self.dict.ty = Some(v.clone()),
+            _ if is(b"/Parent") => self.dict.has_parent = true,
+            [Val::Int(n)] if is(b"/Count") => self.dict.count = usize::try_from(*n).ok(),
+            [Val::Int(n)] if is(b"/Length") => {
                 self.dict.length = usize::try_from(*n).ok().map(Len::Direct);
             }
-            (Some(b"/Length"), [Val::Int(n), Val::Int(g), Val::R]) => {
+            [Val::Int(n), Val::Int(g), Val::R] if is(b"/Length") => {
                 self.dict.length = usize::try_from(*n)
                     .ok()
                     .zip(usize::try_from(*g).ok())
@@ -706,7 +694,7 @@ impl PageScan {
                 f.finish_key();
                 f.dict.end = pos;
                 if self.stack.is_empty() {
-                    if f.dict.ty.as_deref() == Some(b"/Pages") && !f.dict.has_parent {
+                    if f.dict.is_type(b"/Pages") && !f.dict.has_parent {
                         self.root = Some(f.dict.count);
                     }
                     self.last = Some(f.dict);
@@ -837,14 +825,14 @@ impl PageScan {
     /// objects and append their top-level dictionaries in order. `None` when
     /// it cannot be read in full (other filters, predictors, over budget).
     fn read_objstm(&mut self, stream_dict: &[u8], data: &[u8]) -> Option<()> {
-        if self.last.as_ref()?.ty.as_deref() != Some(b"/ObjStm") {
+        if !self.last.as_ref()?.is_type(b"/ObjStm") {
             return Some(());
         }
-        // An escaped name or a string could hide the filter or its predictor.
-        if stream_dict.contains(&b'#')
-            || stream_dict.contains(&b'(')
-            || window_contains(stream_dict, b"/DecodeParms")
-        {
+        // Decode parameters (a predictor, or a reference to one) are beyond
+        // this reader. The lookup is lexical: a `/DecodeParms` in a comment, a
+        // string or a nested dictionary is not the stream's, and an escaped
+        // spelling of the key is found too.
+        if dict_value(stream_dict, b"/DecodeParms").is_some() {
             return None;
         }
         let limit = self.budget;
@@ -1082,15 +1070,6 @@ fn stream_span(
     })
 }
 
-/// Whether `word` is at the start of `bytes` as a whole keyword (not a prefix
-/// of a longer token such as `endstreamX`).
-fn keyword_at(bytes: &[u8], word: &[u8]) -> bool {
-    bytes.starts_with(word)
-        && bytes
-            .get(word.len())
-            .is_none_or(|&b| is_pdf_delimiter_or_ws(b) || b == b'%')
-}
-
 /// The dictionary's own `/Length` as a whole integer (not `/Length1`, not one
 /// in a nested dictionary, string or comment; `12 0 R` and `3x` are not).
 fn direct_length(dict: &[u8]) -> Option<usize> {
@@ -1103,13 +1082,7 @@ fn direct_length(dict: &[u8]) -> Option<usize> {
 /// Data that holds the word `endstream` does not cut the body short then.
 fn length_end(bytes: &[u8], data_start: usize, len: usize) -> Option<(usize, usize)> {
     let end = data_start.checked_add(len)?;
-    let tail = bytes.get(end..)?;
-    let skip = tail
-        .iter()
-        .take(2)
-        .take_while(|b| matches!(b, b'\r' | b'\n'))
-        .count();
-    keyword_at(&tail[skip..], b"endstream").then_some((end, end + skip + b"endstream".len()))
+    Some((end, endstream_at(bytes, end)?))
 }
 
 /// The `/Filter` of a stream dictionary, as far as the light reader can decode it.
@@ -2164,7 +2137,10 @@ mod tests {
     #[test]
     fn count_pages_stops_at_an_unclosed_string() {
         // The remainder of an unclosed literal string is string data.
-        assert_eq!(count_pages(b"%PDF-1.4\n(unclosed /Type /Page\n"), 0);
+        assert_eq!(
+            count_pages(b"%PDF-1.4\n<< /Type /Pages /Count 2 >>\n(unclosed\n"),
+            0
+        );
     }
 
     #[test]
@@ -3344,10 +3320,9 @@ mod tests {
 
     #[test]
     fn an_embedded_endstream_does_not_expose_data_as_page_objects() {
-        // True count: 1. The stream data holds the word endstream and a fake
-        // page dictionary after it; /Length is an indirect reference, so only
-        // the endstream search is left.
-        let pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Length 9 0 R >>\nstream\nendstream\n<< /Type /Page >>\nendstream\n";
+        // The root is readable; only the /Length (object 9, never defined) is
+        // missing, and the data holds `endstream` and a fake root after it.
+        let pdf = b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\n<< /Length 9 0 R >>\nstream\nendstream\n<< /Type /Pages /Count 7 >>\nendstream\n";
         let n = count_pages(pdf);
         assert_eq!(n, 0, "an unresolved indirect /Length gives no count");
     }
@@ -3372,7 +3347,7 @@ mod tests {
         // Two FlateDecode passes are not decoded by this reader, so the count
         // is unknown (0). A comment ahead of the real filter names a single
         // pass; reading that would give a wrong 1 where the file has 3.
-        let payload = b"<< /Type /Page >>\n<< /Type /Page >>\n";
+        let payload = b"<< /Type /Pages /Count 3 >>\n";
         let deflate = |data: &[u8]| {
             let mut enc =
                 flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
@@ -3380,7 +3355,11 @@ mod tests {
             enc.finish().unwrap()
         };
         let twice = deflate(&deflate(payload));
-        let mut pdf = b"%PDF-1.5\n<< /Type /Page >>\n<< % /Filter /FlateDecode\n /Type /ObjStm /Filter [/FlateDecode /FlateDecode] >>\nstream\n".to_vec();
+        let mut pdf = format!(
+            "%PDF-1.5\n<< /Type /Pages /Count 1 >>\n<< % /Filter /FlateDecode\n /Type /ObjStm /Filter [/FlateDecode /FlateDecode] /Length {} >>\nstream\n",
+            twice.len()
+        )
+        .into_bytes();
         pdf.extend_from_slice(&twice);
         pdf.extend_from_slice(b"\nendstream\n");
         let n = count_pages(&pdf);
@@ -3389,9 +3368,9 @@ mod tests {
 
     #[test]
     fn an_escaped_objstm_name_in_an_unterminated_stream_is_unknown() {
-        // True count: unknown (the object stream is never read). The type name
-        // is written with a # escape, so the plain-name check misses it.
-        let pdf = b"%PDF-1.5\n<< /Type /Page >>\n<< /Type /Obj#53tm /Filter /FlateDecode >>\nstream\nxxxxxxxx";
+        // A readable root; the object stream's name is written with a #
+        // escape and its data never ends (8 bytes, no endstream).
+        let pdf = b"%PDF-1.5\n<< /Type /Pages /Count 1 >>\n<< /Type /Obj#53tm /Filter /FlateDecode /Length 8 >>\nstream\nxxxxxxxx";
         let n = count_pages(pdf);
         assert_eq!(n, 0, "an unreadable object stream must give no count");
     }
@@ -3427,15 +3406,15 @@ mod tests {
         // Not fixed, by decision (MIK-10286): each of these is a PDF this reader
         // does not decode. The count is left out even where a root /Count is
         // visible, which is safe if less helpful.
-        let payload = b"<< /Type /Page >>\n<< /Type /Page >>\n";
+        let payload = b"<< /Type /Pages /Count 3 >>\n";
         let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(payload).unwrap();
         let deflated = enc.finish().unwrap();
         let build = |dict: &[u8]| {
-            let mut pdf = b"%PDF-1.5\n<< /Type /Pages /Count 3 >>\n<< /Type /Page >>\n".to_vec();
+            let mut pdf = b"%PDF-1.5\n<< /Type /Pages /Count 1 >>\n".to_vec();
             pdf.extend_from_slice(b"<< /Type /ObjStm ");
             pdf.extend_from_slice(dict);
-            pdf.extend_from_slice(b" >>\nstream\n");
+            pdf.extend_from_slice(format!(" /Length {} >>\nstream\n", deflated.len()).as_bytes());
             pdf.extend_from_slice(&deflated);
             pdf.extend_from_slice(b"\nendstream\nendobj\n");
             pdf
@@ -3527,7 +3506,7 @@ mod tests {
         let n = count_pages(&crafted_length_pdf("", "3x"));
         assert_eq!(n, 0, "a /Length that is not an integer gives no count");
         // "endstreamX" is not the keyword.
-        let pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Length 3 >>\nstream\nabc\nendstreamX\n<< /Type /Page >>\nendstream\nendobj\n";
+        let pdf = b"%PDF-1.4\n<< /Type /Pages /Count 1 >>\n<< /Length 3 >>\nstream\nabc\nendstreamX\n<< /Type /Pages /Count 7 >>\nendstream\nendobj\n";
         assert_eq!(count_pages(pdf), 0);
     }
 
@@ -3535,9 +3514,9 @@ mod tests {
     fn a_malformed_end_of_file_gives_no_count() {
         // An unclosed string hides the rest of the file; an open dictionary at
         // the end is cut off. Either way the count so far is not the count.
-        let string = b"%PDF-1.4\n<< /Type /Page >>\n(never closed\n<< /Type /Page >>\n";
+        let string = b"%PDF-1.4\n<< /Type /Pages /Count 2 >>\n(never closed\n<< /Type /Page >>\n";
         assert_eq!(count_pages(string), 0);
-        let dict = b"%PDF-1.4\n<< /Type /Page >>\n<< /Type /Page >>\n<< /Open ";
+        let dict = b"%PDF-1.4\n<< /Type /Pages /Count 2 >>\n<< /Open ";
         assert_eq!(count_pages(dict), 0);
     }
 
