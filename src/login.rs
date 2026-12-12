@@ -1936,6 +1936,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mik11287_a_login_page_redirect_to_a_denied_address_is_never_followed() {
+        // The approved server redirects the login page GET to another loopback
+        // port, which the SSRF policy denies: that hop is never requested.
+        let (denied_port, denied) = record_heads(cookie_routes()).await;
+        let hop = format!("http://127.0.0.1:{denied_port}/login");
+        let (port, server) = serve(vec![("/login", redirect("302 Found", &hop))]).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+        let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let client = AcceleratedClient::from_test_session(&entry, server_addr).unwrap();
+
+        let result = flow_using(&url, client, None).login(&url).await;
+
+        assert_eq!(denied.await.unwrap(), Vec::<String>::new());
+        assert_eq!(server.await.unwrap().0, ["GET /login"]);
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
     async fn r2_a_303_then_a_307_never_sends_the_password_again() {
         let (port, server) = serve(vec![
             ("/session", redirect("303 See Other", "/step")),
