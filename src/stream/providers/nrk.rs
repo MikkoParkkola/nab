@@ -35,7 +35,13 @@ impl NrkProvider {
                 return program_id.to_string();
             }
 
-            // For series URLs with episode, return the full path for later handling
+            // /serie/<series>/sesong/<n>/episode/<prfId>: the episode segment is
+            // the programme id itself
+            if let Some(id) = segment_after(url_or_id, "episode").filter(|s| is_prf_id(s)) {
+                return id.to_string();
+            }
+
+            // For series URLs with an episode number, return the full path for later handling
             if url_or_id.contains("/serie/") && url_or_id.contains("/episode/") {
                 // Return series-id/season/episode format
                 let parts: Vec<&str> = url_or_id.split('/').collect();
@@ -73,10 +79,26 @@ impl NrkProvider {
         }
     }
 
+    /// Why a programme with no playable stream cannot be played, from NRK's
+    /// metadata answer for it; the generic message only when the answer does
+    /// not say.
+    fn no_playable_error(metadata_json: &str) -> anyhow::Error {
+        match Self::access_from_json(metadata_json) {
+            Ok(Access::GeoBlocked { country, source }) => {
+                anyhow!("NRK: not streamable outside {country} ({source})")
+            }
+            Ok(Access::Expired { source }) => anyhow!("NRK: expired ({source})"),
+            Ok(Access::NotPlayable(reason)) => anyhow!("NRK: not playable now ({reason})"),
+            _ => anyhow!("No playable content found"),
+        }
+    }
+
     /// Whether NRK lets this network watch `/program/<id>`. Metadata only:
     /// no manifest is read.
     pub(crate) async fn access(&self, url: &str) -> Result<Access> {
-        let id = segment_after(url, "program").ok_or_else(|| anyhow!("not a NRK programme URL"))?;
+        let id = segment_after(url, "program")
+            .or_else(|| segment_after(url, "episode").filter(|s| is_prf_id(s)))
+            .ok_or_else(|| anyhow!("not a NRK programme URL"))?;
         Self::access_from_json(
             &self
                 .fetch_psapi_text(&format!("/playback/metadata/{id}"))
@@ -213,9 +235,13 @@ impl StreamProvider for NrkProvider {
         let playback = self.fetch_playback_manifest(&program_id).await?;
 
         // Find the best playable asset
-        let playable = playback
-            .playable
-            .ok_or_else(|| anyhow!("No playable content found"))?;
+        let Some(playable) = playback.playable else {
+            let metadata = self
+                .fetch_psapi_text(&format!("/playback/metadata/{program_id}"))
+                .await
+                .unwrap_or_default();
+            return Err(Self::no_playable_error(&metadata));
+        };
 
         // Get HLS manifest URL
         let manifest_url = playable
@@ -312,6 +338,14 @@ pub(super) fn parse_iso8601_duration(duration: &str) -> Option<u64> {
     }
 
     if seconds > 0 { Some(seconds) } else { None }
+}
+
+/// Whether `segment` looks like an NRK programme id (`NNFA19121226`: four
+/// capital letters, then letters or digits), as opposed to an episode number.
+pub(crate) fn is_prf_id(segment: &str) -> bool {
+    segment.len() >= 8
+        && segment.bytes().all(|b| b.is_ascii_alphanumeric())
+        && segment.bytes().take(4).all(|b| b.is_ascii_uppercase())
 }
 
 /// Relative `psapi` links of a series' seasons, in the order listed; seasons
@@ -472,6 +506,29 @@ struct NrkWebImage {
 mod tests {
     use super::*;
 
+    /// Trimmed from NRK's real metadata answer for NNFA19121326 (2026-12-13):
+    /// geo-blocked and not yet playable.
+    const GEO_BLOCKED: &str = r#"{"id":"NNFA19121326","playability":"nonPlayable","availability":{"isGeoBlocked":true},"playable":null,"nonPlayable":{"reason":"blocked","endUserMessage":"Kommer i morgen kl. 18:59, men kun tilgjengelig innenfor EØS"}}"#;
+
+    #[test]
+    fn a_geo_blocked_programme_is_named_as_geo_blocked() {
+        let msg = NrkProvider::no_playable_error(GEO_BLOCKED).to_string();
+        assert!(msg.contains("NRK"), "{msg}");
+        assert!(msg.contains("Norway/EEA"), "{msg}");
+        assert!(!msg.contains("No playable content"), "{msg}");
+    }
+
+    #[test]
+    fn other_reasons_are_passed_on_and_an_empty_answer_stays_generic() {
+        let not_geo = r#"{"availability":{"isGeoBlocked":false},"playability":"nonPlayable","nonPlayable":{"endUserMessage":"Utløpt"}}"#;
+        let msg = NrkProvider::no_playable_error(not_geo).to_string();
+        assert!(msg.contains("Utløpt"), "{msg}");
+        for empty in ["", "{}", "not json"] {
+            let msg = NrkProvider::no_playable_error(empty).to_string();
+            assert!(msg.contains("No playable content found"), "{msg}");
+        }
+    }
+
     #[test]
     fn test_extract_program_id() {
         assert_eq!(
@@ -493,6 +550,22 @@ mod tests {
                 "https://tv.nrk.no/serie/nytt-paa-nytt/sesong/59/episode"
             ),
             "episode"
+        );
+    }
+
+    #[test]
+    fn episode_url_with_a_programme_id_resolves_to_that_id() {
+        assert_eq!(
+            NrkProvider::extract_program_id(
+                "https://tv.nrk.no/serie/dagsrevyen/sesong/2024/episode/NNFA19121226?autoplay=true"
+            ),
+            "NNFA19121226"
+        );
+        assert_eq!(
+            NrkProvider::extract_program_id(
+                "https://tv.nrk.no/serie/dagsrevyen/sesong/2024/episode/NNFA19121226"
+            ),
+            "NNFA19121226"
         );
     }
 
