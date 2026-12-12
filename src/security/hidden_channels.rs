@@ -8,10 +8,21 @@
 //! each fragment is decoded and scanned with the same YARA rules as page
 //! text, and a matching fragment is removed from its link.
 
-use crate::security::yara_engine::{FetchGuardConfig, SignatureMatch, YaraEngineError};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::LazyLock;
 
-/// Most fragments scanned in one response.
+use regex::Regex;
+
+use crate::security::yara_engine::{
+    FetchGuardAction, FetchGuardConfig, SignatureMatch, YaraEngineError,
+};
+
+/// Most fragments scanned in one response; later ones are dropped unscanned.
 pub(crate) const MAX_FRAGMENTS: usize = 256;
+
+/// Longest decoded fragment that is scanned.
+const MAX_FRAGMENT_BYTES: usize = 16 * 1024;
 
 /// The body after the fragment screen, and what it removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,13 +49,121 @@ pub(crate) fn screen_fragments_with(
     config: &FetchGuardConfig,
     mut scan: impl FnMut(&str) -> Result<Vec<SignatureMatch>, YaraEngineError>,
 ) -> Result<FragmentScreen, YaraEngineError> {
-    // Stub (MIK-8749 RED): finds nothing, scans nothing, changes nothing.
-    let _ = (config, &mut scan);
-    Ok(FragmentScreen {
+    let unchanged = || FragmentScreen {
         text: body.to_owned(),
         matches: Vec::new(),
         removed: 0,
+    };
+    if config.bypass {
+        return Ok(unchanged());
+    }
+
+    // Distinct decoded fragments seen so far, and whether each one matched.
+    let mut seen: HashMap<String, bool> = HashMap::new();
+    let mut matches: Vec<SignatureMatch> = Vec::new();
+    let mut cuts: Vec<Range<usize>> = Vec::new();
+    let mut capped = false;
+    for span in destination_spans(body) {
+        let destination = &body[span.clone()];
+        let Some(hash) = destination.find('#') else {
+            continue;
+        };
+        let fragment = &destination[hash + 1..];
+        if fragment.is_empty() {
+            continue;
+        }
+        let cut = span.start + hash..span.end;
+        let text = decode_fragment(fragment);
+        if let Some(&hit) = seen.get(&text) {
+            if hit {
+                cuts.push(cut);
+            }
+            continue;
+        }
+        if seen.len() >= MAX_FRAGMENTS || text.len() > MAX_FRAGMENT_BYTES {
+            // Past the work cap a fragment is not scanned: it is dropped.
+            capped = true;
+            cuts.push(cut);
+            continue;
+        }
+        let found = scan(&text)?;
+        let hit = !found.is_empty();
+        seen.insert(text, hit);
+        if hit {
+            matches.extend(found);
+            cuts.push(cut);
+        }
+    }
+    if capped {
+        matches.push(work_cap_match());
+    }
+    if matches.is_empty() {
+        return Ok(unchanged());
+    }
+    if config.action == FetchGuardAction::Refuse {
+        return Err(YaraEngineError::Refused { matches });
+    }
+    Ok(FragmentScreen {
+        text: remove_ranges(body, &cuts),
+        matches,
+        removed: cuts.len(),
     })
+}
+
+/// The fragment as a reader sees it: percent-decoded, with the separators
+/// that stand in for spaces turned into spaces.
+fn decode_fragment(fragment: &str) -> String {
+    let bytes = urlencoding::decode_binary(fragment.as_bytes());
+    String::from_utf8_lossy(&bytes).replace(['+', '-', '_'], " ")
+}
+
+fn work_cap_match() -> SignatureMatch {
+    SignatureMatch {
+        rule_id: "hidden_fragment_work_cap".to_owned(),
+        category: "resource_limit".to_owned(),
+        severity: "medium".to_owned(),
+        description: "More URL fragments than the screen scans in one response".to_owned(),
+        pattern_ids: Vec::new(),
+        ranges: Vec::new(),
+    }
+}
+
+/// `body` without the byte ranges in `cuts` (sorted, not overlapping).
+fn remove_ranges(body: &str, cuts: &[Range<usize>]) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut at = 0;
+    for cut in cuts {
+        out.push_str(&body[at..cut.start]);
+        at = cut.end;
+    }
+    out.push_str(&body[at..]);
+    out
+}
+
+/// Byte ranges of every link destination in `body`, in order and not
+/// overlapping: markdown inline links and images, and `href` / `src`
+/// attribute values.
+fn destination_spans(body: &str) -> Vec<Range<usize>> {
+    static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
+            .expect("the attribute pattern is valid")
+    });
+    let mut spans = crate::content::link_extract::inline_link_destinations(body);
+    for captures in ATTRIBUTE.captures_iter(body) {
+        if let Some(value) = captures.get(1).or_else(|| captures.get(2)) {
+            spans.push(value.range());
+        }
+    }
+    spans.sort_by_key(|span| span.start);
+    let mut end = 0;
+    spans.retain(|span| {
+        let keep = span.start >= end;
+        if keep {
+            end = span.end;
+        }
+        keep
+    });
+    spans
 }
 
 /// [`screen_fragments_with`] using the built-in YARA engine.
