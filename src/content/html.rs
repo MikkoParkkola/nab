@@ -2666,6 +2666,38 @@ mod tests {
     }
 
     #[test]
+    fn rewriting_passes_keep_the_document_shape() {
+        // The passes rebuild the tree; head content, void elements and a
+        // leading newline in `pre` must survive a reparse.
+        let page = "<!DOCTYPE html><html><head><title>T &amp; U</title>\
+            <meta name=\"description\" content=\"a &lt; b\"></head><body>\
+            <noscript>x</noscript><p>a<br>b<img src=\"i.png\" alt=\"q&amp;a\"></p>\
+            <pre>\n\nfirst blank line kept</pre></body></html>";
+        let pre = scraper::Selector::parse("pre").unwrap();
+        let meta = scraper::Selector::parse("meta[name=description]").unwrap();
+        let title = scraper::Selector::parse("title").unwrap();
+        for (name, pass) in rewriting_passes() {
+            let out = pass(page);
+            let doc = scraper::Html::parse_document(&out);
+            let text = |sel: &scraper::Selector| {
+                doc.select(sel)
+                    .next()
+                    .map(|e| e.text().collect::<String>())
+                    .unwrap_or_default()
+            };
+            assert_eq!(text(&title), "T & U", "{name} head title");
+            assert_eq!(
+                doc.select(&meta).next().and_then(|m| m.value().attr("content")),
+                Some("a < b"),
+                "{name} head meta"
+            );
+            assert_eq!(text(&pre), "\nfirst blank line kept", "{name} pre newline");
+            assert!(out.contains("<br>") && out.contains("i.png"), "{name}: {out}");
+            assert!(!out.contains("</br>") && !out.contains("</img>"), "{name}: {out}");
+        }
+    }
+
+    #[test]
     fn strip_hidden_sections_removes_closed_details() {
         let html = r"<html><body>
             <h1>Status</h1>
