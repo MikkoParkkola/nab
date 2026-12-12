@@ -93,7 +93,7 @@ pub(crate) fn linked_urls(body: &str, base: &str) -> Vec<String> {
             in_fence = !in_fence;
             continue;
         }
-        if in_fence {
+        if in_fence || line.len() > MAX_LINE {
             continue;
         }
         for destination in link_destinations(line) {
@@ -111,37 +111,87 @@ pub(crate) fn linked_urls(body: &str, base: &str) -> Vec<String> {
     urls
 }
 
+/// Longest line scanned for links. A llms.txt line is a title or one link; a
+/// longer one is not worth the work, and the cap bounds it. Checked before the
+/// 2 s deadline could act, since this code does not yield.
+const MAX_LINE: usize = 4096;
+
+/// The index just after the next backtick run of exactly `run` backticks at or
+/// after `from`, if there is one: the end of a code span (as in CommonMark, a
+/// span closes only on a run of the same length).
+fn closing_run(bytes: &[u8], from: usize, run: usize) -> Option<usize> {
+    let mut at = from;
+    while at < bytes.len() {
+        if bytes[at] == b'`' {
+            let len = bytes[at..].iter().take_while(|&&b| b == b'`').count();
+            if len == run {
+                return Some(at + len);
+            }
+            at += len;
+        } else {
+            at += 1;
+        }
+    }
+    None
+}
+
 /// The destinations of the inline links `[text](destination "title")` in one
-/// line, skipping code spans and images.
+/// line, skipping code spans and images. One pass, left to right: a link is
+/// found at the `]` of the nearest `[` before it, and scanning goes on after
+/// its closing `)`, so the work is linear in the line.
 fn link_destinations(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
     let mut found = Vec::new();
-    let mut in_code = false;
-    for (at, c) in line.char_indices() {
-        if c == '`' {
-            in_code = !in_code;
-            continue;
-        }
-        if c != ']' || in_code || !line[at + 1..].starts_with('(') {
-            continue;
-        }
-        // `![alt](src)` is an image: look at what precedes the `[` that opened.
-        let image = line[..at]
-            .rfind('[')
-            .is_some_and(|open| line[..open].ends_with('!'));
-        let inside = &line[at + 2..];
-        let Some(end) = inside.find(')') else {
-            continue;
-        };
-        if image {
-            continue;
-        }
-        let raw = inside[..end].trim();
-        let target = match raw.strip_prefix('<') {
-            Some(angled) => angled.split('>').next().unwrap_or_default(),
-            None => raw.split_whitespace().next().unwrap_or_default(),
-        };
-        if !target.is_empty() {
-            found.push(target.to_string());
+    // The last `[` seen and not yet used by a link.
+    let mut open: Option<usize> = None;
+    // Run lengths that already failed to find a closing run: no later run of
+    // that length can find one either, so they are not searched again.
+    let mut unmatched = [false; 64];
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'`' => {
+                let run = bytes[at..].iter().take_while(|&&b| b == b'`').count();
+                let known = unmatched.get(run).copied().unwrap_or(false);
+                match (!known)
+                    .then(|| closing_run(bytes, at + run, run))
+                    .flatten()
+                {
+                    Some(end) => at = end,
+                    None => {
+                        if let Some(slot) = unmatched.get_mut(run) {
+                            *slot = true;
+                        }
+                        at += run;
+                    }
+                }
+            }
+            b'[' => {
+                open = Some(at);
+                at += 1;
+            }
+            b']' if bytes.get(at + 1) == Some(&b'(') => {
+                let inside = at + 2;
+                let Some(len) = line[inside..].find(')') else {
+                    // No `)` left on the line: nothing further can close.
+                    break;
+                };
+                // `![alt](src)` is an image.
+                let image = open.is_some_and(|o| o > 0 && bytes[o - 1] == b'!');
+                if open.is_some() && !image {
+                    let raw = line[inside..inside + len].trim();
+                    let target = match raw.strip_prefix('<') {
+                        Some(angled) => angled.split('>').next().unwrap_or_default(),
+                        None => raw.split_whitespace().next().unwrap_or_default(),
+                    };
+                    if !target.is_empty() {
+                        found.push(target.to_string());
+                    }
+                }
+                open = None;
+                at = inside + len + 1;
+            }
+            _ => at += 1,
         }
     }
     found
@@ -350,20 +400,25 @@ pub async fn from_site(
             body: decode_text(&response.body)?,
         })
     };
-    let lookup = extract(
+    extract_bounded(
         page_url,
         CACHE.get_or_init(Cache::default),
         Instant::now(),
         &fetch,
-    );
-    tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await.ok()?
+        LOOKUP_TIMEOUT,
+    )
+    .await
 }
 
-/// The text of a response body: valid UTF-8, not blank, and no NUL byte (a
-/// binary file). Anything else is not a usable llms.txt or markdown copy.
+/// The text of a response body: valid UTF-8, not blank, no NUL byte (a binary
+/// file), and not a web page: a server may send an HTML error page as
+/// `text/plain`, so a body that starts like a document is refused too.
 pub(crate) fn decode_text(bytes: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(bytes).ok()?;
-    (!text.trim().is_empty() && !text.contains('\0')).then(|| text.to_string())
+    let start: String = text.trim_start().chars().take(14).collect();
+    let start = start.to_ascii_lowercase();
+    let is_page = start.starts_with("<!doctype html") || start.starts_with("<html");
+    (!text.trim().is_empty() && !text.contains('\0') && !is_page).then(|| text.to_string())
 }
 
 /// Whether a response may stand for the page: a complete `200` (not a `206`
@@ -372,9 +427,10 @@ pub(crate) fn usable(status: u16, truncated: bool, content_type: &str) -> bool {
     status == 200 && !truncated && !content_type.to_ascii_lowercase().contains("html")
 }
 
-/// RED stub: the real function also records "not served" when the deadline
-/// passes, so the next lookup in the process does not ask again.
-#[allow(dead_code)]
+/// [`extract`] under one deadline for the whole lookup. When time runs out
+/// before the site has been answered, the host is remembered as not served, so
+/// nothing else in this process asks it again (a good verdict already cached is
+/// never replaced).
 pub(crate) async fn extract_bounded<F, Fut>(
     page_url: &str,
     cache: &Cache,
@@ -386,9 +442,16 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Option<Fetched>>,
 {
-    tokio::time::timeout(limit, extract(page_url, cache, now, fetch))
-        .await
-        .ok()?
+    if let Ok(found) = tokio::time::timeout(limit, extract(page_url, cache, now, fetch)).await {
+        return found;
+    }
+    if let Ok(page) = Url::parse(page_url) {
+        let origin = page.origin().ascii_serialization();
+        if matches!(cache.lookup(&origin, now), Cached::Unknown) {
+            cache.store(&origin, now, None);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

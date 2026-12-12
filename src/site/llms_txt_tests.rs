@@ -438,3 +438,59 @@ async fn a_lookup_that_runs_out_of_time_is_remembered_as_not_served() {
         Cached::NotServed
     ));
 }
+
+#[tokio::test]
+async fn a_slow_markdown_copy_does_not_discard_the_cached_llms_txt() {
+    let cache = Cache::default();
+    let now = Instant::now();
+    let index = Index {
+        url: LLMS.to_string(),
+        body: "# S\n- [A](/docs/a.md)\n".to_string(),
+    };
+    cache.store("https://s.example", now, Some(Arc::new(index)));
+    let never = |_url: String| std::future::pending::<Option<Fetched>>();
+    let found = extract_bounded(
+        "https://s.example/docs/a",
+        &cache,
+        now,
+        &never,
+        Duration::from_millis(20),
+    )
+    .await;
+    assert!(found.is_none());
+    assert!(matches!(
+        cache.lookup("https://s.example", now),
+        Cached::Served(_)
+    ));
+}
+
+#[test]
+fn a_line_under_the_cap_is_scanned_in_linear_time() {
+    // About 3 KB: under the line cap, so the scanner really runs on it.
+    let line = format!("[a{})", "](x".repeat(1_000));
+    let urls = linked_urls(&format!("# S\n{line}\n"), LLMS);
+    let bytes: usize = urls.iter().map(String::len).sum();
+    assert_eq!(urls.len(), 1);
+    assert!(bytes <= 2 * line.len() + 64, "{bytes} bytes of targets");
+}
+
+#[test]
+fn a_line_longer_than_the_cap_is_not_scanned() {
+    let body = format!("# S\n[a](/x.md) {}\n- [b](/y.md)\n", "z".repeat(5_000));
+    // Only the short line's link is found.
+    assert_eq!(linked_urls(&body, LLMS), vec!["https://s.example/y.md"]);
+}
+
+#[test]
+fn many_backtick_runs_of_different_lengths_are_scanned_in_bounded_time() {
+    // Runs of 1, 2, 3, ... backticks separated by spaces, none ever closed by
+    // an equal run: every opener fails to match.
+    let mut line = String::new();
+    for run in 1..=60 {
+        line.push_str(&"`".repeat(run));
+        line.push(' ');
+    }
+    let started = std::time::Instant::now();
+    let _ = linked_urls(&format!("# S\n{line}[ok](/z)\n"), LLMS);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
