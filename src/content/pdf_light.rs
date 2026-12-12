@@ -2923,4 +2923,96 @@ mod tests {
         assert_eq!(count_pages_with_budget(&pdf, 8), 0);
         assert_eq!(count_pages(&pdf), 3);
     }
+
+    // ---- MIK-10286: crafted PDFs. Each fixture must give the true count or
+    // 0 (unknown), never a wrong non-zero count. `ok` states that rule.
+    fn ok(count: usize, truth: usize) -> bool {
+        count == truth || count == 0
+    }
+
+    #[test]
+    fn a_comment_between_type_and_page_does_not_hide_the_page() {
+        // True count: 2. A comment sits between the two names of one page.
+        let pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Type % note\n /Page >>\n";
+        let n = count_pages(pdf);
+        assert!(ok(n, 2), "count {n}, truth 2");
+    }
+
+    #[test]
+    fn an_embedded_endstream_does_not_expose_data_as_page_objects() {
+        // True count: 1. The stream data holds the word endstream and a fake
+        // page dictionary after it; /Length is an indirect reference, so only
+        // the endstream search is left.
+        let pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Length 9 0 R >>\nstream\nendstream\n<< /Type /Page >>\nendstream\n";
+        let n = count_pages(pdf);
+        assert!(ok(n, 1), "count {n}, truth 1");
+    }
+
+    #[test]
+    fn a_nested_length_does_not_cut_the_stream_short() {
+        // True count: 1. The first /Length belongs to a nested dictionary and
+        // lands on the embedded endstream; the real /Length covers all of the data.
+        let data = b"abc\nendstream\n<< /Type /Page >>\n0123456789012345";
+        let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Aux << /Length 3 >> /Length ".to_vec();
+        pdf.extend_from_slice(data.len().to_string().as_bytes());
+        pdf.extend_from_slice(b" >>\nstream\n");
+        pdf.extend_from_slice(data);
+        pdf.extend_from_slice(b"\nendstream\n");
+        let n = count_pages(&pdf);
+        assert!(ok(n, 1), "count {n}, truth 1");
+    }
+
+    #[test]
+    fn a_commented_filter_does_not_stand_in_for_the_real_filter_chain() {
+        // True count: 3 (one outside, two inside). The real chain is two
+        // FlateDecode passes; a comment ahead of it names a single one.
+        let payload = b"<< /Type /Page >>\n<< /Type /Page >>\n";
+        let deflate = |data: &[u8]| {
+            let mut enc =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(data).unwrap();
+            enc.finish().unwrap()
+        };
+        let twice = deflate(&deflate(payload));
+        let mut pdf = b"%PDF-1.5\n<< /Type /Page >>\n<< % /Filter /FlateDecode\n /Type /ObjStm /Filter [/FlateDecode /FlateDecode] >>\nstream\n".to_vec();
+        pdf.extend_from_slice(&twice);
+        pdf.extend_from_slice(b"\nendstream\n");
+        let n = count_pages(&pdf);
+        assert!(ok(n, 3), "count {n}, truth 3");
+    }
+
+    #[test]
+    fn an_escaped_objstm_name_in_an_unterminated_stream_is_unknown() {
+        // True count: unknown (the object stream is never read). The type name
+        // is written with a # escape, so the plain-name check misses it.
+        let pdf = b"%PDF-1.5\n<< /Type /Page >>\n<< /Type /Obj#53tm /Filter /FlateDecode >>\nstream\nxxxxxxxx";
+        let n = count_pages(pdf);
+        assert_eq!(n, 0, "an unreadable object stream must give no count");
+    }
+
+    #[test]
+    fn a_parent_prefixed_key_does_not_turn_the_page_tree_root_into_a_node() {
+        // True count: 1 (the last root says so). The first revision had two
+        // pages; the incremental save keeps them in the file but drops one.
+        let pdf = b"%PDF-1.4\n\
+            1 0 obj << /Type /Pages /Count 2 >> endobj\n\
+            3 0 obj << /Type /Page >> endobj\n\
+            4 0 obj << /Type /Page >> endobj\n\
+            %%EOF\n\
+            1 0 obj << /Type /Pages /ParentTree 9 0 R /Count 1 >> endobj\n\
+            %%EOF\n";
+        let n = count_pages(pdf);
+        assert!(ok(n, 1), "count {n}, truth 1");
+    }
+
+    #[test]
+    fn a_long_string_in_the_structure_scan_is_skipped_not_misread() {
+        // True count: 2. A large string must not change the count (finding 1:
+        // the scan decodes strings it only needs to skip).
+        let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Title (".to_vec();
+        pdf.extend_from_slice(&vec![b'a'; 4 * 1024 * 1024]);
+        pdf.extend_from_slice(b") /Length 5 >>\nstream\nhello\nendstream\n<< /Type /Page >>\n");
+        let n = count_pages(&pdf);
+        assert!(ok(n, 2), "count {n}, truth 2");
+    }
 }
