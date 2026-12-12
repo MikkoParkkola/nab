@@ -1680,6 +1680,52 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// MIK-11286: a session request connects each redirect hop to the
+    /// address the SSRF check approved, never to a fresh DNS answer, and
+    /// keeps the session's cookies. `rebind.test` has no DNS answer of its
+    /// own, so only a connection pinned to the approved address reaches it.
+    #[tokio::test]
+    async fn mik11286_a_session_redirect_hop_connects_to_the_approved_address() {
+        let (target_url, target) = spawn_test_server(1, |request| {
+            assert!(request.starts_with("GET /next "), "{request}");
+            assert!(
+                request.contains("sid=1"),
+                "session cookie missing: {request}"
+            );
+            TestResponse::ok("pinned", "text/plain")
+        })
+        .await;
+        let approved: SocketAddr = target_url
+            .trim_start_matches("http://")
+            .parse()
+            .expect("target address");
+        let hop = format!("http://rebind.test:{}/next", approved.port());
+        let (start_url, start) = spawn_test_server(1, {
+            let hop = hop.clone();
+            move |_| TestResponse::redirect(&hop)
+        })
+        .await;
+        let entry = crate::session::build_transient_entry(Some("sid=1"), Some(&hop)).unwrap();
+        let client = AcceleratedClient::from_session(&entry).unwrap();
+
+        let response = client
+            .request_safe_with_validators(
+                &format!("{start_url}/start"),
+                SafeRequestOptions::default(),
+                loopback_url_allowed_for_tests,
+                move |url: &Url| match url.host_str() {
+                    Some("rebind.test") => Ok(approved),
+                    _ => loopback_redirect_allowed_for_tests(url),
+                },
+            )
+            .await
+            .expect("the pinned hop is reached");
+
+        assert_eq!(response.text_lossy(), "pinned");
+        start.await.unwrap();
+        target.await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_fetch_example_http1_only() {
         let (base_url, server) = spawn_test_server(1, |request| {
