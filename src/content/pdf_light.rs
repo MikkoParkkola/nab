@@ -513,6 +513,7 @@ fn enclosing_dict(region: &[u8], at: usize) -> Option<(usize, usize)> {
     let mut depth = 0usize;
     let mut i = at;
     let open = loop {
+        step();
         if i < 2 {
             return None;
         }
@@ -532,6 +533,7 @@ fn enclosing_dict(region: &[u8], at: usize) -> Option<(usize, usize)> {
     let mut depth = 0usize;
     let mut j = at;
     while j + 1 < region.len() {
+        step();
         if region[j..].starts_with(b"<<") {
             depth += 1;
             j += 2;
@@ -1070,6 +1072,20 @@ fn skip_pdf_ws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// Test hook: counts the scanning steps of the structure walks, so a test can
+/// assert that cost grows linearly with the input without timing anything.
+#[cfg(test)]
+thread_local! {
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One scanning step (a byte examined or skipped by a structure walk).
+#[inline]
+fn step() {
+    #[cfg(test)]
+    STEPS.with(|s| s.set(s.get() + 1));
+}
+
 /// Skip whitespace and `%` comments (a comment runs to the end of the line).
 fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
     loop {
@@ -1078,6 +1094,7 @@ fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
             return i;
         }
         while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            step();
             i += 1;
         }
     }
@@ -3488,5 +3505,149 @@ mod tests {
         let (contents, _) = collect_stream_contents(&pdf).expect("one stream");
         let text = String::from_utf8_lossy(&contents);
         assert!(text.contains("(second)"), "the body was cut short: {text}");
+    }
+
+    // ---- MIK-10286 review round 2: one lexical pass. The cost tests count
+    // scanning steps (no clock): doubling the input must at most triple them.
+    fn steps_of(run: impl FnOnce()) -> usize {
+        STEPS.with(|s| s.set(0));
+        run();
+        STEPS.with(std::cell::Cell::get)
+    }
+
+    fn grows_linearly(build: impl Fn(usize) -> Vec<u8>) {
+        let small = build(1500);
+        let big = build(3000);
+        let a = steps_of(|| {
+            count_pages(&small);
+        });
+        let b = steps_of(|| {
+            count_pages(&big);
+        });
+        assert!(b <= a * 3 + 1000, "steps {a} for n, {b} for 2n: not linear");
+    }
+
+    #[test]
+    fn many_pages_names_in_one_dictionary_cost_linear_time() {
+        // One large dictionary holding many `/Type /Pages` names (in an array,
+        // so none is a key): each used to rescan the whole dictionary.
+        grows_linearly(|n| {
+            let mut pdf = b"%PDF-1.4\n<< /Kids [".to_vec();
+            for _ in 0..n {
+                pdf.extend_from_slice(b" /Type /Pages");
+            }
+            pdf.extend_from_slice(b" ] >>\n");
+            pdf
+        });
+    }
+
+    #[test]
+    fn many_object_headers_before_one_long_comment_cost_linear_time() {
+        // `0 0 obj%` repeated on one line: each header used to skip the whole
+        // rest of the comment line again.
+        grows_linearly(|n| {
+            let mut pdf = b"%PDF-1.4\n".to_vec();
+            for _ in 0..n {
+                pdf.extend_from_slice(b"0 0 obj%");
+            }
+            pdf.extend_from_slice(b"\n<< /Type /Page >>\n");
+            pdf
+        });
+    }
+
+    #[test]
+    fn an_object_like_text_in_a_comment_string_or_stream_does_not_define_a_length() {
+        // True count: 1. The real length object 6 says 40 (the data); lookalike
+        // definitions of object 6 sit in a comment, a string and the stream
+        // data itself and must not override it.
+        let data = b"abc\nendstream\n<< /Type /Page >>\n0123456789";
+        let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n".to_vec();
+        pdf.extend_from_slice(b"% 6 0 obj 3 endobj\n(6 0 obj 3 endobj)\n");
+        pdf.extend_from_slice(b"5 0 obj << /Length 6 0 R >>\nstream\n");
+        pdf.extend_from_slice(data);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n6 0 obj\n");
+        pdf.extend_from_slice(data.len().to_string().as_bytes());
+        pdf.extend_from_slice(b"\nendobj\n");
+        assert_eq!(count_pages(&pdf), 1);
+    }
+
+    #[test]
+    fn a_double_greater_than_in_a_comment_does_not_hide_a_revised_root() {
+        // True count: 2. The revised root has `>>` inside a comment before its
+        // /Count; reading the dictionary end from raw bytes would cut it off.
+        let pdf = b"%PDF-1.4\n\
+            1 0 obj << /Type /Pages /Count 3 >> endobj\n\
+            3 0 obj << /Type /Page >> endobj\n\
+            4 0 obj << /Type /Page >> endobj\n\
+            5 0 obj << /Type /Page >> endobj\n\
+            %%EOF\n\
+            1 0 obj << /Type /Pages % a comment with >> in it\n /Count 2 >> endobj\n\
+            %%EOF\n";
+        assert_eq!(count_pages(pdf), 2);
+    }
+
+    #[test]
+    fn an_escaped_pages_or_page_name_is_read_as_what_it_spells() {
+        // True count: 2 (two pages, one written /Pa#67e). A root whose /Type
+        // is /Pa#67es counts as a root.
+        let leaves = b"%PDF-1.4\n<< /Type /Page >>\n<< /Type /Pa#67e >>\n";
+        assert_eq!(count_pages(leaves), 2);
+        let root = b"%PDF-1.4\n<< /Type /Pa#67es /Count 4 >>\n<< /Type /Page >>\n";
+        assert_eq!(count_pages(root), 4);
+    }
+
+    #[test]
+    fn junk_after_the_final_eof_does_not_discard_a_complete_file() {
+        // True count: 2. Real files carry trailing bytes after %%EOF; an
+        // unmatched parenthesis or `<<` there must not cost the count.
+        let tail = [&b"(stray"[..], &b"<< stray"[..], &b"\x00\x00<<"[..]];
+        for junk in tail {
+            let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Type /Page >>\n%%EOF\n".to_vec();
+            pdf.extend_from_slice(junk);
+            assert_eq!(count_pages(&pdf), 2, "junk {junk:?}");
+        }
+    }
+
+    #[test]
+    fn a_plus_sign_and_nul_or_form_feed_separators_are_accepted() {
+        // True count: 3. /Count +3, and NUL / form feed between the tokens of
+        // a stream end and an indirect length.
+        let plus = b"%PDF-1.4\n<< /Type /Pages /Count +3 >>\n";
+        assert_eq!(count_pages(plus), 3);
+        let data = b"abc";
+        let mut pdf = b"%PDF-1.4\n<< /Type /Page >>\n<< /Length\x0c3 >>\nstream\n".to_vec();
+        pdf.extend_from_slice(data);
+        pdf.extend_from_slice(b"\nendstream\x00endobj\n");
+        assert_eq!(count_pages(&pdf), 1);
+    }
+
+    #[test]
+    fn a_length_object_redefined_by_an_incremental_update_keeps_both_streams_readable() {
+        // True count: 1. Object 5 and its length object 6 are written twice
+        // (an incremental update); each stream is confirmed by its own value.
+        let (first, second) = (b"abc".as_slice(), b"abcdefghij".as_slice());
+        let mut pdf =
+            b"%PDF-1.4\n<< /Type /Page >>\n5 0 obj << /Length 6 0 R >>\nstream\n".to_vec();
+        pdf.extend_from_slice(first);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n6 0 obj ");
+        pdf.extend_from_slice(first.len().to_string().as_bytes());
+        pdf.extend_from_slice(b" endobj\n%%EOF\n5 0 obj << /Length 6 0 R >>\nstream\n");
+        pdf.extend_from_slice(second);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n6 0 obj ");
+        pdf.extend_from_slice(second.len().to_string().as_bytes());
+        pdf.extend_from_slice(b" endobj\n%%EOF\n");
+        assert_eq!(count_pages(&pdf), 1);
+    }
+
+    #[test]
+    fn empty_strings_and_an_escape_at_the_end_of_a_string_are_bounded_right() {
+        assert_eq!(parse_literal_string(b"()"), Some((String::new(), 2)));
+        assert_eq!(parse_hex_string(b"<>"), Some((String::new(), 2)));
+        // `\\` before the closing parenthesis is an escaped backslash, so the
+        // parenthesis closes the string.
+        let (text, used) = parse_literal_string(b"(a\\\\)tail").unwrap();
+        assert_eq!((text.as_str(), used), ("a\\", 5));
+        assert_eq!(skip_literal_string(b"(a\\\\)tail"), Some(5));
+        assert_eq!(skip_literal_string(b"(a\\)"), None);
     }
 }
