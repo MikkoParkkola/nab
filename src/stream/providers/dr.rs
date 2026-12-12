@@ -173,16 +173,25 @@ impl DrProvider {
             Some(false) => Access::Streamable,
             None => Access::Unknown("DR page has no usable IsGeoRestricted flag".to_string()),
         };
-        let show_id = text(item, "id").unwrap_or_default();
+        // The series id is the `slug_id` the page path ends in, so it can be
+        // handed back to `list_series`. A show page's first item can be its
+        // latest season (live: type `season`), so the show id is the numeric
+        // end of that slug, not the item's own id.
+        let path = text(&value, "path").unwrap_or_default();
+        let slug = path
+            .rsplit('/')
+            .next()
+            .unwrap_or_else(|| text(item, "id").unwrap_or_default());
+        let is_show_page = path.starts_with("/serie/");
+        let show_id = if is_show_page {
+            slug.rsplit('_').next().unwrap_or(slug)
+        } else {
+            text(item, "id").unwrap_or_default()
+        };
         let mut episodes = Vec::new();
         collect_episodes(&value, show_id, &mut episodes);
         episodes.sort_by_key(|e| (e.season_number, e.episode_number));
-        // The series id is the `slug_id` the page path ends in, so it can be
-        // handed back to `list_series`.
-        let slug = text(&value, "path")
-            .and_then(|p| p.rsplit('/').next())
-            .unwrap_or(show_id);
-        let series = (text(item, "type") == Some("show")).then(|| SeriesInfo {
+        let series = (is_show_page || text(item, "type") == Some("show")).then(|| SeriesInfo {
             id: slug.to_string(),
             title: text(item, "title").unwrap_or_default().to_string(),
             episodes,

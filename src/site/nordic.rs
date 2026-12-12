@@ -50,6 +50,14 @@ impl Service {
         }
     }
 
+    /// Prefix the site puts before `og:title` (DR: "DRTV - Show").
+    fn title_prefix(self) -> &'static str {
+        match self {
+            Self::Dr => "DRTV - ",
+            Self::Yle | Self::Svt | Self::Nrk => "",
+        }
+    }
+
     /// Suffix the site appends to `og:title`.
     fn title_suffix(self) -> &'static str {
         match self {
@@ -126,8 +134,9 @@ pub(crate) fn render_with(
     };
     let title = raw_title
         .strip_suffix(service.title_suffix())
-        .unwrap_or(&raw_title)
-        .to_string();
+        .unwrap_or(&raw_title);
+    let title = title.strip_prefix(service.title_prefix()).unwrap_or(title);
+    let title = title.to_string();
     let description = og(&doc, "og:description");
     let image = og(&doc, "og:image");
 
@@ -745,6 +754,20 @@ mod tests {
 
     #[test]
     fn api_title_fills_in_for_a_head_without_one() {
+        let head = "<html><head><title>DRTV - Simon Superkanin</title></head></html>";
+        let out = render(
+            Service::Dr,
+            "https://www.dr.dk/drtv/serie/a_1",
+            head,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out.markdown.starts_with("# Simon Superkanin\n"),
+            "{}",
+            out.markdown
+        );
         let out = render_with(
             Service::Dr,
             "https://www.dr.dk/drtv/episode/a_1",
