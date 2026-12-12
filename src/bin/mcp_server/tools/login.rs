@@ -639,7 +639,17 @@ mod tests {
             .iter()
             .any(|name| std::env::var_os(name).is_some())
         {
-            eprintln!("skipped: an SSRF opt-out variable is set");
+            // `eprintln!` is banned by clippy.toml; a failed write is ignored.
+            use std::io::Write as _;
+            let set: Vec<&str> = [nab::ALLOW_PRIVATE_ENV, nab::ALLOWLIST_ENV]
+                .into_iter()
+                .filter(|name| std::env::var_os(name).is_some())
+                .collect();
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED mik11287 test: SSRF opt-out env set: {}",
+                set.join(", ")
+            );
             return;
         }
         let (url, seen) = record_requests().await;
