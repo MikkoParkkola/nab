@@ -633,7 +633,9 @@ pub(crate) fn apply_diff_with_store(
     url: &str,
     markdown: &str,
 ) -> (String, bool) {
-    apply_diff_with_screen(store, url, markdown, |old| old.screened("mcp_diff_baseline"))
+    apply_diff_with_screen(store, url, markdown, |old| {
+        old.screened("mcp_diff_baseline")
+    })
 }
 
 /// The same with the baseline screen passed in; `None` from it means refused.
@@ -645,10 +647,7 @@ pub(crate) fn apply_diff_with_screen(
 ) -> (String, bool) {
     let new_snap = ContentSnapshot::new(url, markdown, std::time::SystemTime::now());
 
-    let output = match store
-        .load_latest_snapshot(url)
-        .map(|old| screen(&old))
-    {
+    let output = match store.load_latest_snapshot(url).map(|old| screen(&old)) {
         Some(Some(old_snap)) if old_snap.content_unchanged(&new_snap) => {
             let _ = store.save_snapshot(url, &new_snap);
             "No changes since last fetch".to_owned()
@@ -664,8 +663,7 @@ pub(crate) fn apply_diff_with_screen(
         Some(None) => {
             // The screen refused the baseline: report it, diff nothing.
             let _ = store.save_snapshot(url, &new_snap);
-            "The stored baseline was withheld by the content screen; no diff this time."
-                .to_owned()
+            "The stored baseline was withheld by the content screen; no diff this time.".to_owned()
         }
         None => {
             let _ = store.save_snapshot(url, &new_snap);

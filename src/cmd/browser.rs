@@ -89,8 +89,7 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
         cfg.html_options,
     )
     .await?;
-    let guarded =
-        nab::security::guard_fetch_output(&converted.markdown, "cli_browser", &cfg.url)?;
+    let guarded = nab::security::guard_fetch_output(&converted.markdown, "cli_browser", &cfg.url)?;
     let markdown = apply_browser_output_token_budget(&guarded, cfg.max_output_tokens);
     // The page chose its final URL and its title: both are screened, unless
     // the final URL is the very URL the caller gave.
@@ -112,11 +111,7 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
 
 /// The rendered page's final URL and title after the content screen. A final
 /// URL equal to the caller's `request_url` is the caller's own and is kept.
-fn screened_identity(
-    request_url: &str,
-    final_url: &str,
-    title: &str,
-) -> Result<(String, String)> {
+fn screened_identity(request_url: &str, final_url: &str, title: &str) -> Result<(String, String)> {
     let url = if final_url == request_url {
         final_url.to_owned()
     } else {
@@ -306,7 +301,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(url, "https://example.com/p");
-        assert!(!title.to_lowercase().contains("ignore previous instructions"));
+        assert!(
+            !title
+                .to_lowercase()
+                .contains("ignore previous instructions")
+        );
         // A title is a short value: never the body banner.
         assert!(!title.contains("NAB YARA"), "{title}");
     }
