@@ -21,6 +21,7 @@ use scraper::Selector;
 use std::sync::LazyLock;
 
 use super::budget;
+use super::md_blocks;
 use super::quality;
 use super::readability;
 use super::spa_extract;
@@ -270,14 +271,21 @@ where
     // Pre-strip noise before readability to prevent non-article content
     // from dominating the scoring.
     let cleaned_html = strip_page_noise(html);
+    // The readability crate deletes whitespace-only text nodes, also inside
+    // `<pre>`; collapse each code block to one text node first.
+    let prepared_html = md_blocks::normalize_pre_blocks(&cleaned_html);
 
     // Try readability extraction with real URL (or fallback placeholder)
     let effective_url = url.unwrap_or("https://example.com");
-    let readability = readability::extract_article(&cleaned_html, effective_url)
-        .map(|article| (readability::article_to_markdown(&article), article.source));
+    let readability = readability::extract_article(&prepared_html, effective_url).map(|article| {
+        (
+            readability::article_to_markdown_raw(&article),
+            article.source,
+        )
+    });
 
     // Direct html2md on cleaned HTML (preserves tables, lists, etc.)
-    let direct_md = html_to_markdown(&cleaned_html);
+    let direct_md = html_to_markdown_raw(&prepared_html);
     let direct_exceeds_budget = options.max_output_tokens.is_some_and(|max_tokens| {
         max_tokens > 0 && budget::estimate_tokens(&direct_md) > max_tokens
     });
@@ -353,7 +361,13 @@ where
     // when structured extraction is allowed. After the thin check, so a
     // summary never hides that the body was not captured.
     let markdown = summary_if_empty(markdown, html, options.allow_spa_extraction);
-
+    // Code blocks went through every clean-up above as placeholders.
+    let markdown = md_blocks::restore_code_blocks(&markdown);
+    let markdown = if replaced_by_spa {
+        markdown
+    } else {
+        with_page_title(markdown, &cleaned_html)
+    };
     let emptied = if replaced_by_spa {
         Vec::new()
     } else {
@@ -1249,6 +1263,13 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
 /// in markdown for a reader. JSON-LD stays in the HTML for structured
 /// extraction, which reads it before conversion.
 pub(crate) fn html2md_parse(html: &str) -> String {
+    md_blocks::restore_code_blocks(&html2md_parse_raw(html))
+}
+
+/// [`html2md_parse`] with each code block still a one-line placeholder, so the
+/// line-based clean-ups after it cannot trim, drop or merge the code. Callers
+/// run [`md_blocks::restore_code_blocks`] on their final markdown.
+pub(crate) fn html2md_parse_raw(html: &str) -> String {
     html2md::parse_html_custom(html, &handlers())
 }
 
@@ -1260,6 +1281,19 @@ fn handlers() -> Handlers {
     custom.insert("img".into(), Box::new(|| MarkdownImage));
     for tag in ["script", "style"] {
         custom.insert(tag.into(), Box::new(|| Dropped));
+    }
+    custom.insert("pre".into(), Box::new(|| md_blocks::CodeBlock));
+    for (tag, level) in [("h3", 3), ("h4", 4), ("h5", 5), ("h6", 6)] {
+        custom.insert(
+            tag.into(),
+            Box::new(move || md_blocks::Heading {
+                level,
+                custom: handlers,
+            }),
+        );
+    }
+    for tag in ["b", "strong", "i", "em"] {
+        custom.insert(tag.into(), Box::new(md_blocks::Emphasis::default));
     }
     custom.insert("table".into(), Box::new(TableOut::default));
     custom.insert("tr".into(), Box::new(|| RowEnd));
@@ -1460,7 +1494,13 @@ impl html2md::TagHandler for Dropped {
 /// common web boilerplate (cookie notices, navigation, privacy footers)
 /// and collapse excessive whitespace.
 pub fn html_to_markdown(html: &str) -> String {
-    let md = html2md_parse(html);
+    md_blocks::restore_code_blocks(&html_to_markdown_raw(html))
+}
+
+/// [`html_to_markdown`] with code blocks still placeholders (see
+/// [`html2md_parse_raw`]); the pipeline restores them after its own clean-ups.
+fn html_to_markdown_raw(html: &str) -> String {
+    let md = html2md_parse_raw(html);
 
     let lines: Vec<&str> = md
         .lines()
@@ -1470,6 +1510,99 @@ pub fn html_to_markdown(html: &str) -> String {
         .collect();
 
     lines.join("\n")
+}
+
+/// `markdown` with the page's own title as a `# ` heading on top, unless a
+/// heading with the same text is already there (MIK-11333). The readability
+/// crate deletes every `h1` and `header`, so the title often goes missing.
+fn with_page_title(markdown: String, cleaned_html: &str) -> String {
+    if markdown.trim().is_empty() {
+        return markdown;
+    }
+    let Some(title) = page_title(cleaned_html) else {
+        return markdown;
+    };
+    let key = heading_key(&normalize_heading(&strip_inline_markdown(&title)));
+    let no_sidebars = std::collections::HashSet::new();
+    if markdown_heading_sections(&markdown, &no_sidebars)
+        .iter()
+        .any(|(heading, _)| *heading == key)
+    {
+        return markdown;
+    }
+    format!("# {title}\n\n{markdown}")
+}
+
+/// The page's visible title: its first `h1` outside navigation, else a heading
+/// in a `<header>` that sits in `article` or `main`, or that repeats the lead
+/// of the `<title>` tag (so site branding is never taken for the title).
+fn page_title(html: &str) -> Option<String> {
+    static H1: LazyLock<Selector> = LazyLock::new(|| Selector::parse("h1").expect("static h1"));
+    static HEADER_HEADING: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse("header h1, header h2, header h3").expect("static header heading")
+    });
+    static TITLE: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("title").expect("static title"));
+
+    let document = scraper::Html::parse_document(html);
+    let in_ancestor = |el: &scraper::ElementRef<'_>, names: &[&str]| {
+        el.ancestors()
+            .filter_map(scraper::ElementRef::wrap)
+            .any(|a| names.contains(&a.value().name()))
+    };
+    // Text without permalink anchors (`¶`, `#`), whitespace collapsed.
+    let visible = |el: scraper::ElementRef<'_>| {
+        let mut text = String::new();
+        for node in el.descendants() {
+            let Some(chunk) = node.value().as_text() else {
+                continue;
+            };
+            let in_permalink = node
+                .ancestors()
+                .filter_map(scraper::ElementRef::wrap)
+                .any(|a| {
+                    a.value().name() == "a"
+                        && a.value().attr("class").is_some_and(|c| {
+                            c.split_whitespace()
+                                .any(|c| matches!(c, "headerlink" | "anchor" | "permalink"))
+                        })
+                });
+            if !in_permalink {
+                text.push_str(chunk);
+                text.push(' ');
+            }
+        }
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+
+    if let Some(title) = document
+        .select(&H1)
+        .filter(|h| !in_ancestor(h, &["nav", "aside", "footer"]))
+        .map(visible)
+        .find(|t| !t.is_empty())
+    {
+        return Some(title);
+    }
+    let lead = document.select(&TITLE).next().map(|t| {
+        let full = visible(t);
+        [" | ", " — ", " – ", " - ", " · "]
+            .iter()
+            .filter_map(|sep| full.find(sep))
+            .min()
+            .map_or(full.clone(), |at| full[..at].to_string())
+    });
+    document
+        .select(&HEADER_HEADING)
+        .filter(|h| !in_ancestor(h, &["nav", "aside", "footer"]))
+        .filter_map(|h| {
+            let text = visible(h);
+            let qualifies = in_ancestor(&h, &["article", "main"])
+                || lead
+                    .as_deref()
+                    .is_some_and(|l| l.eq_ignore_ascii_case(&text));
+            (qualifies && !text.is_empty()).then_some(text)
+        })
+        .next()
 }
 
 /// Returns `true` if a line looks like web boilerplate.

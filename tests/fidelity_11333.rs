@@ -114,12 +114,11 @@ fn a_title_the_page_already_shows_is_not_repeated() {
 }
 
 #[test]
-fn pre_in_a_table_cell_keeps_its_text_and_the_table_shape() {
+fn pre_in_a_table_cell_keeps_its_text_as_a_fenced_block() {
+    // A table holding a pre is a layout table: nab flattens it to text, and
+    // the code stays a fenced block with its exact lines.
     let html = "<html><body><table><tr><th>a</th><th>b</th></tr><tr><td><pre>x = 1\ny = 2</pre></td><td>z</td></tr></table></body></html>";
     let md = html_to_markdown(html);
-    assert!(
-        md.contains("x = 1") && md.contains("y = 2") && md.contains("z"),
-        "{md}"
-    );
-    assert!(!md.contains("```"), "fence inside a table cell: {md}");
+    assert!(md.contains("```\nx = 1\ny = 2\n```"), "{md}");
+    assert!(md.contains('z'), "{md}");
 }

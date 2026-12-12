@@ -143,7 +143,13 @@ pub fn extract_article(html: &str, url: &str) -> Option<Article> {
 /// Convert an extracted article into compact markdown.
 #[must_use]
 pub fn article_to_markdown(article: &Article) -> String {
-    let md = crate::content::html::html2md_parse(&article.content_html);
+    super::md_blocks::restore_code_blocks(&article_to_markdown_raw(article))
+}
+
+/// [`article_to_markdown`] with code blocks still one-line placeholders: the
+/// trim and blank-line rebuild below would otherwise rewrite the code.
+pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
+    let md = crate::content::html::html2md_parse_raw(&article.content_html);
     let lines: Vec<&str> = md
         .lines()
         .map(str::trim)
