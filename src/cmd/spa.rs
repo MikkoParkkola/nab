@@ -37,7 +37,7 @@ pub struct SpaConfig {
 pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
     // Guarded (MIK-11358): every connection and redirect hop is vetted under
     // the environment's SSRF policy, and the first URL is refused up front.
-    let (policy, route) = (nab::SsrfPolicy::from_env(), nab::Route::from_env());
+    let (policy, route) = (nab::SsrfPolicy::from_env(), nab::Route::Environment);
     let client = if cfg.force_http1 {
         AcceleratedClient::new_guarded_http1_only(policy, nab::Redirects::Follow, route)?
     } else {

@@ -2231,6 +2231,29 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn the_environment_route_resolves_here_only_what_a_proxy_carries() {
+        use hyper_util::client::proxy::matcher::Matcher;
+        let check = NameCheck::Environment(Arc::new(
+            Matcher::builder()
+                .all("http://proxy.example:3128")
+                .no("direct.example")
+                .build(),
+        ));
+        let carried = Url::parse("http://far.example/").unwrap();
+        let no_proxy = Url::parse("http://direct.example/").unwrap();
+        // A proxy resolves the carried name: checked here. A NO_PROXY host
+        // goes direct: the client's resolver vets it.
+        assert!(check.resolves_here(&carried));
+        assert!(!check.resolves_here(&no_proxy));
+        assert!(NameCheck::ResolveHere.resolves_here(&no_proxy));
+        assert!(!NameCheck::Resolver.resolves_here(&carried));
+        assert!(!NameCheck::LiteralsOnly.resolves_here(&carried));
+        assert!(check.resolver_applies() && NameCheck::Resolver.resolver_applies());
+        assert!(!NameCheck::ResolveHere.resolver_applies());
+        assert!(!NameCheck::LiteralsOnly.resolver_applies());
+    }
+
     // ─── Existing tests ──────────────────────────────────────────────────
 
     #[tokio::test]

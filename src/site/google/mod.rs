@@ -187,15 +187,11 @@ impl SiteProvider for GoogleWorkspaceProvider {
 async fn fetch_export(export_url: &str, cookie_header: &str) -> Result<bytes::Bytes> {
     // Guarded like every nab client (MIK-11358): connections resolve through
     // the SSRF policy and each redirect hop is checked.
-    let policy = crate::ssrf::SsrfPolicy::from_env();
-    let route = crate::http_client::Route::from_env();
-    let resolve_names = matches!(route, crate::http_client::Route::Proxy(_));
-    let hop_policy = policy.clone();
-    let builder = crate::http_client::guard_resolver(
-        crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2),
-        &policy,
-        &route,
+    let guard = crate::http_client::SsrfGuard::new(
+        crate::ssrf::SsrfPolicy::from_env(),
+        &crate::http_client::Route::Environment,
     );
+    let builder = guard.apply(crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2));
     let google_client = builder
         .gzip(true)
         .brotli(true)
@@ -203,9 +199,7 @@ async fn fetch_export(export_url: &str, cookie_header: &str) -> Result<bytes::By
             let url = attempt.url().to_string();
             if url.contains("accounts.google.com") || url.contains("/signin") {
                 attempt.stop()
-            } else if let Err(error) =
-                crate::http_client::check_redirect_hop(attempt.url(), &hop_policy, resolve_names)
-            {
+            } else if let Err(error) = guard.check_hop(attempt.url()) {
                 attempt.error(error)
             } else {
                 attempt.follow()

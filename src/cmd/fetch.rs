@@ -1813,7 +1813,7 @@ pub(super) fn build_client(
     let route = match proxy {
         Some(url) => nab::Route::Proxy(url.to_owned()),
         None if tor => nab::Route::Tor,
-        None => nab::Route::from_env(),
+        None => nab::Route::Environment,
     };
 
     match AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, route) {
