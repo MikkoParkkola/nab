@@ -199,12 +199,29 @@ pub async fn fetch_media_as_markdown(
 
 // ─── Internals ─────────────────────────────────────────────────────────────────
 
+/// Largest ID3 tag the sniffer skips (bytes).
+const MAX_ID3_BYTES: usize = 16 * 1024 * 1024;
+
 /// ffmpeg demuxer name for a self-contained audio file, read from its first
 /// bytes. Playlists (HLS, concat) and anything unknown are refused, because
 /// their demuxers can open other files or URLs.
 fn sniff_audio_format(head: &[u8]) -> Result<&'static str> {
+    // An ID3 tag can precede MP3 or ADTS AAC frames: skip it (bounded), sniff the frame.
+    if let [b'I', b'D', b'3', _, _, flags, s0, s1, s2, s3, ..] = head {
+        let size = [s0, s1, s2, s3]
+            .iter()
+            .fold(0_usize, |acc, b| (acc << 7) | usize::from(**b & 0x7F));
+        let footer = if flags & 0x10 != 0 { 10 } else { 0 };
+        let tag_len = 10 + size + footer;
+        if tag_len <= MAX_ID3_BYTES
+            && let Some([0xFF, b1, ..]) = head.get(tag_len..)
+            && b1 & 0xF6 == 0xF0
+        {
+            return Ok("aac");
+        }
+        return Ok("mp3");
+    }
     let format = match head {
-        [b'I', b'D', b'3', ..] => "mp3",
         [0xFF, b1, ..] if b1 & 0xF6 == 0xF0 => "aac",
         [0xFF, b1, ..] if b1 & 0xE0 == 0xE0 => "mp3",
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => "mov",
@@ -233,8 +250,15 @@ fn sniff_audio_format(head: &[u8]) -> Result<&'static str> {
     Ok(format)
 }
 
+/// Longest audio nab converts, in seconds.
+const MAX_AUDIO_SECONDS: u64 = 4 * 60 * 60;
+/// Size of 16 kHz mono 16-bit PCM for [`MAX_AUDIO_SECONDS`]; a WAV this big
+/// means ffmpeg stopped at the duration cap.
+const MAX_WAV_BYTES: u64 = MAX_AUDIO_SECONDS * 16_000 * 2;
+
 /// Convert an audio file to 16 kHz mono WAV via ffmpeg. `format` forces the
 /// demuxer; local files only, so a container cannot pull in other protocols.
+/// Output is capped at [`MAX_AUDIO_SECONDS`] and a little over [`MAX_WAV_BYTES`].
 async fn convert_to_wav(input: &Path, output: &Path, format: Option<&str>) -> Result<()> {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-protocol_whitelist", "file"]);
@@ -251,6 +275,10 @@ async fn convert_to_wav(input: &Path, output: &Path, format: Option<&str>) -> Re
             "1",
             "-c:a",
             "pcm_s16le",
+            "-t",
+            &MAX_AUDIO_SECONDS.to_string(),
+            "-fs",
+            &(MAX_WAV_BYTES + 1024 * 1024).to_string(),
             output.to_str().context("non-UTF-8 output path")?,
             "-y",
         ])
@@ -260,11 +288,22 @@ async fn convert_to_wav(input: &Path, output: &Path, format: Option<&str>) -> Re
         .await
         .context("spawn ffmpeg")?;
 
-    if status.success() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("ffmpeg conversion failed: {status}"))
+    if !status.success() {
+        return Err(anyhow::anyhow!("ffmpeg conversion failed: {status}"));
     }
+    let len = std::fs::metadata(output)
+        .context("read converted WAV")?
+        .len();
+    anyhow::ensure!(
+        !hit_audio_cap(len),
+        "the audio is longer than {} hours; refusing to transcribe a partial file",
+        MAX_AUDIO_SECONDS / 3600
+    );
+    Ok(())
+}
+
+fn hit_audio_cap(wav_len: u64) -> bool {
+    wav_len >= MAX_WAV_BYTES
 }
 
 // ─── yt-dlp attempt policy (MIK-11314) ─────────────────────────────────────────
@@ -445,10 +484,16 @@ fn failure_message(failure: &YtdlpFailure) -> String {
     format!("{} failed: {detail}", failure.program)
 }
 
-/// Strip userinfo, query and fragment from every `http(s)` URL anywhere in
-/// `text`; a URL that does not parse is replaced outright. A URL ends at
-/// whitespace, a quote, an angle bracket or the start of the next URL.
+/// Reduce every `http(s)` URL anywhere in `text` to `scheme://host[:port]` plus
+/// its path. A URL that does not parse becomes `<url>`; a path that looks like
+/// it carries a secret or another URL (quote, space, `http`, `%2F%2F`, `@`, `=`)
+/// becomes `/<redacted>`: an ambiguous span is never kept in part. A URL ends
+/// at whitespace, an angle bracket or the start of the next URL; quotes belong
+/// to the URL, so an apostrophe cannot cut a query short.
 fn sanitize_urls(text: &str) -> String {
+    const SUSPECT_PATH: &[&str] = &[
+        "'", "%27", "\"", " ", "%22", "%20", "http", "%2f%2f", "@", "%40", "=", "%3d",
+    ];
     let lower = text.to_ascii_lowercase();
     let mut starts: Vec<usize> = lower
         .match_indices("http://")
@@ -461,20 +506,25 @@ fn sanitize_urls(text: &str) -> String {
     for (n, &start) in starts.iter().enumerate() {
         let next = starts.get(n + 1).copied().unwrap_or(text.len());
         let stop = text[start..]
-            .find(|c: char| c.is_whitespace() || "'\"<>".contains(c))
+            .find(|c: char| c.is_whitespace() || "<>".contains(c))
             .map_or(text.len(), |i| start + i);
         let span = &text[start..stop.min(next)];
-        let core = span.trim_end_matches(|c: char| ")],.;:".contains(c));
+        let core = span.trim_end_matches(|c: char| ")],.;:'\"".contains(c));
         out.push_str(&text[pos..start]);
         match url::Url::parse(core) {
-            Ok(mut u) => {
-                let _ = u.set_username("");
-                let _ = u.set_password(None);
-                u.set_query(None);
-                u.set_fragment(None);
-                out.push_str(u.as_str());
+            Ok(u) if u.host_str().is_some() => {
+                let path = u.path();
+                let path_lower = path.to_ascii_lowercase();
+                let path = if SUSPECT_PATH.iter().any(|s| path_lower.contains(s)) {
+                    "/<redacted>"
+                } else {
+                    path
+                };
+                let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+                let host = u.host_str().unwrap_or_default();
+                let _ = write!(out, "{}://{host}{port}{path}", u.scheme());
             }
-            Err(_) => out.push_str("<url>"),
+            _ => out.push_str("<url>"),
         }
         pos = start + core.len();
     }
@@ -1054,13 +1104,40 @@ mod tests {
     #[test]
     fn plain_audio_gets_an_explicit_demuxer() {
         let ok = |b: &[u8]| sniff_audio_format(b).ok();
-        assert_eq!(ok(b"ID3\x04\0\0\0"), Some("mp3"));
+        assert_eq!(ok(b"ID3\x04\0\0\0\0\0\0\xFF\xFB\x90"), Some("mp3"));
+        // an ID3 tag (here 4 bytes) before ADTS AAC frames is still AAC
+        assert_eq!(ok(b"ID3\x04\0\0\0\0\0\x04abcd\xFF\xF1\x50"), Some("aac"));
         assert_eq!(ok(&[0xFF, 0xFB, 0x90, 0]), Some("mp3"));
         assert_eq!(ok(&[0xFF, 0xF1, 0x50, 0x80]), Some("aac"));
         assert_eq!(ok(b"\0\0\0\x20ftypM4A "), Some("mov"));
         assert_eq!(ok(b"OggS\0\x02"), Some("ogg"));
         assert_eq!(ok(b"RIFF\x24\0\0\0WAVEfmt "), Some("wav"));
         assert_eq!(ok(b"fLaC\0\0\0\x22"), Some("flac"));
+    }
+
+    #[test]
+    fn ambiguous_url_spans_keep_only_the_host() {
+        // an apostrophe, an embedded URL or a path secret must not leave a fragment
+        for text in [
+            "failed https://h.example/it's/x?sig=SECRET end",
+            "failed https://h.example/go/http%3A%2F%2Fb.example%2Fx?q=SECRET",
+            "failed https://h.example/a;sig=SECRET?q=1",
+            "failed https://h.example/u@SECRET/x",
+        ] {
+            let out = sanitize_urls(text);
+            assert!(!out.contains("SECRET"), "{out}");
+            assert!(out.contains("https://h.example/<redacted>"), "{out}");
+        }
+        assert_eq!(
+            sanitize_urls("x https://h.example:8443/a/b.mp3?t=1 y"),
+            "x https://h.example:8443/a/b.mp3 y"
+        );
+    }
+
+    #[test]
+    fn a_wav_at_the_duration_cap_is_an_error() {
+        assert!(!hit_audio_cap(MAX_WAV_BYTES - 1));
+        assert!(hit_audio_cap(MAX_WAV_BYTES));
     }
 
     #[test]
