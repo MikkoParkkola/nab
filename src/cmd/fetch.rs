@@ -398,7 +398,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && !cfg.no_redirect;
 
     let fetched = if is_simple_get {
-        execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
+        execute_safe_get(&client, &cfg.url, cfg.show_headers, &cfg.ssrf_policy).await?
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
@@ -1210,7 +1210,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
         && !cfg.no_redirect;
 
     let fetched = if is_simple_get {
-        execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
+        execute_safe_get(&client, &cfg.url, cfg.show_headers, &cfg.ssrf_policy).await?
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
@@ -1247,6 +1247,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
 async fn execute_safe_get(
     client: &AcceleratedClient,
     url: &str,
+    show_headers: bool,
     ssrf_policy: &nab::SsrfPolicy,
 ) -> Result<FetchResponseTuple> {
     let config = SafeFetchConfig::default();
@@ -1268,9 +1269,11 @@ async fn execute_safe_get(
         .map(|(_, v)| v.clone())
         .collect();
 
-    // Always kept: WAF detection reads them (AWS announces its challenge in a
-    // header). They are printed only under `--headers`.
-    let resp_headers = safe_resp.headers.clone();
+    let resp_headers = if show_headers {
+        safe_resp.headers.clone()
+    } else {
+        Vec::new()
+    };
 
     let cap_note = safe_resp.cap_note();
     Ok((
@@ -1397,9 +1400,11 @@ async fn execute_manual_request(
         .map(|(_, v)| v.clone())
         .collect();
 
-    // Always kept: WAF detection reads them (AWS announces its challenge in a
-    // header). They are printed only under `--headers`.
-    let resp_headers: Vec<(String, String)> = safe_resp.headers.clone();
+    let resp_headers: Vec<(String, String)> = if cfg.show_headers {
+        safe_resp.headers.clone()
+    } else {
+        Vec::new()
+    };
 
     let cap_note = safe_resp.cap_note();
     Ok((
