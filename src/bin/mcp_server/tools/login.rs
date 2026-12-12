@@ -602,28 +602,46 @@ mod tests {
     }
 
     /// MIK-11287: the login tool refuses an address the other tools refuse,
-    /// with their error, before any request.
+    /// with their error, before any request: a loopback login page, and an
+    /// OAuth URL (checked before the OAuth branch) whose host does not
+    /// resolve.
     #[tokio::test]
     async fn mik11287_the_login_tool_refuses_a_loopback_url_before_any_request() {
         let (url, seen) = record_requests().await;
-        let tool = super::LoginTool {
-            url: url.clone(),
-            cookies: None,
-            session: None,
-        };
+        let oauth = "https://mik11287-nonexistent.github.com/login/oauth/authorize".to_owned();
+        assert!(crate::elicitation::is_oauth_redirect(&oauth));
 
-        let error = tool.run(None).await.expect_err("loopback is refused");
+        for url in [url, oauth] {
+            let tool = super::LoginTool {
+                url: url.clone(),
+                cookies: None,
+                session: None,
+            };
 
+            let error = tool.run(None).await.expect_err("refused");
+
+            let expected = crate::helpers::validate_tool_url(&url).expect_err("denied");
+            assert_eq!(error.to_string(), expected.to_string(), "{url}");
+        }
         assert_eq!(seen.await.unwrap(), Vec::<String>::new());
-        let expected = crate::helpers::validate_tool_url(&url).expect_err("denied");
-        assert_eq!(error.to_string(), expected.to_string());
     }
 
     /// MIK-11287: a login without a named session still approves every hop
-    /// under the SSRF policy, the first GET included, so a redirect to a
-    /// denied address is refused by the same step.
+    /// under the SSRF policy, here the first GET; the redirect hops go
+    /// through the same step (see the lib test of a denied redirect).
     #[tokio::test]
     async fn mik11287_a_login_without_a_session_approves_every_hop() {
+        // The hop guard reads the env opt-outs; with one set, loopback may be
+        // allowed on purpose, so the claim does not hold. There is no env
+        // lock in this crate, and clearing a variable while other tests run
+        // is unsound, so the test stands down instead.
+        if [nab::ALLOW_PRIVATE_ENV, nab::ALLOWLIST_ENV]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            eprintln!("skipped: an SSRF opt-out variable is set");
+            return;
+        }
         let (url, seen) = record_requests().await;
         let mut note = String::new();
         let (client, _entry) = super::login_client(None, &url, &mut note)

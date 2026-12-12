@@ -1938,9 +1938,11 @@ mod tests {
     #[tokio::test]
     async fn mik11287_a_login_page_redirect_to_a_denied_address_is_never_followed() {
         // The approved server redirects the login page GET to another loopback
-        // port, which the SSRF policy denies: that hop is never requested.
-        let (denied_port, denied) = record_heads(cookie_routes()).await;
-        let hop = format!("http://127.0.0.1:{denied_port}/login");
+        // port, which the SSRF policy denies: that hop is refused by the
+        // policy, never requested. The denied listener stays bound for the
+        // whole attempt, so a connection would wait in its backlog.
+        let denied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop = format!("http://{}/login", denied.local_addr().unwrap());
         let (port, server) = serve(vec![("/login", redirect("302 Found", &hop))]).await;
         let url = format!("http://127.0.0.1:{port}/login");
         let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
@@ -1949,9 +1951,14 @@ mod tests {
 
         let result = flow_using(&url, client, None).login(&url).await;
 
-        assert_eq!(denied.await.unwrap(), Vec::<String>::new());
+        let wait = std::time::Duration::from_millis(100);
+        assert!(
+            tokio::time::timeout(wait, denied.accept()).await.is_err(),
+            "the denied hop was requested"
+        );
         assert_eq!(server.await.unwrap().0, ["GET /login"]);
-        assert!(result.is_err());
+        let message = result.expect_err("the hop is denied").to_string();
+        assert!(message.contains("SSRF blocked"), "{message}");
     }
 
     #[tokio::test]
