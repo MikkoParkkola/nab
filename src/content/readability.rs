@@ -616,6 +616,12 @@ mod tests {
             .next()
             .and_then(|a| a.value().attr("href"));
         assert_eq!(href, Some("/q?a=1&b=<2>"));
+        let pre = Selector::parse("pre").unwrap();
+        let pre_text = doc
+            .select(&pre)
+            .next()
+            .map(|p| p.text().collect::<String>());
+        assert_eq!(pre_text.as_deref(), Some("<b>bold</b> & co"));
     }
 
     /// MIK-9752 review: indentation between elements is not text, so it

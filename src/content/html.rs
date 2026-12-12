@@ -796,6 +796,37 @@ fn is_jsonld_script(script: &scraper::ElementRef<'_>) -> bool {
         })
 }
 
+/// Detach the nodes in `ids` from the tree. `html`, `head` and `body` are never
+/// detached, whatever matched them: a page whose `<body class="cookie-consent">`
+/// matches a noise marker keeps its article. Only the outermost of nested nodes
+/// are detached; the rest leave with them.
+fn detach_nodes(document: &mut scraper::Html, ids: &std::collections::HashSet<ego_tree::NodeId>) {
+    let structural = |id: &ego_tree::NodeId| {
+        document.tree.get(*id).is_some_and(|node| {
+            node.value()
+                .as_element()
+                .is_some_and(|el| matches!(el.name(), "html" | "head" | "body"))
+        })
+    };
+    let removable: std::collections::HashSet<_> =
+        ids.iter().copied().filter(|id| !structural(id)).collect();
+    let outermost: Vec<_> = removable
+        .iter()
+        .copied()
+        .filter(|id| {
+            document
+                .tree
+                .get(*id)
+                .is_some_and(|node| !node.ancestors().any(|a| removable.contains(&a.id())))
+        })
+        .collect();
+    for id in outermost {
+        if let Some(mut node) = document.tree.get_mut(id) {
+            node.detach();
+        }
+    }
+}
+
 /// Detach the nodes in `exclude` (at any depth, so nested `<details>` inside
 /// wrappers or table cells go too) and serialize what is left with the
 /// parser's own serializer, which escapes text and attribute values. Returns
@@ -808,23 +839,7 @@ fn rebuild_document_excluding(
     if exclude.is_empty() {
         return original_html.to_string();
     }
-    // Only the outermost excluded nodes: a node under an already detached
-    // ancestor goes with it.
-    let outermost: Vec<_> = exclude
-        .iter()
-        .copied()
-        .filter(|id| {
-            document
-                .tree
-                .get(*id)
-                .is_some_and(|node| !node.ancestors().any(|a| exclude.contains(&a.id())))
-        })
-        .collect();
-    for id in outermost {
-        if let Some(mut node) = document.tree.get_mut(id) {
-            node.detach();
-        }
-    }
+    detach_nodes(&mut document, exclude);
     document.html()
 }
 
@@ -1227,7 +1242,7 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     let tags = document.select(&ANCHORS).filter(|a| {
         before_title.contains(&a.id()) && a.value().attr("href").is_some_and(is_medium_tag_link)
     });
-    let remove: Vec<ego_tree::NodeId> = tags
+    let remove: std::collections::HashSet<ego_tree::NodeId> = tags
         .chain(document.select(&CONTROLS))
         .filter(|el| !holds_content(el))
         .map(|el| el.id())
@@ -1235,11 +1250,7 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     if remove.is_empty() {
         return std::borrow::Cow::Borrowed(html);
     }
-    for id in remove {
-        if let Some(mut node) = document.tree.get_mut(id) {
-            node.detach();
-        }
-    }
+    detach_nodes(&mut document, &remove);
     std::borrow::Cow::Owned(document.html())
 }
 
@@ -2543,7 +2554,7 @@ mod tests {
         <div class="cookie-banner">accept</div>
         <p>Example:</p>
         <pre><code>&lt;script&gt;alert(1)&lt;/script&gt; &amp; more</code></pre>
-        <a href="/q?a=1&amp;b=&lt;2&gt;" title="say &quot;hi&quot; &amp; &lt;bye&gt;">link</a>
+        <a href="/q?a=1&amp;b=&lt;2&gt;" title="say &quot;hi&quot; &amp; &lt;bye&gt; &amp;copy;">link</a>
     </body></html>"#;
 
     type NamedPass = (&'static str, fn(&str) -> String);
@@ -2588,7 +2599,7 @@ mod tests {
             assert_eq!(a.value().attr("href"), Some("/q?a=1&b=<2>"), "{name}");
             assert_eq!(
                 a.value().attr("title"),
-                Some("say \"hi\" & <bye>"),
+                Some("say \"hi\" & <bye> &copy;"),
                 "{name}"
             );
         }
@@ -2596,17 +2607,30 @@ mod tests {
 
     #[test]
     fn rewriting_passes_keep_the_document_shape() {
-        // The passes rebuild the tree; head content, void elements and a
-        // leading newline in `pre` must survive a reparse.
+        // Each pass removes its own target and rebuilds the rest of the tree:
+        // doctype, head content, void elements and the pre text must survive
+        // a reparse.
         let page = "<!DOCTYPE html><html><head><title>T &amp; U</title>\
             <meta name=\"description\" content=\"a &lt; b\"></head><body>\
-            <noscript>x</noscript><p>a<br>b<img src=\"i.png\" alt=\"q&amp;a\"></p>\
+            <noscript>hid-den</noscript><script>emb-ed()</script>\
+            <div class=\"cookie-banner\">noi-se</div>\
+            <p>a<br>b<img src=\"i.png\" alt=\"q&amp;a\"></p>\
             <pre>\n\nfirst blank line kept</pre></body></html>";
         let pre = scraper::Selector::parse("pre").unwrap();
         let meta = scraper::Selector::parse("meta[name=description]").unwrap();
         let title = scraper::Selector::parse("title").unwrap();
         for (name, pass) in rewriting_passes() {
             let out = pass(page);
+            let target = match name {
+                "hidden" => "hid-den",
+                "embedded" => "emb-ed",
+                _ => "noi-se",
+            };
+            assert!(!out.contains(target), "{name} kept its target: {out}");
+            assert!(
+                out.to_ascii_lowercase().starts_with("<!doctype html>"),
+                "{name} lost the doctype: {out}"
+            );
             let doc = scraper::Html::parse_document(&out);
             let text = |sel: &scraper::Selector| {
                 doc.select(sel)
@@ -2639,6 +2663,15 @@ mod tests {
                 "{name}: {out}"
             );
         }
+    }
+
+    #[test]
+    fn a_noise_class_on_body_does_not_drop_the_article() {
+        let html = r#"<html class="cookie-consent"><head class="advisories"><title>T</title></head><body class="cookie-consent"><article><p>Article text stays.</p></article><div class="cookie-banner">banner</div></body></html>"#;
+        let out = strip_noise_sections(html);
+        assert!(out.contains("Article text stays."), "{out}");
+        assert!(out.contains("<title>T</title>"), "{out}");
+        assert!(!out.contains("banner"), "{out}");
     }
 
     #[test]
