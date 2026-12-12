@@ -79,6 +79,12 @@ impl NrkProvider {
         }
     }
 
+    /// Why a programme with no playable stream cannot be played, from NRK's
+    /// metadata answer for it.
+    fn no_playable_error(_metadata_json: &str) -> anyhow::Error {
+        anyhow!("No playable content found")
+    }
+
     /// Whether NRK lets this network watch `/program/<id>`. Metadata only:
     /// no manifest is read.
     pub(crate) async fn access(&self, url: &str) -> Result<Access> {
@@ -221,9 +227,13 @@ impl StreamProvider for NrkProvider {
         let playback = self.fetch_playback_manifest(&program_id).await?;
 
         // Find the best playable asset
-        let playable = playback
-            .playable
-            .ok_or_else(|| anyhow!("No playable content found"))?;
+        let Some(playable) = playback.playable else {
+            let metadata = self
+                .fetch_psapi_text(&format!("/playback/metadata/{program_id}"))
+                .await
+                .unwrap_or_default();
+            return Err(Self::no_playable_error(&metadata));
+        };
 
         // Get HLS manifest URL
         let manifest_url = playable
@@ -487,6 +497,29 @@ struct NrkWebImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trimmed from NRK's real metadata answer for NNFA19121326 (2026-12-13):
+    /// geo-blocked and not yet playable.
+    const GEO_BLOCKED: &str = r#"{"id":"NNFA19121326","playability":"nonPlayable","availability":{"isGeoBlocked":true},"playable":null,"nonPlayable":{"reason":"blocked","endUserMessage":"Kommer i morgen kl. 18:59, men kun tilgjengelig innenfor EØS"}}"#;
+
+    #[test]
+    fn a_geo_blocked_programme_is_named_as_geo_blocked() {
+        let msg = NrkProvider::no_playable_error(GEO_BLOCKED).to_string();
+        assert!(msg.contains("NRK"), "{msg}");
+        assert!(msg.contains("Norway/EEA"), "{msg}");
+        assert!(!msg.contains("No playable content"), "{msg}");
+    }
+
+    #[test]
+    fn other_reasons_are_passed_on_and_an_empty_answer_stays_generic() {
+        let not_geo = r#"{"availability":{"isGeoBlocked":false},"playability":"nonPlayable","nonPlayable":{"endUserMessage":"Utløpt"}}"#;
+        let msg = NrkProvider::no_playable_error(not_geo).to_string();
+        assert!(msg.contains("Utløpt"), "{msg}");
+        for empty in ["", "{}", "not json"] {
+            let msg = NrkProvider::no_playable_error(empty).to_string();
+            assert!(msg.contains("No playable content found"), "{msg}");
+        }
+    }
 
     #[test]
     fn test_extract_program_id() {

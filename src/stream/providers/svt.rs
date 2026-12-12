@@ -347,6 +347,16 @@ fn series_from_json(slug: &str, json: &str, now: time::OffsetDateTime) -> Result
 mod tests {
     use super::*;
 
+    /// Shape of the live answer (2026-12-13, video 8opXPGG): `redirect` on a
+    /// reference is a URL string, not the boolean it once was.
+    #[test]
+    fn video_answer_with_a_redirect_url_parses() {
+        let json = r#"{"svtId":"8opXPGG","programTitle":"Nobel","contentDuration":2400,"videoReferences":[{"url":"https://switcher.cdn.svt.se/redirect/9d75e7c1/hls-cmaf-avc.m3u8","format":"hls","redirect":"https://switcher.cdn.svt.se/redirect/9d75e7c1/hls-cmaf-avc.m3u8"},{"url":"https://x.example/a.mpd","format":"dash","redirect":false}]}"#;
+        let video: SvtVideoResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(video.video_references.len(), 2);
+        assert_eq!(video.video_references[0].format, "hls");
+    }
+
     fn now() -> time::OffsetDateTime {
         time::OffsetDateTime::parse(
             "2026-12-11T12:00:00+01:00",
