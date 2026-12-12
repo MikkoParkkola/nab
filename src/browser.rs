@@ -64,6 +64,30 @@ fn ensure_credential_origin(login_url: &str, page_url: &str) -> Result<()> {
     })
 }
 
+/// Credentials may be supplied only for an https login URL: the browser path
+/// has no plain-http exception.
+#[cfg(any(feature = "browser", test))]
+fn ensure_credential_login_url(login_url: &str) -> Result<()> {
+    // Stub (MIK-11224 RED): any login URL is accepted.
+    let _ = login_url;
+    Ok(())
+}
+
+/// A URL as a trace may name it: the host only, never a path or query.
+#[cfg(any(feature = "browser", test))]
+fn host_label(url: &str) -> String {
+    // Stub (MIK-11224 RED): the whole URL.
+    url.to_owned()
+}
+
+/// Whether a paused request carries a body: the flag, or any post-data entry.
+#[cfg(any(feature = "browser", test))]
+fn carries_body(has_post_data: Option<bool>, post_data_entries: usize) -> bool {
+    // Stub (MIK-11224 RED): only the flag counts.
+    let _ = post_data_entries;
+    has_post_data.unwrap_or(false)
+}
+
 /// Whether a browser request may be sent while the page holds credentials:
 /// one without a body always, one with a body only to the login origin.
 #[cfg(any(feature = "browser", test))]
@@ -209,7 +233,7 @@ impl BrowserLogin {
         login_url: &str,
         credential: &Credential,
     ) -> Result<()> {
-        fill_login_form_on(page, login_url, credential).await
+        fill_login_form_on(&LivePage::new(page), login_url, credential).await
     }
 
     /// Detect CAPTCHA presence on the page
@@ -403,45 +427,76 @@ const SUBMIT_SELECTORS: [&str; 5] = [
 trait LoginPage {
     /// The top frame's current URL.
     async fn current_url(&self) -> Option<String>;
-    /// Click, then type `text` into the first of `selectors` that exists.
-    /// `false` when none exists.
-    async fn type_into_first(&self, selectors: &[&str], text: &str) -> Result<bool>;
-    /// Click the first of `selectors` that exists; `false` when none does.
-    async fn click_first(&self, selectors: &[&str]) -> Result<bool>;
+    /// Find and focus the first of `selectors` that exists; `false` when none
+    /// does. The field stays selected for the next call.
+    async fn select_first(&self, selectors: &[&str]) -> Result<bool>;
+    /// Type `text` into the selected field, after confirming that it still has
+    /// focus in the current document.
+    async fn type_selected(&self, text: &str) -> Result<()>;
+    /// Click the selected element, then give the page time to settle.
+    async fn click_selected(&self) -> Result<()>;
+}
+
+/// A live Chrome tab, with the element `select_first` found.
+#[cfg(feature = "browser")]
+struct LivePage<'a> {
+    page: &'a chromiumoxide::Page,
+    selected: std::sync::Mutex<Option<chromiumoxide::Element>>,
 }
 
 #[cfg(feature = "browser")]
-impl LoginPage for chromiumoxide::Page {
+impl<'a> LivePage<'a> {
+    fn new(page: &'a chromiumoxide::Page) -> Self {
+        Self {
+            page,
+            selected: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn take_selected(&self) -> Result<chromiumoxide::Element> {
+        self.selected
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .context("no form element is selected")
+    }
+}
+
+#[cfg(feature = "browser")]
+impl LoginPage for LivePage<'_> {
     async fn current_url(&self) -> Option<String> {
-        self.url().await.ok().flatten()
+        self.page.url().await.ok().flatten()
     }
 
-    async fn type_into_first(&self, selectors: &[&str], text: &str) -> Result<bool> {
+    async fn select_first(&self, selectors: &[&str]) -> Result<bool> {
         for selector in selectors {
-            if let Ok(element) = self.find_element(*selector).await {
-                debug!("Found form field: {}", selector);
+            if let Ok(element) = self.page.find_element(*selector).await {
+                debug!("Found form element: {}", selector);
                 element.click().await?;
-                element
-                    .type_str(text)
-                    .await
-                    .context("Failed to type into the form field")?;
+                if let Ok(mut slot) = self.selected.lock() {
+                    *slot = Some(element);
+                }
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    async fn click_first(&self, selectors: &[&str]) -> Result<bool> {
-        for selector in selectors {
-            if let Ok(element) = self.find_element(*selector).await {
-                debug!("Found submit button: {}", selector);
-                element.click().await?;
-                // Wait for navigation after submit
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    async fn type_selected(&self, text: &str) -> Result<()> {
+        let element = self.take_selected()?;
+        element
+            .type_str(text)
+            .await
+            .context("Failed to type into the form field")?;
+        Ok(())
+    }
+
+    async fn click_selected(&self) -> Result<()> {
+        let element = self.take_selected()?;
+        element.click().await?;
+        // Wait for navigation after submit
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Ok(())
     }
 }
 
@@ -466,16 +521,23 @@ async fn fill_login_form_on(
     credential: &Credential,
 ) -> Result<()> {
     debug!("Attempting to fill login form");
+    // Stub (MIK-11224 RED): the origin is checked before the field is found.
     if let Some(ref username) = credential.username {
         ensure_page_on_login_origin(page, login_url).await?;
-        page.type_into_first(&USERNAME_SELECTORS, username).await?;
+        if page.select_first(&USERNAME_SELECTORS).await? {
+            page.type_selected(username).await?;
+        }
     }
     if let Some(ref password) = credential.password {
         ensure_page_on_login_origin(page, login_url).await?;
-        page.type_into_first(&PASSWORD_SELECTORS, password).await?;
+        if page.select_first(&PASSWORD_SELECTORS).await? {
+            page.type_selected(password).await?;
+        }
     }
     ensure_page_on_login_origin(page, login_url).await?;
-    page.click_first(&SUBMIT_SELECTORS).await?;
+    if page.select_first(&SUBMIT_SELECTORS).await? {
+        page.click_selected().await?;
+    }
     Ok(())
 }
 
@@ -1317,6 +1379,8 @@ mod tests {
         urls: std::sync::Mutex<Vec<String>>,
         typed: std::sync::Mutex<Vec<String>>,
         clicked: std::sync::Mutex<bool>,
+        /// What the filler asked of the page, in order.
+        events: std::sync::Mutex<Vec<&'static str>>,
     }
 
     #[cfg(feature = "browser")]
@@ -1326,6 +1390,7 @@ mod tests {
                 urls: std::sync::Mutex::new(urls.iter().map(|u| (*u).to_owned()).collect()),
                 typed: std::sync::Mutex::default(),
                 clicked: std::sync::Mutex::new(false),
+                events: std::sync::Mutex::default(),
             }
         }
     }
@@ -1334,6 +1399,7 @@ mod tests {
     impl LoginPage for FakePage {
         #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
         async fn current_url(&self) -> Option<String> {
+            self.events.lock().unwrap().push("url");
             // Each read consumes one scripted URL; the last one stays.
             let mut urls = self.urls.lock().unwrap();
             if urls.len() > 1 {
@@ -1344,15 +1410,23 @@ mod tests {
         }
 
         #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
-        async fn type_into_first(&self, _selectors: &[&str], text: &str) -> Result<bool> {
-            self.typed.lock().unwrap().push(text.to_owned());
+        async fn select_first(&self, _selectors: &[&str]) -> Result<bool> {
+            self.events.lock().unwrap().push("select");
             Ok(true)
         }
 
         #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
-        async fn click_first(&self, _selectors: &[&str]) -> Result<bool> {
+        async fn type_selected(&self, text: &str) -> Result<()> {
+            self.events.lock().unwrap().push("type");
+            self.typed.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+
+        #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
+        async fn click_selected(&self) -> Result<()> {
+            self.events.lock().unwrap().push("click");
             *self.clicked.lock().unwrap() = true;
-            Ok(true)
+            Ok(())
         }
     }
 
@@ -1411,6 +1485,95 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(*page.typed.lock().unwrap(), ["user", "pw"]);
         assert!(!*page.clicked.lock().unwrap());
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn the_origin_is_checked_after_the_field_is_found_and_just_before_it_is_typed() {
+        let page = FakePage::at(&[LOGIN]);
+        fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .unwrap();
+        assert_eq!(
+            *page.events.lock().unwrap(),
+            [
+                "select", "url", "type", "select", "url", "type", "select", "url", "click"
+            ]
+        );
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn an_unreadable_page_url_is_reported_as_unverifiable() {
+        let page = FakePage::at(&[]);
+        let error = fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("could not be verified"), "{error}");
+        assert!(!error.contains("no credentials were typed"), "{error}");
+    }
+
+    #[test]
+    fn only_the_default_port_pair_may_change_scheme_and_other_ports_are_refused() {
+        // MIK-11224: the same scheme means the same port; plain http to https is
+        // the default 80 to 443 pair only.
+        let http_login = "http://login.example.com/signin";
+        assert!(ensure_credential_origin(http_login, "https://login.example.com/x").is_ok());
+        assert!(ensure_credential_origin(http_login, "https://login.example.com:8443/x").is_err());
+        let https_login = "https://login.example.com/signin";
+        let error = ensure_credential_origin(https_login, "https://login.example.com:8443/x")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("8443") && error.contains("443"), "{error}");
+    }
+
+    #[test]
+    fn a_browser_login_with_credentials_needs_an_https_login_url() {
+        assert!(ensure_credential_login_url("https://login.example.com/signin").is_ok());
+        for url in ["http://login.example.com/signin", "ftp://x.example/", "not a url"] {
+            assert!(ensure_credential_login_url(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn traces_name_the_host_and_never_the_path_or_query() {
+        let label = host_label("https://login.example.com/session?token=abc#frag");
+        assert_eq!(label, "login.example.com");
+        assert_eq!(host_label("not a url"), "an unparseable URL");
+    }
+
+    #[test]
+    fn post_data_entries_count_as_a_body_even_when_the_flag_is_absent() {
+        assert!(carries_body(Some(true), 0));
+        assert!(carries_body(None, 1));
+        assert!(!carries_body(None, 0));
+        assert!(!carries_body(Some(false), 0));
+    }
+
+    /// The Fetch guard's decision for a request while credentials are armed,
+    /// including the replay of a 307 (a POST with a body to another host).
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_armed_guard_refuses_a_body_to_another_origin_and_a_replayed_307() {
+        let guard = SsrfFetchGuard {
+            blocked: std::sync::Arc::default(),
+            rejected: std::sync::Arc::default(),
+            credential_login_url: std::sync::Arc::default(),
+            credential_refused: std::sync::Arc::default(),
+            policy: crate::ssrf::SsrfPolicy::deny_all(),
+        };
+        // Not armed yet: nothing is refused.
+        assert!(guard.credential_refusal("POST", true, "https://evil.example/c").is_none());
+        guard.arm_credentials(LOGIN);
+        let refused = guard.credential_refusal("POST", true, "https://evil.example/c?x=1");
+        let reason = refused.expect("a body to another host is refused");
+        assert!(reason.contains("evil.example") && !reason.contains("x=1"), "{reason}");
+        // A 307 replays the POST with its body to the redirect target.
+        assert!(guard.credential_refusal("POST", true, "https://evil.example/").is_some());
+        // The login origin, and body-less requests anywhere, are fine.
+        assert!(guard.credential_refusal("POST", true, "https://login.example.com/s").is_none());
+        assert!(guard.credential_refusal("GET", false, "https://cdn.example.net/a.js").is_none());
     }
 
     #[test]
