@@ -622,19 +622,22 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let body_text = apply_output_token_budget(&body_text, cfg.max_output_tokens);
 
-    // A detected challenge whose page extracted to almost nothing: render it
-    // (CDP endpoint configured) or stop with the next step, before anything
-    // is saved or printed. A challenge marker on a page with real content
-    // keeps the normal result.
+    // Challenge page with next to no readable text: hand it to the render
+    // path (CDP configured) or fail with the next step, ahead of save/print.
+    // "Next to no text" means the thin-content guard fires, or fewer than 500
+    // characters came out: a small interstitial (about 2 KB for DataDome) sits
+    // below the guard's size floor yet holds no content. A real page that only
+    // carries a challenge marker has far more text and keeps its result.
     let thin = challenge.is_some()
-        && extraction_exit_error(
+        && (extraction_exit_error(
             Some(&content_type),
             &raw_text,
             body_len,
             &body_text,
             quality.as_ref(),
         )
-        .is_some();
+        .is_some()
+            || body_text.chars().count() < MIN_CHALLENGE_PAGE_TEXT_CHARS);
     let waf = waf_outcome(
         challenge.as_ref(),
         cfg.waf_mode,
@@ -751,6 +754,10 @@ fn browser_config(cfg: &FetchConfig) -> super::browser::BrowserConfig {
         html_options: cfg.html_options,
     }
 }
+
+/// Fewer extracted characters than this on a detected challenge page means
+/// the page holds no content, whatever its size.
+const MIN_CHALLENGE_PAGE_TEXT_CHARS: usize = 500;
 
 /// What a detected WAF challenge means for this fetch.
 #[derive(Debug, PartialEq, Eq)]
