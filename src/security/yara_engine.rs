@@ -46,6 +46,12 @@ const BUILTIN_RULE_IDS: &[&str] = &[
     "obf_javascript_eval_atob",
     "obf_powershell_encoded_command",
     "obf_hex_encoded_curl",
+    "inject_wrapper_marker",
+    "inject_concealment",
+    "inject_credential_read",
+    "inject_persistence",
+    "inject_code_backdoor",
+    "inject_adversarial_suffix",
 ];
 
 /// Marker used when redacting a matched fetch body section.
@@ -1691,7 +1697,7 @@ mod tests {
     #[test]
     fn every_multi_part_rule_declares_exactly_its_condition_groups() {
         let rules = rule_texts();
-        assert_eq!(rules.len(), 34, "rules file parsed");
+        assert_eq!(rules.len(), 40, "rules file parsed");
         for rule in &rules {
             let groups = condition_groups(rule);
             match rule.proximity.as_deref() {
