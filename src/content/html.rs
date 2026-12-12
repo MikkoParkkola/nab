@@ -1205,6 +1205,9 @@ const MEDIUM_CONTROLS: [&str; 6] = [
     "authorPhoto",
 ];
 
+/// The visible labels Medium puts in a paragraph inside its marked buttons.
+const CONTROL_LABELS: [&str; 2] = ["Listen", "Share"];
+
 /// Medium writes the `source` query value of its header tag links itself; it
 /// starts with this and ends in the post id (checked 2026-12-11, same page).
 const TAG_LINK_SOURCE: &str = "post_page---header_tags--";
@@ -1245,6 +1248,25 @@ static CONTENT: LazyLock<Selector> = LazyLock::new(|| {
     Selector::parse("h1, h2, h3, h4, h5, h6, p, table, article, main")
         .expect("static content selector")
 });
+/// A story header holds no other heading, table, article or main.
+static HEADER_FORBIDDEN: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse("h1, h2, h3, h4, h5, h6, table, article, main").expect("static header selector")
+});
+
+/// The nearest element that contains all of `a`, `b` and `c`.
+fn common_ancestor<'a>(
+    a: scraper::ElementRef<'a>,
+    b: scraper::ElementRef<'a>,
+    c: scraper::ElementRef<'a>,
+) -> Option<scraper::ElementRef<'a>> {
+    a.ancestors()
+        .filter_map(scraper::ElementRef::wrap)
+        .find(|x| {
+            [b, c]
+                .iter()
+                .all(|e| e.ancestors().any(|n| n.id() == x.id()))
+        })
+}
 
 /// Every JSON-LD block of the page that parses as JSON.
 fn ld_json_values(document: &scraper::Html) -> impl Iterator<Item = serde_json::Value> + '_ {
@@ -1299,15 +1321,18 @@ fn nested_or_same(a: scraper::ElementRef<'_>, b: scraper::ElementRef<'_>) -> boo
 
 /// The one-line byline edit: `(title, [author, date], "author · date")`.
 ///
-/// Only when the page has exactly one story title that is an `h1` and the
-/// page's only `h1` (a sidebar `h2` above it does not matter), one author
-/// element and one date element, and a JSON-LD `SocialMediaPosting`
-/// whose headline is that rendered title and whose author name is the rendered
-/// author text. The author and date elements must be separate from each other
-/// and from the title, hold no heading, paragraph, table, article or main, and
-/// the new line must survive the direct converter's boilerplate filter. The
-/// date is the text Medium prints. Any other case gives `None`, so the author
-/// and date are never removed without the line that replaces them.
+/// Text and structure checks together decide it; any failure gives `None`, so
+/// the author and date are never moved without every check passing. The page
+/// must have exactly one story title that is an `h1` and the page's only `h1`
+/// (a sidebar `h2` above it does not matter) outside any link, one author
+/// element and one date element, and a JSON-LD `SocialMediaPosting` whose
+/// headline is that rendered title and whose author name is the rendered
+/// author text. Title, author and date must sit in one story header (the
+/// nearest element holding all three has no other heading, table, article or
+/// main); author and date must be separate from each other and from the title
+/// and hold no heading, paragraph, table, article or main; and the new line
+/// must survive the direct converter's boilerplate filter. The date is the text
+/// Medium prints.
 fn byline_edit(
     document: &scraper::Html,
 ) -> Option<(ego_tree::NodeId, [ego_tree::NodeId; 2], String)> {
@@ -1334,8 +1359,21 @@ fn byline_edit(
     let plain =
         |el: scraper::ElementRef<'_>| !CONTENT.matches(&el) && el.select(&CONTENT).next().is_none();
     let line = format!("{author} · {date}");
+    // The three belong to one story header: the nearest element holding all of
+    // them has no other heading, table, article or main, and the title is not
+    // inside a link (the line is inserted right after it).
+    let one_header = common_ancestor(title, author_el, date_el).is_some_and(|header| {
+        header
+            .select(&HEADER_FORBIDDEN)
+            .all(|inner| inner.id() == title.id())
+    });
+    let title_in_link = title
+        .ancestors()
+        .any(|n| n.value().as_element().is_some_and(|e| e.name() == "a"));
     let ok = title.value().name() == "h1"
         && h1_count == 1
+        && one_header
+        && !title_in_link
         && !title_text.is_empty()
         && !author.is_empty()
         && !date.is_empty()
@@ -1416,8 +1454,9 @@ fn empty_paragraph() -> Option<scraper::node::Element> {
 /// - anchors that come before the story title in document order and whose
 ///   `source` query is Medium's header-tag attribution,
 /// - the elements carrying one of the [`MEDIUM_CONTROLS`] `data-testid` values,
-/// - the author and date elements, replaced by one `<p>author · date</p>` after
-///   the title when [`byline_edit`] finds every piece, and
+/// - the author and date elements, moved into one paragraph after the title
+///   (`author · date`, links and inline markup kept) when [`byline_edit`]
+///   finds every piece, and
 /// - any anchor those removals leave empty (one level, no text of its own).
 ///
 /// An element that is a heading, paragraph, table, article or main, or that
@@ -1437,6 +1476,8 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
         Selector::parse("h1, h2, h3, h4, h5, h6, table, article, main")
             .expect("static block selector")
     });
+    static PARAGRAPHS: LazyLock<Selector> =
+        LazyLock::new(|| Selector::parse("p").expect("static paragraph selector"));
 
     // Every Medium signal names the site, so most pages skip the parse entirely.
     if !html.contains("Medium") {
@@ -1446,13 +1487,16 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     if !has_medium_signal(&document) {
         return std::borrow::Cow::Borrowed(html);
     }
+    // A marked button may hold its label ("Listen", "Share") in a paragraph;
+    // any other paragraph, or any block content, keeps the button.
     let holds_content = |el: &scraper::ElementRef<'_>| {
-        let inner = if el.value().name() == "button" {
-            &BLOCKS
-        } else {
-            &CONTENT
-        };
-        CONTENT.matches(el) || el.select(inner).next().is_some()
+        if el.value().name() == "button" {
+            return el.select(&BLOCKS).next().is_some()
+                || el
+                    .select(&PARAGRAPHS)
+                    .any(|p| !CONTROL_LABELS.contains(&joined_text(p).as_str()));
+        }
+        CONTENT.matches(el) || el.select(&CONTENT).next().is_some()
     };
     // Tag links sit above the title; one after it is a link in the article.
     let before_title: std::collections::HashSet<ego_tree::NodeId> = document
@@ -1492,13 +1536,18 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
             node.detach();
         }
     }
-    if let Some((title, _, line, paragraph)) = byline
+    // The author and date elements are moved, not rebuilt, so the profile link
+    // and any inline markup stay. They are taken out first (their old places
+    // count towards emptied anchors) and put back in the new paragraph.
+    if let Some((title, [author, date], _, paragraph)) = byline
         && let Some(mut node) = document.tree.get_mut(title)
     {
-        node.insert_after(scraper::Node::Element(paragraph))
-            .append(scraper::Node::Text(scraper::node::Text {
-                text: scraper::StrTendril::from(line.as_str()),
-            }));
+        let mut line = node.insert_after(scraper::Node::Element(paragraph));
+        line.append_id(author);
+        line.append(scraper::Node::Text(scraper::node::Text {
+            text: scraper::StrTendril::from(" · "),
+        }));
+        line.append_id(date);
     }
     std::borrow::Cow::Owned(document.html())
 }
@@ -2192,22 +2241,44 @@ mod tests {
         }
     }
 
+    // The author and date, moved into one paragraph after the title.
+    const BYLINE_MOVED: &str = r#"</a> · <span data-testid="storyPublishDate">"#;
+
     #[test]
     fn medium_byline_becomes_one_author_date_line() {
         for out in both_paths(&medium_page()) {
-            assert_eq!(out.matches("Ann · Nov 11, 2017").count(), 1, "{out}");
+            let byline = "[Ann](/@ann) · Nov 11, 2017";
+            assert_eq!(out.matches(byline).count(), 1, "{out}");
             assert_eq!(out.matches("Ann").count(), 1, "author repeated: {out}");
             assert_eq!(
                 out.matches("Nov 11, 2017").count(),
                 1,
                 "date repeated: {out}"
             );
-            assert!(!out.contains("](/@ann)"), "avatar link survived: {out}");
+            assert!(!out.contains("a.jpg"), "avatar survived: {out}");
             for chrome in ["Listen", "Share", "min read"] {
                 assert!(!out.contains(chrome), "{chrome} survived: {out}");
             }
             assert_eq!(body_words(&out), 300, "body words changed: {out}");
         }
+    }
+
+    // The profile link and inline markup in the author and date are kept, in
+    // one paragraph that directly follows the title.
+    #[test]
+    fn the_byline_keeps_the_author_link_and_inline_markup() {
+        let page = medium_page().replace(
+            "<span data-testid=\"storyPublishDate\">Nov 11, 2017</span>",
+            "<span data-testid=\"storyPublishDate\"><time datetime=\"2017-11-11\">Nov 11, 2017</time></span>",
+        );
+        let out = strip_page_chrome(&page);
+        assert!(out.contains("</h1><p><a "), "{out}");
+        assert!(out.contains("href=\"/@ann\">Ann</a> · <span "), "{out}");
+        assert!(
+            out.contains("<time datetime=\"2017-11-11\">Nov 11, 2017</time></span></p>"),
+            "{out}"
+        );
+        assert_eq!(out.matches("authorName").count(), 1, "{out}");
     }
 
     // Without every piece the byline is left exactly as the page prints it.
@@ -2224,18 +2295,47 @@ mod tests {
         );
         let earlier_heading = medium_page().replace("<article>", "<article><h1>Site name</h1>");
         let no_date = medium_page().replace("Nov 11, 2017", "");
-        // The author element holds more than a name, or does not match JSON-LD.
-        let author_holds_content = medium_page().replace(
-            "<a data-testid=\"authorName\" href=\"/@ann\">Ann</a>",
-            "<div data-testid=\"authorName\">Ann<p>An article paragraph.</p></div>",
-        );
+        // Each case below differs from the working page in exactly one way and
+        // keeps the JSON-LD author and a single date, so only the guard named
+        // in the case can stop the edit.
+        let holds_p = "Ann<p>An article paragraph.</p>";
+        let author_holds_content =
+            medium_page_ld(&LD.replace("\"Ann\"", "\"AnnAn article paragraph.\"")).replace(
+                "<a data-testid=\"authorName\" href=\"/@ann\">Ann</a>",
+                &format!("<div data-testid=\"authorName\">{holds_p}</div>"),
+            );
         let other_author = medium_page().replace(">Ann</a>", ">Bob</a>");
         let boilerplate_author =
             medium_page_ld(&LD.replace("\"name\":\"Ann\"", "\"name\":\"Cookie Co\""))
                 .replace(">Ann</a>", ">Cookie Co</a>");
-        let date_inside_author = medium_page().replace(
-            "<a data-testid=\"authorName\" href=\"/@ann\">Ann</a>",
-            "<a data-testid=\"authorName\" href=\"/@ann\">Ann<span data-testid=\"storyPublishDate\">Nov 11, 2017</span></a>",
+        let date_inside_author = medium_page_ld(&LD.replace("\"Ann\"", "\"AnnNov 11, 2017\""))
+            .replace(
+                "<a data-testid=\"authorName\" href=\"/@ann\">Ann</a>",
+                "<a data-testid=\"authorName\" href=\"/@ann\">Ann<span data-testid=\"storyPublishDate\">Nov 11, 2017</span></a>",
+            )
+            .replace(
+                "<span data-testid=\"storyPublishDate\">Nov 11, 2017</span></div>",
+                "</div>",
+            );
+        // The date lives in another region of the page, past a sidebar heading.
+        let date_elsewhere = medium_page()
+            .replace(
+                "<span data-testid=\"storyPublishDate\">Nov 11, 2017</span>",
+                "",
+            )
+            .replace(
+                "<aside><h2>About the sidebar</h2></aside>",
+                "<aside><h2>About the sidebar</h2><span data-testid=\"storyPublishDate\">Nov 11, 2017</span></aside>",
+            );
+        // The story header holds another heading.
+        let header_with_heading = medium_page().replace(
+            "<div><h1 data-testid=\"storyTitle\">Software 2.0</h1>",
+            "<div><h1 data-testid=\"storyTitle\">Software 2.0</h1><h3>Deck</h3>",
+        );
+        // The title is wrapped in a link: the line would land inside it.
+        let title_in_link = medium_page().replace(
+            "<h1 data-testid=\"storyTitle\">Software 2.0</h1>",
+            "<a href=\"/post\"><h1 data-testid=\"storyTitle\">Software 2.0</h1></a>",
         );
         for (case, page) in [
             ("no LD+JSON", no_ld),
@@ -2248,6 +2348,9 @@ mod tests {
             ("author differs from JSON-LD", other_author),
             ("the line would be filtered", boilerplate_author),
             ("date inside the author", date_inside_author),
+            ("date in another region", date_elsewhere),
+            ("header holds another heading", header_with_heading),
+            ("title inside a link", title_in_link),
         ] {
             let out = strip_page_chrome(&page);
             assert!(out.contains("authorName"), "{case}: {out}");
@@ -2255,6 +2358,7 @@ mod tests {
                 out.contains("storyPublishDate") || case == "empty date",
                 "{case}: {out}"
             );
+            assert!(!out.contains(BYLINE_MOVED), "{case}: {out}");
             assert!(!out.contains(" · "), "{case}: {out}");
         }
     }
@@ -2276,19 +2380,17 @@ mod tests {
             )
             .replace(">Ann</a>", ">\n   Ann </a>");
         let out = strip_page_chrome(&page);
-        assert!(out.contains("<p>Ann · Nov 11, 2017</p>"), "{out}");
-        assert!(!out.contains("authorName"), "{out}");
+        assert!(out.contains(BYLINE_MOVED), "{out}");
+        assert_eq!(out.matches("authorName").count(), 1, "{out}");
     }
 
     #[test]
-    fn the_byline_line_is_escaped_and_is_a_paragraph_of_its_own() {
+    fn the_byline_text_stays_escaped_when_it_is_moved() {
         let ld = LD.replace("\"name\":\"Ann\"", "\"name\":\"A <b> & B\"");
         let page = medium_page_ld(&ld).replace(">Ann</a>", ">A &lt;b&gt; &amp; B</a>");
         let out = strip_page_chrome(&page);
-        assert!(
-            out.contains("<p>A &lt;b&gt; &amp; B · Nov 11, 2017</p>"),
-            "{out}"
-        );
+        assert!(out.contains("A &lt;b&gt; &amp; B</a> · <span "), "{out}");
+        assert!(!out.contains("<b>"), "{out}");
     }
 
     #[test]
@@ -2321,6 +2423,8 @@ mod tests {
             r#"<a href="/@a"><div><img data-testid="authorPhoto" src="x"><img src="y"></div></a>"#,
             r#"<a href="/@a"><div><img data-testid="authorPhoto" src="x"></div><svg></svg></a>"#,
             r#"<a href="/@a"><div><img data-testid="authorPhoto" src="x"><h3>H</h3></div></a>"#,
+            // As on the real page, with text in a wrapper.
+            r#"<a href="/@a"><div><div><img data-testid="authorPhoto" src="x"><div>Ann</div></div></div></a>"#,
         ] {
             let page = medium(&format!("{kept}<p>b</p>"));
             let out = strip_page_chrome(&page);
@@ -2337,15 +2441,15 @@ mod tests {
     fn the_byline_needs_the_title_to_be_the_only_h1() {
         let page = medium_page();
         assert!(page.contains("<h2>About the sidebar</h2>"));
-        assert!(strip_page_chrome(&page).contains("<p>Ann · Nov 11, 2017</p>"));
+        assert!(strip_page_chrome(&page).contains(BYLINE_MOVED));
         let second_h1 = page.replace("<h2>About the sidebar</h2>", "<h1>Another title</h1>");
         let out = strip_page_chrome(&second_h1);
-        assert!(!out.contains("<p>Ann ·"), "{out}");
+        assert!(!out.contains(BYLINE_MOVED), "{out}");
         let title_is_h2 = page.replace(
             "<h1 data-testid=\"storyTitle\">Software 2.0</h1>",
             "<h2 data-testid=\"storyTitle\">Software 2.0</h2>",
         );
-        assert!(!strip_page_chrome(&title_is_h2).contains("<p>Ann ·"));
+        assert!(!strip_page_chrome(&title_is_h2).contains(BYLINE_MOVED));
     }
 
     #[test]
@@ -2358,6 +2462,10 @@ mod tests {
             r#"<div data-testid="headerClapButton"><p>Text</p></div>"#,
             r#"<button data-testid="headerBookmarkButton"><h2>H</h2></button>"#,
             r#"<button data-testid="headerBookmarkButton"><table><tr><td>x</td></tr></table></button>"#,
+            // A paragraph that is not the control's label keeps the button,
+            // even next to a label.
+            r#"<button data-testid="audioPlayButton"><p>Listen</p><p>An article paragraph.</p></button>"#,
+            r#"<button data-testid="headerSocialShareButton"><p>Share this story with a friend</p></button>"#,
         ] {
             let page = medium(body);
             assert_eq!(strip_page_chrome(&page), page, "{body}");
@@ -2500,10 +2608,18 @@ mod tests {
             for chrome in ["min read", "signin", "Listen", "Machine Learning"] {
                 assert!(!out.contains(chrome), "{path}: {chrome} survived: {out}");
             }
-            // The byline is a line of its own, between the title and the body.
+            // The byline is one line of its own, between the title and the body.
             let lines: Vec<&str> = out.lines().map(str::trim).collect();
-            let at = lines.iter().position(|l| *l == "Ann · Nov 11, 2017");
-            assert!(at.is_some(), "{path}: no byline line: {out}");
+            let byline: Vec<usize> = (0..lines.len())
+                .filter(|i| lines[*i] == "[Ann](/@ann) · Nov 11, 2017")
+                .collect();
+            assert_eq!(byline.len(), 1, "{path}: byline count: {out}");
+            let title = lines.iter().position(|l| l.starts_with("Software 2.0"));
+            let body = lines.iter().position(|l| l.contains("bodyword"));
+            assert!(
+                title.is_some_and(|t| t < byline[0]) && body.is_some_and(|b| byline[0] < b),
+                "{path}: byline not between title and body: {out}"
+            );
             assert_eq!(body_words(&out), 300, "{path}: {out}");
         }
     }
