@@ -417,7 +417,7 @@ fn login_2() -> Check {
     require_no_op()?;
     let message = tool(
         "login",
-        json!({"url": wire::PAGE, "cookies": "none"}),
+        json!({"url": wire::LOGIN_PAGE, "cookies": "none"}),
         Field::Value(wire::V2026),
         Caps::Empty,
         None,
@@ -470,7 +470,7 @@ fn login_4_unavailable() -> Check {
     check::stdio_success(&init)?;
     let message = tool(
         "login",
-        json!({"url": wire::PAGE, "cookies": "none"}),
+        json!({"url": wire::LOGIN_PAGE, "cookies": "none"}),
         Field::Absent,
         Caps::Absent,
         None,

@@ -18,6 +18,7 @@ use crate::elicitation::{
     elicit_credential_choice, elicit_credentials, elicit_oauth_url, is_oauth_redirect,
     oauth_service_name, resolve_login_cookies,
 };
+use crate::helpers::validate_tool_url;
 use crate::tools::client::{save_login_session, session_login_client};
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
@@ -61,6 +62,9 @@ impl LoginTool {
         &self,
         runtime: Option<Arc<dyn McpServer>>,
     ) -> Result<CallToolResult, CallToolError> {
+        // The login URL comes from the agent: the same SSRF check as every
+        // other tool, before any lookup or request (MIK-11287).
+        validate_tool_url(&self.url)?;
         let mut output = format!("🔐 Auto-login: {}\n", self.url);
 
         // P0: Detect OAuth/SSO redirect URLs and use URL elicitation so the
@@ -166,24 +170,10 @@ impl LoginTool {
         let resolved_cookies =
             resolve_login_cookies(&self.url, self.cookies.as_deref(), runtime).await?;
 
-        // Build the AcceleratedClient for the login flow.
-        // When a session is named, use the session's client and cookie store,
-        // so that all Set-Cookie headers from the login flow are stored in the
-        // session and available to subsequent fetch/submit calls. Either way
-        // the flow adds the supplied cookies to the client's store, never as a
-        // fixed Cookie header that would hide cookies the site sets.
         // The session's entry is held until the session is saved, so it
         // cannot be evicted while the login runs.
-        let (client, _session) = if let Some(ref session_name) = self.session {
-            let (client, entry) =
-                session_login_client(session_name, &self.url, &mut output).await?;
-            (client, Some(entry))
-        } else {
-            (
-                AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?,
-                None,
-            )
-        };
+        let (client, _session) =
+            login_client(self.session.as_deref(), &self.url, &mut output).await?;
 
         // Whatever the site sends back (a page, a redirect URL, an error) may
         // echo the password; none of it may reach the MCP client with it.
@@ -212,6 +202,28 @@ impl LoginTool {
 
         redacted_report(&self.url, &result, &output, session, &redact)
     }
+}
+
+/// The client a login runs on, with the session entry it uses. When a
+/// session is named, its client and cookie store, so that all Set-Cookie
+/// headers from the login flow are stored in the session and available to
+/// subsequent fetch/submit calls. Either way the flow adds the supplied
+/// cookies to the client's store, never as a fixed Cookie header that would
+/// hide cookies the site sets. Without a name, a one-off session's client,
+/// so every hop of the login (the first GET, each redirect and the password
+/// POST) is approved under the SSRF policy and pinned, as for a named one.
+async fn login_client(
+    session: Option<&str>,
+    url: &str,
+    output: &mut String,
+) -> Result<(AcceleratedClient, nab::session::SessionEntry), CallToolError> {
+    if let Some(name) = session {
+        return session_login_client(name, url, output).await;
+    }
+    let to_error = |e: anyhow::Error| CallToolError::from_message(e.to_string());
+    let entry = nab::session::build_transient_entry(None, Some(url)).map_err(to_error)?;
+    let client = AcceleratedClient::from_session(&entry).map_err(to_error)?;
+    Ok((client, entry))
 }
 
 /// [`login_report`] with the password removed from the texts a site can
@@ -567,6 +579,90 @@ mod tests {
         assert!(say(Some(("work", true))).contains("call `fetch` with session"));
         assert!(say(Some(("work", false))).contains("was not saved"));
         assert!(say(None).contains("No `session` was named"));
+    }
+
+    /// A loopback listener and the "METHOD /path" lines it saw, once idle.
+    async fn record_requests() -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/login", listener.local_addr().unwrap());
+        let seen = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            let wait = std::time::Duration::from_millis(500);
+            while let Ok(Ok((mut socket, _))) = tokio::time::timeout(wait, listener.accept()).await
+            {
+                let mut head = [0_u8; 256];
+                let n = socket.read(&mut head).await.unwrap_or(0);
+                let line = String::from_utf8_lossy(&head[..n]);
+                seen.push(line.lines().next().unwrap_or_default().to_owned());
+            }
+            seen
+        });
+        (url, seen)
+    }
+
+    /// MIK-11287: the login tool refuses an address the other tools refuse,
+    /// with their error, before any request: a loopback login page, and an
+    /// OAuth URL (checked before the OAuth branch) whose host does not
+    /// resolve.
+    #[tokio::test]
+    async fn mik11287_the_login_tool_refuses_a_loopback_url_before_any_request() {
+        let (url, seen) = record_requests().await;
+        let oauth = "https://mik11287-nonexistent.github.com/login/oauth/authorize".to_owned();
+        assert!(crate::elicitation::is_oauth_redirect(&oauth));
+
+        for url in [url, oauth] {
+            let tool = super::LoginTool {
+                url: url.clone(),
+                cookies: None,
+                session: None,
+            };
+
+            let error = tool.run(None).await.expect_err("refused");
+
+            let expected = crate::helpers::validate_tool_url(&url).expect_err("denied");
+            assert_eq!(error.to_string(), expected.to_string(), "{url}");
+        }
+        assert_eq!(seen.await.unwrap(), Vec::<String>::new());
+    }
+
+    /// MIK-11287: a login without a named session still approves every hop
+    /// under the SSRF policy, here the first GET; the redirect hops go
+    /// through the same step (see the lib test of a denied redirect).
+    #[tokio::test]
+    async fn mik11287_a_login_without_a_session_approves_every_hop() {
+        // The hop guard reads the env opt-outs; with one set, loopback may be
+        // allowed on purpose, so the claim does not hold. There is no env
+        // lock in this crate, and clearing a variable while other tests run
+        // is unsound, so the test stands down instead.
+        if [nab::ALLOW_PRIVATE_ENV, nab::ALLOWLIST_ENV]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some())
+        {
+            // `eprintln!` is banned by clippy.toml; a failed write is ignored.
+            use std::io::Write as _;
+            let set: Vec<&str> = [nab::ALLOW_PRIVATE_ENV, nab::ALLOWLIST_ENV]
+                .into_iter()
+                .filter(|name| std::env::var_os(name).is_some())
+                .collect();
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED mik11287 test: SSRF opt-out env set: {}",
+                set.join(", ")
+            );
+            return;
+        }
+        let (url, seen) = record_requests().await;
+        let mut note = String::new();
+        let (client, _entry) = super::login_client(None, &url, &mut note)
+            .await
+            .expect("client");
+
+        let result = nab::login::login_with_password(client, &url, "me", "hunter2", None).await;
+
+        assert_eq!(seen.await.unwrap(), Vec::<String>::new());
+        let message = result.expect_err("loopback is refused").to_string();
+        assert!(message.contains("SSRF blocked"), "{message}");
     }
 
     /// A login through a named session and a later `fetch` with the same

@@ -22,6 +22,9 @@ pub const SSRF_TEXT: &str = "SSRF blocked: IP address 192.168.1.1 is in a denied
 pub const BATCH_BODY: &str = "nab-mcp-2026-batch-body";
 pub const FETCH_BODY: &str = "nab-mcp-2026-fetch-body";
 pub const PAGE: &str = "https://nab-test.invalid/page";
+/// A public IP literal: passes the tool SSRF check without a DNS lookup, for
+/// the login cases that must reach the check after it (MIK-11287).
+pub const LOGIN_PAGE: &str = "https://93.184.216.34/page";
 pub const OAUTH: &str = "https://accounts.google.com/o/oauth2/auth?client_id=nab-test";
 
 pub const TOOLS: &[&str] = &[
