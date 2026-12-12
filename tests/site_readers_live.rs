@@ -335,6 +335,9 @@ struct DocPage {
     url: &'static str,
     /// Each must appear in the markdown, newlines and spaces exactly.
     present: &'static [&'static str],
+    /// Heading texts, each the end of an `#` heading line (the Python page
+    /// numbers its chapter titles, so the number is not part of the match).
+    headings: &'static [&'static str],
     /// The collapsed forms the old converter produced.
     absent: &'static [&'static str],
 }
@@ -344,10 +347,11 @@ const DOC_PAGES: &[DocPage] = &[
         name: "html-python-docs",
         url: "https://docs.python.org/3/tutorial/controlflow.html",
         present: &[
-            ">>> if x < 0:\n...     x = 0\n",
-            "\n# More Control Flow Tools\n",
+            ">>> if x < 0:\n...     x = 0\n...     print('Negative changed to zero')\n",
+            "```\n>>> x = int(input(\"Please enter an integer: \"))\n",
         ],
-        absent: &["ifx<0"],
+        headings: &["More Control Flow Tools"],
+        absent: &["ifx<0", "x=0"],
     },
     DocPage {
         name: "html-rust-blog",
@@ -355,9 +359,10 @@ const DOC_PAGES: &[DocPage] = &[
         present: &[
             "static S: i32 = 25;\nconst C: &i32 = &S;",
             "\n### New const capabilities\n",
-            "\n# Announcing Rust 1.83.0\n",
+            "\n**References to statics.** So far, const contexts",
         ],
-        absent: &["###New", "capabilities ###", "**So far"],
+        headings: &["Announcing Rust 1.83.0"],
+        absent: &["###New", "capabilities ###", "statics.**So far"],
     },
 ];
 
@@ -368,6 +373,14 @@ fn judge_doc_page(page: &DocPage, markdown: &str) -> Option<String> {
     for wanted in page.present {
         if !body.contains(wanted) {
             return Some(format!("{wanted:?} missing from the markdown:\n\n{shown}"));
+        }
+    }
+    for wanted in page.headings {
+        let found = body
+            .lines()
+            .any(|l| l.starts_with('#') && l.trim_end().ends_with(wanted));
+        if !found {
+            return Some(format!("no heading ends with {wanted:?}:\n\n{shown}"));
         }
     }
     for unwanted in page.absent {

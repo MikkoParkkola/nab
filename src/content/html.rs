@@ -264,6 +264,11 @@ where
     S: Fn(&str) -> Option<spa_extract::SpaCandidate>,
     F: Fn(&str) -> Option<String>,
 {
+    // The converter's marker characters never come from the page.
+    let html = md_blocks::without_marker_chars(html);
+    let html = html.as_ref();
+    // One table of code blocks per attempt; it is gone when the attempt ends.
+    let _scope = md_blocks::Scope::enter();
     // Try SPA data extraction first (Next.js, Nuxt, etc.)
     let spa_candidate = if options.allow_spa_extraction {
         // A blank SPA result, whatever extractor produced it, is a miss (see `render_with_origin`).
@@ -295,12 +300,11 @@ where
     // from dominating the scoring.
     let cleaned_html = strip_page_noise(html);
     // The readability crate deletes whitespace-only text nodes, also inside
-    // `<pre>`; collapse each code block to one text node first.
-    let prepared_html = md_blocks::normalize_pre_blocks(&cleaned_html);
-
+    // `<pre>`; the readability extractor collapses each code block to one
+    // text node first (see `readability::extract_article`).
     // Try readability extraction with real URL (or fallback placeholder)
     let effective_url = url.unwrap_or("https://example.com");
-    let readability = readability::extract_article(&prepared_html, effective_url).map(|article| {
+    let readability = readability::extract_article(&cleaned_html, effective_url).map(|article| {
         (
             readability::article_to_markdown_raw(&article),
             article.source,
@@ -308,27 +312,33 @@ where
     });
 
     // Direct html2md on cleaned HTML (preserves tables, lists, etc.)
-    let direct_md = html_to_markdown_raw(&prepared_html);
+    let direct_md = html_to_markdown_raw(&cleaned_html);
+    // Sizes are measured on the markdown as it will be, code included.
+    let direct_len = md_blocks::restored_len(&direct_md);
+    let direct_text = md_blocks::restore_code_blocks(&direct_md);
     let direct_exceeds_budget = options.max_output_tokens.is_some_and(|max_tokens| {
-        max_tokens > 0 && budget::estimate_tokens(&direct_md) > max_tokens
+        max_tokens > 0
+            && budget::estimate_tokens(direct_text.as_deref().unwrap_or(&direct_md)) > max_tokens
     });
     if direct_exceeds_budget {
         tracing::debug!(
-            direct_tokens = budget::estimate_tokens(&direct_md),
+            direct_tokens = budget::estimate_tokens(direct_text.as_deref().unwrap_or(&direct_md)),
             max_tokens = ?options.max_output_tokens,
             "output token budget triggered readability preference"
         );
     }
     let prefer_readability = options.force_readability || direct_exceeds_budget;
 
-    let readability_len = readability.as_ref().map(|(md, _)| md.len());
+    let readability_len = readability
+        .as_ref()
+        .map(|(md, _)| md_blocks::restored_len(md));
     let readability_source = readability.as_ref().map(|(_, source)| *source);
     let pick = pick_html_result_for_page(
         html,
         HtmlSelection {
             readability_len,
             readability_source,
-            direct_len: direct_md.len(),
+            direct_len,
             prefer_readability,
             nextjs_metadata_only: false,
         },
@@ -339,7 +349,7 @@ where
         pick = ?pick,
         readability_len,
         readability_source = ?readability_source,
-        direct_len = direct_md.len(),
+        direct_len,
         spa_source = ?spa_candidate.as_ref().map(|spa| spa.source),
         spa_len = spa_candidate.as_ref().map(|spa| spa.text.len()),
         "html selection"
@@ -350,7 +360,16 @@ where
     };
 
     // Post-process: strip markdown noise from html2md output
+    let emitted = md_blocks::token_count(&markdown);
     let markdown = clean_markdown_noise(&markdown);
+    // A clean-up that removed a code block would lose code without a trace.
+    if md_blocks::token_count(&markdown) != emitted {
+        return None;
+    }
+    // Code blocks went through every clean-up above as tokens; from here on
+    // the markdown is the real text, so the SPA merge, the thin-content check
+    // and the summary all see the same text the reader gets.
+    let markdown = md_blocks::restore_code_blocks(&markdown)?;
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -384,8 +403,6 @@ where
     // when structured extraction is allowed. After the thin check, so a
     // summary never hides that the body was not captured.
     let markdown = summary_if_empty(markdown, html, options.allow_spa_extraction);
-    // Code blocks went through every clean-up above as placeholders.
-    let markdown = md_blocks::restore_code_blocks(&markdown)?;
     let markdown = if replaced_by_spa {
         markdown
     } else {
@@ -1687,20 +1704,24 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
 /// in markdown for a reader. JSON-LD stays in the HTML for structured
 /// extraction, which reads it before conversion.
 pub(crate) fn html2md_parse(html: &str) -> String {
-    md_blocks::restoring(|| html2md_parse_raw(html))
+    let html = md_blocks::without_marker_chars(html);
+    md_blocks::restoring(|| html2md_parse_raw(&html))
 }
 
 /// [`html2md_parse`] with each code block still a one-line placeholder, so the
 /// line-based clean-ups after it cannot trim, drop or merge the code. Callers
 /// run [`md_blocks::restore_code_blocks`] on their final markdown.
 pub(crate) fn html2md_parse_raw(html: &str) -> String {
-    html2md::parse_html_custom(html, &handlers())
+    md_blocks::reset_sibling_index();
+    let md = html2md::parse_html_custom(html, &handlers());
+    md_blocks::reset_sibling_index();
+    md
 }
 
-type Handlers = std::collections::HashMap<String, Box<dyn html2md::TagHandlerFactory>>;
+pub(crate) type Handlers = std::collections::HashMap<String, Box<dyn html2md::TagHandlerFactory>>;
 
 /// The tag handlers every conversion uses, including the cells of data tables.
-fn handlers() -> Handlers {
+pub(crate) fn handlers() -> Handlers {
     let mut custom: Handlers = std::collections::HashMap::new();
     custom.insert("img".into(), Box::new(|| MarkdownImage));
     for tag in ["script", "style"] {
@@ -1710,13 +1731,7 @@ fn handlers() -> Handlers {
         custom.insert("pre".into(), Box::new(|| md_blocks::CodeBlock));
     }
     for (tag, level) in [("h3", 3), ("h4", 4), ("h5", 5), ("h6", 6)] {
-        custom.insert(
-            tag.into(),
-            Box::new(move || md_blocks::Heading {
-                level,
-                custom: handlers,
-            }),
-        );
+        custom.insert(tag.into(), Box::new(move || md_blocks::Heading { level }));
     }
     for tag in ["b", "strong", "i", "em"] {
         custom.insert(tag.into(), Box::new(md_blocks::Emphasis::default));
@@ -1920,7 +1935,8 @@ impl html2md::TagHandler for Dropped {
 /// common web boilerplate (cookie notices, navigation, privacy footers)
 /// and collapse excessive whitespace.
 pub fn html_to_markdown(html: &str) -> String {
-    md_blocks::restoring(|| html_to_markdown_raw(html))
+    let html = md_blocks::without_marker_chars(html);
+    md_blocks::restoring(|| html_to_markdown_raw(&html))
 }
 
 /// [`html_to_markdown`] with code blocks still placeholders (see
@@ -1976,13 +1992,12 @@ fn page_title(html: &str) -> Option<String> {
             .filter_map(scraper::ElementRef::wrap)
             .any(|a| names.contains(&a.value().name()))
     };
-    // Text without permalink anchors (`¶`, `#`), whitespace collapsed.
+    // Text as a browser shows it, without permalink anchors (`¶`, `#`),
+    // whitespace collapsed. Adjacent text nodes join without a space; a line
+    // break is one.
     let visible = |el: scraper::ElementRef<'_>| {
         let mut text = String::new();
         for node in el.descendants() {
-            let Some(chunk) = node.value().as_text() else {
-                continue;
-            };
             let in_permalink = node
                 .ancestors()
                 .filter_map(scraper::ElementRef::wrap)
@@ -1993,22 +2008,27 @@ fn page_title(html: &str) -> Option<String> {
                                 .any(|c| matches!(c, "headerlink" | "anchor" | "permalink"))
                         })
                 });
-            if !in_permalink {
-                text.push_str(chunk);
-                text.push(' ');
+            if in_permalink {
+                continue;
+            }
+            match node.value() {
+                scraper::Node::Text(chunk) => text.push_str(chunk),
+                scraper::Node::Element(e) if e.name() == "br" => text.push(' '),
+                _ => {}
             }
         }
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     };
+    let in_main = |el: &scraper::ElementRef<'_>| {
+        el.ancestors()
+            .filter_map(scraper::ElementRef::wrap)
+            .any(|a| {
+                matches!(a.value().name(), "article" | "main")
+                    || a.value().attr("role") == Some("main")
+            })
+    };
+    let chrome = |el: &scraper::ElementRef<'_>| in_ancestor(el, &["nav", "aside", "footer"]);
 
-    if let Some(title) = document
-        .select(&H1)
-        .filter(|h| !in_ancestor(h, &["nav", "aside", "footer"]))
-        .map(visible)
-        .find(|t| !t.is_empty())
-    {
-        return Some(title);
-    }
     let lead = document.select(&TITLE).next().map(|t| {
         let full = visible(t);
         [" | ", " — ", " – ", " - ", " · "]
@@ -2017,16 +2037,32 @@ fn page_title(html: &str) -> Option<String> {
             .min()
             .map_or(full.clone(), |at| full[..at].to_string())
     });
+    let text_of = |h: scraper::ElementRef<'_>| Some(visible(h)).filter(|t| !t.is_empty());
+    // Ranked: the article's own h1, a heading in the article's header, a
+    // header heading that repeats the lead of the title tag, then any h1
+    // outside navigation and mastheads.
     document
-        .select(&HEADER_HEADING)
-        .filter(|h| !in_ancestor(h, &["nav", "aside", "footer"]))
-        .find_map(|h| {
-            let text = visible(h);
-            let qualifies = in_ancestor(&h, &["article", "main"])
-                || lead
-                    .as_deref()
-                    .is_some_and(|l| l.eq_ignore_ascii_case(&text));
-            (qualifies && !text.is_empty()).then_some(text)
+        .select(&H1)
+        .filter(|h| !chrome(h) && in_main(h))
+        .find_map(text_of)
+        .or_else(|| {
+            document
+                .select(&HEADER_HEADING)
+                .filter(|h| !chrome(h) && in_main(h))
+                .find_map(text_of)
+        })
+        .or_else(|| {
+            document
+                .select(&HEADER_HEADING)
+                .filter(|h| !chrome(h))
+                .filter_map(text_of)
+                .find(|t| lead.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(t)))
+        })
+        .or_else(|| {
+            document
+                .select(&H1)
+                .filter(|h| !chrome(h) && !in_ancestor(h, &["header"]))
+                .find_map(text_of)
         })
 }
 
@@ -2231,19 +2267,33 @@ fn markdown_heading_sections(
     let is_rule =
         |line: &str| line.len() >= 3 && line.chars().all(|c| matches!(c, '-' | '*' | '_' | ' '));
     let mut sections: Vec<(String, bool)> = Vec::new();
-    let mut in_fence = false;
+    // The opening fence's character and length while inside a fence: only a
+    // fence of that character, at least as long, with nothing after it, ends it.
+    let mut open_fence: Option<(char, usize)> = None;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         i += 1;
-        if line.starts_with("```") || line.starts_with("~~~") {
-            in_fence = !in_fence;
+        let fence_char = line.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let fence_len = fence_char.map_or(0, |c| line.chars().take_while(|x| *x == c).count());
+        if let Some(c) = fence_char.filter(|_| fence_len >= 3) {
+            match open_fence {
+                None => open_fence = Some((c, fence_len)),
+                Some((open_c, open_len))
+                    if open_c == c
+                        && fence_len >= open_len
+                        && line.trim_start_matches(c).is_empty() =>
+                {
+                    open_fence = None;
+                }
+                Some(_) => {}
+            }
             if let Some(last) = sections.last_mut() {
                 last.1 = true;
             }
             continue;
         }
-        if !in_fence {
+        if open_fence.is_none() {
             let heading = atx_heading_text(line).map(|text| (text, 0)).or_else(|| {
                 if line.is_empty() || is_underline(line) || is_rule(line) {
                     return None;

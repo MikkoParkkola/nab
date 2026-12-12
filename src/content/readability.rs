@@ -96,6 +96,12 @@ pub enum ArticleSource {
 /// Returns `Some(Article)` if extraction succeeds, `None` if the page
 /// doesn't look like an article (e.g., homepage, search results).
 pub fn extract_article(html: &str, url: &str) -> Option<Article> {
+    // The converter's marker characters never come from the page, and each
+    // code block becomes one text node: the readability crate deletes the
+    // whitespace-only text nodes inside `<pre>` otherwise.
+    let html = super::md_blocks::without_marker_chars(html);
+    let html = super::md_blocks::normalize_pre_blocks(&html);
+    let html = html.as_ref();
     if let Some(substack_result) = extract_substack_article(html) {
         tracing::debug!(
             "substack extraction: {} chars for {}",
@@ -161,9 +167,12 @@ pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
     // article's plain text is significantly longer than the markdown output,
     // fall back to the plain text which preserves all content from the DOM.
     // Visible text only: `text_content` also holds script and style text,
-    // which the converter drops on purpose (MIK-9752).
+    // which the converter drops on purpose (MIK-9752). The plain text has no
+    // code blocks (it would flatten their lines), so an article that has one
+    // keeps the markdown. The markdown is measured with its code restored.
     let text = visible_text(&article.content_html);
-    if text.len() > md_result.len() + 100 {
+    let has_code = super::md_blocks::token_count(&md_result) > 0;
+    if !has_code && text.len() > super::md_blocks::restored_len(&md_result) + 100 {
         plain_text_to_markdown_blocks(&text)
     } else {
         md_result
@@ -625,6 +634,27 @@ mod tests {
             .next()
             .map(|p| p.text().collect::<String>());
         assert_eq!(pre_text.as_deref(), Some("<b>bold</b> & co"));
+    }
+
+    /// MIK-11333 review: an article that holds a code block never takes the
+    /// plain-text fallback, which would flatten the block's lines.
+    #[test]
+    fn an_article_with_code_keeps_its_fenced_block_in_the_markdown() {
+        let long_text = "word ".repeat(80);
+        let article = Article {
+            title: "T".into(),
+            content_html: format!(
+                "<p>{long_text}</p><pre><code class=\"language-rust\">fn a() {{\n    1\n}}\n</code></pre><p>{long_text}</p>"
+            ),
+            excerpt: String::new(),
+            text_content: String::new(),
+            source: ArticleSource::Generic,
+        };
+        let markdown = article_to_markdown(&article);
+        assert!(
+            markdown.contains("```rust\nfn a() {\n    1\n}\n```"),
+            "{markdown}"
+        );
     }
 
     /// MIK-9752 review: indentation between elements is not text, so it

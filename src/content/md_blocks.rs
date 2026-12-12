@@ -9,20 +9,112 @@
 //! * Headings h3 to h6 and bold/italic get handlers that keep their spacing.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-use html2md::{Handle, NodeData, StructuredPrinter, TagHandler, TagHandlerFactory};
+use html2md::{Handle, NodeData, StructuredPrinter, TagHandler};
 use scraper::{ElementRef, Html, Selector};
 
-/// Starts a code placeholder; private-use code points never occur in pages
-/// that matter and survive every trim in the pipeline.
+use crate::content::html::handlers;
+
+/// Marks a code block in the markdown: `OPEN`, the block's index, `CLOSE`.
+/// The text of the block stays in a per-conversion table ([`Scope`]), so the
+/// line-based clean-ups see a short token, never the code. The marker
+/// characters are private-use code points; [`without_marker_chars`] removes
+/// them from the page first, so page text can never forge a token.
 const OPEN: char = '\u{E000}';
-const LANG_END: char = '\u{E002}';
 const CLOSE: char = '\u{E001}';
+/// Ends the language in front of a block's text between
+/// [`normalize_pre_blocks`] and the `<pre>` handler.
+const LANG_END: char = '\u{E002}';
 
 static PRE: LazyLock<Selector> = LazyLock::new(|| Selector::parse("pre").expect("static pre"));
+static CODE: LazyLock<Selector> = LazyLock::new(|| Selector::parse("code").expect("static code"));
+
+/// One stashed code block.
+struct Block {
+    lang: String,
+    text: String,
+}
+
+thread_local! {
+    static BLOCKS: RefCell<Vec<Block>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The code blocks of one conversion. Entering a scope sets the table aside,
+/// dropping it puts the earlier table back: a table never reaches the next
+/// page, the stock-fallback rerun or a nested conversion.
+pub(crate) struct Scope(Vec<Block>);
+
+impl Scope {
+    pub(crate) fn enter() -> Self {
+        Scope(BLOCKS.with(|b| std::mem::take(&mut *b.borrow_mut())))
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        BLOCKS.with(|b| *b.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
+/// `html` without the characters this module uses as markers.
+pub(crate) fn without_marker_chars(html: &str) -> Cow<'_, str> {
+    if html.contains([OPEN, CLOSE, LANG_END]) {
+        Cow::Owned(html.replace([OPEN, CLOSE, LANG_END], "\u{FFFD}"))
+    } else {
+        Cow::Borrowed(html)
+    }
+}
+
+fn stash(lang: String, text: String) -> usize {
+    BLOCKS.with(|b| {
+        let mut blocks = b.borrow_mut();
+        blocks.push(Block { lang, text });
+        blocks.len() - 1
+    })
+}
+
+fn token(index: usize) -> String {
+    format!("{OPEN}{index}{CLOSE}")
+}
+
+/// The tokens of `markdown`, in order. `None` when one is malformed.
+fn tokens(markdown: &str) -> Option<Vec<usize>> {
+    let mut found = Vec::new();
+    let mut rest = markdown;
+    while let Some(start) = rest.find(OPEN) {
+        let after = &rest[start + OPEN.len_utf8()..];
+        let end = after.find(CLOSE)?;
+        found.push(after[..end].parse().ok()?);
+        rest = &after[end + CLOSE.len_utf8()..];
+    }
+    Some(found)
+}
+
+/// How many code blocks `markdown` holds, tokens only.
+pub(crate) fn token_count(markdown: &str) -> usize {
+    markdown.matches(OPEN).count()
+}
+
+/// The length `markdown` has once its tokens are restored. Size checks (thin
+/// content, source choice, token budget) use this, not the token length.
+pub(crate) fn restored_len(markdown: &str) -> usize {
+    let Some(found) = tokens(markdown) else {
+        return markdown.len();
+    };
+    let tokens_len: usize = found.iter().map(|i| token(*i).len()).sum();
+    let blocks_len: usize = BLOCKS.with(|b| {
+        let blocks = b.borrow();
+        found
+            .iter()
+            .filter_map(|i| blocks.get(*i))
+            .map(|b| b.text.len() + b.lang.len() + 8)
+            .sum()
+    });
+    markdown.len() - tokens_len + blocks_len
+}
 
 // ---------------------------------------------------------------- code blocks
 
@@ -44,21 +136,17 @@ pub(crate) fn normalize_pre_blocks(html: &str) -> Cow<'_, str> {
         let Some(pre) = document.tree.get(id).and_then(ElementRef::wrap) else {
             continue;
         };
-        let code = pre
-            .children()
-            .filter_map(ElementRef::wrap)
-            .find(|c| c.value().name() == "code")
-            .map(|c| c.id());
-        let target = code.unwrap_or(id);
-        let target_el = document.tree.get(target).and_then(ElementRef::wrap);
         // The class (language) does not survive the readability crate, so the
-        // language travels in front of the text, as in a placeholder.
-        let lang = target_el
-            .iter()
-            .chain(std::iter::once(&pre))
-            .find_map(|el| language_from_classes(el.value().classes()))
+        // language travels in front of the text; the markers are not in the
+        // page (see `without_marker_chars`).
+        let lang = pre
+            .select(&CODE)
+            .filter_map(|c| language_from_classes(c.value().classes()))
+            .next()
+            .or_else(|| language_from_classes(pre.value().classes()))
+            .or_else(|| language_from_data(pre))
             .unwrap_or_default();
-        let mut text = block_text(target_el);
+        let mut text = block_text(pre);
         if !lang.is_empty() {
             text = format!("{OPEN}{lang}{LANG_END}{text}");
         }
@@ -68,25 +156,11 @@ pub(crate) fn normalize_pre_blocks(html: &str) -> Cow<'_, str> {
             .map(|pre| pre.children().map(|c| c.id()).collect())
             .unwrap_or_default();
         for child in doomed {
-            if Some(child) != code
-                && let Some(mut node) = document.tree.get_mut(child)
-            {
+            if let Some(mut node) = document.tree.get_mut(child) {
                 node.detach();
             }
         }
-        if code.is_some() {
-            let inner: Vec<_> = document
-                .tree
-                .get(target)
-                .map(|c| c.children().map(|n| n.id()).collect())
-                .unwrap_or_default();
-            for child in inner {
-                if let Some(mut node) = document.tree.get_mut(child) {
-                    node.detach();
-                }
-            }
-        }
-        if let Some(mut node) = document.tree.get_mut(target) {
+        if let Some(mut node) = document.tree.get_mut(id) {
             node.append(scraper::Node::Text(scraper::node::Text {
                 text: text.as_str().into(),
             }));
@@ -95,13 +169,46 @@ pub(crate) fn normalize_pre_blocks(html: &str) -> Cow<'_, str> {
     Cow::Owned(document.html())
 }
 
-/// The text a reader copies out of a code element.
-fn block_text(element: Option<ElementRef<'_>>) -> String {
+/// Classes and tags that mark line numbers, gutters and copy buttons: not code.
+fn is_code_chrome(el: &scraper::node::Element) -> bool {
+    matches!(el.name(), "button" | "svg" | "script" | "style")
+        || el.classes().any(|c| {
+            matches!(
+                c,
+                "gutter" | "linenos" | "lineno" | "line-numbers" | "copy" | "copy-button"
+            )
+        })
+}
+
+/// A `data-lang` or `data-language` attribute, as some highlighters write it.
+fn language_from_data(el: ElementRef<'_>) -> Option<String> {
+    ["data-lang", "data-language"]
+        .iter()
+        .find_map(|name| el.value().attr(name))
+        .map(clean_language)
+        .filter(|l| !l.is_empty())
+}
+
+/// The characters a fence info string can carry.
+fn clean_language(lang: &str) -> String {
+    lang.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "+#-._".contains(*c))
+        .collect()
+}
+
+/// The text a reader copies out of a code block: every fragment and the text
+/// between them, `<br>` as a line break, without gutters and buttons.
+fn block_text(element: ElementRef<'_>) -> String {
     let mut out = String::new();
-    let Some(element) = element else {
-        return out;
-    };
     for node in element.descendants() {
+        let chrome = node
+            .ancestors()
+            .take_while(|a| a.id() != element.id())
+            .filter_map(|a| a.value().as_element())
+            .any(is_code_chrome);
+        if chrome {
+            continue;
+        }
         match node.value() {
             scraper::Node::Text(text) => out.push_str(text),
             scraper::Node::Element(el) if el.name() == "br" => out.push('\n'),
@@ -132,11 +239,11 @@ impl TagHandler for CodeBlock {
             }
             None => language_of(tag),
         };
-        if text.trim().is_empty() {
+        if text.is_empty() {
             return;
         }
         printer.append_str("\n\n");
-        printer.append_str(&placeholder(&lang, &text));
+        printer.append_str(&token(stash(lang, text)));
         printer.append_str("\n\n");
     }
 
@@ -148,10 +255,36 @@ impl TagHandler for CodeBlock {
 }
 
 fn collect_text(node: &Handle, out: &mut String) {
+    const CHROME_CLASSES: [&str; 6] = [
+        "gutter",
+        "linenos",
+        "lineno",
+        "line-numbers",
+        "copy",
+        "copy-button",
+    ];
     match &node.data {
         NodeData::Text { contents } => out.push_str(&contents.borrow()),
-        NodeData::Element { name, .. } if &*name.local == "br" => out.push('\n'),
-        NodeData::Element { name, .. } if matches!(&*name.local, "script" | "style") => {}
+        NodeData::Element { name, attrs, .. } => {
+            let tag = &*name.local;
+            let chrome = matches!(tag, "button" | "svg" | "script" | "style")
+                || attrs
+                    .borrow()
+                    .iter()
+                    .filter(|a| &*a.name.local == "class")
+                    .any(|a| {
+                        a.value
+                            .split_whitespace()
+                            .any(|c| CHROME_CLASSES.contains(&c))
+                    });
+            if tag == "br" {
+                out.push('\n');
+            } else if !chrome {
+                for child in node.children.borrow().iter() {
+                    collect_text(child, out);
+                }
+            }
+        }
         _ => {
             for child in node.children.borrow().iter() {
                 collect_text(child, out);
@@ -164,13 +297,10 @@ fn collect_text(node: &Handle, out: &mut String) {
 /// characters a fence info string can carry.
 fn language_from_classes<'a>(mut classes: impl Iterator<Item = &'a str>) -> Option<String> {
     classes.find_map(|c| {
-        let lang = c
-            .strip_prefix("language-")
-            .or_else(|| c.strip_prefix("lang-"))?;
-        let lang: String = lang
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || "+#-._".contains(*c))
-            .collect();
+        let lang = clean_language(
+            c.strip_prefix("language-")
+                .or_else(|| c.strip_prefix("lang-"))?,
+        );
         (!lang.is_empty()).then_some(lang)
     })
 }
@@ -202,42 +332,43 @@ fn language_of(pre: &Handle) -> String {
         .unwrap_or_default()
 }
 
-fn placeholder(lang: &str, text: &str) -> String {
-    let mut out = String::with_capacity(text.len() * 2 + lang.len() + 3);
-    out.push(OPEN);
-    out.push_str(lang);
-    out.push(LANG_END);
-    for byte in text.bytes() {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out.push(CLOSE);
-    out
-}
-
-/// Replace every placeholder with a fenced block holding its exact text. The
-/// fence is one backtick longer than the longest run inside the text, so a
-/// fence line in a sample cannot end the block. `None` when any placeholder
-/// cannot be decoded: nothing is ever emitted with a code block missing, the
-/// caller converts again with the stock `<pre>` handling instead. In that
-/// stock mode there are no placeholders, so the text passes through as it is.
+/// Replace every token with a fenced block holding its exact text. The fence
+/// is one backtick longer than the longest run inside the text, so a fence
+/// line in a sample cannot end the block. A token on a quote or list line
+/// gives every line of its block the same prefix. `None` when a token is
+/// malformed or names no block: nothing is ever emitted with a code block
+/// missing, the caller converts again with the stock `<pre>` handling. In
+/// that stock mode there are no tokens, so the text passes through as it is.
 pub(crate) fn restore_code_blocks(markdown: &str) -> Option<String> {
     if stock_pre() || !markdown.contains(OPEN) {
         return Some(markdown.to_string());
     }
+    let found = tokens(markdown)?;
     let mut out = String::with_capacity(markdown.len());
     let mut rest = markdown;
-    while let Some(start) = rest.find(OPEN) {
-        out.push_str(&rest[..start]);
+    for index in found {
+        let start = rest.find(OPEN)?;
         let after = &rest[start + OPEN.len_utf8()..];
-        let (text, lang, used) = after.find(CLOSE).and_then(|end| {
-            let (lang, hex) = after[..end].split_once(LANG_END)?;
-            Some((decode_hex(hex)?, lang, end + CLOSE.len_utf8()))
+        let end = after.find(CLOSE)?;
+        let (lang, text) = BLOCKS.with(|b| {
+            b.borrow()
+                .get(index)
+                .map(|block| (block.lang.clone(), block.text.clone()))
         })?;
-        if !out.is_empty() && !out.ends_with('\n') {
+        // Whatever precedes the token on its line (`> `, list indent) goes in
+        // front of every line of the block.
+        let line_start = rest[..start].rfind('\n').map_or(0, |i| i + 1);
+        let lead = &rest[line_start..start];
+        let block = fenced(&lang, &text);
+        if lead.chars().all(|c| matches!(c, '>' | ' ' | '\t')) {
+            out.push_str(&rest[..line_start]);
+            out.push_str(&prefixed(&block, lead));
+        } else {
+            out.push_str(&rest[..start]);
             out.push('\n');
+            out.push_str(&block);
         }
-        out.push_str(&fenced(lang, &text));
-        rest = &after[used..];
+        rest = &after[end + CLOSE.len_utf8()..];
         if !rest.is_empty() && !rest.starts_with('\n') {
             out.push('\n');
         }
@@ -246,13 +377,32 @@ pub(crate) fn restore_code_blocks(markdown: &str) -> Option<String> {
     Some(out)
 }
 
-/// Run `convert` (which leaves code blocks as placeholders) and restore them.
-/// A damaged placeholder makes it run again in stock mode, with a log line.
+/// `block` with `prefix` in front of each line.
+fn prefixed(block: &str, prefix: &str) -> String {
+    if prefix.is_empty() {
+        return block.to_string();
+    }
+    block
+        .split('\n')
+        .map(|line| format!("{prefix}{line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Run `convert` (which leaves code blocks as tokens) and restore them, in a
+/// scope of its own. A token that cannot be restored makes it run again in
+/// stock mode, with a log line.
 pub(crate) fn restoring(convert: impl Fn() -> String) -> String {
-    if let Some(done) = restore_code_blocks(&convert()) {
+    let restored = {
+        let _scope = Scope::enter();
+        restore_code_blocks(&convert())
+    };
+    if let Some(done) = restored {
         return done;
     }
-    tracing::warn!("a code block placeholder was damaged; converting with stock <pre> handling");
+    tracing::warn!(
+        "a code block token could not be restored; converting with stock <pre> handling"
+    );
     with_stock_pre(convert)
 }
 
@@ -284,24 +434,13 @@ fn fenced(lang: &str, text: &str) -> String {
         .max()
         .unwrap_or_default();
     let fence = "`".repeat((longest + 1).max(3));
-    let body = text.trim_end_matches(['\n', '\r']);
-    format!("{fence}{lang}\n{body}\n{fence}")
-}
-
-fn decode_hex(hex: &str) -> Option<String> {
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    let bytes: Option<Vec<u8>> = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
-        .collect();
-    String::from_utf8(bytes?).ok()
+    // The block keeps every line break it has; only a missing one before the
+    // closing fence is added.
+    let end = if text.ends_with('\n') { "" } else { "\n" };
+    format!("{fence}{lang}\n{text}{end}{fence}")
 }
 
 // ------------------------------------------------------------------- headings
-
-type Handlers = HashMap<String, Box<dyn TagHandlerFactory>>;
 
 /// `<h3>` to `<h6>` as `### text`: inline children kept, whitespace runs
 /// (newlines included) collapsed to one space, empty anchor links dropped,
@@ -309,22 +448,20 @@ type Handlers = HashMap<String, Box<dyn TagHandlerFactory>>;
 /// section checks read.
 pub(crate) struct Heading {
     pub(crate) level: usize,
-    pub(crate) custom: fn() -> Handlers,
 }
 
 impl TagHandler for Heading {
     fn handle(&mut self, tag: &Handle, printer: &mut StructuredPrinter) {
-        let custom = (self.custom)();
+        let custom = handlers();
         let mut inner = StructuredPrinter::default();
         // html2md's handlers read the parent tag; give them one.
         inner.parent_chain.push(format!("h{}", self.level));
         for child in tag.children.borrow().iter() {
-            html2md::walk(child, &mut inner, &custom);
+            if !is_empty_permalink(child) {
+                html2md::walk(child, &mut inner, &custom);
+            }
         }
-        let text = drop_empty_links(&inner.data)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let text = single_line(&inner.data);
         if text.is_empty() {
             return;
         }
@@ -338,19 +475,54 @@ impl TagHandler for Heading {
     }
 }
 
-/// `[](#anchor)` links that heading permalinks leave behind.
-fn drop_empty_links(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("[](") {
-        out.push_str(&rest[..start]);
-        match rest[start..].find(')') {
-            Some(end) => rest = &rest[start + end + 1..],
-            None => rest = &rest[start + 3..],
+/// An `<a>` with no text and no image: the permalink anchor a heading carries.
+/// Dropped from the tree before rendering, so a code span that holds link
+/// syntax is never touched.
+fn is_empty_permalink(node: &Handle) -> bool {
+    fn shows_something(node: &Handle) -> bool {
+        match &node.data {
+            NodeData::Text { contents } => !contents.borrow().trim().is_empty(),
+            NodeData::Element { name, .. } if &*name.local == "img" => true,
+            _ => node.children.borrow().iter().any(shows_something),
         }
     }
-    out.push_str(rest);
-    out
+    matches!(&node.data, NodeData::Element { name, .. } if &*name.local == "a")
+        && !shows_something(node)
+}
+
+/// `rendered` on one line: whitespace runs outside code spans collapse to one
+/// space, line breaks inside a code span become a space, and the span's own
+/// spaces stay.
+fn single_line(rendered: &str) -> String {
+    let mut out = String::with_capacity(rendered.len());
+    for (i, part) in rendered.split('`').enumerate() {
+        if i > 0 {
+            out.push('`');
+        }
+        if i % 2 == 1 {
+            out.extend(
+                part.chars()
+                    .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c }),
+            );
+            continue;
+        }
+        let mut space = false;
+        for c in part.chars() {
+            if c.is_whitespace() {
+                space = true;
+            } else {
+                if space {
+                    out.push(' ');
+                }
+                space = false;
+                out.push(c);
+            }
+        }
+        if space {
+            out.push(' ');
+        }
+    }
+    out.trim().to_string()
 }
 
 // ------------------------------------------------------------ bold and italic
@@ -406,13 +578,37 @@ fn ends_with_lone_break(text: &str) -> bool {
     matches!(chars.next(), Some('\n' | '\r')) && chars.next().is_some_and(|c| !c.is_whitespace())
 }
 
+thread_local! {
+    /// Child position by node address, per parent address: built once per
+    /// parent, so emphasis spacing stays linear in a paragraph's size.
+    static SIBLING_INDEX: RefCell<std::collections::HashMap<usize, std::collections::HashMap<usize, usize>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Forget the sibling index. Node addresses are reused by the next page, so
+/// each parse starts and ends with an empty one.
+pub(crate) fn reset_sibling_index() {
+    SIBLING_INDEX.with(|s| s.borrow_mut().clear());
+}
+
 /// The text node right after (`next`) or before the element, if there is one.
 fn sibling_text(tag: &Handle, next: bool) -> Option<String> {
     let weak = tag.parent.take()?;
     tag.parent.set(Some(weak.clone()));
     let parent = weak.upgrade()?;
     let siblings = parent.children.borrow();
-    let index = siblings.iter().position(|s| std::rc::Rc::ptr_eq(s, tag))?;
+    let parent_key = std::rc::Rc::as_ptr(&parent) as usize;
+    let index = SIBLING_INDEX.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let positions = cache.entry(parent_key).or_insert_with(|| {
+            siblings
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (std::rc::Rc::as_ptr(s) as usize, i))
+                .collect()
+        });
+        positions.get(&(std::rc::Rc::as_ptr(tag) as usize)).copied()
+    })?;
     let sibling = if next {
         siblings.get(index + 1)?
     } else {
@@ -429,9 +625,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_placeholder_round_trips_exact_text() {
+    fn a_token_round_trips_exact_text() {
+        let _scope = Scope::enter();
         let text = "  indented\n\n\ttab\n``` inner fence\n  trailing  \n";
-        let md = format!("before\n{}\nafter", placeholder("rust", text));
+        let md = format!(
+            "before\n{}\nafter",
+            token(stash("rust".into(), text.into()))
+        );
         let out = restore_code_blocks(&md).unwrap();
         assert_eq!(
             out,
@@ -440,10 +640,24 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_placeholder_is_refused_not_dropped() {
+    fn a_block_in_a_quote_gets_the_quote_prefix_on_every_line() {
+        let _scope = Scope::enter();
+        let md = format!(
+            "> note\n> {}\n> tail",
+            token(stash(String::new(), "a\nb".into()))
+        );
+        assert_eq!(
+            restore_code_blocks(&md).unwrap(),
+            "> note\n> ```\n> a\n> b\n> ```\n> tail"
+        );
+    }
+
+    #[test]
+    fn a_token_that_names_no_block_is_refused_not_dropped() {
+        let _scope = Scope::enter();
         for bad in [
-            format!("{OPEN}x{LANG_END}zz{CLOSE}"),
-            format!("{OPEN}x{LANG_END}abc{CLOSE}"),
+            format!("{OPEN}7{CLOSE}"),
+            format!("{OPEN}x{CLOSE}"),
             format!("{OPEN}no end"),
         ] {
             let md = format!("keep {bad} this");
@@ -452,41 +666,91 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_placeholder_falls_back_to_stock_pre_without_losing_code() {
-        // Text holding a private-use code point that looks like a broken
-        // placeholder, next to a real code block.
+    fn page_text_cannot_forge_a_token() {
+        let page = format!("a {OPEN}0{CLOSE} b {LANG_END}");
+        let clean = without_marker_chars(&page);
+        assert!(!clean.contains([OPEN, CLOSE, LANG_END]), "{clean:?}");
+        assert!(clean.contains('a') && clean.contains('b'));
+        assert!(matches!(without_marker_chars("plain"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn a_scope_never_leaks_its_table_to_the_next_conversion() {
+        {
+            let _outer = Scope::enter();
+            stash(String::new(), "outer".into());
+            {
+                let _inner = Scope::enter();
+                assert_eq!(stash(String::new(), "inner".into()), 0);
+            }
+            // The inner scope is gone; the outer table is back.
+            assert_eq!(BLOCKS.with(|b| b.borrow().len()), 1);
+        }
+        assert_eq!(BLOCKS.with(|b| b.borrow().len()), 0, "table leaked");
+        // Two pages in a row on one thread each start at index 0.
+        for _ in 0..2 {
+            let md = crate::content::html::html_to_markdown("<pre>x = 1</pre>");
+            assert!(md.contains("x = 1"), "{md:?}");
+            assert_eq!(BLOCKS.with(|b| b.borrow().len()), 0, "table leaked");
+        }
+    }
+
+    #[test]
+    fn a_page_with_marker_characters_converts_normally() {
+        // The characters are replaced in the page, so the real block stays
+        // exact and no fallback is needed.
         let html = format!(
-            "<html><body><p>stray {OPEN}x{LANG_END}zz{CLOSE} text</p><pre><code>let a = 1;\n    let b = 2;\n</code></pre></body></html>"
+            "<html><body><p>stray {OPEN}0{CLOSE} text</p><pre><code>let a = 1;\n\n    let b = 2;\n</code></pre></body></html>"
         );
-        let md = html2md_for_test(&html);
-        assert!(md.contains("let a = 1;"), "code dropped: {md:?}");
-        assert!(md.contains("let b = 2;"), "code dropped: {md:?}");
-        assert!(md.contains("```"), "code not fenced: {md:?}");
+        let md = crate::content::html::html_to_markdown(&html);
+        assert!(
+            md.contains("```\nlet a = 1;\n\n    let b = 2;\n```"),
+            "{md:?}"
+        );
+        assert!(md.contains("stray") && md.contains("text"), "{md:?}");
         assert!(!stock_pre(), "stock mode leaked out of the conversion");
     }
 
-    fn html2md_for_test(html: &str) -> String {
-        crate::content::html::html_to_markdown(html)
+    #[test]
+    fn a_failed_restore_runs_the_conversion_again_in_stock_mode() {
+        let out = restoring(|| {
+            if stock_pre() {
+                "stock".to_string()
+            } else {
+                format!("{OPEN}9{CLOSE}")
+            }
+        });
+        assert_eq!(out, "stock");
+        assert!(!stock_pre());
     }
 
     #[test]
-    fn heading_permalinks_leave_no_empty_link() {
+    fn a_heading_line_keeps_the_spaces_inside_code_spans() {
         assert_eq!(
-            drop_empty_links("[](#a)New const [x](y)"),
-            "New const [x](y)"
+            single_line("Use  a\n b `x   y` and\n`p\nq`"),
+            "Use a b `x   y` and `p q`"
         );
-        assert_eq!(drop_empty_links("tail [](#open"), "tail #open");
+        assert_eq!(single_line("  \n"), "");
     }
 
     #[test]
-    fn normalize_keeps_the_code_text_and_language_only() {
-        let html = "<html><body><pre><span class=\"gutter\">1</span><code class=\"language-python\"><span>if</span> <span>x</span>\n    pass</code></pre></body></html>";
+    fn a_permalink_is_dropped_from_the_tree_not_the_text() {
+        let md = crate::content::html::html_to_markdown(
+            "<h3><a class=\"anchor\" href=\"#x\"></a>Use <code>[](x)</code> here</h3>",
+        );
+        assert!(md.lines().any(|l| l == "### Use `[](x)` here"), "{md:?}");
+    }
+
+    #[test]
+    fn normalize_keeps_every_code_fragment_and_the_language() {
+        let html = "<html><body><pre><span class=\"gutter\">1</span><code class=\"language-python\"><span>if</span> <span>x</span>\n    pass</code>\n<code>more</code><button>Copy</button></pre></body></html>";
         let out = normalize_pre_blocks(html);
         assert!(
-            out.contains("language-python") && out.contains("if x\n    pass"),
+            out.contains(&format!("{OPEN}python{LANG_END}if x\n    pass\nmore")),
             "{out}"
         );
         assert!(!out.contains("gutter") && !out.contains("<span"), "{out}");
+        assert!(!out.contains("Copy"), "{out}");
     }
 
     #[test]

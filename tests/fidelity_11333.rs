@@ -26,6 +26,21 @@ fn python_page_keeps_code_spacing_and_title() {
         "code block collapsed:\n{md}"
     );
     assert!(!md.contains("ifx<0"), "collapsed code left in the output");
+    // The whole fenced block, line for line.
+    let block = ">>> x = int(input(\"Please enter an integer: \"))\n\
+        Please enter an integer: 42\n\
+        >>> if x < 0:\n\
+        ...     x = 0\n\
+        ...     print('Negative changed to zero')\n\
+        ... elif x == 0:\n\
+        ...     print('Zero')\n\
+        ... elif x == 1:\n\
+        ...     print('Single')\n\
+        ... else:\n\
+        ...     print('More')\n\
+        ...\n\
+        More\n```";
+    assert!(md.contains(block), "code block differs:\n{md}");
     assert!(
         md.lines().any(|l| l
             .trim_start_matches('#')
@@ -42,7 +57,7 @@ fn rust_post_keeps_code_lines_headings_bold_and_title() {
         Some("https://blog.rust-lang.org/2024/11/28/Rust-1.83.0/"),
     );
     assert!(
-        md.contains("static S: i32 = 25;\nconst C: &i32 = &S;"),
+        md.contains("static S: i32 = 25;\nconst C: &i32 = &S;\n```"),
         "code lines joined:\n{md}"
     );
     assert_eq!(lines_equal(&md, "### New const capabilities"), 1, "{md}");
