@@ -605,7 +605,10 @@ mod tests {
     fn rich_encrypted_rows_without_a_key_give_one_warning_with_the_count() {
         let rows = vec![rich_encrypted("session_tok"), rich_encrypted("auth_tok")];
         let (cookies, warnings) = warnings_during(|| decrypt_rich_rows(rows, None, false));
-        assert!(cookies.is_empty());
+        assert_eq!(
+            cookies,
+            [] as [crate::auth::cookies::storage_state::PlaywrightCookie; 0]
+        );
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].contains("2 encrypted cookies skipped"),
