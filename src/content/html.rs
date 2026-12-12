@@ -241,6 +241,29 @@ where
     S: Fn(&str) -> Option<spa_extract::SpaCandidate>,
     F: Fn(&str) -> Option<String>,
 {
+    match convert_html_once(html, url, options, &spa_extractor, &jina_fetcher) {
+        Some(done) => done,
+        // A code placeholder could not be decoded: convert again with the
+        // stock `<pre>` handling, so no code is ever dropped.
+        None => md_blocks::with_stock_pre(|| {
+            convert_html_once(html, url, options, &spa_extractor, &jina_fetcher).unwrap_or_default()
+        }),
+    }
+}
+
+/// One pass of the pipeline. `None` when a code placeholder was damaged on the
+/// way (see [`md_blocks::restore_code_blocks`]).
+fn convert_html_once<S, F>(
+    html: &str,
+    url: Option<&str>,
+    options: HtmlConversionOptions,
+    spa_extractor: &S,
+    jina_fetcher: &F,
+) -> Option<(String, Vec<String>)>
+where
+    S: Fn(&str) -> Option<spa_extract::SpaCandidate>,
+    F: Fn(&str) -> Option<String>,
+{
     // Try SPA data extraction first (Next.js, Nuxt, etc.)
     let spa_candidate = if options.allow_spa_extraction {
         // A blank SPA result, whatever extractor produced it, is a miss (see `render_with_origin`).
@@ -257,7 +280,7 @@ where
         if spa.source == spa_extract::SpaSource::Framework
             && !is_thin_content(html.len(), spa.text.len())
         {
-            return (spa.text.clone(), Vec::new());
+            return Some((spa.text.clone(), Vec::new()));
         }
 
         tracing::debug!(
@@ -349,8 +372,8 @@ where
         );
 
         // Opt-in fallback: Jina reader can render JS-heavy pages.
-        if let Some(jina_md) = jina_recovery(&options, url, &jina_fetcher) {
-            return (jina_md, Vec::new());
+        if let Some(jina_md) = jina_recovery(&options, url, jina_fetcher) {
+            return Some((jina_md, Vec::new()));
         }
 
         // Remote fallback either wasn't enabled, had no URL, or failed.
@@ -362,7 +385,7 @@ where
     // summary never hides that the body was not captured.
     let markdown = summary_if_empty(markdown, html, options.allow_spa_extraction);
     // Code blocks went through every clean-up above as placeholders.
-    let markdown = md_blocks::restore_code_blocks(&markdown);
+    let markdown = md_blocks::restore_code_blocks(&markdown)?;
     let markdown = if replaced_by_spa {
         markdown
     } else {
@@ -373,7 +396,7 @@ where
     } else {
         emptied_sections(&cleaned_html, &markdown)
     };
-    (markdown, emptied)
+    Some((markdown, emptied))
 }
 
 /// Let an SPA candidate replace the HTML result when it should.
@@ -1263,7 +1286,7 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
 /// in markdown for a reader. JSON-LD stays in the HTML for structured
 /// extraction, which reads it before conversion.
 pub(crate) fn html2md_parse(html: &str) -> String {
-    md_blocks::restore_code_blocks(&html2md_parse_raw(html))
+    md_blocks::restoring(|| html2md_parse_raw(html))
 }
 
 /// [`html2md_parse`] with each code block still a one-line placeholder, so the
@@ -1282,7 +1305,9 @@ fn handlers() -> Handlers {
     for tag in ["script", "style"] {
         custom.insert(tag.into(), Box::new(|| Dropped));
     }
-    custom.insert("pre".into(), Box::new(|| md_blocks::CodeBlock));
+    if !md_blocks::stock_pre() {
+        custom.insert("pre".into(), Box::new(|| md_blocks::CodeBlock));
+    }
     for (tag, level) in [("h3", 3), ("h4", 4), ("h5", 5), ("h6", 6)] {
         custom.insert(
             tag.into(),
@@ -1494,7 +1519,7 @@ impl html2md::TagHandler for Dropped {
 /// common web boilerplate (cookie notices, navigation, privacy footers)
 /// and collapse excessive whitespace.
 pub fn html_to_markdown(html: &str) -> String {
-    md_blocks::restore_code_blocks(&html_to_markdown_raw(html))
+    md_blocks::restoring(|| html_to_markdown_raw(html))
 }
 
 /// [`html_to_markdown`] with code blocks still placeholders (see

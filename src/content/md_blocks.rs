@@ -32,7 +32,7 @@ static PRE: LazyLock<Selector> = LazyLock::new(|| Selector::parse("pre").expect(
 /// when there is one: gutters, line numbers and copy buttons around it stay
 /// out. `<br>` counts as a line break.
 pub(crate) fn normalize_pre_blocks(html: &str) -> Cow<'_, str> {
-    if !html.to_ascii_lowercase().contains("<pre") {
+    if stock_pre() || !html.to_ascii_lowercase().contains("<pre") {
         return Cow::Borrowed(html);
     }
     let mut document = Html::parse_document(html);
@@ -216,43 +216,65 @@ fn placeholder(lang: &str, text: &str) -> String {
 
 /// Replace every placeholder with a fenced block holding its exact text. The
 /// fence is one backtick longer than the longest run inside the text, so a
-/// fence line in a sample cannot end the block. A damaged placeholder (cannot
-/// be decoded) is dropped and the rest of the document is kept as it is.
-pub(crate) fn restore_code_blocks(markdown: &str) -> String {
-    if !markdown.contains(OPEN) {
-        return markdown.to_string();
+/// fence line in a sample cannot end the block. `None` when any placeholder
+/// cannot be decoded: nothing is ever emitted with a code block missing, the
+/// caller converts again with the stock `<pre>` handling instead. In that
+/// stock mode there are no placeholders, so the text passes through as it is.
+pub(crate) fn restore_code_blocks(markdown: &str) -> Option<String> {
+    if stock_pre() || !markdown.contains(OPEN) {
+        return Some(markdown.to_string());
     }
     let mut out = String::with_capacity(markdown.len());
     let mut rest = markdown;
     while let Some(start) = rest.find(OPEN) {
         out.push_str(&rest[..start]);
         let after = &rest[start + OPEN.len_utf8()..];
-        let decoded = after.find(CLOSE).and_then(|end| {
-            let body = &after[..end];
-            let (lang, hex) = body.split_once(LANG_END)?;
+        let (text, lang, used) = after.find(CLOSE).and_then(|end| {
+            let (lang, hex) = after[..end].split_once(LANG_END)?;
             Some((decode_hex(hex)?, lang, end + CLOSE.len_utf8()))
-        });
-        match decoded {
-            Some((text, lang, used)) => {
-                if !out.is_empty() && !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                out.push_str(&fenced(lang, &text));
-                rest = &after[used..];
-                if !rest.is_empty() && !rest.starts_with('\n') {
-                    out.push('\n');
-                }
-            }
-            None => {
-                rest = match after.find(CLOSE) {
-                    Some(end) => &after[end + CLOSE.len_utf8()..],
-                    None => after,
-                };
-            }
+        })?;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&fenced(lang, &text));
+        rest = &after[used..];
+        if !rest.is_empty() && !rest.starts_with('\n') {
+            out.push('\n');
         }
     }
     out.push_str(rest);
-    out
+    Some(out)
+}
+
+/// Run `convert` (which leaves code blocks as placeholders) and restore them.
+/// A damaged placeholder makes it run again in stock mode, with a log line.
+pub(crate) fn restoring(convert: impl Fn() -> String) -> String {
+    if let Some(done) = restore_code_blocks(&convert()) {
+        return done;
+    }
+    tracing::warn!("a code block placeholder was damaged; converting with stock <pre> handling");
+    with_stock_pre(|| convert())
+}
+
+thread_local! {
+    static STOCK_PRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the conversion on this thread uses html2md's own `<pre>` handling.
+pub(crate) fn stock_pre() -> bool {
+    STOCK_PRE.with(std::cell::Cell::get)
+}
+
+/// Run `run` with the stock `<pre>` handling (no placeholders).
+pub(crate) fn with_stock_pre<R>(run: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            STOCK_PRE.with(|s| s.set(self.0));
+        }
+    }
+    let _reset = Reset(STOCK_PRE.with(|s| s.replace(true)));
+    run()
 }
 
 fn fenced(lang: &str, text: &str) -> String {
@@ -410,7 +432,7 @@ mod tests {
     fn a_placeholder_round_trips_exact_text() {
         let text = "  indented\n\n\ttab\n``` inner fence\n  trailing  \n";
         let md = format!("before\n{}\nafter", placeholder("rust", text));
-        let out = restore_code_blocks(&md);
+        let out = restore_code_blocks(&md).unwrap();
         assert_eq!(
             out,
             "before\n````rust\n  indented\n\n\ttab\n``` inner fence\n  trailing  \n````\nafter"
@@ -418,17 +440,33 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_placeholder_is_dropped_and_the_rest_kept() {
+    fn a_damaged_placeholder_is_refused_not_dropped() {
         for bad in [
             format!("{OPEN}x{LANG_END}zz{CLOSE}"),
             format!("{OPEN}x{LANG_END}abc{CLOSE}"),
             format!("{OPEN}no end"),
         ] {
             let md = format!("keep {bad} this");
-            let out = restore_code_blocks(&md);
-            assert!(out.contains("keep") && out.contains("this"), "{out:?}");
-            assert!(!out.contains(CLOSE) || out.contains("no end"), "{out:?}");
+            assert_eq!(restore_code_blocks(&md), None, "{md:?}");
         }
+    }
+
+    #[test]
+    fn a_damaged_placeholder_falls_back_to_stock_pre_without_losing_code() {
+        // Text holding a private-use code point that looks like a broken
+        // placeholder, next to a real code block.
+        let html = format!(
+            "<html><body><p>stray {OPEN}x{LANG_END}zz{CLOSE} text</p><pre><code>let a = 1;\n    let b = 2;\n</code></pre></body></html>"
+        );
+        let md = html2md_for_test(&html);
+        assert!(md.contains("let a = 1;"), "code dropped: {md:?}");
+        assert!(md.contains("let b = 2;"), "code dropped: {md:?}");
+        assert!(md.contains("```"), "code not fenced: {md:?}");
+        assert!(!stock_pre(), "stock mode leaked out of the conversion");
+    }
+
+    fn html2md_for_test(html: &str) -> String {
+        crate::content::html::html_to_markdown(html)
     }
 
     #[test]

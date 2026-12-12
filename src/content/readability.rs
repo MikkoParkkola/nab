@@ -143,7 +143,7 @@ pub fn extract_article(html: &str, url: &str) -> Option<Article> {
 /// Convert an extracted article into compact markdown.
 #[must_use]
 pub fn article_to_markdown(article: &Article) -> String {
-    super::md_blocks::restore_code_blocks(&article_to_markdown_raw(article))
+    super::md_blocks::restoring(|| article_to_markdown_raw(article))
 }
 
 /// [`article_to_markdown`] with code blocks still one-line placeholders: the

@@ -327,6 +327,57 @@ fn judge(check: &Check, (routed, log): (Routed, String)) -> Option<String> {
     None
 }
 
+/// A documentation page no site reader handles: it goes through the generic
+/// HTML pipeline, and a code block there must keep its lines and spaces
+/// (MIK-11333).
+struct DocPage {
+    name: &'static str,
+    url: &'static str,
+    /// Each must appear in the markdown, newlines and spaces exactly.
+    present: &'static [&'static str],
+    /// The collapsed forms the old converter produced.
+    absent: &'static [&'static str],
+}
+
+const DOC_PAGES: &[DocPage] = &[
+    DocPage {
+        name: "html-python-docs",
+        url: "https://docs.python.org/3/tutorial/controlflow.html",
+        present: &[
+            ">>> if x < 0:\n...     x = 0\n",
+            "\n# More Control Flow Tools\n",
+        ],
+        absent: &["ifx<0"],
+    },
+    DocPage {
+        name: "html-rust-blog",
+        url: "https://blog.rust-lang.org/2024/11/28/Rust-1.83.0/",
+        present: &[
+            "static S: i32 = 25;\nconst C: &i32 = &S;",
+            "\n### New const capabilities\n",
+            "\n# Announcing Rust 1.83.0\n",
+        ],
+        absent: &["###New", "capabilities ###", "**So far"],
+    },
+];
+
+/// `Some(observation)` when the generic conversion of `page` lost its code.
+fn judge_doc_page(page: &DocPage, markdown: &str) -> Option<String> {
+    let body = format!("\n{}\n", markdown.trim());
+    let shown: String = body.chars().take(1500).collect();
+    for wanted in page.present {
+        if !body.contains(wanted) {
+            return Some(format!("{wanted:?} missing from the markdown:\n\n{shown}"));
+        }
+    }
+    for unwanted in page.absent {
+        if body.contains(unwanted) {
+            return Some(format!("{unwanted:?} found in the markdown:\n\n{shown}"));
+        }
+    }
+    None
+}
+
 /// Whether `err` is the Reddit reader's named refusal (HTTP 401, 403 or 429).
 fn is_named_refusal(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ReaderRefused>()
@@ -440,6 +491,23 @@ async fn every_no_login_reader_reads_its_known_page() {
         Err(observed) => {
             write_report(&report_dir, "reddit", REDDIT_URL, &observed);
             broken.push("reddit");
+        }
+    }
+
+    for page in DOC_PAGES {
+        let observed = match client.fetch_text(page.url).await {
+            Ok(html) => {
+                let markdown = nab::content::html::html_to_markdown_with_url(&html, Some(page.url));
+                judge_doc_page(page, &markdown)
+            }
+            Err(e) => Some(format!("fetch failed: {e:#}")),
+        };
+        match observed {
+            None => println!("ok      {:<16} {}", page.name, page.url),
+            Some(observed) => {
+                write_report(&report_dir, page.name, page.url, &observed);
+                broken.push(page.name);
+            }
         }
     }
 

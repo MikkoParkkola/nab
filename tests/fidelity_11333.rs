@@ -122,3 +122,20 @@ fn pre_in_a_table_cell_keeps_its_text_as_a_fenced_block() {
     assert!(md.contains("```\nx = 1\ny = 2\n```"), "{md}");
     assert!(md.contains('z'), "{md}");
 }
+
+#[test]
+fn a_page_that_breaks_the_code_placeholders_still_keeps_its_code() {
+    // The page text carries the private-use characters the converter uses
+    // internally, in a shape that cannot be decoded. The whole pipeline then
+    // converts again with the stock handling and no code is dropped.
+    let html = "<html><body><article><p>Intro paragraph that is long enough to count as article text for the extractor, stray \u{E000}x\u{E002}zz\u{E001} marks.</p>\
+        <pre><code>let a = 1;\n    let b = 2;</code></pre>\
+        <p>Closing paragraph that is also long enough to count as article text for the extractor.</p></article></body></html>";
+    for md in [
+        html_to_markdown(html),
+        html_to_markdown_with_url(html, Some("https://example.org/a")),
+    ] {
+        assert!(md.contains("let a = 1;"), "code dropped: {md:?}");
+        assert!(md.contains("let b = 2;"), "code dropped: {md:?}");
+    }
+}
