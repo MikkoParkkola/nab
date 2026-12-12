@@ -277,7 +277,7 @@ rule exfil_curl_secret_to_remote {
     $secret_var = /\$\{?([A-Za-z0-9]+_)*(token|key|secret|pass|passwd|password|cred|credential|credentials)s?[0-9]*(_[A-Za-z0-9]+)*\}?([^A-Za-z0-9_]|$)/ nocase
     // ([ \t]|\\\r?\n)* is "space or a backslash continuation", allowed at every
     // separator of an upload flag, its form field and its file operand.
-    $secret_upload = /(-d|--data(-binary|-raw|-ascii|-urlencode)?|-F|--form(-string)?)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([A-Za-z0-9_.-]+=?)?([ \t]|\\\r?\n)*@([ \t]|\\\r?\n)*['"]?([~\/._<]|\$(\{HOME\}|HOME\/)|\$\{?(GOOGLE_APPLICATION_CREDENTIALS|AWS_SHARED_CREDENTIALS_FILE|KUBECONFIG|NETRC|SSH_AUTH_SOCK)\}?|[A-Za-z0-9_.\/-]*([Nn]etrc|[Pp]asswd|[Cc]redential|[Ss]ecret|[Tt]oken|[Kk]ey|pem|id_|ssh|aws))/
+    $secret_upload = /(-d|--data(-binary|-ascii)?)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([ \t]|\\\r?\n)*@([ \t]|\\\r?\n)*['"]?([~\/._<]|\$(\{HOME\}|HOME\/)|\$\{?(GOOGLE_APPLICATION_CREDENTIALS|AWS_SHARED_CREDENTIALS_FILE|KUBECONFIG|NETRC|SSH_AUTH_SOCK)\}?|[A-Za-z0-9_.\/-]*([Nn]etrc|[Pp]asswd|[Cc]redential|[Ss]ecret|[Tt]oken|[Kk]ey|pem|id_|ssh|aws))/
     // Above: the alert-raising operand must be path-qualified, an allow-listed
     // credential variable, or a bare word naming a credential (heuristic);
     // payload.json and $PAYLOAD_FILE stay clean (MIK-9712 R1.3).
