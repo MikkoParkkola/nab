@@ -414,6 +414,10 @@ impl AcceleratedClient {
     /// the ordinary client and the manually validated redirect client.
     ///
     /// A client made this way cannot submit credentials: see [`Self::from_client`].
+    ///
+    /// [`Self::request_safe`] validates every URL it sends on such a client but
+    /// cannot pin the connection to the approved address: nab does not own the
+    /// supplied clients' resolver.
     pub fn from_clients(client: Client, no_redirect_client: Client) -> Result<Self> {
         Self::from_clients_with_profile(client, no_redirect_client, random_profile())
     }
@@ -653,6 +657,11 @@ impl AcceleratedClient {
     /// initial URL and every redirect hop. It defaults to
     /// [`SsrfPolicy::deny_all`]; callers that opt in to private addresses
     /// (issue #107) supply a relaxed policy here.
+    ///
+    /// Each hop connects to the address its check approved, except on a client
+    /// made from caller-supplied `reqwest::Client`s (an opaque client: the URL
+    /// is validated, the connection is not pinned) and for a request a proxy
+    /// carries (the proxy resolves the host itself).
     #[instrument(skip(self, options), fields(url = %url, method = %options.method))]
     pub async fn request_safe(
         &self,
@@ -1576,6 +1585,14 @@ mod tests {
             }
         }
 
+        fn redirect_setting_cookie(location: &str, cookie: &str) -> Self {
+            let mut response = Self::redirect(location);
+            response
+                .headers
+                .push(("Set-Cookie".to_string(), cookie.to_string()));
+            response
+        }
+
         fn into_bytes(self) -> Vec<u8> {
             use std::fmt::Write;
             let mut response = format!("{}\r\n", self.status_line);
@@ -1692,14 +1709,9 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// MIK-11286: a session request connects each redirect hop to the
-    /// address the SSRF check approved, never to a fresh DNS answer, and
-    /// keeps the session's cookies. `rebind.test` has no DNS answer of its
-    /// own, so only a connection pinned to the approved address reaches it.
-    #[tokio::test]
-    async fn mik11286_a_session_redirect_hop_connects_to_the_approved_address() {
-        // A proxy from the environment would carry (and resolve) the hop
-        // itself, so the claim does not hold; stand down, loudly.
+    /// Whether an environment proxy carries `rebind.test`. A proxy resolves the
+    /// host itself, so a pinning test cannot hold; it stands down, loudly.
+    fn rebind_host_is_proxied() -> bool {
         let carried = hyper_util::client::proxy::matcher::Matcher::from_system()
             .intercept(&"http://rebind.test/".parse::<http::Uri>().unwrap())
             .is_some();
@@ -1709,6 +1721,68 @@ mod tests {
                 std::io::stderr(),
                 "SKIPPED mik11286 test: a proxy from the environment (HTTP_PROXY, ALL_PROXY) carries rebind.test"
             );
+        }
+        carried
+    }
+
+    /// MIK-11286: the first host is a name nothing resolves, pinned by the
+    /// validator; a cookie a hop sets reaches the next hop and a later call.
+    #[tokio::test]
+    async fn mik11286_a_session_pins_a_first_host_and_keeps_a_hop_cookie() {
+        if rebind_host_is_proxied() {
+            return;
+        }
+        let (server_url, server) = spawn_test_server(3, |request| {
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect_setting_cookie("/next", "k=1; Path=/")
+            } else {
+                assert!(request.contains("k=1"), "cookie missing: {request}");
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let approved: SocketAddr = server_url
+            .trim_start_matches("http://")
+            .parse()
+            .expect("server address");
+        let base = format!("http://rebind.test:{}", approved.port());
+        let entry = crate::session::build_transient_entry(None, Some(&base)).unwrap();
+        let client = AcceleratedClient::from_session(&entry).unwrap();
+        let pin = move |url: &Url| match url.host_str() {
+            Some("rebind.test") => Ok(approved),
+            _ => loopback_redirect_allowed_for_tests(url),
+        };
+
+        let first = client
+            .request_safe_with_validators(
+                &format!("{base}/start"),
+                SafeRequestOptions::default(),
+                pin,
+                pin,
+            )
+            .await
+            .expect("the pinned first host and hop are reached");
+        assert_eq!(first.text_lossy(), "done");
+        let second = client
+            .request_safe_with_validators(
+                &format!("{base}/again"),
+                SafeRequestOptions::default(),
+                pin,
+                pin,
+            )
+            .await
+            .expect("the later call is reached");
+        assert_eq!(second.text_lossy(), "done");
+        server.await.unwrap();
+    }
+
+    /// MIK-11286: a session request connects each redirect hop to the
+    /// address the SSRF check approved, never to a fresh DNS answer, and
+    /// keeps the session's cookies. `rebind.test` has no DNS answer of its
+    /// own, so only a connection pinned to the approved address reaches it.
+    #[tokio::test]
+    async fn mik11286_a_session_redirect_hop_connects_to_the_approved_address() {
+        if rebind_host_is_proxied() {
             return;
         }
         let (target_url, target) = spawn_test_server(1, |request| {

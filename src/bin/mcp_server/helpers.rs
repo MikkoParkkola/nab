@@ -149,7 +149,10 @@ pub(crate) async fn fetch_with_cookies(
 /// [`AcceleratedClient::from_session`]), whose cookie store holds the
 /// session's cookies.
 ///
-/// The URL gets the same deny-all check as every tool first. The request then
+/// The URL gets the same deny-all check as every tool first. Known limit:
+/// with an allow-private opt-out set, the first hop is then resolved again
+/// under the env policy, so a DNS rebind can reach an address the operator's
+/// own setting allows; with no opt-out both checks are deny-all. The request then
 /// goes through `request_safe`: every hop, the first included, is approved
 /// under the env SSRF policy and connects to the approved address, and the
 /// body is capped.
