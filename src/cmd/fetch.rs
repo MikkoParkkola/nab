@@ -1875,9 +1875,129 @@ pub(super) use super::non_empty;
 #[cfg(test)]
 mod tests {
     use super::{
-        FetchOcrEnricher, FetchResponse, FileOutput, TOR_PROXY_URL, build_client,
-        build_fetch_diagnostics, emptied_sections_diagnostic, enrich_with_ocr_using, json_output,
+        FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat, TOR_PROXY_URL,
+        WafMode, build_client, build_fetch_diagnostics, emptied_sections_diagnostic,
+        enrich_with_ocr_using, json_output, llms_txt_applies,
     };
+
+    /// A plain `GET` of one URL with every option at its default.
+    fn plain_fetch() -> FetchConfig {
+        FetchConfig {
+            url: "https://s.example/".to_string(),
+            show_headers: false,
+            show_body: false,
+            format: OutputFormat::Full,
+            output_file: None,
+            cookies: "none".to_string(),
+            use_1password: false,
+            raw_html: false,
+            links: false,
+            max_body: 0,
+            max_output_tokens: None,
+            custom_headers: Vec::new(),
+            auto_referer: false,
+            warmup_url: None,
+            method: "GET".to_string(),
+            data: None,
+            capture_cookies: false,
+            no_redirect: false,
+            render: false,
+            render_dom: false,
+            interactive: false,
+            browser_cdp_url: None,
+            browser_headers_env: String::new(),
+            browser_wait_ms: 0,
+            batch_file: None,
+            parallel: 1,
+            proxy: None,
+            tor: false,
+            show_diff: false,
+            html_options: nab::content::html::HtmlConversionOptions::default(),
+            no_save: true,
+            no_ocr: true,
+            no_transcribe: true,
+            language: None,
+            detect_labyrinth: false,
+            waf_mode: WafMode::Auto,
+            ssrf_policy: nab::SsrfPolicy::deny_all(),
+        }
+    }
+
+    /// The llms.txt probe is an extra request, so it must never run when the
+    /// user asked for a specific one: one row per reason it is skipped, plus
+    /// the plain `GET` that it applies to.
+    #[test]
+    fn llms_txt_applies_only_to_a_plain_get() {
+        assert!(llms_txt_applies(&plain_fetch(), ""));
+        let lower = FetchConfig {
+            method: "get".to_string(),
+            ..plain_fetch()
+        };
+        assert!(llms_txt_applies(&lower, ""), "the method is case-blind");
+
+        let skipped = [
+            ("cookies", plain_fetch(), "sid=1"),
+            (
+                "custom header",
+                FetchConfig {
+                    custom_headers: vec!["X-Test: 1".to_string()],
+                    ..plain_fetch()
+                },
+                "",
+            ),
+            (
+                "request body",
+                FetchConfig {
+                    data: Some("a=b".to_string()),
+                    ..plain_fetch()
+                },
+                "",
+            ),
+            (
+                "another method",
+                FetchConfig {
+                    method: "POST".to_string(),
+                    ..plain_fetch()
+                },
+                "",
+            ),
+            (
+                "--no-redirect",
+                FetchConfig {
+                    no_redirect: true,
+                    ..plain_fetch()
+                },
+                "",
+            ),
+            (
+                "--proxy",
+                FetchConfig {
+                    proxy: Some("http://127.0.0.1:3128".to_string()),
+                    ..plain_fetch()
+                },
+                "",
+            ),
+            (
+                "--tor",
+                FetchConfig {
+                    tor: true,
+                    ..plain_fetch()
+                },
+                "",
+            ),
+            (
+                "warm-up URL",
+                FetchConfig {
+                    warmup_url: Some("https://s.example/warm".to_string()),
+                    ..plain_fetch()
+                },
+                "",
+            ),
+        ];
+        for (reason, cfg, cookies) in &skipped {
+            assert!(!llms_txt_applies(cfg, cookies), "{reason}");
+        }
+    }
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
     /// times the OCR enricher was constructed (the engine is built with it).
