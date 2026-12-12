@@ -395,6 +395,8 @@ struct TransportSpec {
     headers: HeaderMap,
     transport: TransportMode,
     proxy: Option<String>,
+    /// Ignore the environment's proxy: connect straight to the destination.
+    no_proxy: bool,
     /// The SSRF guard every client built from this spec carries, if any.
     guard: Option<SsrfGuard>,
 }
@@ -405,6 +407,7 @@ impl TransportSpec {
             headers,
             transport,
             proxy: None,
+            no_proxy: false,
             guard: None,
         }
     }
@@ -427,16 +430,25 @@ impl TransportSpec {
         self
     }
 
+    /// `builder` routed as this spec says: through its proxy, or not through
+    /// the environment's.
+    fn proxied(&self, mut builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
+        if let Some(proxy_url) = &self.proxy {
+            builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
+        }
+        if self.no_proxy {
+            builder = builder.no_proxy();
+        }
+        Ok(builder)
+    }
+
     fn build(
         &self,
         redirect_policy: reqwest::redirect::Policy,
         jar: Option<Arc<reqwest::cookie::Jar>>,
         resolve: Option<(&str, SocketAddr)>,
     ) -> Result<Client> {
-        let mut builder = accelerated_builder(&self.headers, self.transport);
-        if let Some(proxy_url) = &self.proxy {
-            builder = builder.proxy(reqwest::Proxy::all(proxy_url)?);
-        }
+        let mut builder = self.proxied(accelerated_builder(&self.headers, self.transport))?;
         if let Some(jar) = jar {
             builder = builder.cookie_provider(jar);
         }
@@ -692,7 +704,7 @@ impl AcceleratedClient {
         let url: Url = url
             .parse()
             .map_err(|e| anyhow::anyhow!("Invalid URL '{url}': {e}"))?;
-        check_redirect_hop(&url, &guard.policy, guard.resolve_hop_names)?;
+        guard.check_hop(&url)?;
         Ok(())
     }
 
@@ -709,6 +721,7 @@ impl AcceleratedClient {
         let mut guard = SsrfGuard::new(policy.clone(), &Route::Direct);
         guard.resolver = Arc::new(SsrfResolver {
             policy,
+            exempt: Vec::new(),
             lookup: Some(lookup),
             admit,
         });
@@ -729,7 +742,9 @@ impl AcceleratedClient {
         let profile = random_profile();
         let mut spec = TransportSpec::new(profile.to_headers(), transport).guarded(guard);
         match route {
-            Route::Direct => {}
+            // Straight to the destination, whatever the environment says.
+            Route::Direct => spec.no_proxy = true,
+            Route::Environment => {}
             Route::Proxy(url) => spec = spec.via_proxy(url),
             Route::Tor => spec = spec.via_proxy(TOR_PROXY_URL),
         }
@@ -972,19 +987,17 @@ impl AcceleratedClient {
     /// negotiating client is built; like every nab client it honours the
     /// `HTTP(S)_PROXY` / `ALL_PROXY` environment.
     pub(crate) fn negotiating_client(&self) -> Result<std::borrow::Cow<'_, Client>> {
-        if self.safe_client_config.is_none() {
+        let Some(spec) = self.safe_client_config.as_ref() else {
             return Ok(std::borrow::Cow::Borrowed(&self.client));
-        }
-        let guard = self
-            .safe_client_config
-            .as_ref()
-            .and_then(|spec| spec.guard.as_ref());
-        let mut builder = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-            .gzip(true)
-            .brotli(true)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30));
-        builder = match guard {
+        };
+        let mut builder = spec.proxied(
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                .gzip(true)
+                .brotli(true)
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30)),
+        )?;
+        builder = match spec.guard.as_ref() {
             Some(guard) => guard.apply(builder).redirect(guard.redirect(5)),
             None => builder.redirect(reqwest::redirect::Policy::limited(5)),
         };
