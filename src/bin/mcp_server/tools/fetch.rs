@@ -459,9 +459,8 @@ impl FetchTool {
         diagnostics: &FetchDiagnosticMetadata,
     ) -> Result<CallToolResult, CallToolError> {
         let (markdown, screen_notices) = screen_fetch_markdown(markdown, &self.url)?;
-        if let Some(warning) =
-            nab::content::html::emptied_sections_warning(&diagnostics.emptied_sections)
-        {
+        let emptied_sections = screen_headings(&diagnostics.emptied_sections);
+        if let Some(warning) = nab::content::html::emptied_sections_warning(&emptied_sections) {
             let _ = writeln!(output, "⚠️ {warning}");
         }
 
@@ -521,7 +520,7 @@ impl FetchTool {
             response_confidence: diagnostics.response_confidence,
             response_reason: diagnostics.response_reason,
             thin_content_detected: diagnostics.thin_content_detected,
-            emptied_sections: &diagnostics.emptied_sections,
+            emptied_sections: &emptied_sections,
             download_note: diagnostics.download_note.as_deref(),
             screen_notices: &screen_notices,
         });
@@ -562,6 +561,13 @@ pub(crate) fn screen_fetch_markdown(
         .map(|notice| notice.lines().map(str::to_owned).collect())
         .unwrap_or_default();
     Ok((text, notices))
+}
+
+/// The headings extraction dropped, after the content screen; a heading the
+/// screen refuses is left out.
+pub(crate) fn screen_headings(headings: &[String]) -> Vec<String> {
+    // RED stub: headings pass through unscreened.
+    headings.to_vec()
 }
 
 fn apply_diff(url: &str, markdown: &str) -> (String, bool) {
@@ -634,6 +640,17 @@ pub(crate) fn apply_diff_with_store(
     url: &str,
     markdown: &str,
 ) -> (String, bool) {
+    apply_diff_with_screen(store, url, markdown, |old| old.screened("mcp_diff_baseline"))
+}
+
+/// The same with the baseline screen passed in; `None` from it means refused.
+pub(crate) fn apply_diff_with_screen(
+    store: &SnapshotStore,
+    url: &str,
+    markdown: &str,
+    screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
+) -> (String, bool) {
+    let _ = screen;
     let new_snap = ContentSnapshot::new(url, markdown, std::time::SystemTime::now());
 
     let output = match store

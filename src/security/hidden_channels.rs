@@ -30,6 +30,8 @@ pub(crate) struct FragmentScreen {
     pub matches: Vec<SignatureMatch>,
     /// How many fragments were removed.
     pub removed: usize,
+    /// Of those removed, how many were dropped unscanned past the work cap.
+    pub dropped: usize,
 }
 
 /// Screen the fragments of every link destination in `body`.
@@ -60,6 +62,7 @@ fn screen_spans_with(
         text: body.to_owned(),
         matches: Vec::new(),
         removed: 0,
+        dropped: 0,
     };
     if config.bypass {
         return Ok(unchanged());
@@ -121,6 +124,7 @@ fn screen_spans_with(
         text: remove_ranges(body, &cuts),
         matches,
         removed: cuts.len(),
+        dropped: 0,
     })
 }
 
@@ -430,6 +434,24 @@ mod tests {
         );
         assert!(screened.text.contains("](https://example.com/p)"));
         assert_eq!(screened.notices.len(), 1, "{:?}", screened.notices);
+    }
+
+    #[test]
+    fn the_notice_counts_instruction_fragments_and_scan_limit_drops_separately() {
+        let mut body = format!("[x](https://example.com/p#{PAYLOAD_ENCODED}) ");
+        for i in 0..=MAX_FRAGMENTS {
+            body.push_str(&format!("[l{i}](/p#section-{i}) "));
+        }
+        let screened = crate::security::fetch_yara::screen_server_text(
+            &body,
+            "test",
+            "https://example.com/",
+            &REDACT,
+        )
+        .unwrap();
+        assert_eq!(screened.notices.len(), 2, "{:?}", screened.notices);
+        assert!(screened.notices.iter().any(|n| n.contains("looked like instructions")));
+        assert!(screened.notices.iter().any(|n| n.contains("scan limit")));
     }
 
     // Compatibility checks: these pass on main by design.

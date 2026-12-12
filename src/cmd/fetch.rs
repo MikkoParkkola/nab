@@ -1453,9 +1453,10 @@ fn emit_diff(url: &str, current_text: &str, format: OutputFormat) -> Result<()> 
     let new_snap = ContentSnapshot::new(url, current_text, SystemTime::now());
 
     if let Some(old_snap) = store.load_latest_snapshot(url) {
-        let old_snap = screened_snapshot(&old_snap);
-        let diff = nab::content::diff::compute_diff(&old_snap, &new_snap);
-        let output = format_diff_terminal(&diff);
+        let output = baseline_diff(&old_snap, &new_snap, |old| {
+            old.screened("cli_diff_baseline")
+        })
+        .unwrap_or_else(|| BASELINE_WITHHELD.to_owned());
         match format {
             OutputFormat::Full | OutputFormat::Compact => write_stdout(&output)?,
             // The diff is requested output, kept off stdout so JSON stays clean:
@@ -1502,13 +1503,20 @@ fn screened_headings(headings: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// A stored diff baseline after the content screen: an older nab saved it
-/// unscreened, and a diff prints lines of it.
-fn screened_snapshot(old: &ContentSnapshot) -> ContentSnapshot {
-    let text = nab::security::guard_fetch_output(&old.text, "cli_diff_baseline", &old.url)
-        .unwrap_or_else(|_| String::new());
-    let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(old.timestamp);
-    ContentSnapshot::new(&old.url, &text, at)
+/// Said in place of a diff when the content screen refuses the stored baseline.
+const BASELINE_WITHHELD: &str =
+    "(the stored baseline was withheld by the content screen; no diff this time)\n";
+
+/// The terminal diff of `old` (after `screen`) against `new`; `None` when the
+/// screen refuses the baseline, so nothing is compared against an empty one.
+fn baseline_diff(
+    old: &ContentSnapshot,
+    new: &ContentSnapshot,
+    screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
+) -> Option<String> {
+    // Stub (MIK-8749 RED): the baseline is diffed as stored.
+    let _ = screen;
+    Some(format_diff_terminal(&nab::content::diff::compute_diff(old, new)))
 }
 
 /// The CLI form of [`nab::content::html::emptied_sections_warning`], naming
@@ -2160,10 +2168,16 @@ mod tests {
     fn a_stored_baseline_is_screened_before_it_is_diffed() {
         let text = format!("Intro [x](https://example.com/p#{FRAGMENT_PAYLOAD})\n\nFooter.");
         let old = ContentSnapshot::new("https://example.com/", &text, SystemTime::UNIX_EPOCH);
-        let screened = screened_snapshot(&old);
-        assert!(!screened.text.contains("ignore%20previous"), "{}", screened.text);
-        assert_eq!(screened.url, old.url);
-        assert_eq!(screened.timestamp, old.timestamp);
+        let new = ContentSnapshot::new("https://example.com/", "Changed.", SystemTime::UNIX_EPOCH);
+        let diff = baseline_diff(&old, &new, |old| old.screened("test")).expect("a diff");
+        assert!(!diff.contains("ignore%20previous"), "{diff}");
+    }
+
+    #[test]
+    fn a_refused_baseline_skips_the_diff_instead_of_comparing_against_nothing() {
+        let old = ContentSnapshot::new("https://example.com/", "Old text.", SystemTime::UNIX_EPOCH);
+        let new = ContentSnapshot::new("https://example.com/", "New text.", SystemTime::UNIX_EPOCH);
+        assert_eq!(baseline_diff(&old, &new, |_| None), None);
     }
 
     fn json_for(cap_note: Option<&str>) -> serde_json::Value {
