@@ -1244,93 +1244,20 @@ fn has_medium_signal(document: &scraper::Html) -> bool {
         })
 }
 
-/// The only element carrying `data-testid="id"`; `None` when there are none or
-/// several, so an ambiguous page is never edited.
-fn unique_testid<'a>(document: &'a scraper::Html, id: &str) -> Option<scraper::ElementRef<'a>> {
-    let selector = scraper::Selector::parse(&format!("[data-testid=\"{id}\"]")).ok()?;
-    let mut found = document.select(&selector);
-    let only = found.next()?;
-    found.next().is_none().then_some(only)
-}
-
-/// The text of an element with whitespace collapsed. Text nodes are joined
-/// with no separator, so a word split by inline markup stays one word.
-fn joined_text(el: scraper::ElementRef<'_>) -> String {
-    let text: String = el.text().collect();
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// `(headline, author name)` from the page's JSON-LD `SocialMediaPosting`.
-fn medium_ld_byline(document: &scraper::Html) -> Option<(String, String)> {
-    static LD_JSON: LazyLock<Selector> = LazyLock::new(|| {
-        Selector::parse("script[type=\"application/ld+json\"]").expect("static ld+json selector")
-    });
-    document.select(&LD_JSON).find_map(|script| {
-        let text: String = script.text().collect();
-        let post: serde_json::Value = serde_json::from_str(&text).ok()?;
-        if post["@type"] != "SocialMediaPosting" {
-            return None;
-        }
-        let headline = post["headline"].as_str()?.trim().to_string();
-        let author = post["author"]["name"].as_str()?.trim().to_string();
-        (!headline.is_empty() && !author.is_empty()).then_some((headline, author))
-    })
-}
-
-/// The one-line byline edit: `(title, [author, date], "author · date")`.
-///
-/// Only when JSON-LD gives a headline and an author, and the page has exactly
-/// one story title that is the page's first heading and reads as that
-/// headline, plus exactly one author element and one non-empty date element.
-/// The date is the text Medium prints. Any missing piece gives `None`, so the
-/// author and date are never removed without the line that replaces them.
-fn byline_edit(
-    document: &scraper::Html,
-) -> Option<(ego_tree::NodeId, [ego_tree::NodeId; 2], String)> {
-    let (headline, author) = medium_ld_byline(document)?;
-    let title = unique_testid(document, "storyTitle")?;
-    let author_el = unique_testid(document, "authorName")?;
-    let date_el = unique_testid(document, "storyPublishDate")?;
-    let is_heading = |name: &str| matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
-    let first_heading = document
-        .tree
-        .root()
-        .descendants()
-        .find(|n| n.value().as_element().is_some_and(|e| is_heading(e.name())))?;
-    let date = joined_text(date_el);
-    (first_heading.id() == title.id() && joined_text(title) == headline && !date.is_empty())
-        .then(|| (title.id(), [author_el.id(), date_el.id()], format!("{author} · {date}")))
-}
-
-/// The parent anchor of `id` when `id` is its only element child and the anchor
-/// holds no other text: removing `id` would leave an empty link.
-fn emptied_anchor(document: &scraper::Html, id: ego_tree::NodeId) -> Option<ego_tree::NodeId> {
-    let parent = document.tree.get(id)?.parent()?;
-    let is_anchor = parent.value().as_element().is_some_and(|e| e.name() == "a");
-    let only_child = parent.children().filter(|c| c.value().is_element()).count() == 1;
-    let no_text = parent
-        .children()
-        .all(|c| c.value().as_text().is_none_or(|t| t.trim().is_empty()));
-    (is_anchor && only_child && no_text).then(|| parent.id())
-}
-
 /// Remove the page chrome that Medium's own markers identify (MIK-11319).
-/// Nothing is matched by text or by shape. The pass runs only on a page that
-/// says it is Medium's ([`has_medium_signal`]); then it removes
+/// Nothing is matched by text or by shape, and nothing around a removed element
+/// is touched. The pass runs only on a page that says it is Medium's
+/// ([`has_medium_signal`]); then it removes
 ///
 /// - anchors that come before the story title in document order and whose
-///   `source` query is Medium's header-tag attribution,
-/// - the elements carrying one of the [`MEDIUM_CONTROLS`] `data-testid` values,
-///   plus a parent anchor they leave empty (one level, no text of its own), and
-/// - the author and date elements, replaced by one `author · date` text node
-///   after the title when [`byline_edit`] finds every piece.
+///   `source` query is Medium's header-tag attribution, and
+/// - the elements carrying one of the [`MEDIUM_CONTROLS`] `data-testid` values.
 ///
-/// An element that is a heading, paragraph, table, article or main, or that
-/// holds a heading, table, article or main, is never removed, even when it
-/// carries a marker; a paragraph inside a marked `button` is a label and may go.
-/// A page without matches is returned borrowed and unchanged. Otherwise the
-/// parsed tree is edited and serialized with the parser's own serializer, which
-/// escapes text and attribute values.
+/// An element that is, or holds, a heading, paragraph, table, article or main
+/// is never removed, even when it carries a marker. A page without matches is
+/// returned borrowed and unchanged. Otherwise the parsed tree is edited and
+/// serialized with the parser's own serializer, which escapes text and
+/// attribute values.
 fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     static ANCHORS: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("a[href]").expect("static anchor selector"));
@@ -1345,10 +1272,6 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
         Selector::parse("h1, h2, h3, h4, h5, h6, p, table, article, main")
             .expect("static content selector")
     });
-    static BLOCKS: LazyLock<Selector> = LazyLock::new(|| {
-        Selector::parse("h1, h2, h3, h4, h5, h6, table, article, main")
-            .expect("static block selector")
-    });
 
     // Every Medium signal names the site, so most pages skip the parse entirely.
     if !html.contains("Medium") {
@@ -1358,10 +1281,8 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     if !has_medium_signal(&document) {
         return std::borrow::Cow::Borrowed(html);
     }
-    let holds_content = |el: &scraper::ElementRef<'_>| {
-        let inner = if el.value().name() == "button" { &BLOCKS } else { &CONTENT };
-        CONTENT.matches(el) || el.select(inner).next().is_some()
-    };
+    let holds_content =
+        |el: &scraper::ElementRef<'_>| CONTENT.matches(el) || el.select(&CONTENT).next().is_some();
     // Tag links sit above the title; one after it is a link in the article.
     let before_title: std::collections::HashSet<ego_tree::NodeId> = document
         .select(&TITLE)
@@ -1379,20 +1300,11 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     let tags = document.select(&ANCHORS).filter(|a| {
         before_title.contains(&a.id()) && a.value().attr("href").is_some_and(is_medium_tag_link)
     });
-    let mut remove: Vec<ego_tree::NodeId> = tags
+    let remove: Vec<ego_tree::NodeId> = tags
         .chain(document.select(&CONTROLS))
         .filter(|el| !holds_content(el))
         .map(|el| el.id())
         .collect();
-    let emptied: Vec<_> = remove
-        .iter()
-        .filter_map(|id| emptied_anchor(&document, *id))
-        .collect();
-    remove.extend(emptied);
-    let byline = byline_edit(&document);
-    if let Some((_, ids, _)) = &byline {
-        remove.extend(ids);
-    }
     if remove.is_empty() {
         return std::borrow::Cow::Borrowed(html);
     }
@@ -1400,13 +1312,6 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
         if let Some(mut node) = document.tree.get_mut(id) {
             node.detach();
         }
-    }
-    if let Some((title, _, line)) = byline
-        && let Some(mut node) = document.tree.get_mut(title)
-    {
-        node.insert_after(scraper::Node::Text(scraper::node::Text {
-            text: scraper::StrTendril::from(line.as_str()),
-        }));
     }
     std::borrow::Cow::Owned(document.html())
 }
@@ -2154,7 +2059,8 @@ mod tests {
             r#"<a href="/@a"><img data-testid="authorPhoto" src="x"> Ann</a>"#,
             r#"<a href="/@a"><img data-testid="authorPhoto" src="x"><span>x</span></a>"#,
         ] {
-            let out = strip_page_chrome(&medium(&format!("{kept}<p>b</p>")));
+            let page = medium(&format!("{kept}<p>b</p>"));
+            let out = strip_page_chrome(&page);
             assert!(out.contains("href=\"/@a\"") && !out.contains("authorPhoto"), "{out}");
         }
     }
