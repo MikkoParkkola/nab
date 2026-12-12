@@ -3684,6 +3684,16 @@ mod tests {
     }
 
     #[test]
+    fn heading_scan_follows_the_opening_fence() {
+        // A shorter fence line inside a longer fence does not end it, so the
+        // `##` line inside is code, not a heading.
+        let md = "## A\n\ntext one\n\n````\n```\n## inside\n````\n\n## B\n\ntext two\n";
+        let sections = markdown_heading_sections(md, &std::collections::HashSet::new());
+        let names: Vec<&str> = sections.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["A", "B"]);
+    }
+
+    #[test]
     fn nested_excluded_nodes_are_dropped_once() {
         let html = "<html><body><p>keep</p><details><summary>s</summary><div><details><p>deep</p></details>outer-text</div></details><div><details><p>side</p></details></div></body></html>";
         let out = strip_hidden_sections(html);

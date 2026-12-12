@@ -139,3 +139,120 @@ fn a_page_that_breaks_the_code_placeholders_still_keeps_its_code() {
         assert!(md.contains("let b = 2;"), "code dropped: {md:?}");
     }
 }
+
+// ---- round 1 review findings (#519) -------------------------------------
+
+fn article_page(body: &str) -> String {
+    format!(
+        "<html><head><title>T</title></head><body><article>\
+         <p>Intro paragraph that is long enough to count as article text for the extractor, with plenty of words.</p>\
+         {body}\
+         <p>Closing paragraph that is also long enough to count as article text for the extractor, with more words.</p>\
+         </article></body></html>"
+    )
+}
+
+/// Both entry points: the direct converter and the full article pipeline.
+fn both(html: &str) -> [String; 2] {
+    [
+        html_to_markdown(html),
+        html_to_markdown_with_url(html, Some("https://example.org/a")),
+    ]
+}
+
+#[test]
+fn a_language_label_that_is_a_filtered_word_does_not_delete_the_code() {
+    let html = article_page("<pre><code class=\"language-cookie\">x = 1\ny = 2</code></pre>");
+    for md in both(&html) {
+        assert!(md.contains("x = 1\ny = 2"), "code dropped: {md:?}");
+    }
+}
+
+#[test]
+fn a_page_with_the_converters_private_characters_keeps_exact_code() {
+    let html = article_page(
+        "<p>stray \u{E000}0\u{E001} and \u{E000}x\u{E002}zz\u{E001} marks</p>\
+         <pre><code>def f():\n\n    return 1\n</code></pre>",
+    );
+    for md in both(&html) {
+        assert!(
+            md.contains("```\ndef f():\n\n    return 1\n```"),
+            "code changed: {md:?}"
+        );
+        assert!(md.contains("stray"), "text dropped: {md:?}");
+    }
+}
+
+#[test]
+fn every_code_fragment_of_a_pre_is_kept() {
+    let html = article_page("<pre><code>first</code>\n<code>second</code></pre>");
+    for md in both(&html) {
+        assert!(
+            md.contains("first\nsecond"),
+            "a code fragment was dropped: {md:?}"
+        );
+    }
+}
+
+#[test]
+fn trailing_line_breaks_and_whitespace_only_blocks_are_kept() {
+    for md in both(&article_page("<pre>line1\n\n\n</pre>")) {
+        assert!(md.contains("```\nline1\n\n\n```"), "{md:?}");
+    }
+    for md in both(&article_page("<pre>   \n</pre>")) {
+        assert!(md.contains("```\n   \n```"), "{md:?}");
+    }
+}
+
+#[test]
+fn a_code_block_in_a_quote_stays_in_the_quote() {
+    let html =
+        "<html><body><blockquote><p>note</p><pre>a = 1\nb = 2</pre></blockquote></body></html>";
+    let md = html_to_markdown(html);
+    for line in md.lines().filter(|l| !l.trim().is_empty()) {
+        assert!(line.starts_with('>'), "line left the quote: {line:?}\n{md}");
+    }
+    assert!(md.contains("> a = 1\n> b = 2"), "{md}");
+}
+
+#[test]
+fn a_heading_keeps_inline_code_exactly() {
+    let html =
+        "<html><body><h3>Use <code>[](x)</code> and <code>a   b</code> here</h3></body></html>";
+    let md = html_to_markdown(html);
+    assert_eq!(
+        lines_equal(&md, "### Use `[](x)` and `a   b` here"),
+        1,
+        "{md}"
+    );
+}
+
+#[test]
+fn a_line_break_plus_indent_counts_as_one_space_next_to_emphasis() {
+    let html = "<html><body><p>word\n    <em>it</em>\n\t next <strong>b</strong>\n   tail</p></body></html>";
+    let md = html_to_markdown(html);
+    assert!(md.contains("word *it* next **b** tail"), "{md}");
+}
+
+#[test]
+fn the_article_title_beats_a_masthead_heading() {
+    let html = "<html><head><title>Real Title | Site</title></head><body>\
+        <header><h1>Site Name</h1></header>\
+        <article><h1>Real Title</h1><p>Body paragraph long enough to be the article text for the extractor, with plenty of words in it.</p></article>\
+        </body></html>";
+    let md = html_to_markdown_with_url(html, Some("https://example.org/p"));
+    assert_eq!(lines_equal(&md, "# Real Title"), 1, "{md}");
+    assert_eq!(
+        lines_equal(&md, "# Site Name"),
+        0,
+        "masthead became the title: {md}"
+    );
+}
+
+#[test]
+fn a_title_split_over_inline_elements_has_no_added_spaces() {
+    let html = "<html><body><article><h1>Re<span>al</span> Title</h1>\
+        <p>Body paragraph long enough to be the article text for the extractor, with plenty of words in it.</p></article></body></html>";
+    let md = html_to_markdown_with_url(html, Some("https://example.org/p"));
+    assert_eq!(lines_equal(&md, "# Real Title"), 1, "{md}");
+}

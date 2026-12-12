@@ -490,6 +490,15 @@ mod tests {
     }
 
     #[test]
+    fn a_large_code_block_does_not_inflate_the_converter_output() {
+        // Size checks (thin content, token budget, source selection) read
+        // this text, so a block must not weigh more than a short marker.
+        let code = "x".repeat(2000);
+        let raw = crate::content::html::html2md_parse_raw(&format!("<pre>{code}</pre>"));
+        assert!(raw.len() < 200, "{} bytes for a 2000 byte block", raw.len());
+    }
+
+    #[test]
     fn normalize_leaves_a_page_without_pre_untouched() {
         let html = "<html><body><p>x</p></body></html>";
         assert!(matches!(normalize_pre_blocks(html), Cow::Borrowed(_)));
