@@ -24,6 +24,32 @@
 #[cfg(not(feature = "http3"))]
 pub struct Http3Client;
 
+/// HEAD `url` and report whether its `alt-svc` header advertises HTTP/3. The
+/// probe client is guarded (MIK-11358): the URL is the caller's, so any
+/// connection or redirect hop to a disallowed address is refused (`false`).
+async fn probe_alt_svc(url: &str) -> bool {
+    let guard = crate::http_client::SsrfGuard::new(
+        crate::ssrf::SsrfPolicy::from_env(),
+        &crate::http_client::Route::Environment,
+    );
+    if guard.check_url_str(url).is_err() {
+        return false;
+    }
+    let Ok(client) = guard
+        .guarded(crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2), 10)
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client.head(url).send().await else {
+        return false;
+    };
+    resp.headers()
+        .get("alt-svc")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("h3"))
+}
+
 #[cfg(not(feature = "http3"))]
 impl Http3Client {
     /// HTTP/3 disabled -- rebuild with default features.
@@ -40,16 +66,7 @@ impl Http3Client {
     ///
     /// Performs a HEAD request and inspects the `alt-svc` response header.
     pub async fn supports_h3(url: &str) -> bool {
-        let Ok(client) = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2).build() else {
-            return false;
-        };
-        let Ok(resp) = client.head(url).send().await else {
-            return false;
-        };
-        resp.headers()
-            .get("alt-svc")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("h3"))
+        probe_alt_svc(url).await
     }
 }
 
@@ -115,12 +132,13 @@ impl Http3Client {
 
         info!("HTTP/3 connecting to {}:{}", host, port);
 
-        // DNS resolution
-        let addr = tokio::net::lookup_host(format!("{host}:{port}"))
-            .await
-            .context("DNS lookup failed for host")?
-            .next()
-            .context("DNS resolution returned no addresses")?;
+        // DNS resolution, vetted under the SSRF policy (MIK-11358): the QUIC
+        // connection goes to the address that passed.
+        let addr = crate::ssrf::resolve_and_validate_with_policy(
+            host,
+            port,
+            &crate::ssrf::SsrfPolicy::from_env(),
+        )?;
 
         // QUIC connection
         let connection = self
@@ -206,16 +224,7 @@ impl Http3Client {
     ///
     /// Performs a HEAD request and inspects the `alt-svc` response header.
     pub async fn supports_h3(url: &str) -> bool {
-        let Ok(client) = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2).build() else {
-            return false;
-        };
-        let Ok(resp) = client.head(url).send().await else {
-            return false;
-        };
-        resp.headers()
-            .get("alt-svc")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("h3"))
+        probe_alt_svc(url).await
     }
 }
 
