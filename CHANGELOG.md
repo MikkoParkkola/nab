@@ -238,6 +238,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- The library 1Password lookups (`OnePasswordAuth::get_credential_for_url`,
+  `get_all_credentials_for_url`, `get_totp`, and the login flow's own lookup)
+  now ignore a login saved only for a parent domain, such as `github.com` on
+  `gist.github.com`. `nab auth` and `nab login` ask first on a terminal and
+  otherwise refuse, naming the saved host. `nab fetch --1password` shows only
+  a login saved for the exact host.
 - Browser renders (`nab browser`, including through `--cdp-url` /
   `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
   separate browser context whose TCP traffic all goes through a proxy nab

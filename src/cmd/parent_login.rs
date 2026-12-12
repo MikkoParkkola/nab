@@ -4,7 +4,7 @@
 
 use std::io::{BufRead, IsTerminal};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use nab::auth::{HostCheck, SavedLogin};
 
 /// The first login that may be used for the visited URL: an exact-host login
@@ -19,16 +19,47 @@ pub fn choose(logins: Vec<SavedLogin>) -> Result<Option<SavedLogin>> {
 
 /// `Ok` when the login's host check lets it be used, else the refusal.
 /// `confirm(saved_host, visited_host)` is asked only for a parent domain.
-fn allow(_check: &HostCheck, _confirm: impl FnOnce(&str, &str) -> bool) -> Result<()> {
-    // Stub (MIK-11345 RED): uses every login, never asks, never refuses.
-    Ok(())
+fn allow(check: &HostCheck, confirm: impl FnOnce(&str, &str) -> bool) -> Result<()> {
+    match check {
+        HostCheck::Exact => Ok(()),
+        HostCheck::Confirm {
+            saved_host,
+            visited_host,
+        } => {
+            if confirm(saved_host, visited_host) {
+                Ok(())
+            } else {
+                bail!(
+                    "The 1Password login is saved for {saved_host}, not {visited_host}. \
+                     Run nab at a terminal to confirm using it, or save a login for \
+                     {visited_host}."
+                )
+            }
+        }
+    }
 }
 
 /// Whether an answer to the prompt agrees: only a terminal can agree, and
 /// only with `y` or `yes`.
-fn decide(_is_tty: bool, answer: Option<&str>) -> bool {
-    // Stub (MIK-11345 RED): any answer agrees.
-    answer.is_some()
+fn decide(is_tty: bool, answer: Option<&str>) -> bool {
+    is_tty && answer.is_some_and(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+/// Why no one-time code came from 1Password when the best login is saved for
+/// another host. A code is generated only for an exact-host login, so there
+/// is nothing to confirm; the user is told which login exists instead.
+pub fn otp_elsewhere_note(check: &HostCheck) -> Option<String> {
+    match check {
+        HostCheck::Exact => None,
+        HostCheck::Confirm {
+            saved_host,
+            visited_host,
+        } => Some(format!(
+            "A 1Password login is saved for {saved_host}, not {visited_host}. \
+             nab generates its one-time code only for the host it is saved for; \
+             save a login for {visited_host} to use it here."
+        )),
+    }
 }
 
 fn ask_on_terminal(saved_host: &str, visited_host: &str) -> bool {
@@ -81,6 +112,14 @@ mod tests {
             asked,
             Some(("github.com".to_owned(), "gist.github.com".to_owned()))
         );
+    }
+
+    #[test]
+    fn otp_note_names_both_hosts_only_for_a_parent_login() {
+        assert_eq!(otp_elsewhere_note(&HostCheck::Exact), None);
+        let note = otp_elsewhere_note(&parent()).expect("note");
+        assert!(note.contains("github.com"), "{note}");
+        assert!(note.contains("gist.github.com"), "{note}");
     }
 
     #[test]

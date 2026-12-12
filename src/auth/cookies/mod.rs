@@ -869,10 +869,7 @@ impl CredentialRetriever {
 
         if OnePasswordAuth::is_available() {
             let auth = OnePasswordAuth::new(None);
-            if let Ok(logins) = auth.get_all_logins_for_url(url)
-                && let Some(login) = super::first_exact_login(logins)
-            {
-                let cred = login.into_credential();
+            if let Ok(Some(cred)) = auth.get_credential_for_url(url) {
                 info!("Found credential in 1Password: {}", cred.title);
                 return Ok(Some(cred));
             }

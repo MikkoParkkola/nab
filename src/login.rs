@@ -53,7 +53,7 @@ impl LoginFlow {
         self
     }
 
-    /// The preset login, else the best 1Password match for `url`.
+    /// The preset login, else the best exact-host 1Password match for `url`.
     fn resolve_login(&self, url: &str) -> Result<Option<SavedLogin>> {
         if let Some(ref login) = self.login {
             login.ensure_matched_for(url)?;
@@ -817,10 +817,11 @@ pub async fn login_with_password(
 mod secret_post;
 use secret_post::{fetch_login_page, post_secret};
 
-/// The login a lookup with no user confirmation may use.
+/// The login a lookup with no user confirmation may use: the first one saved
+/// for exactly the visited host. A parent-domain login reaches the flow only
+/// through [`LoginFlow::with_login`], after the caller asked the user.
 fn pick_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
-    // Stub (MIK-11345 RED): takes the first login whatever its host check.
-    logins.into_iter().next()
+    crate::auth::first_exact_login(logins)
 }
 
 /// Refuse to submit a password or OTP anywhere but the host the login started

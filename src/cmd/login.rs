@@ -35,6 +35,12 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
 
     let (client, cookie_header) = create_login_client(&cfg.cookies, &cfg.url)?;
 
+    // A parent-domain login is used only after the user agrees here; an
+    // exact-host login needs no question and the flow finds it itself.
+    let saved = super::parent_login::choose(
+        nab::OnePasswordAuth::new(None).get_all_logins_for_url(&cfg.url)?,
+    )?;
+
     #[cfg(feature = "browser")]
     let login_flow = {
         let mut flow = LoginFlow::new(client, cfg.use_1password, cookie_header);
@@ -47,6 +53,10 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
     #[cfg(not(feature = "browser"))]
     let login_flow = LoginFlow::new(client, cfg.use_1password, cookie_header);
 
+    let login_flow = match saved {
+        Some(login) => login_flow.with_login(login),
+        None => login_flow,
+    };
     let result = login_flow.login(&cfg.url).await?;
 
     if cfg.save_session {

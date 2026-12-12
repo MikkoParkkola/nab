@@ -232,22 +232,28 @@ impl OnePasswordAuth {
             .is_ok_and(|o| o.status.success())
     }
 
-    /// Get credential for a URL/domain.
+    /// Get the credential saved for exactly this URL's host.
+    ///
+    /// A login saved for a parent domain is never returned here: using it
+    /// needs a confirmation this lookup cannot ask. Callers that can ask use
+    /// [`Self::get_all_logins_for_url`] and its [`HostCheck`].
     pub fn get_credential_for_url(&self, url: &str) -> Result<Option<Credential>> {
         // Only the chosen item gets a TOTP code generated.
-        let login = self.get_all_logins_for_url(url)?.into_iter().next();
+        let login = first_exact_login(self.get_all_logins_for_url(url)?);
         Ok(login.map(SavedLogin::into_credential))
     }
 
-    /// Get all credentials that match a URL/domain.
+    /// Get all credentials saved for exactly this URL's host.
     ///
     /// Unlike [`Self::get_credential_for_url`] which stops at the first match,
-    /// this method collects every matching item so callers can present a choice
-    /// when multiple credentials exist for the same domain.
+    /// this method collects every exact-host item so callers can present a
+    /// choice when multiple credentials exist for the same host. Parent-domain
+    /// logins are left out, as in [`Self::get_credential_for_url`].
     pub fn get_all_credentials_for_url(&self, url: &str) -> Result<Vec<Credential>> {
         let logins = self.get_all_logins_for_url(url)?;
         Ok(logins
             .into_iter()
+            .filter(|l| l.host_check == HostCheck::Exact)
             .map(SavedLogin::into_credential)
             .collect())
     }

@@ -22,6 +22,16 @@ pub fn cmd_otp(domain: &str) -> Result<()> {
         }
     } else {
         outln!("❌ No OTP code found from any source");
+        // 1Password gives no code for a login saved for another host; say so
+        // rather than look like nothing was saved.
+        let op = nab::OnePasswordAuth::new(None);
+        if nab::OnePasswordAuth::is_available()
+            && let Ok(logins) = op.get_all_logins_for_url(&format!("https://{clean_domain}"))
+            && let Some(login) = logins.first()
+            && let Some(note) = super::parent_login::otp_elsewhere_note(login.host_check())
+        {
+            outln!("\n{note}");
+        }
         outln!("\nSearched:");
         outln!("   1. 1Password TOTP");
         outln!("   2. SMS via Beeper");
