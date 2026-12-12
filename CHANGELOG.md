@@ -83,12 +83,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A browser cookie load that fails for lack of a Keychain key is no longer
-  silent. When encrypted cookies are skipped because the browser's Keychain
-  item is unavailable or was not approved, nab logs one warning with the count
-  (no cookie names or values), and `nab fetch` prints `No cookies loaded for
-  DOMAIN from BROWSER` when the browser you selected gave it none. The refusal
-  text after an HTTP 401/403 no longer reads as new advice to someone who
-  already passed `--cookies`.
+  silent in `nab fetch`. When encrypted cookies are skipped because the
+  browser's Keychain item is unavailable or was not approved, nab logs one
+  warning with the count (no cookie names or values; the older per-cookie log
+  lines no longer name cookies either). The warning shows at the default log
+  level, so it does not appear under plain `nab context`, which logs errors
+  only, and the MCP server writes it to its stderr log. `nab fetch` also prints
+  `No cookies loaded for DOMAIN from BROWSER` on stderr, in every output
+  format, when the browser you selected gave it none. The refusal text after an
+  HTTP 401/403 no longer reads as new advice to someone who already passed
+  `--cookies`.
 - `nab browser` and the library's browser renders no longer stall when a page
   raises a JavaScript dialog. An alert or a `beforeunload` prompt is accepted;
   a confirm or prompt is dismissed with no text. `nab browser` prints each as

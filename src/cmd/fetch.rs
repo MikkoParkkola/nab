@@ -289,16 +289,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     let domain = super::extract_domain(&cfg.url);
 
     let cookie_header = super::resolve_cookie_header(&cfg.cookies, &domain);
-    if matches!(cfg.format, OutputFormat::Full) {
-        if !cookie_header.is_empty() {
-            write_stdout_line(&format!("🍪 Loading cookies for {domain}"))?;
-        } else if let Some(notice) = cookie_load_notice(
-            super::resolve_browser_name(&cfg.cookies).as_deref(),
-            &domain,
-            &cookie_header,
-        ) {
-            diag!("🍪 {notice}");
-        }
+    let report = cookie_report(&cfg.cookies, &domain, &cookie_header, &cfg.format);
+    if let Some(line) = &report.loading {
+        write_stdout_line(line)?;
+    }
+    if let Some(line) = &report.notice {
+        diag!("{line}");
     }
 
     // ── Media URL auto-transcription ──────────────────────────────────────
@@ -1501,13 +1497,16 @@ struct CookieReport {
     notice: Option<String>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn cookie_report(cookies: &str, domain: &str, header: &str, format: &OutputFormat) -> CookieReport {
-    let _ = (cookies, domain, header, format);
-    CookieReport {
-        loading: None,
-        notice: None,
-    }
+    let loading = (matches!(format, OutputFormat::Full) && !header.is_empty())
+        .then(|| format!("🍪 Loading cookies for {domain}"));
+    let notice = cookie_load_notice(
+        super::resolve_browser_name(cookies).as_deref(),
+        domain,
+        header,
+    )
+    .map(|notice| format!("🍪 {notice}"));
+    CookieReport { loading, notice }
 }
 
 /// The CLI form of [`nab::content::html::emptied_sections_warning`], naming

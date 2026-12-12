@@ -287,10 +287,6 @@ pub(super) fn decrypt_rows(
         }
 
         let Some(k) = key else {
-            debug!(
-                "Skipping encrypted cookie '{}' — no key available",
-                row.name
-            );
             keyless += 1;
             continue;
         };
@@ -300,7 +296,7 @@ pub(super) fn decrypt_rows(
                 cookies.insert(row.name, plain);
             }
             Err(e) => {
-                warn!("Cookie decryption failed for '{}': {}", row.name, e);
+                warn!("A cookie failed to decrypt: {e}");
             }
         }
     }
@@ -348,15 +344,11 @@ pub(super) fn decrypt_rich_rows(
             match decrypt_cookie_value(&row.encrypted_bytes, k, has_domain_tag) {
                 Ok(plain) => plain,
                 Err(e) => {
-                    warn!("Cookie decryption failed for '{}': {}", row.name, e);
+                    warn!("A cookie failed to decrypt: {e}");
                     continue;
                 }
             }
         } else {
-            debug!(
-                "Skipping encrypted cookie '{}' — no key available",
-                row.name
-            );
             keyless += 1;
             continue;
         };
@@ -669,7 +661,7 @@ mod tests {
             failed
                 .iter()
                 .any(|(level, line)| *level == tracing::Level::WARN
-                    && line.contains("decryption failed")),
+                    && line.contains("failed to decrypt")),
             "{failed:?}"
         );
     }
