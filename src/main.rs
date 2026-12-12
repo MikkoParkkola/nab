@@ -1164,6 +1164,9 @@ async fn run_cli() -> Result<()> {
                         force_readability: readability,
                         max_output_tokens,
                     },
+                    ssrf_policy: nab::SsrfPolicy::from_env(),
+                    reject_challenge: false,
+                    detect_labyrinth: false,
                 };
                 cmd::cmd_browser(&cfg).await?;
             }

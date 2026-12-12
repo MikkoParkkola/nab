@@ -62,14 +62,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A Cloudflare, DataDome or AWS WAF challenge page that extracts to almost
-  nothing no longer ends in "near-zero content" or a "vendor not implemented"
-  line. With a CDP endpoint configured (`NAB_BROWSER_CDP_WS` or
-  `--browser-cdp-url`) `nab fetch` renders the page in that browser; without
-  one it stops with an error that names the challenge and the commands to try
-  (`nab fetch --render`, or `--cookies` from a browser). A page with real
-  content that merely carries a challenge marker is returned as before. The
-  unused "replay solver returned algo=..." line is gone.
+- In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
+  challenge page that holds next to no content no longer ends in "near-zero
+  content" or a "vendor not implemented" line. With a CDP endpoint configured
+  (`NAB_BROWSER_CDP_WS` or `--browser-cdp-url`) `nab fetch` renders the page in
+  that browser, unless the request uses an option the render would not honour
+  (a proxy, `--tor`, `--cookies none`, custom headers or body, raw HTML and
+  similar); then, and without an endpoint, it stops with an error that names
+  the challenge and the commands to try (`nab fetch --render`, or `--cookies`
+  from a browser). A page that is still a challenge after the render is an
+  error, never output. A page with real content that merely carries a
+  challenge marker, such as a login form with a Turnstile widget, is returned
+  as before. `--waf-mode replay` still reports its solver error. The unused
+  "replay solver returned algo=..." line is gone.
+- `nab fetch --render` now applies the address flags given to `nab fetch`
+  (`--allow-private-ips`, `--allow-private-ip`), as a plain fetch does, instead
+  of the environment's policy alone. A private address is still refused
+  without them.
 - Two saves of one named MCP session at the same time can no longer leave the
   older cookie snapshot on disk: saves of one session name now run one after
   the other, and saves of different names still run side by side.

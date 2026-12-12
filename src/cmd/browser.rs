@@ -27,6 +27,14 @@ pub struct BrowserConfig {
     pub headers_env: String,
     pub wait_ms: u64,
     pub html_options: nab::content::html::HtmlConversionOptions,
+    /// Address policy for the page load; `nab fetch` passes its own, `nab browser`
+    /// uses the environment's.
+    pub ssrf_policy: nab::SsrfPolicy,
+    /// Set by the automatic escalation of `nab fetch`: a rendered page that is
+    /// still a WAF challenge is an error, never output.
+    pub reject_challenge: bool,
+    /// Run the AI Labyrinth bot-trap detector on the rendered page.
+    pub detect_labyrinth: bool,
 }
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
@@ -41,12 +49,32 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
         cdp_url,
         headers,
         wait_ms: cfg.wait_ms,
-        policy: nab::ssrf::SsrfPolicy::from_env(),
+        policy: cfg.ssrf_policy.clone(),
         page_load_timeout: PAGE_LOAD_TIMEOUT,
         render_timeout: RENDER_TIMEOUT,
         cookies: Vec::new(),
     })
     .await?;
+
+    // Checked before anything is converted or printed.
+    if cfg.reject_challenge
+        && let Some(kind) =
+            nab::waf::detect_challenge(&rendered.html, std::iter::empty::<(&str, &str)>())
+    {
+        bail!(super::fetch::rendered_challenge_message(&kind, &cfg.url));
+    }
+    if cfg.detect_labyrinth
+        && let Ok(parsed_url) = url::Url::parse(&rendered.final_url)
+    {
+        let score = nab::detect::detect_labyrinth(&rendered.html, &parsed_url);
+        if score.is_trap() {
+            return Err(nab::NabError::LabyrinthDetected {
+                score: score.total,
+                verdict: format!("{:?}", score.verdict),
+            }
+            .into());
+        }
+    }
 
     let converted = html_to_markdown(
         rendered.html.clone(),

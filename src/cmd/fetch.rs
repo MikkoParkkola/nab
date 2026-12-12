@@ -98,9 +98,9 @@ impl FetchConfig {
     /// `nab task` rung 0): browser cookies on (the auth moat), OCR / media
     /// transcription / hebb-save off, SSRF policy from env, WAF handling Auto.
     ///
-    /// Gated to the `task` feature: it has no consumer in the default build, so
-    /// shipping it there would be dead code (CI runs `-D warnings`).
-    #[cfg(feature = "task")]
+    /// Gated to the `task` feature (and unit tests): it has no consumer in the
+    /// default build, so shipping it there would be dead code (CI runs `-D warnings`).
+    #[cfg(any(feature = "task", test))]
     pub fn for_url(url: String, format: OutputFormat) -> Self {
         Self {
             url,
@@ -265,7 +265,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 "--render/--interactive cannot be combined with --batch; use `nab browser <url>` for single-page browser rendering"
             ));
         }
-        return super::browser::cmd_browser(&browser_config(cfg)).await;
+        return super::browser::cmd_browser(&browser_config(cfg, false)).await;
     }
 
     // Handle batch mode
@@ -515,13 +515,15 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
     }
 
-    if cfg.capture_cookies && !set_cookies.is_empty() {
-        write_stdout_line("🍪 Set-Cookie:")?;
-        for cookie in &set_cookies {
-            if let Some(name_value) = cookie.split(';').next() {
-                write_stdout_line(&format!("   {name_value}"))?;
-            }
-        }
+    // A challenge page in Auto mode may still be rejected below, and a
+    // rejected response prints nothing: its cookies are printed after the
+    // decision instead.
+    let defer_cookie_output = cfg.capture_cookies
+        && challenge.is_some()
+        && cfg.waf_mode == WafMode::Auto
+        && file_destination.is_none();
+    if cfg.capture_cookies && !defer_cookie_output {
+        print_set_cookies(&set_cookies)?;
     }
 
     if let Some(path) = file_destination {
@@ -592,6 +594,43 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         (raw_text.clone(), None, Vec::new())
     };
 
+    // ── WAF challenge outcome ─────────────────────────────────────────────
+    // A challenge page with next to no content goes to the render path or
+    // fails with the next step. It is decided on the extracted text before OCR,
+    // the diagnostics, the token budget, saving and printing, so a rejected
+    // response leaks none of them (and `--capture-cookies` output waits).
+    let waf = challenge.as_ref().map_or(WafOutcome::Continue, |kind| {
+        let guard_thin = extraction_exit_error(
+            Some(&content_type),
+            &raw_text,
+            body_len,
+            &body_text,
+            quality.as_ref(),
+        )
+        .is_some();
+        let text_chars = (markdown && !cfg.links).then(|| body_text.chars().count());
+        waf_outcome(
+            Some(kind),
+            cfg.waf_mode,
+            challenge_page_is_empty(kind, &raw_text, text_chars, guard_thin),
+            render_availability(cfg),
+            &cfg.url,
+        )
+    });
+    let vendor = challenge.as_ref().map_or("WAF", challenge_vendor);
+    let render = || async {
+        diag!("   {vendor} challenge: rendering through the configured CDP browser…");
+        super::browser::cmd_browser(&browser_config(cfg, true))
+            .await
+            .map_err(|e| anyhow::anyhow!("{vendor} challenge: the browser render failed: {e:#}"))
+    };
+    if resolve_waf(waf, render).await? {
+        return Ok(());
+    }
+    if defer_cookie_output {
+        print_set_cookies(&set_cookies)?;
+    }
+
     // ── Apple Vision OCR enrichment ────────────────────────────────────────
     let body_text = if !cfg.no_ocr && !cfg.raw_html && content_type.contains("html") {
         enrich_with_ocr(&body_text, &raw_text, &cfg.url, &client).await
@@ -622,32 +661,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let body_text = apply_output_token_budget(&body_text, cfg.max_output_tokens);
 
-    // Challenge page with next to no readable text: hand it to the render
-    // path (CDP configured) or fail with the next step, ahead of save/print.
-    // "Next to no text" means the thin-content guard fires, or fewer than 500
-    // characters came out: a small interstitial (about 2 KB for DataDome) sits
-    // below the guard's size floor yet holds no content. A real page that only
-    // carries a challenge marker has far more text and keeps its result.
-    let thin = challenge.is_some()
-        && (extraction_exit_error(
-            Some(&content_type),
-            &raw_text,
-            body_len,
-            &body_text,
-            quality.as_ref(),
-        )
-        .is_some()
-            || body_text.chars().count() < MIN_CHALLENGE_PAGE_TEXT_CHARS);
-    let waf = waf_outcome(
-        challenge.as_ref(),
-        cfg.waf_mode,
-        thin,
-        super::browser::cdp_configured(cfg.browser_cdp_url.as_deref()),
-        &cfg.url,
-    );
-    if resolve_waf(waf, || super::browser::cmd_browser(&browser_config(cfg))).await? {
-        return Ok(());
-    }
     // The note goes in front of rendered markdown only: the checks above judge
     // the page itself, JSON carries it as a field, and raw HTML or a link list
     // must stay as the server sent them (stderr has the note for those). What
@@ -739,9 +752,23 @@ fn extraction_exit_error(
     None
 }
 
+/// `--capture-cookies`: print the name=value of each Set-Cookie header.
+fn print_set_cookies(set_cookies: &[String]) -> Result<()> {
+    if set_cookies.is_empty() {
+        return Ok(());
+    }
+    write_stdout_line("🍪 Set-Cookie:")?;
+    for cookie in set_cookies {
+        if let Some(name_value) = cookie.split(';').next() {
+            write_stdout_line(&format!("   {name_value}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// The external-CDP render request for this fetch (`--render`, and the
-/// automatic escalation of a thin challenge page).
-fn browser_config(cfg: &FetchConfig) -> super::browser::BrowserConfig {
+/// automatic escalation of a challenge page, `auto` = true).
+fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfig {
     super::browser::BrowserConfig {
         url: cfg.url.clone(),
         format: cfg.format,
@@ -752,6 +779,9 @@ fn browser_config(cfg: &FetchConfig) -> super::browser::BrowserConfig {
         headers_env: cfg.browser_headers_env.clone(),
         wait_ms: cfg.browser_wait_ms,
         html_options: cfg.html_options,
+        ssrf_policy: cfg.ssrf_policy.clone(),
+        reject_challenge: auto,
+        detect_labyrinth: auto && cfg.detect_labyrinth,
     }
 }
 
@@ -770,34 +800,142 @@ enum WafOutcome {
     Fail(String),
 }
 
+/// Whether the render path can take over this fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenderAvailability {
+    /// A CDP endpoint is configured and the request is one the render honours.
+    Ready,
+    /// No CDP endpoint is configured.
+    NoCdp,
+    /// The caller asked for something the render would not honour (a proxy, a
+    /// body, no cookies, ...): the named option blocks automatic rendering.
+    Blocked(&'static str),
+}
+
+/// The first option on this fetch that the render path would not honour. The
+/// render is a plain GET through the browser: it ignores a proxy or Tor (and
+/// would expose the caller's address), sends the browser's own cookies, and
+/// has no custom request, redirect or output handling.
+fn render_blocker(cfg: &FetchConfig) -> Option<&'static str> {
+    if !cfg.method.eq_ignore_ascii_case("GET") {
+        Some("--method")
+    } else if cfg.data.is_some() {
+        Some("--data")
+    } else if !cfg.custom_headers.is_empty() {
+        Some("--add-header")
+    } else if cfg.proxy.is_some() {
+        Some("--proxy")
+    } else if cfg.tor {
+        Some("--tor")
+    } else if cfg.cookies.eq_ignore_ascii_case("none") {
+        Some("--cookies none")
+    } else if cfg.raw_html {
+        Some("--raw-html")
+    } else if cfg.links {
+        Some("--links")
+    } else if cfg.no_redirect {
+        Some("--no-redirect")
+    } else if cfg.auto_referer {
+        Some("--auto-referer")
+    } else if cfg.warmup_url.is_some() {
+        Some("--warmup-url")
+    } else if cfg.use_1password {
+        Some("--1password")
+    } else if cfg.show_diff {
+        Some("--diff")
+    } else if cfg.capture_cookies {
+        Some("--capture-cookies")
+    } else {
+        None
+    }
+}
+
+fn render_availability(cfg: &FetchConfig) -> RenderAvailability {
+    if !super::browser::cdp_configured(cfg.browser_cdp_url.as_deref()) {
+        RenderAvailability::NoCdp
+    } else if let Some(option) = render_blocker(cfg) {
+        RenderAvailability::Blocked(option)
+    } else {
+        RenderAvailability::Ready
+    }
+}
+
 /// Decide what a detected challenge means in `Auto` mode.
 ///
-/// Only a challenge whose page extracted to almost nothing (`thin`) is acted
-/// on: detection can misfire on real pages, which keep today's result. Explicit
+/// Only a challenge whose page holds next to no content (`empty`) is acted on:
+/// detection can misfire on real pages, which keep today's result. Explicit
 /// modes (`off`, `replay`, `js`, `browser`) keep their own behaviour.
 fn waf_outcome(
     kind: Option<&nab::waf::ChallengeKind>,
     mode: WafMode,
-    thin: bool,
-    cdp_configured: bool,
+    empty: bool,
+    render: RenderAvailability,
     url: &str,
 ) -> WafOutcome {
     let Some(kind) = kind else {
         return WafOutcome::Continue;
     };
-    if mode != WafMode::Auto || !thin {
+    if mode != WafMode::Auto || !empty {
         return WafOutcome::Continue;
     }
-    if cdp_configured {
-        return WafOutcome::Render;
+    match render {
+        RenderAvailability::Ready => WafOutcome::Render,
+        RenderAvailability::NoCdp => WafOutcome::Fail(challenge_message(
+            kind,
+            url,
+            "this page needs a real browser, and nab cannot read it without one.",
+            true,
+        )),
+        RenderAvailability::Blocked(option) => WafOutcome::Fail(challenge_message(
+            kind,
+            url,
+            &format!(
+                "this page needs a real browser, and nab does not hand it to one while {option} is set."
+            ),
+            true,
+        )),
     }
-    WafOutcome::Fail(format!(
-        "{} challenge: this page needs a real browser, and nab cannot read it without one.\n\
-         Try:\n\
-         1. nab fetch --render {url}  (set NAB_BROWSER_CDP_WS to a local Chrome CDP endpoint, or pass --browser-cdp-url)\n\
-         2. Visit the page in your browser, then run nab again with --cookies chrome|brave|firefox|safari",
-        challenge_vendor(kind)
-    ))
+}
+
+/// Single-quote a value for a shell command line.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// The error for a challenge nab cannot get past, with the next commands.
+fn challenge_message(
+    kind: &nab::waf::ChallengeKind,
+    url: &str,
+    lead: &str,
+    offer_render: bool,
+) -> String {
+    let quoted = shell_quote(url);
+    let mut steps = Vec::new();
+    if offer_render {
+        steps.push(format!(
+            "nab fetch --render {quoted}  (needs NAB_BROWSER_CDP_WS set to a local Chrome CDP endpoint, or --browser-cdp-url)"
+        ));
+    }
+    steps.push(format!(
+        "pass the challenge in your own browser, then run nab fetch --cookies chrome {quoted} (or brave, firefox or safari in place of chrome)"
+    ));
+    let numbered: Vec<String> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, step)| format!("{}. {step}", i + 1))
+        .collect();
+    let list = format!("\n{}", numbered.join("\n"));
+    format!("{} challenge: {lead}\nTry:{list}", challenge_vendor(kind))
+}
+
+/// The error when the browser render still returned the challenge page.
+pub(super) fn rendered_challenge_message(kind: &nab::waf::ChallengeKind, url: &str) -> String {
+    challenge_message(
+        kind,
+        url,
+        "the browser render returned the challenge page again, so nab did not print it.",
+        false,
+    )
 }
 
 fn challenge_vendor(kind: &nab::waf::ChallengeKind) -> &'static str {
@@ -806,6 +944,36 @@ fn challenge_vendor(kind: &nab::waf::ChallengeKind) -> &'static str {
         nab::waf::ChallengeKind::Cloudflare => "Cloudflare",
         nab::waf::ChallengeKind::DataDome => "DataDome",
     }
+}
+
+/// Whether the response is a whole-page interstitial rather than a challenge
+/// widget or bot-protection tag on a real page. A Turnstile widget on a login
+/// form and `DataDome`'s script tag on a normal page also trip `detect_challenge`.
+fn is_full_page_interstitial(kind: &nab::waf::ChallengeKind, html: &str) -> bool {
+    match kind {
+        nab::waf::ChallengeKind::AwsWaf(_) => true,
+        nab::waf::ChallengeKind::Cloudflare => {
+            html.contains("/cdn-cgi/challenge-platform/") || html.contains("cf-chl-")
+        }
+        nab::waf::ChallengeKind::DataDome => html.contains("captcha-delivery.com"),
+    }
+}
+
+/// Whether a detected challenge page holds next to no content: the existing
+/// thin-content guard fires, or it is a whole-page interstitial with fewer
+/// than [`MIN_CHALLENGE_PAGE_TEXT_CHARS`] extracted characters (`text_chars`,
+/// `None` when no text was extracted, as with `--raw-html`). A small
+/// interstitial sits below the guard's size floor yet holds no content; a real
+/// page that only carries a challenge marker has far more text.
+fn challenge_page_is_empty(
+    kind: &nab::waf::ChallengeKind,
+    html: &str,
+    text_chars: Option<usize>,
+    guard_thin: bool,
+) -> bool {
+    guard_thin
+        || (is_full_page_interstitial(kind, html)
+            && text_chars.is_some_and(|chars| chars < MIN_CHALLENGE_PAGE_TEXT_CHARS))
 }
 
 /// Carry out a [`WafOutcome`]: `true` when the render ran and produced the
@@ -1943,9 +2111,10 @@ pub(super) use super::non_empty;
 #[cfg(test)]
 mod tests {
     use super::{
-        FetchOcrEnricher, FetchResponse, FileOutput, TOR_PROXY_URL, WafMode, WafOutcome,
-        build_client, build_fetch_diagnostics, emptied_sections_diagnostic, enrich_with_ocr_using,
-        json_output, resolve_waf, waf_outcome,
+        FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, RenderAvailability,
+        TOR_PROXY_URL, WafMode, WafOutcome, build_client, build_fetch_diagnostics,
+        challenge_page_is_empty, emptied_sections_diagnostic, enrich_with_ocr_using, json_output,
+        render_blocker, rendered_challenge_message, resolve_waf, shell_quote, waf_outcome,
     };
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
@@ -2231,7 +2400,7 @@ mod tests {
         <script src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/orchestrate.js\">\
         </script></body></html>";
     const DATADOME_PAGE: &str =
-        "<html><head><script src=\"https://js.datadome.co/captcha.js\"></script></head></html>";
+        "<html><head><script src=\"https://ct.captcha-delivery.com/c.js\"></script></head></html>";
     const URL: &str = "https://example.org/page";
 
     fn detected(html: &str) -> nab::waf::ChallengeKind {
@@ -2240,37 +2409,51 @@ mod tests {
     }
 
     #[test]
-    fn waf_outcome_thin_challenge_renders_when_a_cdp_endpoint_is_configured() {
+    fn waf_outcome_empty_challenge_renders_when_the_render_is_ready() {
         for page in [CLOUDFLARE_PAGE, DATADOME_PAGE, AWS_CHALLENGE_PAGE] {
             let kind = detected(page);
             assert_eq!(
-                waf_outcome(Some(&kind), WafMode::Auto, true, true, URL),
+                waf_outcome(
+                    Some(&kind),
+                    WafMode::Auto,
+                    true,
+                    RenderAvailability::Ready,
+                    URL
+                ),
                 WafOutcome::Render,
                 "{kind:?}"
             );
         }
     }
 
+    fn fail_message(page: &str, render: RenderAvailability, url: &str) -> String {
+        let kind = detected(page);
+        match waf_outcome(Some(&kind), WafMode::Auto, true, render, url) {
+            WafOutcome::Fail(message) => message,
+            other => panic!("expected Fail, got {other:?}"),
+        }
+    }
+
     #[test]
-    fn waf_outcome_thin_challenge_without_cdp_fails_with_the_next_step() {
+    fn waf_outcome_without_cdp_fails_with_the_next_step() {
         for (page, vendor) in [
             (CLOUDFLARE_PAGE, "Cloudflare"),
             (DATADOME_PAGE, "DataDome"),
             (AWS_CHALLENGE_PAGE, "AWS WAF"),
         ] {
-            let kind = detected(page);
-            let WafOutcome::Fail(message) =
-                waf_outcome(Some(&kind), WafMode::Auto, true, false, URL)
-            else {
-                panic!("{vendor}: expected Fail");
-            };
+            let message = fail_message(page, RenderAvailability::NoCdp, URL);
             assert!(message.contains(vendor), "{message}");
             assert!(
-                message.contains(&format!("nab fetch --render {URL}")),
+                message.contains(&format!("nab fetch --render '{URL}'")),
                 "{message}"
             );
             assert!(message.contains("NAB_BROWSER_CDP_WS"), "{message}");
-            assert!(message.contains("--cookies"), "{message}");
+            assert!(
+                message.contains(&format!("nab fetch --cookies chrome '{URL}'")),
+                "{message}"
+            );
+            assert!(message.contains("brave, firefox or safari"), "{message}");
+            assert!(!message.contains('|'), "{message}");
             for internal in ["replay solver", "vendor not implemented", "near-zero"] {
                 assert!(!message.contains(internal), "{message}");
             }
@@ -2278,11 +2461,50 @@ mod tests {
     }
 
     #[test]
+    fn waf_outcome_blocked_render_names_the_blocking_option() {
+        let message = fail_message(CLOUDFLARE_PAGE, RenderAvailability::Blocked("--proxy"), URL);
+        assert!(message.contains("while --proxy is set"), "{message}");
+        assert!(message.contains("Cloudflare challenge"), "{message}");
+    }
+
+    #[test]
+    fn challenge_messages_quote_the_url_for_the_shell() {
+        let url = "https://example.org/a b?x=$(touch pwned)&y='q';`id`";
+        let message = fail_message(CLOUDFLARE_PAGE, RenderAvailability::NoCdp, url);
+        let quoted = "'https://example.org/a b?x=$(touch pwned)&y='\\''q'\\'';`id`'";
+        assert!(
+            message.contains(&format!("nab fetch --render {quoted}")),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("nab fetch --cookies chrome {quoted}")),
+            "{message}"
+        );
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn a_rendered_challenge_is_reported_without_offering_the_render_again() {
+        let kind = detected(CLOUDFLARE_PAGE);
+        let message = rendered_challenge_message(&kind, URL);
+        assert!(
+            message.contains("returned the challenge page again"),
+            "{message}"
+        );
+        assert!(message.contains("--cookies chrome"), "{message}");
+        assert!(!message.contains("--render"), "{message}");
+    }
+
+    #[test]
     fn waf_outcome_keeps_the_result_when_the_page_has_real_content() {
         let kind = detected(CLOUDFLARE_PAGE);
-        for cdp in [false, true] {
+        for render in [
+            RenderAvailability::Ready,
+            RenderAvailability::NoCdp,
+            RenderAvailability::Blocked("--tor"),
+        ] {
             assert_eq!(
-                waf_outcome(Some(&kind), WafMode::Auto, false, cdp, URL),
+                waf_outcome(Some(&kind), WafMode::Auto, false, render, URL),
                 WafOutcome::Continue
             );
         }
@@ -2293,15 +2515,109 @@ mod tests {
         let kind = detected(CLOUDFLARE_PAGE);
         for mode in [WafMode::Off, WafMode::Replay, WafMode::Js, WafMode::Browser] {
             assert_eq!(
-                waf_outcome(Some(&kind), mode, true, true, URL),
+                waf_outcome(Some(&kind), mode, true, RenderAvailability::Ready, URL),
                 WafOutcome::Continue,
                 "{mode:?}"
             );
         }
         assert_eq!(
-            waf_outcome(None, WafMode::Auto, true, true, URL),
+            waf_outcome(None, WafMode::Auto, true, RenderAvailability::Ready, URL),
             WafOutcome::Continue
         );
+    }
+
+    /// A Turnstile widget on a login form and `DataDome`'s bot-protection tag on a
+    /// normal page both trip `detect_challenge`; neither is an interstitial.
+    const LOGIN_WITH_TURNSTILE: &str = "<html><body><form>\
+        <script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\"></script>\
+        <div class=\"cf-turnstile\"></div></form></body></html>";
+    const PAGE_WITH_DATADOME_TAG: &str =
+        "<html><head><script src=\"https://js.datadome.co/tags.js\"></script></head></html>";
+
+    #[test]
+    fn small_page_rule_applies_only_to_whole_page_interstitials() {
+        for (page, interstitial) in [
+            (CLOUDFLARE_PAGE, true),
+            (DATADOME_PAGE, true),
+            (AWS_CHALLENGE_PAGE, true),
+            (LOGIN_WITH_TURNSTILE, false),
+            (PAGE_WITH_DATADOME_TAG, false),
+        ] {
+            let kind = detected(page);
+            assert_eq!(
+                challenge_page_is_empty(&kind, page, Some(10), false),
+                interstitial,
+                "{kind:?}: {page}"
+            );
+        }
+    }
+
+    #[test]
+    fn small_page_rule_boundary_is_500_characters() {
+        let kind = detected(CLOUDFLARE_PAGE);
+        assert!(challenge_page_is_empty(
+            &kind,
+            CLOUDFLARE_PAGE,
+            Some(499),
+            false
+        ));
+        assert!(!challenge_page_is_empty(
+            &kind,
+            CLOUDFLARE_PAGE,
+            Some(500),
+            false
+        ));
+        // No extracted text (raw HTML, links): only the thin-content guard counts.
+        assert!(!challenge_page_is_empty(
+            &kind,
+            CLOUDFLARE_PAGE,
+            None,
+            false
+        ));
+        assert!(challenge_page_is_empty(&kind, CLOUDFLARE_PAGE, None, true));
+        // The guard still applies to a widget page.
+        let widget = detected(LOGIN_WITH_TURNSTILE);
+        assert!(challenge_page_is_empty(
+            &widget,
+            LOGIN_WITH_TURNSTILE,
+            Some(10),
+            true
+        ));
+    }
+
+    fn base_cfg() -> FetchConfig {
+        FetchConfig::for_url(URL.to_string(), crate::OutputFormat::Full)
+    }
+
+    /// One option and the edit that sets it on a config.
+    type BlockerCase = (&'static str, fn(&mut FetchConfig));
+
+    #[test]
+    fn render_blocker_names_each_option_the_render_would_not_honour() {
+        assert_eq!(render_blocker(&base_cfg()), None);
+        let cases: [BlockerCase; 14] = [
+            ("--method", |c| c.method = "POST".into()),
+            ("--data", |c| c.data = Some("x=1".into())),
+            ("--add-header", |c| c.custom_headers = vec!["A: b".into()]),
+            ("--proxy", |c| c.proxy = Some("http://127.0.0.1:1".into())),
+            ("--tor", |c| c.tor = true),
+            ("--cookies none", |c| c.cookies = "none".into()),
+            ("--raw-html", |c| c.raw_html = true),
+            ("--links", |c| c.links = true),
+            ("--no-redirect", |c| c.no_redirect = true),
+            ("--auto-referer", |c| c.auto_referer = true),
+            ("--warmup-url", |c| {
+                c.warmup_url = Some("https://a.test".into());
+            }),
+            ("--1password", |c| c.use_1password = true),
+            ("--diff", |c| c.show_diff = true),
+            ("--capture-cookies", |c| c.capture_cookies = true),
+        ];
+        for (option, set) in cases {
+            let mut cfg = base_cfg();
+            set(&mut cfg);
+            assert_eq!(render_blocker(&cfg), Some(option), "{option}");
+        }
     }
 
     #[tokio::test]
