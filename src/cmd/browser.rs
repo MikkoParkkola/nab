@@ -30,16 +30,27 @@ pub struct BrowserConfig {
 }
 
 /// Basic-auth credentials from 1Password for the page URL. Only called when
-/// the page's own https origin sends a challenge, so a render that meets none
-/// never starts `op`.
+/// the page's own https origin sends a Basic challenge, so a render that meets
+/// none never starts `op`. Says why on stderr when it has none to give.
 fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
     if !nab::OnePasswordAuth::is_available() {
+        diag!("note: the site asked for a login; 1Password is not available, so it was declined");
         return None;
     }
-    let credential = nab::OnePasswordAuth::new(None)
-        .get_credential_for_url(url)
-        .ok()??;
-    Some((credential.username?, credential.password?))
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    let found = nab::OnePasswordAuth::new(None).get_credential_for_url(url);
+    let Ok(Some(credential)) = found else {
+        diag!("note: the site asked for a login; 1Password has none for {host}");
+        return None;
+    };
+    let (Some(user), Some(pass)) = (credential.username, credential.password) else {
+        diag!("note: the 1Password item for {host} has no username or password");
+        return None;
+    };
+    Some((user, pass))
 }
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
@@ -61,7 +72,7 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
         basic_auth: Some(std::sync::Arc::new(one_password_basic_auth)),
     })
     .await?;
-    for note in &rendered.dialogs {
+    for note in &rendered.notes {
         diag!("note: {note}");
     }
 

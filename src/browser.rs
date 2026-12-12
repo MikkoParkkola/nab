@@ -123,10 +123,12 @@ impl BrowserLogin {
 
         // Wait for page load. Bounded: a login page that raises a dialog, or
         // never settles, must not hold the caller forever. Its dialogs stay
-        // with the person at this headed browser.
-        bounded_navigation(page.wait_for_navigation(), PAGE_LOAD_TIMEOUT)
-            .await
-            .context("Failed to navigate to login page")?;
+        // with the person at this headed browser. On failure the tab is
+        // closed, which also ends the Fetch guard's listener.
+        if let Err(err) = bounded_navigation(page.wait_for_navigation(), PAGE_LOAD_TIMEOUT).await {
+            let _ = page.close().await;
+            return Err(err.context("Failed to navigate to login page"));
+        }
 
         debug!("Page loaded: {}", url);
 

@@ -64,13 +64,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `nab browser` and the library's browser renders no longer stall when a page
   raises a JavaScript dialog. An alert or a `beforeunload` prompt is accepted;
-  a confirm or prompt is dismissed with no text; each is reported
-  (`note: page raised a JavaScript dialog (confirm); dismissed`). A basic-auth
-  challenge is cancelled, except from the page's own https origin, where
-  `nab browser` answers it from 1Password when it holds a login for the page.
-  The render's private browser context also refuses geolocation, notification,
-  clipboard, MIDI, camera and microphone permissions. The login page's load
-  wait now ends after 45 seconds (MIK-6811).
+  a confirm or prompt is dismissed with no text. `nab browser` prints each as
+  a note on stderr (`note: page raised a JavaScript dialog (confirm);
+  dismissed`); library callers get the notes on the render result. A
+  basic-auth challenge is cancelled, except a Basic challenge from the page's
+  own https origin, which `nab browser` answers from 1Password when it holds a
+  login for the page; the login is looked up and sent at most once per
+  render. The render's private browser context also refuses geolocation,
+  notification, clipboard, MIDI, camera and microphone permissions. The login
+  page's load wait now ends after 45 seconds, and its tab is closed
+  (MIK-6811).
 - Media fetch (`nab fetch` of YouTube, podcasts and other audio/video) no
   longer sends your browser's cookies by default. They are added only after
   yt-dlp reports a login, age or bot check. nab ignores your yt-dlp config
