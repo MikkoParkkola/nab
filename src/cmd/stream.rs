@@ -100,7 +100,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     };
 
     // Select provider based on source
-    let Some(kind) = select_source(&cfg.source, &cfg.id) else {
+    let Some(kind) = select_source(&cfg.source, &cfg.id)? else {
         anyhow::bail!(
             "Unknown source: '{}'.\n\
              Available sources: {}\n\
@@ -111,7 +111,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     };
     // Providers match programme URLs by scheme and host: give them the
     // canonical form, not what was typed.
-    let id = normalise_programme_url(kind, &cfg.id);
+    let id = normalise_programme_url(kind, &cfg.id)?;
     let provider: Box<dyn StreamProvider> = match kind {
         Source::Yle => Box::new(YleProvider::new()?),
         Source::Svt => Box::new(SvtProvider::new()?),
@@ -421,30 +421,28 @@ enum Source {
 /// The id a `nab stream` call uses: the second argument, or the first when
 /// that is itself a URL.
 pub fn resolve_stream_id(source: &str, id: Option<String>) -> Result<String> {
-    match id {
-        Some(id) => Ok(id),
-        None if source.to_ascii_lowercase().starts_with("http")
-            || service_for_host(source).is_some() =>
-        {
-            Ok(source.to_string())
-        }
-        None => anyhow::bail!(
-            "`nab stream {source}` needs an <ID> (a programme id or URL), or pass the URL alone."
-        ),
+    if let Some(id) = id {
+        return Ok(id);
     }
+    if source.to_ascii_lowercase().starts_with("http") || service_for_host(source)?.is_some() {
+        return Ok(source.to_string());
+    }
+    anyhow::bail!(
+        "`nab stream {source}` needs an <ID> (a programme id or URL), or pass the URL alone."
+    )
 }
 
 /// A recognised programme URL (scheme optional or upper-case) as a canonical
 /// `https://` URL, so every provider gets what it matches on; bare ids, paths'
 /// case and other text are unchanged. Yle and generic input is left as typed.
-fn normalise_programme_url(source: Source, id: &str) -> String {
+fn normalise_programme_url(source: Source, id: &str) -> Result<String> {
     if matches!(source, Source::Yle | Source::Generic) {
-        return id.to_string();
+        return Ok(id.to_string());
     }
-    match canonical_url(id) {
-        Some(url) if service_for_host(id).is_some() => url.to_string(),
+    Ok(match canonical_url(id) {
+        Some(url) if service_for_host(id)?.is_some() => url.to_string(),
         _ => id.to_string(),
-    }
+    })
 }
 
 /// The accepted source names and aliases, for the unrecognised-source message.
@@ -470,15 +468,15 @@ const SOURCES: [(&str, Source); 7] = [
 
 /// Pick the provider from the `source` argument, and from `id` when the source
 /// is not a known name. `None` means nothing routes.
-fn select_source(source: &str, id: &str) -> Option<Source> {
+fn select_source(source: &str, id: &str) -> Result<Option<Source>> {
     let lower = source.to_lowercase();
     if let Some((_, kind)) = SOURCES.iter().find(|(name, _)| *name == lower) {
-        return Some(*kind);
+        return Ok(Some(*kind));
     }
     if lower.starts_with("http") {
-        return Some(service_for_host(source).unwrap_or(Source::Generic));
+        return Ok(Some(service_for_host(source)?.unwrap_or(Source::Generic)));
     }
-    if let Some(service) = service_for_host(id) {
+    Ok(if let Some(service) = service_for_host(id)? {
         Some(service)
     } else if id.starts_with("1-") {
         Some(Source::Yle)
@@ -489,7 +487,7 @@ fn select_source(source: &str, id: &str) -> Option<Source> {
         Some(Source::Generic)
     } else {
         None
-    }
+    })
 }
 
 /// Request headers a provider's stream download sends: Yle gets its Areena
@@ -585,27 +583,21 @@ fn canonical_url(url: &str) -> Option<url::Url> {
 
 /// The service whose programme pages `url` is one of, by the provider's own
 /// URL rule (host and path) on the parsed URL, never on a substring of the
-/// text.
-fn service_for_host(url: &str) -> Option<Source> {
-    let url = canonical_url(url)?;
-    // A provider that cannot be built (no HTTP client) cannot run either, so
-    // it simply does not match.
-    let providers: [(Source, Option<Box<dyn StreamProvider>>); 4] = [
-        (Source::Yle, boxed(YleProvider::new())),
-        (Source::Svt, boxed(SvtProvider::new())),
-        (Source::Nrk, boxed(NrkProvider::new())),
-        (Source::Dr, boxed(DrProvider::new())),
+/// text. A provider that cannot be built is an error, not a non-match.
+fn service_for_host(url: &str) -> Result<Option<Source>> {
+    let Some(url) = canonical_url(url) else {
+        return Ok(None);
+    };
+    let providers: [(Source, Box<dyn StreamProvider>); 4] = [
+        (Source::Yle, Box::new(YleProvider::new()?)),
+        (Source::Svt, Box::new(SvtProvider::new()?)),
+        (Source::Nrk, Box::new(NrkProvider::new()?)),
+        (Source::Dr, Box::new(DrProvider::new()?)),
     ];
-    providers
+    Ok(providers
         .into_iter()
-        .find(|(_, p)| p.as_ref().is_some_and(|p| p.matches(url.as_str())))
-        .map(|(source, _)| source)
-}
-
-fn boxed<P: StreamProvider + 'static>(provider: Result<P>) -> Option<Box<dyn StreamProvider>> {
-    provider
-        .ok()
-        .map(|p| Box::new(p) as Box<dyn StreamProvider>)
+        .find(|(_, p)| p.matches(url.as_str()))
+        .map(|(source, _)| source))
 }
 
 #[cfg(test)]
@@ -620,7 +612,7 @@ mod tests {
 
     /// The routing result for a source argument and an id.
     fn pick(source: &str, id: &str) -> Option<Source> {
-        select_source(source, id)
+        select_source(source, id).unwrap()
     }
 
     #[test]
@@ -656,7 +648,7 @@ mod tests {
             let url = format!("https://{host}{path}");
             assert_eq!(pick(&url, "x"), Some(want), "as source: {url}");
             assert_eq!(pick("auto", &url), Some(want), "as id: {url}");
-            assert_eq!(service_for_host(&url), Some(want), "{url}");
+            assert_eq!(service_for_host(&url).unwrap(), Some(want), "{url}");
         }
     }
 
@@ -668,7 +660,7 @@ mod tests {
             "https://www.dr.dk/nyheder/udland/x",
             "https://dr.dk/",
         ] {
-            assert_eq!(service_for_host(url), None, "{url}");
+            assert_eq!(service_for_host(url).unwrap(), None, "{url}");
         }
     }
 
@@ -700,7 +692,11 @@ mod tests {
             ("NNFA19121326", "NNFA19121326"),
             ("https://example.com/Foo", "https://example.com/Foo"),
         ] {
-            assert_eq!(normalise_programme_url(Source::Nrk, input), want, "{input}");
+            assert_eq!(
+                normalise_programme_url(Source::Nrk, input).unwrap(),
+                want,
+                "{input}"
+            );
         }
     }
 
@@ -789,7 +785,7 @@ mod tests {
 
     #[test]
     fn is_areena_url_checks_the_host_only() {
-        let is_areena_url = |url: &str| service_for_host(url) == Some(Source::Yle);
+        let is_areena_url = |url: &str| service_for_host(url).unwrap() == Some(Source::Yle);
         assert!(is_areena_url("https://areena.yle.fi/1-50552121"));
         assert!(is_areena_url("areena.yle.fi/1-50552121"));
         assert!(is_areena_url("areena.yle.fi/1-1?ref=https://example.com/"));
