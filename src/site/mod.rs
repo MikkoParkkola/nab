@@ -39,6 +39,7 @@ pub mod github;
 pub mod google;
 pub mod hackernews;
 pub mod lesswrong;
+mod llms_txt;
 pub mod linkedin;
 mod nordic;
 pub mod rules;

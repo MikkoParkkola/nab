@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+use super::*;
+
+const LLMS: &str = "https://s.example/llms.txt";
+
+fn fetched(url: &str, body: &str) -> Fetched {
+    Fetched {
+        url: url.to_string(),
+        body: body.to_string(),
+    }
+}
+
+#[test]
+fn title_is_the_first_non_blank_line_heading() {
+    for (body, ok) in [
+        ("# Site\n> note\n", true),
+        ("\n\n# Site", true),
+        ("## Not the title\n", false),
+        ("<!doctype html><title>x</title>", false),
+        ("Site\n# later", false),
+        ("", false),
+    ] {
+        assert_eq!(has_title(body), ok, "{body:?}");
+    }
+}
+
+#[test]
+fn linked_urls_resolve_against_the_llms_txt_and_drop_fragments() {
+    let body = "# S\n- [A](/docs/a.md): one\n- [B](https://s.example/docs/b.md#top)\n\
+                - [C](docs/c.md)\n- [Mail](mailto:x@s.example)\n- [Hash](#here)\n";
+    let urls = linked_urls(body, LLMS);
+    assert_eq!(
+        urls,
+        vec![
+            "https://s.example/docs/a.md",
+            "https://s.example/docs/b.md",
+            "https://s.example/docs/c.md",
+        ]
+    );
+}
+
+#[test]
+fn plan_uses_the_index_for_the_site_root_only() {
+    let body = "# S\n- [A](/docs/a.md)\n";
+    for (page, expected) in [
+        ("https://s.example/", Use::Index),
+        ("https://s.example", Use::Index),
+        ("https://s.example/#top", Use::Index),
+        ("https://s.example/?q=1", Use::Skip),
+        ("https://s.example/other", Use::Skip),
+    ] {
+        assert_eq!(plan(page, LLMS, body), expected, "{page}");
+    }
+}
+
+#[test]
+fn plan_uses_a_markdown_copy_the_llms_txt_links() {
+    let body = "# S\n- [A](/docs/a.md)\n- [B](https://s.example/docs/b)\n\
+                - [C](https://other.example/docs/c.md)\n";
+    let md = |u: &str| Use::Markdown(u.to_string());
+    for (page, expected) in [
+        ("https://s.example/docs/a", md("https://s.example/docs/a.md")),
+        ("https://s.example/docs/a.md", md("https://s.example/docs/a.md")),
+        ("https://s.example/docs/a#sec", md("https://s.example/docs/a.md")),
+        // Listed without a markdown copy: the entry is only a summary.
+        ("https://s.example/docs/b", Use::Skip),
+        // A link on another host is not this site's copy.
+        ("https://s.example/docs/c", Use::Skip),
+        ("https://s.example/docs/missing", Use::Skip),
+    ] {
+        assert_eq!(plan(page, LLMS, body), expected, "{page}");
+    }
+}
+
+#[test]
+fn accept_needs_the_same_host_and_for_the_llms_txt_a_title() {
+    let ok = fetched(LLMS, "# S\n");
+    assert_eq!(accept(LLMS, &ok, true).as_deref(), Some("# S\n"));
+    assert_eq!(accept(LLMS, &fetched(LLMS, "<html>"), true), None);
+    // A markdown copy has no title requirement.
+    let page = fetched("https://s.example/docs/a.md", "text without a heading");
+    assert!(accept("https://s.example/docs/a.md", &page, false).is_some());
+    // Redirected to another host: not this site's file.
+    let moved = fetched("https://platform.other.example/llms.txt", "# S\n");
+    assert_eq!(accept(LLMS, &moved, true), None);
+    let case = fetched("https://S.EXAMPLE/llms.txt", "# S\n");
+    assert!(accept(LLMS, &case, true).is_some());
+}
+
+#[test]
+fn only_a_cookieless_unfetched_request_consults_llms_txt() {
+    assert!(eligible(None, false));
+    assert!(eligible(Some(""), false));
+    assert!(!eligible(Some("sid=1"), false));
+    assert!(!eligible(None, true));
+}
+
+/// A fetcher serving `files`, recording every URL it was asked for.
+struct Site {
+    files: Vec<(&'static str, &'static str)>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl Site {
+    fn new(files: Vec<(&'static str, &'static str)>) -> Self {
+        Self {
+            files,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    async fn serve(&self, url: &str) -> Option<Fetched> {
+        self.calls.lock().unwrap().push(url.to_string());
+        let (_, body) = self.files.iter().find(|(u, _)| *u == url)?;
+        Some(fetched(url, body))
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn the_root_page_is_the_llms_txt_with_a_source_line() {
+    let site = Site::new(vec![(LLMS, "# S\n- [A](/docs/a.md)\n")]);
+    let cache = Cache::default();
+    let fetch = async |url: &str| site.serve(url).await;
+    let content = extract("https://s.example/", &cache, Instant::now(), &fetch)
+        .await
+        .expect("root served from llms.txt");
+    assert!(
+        content
+            .markdown
+            .starts_with("> Source: llms.txt (https://s.example/llms.txt)\n"),
+        "{}",
+        content.markdown
+    );
+    assert!(content.markdown.contains("# S"));
+    assert_eq!(content.metadata.platform, "llms.txt");
+    assert_eq!(content.metadata.canonical_url, LLMS);
+}
+
+#[tokio::test]
+async fn a_listed_page_is_read_from_its_markdown_copy() {
+    let site = Site::new(vec![
+        (LLMS, "# S\n- [A](/docs/a.md)\n"),
+        ("https://s.example/docs/a.md", "# A\nbody of a\n"),
+    ]);
+    let cache = Cache::default();
+    let fetch = async |url: &str| site.serve(url).await;
+    let content = extract("https://s.example/docs/a", &cache, Instant::now(), &fetch)
+        .await
+        .expect("markdown copy used");
+    assert!(content.markdown.contains("body of a"));
+    assert!(
+        content
+            .markdown
+            .starts_with("> Source: llms.txt (https://s.example/docs/a.md)\n")
+    );
+    assert_eq!(site.calls(), vec![LLMS, "https://s.example/docs/a.md"]);
+}
+
+#[tokio::test]
+async fn an_unlisted_page_falls_through_to_the_normal_fetch() {
+    let site = Site::new(vec![(LLMS, "# S\n- [A](/docs/a.md)\n")]);
+    let cache = Cache::default();
+    let fetch = async |url: &str| site.serve(url).await;
+    let content = extract("https://s.example/other", &cache, Instant::now(), &fetch).await;
+    assert!(content.is_none());
+}
+
+#[tokio::test]
+async fn one_llms_txt_fetch_per_host_found_or_not() {
+    let found = Site::new(vec![(LLMS, "# S\n")]);
+    let cache = Cache::default();
+    let fetch = async |url: &str| found.serve(url).await;
+    let now = Instant::now();
+    for page in ["https://s.example/", "https://s.example/x", "https://s.example/"] {
+        let _ = extract(page, &cache, now, &fetch).await;
+    }
+    assert_eq!(found.calls(), vec![LLMS]);
+
+    let none = Site::new(Vec::new());
+    let cache = Cache::default();
+    let fetch = async |url: &str| none.serve(url).await;
+    for page in ["https://t.example/", "https://t.example/x"] {
+        assert!(extract(page, &cache, now, &fetch).await.is_none());
+    }
+    assert_eq!(none.calls(), vec!["https://t.example/llms.txt"]);
+}
+
+#[tokio::test]
+async fn a_verdict_expires_after_the_ttl() {
+    let site = Site::new(vec![(LLMS, "# S\n")]);
+    let cache = Cache::default();
+    let fetch = async |url: &str| site.serve(url).await;
+    let start = Instant::now();
+    let _ = extract("https://s.example/", &cache, start, &fetch).await;
+    let _ = extract("https://s.example/", &cache, start + CACHE_TTL / 2, &fetch).await;
+    assert_eq!(site.calls().len(), 1);
+    let later = start + CACHE_TTL + Duration::from_secs(1);
+    let _ = extract("https://s.example/", &cache, later, &fetch).await;
+    assert_eq!(site.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn other_schemes_are_never_fetched() {
+    let site = Site::new(Vec::new());
+    let cache = Cache::default();
+    let fetch = async |url: &str| site.serve(url).await;
+    for page in ["ftp://s.example/", "file:///etc/passwd", "not a url"] {
+        assert!(extract(page, &cache, Instant::now(), &fetch).await.is_none());
+    }
+    assert!(site.calls().is_empty());
+}
+
+#[tokio::test]
+async fn the_cache_forgets_everything_when_it_fills() {
+    let cache = Cache::default();
+    let now = Instant::now();
+    for n in 0..=CACHE_HOSTS {
+        let origin = format!("https://h{n}.example");
+        let _ = cache.get(&origin, now, async || Some("# x".to_string())).await;
+    }
+    assert!(cache.hosts.lock().unwrap().len() <= CACHE_HOSTS);
+}
