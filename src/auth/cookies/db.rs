@@ -263,7 +263,8 @@ pub(super) fn parse_rich_cookie_rows(stdout: &str) -> Vec<RichCookieRow> {
 /// Decrypt cookie rows into a map of `name -> plaintext value`.
 ///
 /// Rows with a plaintext `value` are returned as-is.
-/// Encrypted rows require `key`; without a key they are skipped.
+/// Encrypted rows require `key`; without a key they are skipped, and the
+/// count is logged as one warning (see [`warn_keyless_rows`]).
 ///
 /// `has_domain_tag` — when `true` (DB schema ≥ [`SCHEMA_VERSION_WITH_DOMAIN_TAG`]),
 /// the first 32 bytes of each decrypted value are `SHA-256(host_key)` and are stripped.
@@ -273,6 +274,7 @@ pub(super) fn decrypt_rows(
     has_domain_tag: bool,
 ) -> HashMap<String, String> {
     let mut cookies = HashMap::new();
+    let mut keyless = 0_usize;
 
     for row in rows {
         if !row.value.is_empty() {
@@ -289,6 +291,7 @@ pub(super) fn decrypt_rows(
                 "Skipping encrypted cookie '{}' — no key available",
                 row.name
             );
+            keyless += 1;
             continue;
         };
 
@@ -302,7 +305,22 @@ pub(super) fn decrypt_rows(
         }
     }
 
+    warn_keyless_rows(keyless);
     cookies
+}
+
+/// One warning for the encrypted rows skipped because no key was available.
+///
+/// Without it a locked or unapproved Keychain looks the same as a browser that
+/// holds no cookies for the domain (MIK-11339). Silent when nothing was skipped;
+/// never names a cookie.
+fn warn_keyless_rows(skipped: usize) {
+    if skipped > 0 {
+        warn!(
+            "{skipped} encrypted cookies skipped: no decryption key (the browser's \
+             Keychain item is unavailable or was not approved)"
+        );
+    }
 }
 
 /// Decrypt rich cookie rows into faithful Playwright cookies.
@@ -320,6 +338,7 @@ pub(super) fn decrypt_rich_rows(
     };
 
     let mut cookies = Vec::with_capacity(rows.len());
+    let mut keyless = 0_usize;
     for row in rows {
         let value = if !row.value.is_empty() {
             row.value
@@ -338,6 +357,7 @@ pub(super) fn decrypt_rich_rows(
                 "Skipping encrypted cookie '{}' — no key available",
                 row.name
             );
+            keyless += 1;
             continue;
         };
 
@@ -352,6 +372,7 @@ pub(super) fn decrypt_rich_rows(
             same_site: chromium_samesite_to_playwright(row.samesite),
         });
     }
+    warn_keyless_rows(keyless);
     cookies
 }
 /// Query the schema version of `temp_db` and return whether domain tags are present.

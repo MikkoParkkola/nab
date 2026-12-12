@@ -289,8 +289,16 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     let domain = super::extract_domain(&cfg.url);
 
     let cookie_header = super::resolve_cookie_header(&cfg.cookies, &domain);
-    if !cookie_header.is_empty() && matches!(cfg.format, OutputFormat::Full) {
-        write_stdout_line(&format!("🍪 Loading cookies for {domain}"))?;
+    if matches!(cfg.format, OutputFormat::Full) {
+        if !cookie_header.is_empty() {
+            write_stdout_line(&format!("🍪 Loading cookies for {domain}"))?;
+        } else if let Some(notice) = cookie_load_notice(
+            super::resolve_browser_name(&cfg.cookies).as_deref(),
+            &domain,
+            &cookie_header,
+        ) {
+            diag!("🍪 {notice}");
+        }
     }
 
     // ── Media URL auto-transcription ──────────────────────────────────────
@@ -1477,10 +1485,11 @@ fn extract_title(html: &str) -> Option<String> {
 /// One stderr line when a browser was selected for cookies but none loaded
 /// (MIK-11339): a locked or unapproved Keychain, or a browser with nothing for
 /// the domain, otherwise looks like "no cookies were wanted".
-#[cfg_attr(not(test), allow(dead_code))]
 fn cookie_load_notice(browser: Option<&str>, domain: &str, header: &str) -> Option<String> {
-    let _ = (browser, domain, header);
-    None
+    let browser = browser?;
+    header
+        .is_empty()
+        .then(|| format!("No cookies loaded for {domain} from {browser} (the selected browser)"))
 }
 
 /// The CLI form of [`nab::content::html::emptied_sections_warning`], naming
