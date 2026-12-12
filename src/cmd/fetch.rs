@@ -201,7 +201,7 @@ impl std::str::FromStr for WafMode {
 /// for nothing else. An explicit choice means the user wants exactly the
 /// request they described, so nab sends no extra one: cookies, custom headers
 /// or a body, `--no-redirect`, a proxy or Tor, and a warm-up all rule it out.
-fn llms_txt_applies(cfg: &FetchConfig, cookie_header: &str) -> bool {
+fn llms_txt_applies(cfg: &FetchConfig, cookie_header: &str, _env_proxy: bool) -> bool {
     cfg.method.eq_ignore_ascii_case("GET")
         && cookie_header.is_empty()
         && cfg.custom_headers.is_empty()
@@ -210,6 +210,21 @@ fn llms_txt_applies(cfg: &FetchConfig, cookie_header: &str) -> bool {
         && cfg.proxy.is_none()
         && !cfg.tor
         && cfg.warmup_url.is_none()
+}
+
+/// RED stub: the real check sees every proxy variable the client reads.
+fn env_proxy_set(_get: impl Fn(&str) -> Option<String>) -> bool {
+    false
+}
+
+/// RED stub: the real function turns a screened copy into the response tuple
+/// the normal pipeline takes.
+#[allow(dead_code)]
+fn llms_substitute(
+    _markdown: &str,
+    _screen: impl FnOnce(&str) -> Result<()>,
+) -> Option<FetchResponseTuple> {
+    None
 }
 
 #[allow(clippy::too_many_lines)] // Orchestration function; splitting would hurt readability
@@ -371,7 +386,13 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             .await?;
         // No reader produced the page: the site's own llms.txt may. Only for a
         // plain request, and it never changes the outcome of the fetch below.
-        if site_content.is_none() && llms_txt_applies(cfg, &cookie_header) {
+        if site_content.is_none()
+            && llms_txt_applies(
+                cfg,
+                &cookie_header,
+                env_proxy_set(|name| std::env::var(name).ok()),
+            )
+        {
             site_content = nab::site::llms_txt::from_site(&cfg.url, &client, cookie_opt).await;
         }
         if let Some(site_content) = site_content {
@@ -1877,7 +1898,7 @@ mod tests {
     use super::{
         FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat, TOR_PROXY_URL,
         WafMode, build_client, build_fetch_diagnostics, emptied_sections_diagnostic,
-        enrich_with_ocr_using, json_output, llms_txt_applies,
+        enrich_with_ocr_using, env_proxy_set, json_output, llms_substitute, llms_txt_applies,
     };
 
     /// A plain `GET` of one URL with every option at its default.
@@ -1928,15 +1949,76 @@ mod tests {
     /// the plain `GET` that it applies to.
     #[test]
     fn llms_txt_applies_only_to_a_plain_get() {
-        assert!(llms_txt_applies(&plain_fetch(), ""));
+        assert!(llms_txt_applies(&plain_fetch(), "", false));
         let lower = FetchConfig {
             method: "get".to_string(),
             ..plain_fetch()
         };
-        assert!(llms_txt_applies(&lower, ""), "the method is case-blind");
+        assert!(
+            llms_txt_applies(&lower, "", false),
+            "the method is case-blind"
+        );
+        // A proxy set in the environment applies to the client too.
+        assert!(!llms_txt_applies(&plain_fetch(), "", true));
 
         let skipped = [
             ("cookies", plain_fetch(), "sid=1"),
+            (
+                "automatic referer",
+                FetchConfig {
+                    auto_referer: true,
+                    ..plain_fetch()
+                },
+                "",
+            ),
+            (
+                "--format json",
+                FetchConfig {
+                    format: OutputFormat::Json,
+                    ..plain_fetch()
+                },
+                "",
+            ),
+            (
+                "--format compact",
+                FetchConfig {
+                    format: OutputFormat::Compact,
+                    ..plain_fetch()
+                },
+                "",
+            ),
+            (
+                "--headers",
+                FetchConfig {
+                    show_headers: true,
+                    ..plain_fetch()
+                },
+                "",
+            ),
+            (
+                "cookie capture",
+                FetchConfig {
+                    capture_cookies: true,
+                    ..plain_fetch()
+                },
+                "",
+            ),
+            (
+                "--diff",
+                FetchConfig {
+                    show_diff: true,
+                    ..plain_fetch()
+                },
+                "",
+            ),
+            (
+                "--links",
+                FetchConfig {
+                    links: true,
+                    ..plain_fetch()
+                },
+                "",
+            ),
             (
                 "custom header",
                 FetchConfig {
@@ -1995,8 +2077,50 @@ mod tests {
             ),
         ];
         for (reason, cfg, cookies) in &skipped {
-            assert!(!llms_txt_applies(cfg, cookies), "{reason}");
+            assert!(!llms_txt_applies(cfg, cookies, false), "{reason}");
         }
+    }
+
+    /// The HTTP client reads these variables, so a probe sent through it would
+    /// go through a proxy the user did not name on the command line.
+    #[test]
+    fn env_proxy_set_sees_every_variable_the_client_reads() {
+        assert!(!env_proxy_set(|_: &str| None));
+        for var in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            let set = env_proxy_set(|name: &str| {
+                (name == var).then(|| "http://127.0.0.1:3128".to_string())
+            });
+            assert!(set, "{var}");
+            let empty = env_proxy_set(|name: &str| (name == var).then(String::new));
+            assert!(!empty, "{var} set but empty");
+        }
+    }
+
+    #[test]
+    fn a_llms_txt_copy_becomes_an_ordinary_ok_response_for_the_pipeline() {
+        let copy = "> Source: llms.txt (https://s.example/llms.txt)\n\n# S\n";
+        let (status, version, set_cookies, content_type, headers, body, cap_note) =
+            llms_substitute(copy, |_| Ok(())).expect("a clean copy is used");
+        assert_eq!(status.as_u16(), 200);
+        assert_eq!(version, "llms.txt");
+        assert!(set_cookies.is_empty());
+        assert!(headers.is_empty());
+        assert_eq!(content_type, "text/markdown; charset=utf-8");
+        assert_eq!(cap_note, None);
+        assert_eq!(std::str::from_utf8(&body).unwrap(), copy);
+    }
+
+    #[test]
+    fn a_copy_the_screen_refuses_falls_through_without_an_error() {
+        let refused = llms_substitute("# S\n", |_| Err(anyhow::anyhow!("refused by policy")));
+        assert!(refused.is_none());
     }
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of

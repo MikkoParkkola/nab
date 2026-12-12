@@ -292,6 +292,18 @@ pub async fn from_site(
     .await
 }
 
+/// RED stub: the real check rejects empty, blank and non-text bodies.
+#[allow(dead_code)]
+pub(crate) fn decode_text(bytes: &[u8]) -> Option<String> {
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// RED stub: the real check wants a complete 200 that is not HTML.
+#[allow(dead_code)]
+pub(crate) fn usable(_status: u16, _truncated: bool, _content_type: &str) -> bool {
+    true
+}
+
 #[cfg(test)]
 #[path = "llms_txt_tests.rs"]
 mod tests;

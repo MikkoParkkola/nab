@@ -64,10 +64,8 @@ fn plan_uses_a_markdown_copy_the_llms_txt_links() {
             "https://s.example/docs/a",
             md("https://s.example/docs/a.md"),
         ),
-        (
-            "https://s.example/docs/a.md",
-            md("https://s.example/docs/a.md"),
-        ),
+        // A page that is itself a markdown file is just fetched.
+        ("https://s.example/docs/a.md", Use::Skip),
         (
             "https://s.example/docs/a#sec",
             md("https://s.example/docs/a.md"),
@@ -261,4 +259,85 @@ async fn the_cache_forgets_everything_when_it_fills() {
         cache.lookup("https://none.example", now),
         Cached::NotServed
     ));
+}
+
+#[test]
+fn decode_text_needs_non_empty_valid_text() {
+    assert_eq!(decode_text(b"# S\n").as_deref(), Some("# S\n"));
+    for bad in [&b""[..], b"  \n\t", b"\xff\xfe# S", b"# S\0\0binary"] {
+        assert_eq!(decode_text(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn usable_is_a_complete_200_that_is_not_html() {
+    assert!(usable(200, false, "text/plain; charset=utf-8"));
+    assert!(usable(200, false, "text/markdown"));
+    // A partial answer, one cut at the size cap, an error and a web page.
+    assert!(!usable(206, false, "text/plain"));
+    assert!(!usable(200, true, "text/plain"));
+    assert!(!usable(404, false, "text/plain"));
+    assert!(!usable(200, false, "text/html; charset=utf-8"));
+}
+
+#[test]
+fn a_blank_body_is_never_accepted() {
+    for need_title in [true, false] {
+        assert_eq!(accept(LLMS, &fetched(LLMS, "  \n"), need_title), None);
+    }
+}
+
+#[test]
+fn the_markdown_copy_is_the_path_plus_md_and_keeps_the_query() {
+    let body = "# S\n- [A](/docs/a.md?lang=fi)\n- [B](/docs/b.md)\n- [C](/docs/c.md)\n";
+    let md = |u: &str| Use::Markdown(u.to_string());
+    for (page, expected) in [
+        (
+            "https://s.example/docs/a?lang=fi",
+            md("https://s.example/docs/a.md?lang=fi"),
+        ),
+        // A trailing slash and an .html page name both map to the .md copy.
+        (
+            "https://s.example/docs/b/",
+            md("https://s.example/docs/b.md"),
+        ),
+        (
+            "https://s.example/docs/c.html",
+            md("https://s.example/docs/c.md"),
+        ),
+        // The query is part of the page: a link without it is not its copy.
+        ("https://s.example/docs/b?lang=fi", Use::Skip),
+    ] {
+        assert_eq!(plan(page, LLMS, body), expected, "{page}");
+    }
+}
+
+#[test]
+fn a_page_that_is_itself_a_markdown_file_is_fetched_the_normal_way() {
+    let body = "# S\n- [A](/docs/a.md)\n";
+    assert_eq!(plan("https://s.example/docs/a.md", LLMS, body), Use::Skip);
+}
+
+#[test]
+fn relative_links_resolve_against_the_file_that_was_read() {
+    // The llms.txt was served from a sub-path after a redirect.
+    let index_url = "https://s.example/sub/llms.txt";
+    let body = "# S\n- [A](a.md)\n";
+    assert_eq!(
+        plan("https://s.example/sub/a", index_url, body),
+        Use::Markdown("https://s.example/sub/a.md".to_string())
+    );
+}
+
+#[test]
+fn links_in_images_and_code_are_not_page_links() {
+    let body = "# S\n![logo](/img/logo.png)\n- [A](/docs/a.md)\n`[X](/docs/x.md)`\n\
+                ```\n[Y](/docs/y.md)\n```\n- [Z](</docs/with space.md>)\n";
+    assert_eq!(
+        linked_urls(body, LLMS),
+        vec![
+            "https://s.example/docs/a.md",
+            "https://s.example/docs/with%20space.md",
+        ]
+    );
 }
