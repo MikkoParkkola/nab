@@ -336,74 +336,15 @@ fn extract_wordpress_article(html: &str) -> Option<Article> {
 }
 
 fn strip_selected_noise(html: &str, selector: &Selector) -> String {
-    let document = Html::parse_fragment(html);
-    let excluded_ids = document
-        .select(selector)
-        .map(|el| el.id())
-        .collect::<std::collections::HashSet<_>>();
-
-    serialize_children_excluding(&document, document.root_element().id(), &excluded_ids)
-}
-
-fn serialize_children_excluding(
-    document: &Html,
-    parent_id: ego_tree::NodeId,
-    exclude: &std::collections::HashSet<ego_tree::NodeId>,
-) -> String {
-    let Some(node) = document.tree.get(parent_id) else {
-        return String::new();
-    };
-    let mut out = String::new();
-
-    for child in node.children() {
-        if exclude.contains(&child.id()) {
-            continue;
-        }
-        match child.value() {
-            scraper::Node::Element(el) => {
-                out.push('<');
-                out.push_str(el.name());
-                for (k, v) in el.attrs() {
-                    out.push(' ');
-                    out.push_str(k);
-                    out.push_str("=\"");
-                    out.push_str(&v.replace('"', "&quot;"));
-                    out.push('"');
-                }
-                out.push('>');
-                out.push_str(&serialize_children_excluding(document, child.id(), exclude));
-                if !is_void_element(el.name()) {
-                    out.push_str("</");
-                    out.push_str(el.name());
-                    out.push('>');
-                }
-            }
-            scraper::Node::Text(text) => out.push_str(text),
-            _ => {}
+    let mut document = Html::parse_fragment(html);
+    let excluded_ids: Vec<_> = document.select(selector).map(|el| el.id()).collect();
+    for id in excluded_ids {
+        if let Some(mut node) = document.tree.get_mut(id) {
+            node.detach();
         }
     }
-
-    out
-}
-
-fn is_void_element(name: &str) -> bool {
-    matches!(
-        name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+    // The parser's serializer escapes text and attribute values (MIK-11329).
+    document.root_element().inner_html()
 }
 
 fn escape_html_text(text: &str) -> String {

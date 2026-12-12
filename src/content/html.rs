@@ -678,7 +678,7 @@ pub fn strip_hidden_sections(html: &str) -> String {
         .map(|el| el.id())
         .collect();
 
-    rebuild_document_excluding(&document, html, &hidden_ids)
+    rebuild_document_excluding(document, html, &hidden_ids)
 }
 
 /// Remove embedded code and templating payloads before fallback extraction.
@@ -708,7 +708,7 @@ pub fn strip_embedded_data_sections(html: &str) -> String {
             .map(|script| script.id()),
     );
 
-    rebuild_document_excluding(&document, html, &embedded_ids)
+    rebuild_document_excluding(document, html, &embedded_ids)
 }
 
 /// `markdown`, or the page's JSON-LD article summary when `markdown` is empty
@@ -796,109 +796,24 @@ fn is_jsonld_script(script: &scraper::ElementRef<'_>) -> bool {
         })
 }
 
-/// Recursively serialize a subtree, skipping nodes whose IDs are in `exclude`.
-///
-/// This handles nested hidden elements at any depth (not just direct children
-/// of `<body>`), which is essential for pages where `<details>` elements appear
-/// inside `<div>` wrappers or table cells.
-fn serialize_children_excluding(
-    document: &scraper::Html,
-    parent_id: ego_tree::NodeId,
-    exclude: &std::collections::HashSet<ego_tree::NodeId>,
-) -> String {
-    let Some(node) = document.tree.get(parent_id) else {
-        return String::new();
-    };
-    let mut out = String::new();
-
-    for child in node.children() {
-        if exclude.contains(&child.id()) {
-            continue;
-        }
-        match child.value() {
-            scraper::Node::Element(el) => {
-                // Open tag
-                out.push('<');
-                out.push_str(el.name());
-                for (k, v) in el.attrs() {
-                    out.push(' ');
-                    out.push_str(k);
-                    out.push_str("=\"");
-                    out.push_str(&v.replace('"', "&quot;"));
-                    out.push('"');
-                }
-                out.push('>');
-                // Recurse into children (may also contain excluded nodes)
-                out.push_str(&serialize_children_excluding(document, child.id(), exclude));
-                // Close tag (skip void elements)
-                if !is_void_element(el.name()) {
-                    out.push_str("</");
-                    out.push_str(el.name());
-                    out.push('>');
-                }
-            }
-            scraper::Node::Text(text) => {
-                out.push_str(text);
-            }
-            _ => {}
-        }
-    }
-
-    out
-}
-
-/// Rebuild a document while excluding a set of node IDs from both `<head>` and `<body>`.
+/// Detach the nodes in `exclude` (at any depth, so nested `<details>` inside
+/// wrappers or table cells go too) and serialize what is left with the
+/// parser's own serializer, which escapes text and attribute values. Returns
+/// `original_html` untouched when nothing is excluded.
 fn rebuild_document_excluding(
-    document: &scraper::Html,
+    mut document: scraper::Html,
     original_html: &str,
     exclude: &std::collections::HashSet<ego_tree::NodeId>,
 ) -> String {
     if exclude.is_empty() {
         return original_html.to_string();
     }
-
-    let head = scraper::Selector::parse("head")
-        .ok()
-        .and_then(|sel| document.select(&sel).next());
-    let body = scraper::Selector::parse("body")
-        .ok()
-        .and_then(|sel| document.select(&sel).next());
-
-    let Some(body) = body else {
-        return original_html.to_string();
-    };
-
-    let head_html = head
-        .map(|head| serialize_children_excluding(document, head.id(), exclude))
-        .unwrap_or_default();
-    let body_html = serialize_children_excluding(document, body.id(), exclude);
-
-    if head_html.is_empty() {
-        format!("<html><body>{body_html}</body></html>")
-    } else {
-        format!("<html><head>{head_html}</head><body>{body_html}</body></html>")
+    for id in exclude {
+        if let Some(mut node) = document.tree.get_mut(*id) {
+            node.detach();
+        }
     }
-}
-
-/// Returns `true` for HTML void elements that must not have a closing tag.
-fn is_void_element(name: &str) -> bool {
-    matches!(
-        name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+    document.html()
 }
 
 /// Remove noise sections (advisories, cookie banners, etc.) from HTML.
@@ -957,7 +872,7 @@ pub fn strip_noise_sections(html: &str) -> String {
         }
     }
 
-    rebuild_document_excluding(&document, html, &noise_ids)
+    rebuild_document_excluding(document, html, &noise_ids)
 }
 
 /// Remove comment section DOM nodes from HTML before readability processing.
@@ -2687,13 +2602,21 @@ mod tests {
             };
             assert_eq!(text(&title), "T & U", "{name} head title");
             assert_eq!(
-                doc.select(&meta).next().and_then(|m| m.value().attr("content")),
+                doc.select(&meta)
+                    .next()
+                    .and_then(|m| m.value().attr("content")),
                 Some("a < b"),
                 "{name} head meta"
             );
             assert_eq!(text(&pre), "\nfirst blank line kept", "{name} pre newline");
-            assert!(out.contains("<br>") && out.contains("i.png"), "{name}: {out}");
-            assert!(!out.contains("</br>") && !out.contains("</img>"), "{name}: {out}");
+            assert!(
+                out.contains("<br>") && out.contains("i.png"),
+                "{name}: {out}"
+            );
+            assert!(
+                !out.contains("</br>") && !out.contains("</img>"),
+                "{name}: {out}"
+            );
         }
     }
 
