@@ -1298,8 +1298,15 @@ fn byline_edit(
         .descendants()
         .find(|n| n.value().as_element().is_some_and(|e| is_heading(e.name())))?;
     let date = joined_text(date_el);
-    (first_heading.id() == title.id() && joined_text(title) == headline && !date.is_empty())
-        .then(|| (title.id(), [author_el.id(), date_el.id()], format!("{author} · {date}")))
+    (first_heading.id() == title.id() && joined_text(title) == headline && !date.is_empty()).then(
+        || {
+            (
+                title.id(),
+                [author_el.id(), date_el.id()],
+                format!("{author} · {date}"),
+            )
+        },
+    )
 }
 
 /// The parent anchor of `id` when `id` is its only element child and the anchor
@@ -1359,7 +1366,11 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Borrowed(html);
     }
     let holds_content = |el: &scraper::ElementRef<'_>| {
-        let inner = if el.value().name() == "button" { &BLOCKS } else { &CONTENT };
+        let inner = if el.value().name() == "button" {
+            &BLOCKS
+        } else {
+            &CONTENT
+        };
         CONTENT.matches(el) || el.select(inner).next().is_some()
     };
     // Tag links sit above the title; one after it is a link in the article.
@@ -2104,7 +2115,11 @@ mod tests {
         for out in both_paths(&medium_page()) {
             assert_eq!(out.matches("Ann · Nov 11, 2017").count(), 1, "{out}");
             assert_eq!(out.matches("Ann").count(), 1, "author repeated: {out}");
-            assert_eq!(out.matches("Nov 11, 2017").count(), 1, "date repeated: {out}");
+            assert_eq!(
+                out.matches("Nov 11, 2017").count(),
+                1,
+                "date repeated: {out}"
+            );
             assert!(!out.contains("](/@ann)"), "avatar link survived: {out}");
             for chrome in ["Listen", "Share", "min read"] {
                 assert!(!out.contains(chrome), "{chrome} survived: {out}");
@@ -2117,16 +2132,15 @@ mod tests {
     #[test]
     fn the_byline_stays_unless_every_piece_is_present_and_matches() {
         let no_ld = medium_page_ld(r#"{"publisher":{"name":"Medium"}}"#);
-        let wrong_headline = medium_page_ld(&LD.replace("\"headline\":\"Software 2.0\"", "\"headline\":\"Other\""));
-        let no_author = medium_page_ld(&LD.replace(",\"author\":{\"@type\":\"Person\",\"name\":\"Ann\"}", ""));
+        let wrong_headline =
+            medium_page_ld(&LD.replace("\"headline\":\"Software 2.0\"", "\"headline\":\"Other\""));
+        let no_author =
+            medium_page_ld(&LD.replace(",\"author\":{\"@type\":\"Person\",\"name\":\"Ann\"}", ""));
         let two_titles = medium_page().replace(
             "<p>bodyword",
             "<h2 data-testid=\"storyTitle\">Again</h2><p>bodyword",
         );
-        let earlier_heading = medium_page().replace(
-            "<article>",
-            "<article><h1>Site name</h1>",
-        );
+        let earlier_heading = medium_page().replace("<article>", "<article><h1>Site name</h1>");
         let no_date = medium_page().replace("Nov 11, 2017", "");
         for (case, page) in [
             ("no LD+JSON", no_ld),
@@ -2147,16 +2161,24 @@ mod tests {
     fn an_anchor_emptied_by_removing_a_marked_element_goes_one_level_only() {
         let gone = medium(r#"<a href="/@a"><img data-testid="authorPhoto" src="x"></a><p>b</p>"#);
         assert!(!strip_page_chrome(&gone).contains("href=\"/@a\""));
-        let nested = medium(r#"<div><a href="/@a"><img data-testid="authorPhoto" src="x"></a></div><p>b</p>"#);
+        let nested = medium(
+            r#"<div><a href="/@a"><img data-testid="authorPhoto" src="x"></a></div><p>b</p>"#,
+        );
         let out = strip_page_chrome(&nested);
-        assert!(!out.contains("href=\"/@a\"") && out.contains("<div></div>"), "{out}");
+        assert!(
+            !out.contains("href=\"/@a\"") && out.contains("<div></div>"),
+            "{out}"
+        );
         for kept in [
             r#"<a href="/@a"><img data-testid="authorPhoto" src="x"> Ann</a>"#,
             r#"<a href="/@a"><img data-testid="authorPhoto" src="x"><span>x</span></a>"#,
         ] {
             let page = medium(&format!("{kept}<p>b</p>"));
             let out = strip_page_chrome(&page);
-            assert!(out.contains("href=\"/@a\"") && !out.contains("authorPhoto"), "{out}");
+            assert!(
+                out.contains("href=\"/@a\"") && !out.contains("authorPhoto"),
+                "{out}"
+            );
         }
     }
 
