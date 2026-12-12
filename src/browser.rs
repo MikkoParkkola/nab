@@ -28,6 +28,28 @@ use crate::auth::Credential;
 #[cfg(feature = "browser")]
 const RENDER_SETTLE: Duration = Duration::from_millis(800);
 
+/// How long the login page gets to finish loading.
+#[cfg(feature = "browser")]
+const PAGE_LOAD_TIMEOUT: Duration = crate::render_session::PAGE_LOAD_TIMEOUT;
+
+/// Waits for a navigation, at most `limit`.
+#[cfg(any(feature = "browser", test))]
+async fn bounded_navigation<T, E>(
+    navigation: impl std::future::Future<Output = std::result::Result<T, E>>,
+    limit: Duration,
+) -> Result<T>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    match tokio::time::timeout(limit, navigation).await {
+        Ok(done) => done.map_err(anyhow::Error::from),
+        Err(_) => anyhow::bail!(
+            "the login page did not finish loading in {}s",
+            limit.as_secs()
+        ),
+    }
+}
+
 /// Chrome `DevTools` Protocol client for browser automation
 #[cfg(feature = "browser")]
 pub struct BrowserLogin {
@@ -99,8 +121,10 @@ impl BrowserLogin {
             return Err(err);
         }
 
-        // Wait for page load
-        page.wait_for_navigation()
+        // Wait for page load. Bounded: a login page that raises a dialog, or
+        // never settles, must not hold the caller forever. Its dialogs stay
+        // with the person at this headed browser.
+        bounded_navigation(page.wait_for_navigation(), PAGE_LOAD_TIMEOUT)
             .await
             .context("Failed to navigate to login page")?;
 
@@ -596,6 +620,7 @@ fn render_options(
         page_load_timeout: crate::render_session::PAGE_LOAD_TIMEOUT,
         render_timeout: crate::render_session::RENDER_TIMEOUT,
         cookies,
+        basic_auth: None,
     }
 }
 
@@ -803,6 +828,34 @@ mod tests {
             "path": "/", "secure": true, "httpOnly": false,
         }]);
         assert_eq!(serde_json::Value::from(options.cookies), expected);
+    }
+
+    /// The login page's wait is cut off at its bound, and a navigation that
+    /// finishes (or fails) in time is passed through untouched.
+    #[tokio::test]
+    async fn bounded_navigation_stops_a_page_that_never_settles() {
+        let hung = std::future::pending::<std::result::Result<(), std::io::Error>>();
+        let error = bounded_navigation(hung, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("did not finish loading"),
+            "{error}"
+        );
+
+        let done = async { Ok::<_, std::io::Error>(7) };
+        assert_eq!(
+            bounded_navigation(done, Duration::from_secs(5))
+                .await
+                .unwrap(),
+            7
+        );
+
+        let failed = async { Err::<(), _>(std::io::Error::other("boom")) };
+        let error = bounded_navigation(failed, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("boom"), "{error}");
     }
 
     /// The library's options drive the shared routine end to end against the
