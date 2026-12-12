@@ -246,8 +246,6 @@ struct SvtVideoResponse {
 struct SvtVideoReference {
     url: String,
     format: String,
-    #[allow(dead_code)]
-    redirect: Option<bool>,
 }
 
 fn parse_time(value: Option<&serde_json::Value>) -> Option<time::OffsetDateTime> {

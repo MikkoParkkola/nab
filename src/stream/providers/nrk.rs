@@ -80,9 +80,17 @@ impl NrkProvider {
     }
 
     /// Why a programme with no playable stream cannot be played, from NRK's
-    /// metadata answer for it.
-    fn no_playable_error(_metadata_json: &str) -> anyhow::Error {
-        anyhow!("No playable content found")
+    /// metadata answer for it; the generic message only when the answer does
+    /// not say.
+    fn no_playable_error(metadata_json: &str) -> anyhow::Error {
+        match Self::access_from_json(metadata_json) {
+            Ok(Access::GeoBlocked { country, source }) => {
+                anyhow!("NRK: not streamable outside {country} ({source})")
+            }
+            Ok(Access::Expired { source }) => anyhow!("NRK: expired ({source})"),
+            Ok(Access::NotPlayable(reason)) => anyhow!("NRK: not playable now ({reason})"),
+            _ => anyhow!("No playable content found"),
+        }
     }
 
     /// Whether NRK lets this network watch `/program/<id>`. Metadata only:
