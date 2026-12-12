@@ -143,8 +143,7 @@ pub(crate) fn normalize_pre_blocks(html: &str) -> Cow<'_, str> {
         // page (see `without_marker_chars`).
         let lang = pre
             .select(&CODE)
-            .filter_map(|c| language_from_classes(c.value().classes()))
-            .next()
+            .find_map(|c| language_from_classes(c.value().classes()))
             .or_else(|| language_from_classes(pre.value().classes()))
             .or_else(|| language_from_data(pre))
             .unwrap_or_default();

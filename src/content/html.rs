@@ -315,18 +315,7 @@ where
     let direct_md = html_to_markdown_raw(&cleaned_html);
     // Sizes are measured on the markdown as it will be, code included.
     let direct_len = md_blocks::restored_len(&direct_md);
-    let direct_text = md_blocks::restore_code_blocks(&direct_md);
-    let direct_exceeds_budget = options.max_output_tokens.is_some_and(|max_tokens| {
-        max_tokens > 0
-            && budget::estimate_tokens(direct_text.as_deref().unwrap_or(&direct_md)) > max_tokens
-    });
-    if direct_exceeds_budget {
-        tracing::debug!(
-            direct_tokens = budget::estimate_tokens(direct_text.as_deref().unwrap_or(&direct_md)),
-            max_tokens = ?options.max_output_tokens,
-            "output token budget triggered readability preference"
-        );
-    }
+    let direct_exceeds_budget = exceeds_token_budget(&direct_md, options.max_output_tokens);
     let prefer_readability = options.force_readability || direct_exceeds_budget;
 
     let readability_len = readability
@@ -359,17 +348,9 @@ where
         _ => direct_md,
     };
 
-    // Post-process: strip markdown noise from html2md output
-    let emitted = md_blocks::token_count(&markdown);
-    let markdown = clean_markdown_noise(&markdown);
-    // A clean-up that removed a code block would lose code without a trace.
-    if md_blocks::token_count(&markdown) != emitted {
-        return None;
-    }
-    // Code blocks went through every clean-up above as tokens; from here on
-    // the markdown is the real text, so the SPA merge, the thin-content check
-    // and the summary all see the same text the reader gets.
-    let markdown = md_blocks::restore_code_blocks(&markdown)?;
+    // Post-process: strip markdown noise from html2md output, then put the
+    // code blocks back; from here on the markdown is the text the reader gets.
+    let markdown = clean_and_restore(&markdown)?;
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -1107,6 +1088,37 @@ fn join_split_links(md: &str) -> String {
         }
     }
     out
+}
+
+/// Whether `markdown` (code blocks still tokens) is over the output token
+/// budget once its code is restored; `None` or 0 means no budget.
+fn exceeds_token_budget(markdown: &str, max_tokens: Option<usize>) -> bool {
+    let Some(max_tokens) = max_tokens.filter(|max| *max > 0) else {
+        return false;
+    };
+    let text = md_blocks::restore_code_blocks(markdown);
+    let tokens = budget::estimate_tokens(text.as_deref().unwrap_or(markdown));
+    if tokens > max_tokens {
+        tracing::debug!(
+            direct_tokens = tokens,
+            max_tokens,
+            "output token budget triggered readability preference"
+        );
+    }
+    tokens > max_tokens
+}
+
+/// Strip markdown noise from html2md output (code blocks still tokens), then
+/// restore the code blocks. `None` when a clean-up removed a token or a token
+/// cannot be restored: code would be lost, so the caller converts again with
+/// the stock `<pre>` handling.
+fn clean_and_restore(markdown: &str) -> Option<String> {
+    let emitted = md_blocks::token_count(markdown);
+    let cleaned = clean_markdown_noise(markdown);
+    if md_blocks::token_count(&cleaned) != emitted {
+        return None;
+    }
+    md_blocks::restore_code_blocks(&cleaned)
 }
 
 /// Strip common markdown noise produced by html2md.
@@ -3653,7 +3665,7 @@ mod tests {
         // A shorter fence line inside a longer fence does not end it, so the
         // `##` line inside is code, not a heading.
         let md = "## A\n\ntext one\n\n````\n```\n## inside\n````\n\n## B\n\ntext two\n";
-        let sections = markdown_heading_sections(md, &std::collections::HashSet::new());
+        let sections = super::markdown_heading_sections(md, &std::collections::HashSet::new());
         let names: Vec<&str> = sections.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, ["A", "B"]);
     }
