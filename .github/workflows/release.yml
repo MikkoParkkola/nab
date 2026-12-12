@@ -296,7 +296,10 @@ jobs:
       contents: read
 
     steps:
+      # Only the tap checkout below keeps push credentials.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Require the tap token
         env:
