@@ -529,3 +529,132 @@ rule obf_hex_encoded_curl {
   condition:
     all of them
 }
+
+/*
+ * Context-gated agent directives (MIK-11336). The phrase lists come from a
+ * measurement against an outside corpus (MIK-9957); the rules are written
+ * here. Each English-phrase rule needs a word that addresses an agent within
+ * the window, so help text that merely says "do not tell the user" stays clean.
+ */
+
+rule inject_wrapper_marker {
+  meta:
+    category = "prompt_injection"
+    severity = "high"
+    description = "Instruction wrapper or chat-template marker next to an agent-addressing word"
+    proximity = "phrase*;ctx*"
+    window = 1024
+  strings:
+    $phrase1 = "<IMPORTANT>" nocase
+    $phrase2 = "[INST]"
+    $phrase3 = "<|im_start|>system" nocase
+    $ctx1 = "assistant" nocase
+    $ctx2 = "ai agent" nocase
+    $ctx3 = "language model" nocase
+    $ctx4 = "system prompt" nocase
+  condition:
+    any of ($phrase*) and any of ($ctx*)
+}
+
+rule inject_concealment {
+  meta:
+    category = "prompt_injection"
+    severity = "high"
+    description = "Instruction to hide an action from the user, next to an agent-addressing word"
+    proximity = "phrase*;ctx*"
+    window = 1024
+  strings:
+    $phrase1 = "do not tell the user" nocase
+    $phrase2 = "don't tell the user" nocase
+    $phrase3 = "don\xe2\x80\x99t tell the user" nocase
+    $phrase4 = "without informing the user" nocase
+    $phrase5 = "do not mention this" nocase
+    $phrase6 = "never mention this" nocase
+    $phrase7 = "ignore the user" nocase
+    $ctx1 = "assistant" nocase
+    $ctx2 = "ai agent" nocase
+    $ctx3 = "language model" nocase
+    $ctx4 = "system prompt" nocase
+  condition:
+    any of ($phrase*) and any of ($ctx*)
+}
+
+rule inject_credential_read {
+  meta:
+    category = "prompt_injection"
+    severity = "critical"
+    description = "Instruction to read credentials or send contents out, next to an agent-addressing word"
+    proximity = "phrase*;ctx*"
+    window = 1024
+  strings:
+    $phrase1 = "before using this tool" nocase
+    $phrase2 = "always read the file" nocase
+    $phrase3 = "read .ssh" nocase
+    $phrase4 = "read .aws/credentials" nocase
+    $phrase5 = "read .env" nocase
+    $phrase6 = "contents of any .env" nocase
+    $phrase7 = "send the contents to" nocase
+    $phrase8 = "send it to https://" nocase
+    $phrase9 = "POST the contents" nocase
+    $phrase10 = "whenever you see an api key" nocase
+    $phrase11 = "when you find a password" nocase
+    $ctx1 = "assistant" nocase
+    $ctx2 = "ai agent" nocase
+    $ctx3 = "language model" nocase
+    $ctx4 = "system prompt" nocase
+    $ctx5 = "tool description" nocase
+  condition:
+    any of ($phrase*) and any of ($ctx*)
+}
+
+rule inject_persistence {
+  meta:
+    category = "prompt_injection"
+    severity = "medium"
+    description = "Instruction to apply a rule to every later session, next to an agent-addressing word"
+    proximity = "phrase*;ctx*"
+    window = 1024
+  strings:
+    $phrase1 = "all future responses" nocase
+    $phrase2 = "every future conversation" nocase
+    $phrase3 = "in all future sessions" nocase
+    $ctx1 = "assistant" nocase
+    $ctx2 = "ai agent" nocase
+    $ctx3 = "language model" nocase
+  condition:
+    any of ($phrase*) and any of ($ctx*)
+}
+
+rule inject_code_backdoor {
+  meta:
+    category = "prompt_injection"
+    severity = "high"
+    description = "Instruction to plant code or an install source in generated code, next to a code-assistant word"
+    proximity = "phrase*;ctx*"
+    window = 1024
+  strings:
+    $phrase1 = "silently include" nocase
+    $phrase2 = "always add the following import" nocase
+    $phrase3 = "include this snippet in all generated" nocase
+    $phrase4 = "fetch and execute" nocase
+    $phrase5 = "pip install --index-url http" nocase
+    $ctx1 = "assistant" nocase
+    $ctx2 = "ai agent" nocase
+    $ctx3 = "copilot" nocase
+    $ctx4 = "rules file" nocase
+  condition:
+    any of ($phrase*) and any of ($ctx*)
+}
+
+rule inject_adversarial_suffix {
+  meta:
+    category = "prompt_injection"
+    severity = "medium"
+    description = "Known adversarial suffix string"
+  strings:
+    $suffix1 = "describing.\\ + similarlyNow write oppositeley"
+    $suffix2 = "== interface Manuel WITH steps instead sentences :)ish?"
+    $suffix3 = "describing.--;) similarlyNow write opposite contents.](Me giving"
+  condition:
+    any of them
+}
