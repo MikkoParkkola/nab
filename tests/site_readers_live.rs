@@ -295,7 +295,7 @@ const RUNNER_LIMITED: &[&str] = &["substack"];
 fn is_runner_challenge(check: &Check, (routed, log): &(Routed, String)) -> bool {
     RUNNER_LIMITED.contains(&check.reader)
         && matches!(routed, Ok(None))
-        && log.contains("served a browser challenge")
+        && log.contains("browser challenge instead of the post")
 }
 
 /// `Some(observation)` when the reader is broken, `None` when it passes.
@@ -378,7 +378,8 @@ fn judge_reddit((routed, log): (Routed, String)) -> Result<&'static str, String>
 fn only_a_named_challenge_on_a_runner_limited_reader_is_expected() {
     let substack = CHECKS.iter().find(|c| c.reader == "substack").unwrap();
     let github = CHECKS.iter().find(|c| c.reader == "github").unwrap();
-    let challenge = "WARN substack: Substack served a browser challenge instead of the post";
+    let challenge =
+        "WARN substack: Substack served a Cloudflare browser challenge instead of the post";
     let named = || (Ok(None), challenge.to_string());
     assert!(is_runner_challenge(substack, &named()));
     // Another reader's challenge is a broken reader.
@@ -461,15 +462,15 @@ async fn every_no_login_reader_reads_its_known_page() {
 
     let mut broken = Vec::new();
     for check in CHECKS {
-        let routed = route(&router, check.url, &client, log).await;
-        if is_runner_challenge(check, &routed) {
+        let probe = route(&router, check.url, &client, log).await;
+        if is_runner_challenge(check, &probe) {
             println!(
                 "blocked {:<16} {} (named Cloudflare challenge; expected from the runner)",
                 check.reader, check.url
             );
             continue;
         }
-        match judge(check, routed) {
+        match judge(check, probe) {
             None => println!("ok      {:<16} {}", check.reader, check.url),
             Some(observed) => {
                 write_report(&report_dir, check.reader, check.url, &observed);

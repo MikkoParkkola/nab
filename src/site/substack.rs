@@ -14,7 +14,9 @@ use url::Url;
 
 use super::{SiteContent, SiteMetadata, SiteProvider};
 use crate::content::readability;
-use crate::content::response_classifier::{ResponseDiagnosticKind, classify_http_response};
+use crate::content::response_classifier::{
+    BrowserChallengeKind, ResponseDiagnosticKind, classify_http_response,
+};
 use crate::http_client::AcceleratedClient;
 use crate::{SafeFetchConfig, SafeRequestOptions};
 
@@ -113,13 +115,19 @@ fn site_content_from_html(html: &str, url: &str) -> Result<SiteContent> {
     // and the length gate above keeps a real post from matching.
     if markdown.chars().count() < INTERSTITIAL_MAX_CHARS
         && let Some(challenge) = classify_http_response(403, html)
-        && matches!(challenge.kind, ResponseDiagnosticKind::BrowserChallenge(_))
+        && let ResponseDiagnosticKind::BrowserChallenge(kind) = challenge.kind
     {
+        // Cloudflare's managed challenge and its Turnstile widget both load the
+        // challenge-platform script, so the classifier can report either for
+        // the same interstitial; to the reader they are one thing.
+        let vendor = match kind {
+            BrowserChallengeKind::Cloudflare | BrowserChallengeKind::Turnstile => "Cloudflare ",
+            _ => "",
+        };
         bail!(
-            "Substack served a browser challenge instead of the post ({}): \
+            "Substack served a {vendor}browser challenge instead of the post: \
              retry with `nab fetch --render <url>` or with cookies from a \
-             browser that already passed it",
-            challenge.code()
+             browser that already passed it"
         );
     }
     let article = article.with_context(|| format!("Substack article body not found for {url}"))?;
@@ -294,8 +302,10 @@ mod tests {
         let err = site_content_from_html(CLOUDFLARE_CHALLENGE, url)
             .expect_err("a challenge page is not a post");
         let message = err.to_string();
-        assert!(message.contains("browser challenge"), "{message}");
-        assert!(message.contains("cloudflare_challenge"), "{message}");
+        assert!(
+            message.contains("Cloudflare browser challenge"),
+            "{message}"
+        );
         assert!(
             message.contains("--render"),
             "names the next step: {message}"
