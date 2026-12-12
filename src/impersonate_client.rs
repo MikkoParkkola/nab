@@ -122,21 +122,23 @@ pub async fn request_impersonated(
     let redirect = rquest::redirect::Policy::custom(move |attempt| {
         let hops = attempt.previous.len();
         let mut current = effective.lock().unwrap_or_else(PoisonError::into_inner);
-        if hops >= MAX_REDIRECTS {
-            attempt.error("too many redirects")
-        } else if attempt.uri.scheme_str() != Some("https") {
-            attempt.error("refusing a plaintext redirect from the impersonation client")
-        } else if attempt.uri.host().is_some_and(is_impersonation_host) {
-            *current = method_after(*current, attempt.status);
-            attempt.follow()
-        } else {
-            *record.lock().unwrap_or_else(PoisonError::into_inner) = Some(StoppedHop {
-                target: attempt.uri.to_string(),
-                status: attempt.status,
-                hops,
-                method: *current,
-            });
-            attempt.stop()
+        match hop_action(hops, attempt.uri.scheme_str(), attempt.uri.host()) {
+            HopAction::Refuse => {
+                attempt.error("redirect refused (too many hops or not https)")
+            }
+            HopAction::Follow => {
+                *current = method_after(*current, attempt.status);
+                attempt.follow()
+            }
+            HopAction::Stop => {
+                *record.lock().unwrap_or_else(PoisonError::into_inner) = Some(StoppedHop {
+                    target: attempt.uri.to_string(),
+                    status: attempt.status,
+                    hops,
+                    method: *current,
+                });
+                attempt.stop()
+            }
         }
     });
 
@@ -239,16 +241,24 @@ enum HopAction {
 /// The decision for one hop: `hops` already followed, the target's scheme
 /// and host. Pure, so the redirect rules are testable without a TLS server.
 fn hop_action(hops: usize, scheme: Option<&str>, host: Option<&str>) -> HopAction {
-    // Stub: refuse everything (MIK-9897 moves the policy's rules here).
-    let _ = (hops, scheme, host);
-    HopAction::Refuse
+    if hops >= MAX_REDIRECTS || scheme != Some("https") {
+        HopAction::Refuse
+    } else if host.is_some_and(is_impersonation_host) {
+        HopAction::Follow
+    } else {
+        HopAction::Stop
+    }
 }
 
 /// The headers of the hand-off request: only what a browser navigation sends
 /// for the page itself. Never a cookie nor any credential header.
 fn handoff_headers() -> reqwest::header::HeaderMap {
-    // Stub: no headers at all (MIK-9897 moves the Accept line here).
-    reqwest::header::HeaderMap::new()
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static(HANDOFF_ACCEPT),
+    );
+    headers
 }
 
 /// An off-domain redirect the impersonation policy stopped at.
@@ -317,14 +327,9 @@ async fn fetch_off_domain(hop: &StoppedHop) -> Result<ImpersonatedResponse> {
     use crate::ssrf::DEFAULT_MAX_BODY_SIZE;
 
     handoff_allowed(hop.method, hop.status)?;
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::ACCEPT,
-        reqwest::header::HeaderValue::from_static(HANDOFF_ACCEPT),
-    );
     let options = SafeRequestOptions {
         method: reqwest::Method::GET,
-        headers,
+        headers: handoff_headers(),
         config: SafeFetchConfig {
             max_redirects: remaining_redirects(hop.hops),
             // One byte over the cap reveals truncation, which becomes an error.
