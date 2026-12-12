@@ -1709,20 +1709,61 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Whether an environment proxy carries `rebind.test`. A proxy resolves the
-    /// host itself, so a pinning test cannot hold; it stands down, loudly.
+    /// Whether an environment proxy carries `rebind.test` or the loopback
+    /// first hop. A proxy resolves the host itself, so a pinning test cannot
+    /// hold; it stands down, loudly.
     fn rebind_host_is_proxied() -> bool {
-        let carried = hyper_util::client::proxy::matcher::Matcher::from_system()
-            .intercept(&"http://rebind.test/".parse::<http::Uri>().unwrap())
-            .is_some();
+        let matcher = hyper_util::client::proxy::matcher::Matcher::from_system();
+        let carried = ["http://rebind.test/", "http://127.0.0.1/"]
+            .iter()
+            .any(|url| {
+                matcher
+                    .intercept(&url.parse::<http::Uri>().unwrap())
+                    .is_some()
+            });
         if carried {
             use std::io::Write as _;
             let _ = writeln!(
                 std::io::stderr(),
-                "SKIPPED mik11286 test: a proxy from the environment (HTTP_PROXY, ALL_PROXY) carries rebind.test"
+                "SKIPPED mik11286 test: a proxy from the environment (HTTP_PROXY, ALL_PROXY) carries rebind.test or 127.0.0.1"
             );
         }
         carried
+    }
+
+    /// A 3xx that is not a followed redirect is the answer: a 304 with a
+    /// Location, and a 302 with none, each end after one request.
+    #[tokio::test]
+    async fn mik11286_a_terminal_3xx_is_returned_not_followed() {
+        for (status_line, location) in [
+            ("HTTP/1.1 304 Not Modified", Some("/elsewhere")),
+            ("HTTP/1.1 302 Found", None),
+        ] {
+            let (base_url, server) = spawn_test_server(1, move |_| TestResponse {
+                status_line,
+                headers: location
+                    .map(|l| vec![("Location".to_string(), l.to_string())])
+                    .unwrap_or_default(),
+                body: Vec::new(),
+            })
+            .await;
+            let response = AcceleratedClient::new_http1_only()
+                .unwrap()
+                .request_safe_with_validators(
+                    &format!("{base_url}/x"),
+                    SafeRequestOptions::default(),
+                    loopback_url_allowed_for_tests,
+                    loopback_redirect_allowed_for_tests,
+                )
+                .await
+                .expect("a terminal 3xx is returned");
+            assert_eq!(
+                response.status.as_u16(),
+                status_line[9..12].parse::<u16>().unwrap()
+            );
+            assert_eq!(response.redirect_count, 0);
+            server.await.unwrap();
+        }
     }
 
     /// MIK-11286: the first host is a name nothing resolves, pinned by the

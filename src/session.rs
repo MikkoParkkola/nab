@@ -105,7 +105,9 @@ pub struct SessionEntry {
 impl SessionEntry {
     /// The HTTP client built against this session's cookie store. It does not
     /// follow redirects: send through `AcceleratedClient::request_safe` (via
-    /// `AcceleratedClient::from_session`), which approves and pins each hop.
+    /// `AcceleratedClient::from_session`), which approves each hop and pins it
+    /// to the approved address on a direct connection (a request an environment
+    /// proxy carries is approved but not pinned: the proxy resolves the host).
     #[must_use]
     pub fn client(&self) -> &Client {
         &self.client
