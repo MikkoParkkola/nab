@@ -467,8 +467,7 @@ fn count_pages(bytes: &[u8]) -> usize {
 
 fn count_pages_with_budget(bytes: &[u8], budget: usize) -> usize {
     PageScan::scan(bytes, budget)
-        .and_then(|scan| scan.root)
-        .flatten()
+        .and_then(|scan| scan.root_count)
         .unwrap_or(0)
 }
 
@@ -613,8 +612,8 @@ struct PageScan {
     /// The last top-level dictionary closed: the one a `stream` keyword follows.
     last: Option<TopDict>,
     /// `/Count` of the last top-level `/Type /Pages` dictionary without
-    /// `/Parent` (`Some(None)`: such a root exists but has no usable count).
-    root: Option<Option<usize>>,
+    /// `/Parent`; `None` when there is no such root or it has no usable count.
+    root_count: Option<usize>,
     stack: Vec<Cont>,
     /// Every revision's value of each `n g obj <int> endobj` outside a stream.
     ints: Ints,
@@ -695,7 +694,7 @@ impl PageScan {
                 f.dict.end = pos;
                 if self.stack.is_empty() {
                     if f.dict.is_type(b"/Pages") && !f.dict.has_parent {
-                        self.root = Some(f.dict.count);
+                        self.root_count = f.dict.count;
                     }
                     self.last = Some(f.dict);
                 }
