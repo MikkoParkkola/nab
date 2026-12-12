@@ -167,6 +167,9 @@ pub(crate) type GuardLookup = Arc<dyn Fn(&str) -> Vec<SocketAddr> + Send + Sync>
 /// answer is the one connected to (MIK-11358).
 struct SsrfResolver {
     policy: SsrfPolicy,
+    /// Names resolved without the policy: the proxies the environment names,
+    /// which the user chose and which may sit on a private address.
+    exempt: Vec<String>,
     /// Test seam: the lookup to use instead of the system resolver.
     #[cfg(test)]
     lookup: Option<GuardLookup>,
@@ -179,6 +182,10 @@ impl reqwest::dns::Resolve for SsrfResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let policy = self.policy.clone();
         let host = name.as_str().to_owned();
+        let exempt = self
+            .exempt
+            .iter()
+            .any(|proxy| proxy.eq_ignore_ascii_case(&host));
         #[cfg(test)]
         let lookup = self.lookup.clone();
         #[cfg(test)]
@@ -192,6 +199,11 @@ impl reqwest::dns::Resolve for SsrfResolver {
                 Some(answers) => answers,
                 None => tokio::net::lookup_host((host.as_str(), 0)).await?.collect(),
             };
+            if exempt {
+                return Ok::<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>(
+                    Box::new(answers.into_iter()),
+                );
+            }
             #[cfg(test)]
             let unchecked: Vec<SocketAddr> = answers
                 .iter()
@@ -210,25 +222,89 @@ impl reqwest::dns::Resolve for SsrfResolver {
     }
 }
 
+/// How a guarded client vets the names of the URLs it sends to.
+#[derive(Clone)]
+enum NameCheck {
+    /// The client's resolver vets every name (a direct connection).
+    Resolver,
+    /// A proxy resolves every name: it is resolved here instead.
+    ResolveHere,
+    /// Tor resolves names remotely: only literals and schemes are checked.
+    LiteralsOnly,
+    /// The environment's proxy carries the URLs this matcher says (`NO_PROXY`
+    /// included): those names are resolved here, the rest by the resolver.
+    Environment(Arc<hyper_util::client::proxy::matcher::Matcher>),
+}
+
+impl NameCheck {
+    /// Whether the name of `url` is checked here, by resolving it, rather
+    /// than by the client's resolver.
+    fn resolves_here(&self, url: &Url) -> bool {
+        match self {
+            Self::Resolver | Self::LiteralsOnly => false,
+            Self::ResolveHere => true,
+            Self::Environment(matcher) => url
+                .as_str()
+                .parse::<http::Uri>()
+                .is_ok_and(|uri| matcher.intercept(&uri).is_some()),
+        }
+    }
+
+    /// Whether the client's resolver sees the names it connects to.
+    fn resolver_applies(&self) -> bool {
+        matches!(self, Self::Resolver | Self::Environment(_))
+    }
+}
+
+/// The hosts of the proxies the environment names.
+fn environment_proxy_hosts() -> Vec<String> {
+    [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ]
+    .iter()
+    .filter_map(|name| std::env::var(name).ok())
+    .filter_map(|value| {
+        let value = value.trim();
+        let url = if value.contains("://") {
+            value.to_owned()
+        } else {
+            format!("http://{value}")
+        };
+        Url::parse(&url).ok()?.host_str().map(str::to_owned)
+    })
+    .collect()
+}
+
 /// The SSRF guard a client is built with: the resolver that vets every
 /// connection and the check on every redirect hop.
 #[derive(Clone)]
-struct SsrfGuard {
+pub(crate) struct SsrfGuard {
     policy: SsrfPolicy,
     resolver: Arc<SsrfResolver>,
-    /// Whether the client resolves names itself, so the resolver vets them;
-    /// false behind a proxy, which resolves them (and the resolver would
-    /// only meet the proxy's own name).
-    resolver_applies: bool,
-    /// Check a hop's hostname here, by resolving it, rather than leave it to
-    /// the resolver. Fails closed when the name does not resolve.
-    resolve_hop_names: bool,
+    names: NameCheck,
 }
 
 impl SsrfGuard {
-    fn new(policy: SsrfPolicy, route: &Route) -> Self {
+    pub(crate) fn new(policy: SsrfPolicy, route: &Route) -> Self {
+        let (names, exempt) = match route {
+            Route::Direct => (NameCheck::Resolver, Vec::new()),
+            Route::Environment => (
+                NameCheck::Environment(Arc::new(
+                    hyper_util::client::proxy::matcher::Matcher::from_system(),
+                )),
+                environment_proxy_hosts(),
+            ),
+            Route::Proxy(_) => (NameCheck::ResolveHere, Vec::new()),
+            Route::Tor => (NameCheck::LiteralsOnly, Vec::new()),
+        };
         let resolver = Arc::new(SsrfResolver {
             policy: policy.clone(),
+            exempt,
             #[cfg(test)]
             lookup: None,
             #[cfg(test)]
@@ -237,46 +313,38 @@ impl SsrfGuard {
         Self {
             policy,
             resolver,
-            resolver_applies: matches!(route, Route::Direct),
-            resolve_hop_names: matches!(route, Route::Proxy(_)),
+            names,
         }
+    }
+
+    /// Checks one URL a request is about to go to, or follow a redirect to.
+    pub(crate) fn check_hop(&self, url: &Url) -> std::result::Result<(), crate::error::NabError> {
+        check_redirect_hop(url, &self.policy, self.names.resolves_here(url))
     }
 
     /// The redirect policy of a client that follows up to `max` hops: the
     /// limit `Policy::limited` would apply, with each hop checked first.
     fn redirect(&self, max: usize) -> reqwest::redirect::Policy {
-        let policy = self.policy.clone();
-        let resolve_names = self.resolve_hop_names;
+        let guard = self.clone();
         reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= max {
                 return attempt.error("too many redirects");
             }
-            match check_redirect_hop(attempt.url(), &policy, resolve_names) {
+            match guard.check_hop(attempt.url()) {
                 Ok(()) => attempt.follow(),
                 Err(error) => attempt.error(error),
             }
         })
     }
 
-    fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-        if self.resolver_applies {
+    /// The guard's resolver on `builder`, where the client resolves names.
+    pub(crate) fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        if self.names.resolver_applies() {
             builder.dns_resolver(Arc::clone(&self.resolver))
         } else {
             builder
         }
     }
-}
-
-/// The guard's resolver on a builder that is not an `AcceleratedClient`
-/// builder (a provider's own client): connections resolve through `policy`
-/// on `route`, as in [`AcceleratedClient::new_guarded`]. Its redirect policy
-/// calls [`check_redirect_hop`] with `matches!(route, Route::Proxy(_))`.
-pub(crate) fn guard_resolver(
-    builder: reqwest::ClientBuilder,
-    policy: &SsrfPolicy,
-    route: &Route,
-) -> reqwest::ClientBuilder {
-    SsrfGuard::new(policy.clone(), route).apply(builder)
 }
 
 /// Checks one redirect hop: an http(s) scheme, and an address the policy
