@@ -10,9 +10,6 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::LazyLock;
-
-use regex::Regex;
 
 use crate::security::yara_engine::{
     FetchGuardAction, FetchGuardConfig, SignatureMatch, YaraEngineError,
@@ -49,7 +46,7 @@ pub(crate) fn screen_fragments_with(
     config: &FetchGuardConfig,
     scan: impl FnMut(&str) -> Result<Vec<SignatureMatch>, YaraEngineError>,
 ) -> Result<FragmentScreen, YaraEngineError> {
-    screen_spans_with(body, &destination_spans(body), config, scan)
+    screen_spans_with(body, &token_spans(body), config, scan)
 }
 
 /// The screen over the given destination `spans` of `body`.
@@ -84,6 +81,12 @@ fn screen_spans_with(
             continue;
         }
         let cut = span.start + hash..span.end;
+        if fragment.len() > MAX_FRAGMENT_BYTES {
+            // Too long to decode and scan within the work cap: dropped.
+            capped = true;
+            cuts.push(cut);
+            continue;
+        }
         let text = decode_fragment(fragment);
         if let Some(&hit) = seen.get(&text) {
             if hit {
@@ -91,7 +94,7 @@ fn screen_spans_with(
             }
             continue;
         }
-        if seen.len() >= MAX_FRAGMENTS || text.len() > MAX_FRAGMENT_BYTES {
+        if seen.len() >= MAX_FRAGMENTS {
             // Past the work cap a fragment is not scanned: it is dropped.
             capped = true;
             cuts.push(cut);
@@ -121,11 +124,33 @@ fn screen_spans_with(
     })
 }
 
-/// The fragment as a reader sees it: percent-decoded, with the separators
+/// The fragment as a reader sees it: HTML entities and percent-encoding
+/// decoded (at most two rounds, so `%2520` is read too), with the separators
 /// that stand in for spaces turned into spaces.
 fn decode_fragment(fragment: &str) -> String {
-    let bytes = urlencoding::decode_binary(fragment.as_bytes());
-    String::from_utf8_lossy(&bytes).replace(['+', '-', '_'], " ")
+    let mut text = fragment.to_owned();
+    for _ in 0..2 {
+        let entities = if text.contains('&') {
+            decode_entities(&text)
+        } else {
+            text.clone()
+        };
+        let bytes = urlencoding::decode_binary(entities.as_bytes());
+        let next = String::from_utf8_lossy(&bytes).into_owned();
+        if next == text {
+            break;
+        }
+        text = next;
+    }
+    text.replace(['+', '-', '_'], " ")
+}
+
+/// `text` with HTML character references decoded, as a browser would read it.
+fn decode_entities(text: &str) -> String {
+    scraper::Html::parse_fragment(text)
+        .root_element()
+        .text()
+        .collect()
 }
 
 fn work_cap_match() -> SignatureMatch {
@@ -151,38 +176,34 @@ fn remove_ranges(body: &str, cuts: &[Range<usize>]) -> String {
     out
 }
 
-/// Byte ranges of every link destination in `body`, in order and not
-/// overlapping: markdown inline links and images, and `href` / `src`
-/// attribute values.
-fn destination_spans(body: &str) -> Vec<Range<usize>> {
-    static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
-            .expect("the attribute pattern is valid")
-    });
-    // Markdown autolinks and `Link` header targets: `<destination>`.
-    static ANGLE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"<([^<>\s"']+)>"#).expect("the angle-bracket pattern is valid")
-    });
-    let mut spans = crate::content::link_extract::inline_link_destinations(body);
-    for captures in ATTRIBUTE.captures_iter(body) {
-        if let Some(value) = captures.get(1).or_else(|| captures.get(2)) {
-            spans.push(value.range());
+/// Byte ranges of every token in `body` that contains a `#`, in order. A token
+/// is a run of characters other than whitespace, quotes, `<`, `>`, `(`, `)`,
+/// `[`, `]` and the backtick. The scan is syntax-agnostic and one linear pass,
+/// so it reads markdown links, quoted and unquoted attributes, autolinks,
+/// `Link` targets, reference definitions and bare URLs alike, with no parser
+/// to fool.
+fn token_spans(body: &str) -> Vec<Range<usize>> {
+    let is_delimiter = |c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '`')
+    };
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (at, c) in body.char_indices() {
+        if is_delimiter(c) {
+            if let Some(from) = start.take()
+                && body[from..at].contains('#')
+            {
+                spans.push(from..at);
+            }
+        } else if start.is_none() {
+            start = Some(at);
         }
     }
-    for captures in ANGLE.captures_iter(body) {
-        if let Some(value) = captures.get(1) {
-            spans.push(value.range());
-        }
+    if let Some(from) = start
+        && body[from..].contains('#')
+    {
+        spans.push(from..body.len());
     }
-    spans.sort_by_key(|span| span.start);
-    let mut end = 0;
-    spans.retain(|span| {
-        let keep = span.start >= end;
-        if keep {
-            end = span.end;
-        }
-        keep
-    });
     spans
 }
 

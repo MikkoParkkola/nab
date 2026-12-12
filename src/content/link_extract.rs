@@ -101,37 +101,6 @@ fn collect_raw_links(markdown: &str, base: &Url) -> Vec<(String, String)> {
     links
 }
 
-/// Byte ranges of the destination of every `[text](url)` link or image in
-/// `markdown`, as written (relative, scheme-relative and fragment-only
-/// included), in order. Unlike [`extract_links`] nothing is resolved,
-/// filtered or deduplicated: the fragment screen needs the text as the model
-/// reads it.
-pub(crate) fn inline_link_destinations(markdown: &str) -> Vec<std::ops::Range<usize>> {
-    let bytes = markdown.as_bytes();
-    let len = bytes.len();
-    let mut spans = Vec::new();
-    let mut i = 0;
-    while i < len {
-        if bytes[i] != b'[' {
-            i += 1;
-            continue;
-        }
-        let Some((anchor, url, end)) = parse_inline_link(markdown, bytes, i, len) else {
-            i += 1;
-            continue;
-        };
-        if !url.is_empty() {
-            // `[anchor](` then the destination after any leading whitespace.
-            let inner = i + 1 + anchor.len() + 2;
-            let region = &markdown[inner..end - 1];
-            let start = inner + (region.len() - region.trim_start().len());
-            spans.push(start..start + url.len());
-        }
-        i = end;
-    }
-    spans
-}
-
 /// Parse `[text](url)` at position `start`.  Returns `(anchor, url, end_pos)`.
 fn parse_inline_link(
     markdown: &str,
