@@ -258,6 +258,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Fetched text is now screened for instructions hidden in URL fragments. The
+  destinations of markdown links and images and of `href` and `src`
+  attributes (relative, scheme-relative and fragment-only ones included) are
+  checked: each distinct fragment is decoded and scanned with the same
+  prompt-firewall rules as page text, and a matching fragment is removed from
+  its link, with the standard sanitized banner and a notice. At most 256
+  fragments are scanned per response; the rest are dropped (or the fetch is
+  refused under `NAB_YARA_ACTION=refuse`). `NAB_YARA_BYPASS=1` skips it. The
+  MCP `fetch` tool reports what the screen changed in a new optional
+  `screen_notices` result field (one line each), so truncating or focusing the
+  markdown cannot hide it. Files saved unchanged are not screened this way
+  (they are only scanned as bytes).
 - Browser renders (`nab browser`, including through `--cdp-url` /
   `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
   separate browser context whose TCP traffic all goes through a proxy nab

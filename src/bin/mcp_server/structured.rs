@@ -143,6 +143,12 @@ pub(crate) fn build_fetch_structured_v2(
     if let Some(note) = p.download_note {
         map.insert("download_note".to_string(), serde_json::json!(note));
     }
+    if !p.screen_notices.is_empty() {
+        map.insert(
+            "screen_notices".to_string(),
+            serde_json::json!(p.screen_notices),
+        );
+    }
 
     map
 }

@@ -556,10 +556,12 @@ pub(crate) fn screen_fetch_markdown(
     markdown: &str,
     url: &str,
 ) -> Result<(String, Vec<String>), CallToolError> {
-    // Stub (MIK-8749 RED): the notices are not carried to the caller.
-    let text = nab::security::guard_fetch_output(markdown, "mcp_fetch", url)
+    let (text, notice) = nab::security::guard_fetch_output_with_notice(markdown, "mcp_fetch", url)
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
-    Ok((text, Vec::new()))
+    let notices = notice
+        .map(|notice| notice.lines().map(str::to_owned).collect())
+        .unwrap_or_default();
+    Ok((text, notices))
 }
 
 fn apply_diff(url: &str, markdown: &str) -> (String, bool) {
