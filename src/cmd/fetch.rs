@@ -398,7 +398,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && !cfg.no_redirect;
 
     let fetched = if is_simple_get {
-        execute_safe_get(&client, &cfg.url, cfg.show_headers, &cfg.ssrf_policy).await?
+        execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
@@ -815,15 +815,21 @@ fn proxy_env_var() -> Option<&'static str> {
 /// The first option on this fetch that the render path would not honour. The
 /// render is a plain GET through the browser: it ignores a proxy or Tor, from
 /// a flag or the environment (and would expose the caller's address), sends
-/// the cookies of its own browser profile whatever `--cookies` names, and has
-/// no custom request, redirect or output handling. `proxy_env` is the proxy
-/// variable found in the environment, if any.
+/// the cookies of its own browser profile whatever `--cookies` names (and none
+/// of the browser cookies the HTTP request used), writes Markdown, never a
+/// byte-for-byte file, and has no custom request, redirect or output handling.
+/// `proxy_env` is the proxy variable found in the environment, if any, and
+/// `session_cookies` whether the HTTP request carried browser cookies.
 fn render_blocker(
     cfg: &FetchConfig,
     proxy_env: Option<&str>,
-    _session_cookies: bool,
+    session_cookies: bool,
 ) -> Option<String> {
     let flag = |name: &str| Some(name.to_string());
+    let binary_output = cfg
+        .output_file
+        .as_deref()
+        .filter(|path| destination_for(path) == Destination::File);
     if !cfg.method.eq_ignore_ascii_case("GET") {
         flag("--method")
     } else if cfg.data.is_some() {
@@ -838,6 +844,10 @@ fn render_blocker(
         Some(name.to_string())
     } else if !cfg.cookies.eq_ignore_ascii_case("auto") {
         Some(format!("--cookies {}", cfg.cookies))
+    } else if session_cookies {
+        flag("the browser session cookies this fetch sent")
+    } else if let Some(path) = binary_output {
+        Some(format!("-o {}", path.display()))
     } else if cfg.raw_html {
         flag("--raw-html")
     } else if cfg.links {
@@ -888,6 +898,12 @@ async fn decide_waf(
         return Ok(WafOutcome::Continue);
     };
     if cfg.waf_mode != WafMode::Auto {
+        return Ok(WafOutcome::Continue);
+    }
+    // A metadata-only Next.js shell is repaired by chunk recovery in the normal
+    // path below; a real interstitial carries no `__NEXT_DATA__`, so leave this
+    // page to that path, as before.
+    if body_bytes.len() > 5_000 && nab::content::spa_extract::is_nextjs_metadata_only(raw_text) {
         return Ok(WafOutcome::Continue);
     }
     let converted = convert_body_to_markdown(
@@ -950,7 +966,7 @@ fn waf_outcome(
             kind,
             url,
             &format!(
-                "this page needs a real browser, and the browser render cannot honour {option}, which is set, so nab did not hand it over."
+                "this page needs a real browser, and the browser render cannot honour {option}, so nab did not hand it over."
             ),
             false,
         )),
@@ -976,9 +992,10 @@ fn challenge_message(
             "nab fetch --render {quoted}  (needs NAB_BROWSER_CDP_WS set to a local Chrome CDP endpoint, or --browser-cdp-url)"
         ));
     }
-    steps.push(format!(
-        "pass the challenge in your own browser, then run nab fetch --cookies chrome {quoted} (or brave, firefox or safari in place of chrome)"
-    ));
+    steps.push(
+        "pass the challenge in your own browser, then run the same command again with --cookies chrome (brave, firefox or safari also work in place of chrome) and keep every other option"
+            .to_string(),
+    );
     let numbered: Vec<String> = steps
         .iter()
         .enumerate()
@@ -1007,16 +1024,11 @@ fn challenge_vendor(kind: &nab::waf::ChallengeKind) -> &'static str {
 }
 
 /// Whether the response is a whole-page interstitial rather than a challenge
-/// widget or bot-protection tag on a real page. A Turnstile widget on a login
-/// form and `DataDome`'s script tag on a normal page also trip `detect_challenge`.
+/// widget or bot-protection tag on a real page (see
+/// [`nab::waf::is_whole_page_interstitial`], which shares its markup with the
+/// detector).
 fn is_full_page_interstitial(kind: &nab::waf::ChallengeKind, html: &str) -> bool {
-    match kind {
-        nab::waf::ChallengeKind::AwsWaf(_) => true,
-        nab::waf::ChallengeKind::Cloudflare => {
-            html.contains("/cdn-cgi/challenge-platform/") || html.contains("cf-chl-")
-        }
-        nab::waf::ChallengeKind::DataDome => html.contains("captcha-delivery.com"),
-    }
+    nab::waf::is_whole_page_interstitial(kind, html)
 }
 
 /// Whether a detected challenge page holds next to no content: the existing
@@ -1040,11 +1052,13 @@ fn challenge_page_is_empty(
 pub(super) fn still_a_challenge(
     html: &str,
     markdown: &str,
-    _quality: Option<&nab::content::quality::QualityScore>,
+    quality: Option<&nab::content::quality::QualityScore>,
 ) -> Option<nab::waf::ChallengeKind> {
     let kind = nab::waf::detect_challenge(html, std::iter::empty::<(&str, &str)>())?;
+    // The same guard the fetch path applies: thin text, low extraction
+    // confidence, or an empty app shell.
     let guard_thin =
-        classify_thin_content(Some("text/html"), html.len(), markdown.len(), None).is_some();
+        extraction_exit_error(Some("text/html"), html, html.len(), markdown, quality).is_some();
     challenge_page_is_empty(&kind, html, markdown.chars().count(), guard_thin).then_some(kind)
 }
 
@@ -1196,7 +1210,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
         && !cfg.no_redirect;
 
     let fetched = if is_simple_get {
-        execute_safe_get(&client, &cfg.url, cfg.show_headers, &cfg.ssrf_policy).await?
+        execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
@@ -1233,7 +1247,6 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
 async fn execute_safe_get(
     client: &AcceleratedClient,
     url: &str,
-    show_headers: bool,
     ssrf_policy: &nab::SsrfPolicy,
 ) -> Result<FetchResponseTuple> {
     let config = SafeFetchConfig::default();
@@ -1255,11 +1268,9 @@ async fn execute_safe_get(
         .map(|(_, v)| v.clone())
         .collect();
 
-    let resp_headers = if show_headers {
-        safe_resp.headers.clone()
-    } else {
-        Vec::new()
-    };
+    // Always kept: WAF detection reads them (AWS announces its challenge in a
+    // header). They are printed only under `--headers`.
+    let resp_headers = safe_resp.headers.clone();
 
     let cap_note = safe_resp.cap_note();
     Ok((
@@ -1386,11 +1397,9 @@ async fn execute_manual_request(
         .map(|(_, v)| v.clone())
         .collect();
 
-    let resp_headers: Vec<(String, String)> = if cfg.show_headers {
-        safe_resp.headers.clone()
-    } else {
-        Vec::new()
-    };
+    // Always kept: WAF detection reads them (AWS announces its challenge in a
+    // header). They are printed only under `--headers`.
+    let resp_headers: Vec<(String, String)> = safe_resp.headers.clone();
 
     let cap_note = safe_resp.cap_note();
     Ok((
@@ -2126,12 +2135,7 @@ pub(super) fn build_client(
     let proxy_url = proxy
         .map(String::from)
         .or_else(|| tor.then(|| TOR_PROXY_URL.to_owned()))
-        .or_else(|| std::env::var("HTTPS_PROXY").ok())
-        .or_else(|| std::env::var("HTTP_PROXY").ok())
-        .or_else(|| std::env::var("ALL_PROXY").ok())
-        .or_else(|| std::env::var("https_proxy").ok())
-        .or_else(|| std::env::var("http_proxy").ok())
-        .or_else(|| std::env::var("all_proxy").ok());
+        .or_else(|| proxy_env_var().and_then(|name| std::env::var(name).ok()));
 
     if let Some(ref purl) = proxy_url {
         match build_client_with_proxy(purl, no_redirect) {
@@ -2522,7 +2526,7 @@ mod tests {
             );
             assert!(message.contains("NAB_BROWSER_CDP_WS"), "{message}");
             assert!(
-                message.contains(&format!("nab fetch --cookies chrome '{URL}'")),
+                message.contains("run the same command again with --cookies chrome"),
                 "{message}"
             );
             assert!(message.contains("brave, firefox or safari"), "{message}");
@@ -2545,7 +2549,7 @@ mod tests {
         // A bare --render would drop the very option that blocked it.
         assert!(!message.contains("--render"), "{message}");
         assert!(
-            message.contains(&format!("nab fetch --cookies chrome '{URL}'")),
+            message.contains("run the same command again with --cookies chrome"),
             "{message}"
         );
     }
@@ -2557,10 +2561,6 @@ mod tests {
         let quoted = "'https://example.org/a b?x=$(touch pwned)&y='\\''q'\\'';`id`'";
         assert!(
             message.contains(&format!("nab fetch --render {quoted}")),
-            "{message}"
-        );
-        assert!(
-            message.contains(&format!("nab fetch --cookies chrome {quoted}")),
             "{message}"
         );
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
@@ -2710,16 +2710,18 @@ mod tests {
     }
 
     #[test]
-    fn a_rendered_empty_app_shell_with_a_marker_is_still_rejected() {
-        // The fetch path rejects an empty SPA shell (detect_empty_spa_shell);
-        // the rendered page must not slip through on a marker plus 500 chars.
+    fn a_rendered_empty_app_shell_with_a_widget_is_still_rejected() {
+        // The fetch path rejects an empty SPA shell (detect_empty_spa_shell,
+        // under 200 chars of text); a rendered shell that only carries a widget
+        // marker must not slip through the interstitial rule.
         let shell = include_str!("../../tests/fixtures/angular-scania-shell.html");
-        let page = format!("{shell}{CLOUDFLARE_PAGE}");
+        let page = format!("{shell}{LOGIN_WITH_TURNSTILE}");
         let kind = nab::waf::detect_challenge(&page, std::iter::empty::<(&str, &str)>())
             .expect("marker present");
         assert!(matches!(kind, nab::waf::ChallengeKind::Cloudflare));
-        let markdown = "Scania Developer Portal ".repeat(40);
-        assert!(still_a_challenge(&page, &markdown, None).is_some());
+        assert!(still_a_challenge(&page, "Scania Developer Portal", None).is_some());
+        // A page that is not a shell keeps its result.
+        assert!(still_a_challenge(LOGIN_WITH_TURNSTILE, "Scania Developer Portal", None).is_none());
     }
 
     #[test]

@@ -88,13 +88,17 @@ where
     }
 
     // 2. Cloudflare / Turnstile.
-    if html.contains("challenges.cloudflare.com") || html.contains("cf-turnstile") {
+    if html.contains("challenges.cloudflare.com")
+        || html.contains("cf-turnstile")
+        || has_cloudflare_challenge_markup(html)
+    {
         return Some(ChallengeKind::Cloudflare);
     }
 
     // 3. DataDome. A challenge page loads its script and iframe from
-    // `captcha-delivery.com`; `.datadome.co` is the bot-protection tag.
-    if html.contains("captcha-delivery.com")
+    // `captcha-delivery.com` (as a resource URL, not a mention in the text);
+    // `.datadome.co` is the bot-protection tag.
+    if has_resource_url(html, "captcha-delivery.com")
         || html.contains(".datadome.co")
         || html.contains("dd_cookie_test")
     {
@@ -102,6 +106,42 @@ where
     }
 
     None
+}
+
+/// Markup only a Cloudflare challenge page carries, served from the page's own
+/// origin or hosted: the `orchestrate/chl_page` script, the `_cf_chl_opt`
+/// options object and the `cf-chl-` form fields. Cloudflare's passive
+/// `challenge-platform/scripts/jsd` script is on ordinary pages and is not one.
+fn has_cloudflare_challenge_markup(html: &str) -> bool {
+    html.contains("/orchestrate/chl_page/")
+        || html.contains("_cf_chl_opt")
+        || html.contains("cf-chl-")
+}
+
+/// Whether `host` appears as the URL of a resource (`src=`, `href=`) inside a
+/// tag, not as text on the page.
+fn has_resource_url(html: &str, host: &str) -> bool {
+    html.match_indices(host).any(|(at, _)| {
+        let before = &html[..at];
+        let Some(tag_start) = before.rfind('<') else {
+            return false;
+        };
+        let in_tag = before.rfind('>').is_none_or(|end| end < tag_start);
+        let tag = &before[tag_start..];
+        in_tag && (tag.contains("src=") || tag.contains("href="))
+    })
+}
+
+/// Whether the page is a whole-page interstitial, not a real page that only
+/// embeds a challenge widget or bot-protection tag (a Turnstile widget on a
+/// login form, `DataDome`'s tag on a normal page).
+#[must_use]
+pub fn is_whole_page_interstitial(kind: &ChallengeKind, html: &str) -> bool {
+    match kind {
+        ChallengeKind::AwsWaf(_) => true,
+        ChallengeKind::Cloudflare => has_cloudflare_challenge_markup(html),
+        ChallengeKind::DataDome => has_resource_url(html, "captcha-delivery.com"),
+    }
 }
 
 /// Minimal cookie produced by a successful challenge solve.

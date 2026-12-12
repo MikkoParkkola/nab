@@ -68,17 +68,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`NAB_BROWSER_CDP_WS` or `--browser-cdp-url`) `nab fetch` renders the page in
   that browser, unless the request uses an option the render would not honour
   (a proxy from a flag or from `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`,
-  `--tor`, any `--cookies` value other than the default `auto`, `--headers`,
-  custom headers or body, raw HTML and similar); then, and without an
+  `--tor`, any `--cookies` value other than the default `auto`, browser
+  cookies the fetch itself sent, `--headers`, custom headers or body, raw HTML,
+  a binary `-o` file and similar); then, and without an
   endpoint, it stops with an error that names the challenge and the commands to
   try (`nab fetch --render`, which is offered only when nothing blocks it, or
-  `--cookies` from a browser). A page that is still a challenge after the
+  the same command again with `--cookies` from a browser). A page that is
+  still a challenge after the
   render is an error, never output; a rendered page with real content is
   printed as usual. A page with real content that merely carries a challenge
   marker, such as a login form with a Turnstile widget, is returned as before.
   `--waf-mode replay` still reports its solver error. DataDome challenge pages
-  (`captcha-delivery.com`) are now detected. The unused "replay solver
-  returned algo=..." line is gone.
+  (`captcha-delivery.com`) and Cloudflare challenges served from the page's own
+  origin are now detected, and an AWS WAF challenge announced by its response
+  header is seen without `--headers`. The unused "replay solver returned
+  algo=..." line is gone.
 - `nab fetch --render` now applies the address flags given to `nab fetch`
   (`--allow-private-ips`, `--allow-private-ip`), as a plain fetch does, instead
   of the environment's policy alone. A private address is still refused

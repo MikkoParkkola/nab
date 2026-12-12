@@ -179,7 +179,9 @@ fn fetch_thin_cloudflare_challenge_names_the_next_step() {
         .failure()
         .stderr(predicate::str::contains("Cloudflare challenge"))
         .stderr(predicate::str::contains("cannot honour --proxy"))
-        .stderr(predicate::str::contains("nab fetch --cookies chrome"))
+        .stderr(predicate::str::contains(
+            "run the same command again with --cookies chrome",
+        ))
         .stderr(predicate::str::contains("nab fetch --render").not())
         .stderr(predicate::str::contains("near-zero").not())
         .stderr(predicate::str::contains("vendor not implemented").not())
