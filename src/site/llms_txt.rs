@@ -117,7 +117,7 @@ pub(crate) fn linked_urls(body: &str, base: &str) -> Vec<String> {
 const MAX_LINE: usize = 4096;
 
 /// The index just after the next backtick run of exactly `run` backticks at or
-/// after `from`, if there is one: the end of a code span (as in CommonMark, a
+/// after `from`, if there is one: the end of a code span (as in `CommonMark`, a
 /// span closes only on a run of the same length).
 fn closing_run(bytes: &[u8], from: usize, run: usize) -> Option<usize> {
     let mut at = from;
@@ -153,17 +153,16 @@ fn link_destinations(line: &str) -> Vec<String> {
             b'`' => {
                 let run = bytes[at..].iter().take_while(|&&b| b == b'`').count();
                 let known = unmatched.get(run).copied().unwrap_or(false);
-                match (!known)
+                if let Some(end) = (!known)
                     .then(|| closing_run(bytes, at + run, run))
                     .flatten()
                 {
-                    Some(end) => at = end,
-                    None => {
-                        if let Some(slot) = unmatched.get_mut(run) {
-                            *slot = true;
-                        }
-                        at += run;
+                    at = end;
+                } else {
+                    if let Some(slot) = unmatched.get_mut(run) {
+                        *slot = true;
                     }
+                    at += run;
                 }
             }
             b'[' => {
