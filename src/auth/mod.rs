@@ -562,6 +562,13 @@ fn rank_logins(logins: &mut [SavedLogin]) {
     logins.sort_by_key(|l| l.host_check != HostCheck::Exact);
 }
 
+/// The login a lookup with no confirmation step may use: the first one saved
+/// for exactly the visited host.
+fn first_exact_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
+    // Stub (MIK-11340 RED): takes the first login whatever its host check.
+    logins.into_iter().next()
+}
+
 /// First saved browser login whose origin may be used on `host`, read from
 /// `sqlite3 -json` output, which keeps tabs and newlines inside values intact.
 /// Unparsable output yields no login.
@@ -903,6 +910,48 @@ mod tests {
             ("parent2".to_owned(), parent),
         ];
         assert_eq!(ranked(items, "https://gist.github.com"), expected);
+    }
+
+    fn logins(items: Vec<OpItem>, visited: &str) -> Vec<SavedLogin> {
+        let host = host_of(visited).expect("host");
+        let mut logins: Vec<_> = items
+            .into_iter()
+            .filter_map(|item| login_from_details(item, &host))
+            .collect();
+        rank_logins(&mut logins);
+        logins
+    }
+
+    #[test]
+    fn a_lookup_without_confirmation_never_uses_a_parent_domain_login() {
+        // MIK-11340.AUTH.1 / AUTH.2: a parent-domain login alone, and beside an
+        // exact one.
+        let parent_only = vec![details("parent", &["https://github.com"])];
+        assert!(first_exact_login(logins(parent_only, "https://gist.github.com")).is_none());
+
+        let both = vec![
+            details("parent", &["https://github.com"]),
+            details("exact", &["https://gist.github.com"]),
+        ];
+        let chosen = first_exact_login(logins(both, "https://gist.github.com")).expect("login");
+        assert_eq!(chosen.credential().title, "exact");
+        assert_eq!(chosen.host_check(), &HostCheck::Exact);
+    }
+
+    #[test]
+    fn a_lookup_without_confirmation_keeps_an_exact_login() {
+        // MIK-11340.AUTH.3
+        let exact = vec![details("hub", &["https://github.com/login"])];
+        let chosen = first_exact_login(logins(exact, "https://github.com")).expect("login");
+        assert_eq!(chosen.credential().title, "hub");
+    }
+
+    #[test]
+    fn browser_login_rows_never_offer_a_parent_domain_origin() {
+        // MIK-11340.AUTH.1: the browser source has no confirmation step either.
+        let host = host_of("https://gist.github.com").expect("host");
+        let parent_only = br#"[{"origin_url": "https://github.com/", "username_value": "parent"}]"#;
+        assert_eq!(first_matching_login(parent_only, &host), None);
     }
 
     #[test]
