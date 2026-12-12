@@ -88,6 +88,39 @@ pub async fn fetch_impersonated(
     request_impersonated(ImpersonatedMethod::Get, url, cookies, extra_headers, None).await
 }
 
+/// The request for `url`, with the top-level-navigation hints wreq's emulation
+/// does not set:
+///   - Upgrade-Insecure-Requests: every Chrome top-level nav
+///   - Sec-Fetch-User: ?1                — user-initiated nav
+///   - Cache-Control / Pragma           — cold-load nav (typed URL)
+///
+/// `body` is only used for POST.
+fn navigation_request(
+    client: &rquest::Client,
+    method: ImpersonatedMethod,
+    url: &str,
+    body: Option<Vec<u8>>,
+) -> rquest::RequestBuilder {
+    match method {
+        ImpersonatedMethod::Get => client
+            .get(url)
+            .header("upgrade-insecure-requests", "1")
+            .header("sec-fetch-user", "?1")
+            .header("cache-control", "max-age=0"),
+        ImpersonatedMethod::Post => {
+            let mut req = client
+                .post(url)
+                .header("upgrade-insecure-requests", "1")
+                .header("sec-fetch-user", "?1")
+                .header("cache-control", "no-cache");
+            if let Some(payload) = body {
+                req = req.body(payload);
+            }
+            req
+        }
+    }
+}
+
 /// Send a request using TLS fingerprint impersonation. GET or POST.
 ///
 /// `body` is only used for POST. Pass `None` for GET. Caller is responsible
@@ -122,21 +155,23 @@ pub async fn request_impersonated(
     let redirect = rquest::redirect::Policy::custom(move |attempt| {
         let hops = attempt.previous.len();
         let mut current = effective.lock().unwrap_or_else(PoisonError::into_inner);
-        if hops >= MAX_REDIRECTS {
-            attempt.error("too many redirects")
-        } else if attempt.uri.scheme_str() != Some("https") {
-            attempt.error("refusing a plaintext redirect from the impersonation client")
-        } else if attempt.uri.host().is_some_and(is_impersonation_host) {
-            *current = method_after(*current, attempt.status);
-            attempt.follow()
-        } else {
-            *record.lock().unwrap_or_else(PoisonError::into_inner) = Some(StoppedHop {
-                target: attempt.uri.to_string(),
-                status: attempt.status,
-                hops,
-                method: *current,
-            });
-            attempt.stop()
+        match hop_action(hops, attempt.uri.scheme_str(), attempt.uri.host()) {
+            action @ (HopAction::TooManyHops | HopAction::NotHttps) => {
+                attempt.error(action.refusal().unwrap_or("redirect refused"))
+            }
+            HopAction::Follow => {
+                *current = method_after(*current, attempt.status);
+                attempt.follow()
+            }
+            HopAction::Stop => {
+                *record.lock().unwrap_or_else(PoisonError::into_inner) = Some(StoppedHop {
+                    target: attempt.uri.to_string(),
+                    status: attempt.status,
+                    hops,
+                    method: *current,
+                });
+                attempt.stop()
+            }
         }
     });
 
@@ -158,29 +193,7 @@ pub async fn request_impersonated(
     // wreq's Chrome emulation already sets the canonical Chrome 137 versions of
     // these. Overriding them here creates a header/TLS-fingerprint mismatch that
     // LinkedIn (and others) reject with HTTP 999.
-    //
-    // We only ADD top-level-navigation hints that wreq does not set:
-    //   - Upgrade-Insecure-Requests: every Chrome top-level nav
-    //   - Sec-Fetch-User: ?1                — user-initiated nav
-    //   - Cache-Control / Pragma           — cold-load nav (typed URL)
-    let mut request = match method {
-        ImpersonatedMethod::Get => client
-            .get(url)
-            .header("upgrade-insecure-requests", "1")
-            .header("sec-fetch-user", "?1")
-            .header("cache-control", "max-age=0"),
-        ImpersonatedMethod::Post => {
-            let mut req = client
-                .post(url)
-                .header("upgrade-insecure-requests", "1")
-                .header("sec-fetch-user", "?1")
-                .header("cache-control", "no-cache");
-            if let Some(payload) = body {
-                req = req.body(payload);
-            }
-            req
-        }
-    };
+    let mut request = navigation_request(&client, method, url, body);
 
     if let Some(cookie_val) = cookies {
         request = request.header("Cookie", cookie_val);
@@ -223,6 +236,56 @@ pub async fn request_impersonated(
         content_type,
         body,
     })
+}
+
+/// What the impersonation client does with one redirect hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HopAction {
+    /// Follow it on the impersonation client, with its cookies.
+    Follow,
+    /// Stop here; the hand-off fetches it with no credentials.
+    Stop,
+    /// Refuse: the redirect cap is used up.
+    TooManyHops,
+    /// Refuse: the target is not https.
+    NotHttps,
+}
+
+impl HopAction {
+    /// The error text of a refused hop; `None` for a hop that is not refused.
+    fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::TooManyHops => Some("too many redirects"),
+            Self::NotHttps => Some("refusing a plaintext redirect from the impersonation client"),
+            Self::Follow | Self::Stop => None,
+        }
+    }
+}
+
+/// The decision for one hop: `hops` already followed, the target's scheme
+/// and host. Pure, so the redirect rules are testable without a TLS server.
+/// The cap is checked before the scheme, as the policy always did.
+fn hop_action(hops: usize, scheme: Option<&str>, host: Option<&str>) -> HopAction {
+    if hops >= MAX_REDIRECTS {
+        HopAction::TooManyHops
+    } else if scheme != Some("https") {
+        HopAction::NotHttps
+    } else if host.is_some_and(is_impersonation_host) {
+        HopAction::Follow
+    } else {
+        HopAction::Stop
+    }
+}
+
+/// The headers of the hand-off request: only what a browser navigation sends
+/// for the page itself. Never a cookie nor any credential header.
+fn handoff_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static(HANDOFF_ACCEPT),
+    );
+    headers
 }
 
 /// An off-domain redirect the impersonation policy stopped at.
@@ -291,14 +354,9 @@ async fn fetch_off_domain(hop: &StoppedHop) -> Result<ImpersonatedResponse> {
     use crate::ssrf::DEFAULT_MAX_BODY_SIZE;
 
     handoff_allowed(hop.method, hop.status)?;
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::ACCEPT,
-        reqwest::header::HeaderValue::from_static(HANDOFF_ACCEPT),
-    );
     let options = SafeRequestOptions {
         method: reqwest::Method::GET,
-        headers,
+        headers: handoff_headers(),
         config: SafeFetchConfig {
             max_redirects: remaining_redirects(hop.hops),
             // One byte over the cap reveals truncation, which becomes an error.
@@ -437,6 +495,242 @@ mod tests {
     fn handoff_prefers_html_like_a_browser_navigation() {
         assert!(HANDOFF_ACCEPT.starts_with("text/html"));
         assert!(!HANDOFF_ACCEPT.contains("markdown"));
+    }
+
+    /// MIK-9897.AC3: the request that follows a redirect off the impersonation
+    /// domains carries no cookie and no credential header.
+    #[test]
+    fn the_handoff_request_carries_no_credentials() {
+        use reqwest::header::{ACCEPT, AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
+        let headers = handoff_headers();
+        assert_eq!(headers.get(ACCEPT).unwrap(), HANDOFF_ACCEPT);
+        for name in [COOKIE, AUTHORIZATION, PROXY_AUTHORIZATION] {
+            assert!(
+                !headers.contains_key(&name),
+                "{name} must not cross origins"
+            );
+        }
+        assert_eq!(headers.len(), 1, "only Accept: {headers:?}");
+    }
+
+    /// The redirect table of `redirect_hops_follow_curls_rules`, kept out of
+    /// the test body.
+    mod curl_rows {
+        use super::*;
+        use HopAction::{Follow, NotHttps, Stop, TooManyHops};
+        use ImpersonatedMethod::{Get, Post};
+
+        /// (case, hops used, scheme, host, status, method now, action, method
+        /// after: Some only for a followed hop, None where nothing is followed)
+        type Row = (
+            &'static str,
+            usize,
+            &'static str,
+            &'static str,
+            u16,
+            ImpersonatedMethod,
+            HopAction,
+            Option<ImpersonatedMethod>,
+        );
+
+        pub(super) const ROWS: [Row; 15] = [
+            (
+                "in-domain 301 turns a POST into a GET",
+                0,
+                "https",
+                "www.linkedin.com",
+                301,
+                Post,
+                Follow,
+                Some(Get),
+            ),
+            (
+                "in-domain 302 turns a POST into a GET",
+                0,
+                "https",
+                "www.linkedin.com",
+                302,
+                Post,
+                Follow,
+                Some(Get),
+            ),
+            (
+                "in-domain 303 turns a POST into a GET",
+                0,
+                "https",
+                "de.linkedin.com",
+                303,
+                Post,
+                Follow,
+                Some(Get),
+            ),
+            (
+                "in-domain 307 keeps the POST",
+                0,
+                "https",
+                "www.linkedin.com",
+                307,
+                Post,
+                Follow,
+                Some(Post),
+            ),
+            (
+                "in-domain 308 keeps the POST",
+                0,
+                "https",
+                "www.linkedin.com",
+                308,
+                Post,
+                Follow,
+                Some(Post),
+            ),
+            (
+                "in-domain 301 keeps a GET",
+                0,
+                "https",
+                "www.linkedin.com",
+                301,
+                Get,
+                Follow,
+                Some(Get),
+            ),
+            (
+                "off-domain hop stops for the hand-off",
+                0,
+                "https",
+                "evil.example",
+                302,
+                Get,
+                Stop,
+                None,
+            ),
+            (
+                "a lookalike host is off-domain",
+                0,
+                "https",
+                "linkedin.com.evil.example",
+                302,
+                Get,
+                Stop,
+                None,
+            ),
+            (
+                "a suffix lookalike is off-domain",
+                0,
+                "https",
+                "notlinkedin.com",
+                301,
+                Get,
+                Stop,
+                None,
+            ),
+            (
+                "https to http is refused",
+                0,
+                "http",
+                "www.linkedin.com",
+                302,
+                Get,
+                NotHttps,
+                None,
+            ),
+            (
+                "a plaintext off-domain hop is refused",
+                0,
+                "http",
+                "evil.example",
+                302,
+                Get,
+                NotHttps,
+                None,
+            ),
+            (
+                "a non-http scheme is refused",
+                0,
+                "ftp",
+                "www.linkedin.com",
+                302,
+                Get,
+                NotHttps,
+                None,
+            ),
+            (
+                "the eleventh hop is refused",
+                MAX_REDIRECTS,
+                "https",
+                "www.linkedin.com",
+                302,
+                Get,
+                TooManyHops,
+                None,
+            ),
+            (
+                "the cap is checked before the scheme",
+                MAX_REDIRECTS,
+                "http",
+                "www.linkedin.com",
+                302,
+                Get,
+                TooManyHops,
+                None,
+            ),
+            (
+                "the tenth hop is still allowed",
+                MAX_REDIRECTS - 1,
+                "https",
+                "www.linkedin.com",
+                302,
+                Get,
+                Follow,
+                Some(Get),
+            ),
+        ];
+    }
+
+    /// MIK-9897.AC2, a minimal slice of curl's redirect cases as data rows:
+    /// which hops are followed with credentials, which hand off without them,
+    /// which are refused, and what method each status leaves (301, 302 and
+    /// 303 turn a POST into a GET; 307 and 308 keep it; a plaintext hop is
+    /// refused, as curl's `--proto-redir` does for https to http).
+    ///
+    /// The https-only rows follow curl's `--proto-redir` and the ten-hop cap
+    /// follows its `--max-redirs`. The domain rows (follow in-domain, hand
+    /// off elsewhere without credentials) are nab policy, not curl behaviour.
+    #[test]
+    fn redirect_hops_follow_curls_rules() {
+        use HopAction::{Follow, NotHttps, Stop};
+        for (case, hops, scheme, host, status, method, action, after) in curl_rows::ROWS {
+            let status = StatusCode::from_u16(status).unwrap();
+            let got = hop_action(hops, Some(scheme), Some(host));
+            assert_eq!(got, action, "{case}");
+            let method_after = (got == Follow).then(|| method_after(method, status));
+            assert_eq!(method_after, after, "{case}");
+        }
+        assert_eq!(
+            hop_action(0, None, Some("www.linkedin.com")),
+            NotHttps,
+            "no scheme"
+        );
+        assert_eq!(
+            hop_action(0, Some("https"), None),
+            Stop,
+            "no host is not in-domain"
+        );
+    }
+
+    #[test]
+    fn each_refusal_keeps_its_own_message() {
+        use HopAction::{Follow, Stop};
+        assert_eq!(
+            hop_action(MAX_REDIRECTS, Some("https"), Some("www.linkedin.com")).refusal(),
+            Some("too many redirects")
+        );
+        assert_eq!(
+            hop_action(0, Some("http"), Some("www.linkedin.com")).refusal(),
+            Some("refusing a plaintext redirect from the impersonation client")
+        );
+        assert_eq!(Follow.refusal(), None);
+        assert_eq!(Stop.refusal(), None);
     }
 
     #[tokio::test]
