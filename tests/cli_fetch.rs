@@ -185,6 +185,37 @@ fn fetch_thin_cloudflare_challenge_names_the_next_step() {
     wait_for_test_proxy(&proxy_result);
 }
 
+/// MIK-11312: a small challenge interstitial (a typical DataDome page is about
+/// 2 KB, under the thin-content size floor) with almost no text is still a
+/// challenge, not content.
+#[test]
+fn fetch_small_datadome_interstitial_names_the_next_step() {
+    let body = format!(
+        "<html><head><script src=\"https://js.datadome.co/captcha.js\"></script></head>\
+         <body><p>Please enable JavaScript to continue.</p><!-- {} --></body></html>",
+        "x".repeat(1_800)
+    );
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&body), |_| {});
+
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/interstitial"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("DataDome challenge"))
+        .stderr(predicate::str::contains("nab fetch --render"));
+    wait_for_test_proxy(&proxy_result);
+}
+
 /// MIK-11312: challenge detection can misfire on a real page (a login form
 /// with a Turnstile widget). Real content keeps today's result: exit 0.
 #[test]
