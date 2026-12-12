@@ -82,7 +82,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         StreamBackend, StreamProvider, StreamQuality,
         backend::StreamConfig,
         backends::{FfmpegBackend, NativeHlsBackend},
-        providers::{GenericHlsProvider, YleProvider},
+        providers::{DrProvider, GenericHlsProvider, NrkProvider, SvtProvider, YleProvider},
     };
     use std::collections::HashMap;
     use std::process::Stdio;
@@ -109,6 +109,9 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     };
     let provider: Box<dyn StreamProvider> = match kind {
         Source::Yle => Box::new(YleProvider::new()?),
+        Source::Svt => Box::new(SvtProvider::new()?),
+        Source::Nrk => Box::new(NrkProvider::new()?),
+        Source::Dr => Box::new(DrProvider::new()?),
         Source::Generic => Box::new(GenericHlsProvider::new()),
     };
 
@@ -145,7 +148,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     // Build stream config
     let mut headers: HashMap<String, String> = provider_headers(kind);
 
-    if provider.name() == "yle" {
+    if kind == Source::Yle {
         if cfg.cookies.to_lowercase() == "none" {
             diag!(
                 "🌍 Using Finnish IP for geo access. Add --cookies to enable authenticated content."
@@ -153,30 +156,28 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         } else {
             diag!("🔐 Using browser session + Finnish IP for Yle");
         }
-    }
 
-    // Extract cookies from browser
-    let browser_name = resolve_browser_name(&cfg.cookies);
+        // Only Yle's cookies are read; they belong to yle.fi and never go to other hosts.
+        if let Some(browser) = resolve_browser_name(&cfg.cookies) {
+            diag!("🍪 Extracting cookies from {browser}...");
+            let cookie_source = resolve_cookie_source(&browser);
 
-    if let Some(browser) = browser_name {
-        diag!("🍪 Extracting cookies from {browser}...");
-        let cookie_source = resolve_cookie_source(&browser);
-
-        match cookie_source.get_cookies("yle.fi") {
-            Ok(cookie_map) if !cookie_map.is_empty() => {
-                let cookie_str: String = cookie_map
-                    .iter()
-                    .map(|(k, v)| format!("{k}={v}"))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                headers.insert("Cookie".to_string(), cookie_str);
-                diag!("   ✅ Found {} cookies for yle.fi", cookie_map.len());
-            }
-            Ok(_) => {
-                diag!("   ⚠️  No cookies found for yle.fi. Are you logged in?");
-            }
-            Err(e) => {
-                diag!("   ⚠️  Cookie extraction failed: {e}");
+            match cookie_source.get_cookies("yle.fi") {
+                Ok(cookie_map) if !cookie_map.is_empty() => {
+                    let cookie_str: String = cookie_map
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    headers.insert("Cookie".to_string(), cookie_str);
+                    diag!("   ✅ Found {} cookies for yle.fi", cookie_map.len());
+                }
+                Ok(_) => {
+                    diag!("   ⚠️  No cookies found for yle.fi. Are you logged in?");
+                }
+                Err(e) => {
+                    diag!("   ⚠️  Cookie extraction failed: {e}");
+                }
             }
         }
     }
@@ -192,7 +193,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     };
 
     // For Yle, get fresh manifest URL via yle-dl
-    let manifest_url = if provider.name() == "yle" {
+    let manifest_url = if kind == Source::Yle {
         diag!("🔄 Getting fresh manifest URL via yle-dl...");
         let yle_provider = YleProvider::new()?;
         match yle_provider.get_fresh_manifest_url(&cfg.id).await {
@@ -403,25 +404,29 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
     Yle,
+    Svt,
+    Nrk,
+    Dr,
     Generic,
 }
 
 /// Source names `nab stream` accepts; the unrecognised-source message lists these.
-const SOURCE_NAMES: [&str; 2] = ["yle", "generic"];
+const SOURCE_NAMES: [&str; 5] = ["yle", "svt", "nrk", "dr", "generic"];
 
 /// Pick the provider from the `source` argument, and from `id` when the source
 /// is not a known name. `None` means nothing routes.
 fn select_source(source: &str, id: &str) -> Option<Source> {
     match source.to_lowercase().as_str() {
         "yle" => Some(Source::Yle),
+        "svt" => Some(Source::Svt),
+        "nrk" => Some(Source::Nrk),
+        "dr" => Some(Source::Dr),
         "generic" | "hls" | "dash" => Some(Source::Generic),
-        url if url.starts_with("http") => Some(if is_areena_url(url) {
-            Source::Yle
-        } else {
-            Source::Generic
-        }),
+        url if url.starts_with("http") => Some(service_for_host(url).unwrap_or(Source::Generic)),
         _ => {
-            if is_areena_url(id) || id.starts_with("1-") {
+            if let Some(service) = service_for_host(id) {
+                Some(service)
+            } else if id.starts_with("1-") {
                 Some(Source::Yle)
             } else if std::path::Path::new(id.split('?').next().unwrap_or(id))
                 .extension()
@@ -435,13 +440,14 @@ fn select_source(source: &str, id: &str) -> Option<Source> {
     }
 }
 
-/// Request headers a provider's stream download sends.
+/// Request headers a provider's stream download sends: Yle gets its Areena
+/// Referer/Origin and a Finnish forwarded address; every other source sends none.
 fn provider_headers(source: Source) -> std::collections::HashMap<String, String> {
     use rand::RngExt;
     let mut headers = std::collections::HashMap::new();
-    headers.insert("Referer".to_string(), "https://areena.yle.fi".to_string());
-    headers.insert("Origin".to_string(), "https://areena.yle.fi".to_string());
     if source == Source::Yle {
+        headers.insert("Referer".to_string(), "https://areena.yle.fi".to_string());
+        headers.insert("Origin".to_string(), "https://areena.yle.fi".to_string());
         let mut rng = rand::rng();
         let ip = format!(
             "91.{}.{}.{}",
@@ -502,9 +508,9 @@ fn parse_duration(s: &str) -> Result<u64> {
     Ok(total_secs)
 }
 
-/// `true` when `url` (scheme optional, as `--id` may omit it) is on an Areena
-/// host. Decided on the host part, never on a substring of the whole text.
-fn is_areena_url(url: &str) -> bool {
+/// The service whose site `url` (scheme optional, as `--id` may omit it) is on.
+/// Decided on the host part, never on a substring of the whole text.
+fn service_for_host(url: &str) -> Option<Source> {
     // A scheme is a `://` before any path, query or fragment character.
     let has_scheme = url
         .find("://")
@@ -514,10 +520,17 @@ fn is_areena_url(url: &str) -> bool {
     } else {
         format!("https://{url}")
     };
-    url::Url::parse(&with_scheme).is_ok_and(|parsed| {
-        matches!(parsed.scheme(), "http" | "https")
-            && matches!(parsed.host_str(), Some("areena.yle.fi" | "arenan.yle.fi"))
-    })
+    let parsed = url::Url::parse(&with_scheme).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    match parsed.host_str()? {
+        "areena.yle.fi" | "arenan.yle.fi" => Some(Source::Yle),
+        "svtplay.se" | "www.svtplay.se" => Some(Source::Svt),
+        "tv.nrk.no" | "radio.nrk.no" | "nrk.no" | "www.nrk.no" => Some(Source::Nrk),
+        "dr.dk" | "www.dr.dk" => Some(Source::Dr),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -525,8 +538,8 @@ mod tests {
     use std::io::{self, Write};
 
     use super::{
-        SOURCE_NAMES, Source, is_areena_url, provider_headers, select_source, write_series_listing,
-        write_stream_info,
+        SOURCE_NAMES, Source, provider_headers, select_source, service_for_host,
+        write_series_listing, write_stream_info,
     };
     use nab::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo};
 
@@ -617,10 +630,14 @@ mod tests {
         assert_eq!(yle["Origin"], "https://areena.yle.fi");
         assert!(yle["X-Forwarded-For"].starts_with("91."));
         assert!(provider_headers(Source::Generic).is_empty());
+        for other in [Source::Svt, Source::Nrk, Source::Dr] {
+            assert!(provider_headers(other).is_empty(), "{other:?}");
+        }
     }
 
     #[test]
     fn is_areena_url_checks_the_host_only() {
+        let is_areena_url = |url: &str| service_for_host(url) == Some(Source::Yle);
         assert!(is_areena_url("https://areena.yle.fi/1-50552121"));
         assert!(is_areena_url("areena.yle.fi/1-50552121"));
         assert!(is_areena_url("areena.yle.fi/1-1?ref=https://example.com/"));

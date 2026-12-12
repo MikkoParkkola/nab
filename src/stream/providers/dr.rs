@@ -3,15 +3,12 @@
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use reqwest::Client;
-use serde::Deserialize;
 
-use super::common::last_path_segment_without_query;
 use crate::stream::provider::{Access, EpisodeInfo, SeriesInfo, StreamInfo, StreamProvider};
 
-const DR_MU_API_BASE: &str = "https://www.dr.dk/mu-online/api/1.4";
-const DR_TOKEN_API: &str = "https://www.dr.dk/mu-online/api/1.4/bar";
 /// The page API `dr.dk/drtv` itself calls; answers without login or token.
-const DR_PAGE_API: &str = "https://prod95-cdn.dr-massive.com/api/page";
+/// (The older `prod95-cdn.dr-massive.com` host answers 404 since late 2026.)
+const DR_PAGE_API: &str = "https://api.drtv-platform.dr.dk/api/page";
 
 pub struct DrProvider {
     client: Client,
@@ -23,55 +20,6 @@ impl DrProvider {
             .user_agent("nab/1.0")
             .build()?;
         Ok(Self { client })
-    }
-
-    /// Extract program URN from URL or return as-is if already an ID
-    /// URLs: <https://www.dr.dk/drtv/episode/gintberg-til-gaes_363891>
-    /// URLs: <https://www.dr.dk/drtv/se/gintberg-til-gaes_363891>
-    fn extract_program_id(url_or_id: &str) -> String {
-        if url_or_id.starts_with("http") {
-            // Extract the ID with underscore (slug_id format)
-            // Return the full slug_id for MU API lookup
-            last_path_segment_without_query(url_or_id)
-                .unwrap_or(url_or_id)
-                .to_string()
-        } else {
-            url_or_id.to_string()
-        }
-    }
-
-    /// Get the numeric ID from a `slug_id` format
-    fn get_numeric_id(slug_id: &str) -> String {
-        // Format: title-slug_12345
-        if let Some(pos) = slug_id.rfind('_') {
-            slug_id[pos + 1..].to_string()
-        } else {
-            slug_id.to_string()
-        }
-    }
-
-    async fn fetch_program_card(&self, product_number: &str) -> Result<DrProgramCard> {
-        let url = format!("{DR_MU_API_BASE}/programcard/{product_number}");
-
-        let resp = self
-            .client
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .with_context(|| format!("DR MU API request failed for {product_number}"))?;
-
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "DR MU API error: {} for program {}",
-                resp.status(),
-                product_number
-            ));
-        }
-
-        resp.json()
-            .await
-            .context("Failed to parse DR program card response")
     }
 
     /// Page-API path for a programme URL (`/drtv/serie/x_1` → `/serie/x_1`,
@@ -202,45 +150,6 @@ impl DrProvider {
             access,
         })
     }
-
-    async fn fetch_manifest(&self, program_id: &str) -> Result<DrManifestResponse> {
-        // First get an anonymous token (best-effort, not required)
-        let token_resp = self
-            .client
-            .get(DR_TOKEN_API)
-            .send()
-            .await
-            .context("DR token API request failed")?;
-
-        let _token: Option<String> = if token_resp.status().is_success() {
-            token_resp.json().await.ok()
-        } else {
-            None
-        };
-
-        // Fetch the manifest
-        let url = format!("{DR_MU_API_BASE}/programcard/{program_id}/manifest");
-
-        let resp = self
-            .client
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .with_context(|| format!("DR manifest API request failed for {program_id}"))?;
-
-        if !resp.status().is_success() {
-            return Err(anyhow!(
-                "DR Manifest API error: {} for program {}",
-                resp.status(),
-                program_id
-            ));
-        }
-
-        resp.json()
-            .await
-            .context("Failed to parse DR manifest response")
-    }
 }
 
 impl Default for DrProvider {
@@ -262,50 +171,17 @@ impl StreamProvider for DrProvider {
         })
     }
 
+    /// DR playback is not supported: nothing verified returns a stream. The old
+    /// mu-online API is gone (404), and DR's current stream call
+    /// (`/items/<id>/videos`) answered 404 "Cannot find the free offer" to a
+    /// plain client without a DRTV player session. `nab fetch` still gives
+    /// title, episodes and availability from the page API.
     async fn get_stream_info(&self, id: &str) -> Result<StreamInfo> {
-        let slug_id = Self::extract_program_id(id);
-        let product_number = Self::get_numeric_id(&slug_id);
-
-        // Fetch program card for metadata
-        let program = self.fetch_program_card(&product_number).await?;
-
-        // Fetch manifest for streaming URL
-        let manifest = self.fetch_manifest(&product_number).await?;
-
-        // Find HLS manifest URL
-        let manifest_url = manifest
-            .links
-            .iter()
-            .find(|l| l.target == "HLS")
-            .map(|l| l.uri.clone())
-            .ok_or_else(|| anyhow!("No HLS manifest found"))?;
-
-        let duration = program
-            .primary_asset
-            .as_ref()
-            .and_then(|a| a.duration_in_milliseconds)
-            .map(|ms| ms / 1000);
-
-        let thumbnail_url = program.primary_image_uri.map(|uri| {
-            // DR image URLs need resolution suffix
-            format!("{}/{}x{}", uri, 960, 540)
-        });
-
-        let is_live = program
-            .primary_asset
-            .as_ref()
-            .is_some_and(|a| a.kind == "VideoLive");
-
-        Ok(StreamInfo {
-            id: product_number,
-            title: program.title,
-            description: program.description,
-            duration_seconds: duration,
-            manifest_url,
-            is_live,
-            qualities: vec![],
-            thumbnail_url,
-        })
+        Self::page_path(id)?;
+        Err(anyhow!(
+            "DR playback is not supported: nab cannot get a stream from DR (its stream call needs a DRTV player session). \
+             `nab fetch <url>` shows the title, episodes and availability."
+        ))
     }
 
     async fn list_series(&self, series_id: &str) -> Result<SeriesInfo> {
@@ -314,40 +190,6 @@ impl StreamProvider for DrProvider {
             .series
             .ok_or_else(|| anyhow!("DR page {series_id} is not a series"))
     }
-}
-
-// Serde structures for DR API responses
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct DrProgramCard {
-    #[allow(dead_code)]
-    product_number: String,
-    title: String,
-    description: Option<String>,
-    primary_asset: Option<DrAsset>,
-    primary_image_uri: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct DrAsset {
-    #[allow(dead_code)]
-    kind: String,
-    duration_in_milliseconds: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct DrManifestResponse {
-    links: Vec<DrLink>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct DrLink {
-    uri: String,
-    target: String,
 }
 
 /// Metadata of a DR TV page: its episode list (show pages only) and whether
@@ -410,28 +252,21 @@ fn collect_episodes(value: &serde_json::Value, show_id: &str, out: &mut Vec<Epis
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_extract_program_id() {
-        assert_eq!(DrProvider::extract_program_id("363891"), "363891");
-        assert_eq!(
-            DrProvider::extract_program_id(
-                "https://www.dr.dk/drtv/episode/gintberg-til-gaes_363891"
-            ),
-            "gintberg-til-gaes_363891"
-        );
-        assert_eq!(
-            DrProvider::extract_program_id("https://www.dr.dk/drtv/se/gintberg-til-gaes_363891"),
-            "gintberg-til-gaes_363891"
-        );
+    #[tokio::test]
+    async fn stream_info_says_playback_is_not_supported_without_calling_a_dead_api() {
+        let err = DrProvider::default()
+            .get_stream_info("https://www.dr.dk/drtv/episode/fredagstamtam_622464")
+            .await
+            .expect_err("DR playback has no verified stream path");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("DR playback is not supported"), "{msg}");
+        assert!(msg.contains("nab fetch"), "{msg}");
+        assert!(!msg.contains("MU API"), "{msg}");
     }
 
     #[test]
-    fn test_get_numeric_id() {
-        assert_eq!(
-            DrProvider::get_numeric_id("gintberg-til-gaes_363891"),
-            "363891"
-        );
-        assert_eq!(DrProvider::get_numeric_id("363891"), "363891");
+    fn page_api_is_on_the_live_host() {
+        assert!(DR_PAGE_API.starts_with("https://api.drtv-platform.dr.dk/api/"));
     }
 
     #[test]

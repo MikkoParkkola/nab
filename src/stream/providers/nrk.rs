@@ -35,7 +35,13 @@ impl NrkProvider {
                 return program_id.to_string();
             }
 
-            // For series URLs with episode, return the full path for later handling
+            // /serie/<series>/sesong/<n>/episode/<prfId>: the episode segment is
+            // the programme id itself
+            if let Some(id) = segment_after(url_or_id, "episode").filter(|s| is_prf_id(s)) {
+                return id.to_string();
+            }
+
+            // For series URLs with an episode number, return the full path for later handling
             if url_or_id.contains("/serie/") && url_or_id.contains("/episode/") {
                 // Return series-id/season/episode format
                 let parts: Vec<&str> = url_or_id.split('/').collect();
@@ -76,7 +82,9 @@ impl NrkProvider {
     /// Whether NRK lets this network watch `/program/<id>`. Metadata only:
     /// no manifest is read.
     pub(crate) async fn access(&self, url: &str) -> Result<Access> {
-        let id = segment_after(url, "program").ok_or_else(|| anyhow!("not a NRK programme URL"))?;
+        let id = segment_after(url, "program")
+            .or_else(|| segment_after(url, "episode").filter(|s| is_prf_id(s)))
+            .ok_or_else(|| anyhow!("not a NRK programme URL"))?;
         Self::access_from_json(
             &self
                 .fetch_psapi_text(&format!("/playback/metadata/{id}"))
@@ -316,6 +324,14 @@ pub(super) fn parse_iso8601_duration(duration: &str) -> Option<u64> {
 
 /// Relative `psapi` links of a series' seasons, in the order listed; seasons
 /// marked as having no available episodes are left out.
+/// Whether `segment` looks like an NRK programme id (`NNFA19121226`: four
+/// capital letters, then letters or digits), as opposed to an episode number.
+pub(crate) fn is_prf_id(segment: &str) -> bool {
+    segment.len() >= 8
+        && segment.bytes().all(|b| b.is_ascii_alphanumeric())
+        && segment.bytes().take(4).all(|b| b.is_ascii_uppercase())
+}
+
 fn season_links(series_json: &str) -> Vec<String> {
     serde_json::from_str::<serde_json::Value>(series_json)
         .ok()
