@@ -259,14 +259,10 @@ mod tests {
     }
 
     /// Cloudflare's managed-challenge interstitial, as served to a flagged
-    /// client for a Substack post (MIK-11335).
-    const CLOUDFLARE_CHALLENGE: &str = r#"<!DOCTYPE html><html lang="en-US"><head>
-        <title>Just a moment...</title><meta http-equiv="refresh" content="360">
-        </head><body><div class="main-wrapper" role="main"><noscript>
-        <div id="challenge-error-text">Enable JavaScript and cookies to continue</div>
-        </noscript></div>
-        <script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>
-        </body></html>"#;
+    /// client for a Substack post (MIK-11335). The structure is the page the
+    /// weekly runner got: the reader's "content" was the `<noscript>` markup
+    /// below, as text (nab issue 473).
+    const CLOUDFLARE_CHALLENGE: &str = r#"<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=Edge"><meta name="robots" content="noindex,nofollow"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box;margin:0;padding:0}body{display:flex;flex-direction:column;height:100vh;min-height:100vh}.main-content{margin:8rem auto;padding-left:1.5rem;max-width:60rem}</style><meta http-equiv="refresh" content="390"></head><body class="no-js"><div class="main-wrapper" role="main"><div class="main-content"><noscript><div class="h2"><span id="challenge-error-text">Enable JavaScript and cookies to continue</span></div></noscript></div></div><script>(function(){window._cf_chl_opt={cvId:'3',cZone:'astralcodexten.substack.com'};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1';document.getElementsByTagName('head')[0].appendChild(a);})();</script></body></html>"#;
 
     #[test]
     fn a_cloudflare_challenge_is_a_named_error_not_post_content() {
