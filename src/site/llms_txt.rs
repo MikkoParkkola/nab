@@ -5,19 +5,30 @@
 //!
 //! Runs after every site reader (a matching reader always wins) and before
 //! the generic fetch. Automatic: one extra request per host and process, the
-//! verdict (found or not served) cached for [`CACHE_TTL`].
+//! verdict (found or not served) cached for [`CACHE_TTL`]. A page that is
+//! only listed, with no markdown copy, is fetched the usual way: its llms.txt
+//! entry is a one-line summary, not the page.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use url::Url;
+
 use super::{SiteContent, SiteMetadata};
+use crate::http_client::{AcceleratedClient, SafeFetchConfig};
 
 /// How long a host's verdict is kept.
 pub(crate) const CACHE_TTL: Duration = Duration::from_secs(3600);
 
 /// Hosts kept at once; the map is cleared when it fills.
 pub(crate) const CACHE_HOSTS: usize = 256;
+
+/// Bound on one llms.txt or markdown-copy request, redirects included.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Largest body read from one of those requests.
+const MAX_BODY: usize = 512 * 1024;
 
 /// What a fetch of one URL returned: the URL it ended on, after redirects,
 /// and the decoded body. Status, size and time bounds are the fetcher's job.
@@ -39,31 +50,78 @@ pub(crate) enum Use {
 }
 
 /// Whether `body` opens with the title heading the llms.txt format requires.
-pub(crate) fn has_title(_body: &str) -> bool {
-    false
+pub(crate) fn has_title(body: &str) -> bool {
+    body.lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.starts_with("# "))
 }
 
-/// Every link target in `body`, resolved against `base`, fragments dropped.
-pub(crate) fn linked_urls(_body: &str, _base: &str) -> Vec<String> {
-    Vec::new()
+/// Every http(s) link target in `body`, resolved against `base`, fragments
+/// dropped, in order. Links that only point inside the file (`#...`) and
+/// other schemes are left out.
+pub(crate) fn linked_urls(body: &str, base: &str) -> Vec<String> {
+    let Ok(base) = Url::parse(base) else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    for part in body.split("](").skip(1) {
+        let Some(target) = part
+            .split(')')
+            .next()
+            .and_then(|inside| inside.split_whitespace().next())
+        else {
+            continue;
+        };
+        if target.starts_with('#') {
+            continue;
+        }
+        if let Ok(mut url) = base.join(target)
+            && matches!(url.scheme(), "http" | "https")
+        {
+            url.set_fragment(None);
+            urls.push(url.to_string());
+        }
+    }
+    urls
 }
 
 /// How `page_url` is served by the llms.txt at `llms_url` with `body`.
-pub(crate) fn plan(_page_url: &str, _llms_url: &str, _body: &str) -> Use {
-    Use::Skip
+pub(crate) fn plan(page_url: &str, llms_url: &str, body: &str) -> Use {
+    let Ok(mut page) = Url::parse(page_url) else {
+        return Use::Skip;
+    };
+    page.set_fragment(None);
+    if page.path() == "/" && page.query().is_none() {
+        return Use::Index;
+    }
+    let page = page.to_string();
+    let with_md = format!("{page}.md");
+    let copy = linked_urls(body, llms_url).into_iter().find(|link| {
+        let same_site = Url::parse(link)
+            .is_ok_and(|l| Url::parse(&page).is_ok_and(|p| l.origin() == p.origin()));
+        same_site && link.ends_with(".md") && (*link == page || *link == with_md)
+    });
+    copy.map_or(Use::Skip, Use::Markdown)
 }
 
 /// The body of `fetched` when it may stand for `requested`: same host after
 /// redirects. `need_title` is set for the llms.txt itself.
-pub(crate) fn accept(_requested: &str, _fetched: &Fetched, _need_title: bool) -> Option<String> {
-    None
+pub(crate) fn accept(requested: &str, fetched: &Fetched, need_title: bool) -> Option<String> {
+    let host = |url: &str| Url::parse(url).ok()?.host_str().map(str::to_string);
+    if host(requested)? != host(&fetched.url)? {
+        return None;
+    }
+    if need_title && !has_title(&fetched.body) {
+        return None;
+    }
+    Some(fetched.body.clone())
 }
 
 /// Whether a request may consult llms.txt at all: no cookies (the caller
 /// wants the logged-in page, and cookies never go to another path) and no
 /// page already fetched.
-pub(crate) fn eligible(_cookies: Option<&str>, _prefetched: bool) -> bool {
-    true
+pub(crate) fn eligible(cookies: Option<&str>, prefetched: bool) -> bool {
+    !prefetched && cookies.is_none_or(|c| c.trim().is_empty())
 }
 
 /// Per-host verdicts: the llms.txt body, or `None` for a host that serves none.
@@ -75,35 +133,116 @@ pub(crate) struct Cache {
 impl Cache {
     /// The verdict for `origin`, calling `fetch` once when there is none or
     /// it is older than [`CACHE_TTL`] at `now`.
-    pub(crate) async fn get<F>(&self, _origin: &str, _now: Instant, fetch: F) -> Option<Arc<String>>
+    pub(crate) async fn get<F>(&self, origin: &str, now: Instant, fetch: F) -> Option<Arc<String>>
     where
         F: AsyncFnOnce() -> Option<String>,
     {
-        let _ = &self.hosts;
-        fetch().await.map(Arc::new)
+        if let Some((stamp, verdict)) = self.hosts.lock().ok()?.get(origin)
+            && now.saturating_duration_since(*stamp) < CACHE_TTL
+        {
+            return verdict.clone();
+        }
+        // The lock is not held across the request.
+        let verdict = fetch().await.map(Arc::new);
+        let mut hosts = self.hosts.lock().ok()?;
+        if hosts.len() >= CACHE_HOSTS && !hosts.contains_key(origin) {
+            hosts.clear();
+        }
+        hosts.insert(origin.to_string(), (now, verdict.clone()));
+        verdict
+    }
+}
+
+/// The content for a page served from llms.txt, with its source named on the
+/// first line so every caller shows where it came from.
+fn content(source: &str, body: &str) -> SiteContent {
+    let title = body
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .and_then(|line| line.strip_prefix("# "))
+        .map(|t| t.trim().to_string());
+    SiteContent {
+        markdown: format!("> Source: llms.txt ({source})\n\n{body}"),
+        metadata: SiteMetadata {
+            author: None,
+            title,
+            published: None,
+            platform: "llms.txt".to_string(),
+            canonical_url: source.to_string(),
+            media_urls: Vec::new(),
+            engagement: None,
+        },
     }
 }
 
 /// The site's llms.txt as the content of `page_url`, if it applies.
 pub(crate) async fn extract<F>(
-    _page_url: &str,
-    _cache: &Cache,
-    _now: Instant,
-    _fetch: &F,
+    page_url: &str,
+    cache: &Cache,
+    now: Instant,
+    fetch: &F,
 ) -> Option<SiteContent>
 where
     F: AsyncFn(&str) -> Option<Fetched>,
 {
-    let _ = SiteMetadata {
-        author: None,
-        title: None,
-        published: None,
-        platform: String::new(),
-        canonical_url: String::new(),
-        media_urls: Vec::new(),
-        engagement: None,
+    let page = Url::parse(page_url).ok()?;
+    if !matches!(page.scheme(), "http" | "https") {
+        return None;
+    }
+    let origin = page.origin().ascii_serialization();
+    let llms_url = format!("{origin}/llms.txt");
+    let index = cache
+        .get(&origin, now, async || {
+            let fetched = fetch(&llms_url).await?;
+            accept(&llms_url, &fetched, true)
+        })
+        .await?;
+    match plan(page_url, &llms_url, &index) {
+        Use::Index => Some(content(&llms_url, &index)),
+        Use::Markdown(copy) => {
+            let fetched = fetch(&copy).await?;
+            let body = accept(&copy, &fetched, false)?;
+            Some(content(&copy, &body))
+        }
+        Use::Skip => None,
+    }
+}
+
+/// [`extract`] for a live request, through the shared client: SSRF-checked,
+/// DNS-pinned and redirect-validated, text only, small and quick.
+pub(crate) async fn from_site(
+    page_url: &str,
+    client: &AcceleratedClient,
+    cookies: Option<&str>,
+    prefetched: bool,
+) -> Option<SiteContent> {
+    if !eligible(cookies, prefetched) {
+        return None;
+    }
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let config = SafeFetchConfig {
+        max_body_size: MAX_BODY,
+        prefer_markdown: true,
+        ..SafeFetchConfig::default()
     };
-    None
+    let fetch = async |url: &str| {
+        let response = tokio::time::timeout(FETCH_TIMEOUT, client.fetch_safe(url, &config))
+            .await
+            .ok()?
+            .ok()?;
+        let text = !response.content_type.to_ascii_lowercase().contains("html");
+        (response.status.is_success() && text).then(|| Fetched {
+            url: response.url.to_string(),
+            body: String::from_utf8_lossy(&response.body).into_owned(),
+        })
+    };
+    extract(
+        page_url,
+        CACHE.get_or_init(Cache::default),
+        Instant::now(),
+        &fetch,
+    )
+    .await
 }
 
 #[cfg(test)]

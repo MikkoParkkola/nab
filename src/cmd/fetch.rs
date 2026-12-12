@@ -249,6 +249,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && file_destination.is_none()
         && cfg.batch_file.is_none()
         && nab::url_class::is_x_article_url(&cfg.url);
+    // FETCH-STEP: render-dom
     if cfg.render_dom || auto_article {
         if cfg.batch_file.is_some() {
             return Err(anyhow::anyhow!(
@@ -258,6 +259,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         return cmd_fetch_render_dom(cfg).await;
     }
 
+    // FETCH-STEP: render
     if cfg.render || cfg.interactive {
         if cfg.batch_file.is_some() {
             return Err(anyhow::anyhow!(
@@ -278,6 +280,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         return super::browser::cmd_browser(&browser_cfg).await;
     }
 
+    // FETCH-STEP: batch
     // Handle batch mode
     if cfg.batch_file.is_some() {
         return super::fetch_batch::cmd_fetch_batch(cfg).await;
@@ -293,6 +296,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         write_stdout_line(&format!("🍪 Loading cookies for {domain}"))?;
     }
 
+    // FETCH-STEP: media
     // ── Media URL auto-transcription ──────────────────────────────────────
     if file_destination.is_none()
         && !cfg.no_transcribe
@@ -338,6 +342,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         )?;
     }
 
+    // FETCH-STEP: site-provider
     // Site providers produce structured markdown, which is incompatible with
     // --raw-html (the user is asking for the wire HTML). Browser-engine site
     // rules are routing directives, so they also skip API providers and fall
@@ -369,6 +374,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
     }
 
+    // FETCH-STEP: generic-fetch
     let markdown = !cfg.raw_html;
 
     if cfg.use_1password && OnePasswordAuth::is_available() {

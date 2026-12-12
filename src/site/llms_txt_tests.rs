@@ -60,9 +60,18 @@ fn plan_uses_a_markdown_copy_the_llms_txt_links() {
                 - [C](https://other.example/docs/c.md)\n";
     let md = |u: &str| Use::Markdown(u.to_string());
     for (page, expected) in [
-        ("https://s.example/docs/a", md("https://s.example/docs/a.md")),
-        ("https://s.example/docs/a.md", md("https://s.example/docs/a.md")),
-        ("https://s.example/docs/a#sec", md("https://s.example/docs/a.md")),
+        (
+            "https://s.example/docs/a",
+            md("https://s.example/docs/a.md"),
+        ),
+        (
+            "https://s.example/docs/a.md",
+            md("https://s.example/docs/a.md"),
+        ),
+        (
+            "https://s.example/docs/a#sec",
+            md("https://s.example/docs/a.md"),
+        ),
         // Listed without a markdown copy: the entry is only a summary.
         ("https://s.example/docs/b", Use::Skip),
         // A link on another host is not this site's copy.
@@ -176,7 +185,11 @@ async fn one_llms_txt_fetch_per_host_found_or_not() {
     let cache = Cache::default();
     let fetch = async |url: &str| found.serve(url).await;
     let now = Instant::now();
-    for page in ["https://s.example/", "https://s.example/x", "https://s.example/"] {
+    for page in [
+        "https://s.example/",
+        "https://s.example/x",
+        "https://s.example/",
+    ] {
         let _ = extract(page, &cache, now, &fetch).await;
     }
     assert_eq!(found.calls(), vec![LLMS]);
@@ -210,7 +223,11 @@ async fn other_schemes_are_never_fetched() {
     let cache = Cache::default();
     let fetch = async |url: &str| site.serve(url).await;
     for page in ["ftp://s.example/", "file:///etc/passwd", "not a url"] {
-        assert!(extract(page, &cache, Instant::now(), &fetch).await.is_none());
+        assert!(
+            extract(page, &cache, Instant::now(), &fetch)
+                .await
+                .is_none()
+        );
     }
     assert!(site.calls().is_empty());
 }
@@ -221,7 +238,9 @@ async fn the_cache_forgets_everything_when_it_fills() {
     let now = Instant::now();
     for n in 0..=CACHE_HOSTS {
         let origin = format!("https://h{n}.example");
-        let _ = cache.get(&origin, now, async || Some("# x".to_string())).await;
+        let _ = cache
+            .get(&origin, now, async || Some("# x".to_string()))
+            .await;
     }
     assert!(cache.hosts.lock().unwrap().len() <= CACHE_HOSTS);
 }

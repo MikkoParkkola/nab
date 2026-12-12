@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nab fetch` (and `nab context`, batch and the MCP fetch tool) now read a
+  site's `/llms.txt` when no site reader matches the URL: for the site root,
+  and for a page whose markdown copy the file links. The output starts with
+  `> Source: llms.txt (URL)`. One extra request per site (2 s limit, kept for an
+  hour, also when the site has none); skipped when you send cookies. A page the
+  file lists without a markdown copy is fetched as before. The fetch order is
+  now written down in `docs/fetch-order.md` and pinned by a test (MIK-9895).
 - Bluesky profile and post URLs (`bsky.app/profile/HANDLE`,
   `bsky.app/profile/HANDLE/post/ID`) now return the profile text and latest
   posts, or the post and its top replies, read from Bluesky's public API.
