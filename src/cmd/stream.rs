@@ -116,6 +116,9 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     };
 
     diag!("🎬 Provider: {}", provider.name());
+    if let Some(notice) = experimental_notice(kind) {
+        diag!("⚠️  {notice}");
+    }
 
     // List episodes mode
     if cfg.list_episodes {
@@ -460,6 +463,11 @@ fn provider_headers(source: Source) -> std::collections::HashMap<String, String>
     headers
 }
 
+/// Note shown before a run on a source whose playback is not verified.
+fn experimental_notice(_source: Source) -> Option<&'static str> {
+    None
+}
+
 /// Get arguments for media players to read from stdin
 fn get_player_stdin_args(player: &str) -> Vec<&'static str> {
     match player {
@@ -538,8 +546,8 @@ mod tests {
     use std::io::{self, Write};
 
     use super::{
-        SOURCE_NAMES, Source, provider_headers, select_source, service_for_host,
-        write_series_listing, write_stream_info,
+        SOURCE_NAMES, Source, experimental_notice, provider_headers, select_source,
+        service_for_host, write_series_listing, write_stream_info,
     };
     use nab::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo};
 
@@ -620,6 +628,16 @@ mod tests {
         );
         for name in SOURCE_NAMES {
             assert_ne!(pick(name, "x"), "None", "{name}");
+        }
+    }
+
+    #[test]
+    fn only_dr_playback_carries_the_experimental_notice() {
+        let dr = experimental_notice(Source::Dr).expect("DR is experimental");
+        assert!(dr.contains("DR playback is experimental"), "{dr}");
+        assert!(dr.contains("report"), "{dr}");
+        for other in [Source::Yle, Source::Svt, Source::Nrk, Source::Generic] {
+            assert_eq!(experimental_notice(other), None, "{other:?}");
         }
     }
 

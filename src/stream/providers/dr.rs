@@ -148,7 +148,25 @@ impl DrProvider {
             title: text(item, "title").map(str::to_string),
             series,
             access,
+            item_id: None,
+            description: None,
+            duration_seconds: None,
         })
+    }
+
+    /// The anonymous stream request for item `item_id`.
+    fn videos_url(_item_id: &str) -> Result<url::Url> {
+        todo!("RED stub")
+    }
+
+    /// The HLS stream URL to play from the `/items/<id>/videos` answer.
+    fn stream_url_from_json(_json: &str) -> Result<String> {
+        todo!("RED stub")
+    }
+
+    /// The named error for a refused stream request.
+    fn videos_error(_status: u16, _body: &str) -> anyhow::Error {
+        todo!("RED stub")
     }
 }
 
@@ -199,6 +217,10 @@ pub(crate) struct DrPage {
     pub(crate) title: Option<String>,
     pub(crate) series: Option<SeriesInfo>,
     pub(crate) access: Access,
+    /// The programme's own id, for the stream request.
+    pub(crate) item_id: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) duration_seconds: Option<u64>,
 }
 
 fn text<'a>(item: &'a serde_json::Value, key: &str) -> Option<&'a str> {
@@ -252,16 +274,74 @@ fn collect_episodes(value: &serde_json::Value, show_id: &str, out: &mut Vec<Epis
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn stream_info_says_playback_is_not_supported_without_calling_a_dead_api() {
-        let err = DrProvider::default()
-            .get_stream_info("https://www.dr.dk/drtv/episode/fredagstamtam_622464")
-            .await
-            .expect_err("DR playback has no verified stream path");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("DR playback is not supported"), "{msg}");
-        assert!(msg.contains("nab fetch"), "{msg}");
-        assert!(!msg.contains("MU API"), "{msg}");
+    /// SYNTHETIC: built from the field names in the DRTV player bundle
+    /// (`accessService`, `deliveryType`, `url`, `drm`, `format`), not recorded
+    /// from a real answer; no stream could be fetched from outside Denmark.
+    const VIDEOS_SYNTHETIC: &str = r#"[
+        {"name":"AD","accessService":"AudioDescription","deliveryType":"Stream","url":"https://cdn.example/ad/master.m3u8","drm":"None","format":"HLS"},
+        {"name":"dl","accessService":"StandardVideo","deliveryType":"Download","url":"https://cdn.example/dl.mp4","drm":"None","format":"MP4"},
+        {"name":"drm","accessService":"StandardVideo","deliveryType":"Stream","url":"https://cdn.example/drm/master.mpd","drm":"Widevine","format":"DASH"},
+        {"name":"std","accessService":"StandardVideo","deliveryType":"Stream","url":"https://cdn.example/std/master.m3u8","drm":"None","format":"HLS"}
+    ]"#;
+
+    #[test]
+    fn stream_request_has_the_anonymous_player_shape() {
+        let url = DrProvider::videos_url("8b1ddd83-c098-4d75-859e-3cdcb91df6e9").unwrap();
+        assert_eq!(url.host_str(), Some("api.drtv-platform.dr.dk"));
+        assert_eq!(
+            url.path(),
+            "/api/items/8b1ddd83-c098-4d75-859e-3cdcb91df6e9/videos"
+        );
+        let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        for (k, v) in [
+            ("delivery", "stream"),
+            ("device", "web_browser"),
+            ("resolution", "HD-1080"),
+            ("sub", "Anonymous2"),
+            ("geoLocation", "dk"),
+        ] {
+            assert_eq!(query.get(k).map(AsRef::as_ref), Some(v), "{k}");
+        }
+    }
+
+    #[test]
+    fn stream_entry_is_the_clear_standard_hls_stream() {
+        assert_eq!(
+            DrProvider::stream_url_from_json(VIDEOS_SYNTHETIC).unwrap(),
+            "https://cdn.example/std/master.m3u8"
+        );
+    }
+
+    #[test]
+    fn no_clear_hls_entry_is_an_error_naming_dr() {
+        let only_drm = r#"[{"accessService":"StandardVideo","deliveryType":"Stream","url":"https://cdn.example/x.mpd","drm":"Widevine","format":"DASH"}]"#;
+        for json in [only_drm, "[]"] {
+            let msg = format!("{:#}", DrProvider::stream_url_from_json(json).unwrap_err());
+            assert!(msg.contains("DR"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn a_missing_free_offer_is_reported_as_a_likely_geo_restriction() {
+        let msg = DrProvider::videos_error(404, "\"Cannot find the free offer.\"").to_string();
+        assert!(msg.contains("DR"), "{msg}");
+        assert!(msg.contains("Denmark"), "{msg}");
+        assert!(msg.contains("Cannot find the free offer"), "{msg}");
+        let other = DrProvider::videos_error(500, "boom").to_string();
+        assert!(
+            other.contains("500") && !other.contains("Denmark"),
+            "{other}"
+        );
+    }
+
+    #[test]
+    fn page_gives_the_programme_id_description_and_duration() {
+        let json = r#"{"path":"/episode/x_1","item":{"id":"ep-1","type":"episode","title":"T","description":"D","duration":2459,"customFields":{"IsGeoRestricted":"False","AvailableFrom":"2020-01-01T00:00:00.0000000+00:00"}},"entries":[{"id":"e","type":"list","title":"l"}]}"#;
+        let page = DrProvider::page_from_json(json).unwrap();
+        assert_eq!(page.item_id.as_deref(), Some("ep-1"));
+        assert_eq!(page.title.as_deref(), Some("T"));
+        assert_eq!(page.description.as_deref(), Some("D"));
+        assert_eq!(page.duration_seconds, Some(2459));
     }
 
     #[test]
