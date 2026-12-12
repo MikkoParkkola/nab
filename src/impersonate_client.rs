@@ -123,8 +123,8 @@ pub async fn request_impersonated(
         let hops = attempt.previous.len();
         let mut current = effective.lock().unwrap_or_else(PoisonError::into_inner);
         match hop_action(hops, attempt.uri.scheme_str(), attempt.uri.host()) {
-            HopAction::Refuse => {
-                attempt.error("redirect refused (too many hops or not https)")
+            action @ (HopAction::TooManyHops | HopAction::NotHttps) => {
+                attempt.error(action.refusal().unwrap_or("redirect refused"))
             }
             HopAction::Follow => {
                 *current = method_after(*current, attempt.status);
@@ -234,15 +234,33 @@ enum HopAction {
     Follow,
     /// Stop here; the hand-off fetches it with no credentials.
     Stop,
-    /// Refuse the redirect.
-    Refuse,
+    /// Refuse: the redirect cap is used up.
+    TooManyHops,
+    /// Refuse: the target is not https.
+    NotHttps,
+}
+
+impl HopAction {
+    /// The error text of a refused hop; `None` for a hop that is not refused.
+    fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::TooManyHops => Some("too many redirects"),
+            Self::NotHttps => {
+                Some("refusing a plaintext redirect from the impersonation client")
+            }
+            Self::Follow | Self::Stop => None,
+        }
+    }
 }
 
 /// The decision for one hop: `hops` already followed, the target's scheme
 /// and host. Pure, so the redirect rules are testable without a TLS server.
+/// The cap is checked before the scheme, as the policy always did.
 fn hop_action(hops: usize, scheme: Option<&str>, host: Option<&str>) -> HopAction {
-    if hops >= MAX_REDIRECTS || scheme != Some("https") {
-        HopAction::Refuse
+    if hops >= MAX_REDIRECTS {
+        HopAction::TooManyHops
+    } else if scheme != Some("https") {
+        HopAction::NotHttps
     } else if host.is_some_and(is_impersonation_host) {
         HopAction::Follow
     } else {
@@ -470,7 +488,7 @@ mod tests {
         assert!(!HANDOFF_ACCEPT.contains("markdown"));
     }
 
-    /// MIK-9897.AC1: the request that follows a redirect off the impersonation
+    /// MIK-9897.AC3: the request that follows a redirect off the impersonation
     /// domains carries no cookie and no credential header.
     #[test]
     fn the_handoff_request_carries_no_credentials() {
@@ -491,11 +509,16 @@ mod tests {
     /// which are refused, and what method each status leaves (301, 302 and
     /// 303 turn a POST into a GET; 307 and 308 keep it; a plaintext hop is
     /// refused, as curl's `--proto-redir` does for https to http).
+    ///
+    /// The https-only rows follow curl's `--proto-redir` and the ten-hop cap
+    /// follows its `--max-redirs`. The domain rows (follow in-domain, hand
+    /// off elsewhere without credentials) are nab policy, not curl behaviour.
     #[test]
     fn redirect_hops_follow_curls_rules() {
-        use HopAction::{Follow, Refuse, Stop};
+        use HopAction::{Follow, NotHttps, Stop, TooManyHops};
         use ImpersonatedMethod::{Get, Post};
-        // (case, hops used, scheme, host, status, method now, action, method after)
+        // (case, hops used, scheme, host, status, method now, action, method
+        // after: Some only for a followed hop, None where nothing is followed)
         let rows = [
             (
                 "in-domain 301 turns a POST into a GET",
@@ -505,7 +528,7 @@ mod tests {
                 301,
                 Post,
                 Follow,
-                Get,
+                Some(Get),
             ),
             (
                 "in-domain 302 turns a POST into a GET",
@@ -515,7 +538,7 @@ mod tests {
                 302,
                 Post,
                 Follow,
-                Get,
+                Some(Get),
             ),
             (
                 "in-domain 303 turns a POST into a GET",
@@ -525,7 +548,7 @@ mod tests {
                 303,
                 Post,
                 Follow,
-                Get,
+                Some(Get),
             ),
             (
                 "in-domain 307 keeps the POST",
@@ -535,7 +558,7 @@ mod tests {
                 307,
                 Post,
                 Follow,
-                Post,
+                Some(Post),
             ),
             (
                 "in-domain 308 keeps the POST",
@@ -545,7 +568,7 @@ mod tests {
                 308,
                 Post,
                 Follow,
-                Post,
+                Some(Post),
             ),
             (
                 "in-domain 301 keeps a GET",
@@ -555,7 +578,7 @@ mod tests {
                 301,
                 Get,
                 Follow,
-                Get,
+                Some(Get),
             ),
             (
                 "off-domain hop stops for the hand-off",
@@ -565,7 +588,7 @@ mod tests {
                 302,
                 Get,
                 Stop,
-                Get,
+                None,
             ),
             (
                 "a lookalike host is off-domain",
@@ -575,7 +598,7 @@ mod tests {
                 302,
                 Get,
                 Stop,
-                Get,
+                None,
             ),
             (
                 "a suffix lookalike is off-domain",
@@ -585,7 +608,7 @@ mod tests {
                 301,
                 Get,
                 Stop,
-                Get,
+                None,
             ),
             (
                 "https to http is refused",
@@ -594,8 +617,8 @@ mod tests {
                 "www.linkedin.com",
                 302,
                 Get,
-                Refuse,
-                Get,
+                NotHttps,
+                None,
             ),
             (
                 "a plaintext off-domain hop is refused",
@@ -604,8 +627,8 @@ mod tests {
                 "evil.example",
                 302,
                 Get,
-                Refuse,
-                Get,
+                NotHttps,
+                None,
             ),
             (
                 "a non-http scheme is refused",
@@ -614,8 +637,8 @@ mod tests {
                 "www.linkedin.com",
                 302,
                 Get,
-                Refuse,
-                Get,
+                NotHttps,
+                None,
             ),
             (
                 "the eleventh hop is refused",
@@ -624,8 +647,18 @@ mod tests {
                 "www.linkedin.com",
                 302,
                 Get,
-                Refuse,
+                TooManyHops,
+                None,
+            ),
+            (
+                "the cap is checked before the scheme",
+                MAX_REDIRECTS,
+                "http",
+                "www.linkedin.com",
+                302,
                 Get,
+                TooManyHops,
+                None,
             ),
             (
                 "the tenth hop is still allowed",
@@ -635,19 +668,19 @@ mod tests {
                 302,
                 Get,
                 Follow,
-                Get,
+                Some(Get),
             ),
         ];
         for (case, hops, scheme, host, status, method, action, after) in rows {
             let status = StatusCode::from_u16(status).unwrap();
-            assert_eq!(hop_action(hops, Some(scheme), Some(host)), action, "{case}");
-            if action == Follow {
-                assert_eq!(method_after(method, status), after, "{case}");
-            }
+            let got = hop_action(hops, Some(scheme), Some(host));
+            assert_eq!(got, action, "{case}");
+            let method_after = (got == Follow).then(|| method_after(method, status));
+            assert_eq!(method_after, after, "{case}");
         }
         assert_eq!(
             hop_action(0, None, Some("www.linkedin.com")),
-            Refuse,
+            NotHttps,
             "no scheme"
         );
         assert_eq!(
@@ -655,6 +688,21 @@ mod tests {
             Stop,
             "no host is not in-domain"
         );
+    }
+
+    #[test]
+    fn each_refusal_keeps_its_own_message() {
+        use HopAction::{Follow, Stop};
+        assert_eq!(
+            hop_action(MAX_REDIRECTS, Some("https"), Some("www.linkedin.com")).refusal(),
+            Some("too many redirects")
+        );
+        assert_eq!(
+            hop_action(0, Some("http"), Some("www.linkedin.com")).refusal(),
+            Some("refusing a plaintext redirect from the impersonation client")
+        );
+        assert_eq!(Follow.refusal(), None);
+        assert_eq!(Stop.refusal(), None);
     }
 
     #[tokio::test]
