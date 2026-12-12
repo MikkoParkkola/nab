@@ -32,11 +32,12 @@ is handled); when no login is saved, asks the user for a username, then for the
 password on a page nab opens in their browser (that needs a local stdio session
 and a client that supports URL-mode elicitation).
 
-Returns: the login status (success, failed, or unverified), the final URL and
-whether the named `session` was saved. An OAuth/SSO URL is opened in the user's
-browser and reports `unverified`: nab does not see that sign-in finish. It does
-not return the page: to read the signed-in page, call `fetch` with the same
-`session`.",
+Result: a status of success, failed or unverified, the final URL, and whether the
+named `session` was saved. Give an OAuth/SSO URL and the user is asked to sign
+in through their browser; if they accept, the status is `unverified` (nab never
+sees that sign-in end) and a named `session` is not touched. Only after a
+successful password login: the page itself is not returned, so call `fetch`
+with the same `session` to read it.",
     read_only_hint = false,
     open_world_hint = true
 )]
@@ -215,8 +216,8 @@ async fn login_client(
 }
 
 /// How a login ended, as the tool reports it. `Unverified` is for a flow nab
-/// started but cannot see the end of (the browser was opened for an OAuth
-/// sign-in): it is never reported as `Success`.
+/// started but cannot see the end of (the user accepted the prompt to sign in
+/// through their browser): it is never reported as `Success`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoginStatus {
     Success,
@@ -254,8 +255,8 @@ fn oauth_result(
     let (status, message) = match action {
         ElicitResultAction::Accept => (
             LoginStatus::Unverified,
-            "The browser was opened for the sign-in. nab did not see it finish, so this is \
-             not a confirmed login.",
+            "The user accepted the browser sign-in prompt. nab did not see the sign-in finish, \
+             so this is not a confirmed login.",
         ),
         ElicitResultAction::Decline | ElicitResultAction::Cancel => {
             (LoginStatus::Failed, "OAuth flow cancelled by user")
@@ -652,6 +653,25 @@ mod tests {
         assert!(text(&worked).contains("call `fetch` with session"));
         assert!(!text(&failed).contains("call `fetch`"), "{}", text(&failed));
         assert_eq!(structured_of(&failed)["session_saved"], true);
+
+        // A failed login with a named session that was not saved: no advice
+        // about reading a page, and `session_saved` says it was not saved.
+        let unsaved = redacted_report(
+            "https://example.com/login",
+            &nab::LoginResult {
+                success: false,
+                final_url: String::new(),
+                body: String::new(),
+                message: "no".to_owned(),
+            },
+            "",
+            Some(("work", false)),
+            &Redactor(Vec::new()),
+        )
+        .expect("report builds");
+        assert!(!text(&unsaved).contains("fetch"), "{}", text(&unsaved));
+        assert_eq!(structured_of(&unsaved)["session_saved"], false);
+        assert_eq!(structured_of(&unsaved)["session"], "work");
     }
 
     fn parent() -> HostCheck {

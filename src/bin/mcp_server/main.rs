@@ -350,7 +350,7 @@ fn login_output_schema() -> ToolOutputSchema {
     props.insert("status".into(), {
         let mut status = string_prop(
             "Login result status. Only success confirms a login; unverified means an OAuth \
-             sign-in was opened in the browser and nab did not see it finish",
+             sign-in prompt was accepted and nab did not see the sign-in finish",
         );
         status.insert(
             "enum".into(),
