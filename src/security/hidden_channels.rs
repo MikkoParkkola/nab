@@ -73,6 +73,7 @@ fn screen_spans_with(
     let mut matches: Vec<SignatureMatch> = Vec::new();
     let mut cuts: Vec<Range<usize>> = Vec::new();
     let mut capped = false;
+    let mut dropped = 0;
     for span in spans {
         let span = span.clone();
         let destination = &body[span.clone()];
@@ -87,6 +88,7 @@ fn screen_spans_with(
         if fragment.len() > MAX_FRAGMENT_BYTES {
             // Too long to decode and scan within the work cap: dropped.
             capped = true;
+            dropped += 1;
             cuts.push(cut);
             continue;
         }
@@ -100,6 +102,7 @@ fn screen_spans_with(
         if seen.len() >= MAX_FRAGMENTS {
             // Past the work cap a fragment is not scanned: it is dropped.
             capped = true;
+            dropped += 1;
             cuts.push(cut);
             continue;
         }
@@ -124,7 +127,7 @@ fn screen_spans_with(
         text: remove_ranges(body, &cuts),
         matches,
         removed: cuts.len(),
-        dropped: 0,
+        dropped,
     })
 }
 

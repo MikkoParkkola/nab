@@ -260,7 +260,7 @@ impl FetchTool {
                 elapsed,
                 self.headers,
                 &response_headers,
-            );
+            )?;
             write_body_info(&mut output, body_bytes.len(), download_note.as_deref());
 
             let conversion = convert_body_async_with_options(
@@ -366,7 +366,7 @@ impl FetchTool {
                 elapsed,
                 self.headers,
                 &response_headers,
-            );
+            )?;
             write_body_info(&mut output, body_bytes.len(), download_note.as_deref());
 
             let conversion = convert_body_async_with_options(
@@ -544,11 +544,6 @@ impl FetchTool {
 
 // ─── Diff helpers ─────────────────────────────────────────────────────────────
 
-/// Load previous snapshot, compute diff, save new snapshot.
-///
-/// Returns `(formatted_output, has_diff)` where `has_diff` is `true` when
-/// content changed since the last snapshot.  Always saves a fresh snapshot
-/// regardless of whether content changed.
 /// Screen fetched markdown for the MCP surface: the screened text, plus what
 /// the screen changed as one notice per line for the structured result.
 pub(crate) fn screen_fetch_markdown(
@@ -566,10 +561,17 @@ pub(crate) fn screen_fetch_markdown(
 /// The headings extraction dropped, after the content screen; a heading the
 /// screen refuses is left out.
 pub(crate) fn screen_headings(headings: &[String]) -> Vec<String> {
-    // RED stub: headings pass through unscreened.
-    headings.to_vec()
+    headings
+        .iter()
+        .filter_map(|heading| nab::security::guard_server_url(heading, "mcp_heading").ok())
+        .collect()
 }
 
+/// Load previous snapshot, compute diff, save new snapshot.
+///
+/// Returns `(formatted_output, has_diff)` where `has_diff` is `true` when
+/// content changed since the last snapshot.  Always saves a fresh snapshot
+/// regardless of whether content changed.
 fn apply_diff(url: &str, markdown: &str) -> (String, bool) {
     apply_diff_with_store(&SnapshotStore::new(), url, markdown)
 }
@@ -625,15 +627,6 @@ fn trace_fetch_classification(
     }
 }
 
-/// A stored diff baseline after the content screen: an older nab saved it
-/// unscreened, and a diff prints lines of it.
-fn screened_baseline(old: &ContentSnapshot) -> ContentSnapshot {
-    let text = nab::security::guard_fetch_output(&old.text, "mcp_diff_baseline", &old.url)
-        .unwrap_or_default();
-    let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(old.timestamp);
-    ContentSnapshot::new(&old.url, &text, at)
-}
-
 /// Testable variant: same logic as [`apply_diff`] but uses an explicit store.
 pub(crate) fn apply_diff_with_store(
     store: &SnapshotStore,
@@ -650,24 +643,29 @@ pub(crate) fn apply_diff_with_screen(
     markdown: &str,
     screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
 ) -> (String, bool) {
-    let _ = screen;
     let new_snap = ContentSnapshot::new(url, markdown, std::time::SystemTime::now());
 
     let output = match store
         .load_latest_snapshot(url)
-        .map(|old| screened_baseline(&old))
+        .map(|old| screen(&old))
     {
-        Some(old_snap) if old_snap.content_unchanged(&new_snap) => {
+        Some(Some(old_snap)) if old_snap.content_unchanged(&new_snap) => {
             let _ = store.save_snapshot(url, &new_snap);
             "No changes since last fetch".to_owned()
         }
-        Some(old_snap) => {
+        Some(Some(old_snap)) => {
             let _ = store.save_snapshot(url, &new_snap);
             let diff = compute_diff(&old_snap, &new_snap);
             format!(
                 "Changed since last fetch:\n\n{}",
                 format_diff_markdown(&diff)
             )
+        }
+        Some(None) => {
+            // The screen refused the baseline: report it, diff nothing.
+            let _ = store.save_snapshot(url, &new_snap);
+            "The stored baseline was withheld by the content screen; no diff this time."
+                .to_owned()
         }
         None => {
             let _ = store.save_snapshot(url, &new_snap);
@@ -678,6 +676,6 @@ pub(crate) fn apply_diff_with_screen(
         }
     };
 
-    let has_diff = !output.starts_with("No changes") && !output.starts_with("First fetch");
+    let has_diff = output.starts_with("Changed since");
     (output, has_diff)
 }

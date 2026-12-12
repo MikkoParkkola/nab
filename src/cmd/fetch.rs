@@ -1514,9 +1514,8 @@ fn baseline_diff(
     new: &ContentSnapshot,
     screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
 ) -> Option<String> {
-    // Stub (MIK-8749 RED): the baseline is diffed as stored.
-    let _ = screen;
-    Some(format_diff_terminal(&nab::content::diff::compute_diff(old, new)))
+    let old = screen(old)?;
+    Some(format_diff_terminal(&nab::content::diff::compute_diff(&old, new)))
 }
 
 /// The CLI form of [`nab::content::html::emptied_sections_warning`], naming

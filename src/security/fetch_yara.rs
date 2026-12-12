@@ -149,16 +149,26 @@ pub(crate) fn screen_server_text(
             surface,
             url,
             removed = fragments.removed,
+            dropped = fragments.dropped,
             "URL fragment screen removed fragments"
         );
         text = format!(
             "{}{text}",
             crate::security::yara_engine::sanitized_banner(&fragments.matches)
         );
-        notices.push(format!(
-            "⚠️  URL fragment screen removed {} fragment(s) that looked like instructions",
-            fragments.removed
-        ));
+        let flagged = fragments.removed - fragments.dropped;
+        if flagged > 0 {
+            notices.push(format!(
+                "⚠️  URL fragment screen removed {flagged} fragment(s) that looked like instructions"
+            ));
+        }
+        if fragments.dropped > 0 {
+            notices.push(format!(
+                "⚠️  URL fragment screen dropped {} fragment(s) past its scan limit of {}",
+                fragments.dropped,
+                crate::security::hidden_channels::MAX_FRAGMENTS
+            ));
+        }
     }
     Ok(Screened { text, notices })
 }

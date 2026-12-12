@@ -73,9 +73,12 @@ impl ContentSnapshot {
         surface: &str,
         config: &crate::security::yara_engine::FetchGuardConfig,
     ) -> Option<Self> {
-        // Stub (MIK-8749 RED): the baseline is used as stored.
-        let _ = (surface, config);
-        Some(self.clone())
+        let text = crate::security::fetch_yara::guard_fetch_output_with_config(
+            &self.text, surface, &self.url, config,
+        )
+        .ok()?;
+        let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(self.timestamp);
+        Some(Self::new(&self.url, &text, at))
     }
 }
 
