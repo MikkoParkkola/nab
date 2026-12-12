@@ -855,8 +855,8 @@ impl AcceleratedClient {
 
 /// Addresses where DNS filters send blocked names. A client that reaches one
 /// gets a refused or broken TLS handshake from the filter, which reads like a
-/// TLS bug. Each entry needs evidence (MIK-9873: AdGuard's block host, whose
-/// reverse name is `dns.adguard-dns.com`).
+/// TLS bug. Each entry needs evidence (MIK-9873: the block host of `AdGuard`,
+/// whose reverse name is `dns.adguard-dns.com`).
 const DNS_FILTER_SINKHOLES: [std::net::IpAddr; 1] = [std::net::IpAddr::V4(
     std::net::Ipv4Addr::new(94, 140, 14, 33),
 )];
@@ -2389,6 +2389,14 @@ mod tests {
         text.parse().expect("socket address")
     }
 
+    /// A plain client built the way every nab client is (the repo bans
+    /// `reqwest::Client::new`).
+    fn test_client() -> Client {
+        crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+            .build()
+            .unwrap()
+    }
+
     #[test]
     fn a_dns_filter_sinkhole_is_named_as_such() {
         for text in ["94.140.14.33:443", "[::ffff:94.140.14.33]:443"] {
@@ -2416,7 +2424,7 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = closed.local_addr().unwrap();
         drop(closed);
-        let error = Client::new()
+        let error = test_client()
             .get(format!("http://{addr}/"))
             .send()
             .await
@@ -2445,7 +2453,7 @@ mod tests {
     #[tokio::test]
     async fn an_error_that_is_not_a_connect_error_is_left_alone() {
         // A request that cannot even be built: no connection is attempted.
-        let error = Client::new()
+        let error = test_client()
             .get("not a url")
             .send()
             .await
@@ -2492,8 +2500,8 @@ mod tests {
         // address nab resolved is not the one used: no claim.
         let (_, addr) = refused_connect_error().await;
         let url = format!("http://refused.test:{}/x", addr.port());
-        let plain = Client::new();
-        let no_redirect = Client::builder()
+        let plain = test_client();
+        let no_redirect = crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
