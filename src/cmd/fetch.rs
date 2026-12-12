@@ -227,26 +227,20 @@ fn llms_txt_applies(cfg: &FetchConfig, cookie_header: &str, env_proxy: bool) -> 
         && cfg.warmup_url.is_none()
 }
 
-/// The proxy the HTTP client takes from the environment: the first variable
-/// that is set and not blank, in the client's own order (`get` looks a
-/// variable up).
-fn env_proxy_from(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+/// Whether a proxy is set in the environment, in any variable the HTTP client
+/// reads (`get` looks a variable up). An empty value counts as unset. Temporary:
+/// once PR 514's `env_proxy()` is on main, the gate uses that and this goes.
+fn env_proxy_set(get: impl Fn(&str) -> Option<String>) -> bool {
     [
-        "HTTPS_PROXY",
         "HTTP_PROXY",
-        "ALL_PROXY",
-        "https_proxy",
         "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
         "all_proxy",
     ]
     .iter()
-    .find_map(|name| get(name).filter(|value| !value.trim().is_empty()))
-}
-
-/// The proxy named in the process environment, if any. `build_client` uses
-/// it, and so does the llms.txt gate, so the two cannot disagree.
-fn env_proxy() -> Option<String> {
-    env_proxy_from(|name| std::env::var(name).ok())
+    .any(|name| get(name).is_some_and(|value| !value.trim().is_empty()))
 }
 
 /// The response the normal pipeline takes for a llms.txt copy, or `None` when
@@ -451,19 +445,23 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // only supplies a substitute body: the fetch below is skipped, and the
     // normal pipeline (conversion, screen, save, output) handles the text as
     // it would any response. A refused, failed or slow lookup is silent.
-    let llms_copy =
-        if plain_markdown_get && llms_txt_applies(cfg, &cookie_header, env_proxy().is_some()) {
-            let found =
-                nab::site::llms_txt::from_site(&cfg.url, &client, non_empty(&cookie_header)).await;
-            found.and_then(|found| {
-                llms_substitute(&found.markdown, |text| {
-                    nab::security::guard_fetch_output_with_notice(text, "cli_fetch", &cfg.url)
-                        .map(|_| ())
-                })
+    let llms_copy = if plain_markdown_get
+        && llms_txt_applies(
+            cfg,
+            &cookie_header,
+            env_proxy_set(|name| std::env::var(name).ok()),
+        ) {
+        let found =
+            nab::site::llms_txt::from_site(&cfg.url, &client, non_empty(&cookie_header)).await;
+        found.and_then(|found| {
+            llms_substitute(&found.markdown, |text| {
+                nab::security::guard_fetch_output_with_notice(text, "cli_fetch", &cfg.url)
+                    .map(|_| ())
             })
-        } else {
-            None
-        };
+        })
+    } else {
+        None
+    };
 
     // FETCH-STEP: generic-fetch
     let markdown = !cfg.raw_html;
@@ -1881,7 +1879,12 @@ pub(super) fn build_client(
     let proxy_url = proxy
         .map(String::from)
         .or_else(|| tor.then(|| TOR_PROXY_URL.to_owned()))
-        .or_else(env_proxy);
+        .or_else(|| std::env::var("HTTPS_PROXY").ok())
+        .or_else(|| std::env::var("HTTP_PROXY").ok())
+        .or_else(|| std::env::var("ALL_PROXY").ok())
+        .or_else(|| std::env::var("https_proxy").ok())
+        .or_else(|| std::env::var("http_proxy").ok())
+        .or_else(|| std::env::var("all_proxy").ok());
 
     if let Some(ref purl) = proxy_url {
         match build_client_with_proxy(purl, no_redirect) {
@@ -1935,7 +1938,7 @@ mod tests {
     use super::{
         FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat, TOR_PROXY_URL,
         WafMode, build_client, build_fetch_diagnostics, emptied_sections_diagnostic,
-        enrich_with_ocr_using, env_proxy_from, json_output, llms_substitute, llms_txt_applies,
+        enrich_with_ocr_using, env_proxy_set, json_output, llms_substitute, llms_txt_applies,
     };
 
     /// A plain `GET` of one URL with every option at its default.
@@ -2062,36 +2065,26 @@ mod tests {
         }
     }
 
-    /// The proxy the client takes from the environment: the first non-empty
-    /// variable, in the client's own order.
+    /// The HTTP client reads these variables, so a probe sent through it would
+    /// go through a proxy the user did not name on the command line.
     #[test]
-    fn env_proxy_uses_the_clients_variable_order_and_skips_empty_values() {
-        assert_eq!(env_proxy_from(|_: &str| None), None);
-        let all = |name: &str| Some(format!("p-{name}"));
-        assert_eq!(env_proxy_from(all).as_deref(), Some("p-HTTPS_PROXY"));
-        let order = [
-            "HTTPS_PROXY",
+    fn env_proxy_set_sees_every_variable_the_client_reads() {
+        assert!(!env_proxy_set(|_: &str| None));
+        for var in [
             "HTTP_PROXY",
-            "ALL_PROXY",
-            "https_proxy",
             "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
             "all_proxy",
-        ];
-        for (at, expected) in order.iter().enumerate() {
-            let only_later = |name: &str| order[at..].contains(&name).then(|| format!("p-{name}"));
-            assert_eq!(env_proxy_from(only_later), Some(format!("p-{expected}")));
+        ] {
+            let set = env_proxy_set(|name: &str| {
+                (name == var).then(|| "http://127.0.0.1:3128".to_string())
+            });
+            assert!(set, "{var}");
+            let empty = env_proxy_set(|name: &str| (name == var).then(String::new));
+            assert!(!empty, "{var} set but empty");
         }
-        // An empty or blank value is skipped, not used.
-        let empty_first = |name: &str| match name {
-            "HTTPS_PROXY" => Some(String::new()),
-            "HTTP_PROXY" => Some("  ".to_string()),
-            "ALL_PROXY" => Some("http://127.0.0.1:3128".to_string()),
-            _ => None,
-        };
-        assert_eq!(
-            env_proxy_from(empty_first).as_deref(),
-            Some("http://127.0.0.1:3128")
-        );
     }
 
     #[test]
