@@ -3660,6 +3660,44 @@ pub(crate) mod tests {
         assert_eq!(found, Some(("u".to_string(), "p".to_string())));
     }
 
+    /// A lookup that runs `op` past its deadline must not leave the process
+    /// running: its blocking thread would otherwise hold up runtime shutdown.
+    /// The fake `op` records its pid, then sleeps far longer than the deadline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lookup_past_its_deadline_kills_the_op_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("echo $$ > {}; exec sleep 5", pid_file.display());
+        let find: BasicAuthLookup = std::sync::Arc::new(move |_| {
+            let mut fake_op = std::process::Command::new("sh");
+            fake_op.args(["-c", &script]);
+            // Every `op` call of the real lookup goes through `op_output`.
+            let _ = crate::auth::op_output(&mut fake_op);
+            None
+        });
+        let started = std::time::Instant::now();
+        let found = lookup_credentials(
+            find,
+            "https://s.example/".into(),
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!(found, None);
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(
+            !alive,
+            "the op process {} outlived its deadline",
+            pid.trim()
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
     #[tokio::test]
     async fn a_dialog_chrome_refuses_to_answer_is_noted_and_does_not_fail_the_render() {
         let script = Peer {

@@ -31,6 +31,19 @@ fn mcp_cli_command() -> OsString {
     std::env::var_os(MCP_CLI_BIN_ENV).unwrap_or_else(|| OsString::from("mcp-cli"))
 }
 
+/// Runs `f` with every `op` call on this thread bound by `deadline` (see
+/// [`op_output`]), then restores the previous bound.
+#[allow(dead_code)] // RED stub: the lookup does not set a bound yet
+pub(crate) fn with_op_deadline<T>(_deadline: std::time::Instant, f: impl FnOnce() -> T) -> T {
+    f()
+}
+
+/// Runs an `op` command to completion and captures its output.
+#[allow(dead_code)] // RED stub: only the test calls it yet
+pub(crate) fn op_output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    cmd.output()
+}
+
 /// OTP (One-Time Password) with source information.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OtpCode {
