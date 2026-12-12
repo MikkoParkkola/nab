@@ -307,8 +307,36 @@ mod tests {
             "{message}"
         );
         assert!(
-            message.contains("--render"),
-            "names the next step: {message}"
+            message.contains("--render https://astralcodexten.substack.com/p/still-alive"),
+            "names the next step with the real URL: {message}"
+        );
+    }
+
+    /// Substack pages sit behind Cloudflare, so even a normal page carries the
+    /// passive `jsd` script; that script is not a challenge.
+    const PASSIVE_CF_SCRIPT: &str =
+        r#"<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></body>"#;
+
+    #[test]
+    fn a_short_post_with_the_passive_cloudflare_script_is_not_a_challenge() {
+        let url = "https://writer.substack.com/p/a-two-line-note";
+        let body = ["Two short sentences, no more. That is the whole post."];
+        let html =
+            substack_fixture("A two line note", &body, 1).replace("</body>", PASSIVE_CF_SCRIPT);
+        let content = site_content_from_html(&html, url).expect("a short post is still a post");
+        assert!(content.markdown.contains(body[0]), "{}", content.markdown);
+    }
+
+    #[test]
+    fn a_short_paywall_teaser_is_not_a_challenge() {
+        let url = "https://writer.substack.com/p/members-only";
+        let body = ["This post is for paid subscribers. Subscribe to continue reading."];
+        let html = substack_fixture("Members only", &body, 1).replace("</body>", PASSIVE_CF_SCRIPT);
+        let content = site_content_from_html(&html, url).expect("a teaser is not a challenge");
+        assert!(
+            content.markdown.contains("paid subscribers"),
+            "{}",
+            content.markdown
         );
     }
 
