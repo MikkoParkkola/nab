@@ -154,8 +154,9 @@ impl std::fmt::Display for ReaderRefused {
             )
         } else {
             f.write_str(
-                ". If the page needs a login, log in in your browser and retry \
-                 with --cookies <browser>, or try again later.",
+                ". The page may need a login: sign in with your browser, then retry \
+                 with --cookies <browser> (if you already did, check that nab can \
+                 read that browser's cookie store), or try again later.",
             )
         }
     }
