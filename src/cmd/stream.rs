@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use nab::stream::providers::{DrProvider, NrkProvider, SvtProvider, YleProvider};
 
 use super::{resolve_browser_name, resolve_cookie_source};
 
@@ -82,7 +83,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         StreamBackend, StreamProvider, StreamQuality,
         backend::StreamConfig,
         backends::{FfmpegBackend, NativeHlsBackend},
-        providers::{DrProvider, GenericHlsProvider, NrkProvider, SvtProvider, YleProvider},
+        providers::GenericHlsProvider,
     };
     use std::collections::HashMap;
     use std::process::Stdio;
@@ -104,9 +105,12 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
              Available sources: {}\n\
              Or pass a direct stream URL (http/https with .m3u8/.mpd extension)",
             cfg.source,
-            SOURCE_NAMES.join(", ")
+            source_list()
         );
     };
+    // Providers match programme URLs by scheme and host: give them the
+    // canonical form, not what was typed.
+    let id = normalise_programme_url(kind, &cfg.id);
     let provider: Box<dyn StreamProvider> = match kind {
         Source::Yle => Box::new(YleProvider::new()?),
         Source::Svt => Box::new(SvtProvider::new()?),
@@ -122,16 +126,16 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
 
     // List episodes mode
     if cfg.list_episodes {
-        diag!("📋 Listing episodes for: {}", cfg.id);
-        let series = provider.list_series(&cfg.id).await?;
+        diag!("📋 Listing episodes for: {id}");
+        let series = provider.list_series(&id).await?;
         let mut stdout = std::io::stdout().lock();
         write_series_listing(&mut stdout, &series)?;
         return Ok(());
     }
 
     // Get stream info
-    diag!("📡 Fetching stream info for: {}", cfg.id);
-    let stream_info = provider.get_stream_info(&cfg.id).await?;
+    diag!("📡 Fetching stream info for: {id}");
+    let stream_info = provider.get_stream_info(&id).await?;
 
     // Info only mode
     if cfg.info_only {
@@ -199,7 +203,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     let manifest_url = if kind == Source::Yle {
         diag!("🔄 Getting fresh manifest URL via yle-dl...");
         let yle_provider = YleProvider::new()?;
-        match yle_provider.get_fresh_manifest_url(&cfg.id).await {
+        match yle_provider.get_fresh_manifest_url(&id).await {
             Ok(url) => {
                 diag!("   ✅ Got fresh URL");
                 url
@@ -415,48 +419,75 @@ enum Source {
 
 /// The id a `nab stream` call uses: the second argument, or the first when
 /// that is itself a URL.
-pub fn resolve_stream_id(_source: &str, id: Option<String>) -> Result<String> {
-    Ok(id.unwrap_or_default())
+pub fn resolve_stream_id(source: &str, id: Option<String>) -> Result<String> {
+    match id {
+        Some(id) => Ok(id),
+        None if source.to_ascii_lowercase().starts_with("http")
+            || service_for_host(source).is_some() =>
+        {
+            Ok(source.to_string())
+        }
+        None => anyhow::bail!(
+            "`nab stream {source}` needs an <ID> (a programme id or URL), or pass the URL alone."
+        ),
+    }
 }
 
 /// A recognised programme URL (scheme optional or upper-case) as a canonical
-/// `https://` URL; bare ids and other text unchanged.
-fn normalise_programme_url(_source: Source, id: &str) -> String {
-    id.to_string()
+/// `https://` URL, so every provider gets what it matches on; bare ids, paths'
+/// case and other text are unchanged. Yle and generic input is left as typed.
+fn normalise_programme_url(source: Source, id: &str) -> String {
+    if matches!(source, Source::Yle | Source::Generic) {
+        return id.to_string();
+    }
+    match canonical_url(id) {
+        Some(url) if service_for_host(id).is_some() => url.to_string(),
+        _ => id.to_string(),
+    }
 }
 
 /// The accepted source names and aliases, for the unrecognised-source message.
 fn source_list() -> String {
-    SOURCE_NAMES.join(", ")
+    SOURCES
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
-/// Source names `nab stream` accepts; the unrecognised-source message lists these.
-const SOURCE_NAMES: [&str; 5] = ["yle", "svt", "nrk", "dr", "generic"];
+/// Source names and aliases `nab stream` accepts, and what each routes to.
+/// The unrecognised-source message and `select_source` both read this.
+const SOURCES: [(&str, Source); 7] = [
+    ("yle", Source::Yle),
+    ("svt", Source::Svt),
+    ("nrk", Source::Nrk),
+    ("dr", Source::Dr),
+    ("generic", Source::Generic),
+    ("hls", Source::Generic),
+    ("dash", Source::Generic),
+];
 
 /// Pick the provider from the `source` argument, and from `id` when the source
 /// is not a known name. `None` means nothing routes.
 fn select_source(source: &str, id: &str) -> Option<Source> {
-    match source.to_lowercase().as_str() {
-        "yle" => Some(Source::Yle),
-        "svt" => Some(Source::Svt),
-        "nrk" => Some(Source::Nrk),
-        "dr" => Some(Source::Dr),
-        "generic" | "hls" | "dash" => Some(Source::Generic),
-        url if url.starts_with("http") => Some(service_for_host(url).unwrap_or(Source::Generic)),
-        _ => {
-            if let Some(service) = service_for_host(id) {
-                Some(service)
-            } else if id.starts_with("1-") {
-                Some(Source::Yle)
-            } else if std::path::Path::new(id.split('?').next().unwrap_or(id))
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("mpd"))
-            {
-                Some(Source::Generic)
-            } else {
-                None
-            }
-        }
+    let lower = source.to_lowercase();
+    if let Some((_, kind)) = SOURCES.iter().find(|(name, _)| *name == lower) {
+        return Some(*kind);
+    }
+    if lower.starts_with("http") {
+        return Some(service_for_host(source).unwrap_or(Source::Generic));
+    }
+    if let Some(service) = service_for_host(id) {
+        Some(service)
+    } else if id.starts_with("1-") {
+        Some(Source::Yle)
+    } else if std::path::Path::new(id.split('?').next().unwrap_or(id))
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("mpd"))
+    {
+        Some(Source::Generic)
+    } else {
+        None
     }
 }
 
@@ -535,9 +566,9 @@ fn parse_duration(s: &str) -> Result<u64> {
     Ok(total_secs)
 }
 
-/// The service whose site `url` (scheme optional, as `--id` may omit it) is on.
-/// Decided on the host part, never on a substring of the whole text.
-fn service_for_host(url: &str) -> Option<Source> {
+/// `url` (scheme optional or upper-case, as `--id` may omit it) as a parsed
+/// http(s) URL.
+fn canonical_url(url: &str) -> Option<url::Url> {
     // A scheme is a `://` before any path, query or fragment character.
     let has_scheme = url
         .find("://")
@@ -548,15 +579,25 @@ fn service_for_host(url: &str) -> Option<Source> {
         format!("https://{url}")
     };
     let parsed = url::Url::parse(&with_scheme).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return None;
-    }
-    match parsed.host_str()? {
-        "areena.yle.fi" | "arenan.yle.fi" => Some(Source::Yle),
-        "svtplay.se" | "www.svtplay.se" => Some(Source::Svt),
-        "tv.nrk.no" | "radio.nrk.no" | "nrk.no" | "www.nrk.no" => Some(Source::Nrk),
-        "dr.dk" | "www.dr.dk" => Some(Source::Dr),
-        _ => None,
+    matches!(parsed.scheme(), "http" | "https").then_some(parsed)
+}
+
+/// The service whose programme pages `url` is one of, by the provider's own
+/// URL rule (host and path) on the parsed URL, never on a substring of the
+/// text.
+fn service_for_host(url: &str) -> Option<Source> {
+    let url = canonical_url(url)?;
+    let url = url.as_str();
+    if YleProvider::matches_url(url) {
+        Some(Source::Yle)
+    } else if SvtProvider::matches_url(url) {
+        Some(Source::Svt)
+    } else if NrkProvider::matches_url(url) {
+        Some(Source::Nrk)
+    } else if DrProvider::matches_url(url) {
+        Some(Source::Dr)
+    } else {
+        None
     }
 }
 
@@ -565,9 +606,8 @@ mod tests {
     use std::io::{self, Write};
 
     use super::{
-        SOURCE_NAMES, Source, experimental_notice, normalise_programme_url, provider_headers,
-        resolve_stream_id, select_source, service_for_host, source_list, write_series_listing,
-        write_stream_info,
+        Source, experimental_notice, normalise_programme_url, provider_headers, resolve_stream_id,
+        select_source, service_for_host, source_list, write_series_listing, write_stream_info,
     };
     use nab::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo};
 
@@ -715,17 +755,6 @@ mod tests {
         ] {
             assert_eq!(pick("auto", url), None, "as id: {url}");
             assert_eq!(pick(url, "x"), Some(Source::Generic), "as source: {url}");
-        }
-    }
-
-    #[test]
-    fn unrecognised_source_message_lists_exactly_the_routed_names() {
-        assert_eq!(
-            &SOURCE_NAMES[..],
-            &["yle", "svt", "nrk", "dr", "generic"][..]
-        );
-        for name in SOURCE_NAMES {
-            assert_ne!(pick(name, "x"), None, "{name}");
         }
     }
 

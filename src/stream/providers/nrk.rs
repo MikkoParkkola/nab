@@ -79,6 +79,15 @@ impl NrkProvider {
         }
     }
 
+    /// Whether `url` is an NRK TV or radio programme page (not NRK news).
+    /// `nab stream` routes on this, so it and `matches` cannot disagree.
+    pub fn matches_url(url: &str) -> bool {
+        use crate::util::http_url_on_host;
+        http_url_on_host(url, &["tv.nrk.no", "radio.nrk.no"]).is_some()
+            || http_url_on_host(url, &["nrk.no", "www.nrk.no"])
+                .is_some_and(|u| u.path() == "/tv" || u.path().starts_with("/tv/"))
+    }
+
     /// Whether NRK lets this network watch `/program/<id>`. Metadata only:
     /// no manifest is read.
     pub(crate) async fn access(&self, url: &str) -> Result<Access> {
@@ -208,10 +217,7 @@ impl StreamProvider for NrkProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        use crate::util::http_url_on_host;
-        http_url_on_host(url, &["tv.nrk.no", "radio.nrk.no"]).is_some()
-            || http_url_on_host(url, &["nrk.no", "www.nrk.no"])
-                .is_some_and(|u| u.path() == "/tv" || u.path().starts_with("/tv/"))
+        Self::matches_url(url)
     }
 
     async fn get_stream_info(&self, id: &str) -> Result<StreamInfo> {

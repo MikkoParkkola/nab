@@ -90,10 +90,12 @@ impl DrProvider {
         let value: serde_json::Value =
             serde_json::from_str(json).context("Failed to parse DR page API response")?;
         // The page API puts the item at the top level (current host) or under
-        // the first entry (the older host's shape).
+        // the first entry (the older host's shape); a non-object candidate
+        // (null) does not hide the other.
         let item = value
             .pointer("/item")
-            .or_else(|| value.pointer("/entries/0/item"))
+            .filter(|v| v.is_object())
+            .or_else(|| value.pointer("/entries/0/item").filter(|v| v.is_object()))
             .ok_or_else(|| anyhow!("DR page API response has no item"))?;
         let flag = item.pointer("/customFields/IsGeoRestricted");
         let restricted = flag.and_then(|f| {
@@ -126,8 +128,9 @@ impl DrProvider {
         };
         // The series id is the `slug_id` the page path ends in, so it can be
         // handed back to `list_series`. A show page's first item can be its
-        // latest season (live: type `season`), so the show id is the numeric
-        // end of that slug, not the item's own id.
+        // latest season (live: type `season`). Episodes name their show by
+        // its UUID (`showId`), which the season item and `item.show` carry;
+        // the numeric end of the slug is the older host's key.
         let path = text(&value, "path").unwrap_or_default();
         let slug = path
             .rsplit('/')
@@ -135,12 +138,18 @@ impl DrProvider {
             .unwrap_or_else(|| text(item, "id").unwrap_or_default());
         let is_show_page = path.starts_with("/serie/");
         let show_id = if is_show_page {
-            slug.rsplit('_').next().unwrap_or(slug)
+            text(item, "showId")
+                .or_else(|| item.pointer("/show/id").and_then(serde_json::Value::as_str))
+                .unwrap_or_else(|| slug.rsplit('_').next().unwrap_or(slug))
         } else {
             text(item, "id").unwrap_or_default()
         };
+        // Episodes of the page's own season carry no season number; the
+        // season item has it.
+        let season = text(item, "seasonId")
+            .zip(number(item, "seasonNumber").and_then(|n| u32::try_from(n).ok()));
         let mut episodes = Vec::new();
-        collect_episodes(&value, show_id, &mut episodes);
+        collect_episodes(&value, show_id, season, &mut episodes);
         episodes.sort_by_key(|e| (e.season_number, e.episode_number));
         let series = (is_show_page || text(item, "type") == Some("show")).then(|| SeriesInfo {
             id: slug.to_string(),
@@ -177,36 +186,64 @@ impl DrProvider {
     }
 
     /// The HLS stream URL to play from the `/items/<id>/videos` answer: the
-    /// first clear (no DRM) standard-video HLS stream.
+    /// first standard-video HLS stream that is clear (DRM absent, null or the
+    /// string `None`) and has an http(s) URL.
     fn stream_url_from_json(json: &str) -> Result<String> {
         let entries: serde_json::Value =
             serde_json::from_str(json).context("Failed to parse DR stream answer")?;
+        let is_clear = |e: &serde_json::Value| match e.get("drm") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::String(s)) => s.eq_ignore_ascii_case("none"),
+            Some(_) => false,
+        };
+        let http_url = |e: &serde_json::Value| {
+            let url = text(e, "url")?;
+            matches!(url::Url::parse(url), Ok(u) if matches!(u.scheme(), "http" | "https"))
+                .then(|| url.to_string())
+        };
         entries
             .as_array()
             .into_iter()
             .flatten()
-            .find(|e| {
+            .filter(|e| {
                 text(e, "accessService") == Some("StandardVideo")
                     && text(e, "deliveryType") == Some("Stream")
                     && text(e, "format") == Some("HLS")
-                    && text(e, "drm").is_none_or(|d| d.eq_ignore_ascii_case("none"))
+                    && is_clear(e)
             })
-            .and_then(|e| text(e, "url"))
-            .map(str::to_string)
+            .find_map(http_url)
             .ok_or_else(|| anyhow!("DR listed no clear HLS stream for this programme"))
     }
 
-    /// The named error for a refused stream request. DR answers 404 "Cannot
-    /// find the free offer" when the programme is not offered to this network.
-    fn is_item_id(_s: &str) -> bool {
-        false
+    /// Whether `s` is a canonical DR item id (a UUID, as `--list` prints).
+    fn is_item_id(s: &str) -> bool {
+        s.len() == 36
+            && s.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
     }
 
+    /// Whether `url` is a DR TV page. `nab stream` routes on this.
+    pub fn matches_url(url: &str) -> bool {
+        crate::util::http_url_on_host(url, &["dr.dk", "www.dr.dk"]).is_some_and(|u| {
+            let path = u.path();
+            path.starts_with("/drtv") || path.starts_with("/tv")
+        })
+    }
+
+    /// The named error for a refused stream request. DR answers 404 "Cannot
+    /// find the free offer" when the programme is not offered to this network;
+    /// only that answer is called a likely geo restriction. The body is never
+    /// echoed.
     fn videos_error(status: u16, body: &str) -> anyhow::Error {
-        if status == 404 {
+        if status == 404
+            && body
+                .to_ascii_lowercase()
+                .contains("cannot find the free offer")
+        {
             anyhow!(
-                "DR has no stream for this programme here (DR answered 404: {}). This is likely a geo restriction: DR serves most programmes in Denmark only.",
-                body.trim().trim_matches('"')
+                "DR has no stream for this programme here (DR answered 404 \"Cannot find the free offer\"). This is likely a geo restriction: DR serves most programmes in Denmark only."
             )
         } else {
             anyhow!("DR stream request failed: HTTP {status}")
@@ -227,18 +264,27 @@ impl StreamProvider for DrProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        crate::util::http_url_on_host(url, &["dr.dk", "www.dr.dk"]).is_some_and(|u| {
-            let path = u.path();
-            path.starts_with("/drtv") || path.starts_with("/tv")
-        })
+        Self::matches_url(url)
     }
 
     /// Experimental (owner decision 2026-12-12): the stream call is the DRTV
     /// web player's anonymous one, built from its bundle; it is untested by
     /// the maintainers outside Denmark, where it answered 404 "Cannot find the
-    /// free offer". The title and length come from the page API.
+    /// free offer". The title and length come from the page API; a bare item
+    /// id (as `--list` prints) goes straight to the stream call.
     async fn get_stream_info(&self, id: &str) -> Result<StreamInfo> {
-        let page = self.page(id).await?;
+        let page = if Self::is_item_id(id) {
+            DrPage {
+                title: None,
+                series: None,
+                access: Access::Unknown("DR item id given, page not read".to_string()),
+                item_id: Some(id.to_string()),
+                description: None,
+                duration_seconds: None,
+            }
+        } else {
+            self.page(id).await?
+        };
         let item_id = page
             .item_id
             .ok_or_else(|| anyhow!("DR page {id} has no programme id"))?;
@@ -258,8 +304,8 @@ impl StreamProvider for DrProvider {
             return Err(Self::videos_error(status.as_u16(), &body));
         }
         Ok(StreamInfo {
+            title: page.title.unwrap_or_else(|| item_id.clone()),
             id: item_id,
-            title: page.title.unwrap_or_default(),
             description: page.description,
             duration_seconds: page.duration_seconds,
             manifest_url: Self::stream_url_from_json(&body)?,
@@ -300,8 +346,14 @@ fn number(item: &serde_json::Value, key: &str) -> Option<u64> {
 
 /// Every `episode` object of show `show_id` below `value`, once each. Related
 /// and recommended lists on the page carry other shows' episodes; their
-/// `showId` tells them apart.
-fn collect_episodes(value: &serde_json::Value, show_id: &str, out: &mut Vec<EpisodeInfo>) {
+/// `showId` tells them apart. `season` is the page's own season (id and
+/// number): its episodes carry no season number of their own.
+fn collect_episodes(
+    value: &serde_json::Value,
+    show_id: &str,
+    season: Option<(&str, u32)>,
+    out: &mut Vec<EpisodeInfo>,
+) {
     match value {
         serde_json::Value::Object(map) => {
             if text(value, "type") == Some("episode")
@@ -309,13 +361,19 @@ fn collect_episodes(value: &serde_json::Value, show_id: &str, out: &mut Vec<Epis
                 && let (Some(id), Some(title)) = (text(value, "id"), text(value, "title"))
                 && !out.iter().any(|e| e.id == id)
             {
+                let season_number = number(value, "seasonNumber")
+                    .and_then(|n| u32::try_from(n).ok())
+                    .or_else(|| {
+                        season
+                            .filter(|(season_id, _)| text(value, "seasonId") == Some(*season_id))
+                            .map(|(_, n)| n)
+                    });
                 out.push(EpisodeInfo {
                     id: id.to_string(),
                     title: title.to_string(),
                     episode_number: number(value, "episodeNumber")
                         .and_then(|n| u32::try_from(n).ok()),
-                    season_number: number(value, "seasonNumber")
-                        .and_then(|n| u32::try_from(n).ok()),
+                    season_number,
                     duration_seconds: number(value, "duration"),
                     publish_date: value
                         .pointer("/customFields/AvailableFrom")
@@ -325,12 +383,12 @@ fn collect_episodes(value: &serde_json::Value, show_id: &str, out: &mut Vec<Epis
                 });
             }
             for v in map.values() {
-                collect_episodes(v, show_id, out);
+                collect_episodes(v, show_id, season, out);
             }
         }
         serde_json::Value::Array(items) => {
             for v in items {
-                collect_episodes(v, show_id, out);
+                collect_episodes(v, show_id, season, out);
             }
         }
         _ => {}

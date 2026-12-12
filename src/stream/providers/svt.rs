@@ -30,6 +30,14 @@ impl SvtProvider {
         Ok(Self { client })
     }
 
+    /// Whether `url` is an SVT Play page. `nab stream` routes on this.
+    pub fn matches_url(url: &str) -> bool {
+        use crate::util::http_url_on_host;
+        http_url_on_host(url, &["svtplay.se", "www.svtplay.se"]).is_some()
+            || http_url_on_host(url, &["svt.se", "www.svt.se"])
+                .is_some_and(|u| u.path().starts_with("/play"))
+    }
+
     /// Extract video ID from URL or return as-is if already an ID
     /// URLs: <https://www.svtplay.se/video/ABC123/title-slug>
     /// URLs: <https://www.svtplay.se/ABC123>
@@ -177,10 +185,7 @@ impl StreamProvider for SvtProvider {
     }
 
     fn matches(&self, url: &str) -> bool {
-        use crate::util::http_url_on_host;
-        http_url_on_host(url, &["svtplay.se", "www.svtplay.se"]).is_some()
-            || http_url_on_host(url, &["svt.se", "www.svt.se"])
-                .is_some_and(|u| u.path().starts_with("/play"))
+        Self::matches_url(url)
     }
 
     async fn get_stream_info(&self, id: &str) -> Result<StreamInfo> {

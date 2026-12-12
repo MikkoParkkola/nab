@@ -60,7 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `nab stream svt`, `nab stream nrk` and `nab stream dr` now run instead of
   failing with "Unknown source", and an svtplay.se, tv.nrk.no or dr.dk URL
-  picks its service. The Yle-only request headers (Areena Referer/Origin,
+  picks its service. The URL alone is enough (`nab stream <url>`), and the
+  unknown-source message lists every name and alias. The Yle-only request headers (Areena Referer/Origin,
   Finnish address, yle.fi cookies) are no longer sent to other services.
   DR's old stream API is gone, so `nab stream dr` now uses the call DR's web
   player makes; this is experimental and unverified outside Denmark (from
