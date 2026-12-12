@@ -451,11 +451,11 @@ enum Commands {
 
     /// Stream media from various providers
     Stream {
-        /// Provider or URL (yle, youtube, or direct URL)
+        /// Provider or URL: yle, svt, nrk, dr (experimental), generic, or a direct stream URL
         source: String,
 
-        /// Program/video ID or URL
-        id: String,
+        /// Program/video ID or URL (optional when the first argument is a URL)
+        id: Option<String>,
 
         /// Output destination (- for stdout, path for file)
         #[arg(short, long, default_value = "-")]
@@ -1255,6 +1255,7 @@ async fn run_cli() -> Result<()> {
                 ffmpeg_opts,
                 player,
             } => {
+                let id = cmd::resolve_stream_id(&source, id)?;
                 let cfg = cmd::StreamCmdConfig {
                     source,
                     id,
