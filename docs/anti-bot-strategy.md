@@ -36,7 +36,41 @@ Two checks run on the ordinary `nab fetch` path, independent of the tiers above.
 
 **Bot-trap scoring, opt-in.** `--detect-labyrinth` scores the body for Cloudflare AI Labyrinth-style traps: hidden-link density, topic drift between title and body, `noindex` on a heavy page, sentence-length variance, and link-graph fanout to auto-generated-looking targets (`src/detect/labyrinth.rs`). A page classified as a trap is not returned or saved; the fetch exits with `NabError::LabyrinthDetected`. Off by default because it costs a few milliseconds per fetch.
 
+## Where nab runs JavaScript, and the fingerprint rule (MIK-6957)
+
+nab's HTTP fetch (`nab fetch`, `impersonate_client.rs`) runs no page JavaScript: it copies a browser's TLS and header fingerprint and nothing more. That is not the whole of nab, so "nab renders no JS" is not true and is not claimed anywhere. Three paths run page JS:
+
+| Path | What runs the JS | Whose fingerprint |
+|------|------------------|-------------------|
+| `nab browser` and `nab fetch --render`; `--render-dom` too, in a build with `--features browser` | A Chrome you point nab at over CDP (`src/render_session.rs`, loopback only) | That Chrome's own, untouched. nab sends no user-agent or OS override (no `Network.setUserAgentOverride` or `Emulation.*` call in `src/`). |
+| `nab spa` and login form extraction | The embedded QuickJS engine, with `inject_minimal_dom` (`src/js_engine.rs:131`) | None claimed: `navigator.userAgent` is `MicroFetch/1.0`, deliberately honest. |
+| The full DOM shim `inject_full_dom` (`src/js_engine.rs:121`, feature `js-dom-full`, default on) | QuickJS, meant for vendor WAF challenge scripts | It claims macOS Chrome/131. It is compiled in but has **no production caller**: the WAF JS solver is not wired (`src/cmd/fetch.rs`, "js solver not yet wired in CLI"), and only tests call it. |
+
+### Why a claimed OS must match the machine that runs the JS
+
+Since Chrome 148 (V8 14.8.57), `Math.tanh` and every CSS trigonometric function, and part of Web Audio, call the host's C maths library. glibc, Apple `libsystem_m` and Windows UCRT disagree in the last bit on roughly a quarter of inputs, so one `Math.tanh(0.8)` tells a site which OS really computed it, and contradicts a spoofed user agent. Where the leak is (Scrapfly Engineering, "Your Browser Does Math Differently on Every OS, and Anti-Bot Systems Read the Bits", 12 July 2026; read from the Internet Archive copy [web.archive.org/web/20261114211029/https://scrapfly.dev/posts/browser-math-os-fingerprint/](https://web.archive.org/web/20261114211029/https://scrapfly.dev/posts/browser-math-os-fingerprint/)):
+
+| Operation | JS `Math.*` | CSS `calc()` | Web Audio |
+|-----------|-------------|--------------|-----------|
+| `sin` `cos` `tan` `asin` `acos` `atan` `atan2` | V8 bundled (same everywhere) | **host libm** | Accelerate on Mac, scalar `sin` in the compressor |
+| `tanh` | **host libm** | none | not used |
+| `exp` `log` `log2` `log10` `pow` | V8 bundled | **host libm** | scalar in the compressor |
+| `sqrt`, `+ - * /` | hardware | hardware | hardware |
+
+WASM math is identical on every OS. QuickJS is a C engine, so its `Math.*` presumably calls the host libm too; that is not measured.
+
+### Rule NAB-FP.2
+
+No render or JS path may present a user agent or OS other than the one its engine runs on, unless it first reproduces that OS's maths, canvas and audio output bit for bit. In practice:
+
+1. No `Network.setUserAgentOverride`, `Emulation.*` or `userAgentData` override on any CDP path.
+2. No change to the QuickJS identity (`inject_minimal_dom`, `inject_full_dom`) that claims an OS or a browser version. `inject_minimal_dom` stays `MicroFetch/1.0`.
+3. Wiring `inject_full_dom` into a production path is a design decision: its hard-coded macOS Chrome/131 identity would have to follow the active `BrowserProfile`, and the maths leak above has to be handled first.
+
+A review of any change that touches these paths checks the rule.
+
 ## Three-track innovation roadmap
+
 
 ### Track F — official data export (ships first; ~1 day)
 
