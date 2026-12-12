@@ -715,6 +715,20 @@ mod tests {
             l(Service::Nrk, "https://tv.nrk.no/serie/dagsrevyen"),
             Lookup::SeriesList
         );
+        assert_eq!(
+            l(
+                Service::Nrk,
+                "https://tv.nrk.no/serie/dagsrevyen/sesong/2024/episode/NNFA19121226"
+            ),
+            Lookup::NrkProgramme
+        );
+        assert_eq!(
+            l(
+                Service::Nrk,
+                "https://tv.nrk.no/serie/dagsrevyen/sesong/2024"
+            ),
+            Lookup::Nothing
+        );
         assert_eq!(l(Service::Nrk, "https://tv.nrk.no/"), Lookup::Nothing);
         assert_eq!(
             l(Service::Yle, "https://areena.yle.fi/1-50552121"),

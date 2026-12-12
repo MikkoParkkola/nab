@@ -497,6 +497,22 @@ mod tests {
     }
 
     #[test]
+    fn episode_url_with_a_programme_id_resolves_to_that_id() {
+        assert_eq!(
+            NrkProvider::extract_program_id(
+                "https://tv.nrk.no/serie/dagsrevyen/sesong/2024/episode/NNFA19121226?autoplay=true"
+            ),
+            "NNFA19121226"
+        );
+        assert_eq!(
+            NrkProvider::extract_program_id(
+                "https://tv.nrk.no/serie/dagsrevyen/sesong/2024/episode/NNFA19121226"
+            ),
+            "NNFA19121226"
+        );
+    }
+
+    #[test]
     fn test_extract_series_id() {
         assert_eq!(
             NrkProvider::extract_series_id("https://tv.nrk.no/serie/nytt-paa-nytt"),
