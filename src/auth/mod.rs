@@ -31,17 +31,85 @@ fn mcp_cli_command() -> OsString {
     std::env::var_os(MCP_CLI_BIN_ENV).unwrap_or_else(|| OsString::from("mcp-cli"))
 }
 
-/// Runs `f` with every `op` call on this thread bound by `deadline` (see
-/// [`op_output`]), then restores the previous bound.
-#[allow(dead_code)] // RED stub: the lookup does not set a bound yet
-pub(crate) fn with_op_deadline<T>(_deadline: std::time::Instant, f: impl FnOnce() -> T) -> T {
+thread_local! {
+    /// The time by which every `op` call on this thread must be done, when
+    /// the caller set one with [`with_op_deadline`].
+    static OP_DEADLINE: std::cell::Cell<Option<std::time::Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Puts the previous bound back, also when the guarded work panics (the
+/// thread may be a pooled one that runs other work next).
+struct RestoreOpDeadline(Option<std::time::Instant>);
+
+impl Drop for RestoreOpDeadline {
+    fn drop(&mut self) {
+        OP_DEADLINE.with(|bound| bound.set(self.0));
+    }
+}
+
+/// Runs `f` with every `op` call made through [`op_output`] on this thread
+/// bound by `deadline`: a call still running then is killed and reaped, so no
+/// `op` process, and no thread waiting on one, outlives the caller's patience.
+pub(crate) fn with_op_deadline<T>(deadline: std::time::Instant, f: impl FnOnce() -> T) -> T {
+    let _restore = RestoreOpDeadline(OP_DEADLINE.with(|bound| bound.replace(Some(deadline))));
     f()
 }
 
-/// Runs an `op` command to completion and captures its output.
-#[allow(dead_code)] // RED stub: only the test calls it yet
+/// Runs an `op` command to completion and captures its output. Without a
+/// bound from [`with_op_deadline`] this is `Command::output`; with one, the
+/// command is killed when the bound passes and the call fails with `TimedOut`.
 pub(crate) fn op_output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
-    cmd.output()
+    use std::io::{Error, ErrorKind, Read};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    }
+
+    let Some(deadline) = OP_DEADLINE.with(std::cell::Cell::get) else {
+        return cmd.output();
+    };
+    let late = || {
+        Error::new(
+            ErrorKind::TimedOut,
+            "`op` did not finish before its deadline",
+        )
+    };
+    // Already out of time: do not start another process.
+    if Instant::now() >= deadline {
+        return Err(late());
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(std::process::Output {
+                status,
+                stdout: stdout.join().unwrap_or_default(),
+                stderr: stderr.join().unwrap_or_default(),
+            });
+        }
+        if Instant::now() >= deadline {
+            // Kill, then reap: the process is gone when this returns.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(late());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// OTP (One-Time Password) with source information.
@@ -239,9 +307,7 @@ impl OnePasswordAuth {
     /// Check if 1Password CLI is available and authenticated.
     #[must_use]
     pub fn is_available() -> bool {
-        Command::new(op_command())
-            .args(["account", "list"])
-            .output()
+        op_output(Command::new(op_command()).args(["account", "list"]))
             .is_ok_and(|o| o.status.success())
     }
 
@@ -282,7 +348,7 @@ impl OnePasswordAuth {
             cmd.args(["--vault", vault]);
         }
 
-        let output = cmd.output().context("Failed to run 'op item list'")?;
+        let output = op_output(&mut cmd).context("Failed to run 'op item list'")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             warn!("1Password search failed: {}", stderr);
@@ -327,10 +393,9 @@ impl OnePasswordAuth {
     fn fetch_item(item_id: &str) -> Result<Option<OpItem>> {
         debug!("Getting 1Password item details: {}", item_id);
 
-        let output = Command::new(op_command())
-            .args(["item", "get", item_id, "--format=json"])
-            .output()
-            .context("Failed to run 'op item get'")?;
+        let output =
+            op_output(Command::new(op_command()).args(["item", "get", item_id, "--format=json"]))
+                .context("Failed to run 'op item get'")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

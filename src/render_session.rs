@@ -20,6 +20,10 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 /// Bound on waiting for settlement replies, and separately on cleanup.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long the end of a render waits for Chrome's replies to dialog and auth
+/// answers, so their notes are complete.
+const REPLY_GRACE: Duration = Duration::from_secs(1);
+
 /// Default bound on one whole render; a caller may set its own in
 /// [`BrowserRenderOptions::render_timeout`]. Cleanup has its own deadline
 /// after it.
@@ -148,16 +152,31 @@ fn auth_scope_ok(challenge_origin: &str, source: &str, scheme: &str, target_url:
 /// challenge is cancelled.
 const AUTH_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Runs the lookup on a blocking thread for at most `limit`; `None` when it
-/// finds nothing, fails or runs out of time (the thread then finishes on its
-/// own, unobserved).
+/// Extra time, past the lookup's own bound, for its thread to finish and be
+/// joined. Only a lookup that ignores the bound (one that is not an `op` call)
+/// can use it up.
+const AUTH_LOOKUP_GRACE: Duration = Duration::from_secs(2);
+
+/// Runs the lookup on a blocking thread, bound by `limit`. Every `op` call it
+/// makes is killed and reaped at the bound (see
+/// [`crate::auth::with_op_deadline`]), so the thread ends with it and no
+/// process or thread outlives the render. `None` when it finds nothing, fails
+/// or finishes after the bound.
 async fn lookup_credentials(
     find: BasicAuthLookup,
     target: String,
     limit: Duration,
 ) -> Option<(String, String)> {
-    let work = tokio::task::spawn_blocking(move || find(&target));
-    tokio::time::timeout(limit, work).await.ok()?.ok()?
+    let deadline = std::time::Instant::now() + limit;
+    let work = tokio::task::spawn_blocking(move || {
+        let found = crate::auth::with_op_deadline(deadline, || find(&target));
+        // An answer that comes after the bound is too late to use.
+        found.filter(|_| std::time::Instant::now() < deadline)
+    });
+    tokio::time::timeout(limit + AUTH_LOOKUP_GRACE, work)
+        .await
+        .ok()?
+        .ok()?
 }
 
 /// The `Fetch.continueWithAuth` response: the credentials when the scope and
@@ -247,6 +266,10 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
 
     let mut context_id = None;
     let rendered = render_target(&mut client, &options, &proxy, &mut context_id).await;
+    if rendered.is_ok() {
+        // Chrome's replies to the dialog and auth answers carry their notes.
+        client.await_replies().await;
+    }
     let notes = std::mem::take(&mut client.notes);
     // Every relay ends before the context is disposed, so nothing the page
     // started is still moving while it goes away. Running out of budget up
@@ -1016,8 +1039,9 @@ impl CdpClient {
         let mut creds = None;
         if let Some(find) = lookup {
             if self.credentials_sent {
-                self.notes
-                    .push("credentials rejected by the site; not sent again".to_string());
+                self.notes.push(
+                    "cancelled: credentials were already sent once for this page".to_string(),
+                );
             } else {
                 let left = self
                     .deadline
@@ -1173,6 +1197,24 @@ impl CdpClient {
             }
         }
         Ok(())
+    }
+
+    /// Waits briefly for Chrome's replies to the dialog and auth answers still
+    /// outstanding, so their notes are in before the caller takes them. Best
+    /// effort: a reply that never comes, or a read that fails, just ends the
+    /// wait; it never fails the render.
+    async fn await_replies(&mut self) {
+        let until = (tokio::time::Instant::now() + REPLY_GRACE).min(self.deadline);
+        while !self.replies.is_empty() {
+            let Ok(Some(frame)) = self.read_before(until).await else {
+                break;
+            };
+            match self.handle_frame(frame).await {
+                Ok(Some(frame)) => self.buffer(frame),
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
     }
 
     /// Waits, bounded, for the reply to every settlement sent so far, so a
@@ -3607,7 +3649,7 @@ pub(crate) mod tests {
             rendered
                 .notes
                 .iter()
-                .any(|n| n.contains("credentials rejected")),
+                .any(|n| n.contains("already sent once")),
             "{:?}",
             rendered.notes
         );
@@ -3649,7 +3691,8 @@ pub(crate) mod tests {
         let found =
             lookup_credentials(slow, "https://s.example/".into(), Duration::from_millis(50)).await;
         assert_eq!(found, None);
-        assert!(started.elapsed() < Duration::from_millis(300));
+        // An answer that arrives after the bound is dropped, not used.
+        assert!(started.elapsed() < Duration::from_secs(1));
 
         let fast: BasicAuthLookup = std::sync::Arc::new(|url| {
             assert_eq!(url, "https://s.example/");

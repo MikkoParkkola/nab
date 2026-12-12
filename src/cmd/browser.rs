@@ -41,10 +41,16 @@ fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
         .unwrap_or_default();
-    let found = nab::OnePasswordAuth::new(None).get_credential_for_url(url);
-    let Ok(Some(credential)) = found else {
-        diag!("note: the site asked for a login; 1Password has none for {host}");
-        return None;
+    let credential = match nab::OnePasswordAuth::new(None).get_credential_for_url(url) {
+        Ok(Some(credential)) => credential,
+        Ok(None) => {
+            diag!("note: the site asked for a login; 1Password has none for {host}");
+            return None;
+        }
+        Err(error) => {
+            diag!("note: the site asked for a login; the 1Password lookup failed: {error:#}");
+            return None;
+        }
     };
     let (Some(user), Some(pass)) = (credential.username, credential.password) else {
         diag!("note: the 1Password item for {host} has no username or password");
