@@ -734,6 +734,13 @@ fn port_of(url: &str) -> Option<u16> {
         .and_then(|u| u.port_or_known_default())
 }
 
+fn same_scheme(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.scheme() == b.scheme(),
+        _ => false,
+    }
+}
+
 /// Where a secret-bearing form goes: the page the login started on, the
 /// form action, the body's content type and the schemes still allowed.
 struct SecretTarget<'a> {
@@ -839,7 +846,10 @@ pub(crate) fn ensure_same_host(
             "Refusing to submit credentials to {action_host}: the login started on {login_host}"
         );
     }
-    if port_of(login_url) != port_of(action_url) {
+    // Only the same scheme compares ports: an upgrade from http to https on
+    // the same host changes the default port (80 to 443) and is the
+    // transport rule's business, not "another port".
+    if same_scheme(login_url, action_url) && port_of(login_url) != port_of(action_url) {
         anyhow::bail!(
             "Refusing to submit credentials to {action_host} on another port: \
              the login started on {login_host}"
@@ -964,6 +974,21 @@ mod tests {
         assert_eq!(later, SecretTransport::HttpsOnly);
         assert!(ensure_same_host(login, "http://github.com/mfa", secured).is_err());
         assert!(ensure_same_host(login, "https://github.com/mfa", secured).is_ok());
+    }
+
+    #[test]
+    fn another_explicit_port_of_the_same_host_is_refused() {
+        // MIK-11224 C6: the same scheme on another port is another origin; an
+        // upgrade from http to https is not (80 to 443), the transport rule
+        // judges that.
+        let https = SecretTransport::HttpsOnly;
+        let login = "https://github.com/login";
+        assert!(ensure_same_host(login, "https://github.com:443/mfa", https).is_ok());
+        assert!(ensure_same_host(login, "https://github.com:8443/mfa", https).is_err());
+        let plain_login = "http://github.com/login";
+        assert!(ensure_same_host(plain_login, "https://github.com/mfa", https).is_ok());
+        let any = SecretTransport::AnyScheme;
+        assert!(ensure_same_host(plain_login, "http://github.com:8080/mfa", any).is_err());
     }
 
     fn mfa_form(fields: &[(&str, &str)]) -> Form {
