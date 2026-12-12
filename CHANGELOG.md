@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The optional `pdf` feature now needs `pdfium-render` 0.9.7 or later within
+  0.9, which makes the unmaintained `chrono` (RUSTSEC-2026-0543) opt-in through
+  its own `dates` feature; nab does not enable it. With all of nab's own
+  features on, nab's lock file has no `chrono`, and the
+  dated advisory exception is gone from `.github/osv-scanner.toml`. The `pdf`
+  feature keeps its name, and on three sample PDFs (a text-layer paper, a table,
+  a line of non-ASCII text) read with a real pdfium library its output is
+  byte-for-byte the same as before.
 - The fetch screen has six more rules for text that talks to an agent: wrapper
   and chat-template markers, instructions to hide an action from the user,
   instructions to read credentials or send contents out, instructions that
@@ -74,6 +82,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab browser` and the library's browser renders no longer stall when a page
+  raises a JavaScript dialog. An alert or a `beforeunload` prompt is accepted;
+  a confirm or prompt is dismissed with no text. `nab browser` prints each as
+  a note on stderr (`note: page raised a JavaScript dialog (confirm);
+  dismissed`); library callers get the notes on the render result. A
+  basic-auth challenge is cancelled, except a Basic challenge from the page's
+  own https origin, which `nab browser` answers from 1Password when it holds a
+  login for the page; the login is looked up and sent at most once per
+  render. The render's private browser context also refuses geolocation,
+  notification, clipboard, MIDI, camera and microphone permissions. The login
+  page's load wait now ends after 45 seconds, and its tab is closed
+  (MIK-6811).
 - MCP `login` on an OAuth/SSO URL now returns a structured result like every
   other login, and its status is `"unverified"`, never `"success"`: nab only
   opens the browser and cannot see the sign-in finish, so `session_saved` is
