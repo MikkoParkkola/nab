@@ -184,6 +184,24 @@ fn a_page_with_the_converters_private_characters_keeps_exact_code() {
 }
 
 #[test]
+fn a_literal_token_equal_to_a_valid_index_is_not_taken_for_a_code_block() {
+    // The page text holds exactly what the converter writes for its first
+    // code block. The text must stay text, the real block must appear once,
+    // and the conversion must fall back rather than guess.
+    let html = article_page(
+        "<p>literal \u{E000}0\u{E001} token</p>\
+         <pre><code>a = 1\n\n    b = 2\n</code></pre>",
+    );
+    for md in both(&html) {
+        assert_eq!(md.matches("```").count(), 2, "one fenced block: {md:?}");
+        assert!(md.contains("a = 1"), "code dropped: {md:?}");
+        assert!(md.contains("literal"), "text dropped: {md:?}");
+        assert!(md.contains("token"), "text dropped: {md:?}");
+        assert!(md.contains("a = 1\n\n    b = 2"), "code not exact: {md:?}");
+    }
+}
+
+#[test]
 fn every_code_fragment_of_a_pre_is_kept() {
     let html = article_page("<pre><code>first</code>\n<code>second</code></pre>");
     for md in both(&html) {
