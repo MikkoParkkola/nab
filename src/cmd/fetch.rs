@@ -1474,6 +1474,15 @@ fn extract_title(html: &str) -> Option<String> {
         .map(|el| el.text().collect::<String>().trim().to_string())
 }
 
+/// One stderr line when a browser was selected for cookies but none loaded
+/// (MIK-11339): a locked or unapproved Keychain, or a browser with nothing for
+/// the domain, otherwise looks like "no cookies were wanted".
+#[cfg_attr(not(test), allow(dead_code))]
+fn cookie_load_notice(browser: Option<&str>, domain: &str, header: &str) -> Option<String> {
+    let _ = (browser, domain, header);
+    None
+}
+
 /// The CLI form of [`nab::content::html::emptied_sections_warning`], naming
 /// the flag that shows the full page (MIK-9504).
 fn emptied_sections_diagnostic(headings: &[String]) -> Option<String> {
@@ -1850,8 +1859,24 @@ pub(super) use super::non_empty;
 mod tests {
     use super::{
         FetchOcrEnricher, FetchResponse, FileOutput, TOR_PROXY_URL, build_client,
-        build_fetch_diagnostics, emptied_sections_diagnostic, enrich_with_ocr_using, json_output,
+        build_fetch_diagnostics, cookie_load_notice, emptied_sections_diagnostic,
+        enrich_with_ocr_using, json_output,
     };
+
+    #[test]
+    fn a_selected_browser_with_no_cookies_names_the_domain_and_the_browser() {
+        let notice = cookie_load_notice(Some("brave"), "reddit.com", "")
+            .expect("a selected browser that loaded nothing is worth a line");
+        assert!(notice.contains("No cookies loaded"), "{notice}");
+        assert!(notice.contains("reddit.com"), "{notice}");
+        assert!(notice.contains("brave"), "{notice}");
+    }
+
+    #[test]
+    fn loaded_cookies_or_no_selected_browser_print_no_notice() {
+        assert_eq!(cookie_load_notice(Some("brave"), "reddit.com", "a=1"), None);
+        assert_eq!(cookie_load_notice(None, "reddit.com", ""), None);
+    }
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
     /// times the OCR enricher was constructed (the engine is built with it).

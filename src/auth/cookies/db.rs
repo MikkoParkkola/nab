@@ -499,4 +499,120 @@ mod tests {
             [] as [crate::auth::cookies::storage_state::PlaywrightCookie; 0]
         );
     }
+
+    /// Collects the message of every warning-or-worse event a closure logs.
+    struct WarningLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningLog {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, field: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{v:?}");
+                    }
+                }
+            }
+            if *event.metadata().level() <= tracing::Level::WARN {
+                let mut message = Message(String::new());
+                event.record(&mut message);
+                self.0.lock().unwrap().push(message.0);
+            }
+        }
+    }
+
+    /// Runs `f` and returns its result with the warnings it logged, one string each.
+    fn warnings_during<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        use tracing_subscriber::prelude::*;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(WarningLog(seen.clone()));
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let warnings = seen.lock().unwrap().clone();
+        (out, warnings)
+    }
+
+    fn encrypted(name: &str) -> CookieRow {
+        CookieRow {
+            name: name.into(),
+            value: String::new(),
+            encrypted_bytes: vec![1, 2, 3],
+        }
+    }
+
+    fn plain(name: &str) -> CookieRow {
+        CookieRow {
+            name: name.into(),
+            value: "v".into(),
+            encrypted_bytes: Vec::new(),
+        }
+    }
+
+    fn rich_encrypted(name: &str) -> RichCookieRow {
+        RichCookieRow {
+            name: name.into(),
+            value: String::new(),
+            encrypted_bytes: vec![1, 2, 3],
+            host_key: ".x.com".into(),
+            path: "/".into(),
+            expires_utc: 0,
+            is_httponly: false,
+            is_secure: true,
+            samesite: 1,
+        }
+    }
+
+    // MIK-11339: a missing Keychain key was invisible; it is now one warning.
+
+    #[test]
+    fn encrypted_rows_without_a_key_give_one_warning_with_the_count() {
+        let rows = vec![encrypted("session_tok"), encrypted("auth_tok"), plain("p")];
+        let (cookies, warnings) = warnings_during(|| decrypt_rows(rows, None, false));
+        assert_eq!(cookies.len(), 1, "only the plaintext row survives");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
+        assert!(warning.contains("2 encrypted cookies skipped"), "{warning}");
+        assert!(warning.contains("Keychain"), "names the cause: {warning}");
+        // Cookie names never reach the warning.
+        assert!(!warning.contains("tok"), "{warning}");
+    }
+
+    #[test]
+    fn rich_encrypted_rows_without_a_key_give_one_warning_with_the_count() {
+        let rows = vec![rich_encrypted("session_tok"), rich_encrypted("auth_tok")];
+        let (cookies, warnings) = warnings_during(|| decrypt_rich_rows(rows, None, false));
+        assert!(cookies.is_empty());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("2 encrypted cookies skipped"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("Keychain"), "{warnings:?}");
+        assert!(!warnings[0].contains("tok"), "{warnings:?}");
+    }
+
+    #[test]
+    fn no_encrypted_rows_and_no_key_stay_silent() {
+        let (_, warnings) =
+            warnings_during(|| decrypt_rows(vec![plain("a"), plain("b")], None, false));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (_, warnings) = warnings_during(|| decrypt_rows(Vec::new(), None, false));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_present_key_gives_no_skipped_warning() {
+        // The key is there, so nothing is skipped for lack of one; these bytes
+        // fail to decrypt, which has its own, different warning.
+        let key = [7u8; 16];
+        let (_, warnings) =
+            warnings_during(|| decrypt_rows(vec![encrypted("x")], Some(&key), false));
+        assert!(
+            warnings.iter().all(|w| !w.contains("skipped")),
+            "{warnings:?}"
+        );
+    }
 }

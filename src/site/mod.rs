@@ -428,6 +428,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refusal_without_cookies_also_points_at_an_unreadable_cookie_store() {
+        // MIK-11339: a user who already passed --cookies <browser> must not be
+        // told, as if new, to pass it; the text covers both readers.
+        let refused = ReaderRefused {
+            reader: "reddit".into(),
+            status: 403,
+            cookies_sent: false,
+        };
+        let text = refused.to_string();
+        assert!(text.contains("--cookies <browser>"), "{text}");
+        assert!(
+            text.contains(
+                "if you already did, check that nab can read that browser's cookie store"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn router_registers_all_builtin_providers() {
         let router = SiteRouter::new();
         // Rule-based providers (8: twitter, youtube, mastodon, reddit,
