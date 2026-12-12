@@ -151,15 +151,17 @@ fn link_destinations(line: &str) -> Vec<String> {
 /// a trailing slash is dropped, anything else gets `.md` appended. `None` for
 /// the site root (it has no copy) and for a path that already is markdown.
 fn markdown_path(path: &str) -> Option<String> {
-    let lower = path.to_ascii_lowercase();
-    if path == "/" || lower.ends_with(".md") {
+    let extension = std::path::Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str);
+    let is = |wanted: &str| extension.is_some_and(|ext| ext.eq_ignore_ascii_case(wanted));
+    if path == "/" || is("md") {
         return None;
     }
-    // ASCII lowercasing keeps byte offsets, so `lower` indexes `path`.
-    for page_ext in [".html", ".htm"] {
-        if let Some(stem) = lower.strip_suffix(page_ext) {
-            return Some(format!("{}.md", &path[..stem.len()]));
-        }
+    if is("html") || is("htm") {
+        // Drop the extension and its dot.
+        let stem = path.len() - extension.map_or(0, str::len) - 1;
+        return Some(format!("{}.md", &path[..stem]));
     }
     Some(format!("{}.md", path.trim_end_matches('/')))
 }
