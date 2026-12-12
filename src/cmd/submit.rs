@@ -1,7 +1,6 @@
 use anyhow::Result;
 
-use nab::AcceleratedClient;
-
+use super::fetch::build_client;
 use super::output::output_response;
 
 /// All parameters for a `nab submit` invocation.
@@ -15,10 +14,17 @@ pub struct SubmitConfig {
 pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     use nab::{Form, parse_field_args};
 
-    let client = AcceleratedClient::new()?;
+    // Every connection and redirect hop of this client is guarded, the form
+    // page's and the submit's; both URLs are refused up front with `nab
+    // fetch`'s message (MIK-11358). The opt-out is the environment's.
+    let client = build_client(false, None, false, &nab::SsrfPolicy::from_env())?;
+    client.check_url(&cfg.url)?;
 
     outln!("Fetching form page: {}", cfg.url);
-    let page_html = client.fetch_text(&cfg.url).await?;
+    let page_html = client
+        .fetch_text(&cfg.url)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
 
     let mut forms = Form::parse_all(&page_html)?;
 
@@ -54,6 +60,8 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     form.merge_fields(&user_fields);
 
     let action_url = form.resolve_action(&cfg.url)?;
+    // The form's action comes from the page: refuse it here, before any POST.
+    client.check_url(&action_url)?;
     outln!("Submitting to: {action_url}");
 
     let form_data = form.encode_urlencoded();
@@ -73,7 +81,10 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
             .header("Content-Type", form.content_type())
             .body(form_data),
     };
-    let response = request.send().await?;
+    let response = request
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("{:#}", anyhow::Error::from(e)))?;
 
     output_response(response, cfg.show_headers).await?;
 

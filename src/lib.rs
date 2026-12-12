@@ -134,7 +134,7 @@ pub use fingerprint::{
 };
 pub use form::{Form, parse_field_args};
 pub use http_client::{
-    AcceleratedClient, Redirects, SafeFetchConfig, SafeFetchResponse, SafeRequestOptions,
+    AcceleratedClient, Redirects, Route, SafeFetchConfig, SafeFetchResponse, SafeRequestOptions,
     TOR_PROXY_URL,
 };
 pub use http3_client::Http3Client;

@@ -65,6 +65,7 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
         raw_html: cfg.raw_html,
         html_options: cfg.html_options,
         max_output_tokens: cfg.max_output_tokens,
+        ssrf_policy: cfg.ssrf_policy.clone(),
     });
 
     for url in urls {
@@ -119,6 +120,8 @@ struct BatchRequestParams {
     raw_html: bool,
     html_options: HtmlConversionOptions,
     max_output_tokens: Option<usize>,
+    /// The SSRF policy every entry's client is guarded with (MIK-11358).
+    ssrf_policy: nab::SsrfPolicy,
 }
 
 /// Fetch a single URL in a batch context and return a JSON result.
@@ -136,10 +139,20 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
 
     let start = Instant::now();
 
-    let client = match build_client(params.no_redirect, params.proxy.as_deref(), params.tor) {
+    let client = match build_client(
+        params.no_redirect,
+        params.proxy.as_deref(),
+        params.tor,
+        &params.ssrf_policy,
+    ) {
         Ok(c) => c,
         Err(e) => return serde_json::json!({"url": url, "error": e.to_string()}),
     };
+    // The first URL is refused up front, with `nab fetch`'s message; every
+    // connection and redirect hop after it is guarded by the client itself.
+    if let Err(e) = client.check_url(&url) {
+        return serde_json::json!({"url": url, "error": e.to_string()});
+    }
     let profile = client.profile().await;
 
     let domain = super::extract_domain(&url);
@@ -233,7 +246,9 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
                 "elapsed_ms": (elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
             })
         }
-        Err(e) => serde_json::json!({"url": url, "error": e.to_string()}),
+        // `{:#}` keeps the cause chain: an SSRF refusal is the cause of the
+        // send error, and the bare error would hide it.
+        Err(e) => serde_json::json!({"url": url, "error": format!("{:#}", anyhow::Error::from(e))}),
     }
 }
 

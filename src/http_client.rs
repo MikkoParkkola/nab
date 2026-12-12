@@ -137,6 +137,21 @@ pub enum Redirects {
     NoFollow,
 }
 
+/// How a guarded client reaches the network ([`AcceleratedClient::new_guarded`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// Straight to the destination: the client resolves names itself, so its
+    /// resolver vets every connection.
+    Direct,
+    /// Through this proxy, which resolves names itself: a name is checked
+    /// here, by resolving it locally, and fails closed when it does not
+    /// resolve.
+    Proxy(String),
+    /// Through Tor ([`TOR_PROXY_URL`]), which resolves names remotely by
+    /// design: only a URL's scheme and an IP-literal host can be checked.
+    Tor,
+}
+
 /// The DNS lookup a guarded client resolves names with, in tests.
 #[cfg(test)]
 pub(crate) type GuardLookup = Arc<dyn Fn(&str) -> Vec<SocketAddr> + Send + Sync>;
@@ -195,14 +210,17 @@ impl reqwest::dns::Resolve for SsrfResolver {
 struct SsrfGuard {
     policy: SsrfPolicy,
     resolver: Arc<SsrfResolver>,
+    /// Whether the client resolves names itself, so the resolver vets them;
+    /// false behind a proxy, which resolves them (and the resolver would
+    /// only meet the proxy's own name).
+    resolver_applies: bool,
     /// Check a hop's hostname here, by resolving it, rather than leave it to
-    /// the resolver: a proxy resolves names itself, so the resolver never
-    /// sees them. Fails closed when the name does not resolve.
+    /// the resolver. Fails closed when the name does not resolve.
     resolve_hop_names: bool,
 }
 
 impl SsrfGuard {
-    fn new(policy: SsrfPolicy) -> Self {
+    fn new(policy: SsrfPolicy, route: &Route) -> Self {
         let resolver = Arc::new(SsrfResolver {
             policy: policy.clone(),
             #[cfg(test)]
@@ -213,7 +231,8 @@ impl SsrfGuard {
         Self {
             policy,
             resolver,
-            resolve_hop_names: false,
+            resolver_applies: matches!(route, Route::Direct),
+            resolve_hop_names: matches!(route, Route::Proxy(_)),
         }
     }
 
@@ -234,7 +253,11 @@ impl SsrfGuard {
     }
 
     fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-        builder.dns_resolver(Arc::clone(&self.resolver))
+        if self.resolver_applies {
+            builder.dns_resolver(Arc::clone(&self.resolver))
+        } else {
+            builder
+        }
     }
 }
 
@@ -536,13 +559,35 @@ impl AcceleratedClient {
     /// hop to a disallowed address (MIK-11358). Use it for any URL that
     /// untrusted input can influence; [`Self::new`] does no such check.
     ///
-    /// Every connection resolves its name through the policy, so the address
-    /// checked is the one connected to; an IP-literal host and each redirect
-    /// hop's scheme are checked too. The caller still checks the first URL it
-    /// is given, for a clear early error. A proxy resolves names itself, so
-    /// this client has no say over what it connects to.
-    pub fn new_guarded(policy: SsrfPolicy, redirects: Redirects) -> Result<Self> {
-        Self::with_guard(SsrfGuard::new(policy), redirects)
+    /// On [`Route::Direct`] every connection resolves its name through the
+    /// policy, so the address checked is the one connected to; an IP-literal
+    /// host and each redirect hop's scheme are checked too. Behind a proxy
+    /// the proxy resolves names: see [`Route`] for what is checked then.
+    /// [`Self::check_url`] checks the first URL, for a clear early error.
+    pub fn new_guarded(policy: SsrfPolicy, redirects: Redirects, route: Route) -> Result<Self> {
+        Self::with_guard(SsrfGuard::new(policy, &route), redirects, &route)
+    }
+
+    /// Check `url`, the first URL a request is about to be sent to, the way
+    /// this client checks a redirect hop. Always passes on a client built
+    /// without a guard.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the SSRF refusal `nab fetch` gives for the same URL.
+    pub fn check_url(&self, url: &str) -> Result<()> {
+        let Some(guard) = self
+            .safe_client_config
+            .as_ref()
+            .and_then(|spec| spec.guard.as_ref())
+        else {
+            return Ok(());
+        };
+        let url: Url = url
+            .parse()
+            .map_err(|e| anyhow::anyhow!("Invalid URL '{url}': {e}"))?;
+        check_redirect_hop(&url, &guard.policy, guard.resolve_hop_names)?;
+        Ok(())
     }
 
     /// Test support: [`Self::new_guarded`] with the DNS lookup replaced by
@@ -555,19 +600,24 @@ impl AcceleratedClient {
         lookup: GuardLookup,
         admit: Vec<SocketAddr>,
     ) -> Result<Self> {
-        let mut guard = SsrfGuard::new(policy.clone());
+        let mut guard = SsrfGuard::new(policy.clone(), &Route::Direct);
         guard.resolver = Arc::new(SsrfResolver {
             policy,
             lookup: Some(lookup),
             admit,
         });
-        Self::with_guard(guard, redirects)
+        Self::with_guard(guard, redirects, &Route::Direct)
     }
 
-    fn with_guard(guard: SsrfGuard, redirects: Redirects) -> Result<Self> {
+    fn with_guard(guard: SsrfGuard, redirects: Redirects, route: &Route) -> Result<Self> {
         let profile = random_profile();
-        let spec =
+        let mut spec =
             TransportSpec::new(profile.to_headers(), TransportMode::Http2Adaptive).guarded(guard);
+        match route {
+            Route::Direct => {}
+            Route::Proxy(url) => spec = spec.via_proxy(url),
+            Route::Tor => spec = spec.via_proxy(TOR_PROXY_URL),
+        }
         let jar = new_jar();
         let main_policy = match redirects {
             Redirects::Follow => spec.follow(10),

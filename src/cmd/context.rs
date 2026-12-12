@@ -121,7 +121,7 @@ async fn fetch_one(url: &str, cookies: &str, char_budget: usize) -> FetchedSourc
         Err(e) => FetchedSource {
             url: url.to_owned(),
             title: url.to_owned(),
-            body: format!("*Error fetching this source: {e}*"),
+            body: format!("*Error fetching this source: {e:#}*"),
             ok: false,
         },
     }
@@ -131,7 +131,11 @@ async fn fetch_one(url: &str, cookies: &str, char_budget: usize) -> FetchedSourc
 ///
 /// Returns `(title, markdown_body)`.
 async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
-    let client = build_client(false, None, false)?;
+    // Every connection and redirect hop of this client is guarded; the first
+    // URL is refused up front with `nab fetch`'s message (MIK-11358). The
+    // opt-out is the environment's, as for `nab fetch`.
+    let client = build_client(false, None, false, &nab::SsrfPolicy::from_env())?;
+    client.check_url(url)?;
 
     let domain = super::extract_domain(url);
 
