@@ -2435,7 +2435,7 @@ fn bluesky_post_renders_text_author_counts_and_top_replies() {
     ]}});
     let out = render_rule(&p, BSKY_POST, &thread, &[]);
     assert!(out.contains("Bluesky is an open social network."), "{out}");
-    assert!(out.contains("**Bluesky**"), "{out}");
+    assert!(out.contains("\nBluesky\n"), "{out}");
     assert!(out.contains("63.9K"), "{out}");
     assert!(
         out.contains("**@alice.test** replied") && out.contains("first reply text"),
@@ -2462,4 +2462,45 @@ fn bluesky_post_without_display_name_keeps_heading_and_author() {
     assert!(!out.contains("replied"), "{out}");
     let meta = p.build_metadata(&p.extract_fields(&thread), BSKY_POST);
     assert_eq!(meta.author.as_deref(), Some("@plain.test"));
+}
+
+#[test]
+fn bluesky_empty_display_name_renders_no_markdown_rule() {
+    let profile = embedded_provider("bluesky");
+    let out = render_rule(
+        &profile,
+        BSKY_PROFILE,
+        &json!({"handle": "e.test", "displayName": "", "description": "bio text"}),
+        &[json!({"feed": []})],
+    );
+    assert!(out.starts_with("## @e.test"), "{out}");
+    assert!(out.contains("bio text"), "{out}");
+    assert!(!out.contains("****"), "{out}");
+    let post = embedded_provider("bluesky-post");
+    let out = render_rule(
+        &post,
+        BSKY_POST,
+        &json!({"thread": {"post": {
+            "author": {"handle": "e.test", "displayName": ""},
+            "record": {"text": "hello"}, "likeCount": 1}}}),
+        &[],
+    );
+    assert!(out.starts_with("## @e.test"), "{out}");
+    assert!(!out.contains("****"), "{out}");
+}
+
+#[test]
+fn bluesky_reply_without_a_like_count_keeps_its_author_line() {
+    let p = embedded_provider("bluesky-post");
+    let thread = json!({"thread": {"post": {
+        "author": {"handle": "bsky.app"}, "record": {"text": "root"}, "likeCount": 5
+    }, "replies": [
+        {"post": {"author": {"handle": "a.test"}, "record": {"text": "liked reply"}, "likeCount": 4}},
+        {"post": {"author": {"handle": "b.test"}, "record": {"text": "unliked reply"}}}
+    ]}});
+    let out = render_rule(&p, BSKY_POST, &thread, &[]);
+    // The text must sit under its own author, not under the previous entry.
+    let at = out.find("unliked reply").expect("text present");
+    let head = out[..at].rfind("**@").expect("an author line precedes it");
+    assert!(out[head..at].starts_with("**@b.test** replied"), "{out}");
 }

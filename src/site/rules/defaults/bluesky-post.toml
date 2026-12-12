@@ -49,32 +49,42 @@ reply_4_likes = ".thread.replies[4].post.likeCount"
 format = """
 ## @{handle}
 
-**{display_name}**
+{display_name}
 
 {text}
 
 {likes|number} likes · {reposts|number} reposts · {replies|number} replies
 {date}
 
-**@{reply_0_author}** replied · {reply_0_likes|number} likes
+**@{reply_0_author}** replied
 
 {reply_0_text}
 
-**@{reply_1_author}** replied · {reply_1_likes|number} likes
+{reply_0_likes|number} likes
+
+**@{reply_1_author}** replied
 
 {reply_1_text}
 
-**@{reply_2_author}** replied · {reply_2_likes|number} likes
+{reply_1_likes|number} likes
+
+**@{reply_2_author}** replied
 
 {reply_2_text}
 
-**@{reply_3_author}** replied · {reply_3_likes|number} likes
+{reply_2_likes|number} likes
+
+**@{reply_3_author}** replied
 
 {reply_3_text}
 
-**@{reply_4_author}** replied · {reply_4_likes|number} likes
+{reply_3_likes|number} likes
+
+**@{reply_4_author}** replied
 
 {reply_4_text}
+
+{reply_4_likes|number} likes
 
 [View on Bluesky]({original_url})
 """

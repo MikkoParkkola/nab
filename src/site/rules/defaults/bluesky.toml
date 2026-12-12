@@ -51,7 +51,7 @@ replies = ".post.replyCount"
 format = """
 ## @{handle}
 
-**{display_name}**
+{display_name}
 
 {description}
 
