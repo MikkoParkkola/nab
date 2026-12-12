@@ -1083,6 +1083,28 @@ fn element_hash(element: scraper::ElementRef<'_>) -> u64 {
     hasher.finish()
 }
 
+/// html2md splits an icon-only link into a line ending in `[` and a line
+/// starting with `](`. Joining the two lets the empty-link rule drop the link;
+/// fenced code is skipped.
+fn join_split_links(md: &str) -> String {
+    let lines: Vec<&str> = md.lines().collect();
+    let mut out = String::with_capacity(md.len());
+    let mut fenced = false;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        out.push_str(line);
+        let split = !fenced
+            && line.ends_with('[')
+            && lines.get(i + 1).is_some_and(|next| next.starts_with("]("));
+        if !split {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Strip common markdown noise produced by html2md.
 ///
 /// Removes artefacts that are technically valid markdown but carry no useful
@@ -1095,7 +1117,8 @@ fn element_hash(element: scraper::ElementRef<'_>) -> u64 {
 /// Applied as a final post-processing pass on the markdown string.
 #[must_use]
 fn clean_markdown_noise(md: &str) -> String {
-    md.lines()
+    join_split_links(md)
+        .lines()
         .map(|line| {
             let mut cleaned = line.to_string();
 
@@ -1186,34 +1209,61 @@ const MEDIUM_CONTROLS: [&str; 6] = [
 /// starts with this and ends in the post id (checked 2026-12-11, same page).
 const TAG_LINK_SOURCE: &str = "post_page---header_tags--";
 
-/// Whether `href` is one of Medium's header tag links: its `source` query
-/// parameter, parsed (not matched as text), starts with [`TAG_LINK_SOURCE`].
+/// Whether `href` is one of Medium's header tag links: the raw (undecoded) query
+/// of the parsed URL has a `source=` pair that starts with [`TAG_LINK_SOURCE`].
 fn is_medium_tag_link(href: &str) -> bool {
     let base = url::Url::parse("https://medium.invalid/").ok();
     let parsed = url::Url::parse(href)
         .ok()
         .or_else(|| base.and_then(|b| b.join(href).ok()));
+    let marker = format!("source={TAG_LINK_SOURCE}");
     parsed.is_some_and(|u| {
-        u.query_pairs()
-            .any(|(key, value)| key == "source" && value.starts_with(TAG_LINK_SOURCE))
+        u.query()
+            .is_some_and(|q| q.split('&').any(|pair| pair.starts_with(&marker)))
     })
+}
+
+/// Whether the page says it is a Medium page: `og:site_name` or
+/// `al:ios:app_name` is "Medium", or its JSON-LD publisher is named "Medium".
+fn has_medium_signal(document: &scraper::Html) -> bool {
+    static META: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse(
+            "meta[property=\"og:site_name\"][content=\"Medium\"], \
+             meta[property=\"al:ios:app_name\"][content=\"Medium\"]",
+        )
+        .expect("static meta selector")
+    });
+    static LD_JSON: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse("script[type=\"application/ld+json\"]").expect("static ld+json selector")
+    });
+    document.select(&META).next().is_some()
+        || document.select(&LD_JSON).any(|script| {
+            let text: String = script.text().collect();
+            serde_json::from_str::<serde_json::Value>(&text)
+                .is_ok_and(|v| v["publisher"]["name"] == "Medium")
+        })
 }
 
 /// Remove the page chrome that Medium's own markers identify (MIK-11319).
 /// Nothing is matched by text or by shape, and nothing around a removed element
-/// is touched:
+/// is touched. The pass runs only on a page that says it is Medium's
+/// ([`has_medium_signal`]); then it removes
 ///
-/// - anchors whose parsed `source` query parameter is Medium's header-tag
-///   attribution, and
+/// - anchors that come before the story title in document order and whose
+///   `source` query is Medium's header-tag attribution, and
 /// - the elements carrying one of the [`MEDIUM_CONTROLS`] `data-testid` values.
 ///
-/// An element that holds a heading, paragraph, table or article is never
-/// removed, even when it carries a marker. A page without matches is returned
-/// borrowed and unchanged. Otherwise the parsed tree is edited and serialized
-/// with the parser's own serializer, which escapes text and attribute values.
+/// An element that is, or holds, a heading, paragraph, table, article or main
+/// is never removed, even when it carries a marker. A page without matches is
+/// returned borrowed and unchanged. Otherwise the parsed tree is edited and
+/// serialized with the parser's own serializer, which escapes text and
+/// attribute values.
 fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
     static ANCHORS: LazyLock<Selector> =
         LazyLock::new(|| Selector::parse("a[href]").expect("static anchor selector"));
+    static TITLE: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse("[data-testid=\"storyTitle\"]").expect("static title selector")
+    });
     static CONTROLS: LazyLock<Selector> = LazyLock::new(|| {
         let list = MEDIUM_CONTROLS.map(|id| format!("[data-testid=\"{id}\"]"));
         Selector::parse(&list.join(", ")).expect("static controls selector")
@@ -1223,11 +1273,33 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
             .expect("static content selector")
     });
 
+    // Every Medium signal names the site, so most pages skip the parse entirely.
+    if !html.contains("Medium") {
+        return std::borrow::Cow::Borrowed(html);
+    }
     let mut document = scraper::Html::parse_document(html);
-    let holds_content = |el: &scraper::ElementRef<'_>| el.select(&CONTENT).next().is_some();
-    let tags = document
-        .select(&ANCHORS)
-        .filter(|a| a.value().attr("href").is_some_and(is_medium_tag_link));
+    if !has_medium_signal(&document) {
+        return std::borrow::Cow::Borrowed(html);
+    }
+    let holds_content =
+        |el: &scraper::ElementRef<'_>| CONTENT.matches(el) || el.select(&CONTENT).next().is_some();
+    // Tag links sit above the title; one after it is a link in the article.
+    let before_title: std::collections::HashSet<ego_tree::NodeId> = document
+        .select(&TITLE)
+        .next()
+        .map(|title| {
+            document
+                .tree
+                .root()
+                .descendants()
+                .map(|n| n.id())
+                .take_while(|id| *id != title.id())
+                .collect()
+        })
+        .unwrap_or_default();
+    let tags = document.select(&ANCHORS).filter(|a| {
+        before_title.contains(&a.id()) && a.value().attr("href").is_some_and(is_medium_tag_link)
+    });
     let remove: Vec<ego_tree::NodeId> = tags
         .chain(document.select(&CONTROLS))
         .filter(|el| !holds_content(el))
@@ -1863,12 +1935,13 @@ mod table_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        HtmlConversionOptions, HtmlPick, HtmlSelection, detect_empty_spa_shell, html_to_markdown,
-        html_to_markdown_with_url, html_to_markdown_with_url_and_fetcher,
-        html_to_markdown_with_url_and_options, html_to_markdown_with_url_and_sources,
-        is_thin_content, looks_like_client_spa_shell, merge_spa_candidate, pick_html_result,
-        pick_html_result_for_page, strip_embedded_data_sections, strip_hidden_sections,
-        strip_noise_sections, strip_page_chrome,
+        HtmlConversionOptions, HtmlPick, HtmlSelection, clean_markdown_noise,
+        detect_empty_spa_shell, html_to_markdown, html_to_markdown_with_url,
+        html_to_markdown_with_url_and_fetcher, html_to_markdown_with_url_and_options,
+        html_to_markdown_with_url_and_sources, is_thin_content, looks_like_client_spa_shell,
+        merge_spa_candidate, pick_html_result, pick_html_result_for_page,
+        strip_embedded_data_sections, strip_hidden_sections, strip_noise_sections,
+        strip_page_chrome,
     };
 
     // Words that stand for article body in the word-count checks below.
@@ -1894,7 +1967,8 @@ mod tests {
         let body = "bodyword ".repeat(300);
         let tag = "https://medium.com/tag/t?source=post_page---header_tags--abc---x";
         format!(
-            r#"<html><head><title>Software 2.0</title></head><body><article>
+            r#"<html><head><title>Software 2.0</title>
+            <meta property="og:site_name" content="Medium"/></head><body><article>
             <div><a href="{tag}">Machine Learning</a></div>
             <div><a href="{tag}">Programming</a></div>
             <div><h1 data-testid="storyTitle">Software 2.0</h1>
@@ -1922,48 +1996,66 @@ mod tests {
         }
     }
 
+    // A page body wrapped as a Medium page: it carries the og:site_name signal.
+    fn medium(body: &str) -> String {
+        format!(
+            r#"<html><head><meta property="og:site_name" content="Medium"/></head><body>{body}</body></html>"#
+        )
+    }
+
     #[test]
     fn a_marked_control_goes_but_its_neighbours_stay() {
         // The control inside a table cell is removed; the cell and the table stay.
-        let page = r#"<html><body><table><tr><td><span data-testid="storyReadTime">9 min read</span></td>
-            <td>Cell</td></tr></table><p>bodyword</p></body></html>"#;
-        let out = strip_page_chrome(page);
+        let page = medium(
+            r#"<table><tr><td><span data-testid="storyReadTime">9 min read</span></td>
+            <td>Cell</td></tr></table><p>bodyword</p>"#,
+        );
+        let out = strip_page_chrome(&page);
         assert!(!out.contains("9 min read"), "{out}");
         assert!(out.contains("<td></td>") && out.contains("Cell"), "{out}");
     }
 
     #[test]
-    fn an_element_holding_content_is_never_removed() {
-        for page in [
-            r#"<html><body><div data-testid="audioPlayButton"><h1>Title</h1></div></body></html>"#,
-            r#"<html><body><div data-testid="headerClapButton"><p>Text</p></div></body></html>"#,
-            r#"<html><body><a href="/t?source=post_page---header_tags--x"><h2>Heading</h2></a></body></html>"#,
+    fn an_element_that_is_or_holds_content_is_never_removed() {
+        for body in [
+            r#"<div data-testid="audioPlayButton"><h1>Title</h1></div>"#,
+            r#"<div data-testid="headerClapButton"><p>Text</p></div>"#,
+            r#"<p data-testid="storyReadTime">A paragraph that carries a marker.</p>"#,
+            r#"<table data-testid="headerBookmarkButton"><tr><td>x</td></tr></table>"#,
+            r#"<a href="/t?source=post_page---header_tags--x"><h2>Heading</h2></a>
+            <h1 data-testid="storyTitle">T</h1>"#,
         ] {
-            assert_eq!(strip_page_chrome(page), page);
+            let page = medium(body);
+            assert_eq!(strip_page_chrome(&page), page, "{body}");
         }
     }
 
     #[test]
-    fn only_a_parsed_source_parameter_marks_a_tag_link() {
+    fn only_a_literal_source_pair_above_the_title_marks_a_tag_link() {
         let tag = "https://medium.com/tag/t?source=post_page---header_tags--abc---x";
-        let page = format!(
-            r#"<html><body><a href="{tag}">Gone</a>
+        let page = medium(&format!(
+            r#"<a href="{tag}">Gone</a>
             <a href="/tag/ai?x=1&source=post_page---header_tags--abc">Gone2</a>
             <a href="https://medium.com/tag/ai">Tag page</a>
             <a href="https://medium.com/p?source=post_page---byline--abc">Byline</a>
             <a href="https://medium.com/p?next=post_page---header_tags--abc&source=other">Other</a>
-            <a href="https://medium.com/p?ref=source%3Dpost_page---header_tags--abc">Encoded</a></body></html>"#
-        );
+            <a href="https://medium.com/p?ref=source%3Dpost_page---header_tags--abc">Encoded</a>
+            <a href="https://medium.com/p?source=post_page---header%5Ftags--abc">Escaped</a>
+            <h1 data-testid="storyTitle">T</h1>
+            <p>See <a href="{tag}">a cited tag link</a> in the text.</p>"#
+        ));
         let out = strip_page_chrome(&page);
         assert!(!out.contains("Gone"), "{out}");
-        for kept in ["Tag page", "Byline", "Other", "Encoded"] {
+        for kept in ["Tag page", "Byline", "Other", "Encoded", "Escaped", "cited tag link"] {
             assert!(out.contains(kept), "{kept} was dropped: {out}");
         }
     }
 
     #[test]
-    fn pages_without_markers_come_back_unchanged_and_borrowed() {
+    fn pages_without_a_medium_signal_or_markers_come_back_unchanged_and_borrowed() {
         let body = "bodyword ".repeat(100);
+        let controls = r#"<span data-testid="storyReadTime">9 min read</span>
+            <button data-testid="audioPlayButton">Listen</button>"#;
         for page in [
             // Threads marks its nav with role="link" divs only (MIK-11319 CHROME.2).
             format!(
@@ -1971,25 +2063,46 @@ mod tests {
                 <h1>zuck</h1><p>{body}</p></body></html>"#
             ),
             // The author and date markers alone are content, not chrome.
-            format!(
-                r#"<html><body><a data-testid="authorName" href="/@a">Ann</a>
-                <span data-testid="storyPublishDate">Nov 11, 2017</span><p>{body}</p></body></html>"#
-            ),
+            medium(&format!(
+                r#"<a data-testid="authorName" href="/@a">Ann</a>
+                <span data-testid="storyPublishDate">Nov 11, 2017</span><p>{body}</p>"#
+            )),
+            // The same control ids on a page that is not Medium's stay.
+            format!("<html><body>{controls}<p>{body}</p></body></html>"),
+            // The word Medium in the text is not a signal.
+            format!("<html><body><p>Medium rare</p>{controls}</body></html>"),
         ] {
             assert!(matches!(
                 strip_page_chrome(&page),
                 std::borrow::Cow::Borrowed(_)
             ));
-            assert_eq!(strip_page_chrome(&page), page);
         }
     }
 
     #[test]
+    fn each_medium_signal_enables_the_pass() {
+        let control = r#"<span data-testid="storyReadTime">9 min read</span><p>x</p>"#;
+        for head in [
+            r#"<meta property="og:site_name" content="Medium"/>"#,
+            r#"<meta property="al:ios:app_name" content="Medium"/>"#,
+            r#"<script type="application/ld+json">{"publisher":{"name":"Medium"}}</script>"#,
+        ] {
+            let page = format!("<html><head>{head}</head><body>{control}</body></html>");
+            assert!(!strip_page_chrome(&page).contains("9 min read"), "{head}");
+        }
+        let other = r#"<script type="application/ld+json">{"publisher":{"name":"Other"}}</script>"#;
+        let page = format!("<html><head>{other}</head><body>{control}</body></html>");
+        assert!(strip_page_chrome(&page).contains("9 min read"));
+    }
+
+    #[test]
     fn an_edited_page_keeps_escaped_text_and_other_links() {
-        let page = r#"<html><body><span data-testid="storyReadTime">9 min read</span>
+        let page = medium(
+            r#"<span data-testid="storyReadTime">9 min read</span>
             <a href="/menu" aria-label="Menu"><svg><path/></svg></a>
-            <pre><code>&lt;script&gt;alert(1)&lt;/script&gt;</code></pre></body></html>"#;
-        let out = strip_page_chrome(page);
+            <pre><code>&lt;script&gt;alert(1)&lt;/script&gt;</code></pre>"#,
+        );
+        let out = strip_page_chrome(&page);
         assert!(!out.contains("9 min read"), "{out}");
         assert!(out.contains("aria-label=\"Menu\""), "{out}");
         assert!(
@@ -1997,6 +2110,36 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("<script>"), "{out}");
+    }
+
+    // Each converter on its own: the direct html2md path and the readability
+    // article path both start from the page with the chrome pass applied.
+    #[test]
+    fn both_converters_get_the_page_without_the_chrome() {
+        let cleaned = strip_page_chrome(&medium_page()).into_owned();
+        let direct = html_to_markdown(&cleaned);
+        let article = super::readability::extract_article(&cleaned, "https://example.com")
+            .expect("the fixture has an article");
+        let readability = super::readability::article_to_markdown(&article);
+        for (path, out) in [("direct", direct), ("readability", readability)] {
+            for chrome in ["min read", "signin", "Listen", "Machine Learning"] {
+                assert!(!out.contains(chrome), "{path}: {chrome} survived: {out}");
+            }
+            assert_eq!(body_words(&out), 300, "{path}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_split_icon_link_is_joined_and_dropped() {
+        let out = clean_markdown_noise("before\n[\n](https://x.example/signin?a=1)\nafter");
+        assert!(!out.contains("signin"), "{out}");
+        assert!(out.contains("before") && out.contains("after"), "{out}");
+    }
+
+    #[test]
+    fn a_split_link_inside_a_code_fence_is_left_alone() {
+        let md = "```\n[\n](https://example.com/x)\n```";
+        assert_eq!(clean_markdown_noise(md), md);
     }
 
     #[test]
