@@ -55,37 +55,45 @@ where
 /// hosts only, never a path or query.
 #[cfg(any(feature = "browser", test))]
 fn ensure_credential_origin(login_url: &str, page_url: &str) -> Result<()> {
-    use crate::login::{SecretTransport, ensure_same_host};
-    ensure_same_host(login_url, page_url, SecretTransport::HttpsOnly).map_err(|refusal| {
-        anyhow::anyhow!(
-            "{refusal}; only the login URL's origin (https, same host and port) gets \
-             credentials, so a single sign-on login on another host is not supported"
-        )
-    })
+    use crate::login::{SecretTransport, ensure_action_origin, ensure_same_host};
+    ensure_same_host(login_url, page_url, SecretTransport::HttpsOnly)
+        .and_then(|()| ensure_action_origin(login_url, page_url))
+        .map_err(|refusal| {
+            anyhow::anyhow!(
+                "{refusal}; only the login URL's origin (https, same host and port) gets \
+                 credentials, so a single sign-on login on another host is not supported"
+            )
+        })
 }
 
 /// Credentials may be supplied only for an https login URL: the browser path
 /// has no plain-http exception.
 #[cfg(any(feature = "browser", test))]
 fn ensure_credential_login_url(login_url: &str) -> Result<()> {
-    // Stub (MIK-11224 RED): any login URL is accepted.
-    let _ = login_url;
+    let parsed = url::Url::parse(login_url).context("the login URL is not a valid URL")?;
+    if parsed.scheme() != "https" {
+        anyhow::bail!(
+            "a browser login with saved credentials needs an https login URL; {} is {}",
+            host_label(login_url),
+            parsed.scheme()
+        );
+    }
     Ok(())
 }
 
 /// A URL as a trace may name it: the host only, never a path or query.
 #[cfg(any(feature = "browser", test))]
 fn host_label(url: &str) -> String {
-    // Stub (MIK-11224 RED): the whole URL.
-    url.to_owned()
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "an unparseable URL".to_owned())
 }
 
 /// Whether a paused request carries a body: the flag, or any post-data entry.
 #[cfg(any(feature = "browser", test))]
 fn carries_body(has_post_data: Option<bool>, post_data_entries: usize) -> bool {
-    // Stub (MIK-11224 RED): only the flag counts.
-    let _ = post_data_entries;
-    has_post_data.unwrap_or(false)
+    has_post_data.unwrap_or(false) || post_data_entries > 0
 }
 
 /// Whether a browser request may be sent while the page holds credentials:
@@ -175,7 +183,12 @@ impl BrowserLogin {
     /// # Returns
     /// Cookies from the authenticated session
     pub async fn login(&self, url: &str, credential: Option<&Credential>) -> Result<Vec<Cookie>> {
-        info!("Starting browser login for {}", url);
+        // Saved credentials go only into an https login page: refuse before any
+        // browser work.
+        if credential.is_some() {
+            ensure_credential_login_url(url)?;
+        }
+        info!("Starting browser login for {}", host_label(url));
 
         let (page, guard) = self.open_guarded().await?;
         if let Err(err) = goto_guarded(&page, &guard, url).await {
@@ -192,17 +205,37 @@ impl BrowserLogin {
             return Err(err.context("Failed to navigate to login page"));
         }
 
-        debug!("Page loaded: {}", url);
+        debug!("Page loaded: {}", host_label(url));
 
+        // From here the tab is closed on any error, which also ends the Fetch
+        // guard's listener.
+        match self.finish_login(&page, &guard, url, credential).await {
+            Ok(cookies) => Ok(cookies),
+            Err(err) => {
+                let _ = page.close().await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Fill the form (if credentials are supplied), wait out a CAPTCHA, and
+    /// read the cookies, for a page that has loaded.
+    async fn finish_login(
+        &self,
+        page: &chromiumoxide::Page,
+        guard: &SsrfFetchGuard,
+        url: &str,
+        credential: Option<&Credential>,
+    ) -> Result<Vec<Cookie>> {
         // If credentials provided, try to fill the form
         if let Some(cred) = credential {
             // From here a request with a body may go only to the login origin.
             guard.arm_credentials(url);
-            self.fill_login_form(&page, url, cred).await?;
+            self.fill_login_form(page, url, cred).await?;
         }
 
         // Check for CAPTCHA indicators
-        let has_captcha = self.detect_captcha(&page).await?;
+        let has_captcha = self.detect_captcha(page).await?;
 
         if has_captcha {
             warn!("⚠️  CAPTCHA detected - please solve it in the browser window");
@@ -214,7 +247,7 @@ impl BrowserLogin {
 
         // Extract cookies after successful login: Chrome's own answer for the
         // login URL, so another host's cookies never ride along.
-        let cookies = self.login_cookies(&page, url).await?;
+        let cookies = self.login_cookies(page, url).await?;
         // A navigation refused during form submission or the CAPTCHA wait
         // fails the login rather than returning its cookies.
         guard.ensure_clean()?;
@@ -484,6 +517,24 @@ impl LoginPage for LivePage<'_> {
 
     async fn type_selected(&self, text: &str) -> Result<()> {
         let element = self.take_selected()?;
+        // The keys go to whatever has focus: it must still be the selected
+        // field of this document.
+        let focus = element
+            .call_js_fn(
+                "function() { return document.activeElement === this; }",
+                false,
+            )
+            .await
+            .context("Could not confirm the form field's focus")?;
+        if focus
+            .result
+            .value
+            .as_ref()
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        {
+            anyhow::bail!("the selected field no longer has focus, so nothing was typed");
+        }
         element
             .type_str(text)
             .await
@@ -500,20 +551,23 @@ impl LoginPage for LivePage<'_> {
     }
 }
 
-/// Refuse unless the top frame is still on the login origin. Called right
-/// before every write, so a document swapped in after an earlier check gets
-/// nothing more. The URL read and the key events are not atomic; a swap in
-/// that gap is the residual risk named in the MIK-11224 design.
+/// Refuse unless the top frame is on the login origin. Called after the field
+/// is found and just before it is typed (or the button clicked), so a document
+/// swapped in earlier gets nothing. The URL read and the key events are still
+/// two steps; the field's focus is confirmed in the same document right before
+/// the keys go, which leaves only a swap inside that last round trip.
 #[cfg(feature = "browser")]
 async fn ensure_page_on_login_origin(page: &impl LoginPage, login_url: &str) -> Result<()> {
     let Some(current) = page.current_url().await else {
-        anyhow::bail!("the browser page has no URL, so no credentials were typed");
+        anyhow::bail!("the page URL could not be verified, so this step was refused");
     };
     ensure_credential_origin(login_url, &current)
 }
 
 /// Fill the login form with `credential` and submit it, only while the page
-/// is on the login origin.
+/// is on the login origin. Each step finds and focuses its element first, then
+/// checks the page's URL, then acts, so the check is the last thing before
+/// the keys or the click.
 #[cfg(feature = "browser")]
 async fn fill_login_form_on(
     page: &impl LoginPage,
@@ -521,21 +575,20 @@ async fn fill_login_form_on(
     credential: &Credential,
 ) -> Result<()> {
     debug!("Attempting to fill login form");
-    // Stub (MIK-11224 RED): the origin is checked before the field is found.
-    if let Some(ref username) = credential.username {
+    if let Some(ref username) = credential.username
+        && page.select_first(&USERNAME_SELECTORS).await?
+    {
         ensure_page_on_login_origin(page, login_url).await?;
-        if page.select_first(&USERNAME_SELECTORS).await? {
-            page.type_selected(username).await?;
-        }
+        page.type_selected(username).await?;
     }
-    if let Some(ref password) = credential.password {
+    if let Some(ref password) = credential.password
+        && page.select_first(&PASSWORD_SELECTORS).await?
+    {
         ensure_page_on_login_origin(page, login_url).await?;
-        if page.select_first(&PASSWORD_SELECTORS).await? {
-            page.type_selected(password).await?;
-        }
+        page.type_selected(password).await?;
     }
-    ensure_page_on_login_origin(page, login_url).await?;
     if page.select_first(&SUBMIT_SELECTORS).await? {
+        ensure_page_on_login_origin(page, login_url).await?;
         page.click_selected().await?;
     }
     Ok(())
@@ -635,7 +688,10 @@ impl SsrfFetchGuard {
                 if matches!(stage, RequestStage::Request)
                     && let Some(reason) = task_guard.credential_refusal(
                         &event.request.method,
-                        event.request.has_post_data.unwrap_or(false),
+                        carries_body(
+                            event.request.has_post_data,
+                            event.request.post_data_entries.as_ref().map_or(0, Vec::len),
+                        ),
                         &url,
                     )
                 {
@@ -652,7 +708,7 @@ impl SsrfFetchGuard {
                 .await
                 .unwrap_or(false);
                 let settled = if !allowed {
-                    debug!("refusing browser request: {url}");
+                    debug!("refusing browser request to {}", host_label(&url));
                     if document && let Ok(mut slot) = task_guard.blocked.lock() {
                         slot.get_or_insert(url);
                     }
@@ -1531,7 +1587,11 @@ mod tests {
     #[test]
     fn a_browser_login_with_credentials_needs_an_https_login_url() {
         assert!(ensure_credential_login_url("https://login.example.com/signin").is_ok());
-        for url in ["http://login.example.com/signin", "ftp://x.example/", "not a url"] {
+        for url in [
+            "http://login.example.com/signin",
+            "ftp://x.example/",
+            "not a url",
+        ] {
             assert!(ensure_credential_login_url(url).is_err(), "{url}");
         }
     }
@@ -1564,16 +1624,35 @@ mod tests {
             policy: crate::ssrf::SsrfPolicy::deny_all(),
         };
         // Not armed yet: nothing is refused.
-        assert!(guard.credential_refusal("POST", true, "https://evil.example/c").is_none());
+        assert!(
+            guard
+                .credential_refusal("POST", true, "https://evil.example/c")
+                .is_none()
+        );
         guard.arm_credentials(LOGIN);
         let refused = guard.credential_refusal("POST", true, "https://evil.example/c?x=1");
         let reason = refused.expect("a body to another host is refused");
-        assert!(reason.contains("evil.example") && !reason.contains("x=1"), "{reason}");
+        assert!(
+            reason.contains("evil.example") && !reason.contains("x=1"),
+            "{reason}"
+        );
         // A 307 replays the POST with its body to the redirect target.
-        assert!(guard.credential_refusal("POST", true, "https://evil.example/").is_some());
+        assert!(
+            guard
+                .credential_refusal("POST", true, "https://evil.example/")
+                .is_some()
+        );
         // The login origin, and body-less requests anywhere, are fine.
-        assert!(guard.credential_refusal("POST", true, "https://login.example.com/s").is_none());
-        assert!(guard.credential_refusal("GET", false, "https://cdn.example.net/a.js").is_none());
+        assert!(
+            guard
+                .credential_refusal("POST", true, "https://login.example.com/s")
+                .is_none()
+        );
+        assert!(
+            guard
+                .credential_refusal("GET", false, "https://cdn.example.net/a.js")
+                .is_none()
+        );
     }
 
     #[test]

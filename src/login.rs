@@ -727,20 +727,6 @@ fn is_https(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
 }
 
-/// The effective port: the explicit one, else the scheme's default.
-fn port_of(url: &str) -> Option<u16> {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.port_or_known_default())
-}
-
-fn same_scheme(a: &str, b: &str) -> bool {
-    match (url::Url::parse(a), url::Url::parse(b)) {
-        (Ok(a), Ok(b)) => a.scheme() == b.scheme(),
-        _ => false,
-    }
-}
-
 /// Where a secret-bearing form goes: the page the login started on, the
 /// form action, the body's content type and the schemes still allowed.
 struct SecretTarget<'a> {
@@ -765,6 +751,7 @@ impl<'a> SecretTarget<'a> {
         let transport = transport.after(page_url);
         let action_url = form.resolve_action(page_url)?;
         ensure_same_host(login_url, &action_url, transport)?;
+        ensure_action_origin(login_url, &action_url)?;
         Ok(Self {
             login_url,
             action_url,
@@ -846,19 +833,32 @@ pub(crate) fn ensure_same_host(
             "Refusing to submit credentials to {action_host}: the login started on {login_host}"
         );
     }
-    // Only the same scheme compares ports: an upgrade from http to https on
-    // the same host changes the default port (80 to 443) and is the
-    // transport rule's business, not "another port".
-    if same_scheme(login_url, action_url) && port_of(login_url) != port_of(action_url) {
-        anyhow::bail!(
-            "Refusing to submit credentials to {action_host} on another port: \
-             the login started on {login_host}"
-        );
-    }
     if transport.after(login_url) == SecretTransport::HttpsOnly && !is_https(action_url) {
         anyhow::bail!("Refusing to submit credentials over plain HTTP to {action_host}");
     }
     Ok(())
+}
+
+/// Refuse a form action on another origin than the login page: the same
+/// scheme means the same port, and a change of scheme is allowed only as the
+/// default pair, plain HTTP on port 80 to HTTPS on port 443. The refusal
+/// names both ports.
+pub(crate) fn ensure_action_origin(login_url: &str, action_url: &str) -> Result<()> {
+    let (Ok(login), Ok(action)) = (url::Url::parse(login_url), url::Url::parse(action_url)) else {
+        anyhow::bail!("Invalid login URL or form action");
+    };
+    if secret_post::body_may_follow(&login, &action) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "Refusing to submit credentials to {} port {} ({}): the login started on {} port {} ({})",
+        action.host_str().unwrap_or("?"),
+        action.port_or_known_default().unwrap_or(0),
+        action.scheme(),
+        login.host_str().unwrap_or("?"),
+        login.port_or_known_default().unwrap_or(0),
+        login.scheme(),
+    )
 }
 
 /// Extract origin (scheme + host) from URL for CSRF protection
@@ -977,18 +977,26 @@ mod tests {
     }
 
     #[test]
-    fn another_explicit_port_of_the_same_host_is_refused() {
-        // MIK-11224 C6: the same scheme on another port is another origin; an
-        // upgrade from http to https is not (80 to 443), the transport rule
-        // judges that.
-        let https = SecretTransport::HttpsOnly;
-        let login = "https://github.com/login";
-        assert!(ensure_same_host(login, "https://github.com:443/mfa", https).is_ok());
-        assert!(ensure_same_host(login, "https://github.com:8443/mfa", https).is_err());
-        let plain_login = "http://github.com/login";
-        assert!(ensure_same_host(plain_login, "https://github.com/mfa", https).is_ok());
-        let any = SecretTransport::AnyScheme;
-        assert!(ensure_same_host(plain_login, "http://github.com:8080/mfa", any).is_err());
+    fn a_form_action_on_another_origin_is_refused_naming_both_ports() {
+        // MIK-11224: the same scheme means the same port; plain http to https
+        // is the default 80 to 443 pair only.
+        assert!(ensure_action_origin("https://github.com/login", "https://github.com/s").is_ok());
+        assert!(ensure_action_origin("http://github.com/login", "https://github.com/s").is_ok());
+        assert!(ensure_action_origin("http://github.com/login", "http://github.com/s").is_ok());
+        let wrong = [
+            ("https://github.com/login", "https://github.com:8443/s"),
+            ("http://github.com/login", "https://github.com:8443/s"),
+            ("http://github.com/login", "http://github.com:8080/s"),
+            ("https://github.com/login", "http://github.com/s"),
+        ];
+        for (login, action) in wrong {
+            let error = ensure_action_origin(login, action).unwrap_err().to_string();
+            assert!(error.contains("port"), "{login} to {action}: {error}");
+        }
+        let error = ensure_action_origin("https://github.com/login", "https://github.com:8443/s")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("8443") && error.contains("443"), "{error}");
     }
 
     fn mfa_form(fields: &[(&str, &str)]) -> Form {

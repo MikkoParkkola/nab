@@ -266,8 +266,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the login URL. Behaviour change: a login that goes through a single sign-on
   hop (an accounts subdomain, or an identity provider on another domain) now
   stops with an error naming the refused host and saying only the login URL's
-  origin gets credentials. The HTTP login path also now refuses a form action
-  on another port of the same host.
+  origin gets credentials. The browser login also needs an https login URL
+  whenever credentials are supplied. The HTTP login path now refuses a form
+  action on another origin of the same host: the same scheme must use the same
+  port, and only plain HTTP on port 80 to HTTPS on port 443 may change scheme.
 - Browser renders (`nab browser`, including through `--cdp-url` /
   `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
   separate browser context whose TCP traffic all goes through a proxy nab
