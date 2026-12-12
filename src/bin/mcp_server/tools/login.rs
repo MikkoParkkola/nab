@@ -18,6 +18,7 @@ use crate::elicitation::{
     elicit_credential_choice, elicit_credentials, elicit_oauth_url, is_oauth_redirect,
     oauth_service_name, resolve_login_cookies,
 };
+use crate::helpers::validate_tool_url;
 use crate::tools::client::{save_login_session, session_login_client};
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
@@ -61,6 +62,9 @@ impl LoginTool {
         &self,
         runtime: Option<Arc<dyn McpServer>>,
     ) -> Result<CallToolResult, CallToolError> {
+        // The login URL comes from the agent: the same SSRF check as every
+        // other tool, before any lookup or request (MIK-11287).
+        validate_tool_url(&self.url)?;
         let mut output = format!("🔐 Auto-login: {}\n", self.url);
 
         // P0: Detect OAuth/SSO redirect URLs and use URL elicitation so the
@@ -205,19 +209,21 @@ impl LoginTool {
 /// headers from the login flow are stored in the session and available to
 /// subsequent fetch/submit calls. Either way the flow adds the supplied
 /// cookies to the client's store, never as a fixed Cookie header that would
-/// hide cookies the site sets.
+/// hide cookies the site sets. Without a name, a one-off session's client,
+/// so every hop of the login (the first GET, each redirect and the password
+/// POST) is approved under the SSRF policy and pinned, as for a named one.
 async fn login_client(
     session: Option<&str>,
     url: &str,
     output: &mut String,
-) -> Result<(AcceleratedClient, Option<nab::session::SessionEntry>), CallToolError> {
+) -> Result<(AcceleratedClient, nab::session::SessionEntry), CallToolError> {
     if let Some(name) = session {
-        let (client, entry) = session_login_client(name, url, output).await?;
-        return Ok((client, Some(entry)));
+        return session_login_client(name, url, output).await;
     }
-    let client =
-        AcceleratedClient::new().map_err(|e| CallToolError::from_message(e.to_string()))?;
-    Ok((client, None))
+    let to_error = |e: anyhow::Error| CallToolError::from_message(e.to_string());
+    let entry = nab::session::build_transient_entry(None, Some(url)).map_err(to_error)?;
+    let client = AcceleratedClient::from_session(&entry).map_err(to_error)?;
+    Ok((client, entry))
 }
 
 /// [`login_report`] with the password removed from the texts a site can
