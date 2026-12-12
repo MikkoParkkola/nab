@@ -228,7 +228,7 @@ site/
     ├── provider_tests.rs# Provider integration tests
     ├── template.rs      # Mustache-style template engine for output formatting
     ├── json_path.rs     # Minimal JSON path extraction
-    └── defaults/        # 8 embedded rule configs
+    └── defaults/        # 10 embedded rule configs
         ├── twitter.toml
         ├── youtube.toml
         ├── mastodon.toml
@@ -236,12 +236,14 @@ site/
         ├── stackoverflow.toml
         ├── instagram.toml
         ├── github-issues.toml
+        ├── bluesky.toml
+        ├── bluesky-post.toml
         └── hackernews.toml
 ```
 
 **Provider Loading Order** (first match wins):
 1. Rule-based providers from `~/.config/nab/sites/*.toml` (user overrides)
-2. Rule-based providers from embedded defaults (9 rules compiled into binary)
+2. Rule-based providers from embedded defaults (10 rules compiled into binary)
 3. Hardcoded Rust providers for platforms not covered by a rule (hackernews, github, google-workspace, linkedin)
 4. CSS extractor plugins from `~/.config/nab/plugins.toml`
 

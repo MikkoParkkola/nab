@@ -54,6 +54,8 @@ pub fn embedded_rules() -> Vec<(&'static str, &'static str)> {
         ("instagram", include_str!("defaults/instagram.toml")),
         ("github-issues", include_str!("defaults/github-issues.toml")),
         ("hackernews-item", include_str!("defaults/hackernews.toml")),
+        ("bluesky", include_str!("defaults/bluesky.toml")),
+        ("bluesky-post", include_str!("defaults/bluesky-post.toml")),
     ]
 }
 
@@ -290,9 +292,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_rules_returns_eight_entries() {
+    fn embedded_rules_returns_ten_entries() {
         let rules = embedded_rules();
-        assert_eq!(rules.len(), 8);
+        assert_eq!(rules.len(), 10);
         let names: Vec<&str> = rules.iter().map(|(n, _)| *n).collect();
         assert!(names.contains(&"twitter"));
         assert!(names.contains(&"youtube"));
@@ -568,7 +570,7 @@ mod tests {
     #[test]
     fn load_embedded_defaults_empty_overrides_loads_all() {
         let defaults = load_embedded_defaults(&HashSet::new());
-        assert_eq!(defaults.len(), 8);
+        assert_eq!(defaults.len(), 10);
     }
 
     #[test]
