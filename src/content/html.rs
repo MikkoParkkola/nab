@@ -2556,7 +2556,7 @@ mod tests {
                 "{name} lost the escaped example: {out}"
             );
         }
-        let md = html_to_markdown(&strip_page_noise(ESCAPED_EXAMPLE_PAGE));
+        let md = html_to_markdown(&super::strip_page_noise(ESCAPED_EXAMPLE_PAGE));
         assert!(
             md.contains("<script>alert(1)</script> & more"),
             "final markdown lost the example: {md}"
