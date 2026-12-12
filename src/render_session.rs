@@ -1180,6 +1180,10 @@ pub(crate) mod tests {
         first_read: Option<ReadFailure>,
         /// Each DOM read's title is `read-<n>`, counting from 1.
         numbered_reads: bool,
+        /// A JS dialog `(type, message)` the page raises on load. Like Chrome,
+        /// the peer then holds the load event and the DOM read's reply until
+        /// it receives `Page.handleJavaScriptDialog`.
+        dialog: Option<(&'static str, &'static str)>,
     }
 
     /// How a DOM read's evaluation fails.
@@ -1437,6 +1441,7 @@ pub(crate) mod tests {
                 .filter_map(|event| event["params"]["requestId"].as_str().map(String::from))
                 .collect();
             let mut load_due = false;
+            let mut dialog_open = false;
             let mut proxy_server = String::new();
             while let Some(Ok(frame)) = ws.next().await {
                 let Message::Text(body) = frame else {
@@ -1488,14 +1493,25 @@ pub(crate) mod tests {
                             None => {}
                         }
                     }
-                    outgoing.push(reply);
+                    // A page stuck behind a dialog never answers its DOM read.
+                    if !(dialog_open && method == "Runtime.evaluate") {
+                        outgoing.push(reply);
+                    }
                     if method == "Page.navigate" {
                         outgoing.extend(after_navigate.iter().cloned());
                         load_due = true;
+                        if let Some((kind, message)) = script.dialog {
+                            let opening = json!({ "type": kind, "message": message, "url": RENDERED_URL });
+                            outgoing.push(mock_cdp_event("Page.javascriptDialogOpening", &opening));
+                            dialog_open = true;
+                        }
+                    }
+                    if method == "Page.handleJavaScriptDialog" {
+                        dialog_open = false;
                     }
                     // Like Chrome, the page loads only once its paused
                     // requests are settled.
-                    if load_due && unsettled.is_empty() {
+                    if load_due && unsettled.is_empty() && !dialog_open {
                         outgoing.push(mock_cdp_event("Page.loadEventFired", &json!({})));
                         load_due = false;
                     }
@@ -2956,6 +2972,118 @@ pub(crate) mod tests {
         ];
         for (url, local) in cases {
             assert_eq!(require_local_cdp(url).is_ok(), local, "{url}");
+        }
+    }
+
+    // ── dialogs, basic auth and permissions (MIK-6811) ───────────────────
+
+    /// A dialog test's peer: short bounds, so a client that never answers
+    /// the dialog fails the assertion quickly instead of hanging.
+    fn dialog_peer(kind: &'static str) -> Peer {
+        Peer {
+            dialog: Some((kind, "a message")),
+            render_timeout: Some(Duration::from_secs(2)),
+            ..Peer::default()
+        }
+    }
+
+    /// The `accept` flag of every `Page.handleJavaScriptDialog` sent.
+    fn dialog_answers(sent: &[Value]) -> Vec<Option<bool>> {
+        sent.iter()
+            .filter(|cmd| cmd["method"] == "Page.handleJavaScriptDialog")
+            .map(|cmd| cmd["params"]["accept"].as_bool())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn dialog_on_load_is_answered_by_policy_and_the_render_finishes() {
+        for (kind, accept) in [
+            ("alert", true),
+            ("confirm", false),
+            ("prompt", false),
+            ("beforeunload", true),
+            ("somethingnew", false),
+        ] {
+            let r = proxied_render("http://1.1.1.1/page", dialog_peer(kind)).await;
+            assert_eq!(r.outcome, Ok(()), "{kind}: the render must not wedge");
+            assert_eq!(dialog_answers(&r.sent), vec![Some(accept)], "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dialog_of_another_session_is_left_alone() {
+        let foreign = json!({ "type": "alert", "message": "m", "url": RENDERED_URL });
+        let mut event = mock_cdp_event("Page.javascriptDialogOpening", &foreign);
+        event["sessionId"] = json!("session-9");
+        let script = Peer {
+            after_navigate: vec![event],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+        assert!(dialog_answers(&r.sent).is_empty());
+    }
+
+    /// A basic-auth challenge for the main frame, raised on load.
+    fn auth_challenge(origin: &str) -> Value {
+        let params = json!({
+            "requestId": "auth-1",
+            "frameId": "frame-main",
+            "resourceType": "Document",
+            "request": { "url": format!("{origin}/page"), "method": "GET", "headers": {} },
+            "authChallenge": { "origin": origin, "scheme": "basic", "realm": "r" },
+        });
+        mock_cdp_event("Fetch.authRequired", &params)
+    }
+
+    fn auth_answers(sent: &[Value]) -> Vec<Value> {
+        sent.iter()
+            .filter(|cmd| cmd["method"] == "Fetch.continueWithAuth")
+            .map(|cmd| cmd["params"]["authChallengeResponse"].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn fetch_domain_hands_auth_challenges_to_nab() {
+        let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        assert_eq!(r.outcome, Ok(()));
+        let enable = index_where(&r.sent, "Fetch.enable", |p| p["handleAuthRequests"] == true);
+        assert!(enable.is_some(), "Fetch.enable must set handleAuthRequests");
+    }
+
+    #[tokio::test]
+    async fn auth_challenge_without_credentials_is_cancelled() {
+        let script = Peer {
+            after_navigate: vec![auth_challenge("http://1.1.1.1")],
+            ..Peer::default()
+        };
+        let r = proxied_render("http://1.1.1.1/page", script).await;
+        assert_eq!(r.outcome, Ok(()));
+        let answers = auth_answers(&r.sent);
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert_eq!(answers[0]["response"], "CancelAuth");
+    }
+
+    #[tokio::test]
+    async fn setting_the_render_context_denies_every_permission_before_navigating() {
+        let r = proxied_render("http://1.1.1.1/page", Peer::default()).await;
+        assert_eq!(r.outcome, Ok(()));
+        let first_nav = index_where(&r.sent, "Page.navigate", |_| true);
+        for name in [
+            "geolocation",
+            "notifications",
+            "clipboardReadWrite",
+            "clipboardSanitizedWrite",
+            "midi",
+            "camera",
+            "microphone",
+        ] {
+            let at = index_where(&r.sent, "Browser.setPermission", |p| {
+                p["permission"]["name"] == name
+                    && p["setting"] == "denied"
+                    && p["browserContextId"] == "ctx-1"
+            });
+            assert!(at.is_some() && at < first_nav, "{name} not denied in time");
         }
     }
 }
