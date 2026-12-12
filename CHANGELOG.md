@@ -243,7 +243,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now ignore a login saved only for a parent domain, such as `github.com` on
   `gist.github.com`. `nab auth` and `nab login` ask first on a terminal and
   otherwise refuse, naming the saved host. `nab fetch --1password` shows only
-  a login saved for the exact host.
+  a login saved for the exact host. `nab otp` generates a one-time code only
+  for the saved host and, when only a parent-domain login exists, says which
+  host it is saved for.
 - Browser renders (`nab browser`, including through `--cdp-url` /
   `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
   separate browser context whose TCP traffic all goes through a proxy nab
