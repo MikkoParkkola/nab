@@ -14,9 +14,6 @@ use url::Url;
 
 use super::{SiteContent, SiteMetadata, SiteProvider};
 use crate::content::readability;
-use crate::content::response_classifier::{
-    BrowserChallengeKind, ResponseDiagnosticKind, classify_http_response,
-};
 use crate::http_client::AcceleratedClient;
 use crate::{SafeFetchConfig, SafeRequestOptions};
 
@@ -99,11 +96,21 @@ async fn fetch_html(
 }
 
 /// A browser-challenge interstitial is a sentence or two; a post is hundreds
-/// of words. Below this many extracted characters a page that also carries
-/// challenge markers is the challenge, not the post. (A real post can quote the
-/// wording, and Substack pages reference the challenge-platform script, so the
-/// markers alone prove nothing.)
+/// of words. Below this many extracted characters, a page that also carries an
+/// active challenge marker is the challenge, not the post.
 const INTERSTITIAL_MAX_CHARS: usize = 500;
+
+/// Whether `html` carries a marker only an ACTIVE Cloudflare interstitial has:
+/// the `_cf_chl_opt` settings object, the `/orchestrate/chl_page/` script path
+/// or a `cf-chl-` element. The passive `cdn-cgi/challenge-platform/scripts/jsd`
+/// script is not one: Substack sits behind Cloudflare, so ordinary posts, login
+/// pages and paywall teasers all reference it.
+fn has_active_challenge_marker(html: &str) -> bool {
+    let html = html.to_ascii_lowercase();
+    ["_cf_chl_opt", "/orchestrate/chl_page/", "cf-chl-"]
+        .iter()
+        .any(|marker| html.contains(marker))
+}
 
 fn site_content_from_html(html: &str, url: &str) -> Result<SiteContent> {
     let article = readability::extract_article(html, url);
@@ -111,22 +118,11 @@ fn site_content_from_html(html: &str, url: &str) -> Result<SiteContent> {
         .as_ref()
         .map(readability::article_to_markdown)
         .unwrap_or_default();
-    // The status is unknown here, so classify as a 403: the markers decide,
-    // and the length gate above keeps a real post from matching.
-    if markdown.chars().count() < INTERSTITIAL_MAX_CHARS
-        && let Some(challenge) = classify_http_response(403, html)
-        && let ResponseDiagnosticKind::BrowserChallenge(kind) = challenge.kind
-    {
-        // Cloudflare's managed challenge and its Turnstile widget both load the
-        // challenge-platform script, so the classifier can report either for
-        // the same interstitial; to the reader they are one thing.
-        let vendor = match kind {
-            BrowserChallengeKind::Cloudflare | BrowserChallengeKind::Turnstile => "Cloudflare ",
-            _ => "",
-        };
+    if markdown.chars().count() < INTERSTITIAL_MAX_CHARS && has_active_challenge_marker(html) {
+        // The weekly live probe matches this wording (tests/site_readers_live.rs).
         bail!(
-            "Substack served a {vendor}browser challenge instead of the post: \
-             retry with `nab fetch --render <url>` or with cookies from a \
+            "Substack served a Cloudflare browser challenge instead of the post: \
+             retry with `nab fetch --render {url}` or with cookies from a \
              browser that already passed it"
         );
     }
@@ -349,11 +345,14 @@ mod tests {
             "A real post is hundreds of words; an interstitial is a sentence. The reader tells them apart by how little text came back.",
             "Substack sits behind Cloudflare, so even a normal post page references the challenge platform script, as injected below.",
             "A fifth paragraph keeps the extracted markdown comfortably above the five hundred character floor that separates a post from a one-line interstitial.",
+            "A post about Cloudflare may even quote the settings object, window._cf_chl_opt, from the page it describes.",
         ];
         let html = substack_fixture("What a challenge page says", &body, 20).replace(
             "</body>",
             r#"<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></body>"#,
         );
+        // The markers are present, so only the length gate keeps this a post.
+        assert!(has_active_challenge_marker(&html));
         let content = site_content_from_html(&html, url).expect("a real post is not a challenge");
         for paragraph in &body {
             assert!(content.markdown.contains(paragraph), "{}", content.markdown);
