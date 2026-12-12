@@ -62,6 +62,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MCP `login` on an OAuth/SSO URL now returns a structured result like every
+  other login, and its status is `"unverified"`, never `"success"`: nab only
+  opens the browser and cannot see the sign-in finish, so `session_saved` is
+  false. A declined or cancelled prompt is `"failed"`. The structured `url` is
+  empty when hiding the password would change it, the hint to `fetch` with the
+  session appears only after a successful login, and a typed password can no
+  longer win over a cancel or the deadline when they arrive together.
 - Media fetch (`nab fetch` of YouTube, podcasts and other audio/video) no
   longer sends your browser's cookies by default. They are added only after
   yt-dlp reports a login, age or bot check. nab ignores your yt-dlp config

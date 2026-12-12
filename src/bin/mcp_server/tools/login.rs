@@ -32,9 +32,11 @@ is handled); when no login is saved, asks the user for a username, then for the
 password on a page nab opens in their browser (that needs a local stdio session
 and a client that supports URL-mode elicitation).
 
-Returns: the login status (success or failed), the final URL and whether the
-named `session` was saved. It does not return the page: to read the signed-in
-page, call `fetch` with the same `session`.",
+Returns: the login status (success, failed, or unverified), the final URL and
+whether the named `session` was saved. An OAuth/SSO URL is opened in the user's
+browser and reports `unverified`: nab does not see that sign-in finish. It does
+not return the page: to read the signed-in page, call `fetch` with the same
+`session`.",
     read_only_hint = false,
     open_world_hint = true
 )]
@@ -73,12 +75,7 @@ impl LoginTool {
             let service = oauth_service_name(&self.url);
             output.push_str("   Detected OAuth/SSO flow — directing to browser\n");
             let action = elicit_oauth_url(runtime.as_ref(), &self.url, &service).await?;
-            return Ok(oauth_result(
-                &self.url,
-                self.session.as_deref(),
-                action,
-                output,
-            ));
+            return oauth_result(&self.url, self.session.as_deref(), action, output);
         }
 
         if !OnePasswordAuth::is_available() {
@@ -217,23 +214,66 @@ async fn login_client(
     Ok((client, entry))
 }
 
-/// The tool result for an OAuth/SSO login URL, once the browser prompt was
-/// answered. For now it is only text (MIK-11326 changes that).
-fn oauth_result(
-    _url: &str,
-    _session: Option<&str>,
-    action: ElicitResultAction,
-    mut output: String,
-) -> CallToolResult {
-    match action {
-        ElicitResultAction::Accept => {
-            output.push_str("   The user finished the sign-in in the browser\n");
-        }
-        ElicitResultAction::Decline | ElicitResultAction::Cancel => {
-            output.push_str("   The user cancelled the sign-in\n");
+/// How a login ended, as the tool reports it. `Unverified` is for a flow nab
+/// started but cannot see the end of (the browser was opened for an OAuth
+/// sign-in): it is never reported as `Success`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginStatus {
+    Success,
+    Failed,
+    Unverified,
+}
+
+impl LoginStatus {
+    fn of(result: &nab::LoginResult) -> Self {
+        if result.success {
+            Self::Success
+        } else {
+            Self::Failed
         }
     }
-    CallToolResult::text_content(vec![TextContent::from(output)])
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+/// The tool result for an OAuth/SSO login URL once the browser prompt was
+/// answered. Opening the browser proves nothing about a login, so an accept
+/// is `Unverified` and nothing is saved; a decline or cancel is `Failed`.
+fn oauth_result(
+    url: &str,
+    session: Option<&str>,
+    action: ElicitResultAction,
+    output: String,
+) -> Result<CallToolResult, CallToolError> {
+    let (status, message) = match action {
+        ElicitResultAction::Accept => (
+            LoginStatus::Unverified,
+            "The browser was opened for the sign-in. nab did not check that a login happened: \
+             call `fetch` with the same `session` to confirm.",
+        ),
+        ElicitResultAction::Decline | ElicitResultAction::Cancel => {
+            (LoginStatus::Failed, "OAuth flow cancelled by user")
+        }
+    };
+    let result = nab::LoginResult {
+        success: false,
+        final_url: String::new(),
+        body: String::new(),
+        message: message.to_owned(),
+    };
+    login_report(
+        url,
+        &result,
+        output,
+        status,
+        session.map(|name| (name, false)),
+    )
 }
 
 /// [`login_report`] with the password removed from the texts a site can
@@ -260,7 +300,19 @@ fn redacted_report(
         body: String::new(),
         message: redact.apply(&result.message),
     };
-    login_report(&redact.apply(url), &result, redact.apply(output), session)
+    // Like the final URL: when redaction would rewrite the login URL, show none.
+    let shown_url = if redact.apply(url) == url {
+        url.to_owned()
+    } else {
+        String::new()
+    };
+    login_report(
+        &shown_url,
+        &result,
+        redact.apply(output),
+        LoginStatus::of(&result),
+        session,
+    )
 }
 
 /// Where a login ended, as the tool reports it: without query or fragment,
@@ -365,21 +417,28 @@ fn login_report(
     url: &str,
     result: &nab::LoginResult,
     mut output: String,
+    status: LoginStatus,
     session: Option<(&str, bool)>,
 ) -> Result<CallToolResult, CallToolError> {
     let _ = writeln!(output, "   Final URL: {}", result.final_url);
-    if result.success {
-        output.push_str("   Status: ✅ Login successful\n");
-    } else {
-        let _ = writeln!(output, "   Status: ❌ Not logged in: {}", result.message);
+    match status {
+        LoginStatus::Success => output.push_str("   Status: ✅ Login successful\n"),
+        LoginStatus::Failed => {
+            let _ = writeln!(output, "   Status: ❌ Not logged in: {}", result.message);
+        }
+        LoginStatus::Unverified => {
+            let _ = writeln!(output, "   Status: ⚠️ Not verified: {}", result.message);
+        }
     }
     match session {
-        Some((name, true)) => {
+        // The pointer to `fetch` belongs after a login that worked.
+        Some((name, true)) if status == LoginStatus::Success => {
             let _ = writeln!(
                 output,
                 "   To read the signed-in page, call `fetch` with session \"{name}\"."
             );
         }
+        Some((_, true)) => {}
         Some((name, false)) => {
             let _ = writeln!(
                 output,
@@ -393,7 +452,7 @@ fn login_report(
         ),
     }
 
-    let status = if result.success { "success" } else { "failed" };
+    let status = status.as_str();
     let structured = crate::structured::build_structured([
         ("url", serde_json::Value::String(url.to_owned())),
         (
@@ -481,7 +540,8 @@ mod tests {
             Some("work"),
             ElicitResultAction::Accept,
             String::new(),
-        );
+        )
+        .expect("report builds");
         let structured = structured_of(&call);
         for key in [
             "url",
@@ -507,7 +567,7 @@ mod tests {
     #[test]
     fn a_declined_or_cancelled_oauth_prompt_is_a_failed_login() {
         for action in [ElicitResultAction::Decline, ElicitResultAction::Cancel] {
-            let call = oauth_result(OAUTH_URL, None, action, String::new());
+            let call = oauth_result(OAUTH_URL, None, action, String::new()).expect("report builds");
             let structured = structured_of(&call);
             assert_eq!(structured["status"], "failed");
             assert_eq!(structured["session_saved"], false);

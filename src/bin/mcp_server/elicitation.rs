@@ -193,21 +193,24 @@ async fn await_password(
     tokio::pin!(timeout);
     let mut page_opened = false;
     loop {
+        // Polled in this order, so when a cancel, the deadline and a typed
+        // password are all ready at once, the password never wins (MIK-11326).
         tokio::select! {
+            biased;
             reply = &mut ask, if !page_opened => match reply {
                 Ok(r) if matches!(r.action, ElicitResultAction::Accept) => page_opened = true,
                 Ok(_) => return Err(CallToolError::from_message("Login cancelled by user")),
                 Err(e) => return Err(CallToolError::from_message(e.to_string())),
             },
-            password = &mut submitted => {
-                return password.map_err(|_| {
-                    CallToolError::from_message("The password page closed before a password arrived")
-                });
-            }
             () = &mut timeout => {
                 return Err(CallToolError::from_message(
                     "Login timed out waiting for the password page",
                 ));
+            }
+            password = &mut submitted => {
+                return password.map_err(|_| {
+                    CallToolError::from_message("The password page closed before a password arrived")
+                });
             }
         }
     }

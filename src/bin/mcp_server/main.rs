@@ -339,14 +339,20 @@ fn submit_output_schema() -> ToolOutputSchema {
 /// `session`.
 fn login_output_schema() -> ToolOutputSchema {
     let mut props = BTreeMap::new();
-    props.insert("url".into(), string_prop("The login URL"));
+    props.insert(
+        "url".into(),
+        string_prop("The login URL; empty when hiding the password would change it"),
+    );
     props.insert(
         "final_url".into(),
         string_prop("Where the login ended, without query or fragment; empty when on another site"),
     );
     props.insert(
         "status".into(),
-        string_prop("Login result status (success or failed)"),
+        string_prop(
+            "Login result status: success, failed, or unverified (an OAuth sign-in was opened in \
+             the browser, but nab did not check that a login happened)",
+        ),
     );
     props.insert(
         "message".into(),
