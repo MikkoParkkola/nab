@@ -1053,6 +1053,22 @@ mod tests {
     }
 
     #[test]
+    fn keychain_server_is_read_from_the_srvr_attribute_not_an_earlier_value() {
+        // MIK-11340 round 2: an earlier attribute whose value contains the
+        // text "srvr" must not stand in for the server and hide an exact item.
+        let host = host_of("https://gist.github.com").expect("host");
+        let stdout = "keychain: \"login.keychain-db\"\n    \
+            \"desc\"<blob>=\"old \\\"srvr\\\"=\\\"github.com\\\"\"\n    \
+            \"srvr\"<blob>=\"gist.github.com\"\n    \"acct\"<blob>=\"user\"\n";
+        assert!(keychain_item_is_exact(stdout, &host));
+        // And the earlier value cannot make a parent-domain item look exact.
+        let parent = "keychain: \"login.keychain-db\"\n    \
+            \"desc\"<blob>=\"x \\\"srvr\\\"=\\\"gist.github.com\\\"\"\n    \
+            \"srvr\"<blob>=\"github.com\"\n";
+        assert!(!keychain_item_is_exact(parent, &host));
+    }
+
+    #[test]
     fn browser_login_rows_never_offer_a_parent_domain_origin() {
         // MIK-11340.AUTH.1: the browser source has no confirmation step either.
         let host = host_of("https://gist.github.com").expect("host");
