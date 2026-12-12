@@ -138,11 +138,13 @@ const CHECKS: &[Check] = &[
         min_chars: 20,
         needs_title: false,
     },
+    // `**@` opens a post entry (profile) or a reply entry (post), and appears
+    // nowhere else, so it proves at least one real post or reply was read.
     Check {
         reader: "bluesky",
         url: "https://bsky.app/profile/bsky.app",
         platform: "Bluesky",
-        marker: Some("### Recent posts"),
+        marker: Some("**@"),
         min_chars: 200,
         needs_title: false,
     },
@@ -150,8 +152,8 @@ const CHECKS: &[Check] = &[
         reader: "bluesky-post",
         url: "https://bsky.app/profile/bsky.app/post/3l6oveex3ii2l",
         platform: "Bluesky",
-        marker: Some("[View on Bluesky]"),
-        min_chars: 50,
+        marker: Some("replied"),
+        min_chars: 200,
         needs_title: false,
     },
     Check {

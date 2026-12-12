@@ -2346,15 +2346,29 @@ fn bluesky_rules_call_the_keyless_appview_with_the_handle() {
     let post = embedded_provider("bluesky-post");
     let thread = "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=at://bsky.app/app.bsky.feed.post/3l6oveex3ii2l&depth=1&parentHeight=0";
     assert_eq!(post.rewrite_url(BSKY_POST), thread);
-    let replies = &post.config.concurrent_fetches[0];
-    assert_eq!(
-        rewrite_url_with(
-            &post.concurrent_rewrite_froms[0],
-            &replies.rewrite_to,
-            BSKY_POST
-        ),
-        thread
-    );
+    // One request serves the post and its replies.
+    assert!(post.config.concurrent_fetches.is_empty());
+}
+
+#[test]
+fn bluesky_rewrites_keep_only_the_handle_or_did_and_the_post_key() {
+    let profile = embedded_provider("bluesky");
+    let post = embedded_provider("bluesky-post");
+    let did = "did:plc:z72i7hdynmk6r22z27h6tvur";
+    for tail in ["/", "?ref=share", "#top", "/?a=1#b"] {
+        assert_eq!(
+            profile.rewrite_url(&format!("https://bsky.app/profile/{did}{tail}")),
+            format!("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor={did}"),
+            "profile tail {tail:?}"
+        );
+        assert_eq!(
+            post.rewrite_url(&format!("https://bsky.app/profile/{did}/post/3l6o{tail}")),
+            format!(
+                "https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=at://{did}/app.bsky.feed.post/3l6o&depth=1&parentHeight=0"
+            ),
+            "post tail {tail:?}"
+        );
+    }
 }
 
 #[test]
@@ -2365,8 +2379,9 @@ fn bluesky_profile_renders_name_bio_counts_and_five_or_more_posts() {
         "description": "official Bluesky account (check username)\n\nBugs: support@bsky.app",
         "followersCount": 36_130_450, "followsCount": 61, "postsCount": 936
     });
+    // Entry 3 is a repost: the feed's post belongs to someone else.
     let feed = json!({"feed": (0..6).map(|i| json!({"post": {
-        "author": {"handle": "bsky.app", "displayName": "Bluesky"},
+        "author": {"handle": if i == 3 { "other.test" } else { "bsky.app" }},
         "record": {"text": format!("post number {i}"), "createdAt": "2026-12-11T16:38:45.225Z"},
         "likeCount": 1200 + i, "repostCount": 7, "replyCount": 3
     }})).collect::<Vec<_>>()});
@@ -2377,7 +2392,32 @@ fn bluesky_profile_renders_name_bio_counts_and_five_or_more_posts() {
     for i in 0..6 {
         assert!(out.contains(&format!("post number {i}")), "post {i}: {out}");
     }
+    // Each post names its own author, so a repost is not read as the owner's.
+    assert!(out.contains("**@other.test**"), "{out}");
+    assert_eq!(out.matches("**@bsky.app**").count(), 5, "{out}");
     assert!(!out.contains('{'), "unresolved placeholder: {out}");
+}
+
+#[test]
+fn bluesky_profile_without_name_or_posts_leaves_no_orphans() {
+    let p = embedded_provider("bluesky");
+    let profile =
+        json!({"handle": "quiet.test", "followersCount": 2, "followsCount": 1, "postsCount": 0});
+    let feed = json!({"feed": []});
+    let out = render_rule(&p, "https://bsky.app/profile/quiet.test", &profile, &[feed]);
+    // The handle heading always resolves; the empty name line is gone.
+    assert!(out.starts_with("## @quiet.test"), "{out}");
+    assert!(
+        !out.contains("**"),
+        "no empty bold name or post header: {out}"
+    );
+    assert!(!out.contains("---"), "no orphan separator: {out}");
+    assert!(!out.contains("\n\n\n"), "{out:?}");
+    let meta = p.build_metadata(
+        &p.extract_fields(&profile),
+        "https://bsky.app/profile/quiet.test",
+    );
+    assert_eq!(meta.author.as_deref(), Some("@quiet.test"));
 }
 
 #[test]
@@ -2393,14 +2433,33 @@ fn bluesky_post_renders_text_author_counts_and_top_replies() {
         {"post": {"author": {"handle": "bob.test", "displayName": "Bob"},
                   "record": {"text": "second reply text"}, "likeCount": 3}}
     ]}});
-    let out = render_rule(&p, BSKY_POST, &thread, std::slice::from_ref(&thread));
+    let out = render_rule(&p, BSKY_POST, &thread, &[]);
     assert!(out.contains("Bluesky is an open social network."), "{out}");
-    assert!(out.contains("Bluesky"), "{out}");
+    assert!(out.contains("**Bluesky**"), "{out}");
     assert!(out.contains("63.9K"), "{out}");
     assert!(
-        out.contains("first reply text") && out.contains("alice.test"),
+        out.contains("**@alice.test** replied") && out.contains("first reply text"),
         "{out}"
     );
     assert!(out.contains("second reply text"), "{out}");
+    // Only two replies exist: the other three slots leave nothing behind.
+    assert_eq!(out.matches("replied").count(), 2, "{out}");
     assert!(!out.contains('{'), "unresolved placeholder: {out}");
+    assert!(!out.contains("\n\n\n"), "{out:?}");
+}
+
+#[test]
+fn bluesky_post_without_display_name_keeps_heading_and_author() {
+    let p = embedded_provider("bluesky-post");
+    let thread = json!({"thread": {"post": {
+        "author": {"handle": "plain.test"},
+        "record": {"text": "no name set", "createdAt": "2026-12-01T00:00:00Z"},
+        "likeCount": 1, "repostCount": 0, "replyCount": 0
+    }}});
+    let out = render_rule(&p, BSKY_POST, &thread, &[]);
+    assert!(out.starts_with("## @plain.test"), "{out}");
+    assert!(out.contains("no name set"), "{out}");
+    assert!(!out.contains("replied"), "{out}");
+    let meta = p.build_metadata(&p.extract_fields(&thread), BSKY_POST);
+    assert_eq!(meta.author.as_deref(), Some("@plain.test"));
 }

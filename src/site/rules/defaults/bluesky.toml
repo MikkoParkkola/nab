@@ -4,7 +4,8 @@
 # Matches bsky.app/profile/HANDLE (a handle or a DID) and nothing deeper.
 # bsky.app is a client-rendered SPA, so the page HTML has no profile text.
 # The primary request is getProfile; getAuthorFeed adds the 10 latest posts
-# (replies left out).  Post URLs are served by bluesky-post.toml.
+# (replies left out; reposts are in the feed, so every post shows its author).
+# Post URLs are served by bluesky-post.toml.
 
 [site]
 name = "bluesky"
@@ -44,69 +45,83 @@ likes = ".post.likeCount"
 reposts = ".post.repostCount"
 replies = ".post.replyCount"
 
+# Every line below drops on its own when its field is missing, so a profile
+# without a display name or with fewer than 10 posts leaves no empty heading.
 [template]
 format = """
-## {display_name} (@{handle})
+## @{handle}
+
+**{display_name}**
 
 {description}
 
 {followers|number} followers · {follows|number} following · {posts|number} posts
 
-### Recent posts
+**@{post_0_author}** · {post_0_date}
 
 {post_0_text}
-{post_0_date} · {post_0_likes|number} likes · {post_0_reposts|number} reposts · {post_0_replies|number} replies
 
----
+{post_0_likes|number} likes · {post_0_reposts|number} reposts · {post_0_replies|number} replies
+
+**@{post_1_author}** · {post_1_date}
 
 {post_1_text}
-{post_1_date} · {post_1_likes|number} likes · {post_1_reposts|number} reposts · {post_1_replies|number} replies
 
----
+{post_1_likes|number} likes · {post_1_reposts|number} reposts · {post_1_replies|number} replies
+
+**@{post_2_author}** · {post_2_date}
 
 {post_2_text}
-{post_2_date} · {post_2_likes|number} likes · {post_2_reposts|number} reposts · {post_2_replies|number} replies
 
----
+{post_2_likes|number} likes · {post_2_reposts|number} reposts · {post_2_replies|number} replies
+
+**@{post_3_author}** · {post_3_date}
 
 {post_3_text}
-{post_3_date} · {post_3_likes|number} likes · {post_3_reposts|number} reposts · {post_3_replies|number} replies
 
----
+{post_3_likes|number} likes · {post_3_reposts|number} reposts · {post_3_replies|number} replies
+
+**@{post_4_author}** · {post_4_date}
 
 {post_4_text}
-{post_4_date} · {post_4_likes|number} likes · {post_4_reposts|number} reposts · {post_4_replies|number} replies
 
----
+{post_4_likes|number} likes · {post_4_reposts|number} reposts · {post_4_replies|number} replies
+
+**@{post_5_author}** · {post_5_date}
 
 {post_5_text}
-{post_5_date} · {post_5_likes|number} likes · {post_5_reposts|number} reposts · {post_5_replies|number} replies
 
----
+{post_5_likes|number} likes · {post_5_reposts|number} reposts · {post_5_replies|number} replies
+
+**@{post_6_author}** · {post_6_date}
 
 {post_6_text}
-{post_6_date} · {post_6_likes|number} likes · {post_6_reposts|number} reposts · {post_6_replies|number} replies
 
----
+{post_6_likes|number} likes · {post_6_reposts|number} reposts · {post_6_replies|number} replies
+
+**@{post_7_author}** · {post_7_date}
 
 {post_7_text}
-{post_7_date} · {post_7_likes|number} likes · {post_7_reposts|number} reposts · {post_7_replies|number} replies
 
----
+{post_7_likes|number} likes · {post_7_reposts|number} reposts · {post_7_replies|number} replies
+
+**@{post_8_author}** · {post_8_date}
 
 {post_8_text}
-{post_8_date} · {post_8_likes|number} likes · {post_8_reposts|number} reposts · {post_8_replies|number} replies
 
----
+{post_8_likes|number} likes · {post_8_reposts|number} reposts · {post_8_replies|number} replies
+
+**@{post_9_author}** · {post_9_date}
 
 {post_9_text}
-{post_9_date} · {post_9_likes|number} likes · {post_9_reposts|number} reposts · {post_9_replies|number} replies
+
+{post_9_likes|number} likes · {post_9_reposts|number} reposts · {post_9_replies|number} replies
 
 [View on Bluesky]({original_url})
 """
 
 [metadata]
 platform = "Bluesky"
-author = "{display_name} (@{handle})"
+author = "@{handle}"
 title_field = ""
 published_field = "created"
