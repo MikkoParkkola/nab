@@ -63,13 +63,17 @@ pub(crate) async fn persist_session(name: &str) -> Result<(), CallToolError> {
 
 /// Save the named session after a login. The login itself already happened,
 /// so a failed save is reported as a warning in `output`, not as an error
-/// that would hide the login's result.
-pub(crate) async fn save_login_session(name: &str, output: &mut String) {
-    if let Err(error) = persist_session(name).await {
-        let _ = writeln!(
-            output,
-            "   Warning: the session '{name}' was not saved: {error}"
-        );
+/// that would hide the login's result. Returns whether the session was saved.
+pub(crate) async fn save_login_session(name: &str, output: &mut String) -> bool {
+    match persist_session(name).await {
+        Ok(()) => true,
+        Err(error) => {
+            let _ = writeln!(
+                output,
+                "   Warning: the session '{name}' was not saved: {error}"
+            );
+            false
+        }
     }
 }
 

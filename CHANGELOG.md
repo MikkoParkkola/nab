@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking (MCP):** the `login` tool no longer returns the signed-in page or
+  a `content` field. Its result is the status (`success` or `failed`), the
+  final URL (without its query or fragment, and empty when the login ended on
+  another host), the message, and `session` and `session_saved`, with a line that
+  says how to read the page. A site can hide the typed or saved password in
+  the text it serves, in an encoding no filter can list, so the page is now
+  read by a separate `fetch` with the same `session` (the login saves its
+  cookies into that session). A login with no `session` keeps nothing for
+  `fetch`; pass one.
 - **Breaking (library):** `SiteRouter::try_extract` and
   `try_extract_with_html` return `Result<Option<SiteContent>>`. The error is
   the new `site::ReaderRefused` (HTTP 401, 403 or 429), so `nab fetch`,
@@ -50,6 +59,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is missing or reports itself outdated. Apple Podcasts episode URLs work: nab
   looks the episode up in iTunes and downloads the audio itself (private
   addresses refused, size capped, plain audio formats only) (MIK-11314).
+- The MCP `login` tool no longer asks for a typed password in a form-mode
+  elicitation, which the MCP specification forbids for secrets and which
+  showed the password to the client. The username is still asked in a form;
+  the password is typed on a one-shot page nab serves on 127.0.0.1, opened
+  through URL-mode elicitation, and goes straight into the login. A client
+  without URL-mode support, or a streamable-http session, gets an error that
+  names 1Password and browser cookies instead.
 - `nab fetch` of a GitHub repository page returns the README as clean
   markdown, not raw HTML blocks (`<picture>`, `<p align>`), and a failed
   GitHub API call (404, rate limit) falls back to the generic page read
