@@ -40,7 +40,18 @@ impl FetchBatchTool {
                 let url = url.clone();
                 async move {
                     let fetch_start = Instant::now();
-                    let result = client.fetch(&url).await;
+                    // An X Article is read one URL at a time, on its own;
+                    // that includes a link that only redirects to one.
+                    let result = if nab::url_class::is_x_article_url(&url) {
+                        Err(anyhow::anyhow!(nab::url_class::X_ARTICLE_REMEDY))
+                    } else {
+                        match client.fetch(&url).await {
+                            Ok(r) if nab::url_class::is_x_article_url(r.url().as_str()) => {
+                                Err(anyhow::anyhow!(nab::url_class::X_ARTICLE_REMEDY))
+                            }
+                            other => other,
+                        }
+                    };
                     (url, result, fetch_start.elapsed())
                 }
             })

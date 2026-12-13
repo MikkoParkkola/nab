@@ -59,3 +59,20 @@ async fn mcp_batch_article_entry_fails_with_remedy() {
     let out = run_batch(&["https://x.com/i/article/1234567890"]).await;
     assert!(out.contains(REMEDY), "got: {out}");
 }
+
+#[tokio::test]
+async fn http_transport_refuses_with_remedy_and_local_only_sentence() {
+    // The flag is process-wide; every other test here expects the remedy too,
+    // and the refusal text carries it, so they stay green in any order.
+    crate::tools::fetch::HTTP_TRANSPORT.store(true, std::sync::atomic::Ordering::Relaxed);
+    let out = run_fetch("https://x.com/i/article/55").await;
+    assert!(
+        out.contains(REMEDY) && out.contains("local-only"),
+        "got: {out}"
+    );
+}
+
+#[test]
+fn remedy_text_is_the_lib_constant() {
+    assert!(nab::url_class::X_ARTICLE_REMEDY.starts_with(REMEDY));
+}

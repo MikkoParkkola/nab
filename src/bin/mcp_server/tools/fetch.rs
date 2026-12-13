@@ -53,6 +53,7 @@ Content conversion (automatic by Content-Type):
 - PDF → markdown with headings and table detection (requires pdf feature)
 - JSON/plain text → passthrough
 - SPA data auto-extracted (__NEXT_DATA__, __NUXT__, __APOLLO_STATE__, etc.)
+- X Article URLs (x.com/i/article/...) render with the user's logged-in X session, local stdio only; elsewhere they return an error that names the remedy
 
 Network features:
 - HTTP/2 multiplexing, HTTP/3 (QUIC) with 0-RTT
@@ -177,9 +178,10 @@ impl FetchTool {
     /// request is refused.
     async fn run_x_article(&self) -> Result<CallToolResult, CallToolError> {
         if HTTP_TRANSPORT.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(CallToolError::from_message(
-                "Authenticated X Article rendering is local-only: it is not offered over the HTTP transport.",
-            ));
+            return Err(CallToolError::from_message(format!(
+                "{} Authenticated rendering is local-only: it is not offered over the HTTP transport.",
+                nab::url_class::X_ARTICLE_REMEDY
+            )));
         }
         let browser = crate::helpers::resolve_cookie_browser_name(self.cookies.as_deref());
         let (markdown, cookie_count) =

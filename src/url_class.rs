@@ -86,7 +86,7 @@ pub fn canonical_x_article_url(url: &str) -> Option<String> {
 /// Why a plain fetch of an X Article is useless, and what to do. True in every
 /// build: the page is filled in after it loads, so only a logged-in render of
 /// one article at a time reads it.
-const X_ARTICLE_NEEDS_RENDER: &str = "X Articles are filled in by the logged-in page \
+pub const X_ARTICLE_REMEDY: &str = "X Articles are filled in by the logged-in page \
      after it loads, so a plain fetch returns an empty shell. Fetch one article at a time \
      with a nab built with the `browser` feature (`cargo install nab --features browser`) \
      and Chrome running with --remote-debugging-port=9222.";
@@ -124,7 +124,7 @@ pub async fn x_article_markdown(
 #[cfg(not(feature = "browser"))]
 #[allow(clippy::unused_async)]
 async fn render_x_article(_: &str, _: Option<&str>) -> anyhow::Result<(String, usize)> {
-    Err(anyhow::anyhow!(X_ARTICLE_NEEDS_RENDER))
+    Err(anyhow::anyhow!(X_ARTICLE_REMEDY))
 }
 
 #[cfg(feature = "browser")]

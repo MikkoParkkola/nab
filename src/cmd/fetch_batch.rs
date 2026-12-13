@@ -237,15 +237,10 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
     }
 }
 
-/// Why a batch cannot read an X Article: without the `browser` feature the
-/// shared remedy; with it, the render runs one URL at a time.
+/// Why a batch cannot read an X Article: the one shared remedy, which says to
+/// fetch it on its own.
 fn x_article_batch_error() -> &'static str {
-    if cfg!(feature = "browser") {
-        "X Articles need the authed browser render, which runs one URL at a time; \
-         fetch this one on its own, without --batch."
-    } else {
-        super::fetch::X_ARTICLE_NEEDS_BROWSER
-    }
+    nab::url_class::X_ARTICLE_REMEDY
 }
 
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {

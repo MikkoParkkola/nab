@@ -1133,14 +1133,6 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     Ok(())
 }
 
-/// Why an X Article cannot be read as text in a build without the `browser`
-/// feature, and the verified remedy. One message for every path that meets
-/// one: the single-URL fetch and each batch entry.
-pub(super) const X_ARTICLE_NEEDS_BROWSER: &str = "X Articles are filled in by the logged-in page \
-     after it loads; this nab was built without the `browser` feature that renders them. \
-     Rebuild with `cargo install nab --features browser` and run Chrome with \
-     --remote-debugging-port=9222.";
-
 /// Authed DOM-render path is unavailable without the `browser` feature.
 ///
 /// The build excludes chromiumoxide, so `--render-dom` and the automatic X
@@ -1154,7 +1146,7 @@ pub(super) const X_ARTICLE_NEEDS_BROWSER: &str = "X Articles are filled in by th
 async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     if !cfg.render_dom {
         // Reached only through the automatic X Article route.
-        return Err(anyhow::anyhow!(X_ARTICLE_NEEDS_BROWSER));
+        return Err(anyhow::anyhow!(nab::url_class::X_ARTICLE_REMEDY));
     }
     Err(anyhow::anyhow!(
         "authed DOM render requires the `browser` feature (chromiumoxide); rebuild with `--features browser`"

@@ -131,6 +131,11 @@ async fn fetch_one(url: &str, cookies: &str, char_budget: usize) -> FetchedSourc
 ///
 /// Returns `(title, markdown_body)`.
 async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
+    // An X Article is filled in by the logged-in page: fail with the remedy
+    // rather than fold its thin logged-out shell into the context.
+    if nab::url_class::is_x_article_url(url) {
+        anyhow::bail!(nab::url_class::X_ARTICLE_REMEDY);
+    }
     let client = build_client(false, None, false)?;
 
     let domain = super::extract_domain(url);

@@ -95,6 +95,13 @@ pub(crate) async fn fetch_safe_response(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
+    // A link that only redirects to an X Article gets the article's answer,
+    // never the thin logged-out shell it lands on.
+    if nab::url_class::is_x_article_url(safe_resp.url.as_str()) {
+        return Err(CallToolError::from_message(
+            nab::url_class::X_ARTICLE_REMEDY,
+        ));
+    }
     let download_note = safe_resp.cap_note();
     Ok(FetchedPage {
         status: safe_resp.status,
@@ -137,6 +144,13 @@ pub(crate) async fn fetch_with_cookies(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
+    // A link that only redirects to an X Article gets the article's answer,
+    // never the thin logged-out shell it lands on.
+    if nab::url_class::is_x_article_url(safe_resp.url.as_str()) {
+        return Err(CallToolError::from_message(
+            nab::url_class::X_ARTICLE_REMEDY,
+        ));
+    }
     let download_note = safe_resp.cap_note();
     Ok(FetchedPage {
         status: safe_resp.status,
