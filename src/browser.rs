@@ -599,9 +599,12 @@ async fn fill_login_form_on(
 /// down the page the next command was aimed at), so it comes first.
 #[cfg(feature = "browser")]
 fn explain_failure(guard: &SsrfFetchGuard, error: anyhow::Error) -> anyhow::Error {
-    // Stub (MIK-11224 RED): the browser's own error is reported as it is.
-    let _ = guard;
-    error
+    match guard.ensure_clean() {
+        Ok(()) => error,
+        Err(refusal) => {
+            anyhow::anyhow!("{refusal:#}; the browser's own error followed: {error:#}")
+        }
+    }
 }
 
 /// Refuses the first document navigation the Fetch guard failed.
