@@ -112,6 +112,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts however much text the response holds, and `--waf-mode replay`, `js`
   and `browser` end with the same named error instead of a solver error or the
   challenge as output.
+- The light PDF reader's page count is a heuristic: it now reads the page-tree
+  root's `/Count` in two passes over the file and gives no count when anything
+  looks off. Crafted files that no longer produce a wrong count: a comment
+  between `/Type` and `/Page`, an `endstream` inside the data, a `/Length` or
+  `/Filter` hidden in a comment or a nested dictionary, names written with `#`
+  escapes, and a fake page tree inside a string or after the last `%%EOF`. A
+  damaged or hand-made PDF may show no page count where it showed one before.
 - A failed connection now says which address the name resolved to
   (`the name resolved to 104.21.2.51; connecting to 104.21.2.51:443 failed`),
   and names AdGuard's block address (94.140.14.33) as a DNS filter that
@@ -345,6 +352,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- The library 1Password lookups (`OnePasswordAuth::get_credential_for_url`,
+  `get_all_credentials_for_url`, `get_totp`, and the login flow's own lookup)
+  now ignore a login saved only for a parent domain, such as `github.com` on
+  `gist.github.com`. `nab auth` and `nab login` ask first on a terminal and
+  otherwise refuse, naming the saved host. `nab fetch --1password` shows only
+  a login saved for the exact host. `nab otp` generates a one-time code only
+  for the saved host and, when only a parent-domain login exists, says which
+  host it is saved for. `nab login` asks about a parent-domain login only after
+  the login flow found no login saved for the host (a flow that cookie
+  authentication completes before the credential lookup never asks). The new public function `nab::login_needs_saved_login`
+  tells a caller that the login flow stopped for that reason.
 - Browser renders (`nab browser`, including through `--cdp-url` /
   `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
   separate browser context whose TCP traffic all goes through a proxy nab
