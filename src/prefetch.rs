@@ -32,7 +32,11 @@ impl PrefetchManager {
     pub fn new() -> Result<Self> {
         Ok(Self {
             warmed: Arc::new(RwLock::new(HashSet::new())),
-            client: AcceleratedClient::new()?,
+            client: AcceleratedClient::new_guarded(
+                crate::ssrf::SsrfPolicy::from_env(),
+                crate::http_client::Redirects::Follow,
+                &crate::http_client::Route::Environment,
+            )?,
         })
     }
 
