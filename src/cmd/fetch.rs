@@ -717,14 +717,15 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // The page is classified as extracted, before the screen can redact it:
     // a redacted page is not a thin one. One classification serves the render
     // decision and the warnings below.
-    let classification = classify_fetch(
-        status.as_u16(),
-        &raw_text,
-        Some(&content_type),
-        body_len,
-        &body_text,
-        quality.as_ref(),
-    );
+    let page_as_extracted = PageFacts {
+        status: status.as_u16(),
+        raw_text: &raw_text,
+        content_type: Some(&content_type),
+        html_len: body_len,
+        markdown: &body_text,
+        quality: quality.as_ref(),
+    };
+    let classification = classify_fetch(page_as_extracted);
     let (body_text, screen_notice) =
         nab::security::guard_fetch_output_with_notice(&body_text, "cli_fetch", &cfg.url)?;
     // Default verbosity: say when the screen removed part of the page (MIK-8684 RAW.1).
@@ -761,12 +762,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     for warning in build_fetch_diagnostics_for(
         &classification,
-        status.as_u16(),
-        &raw_text,
-        Some(&content_type),
-        body_len,
-        &body_text,
-        quality.as_ref(),
+        PageFacts {
+            markdown: &body_text,
+            ..page_as_extracted
+        },
         cfg.html_options.allow_jina_fallback,
     ) {
         diag!("⚠️  {warning}");
@@ -1137,10 +1136,7 @@ fn waf_outcome(
 fn challenge_message(kind: &nab::waf::ChallengeKind, lead: &str, offer_cdp: bool) -> String {
     let mut steps = Vec::new();
     if offer_cdp {
-        steps.push(
-            "set NAB_BROWSER_CDP_WS to a local Chrome CDP endpoint (or pass --browser-cdp-url), then run the same command again, keeping every option: nab renders the page itself"
-                .to_string(),
-        );
+        steps.push(CDP_SETUP_STEP.to_string());
     }
     steps.push(
         "pass the challenge in your own browser, then run the same command again with --cookies chrome (brave, firefox or safari also work in place of chrome) and keep every other option"
@@ -1301,9 +1297,15 @@ fn class_route(
     }
 }
 
-/// The hint line for a page that needs a real browser when no CDP endpoint is
-/// configured: today's result, plus one line on how to get the render.
-const CLASS_RENDER_HINT: &str = "This page shows its content only after JavaScript runs or a sign-in. Point NAB_BROWSER_CDP_WS at a local Chrome DevTools endpoint (or pass --browser-cdp-url) and run the command again; nab then renders it itself.";
+/// The setup step for an unconfigured render, shared by the challenge error and
+/// the class-driven hint: where the endpoint comes from, and that nothing else
+/// about the command changes.
+const CDP_SETUP_STEP: &str = "set NAB_BROWSER_CDP_WS to a local Chrome DevTools endpoint (or pass --browser-cdp-url) and run the same command again, keeping every option; nab then renders the page itself";
+
+/// Why a page that came back fine still needs a browser; the hint puts
+/// [`CDP_SETUP_STEP`] after it.
+const CLASS_RENDER_LEAD: &str =
+    "This page shows its content only after JavaScript runs or a sign-in;";
 
 /// Run a class-driven route. A failed render falls back to the plain fetch
 /// with one notice instead of an error.
@@ -1315,7 +1317,10 @@ where
     let result = |rendered, notice| Ok(RouteResult { rendered, notice });
     match route {
         ClassRoute::Continue => result(false, None),
-        ClassRoute::Hint => result(false, Some(CLASS_RENDER_HINT.to_string())),
+        ClassRoute::Hint => result(
+            false,
+            Some(format!("{CLASS_RENDER_LEAD} {CDP_SETUP_STEP}.")),
+        ),
         ClassRoute::Render => match render().await {
             Ok(()) => result(true, None),
             Err(err) => {
@@ -2104,24 +2109,32 @@ fn emptied_sections_diagnostic(headings: &[String]) -> Option<String> {
         .map(|warning| format!("{warning}\nThe full page is in --raw-html."))
 }
 
-/// Classify one fetched response once; the routing and the warnings share it.
-fn classify_fetch(
+/// The facts about one fetched page that its classification and its warnings
+/// share.
+#[derive(Clone, Copy)]
+struct PageFacts<'a> {
     status: u16,
-    raw_text: &str,
-    content_type: Option<&str>,
+    raw_text: &'a str,
+    content_type: Option<&'a str>,
     html_len: usize,
-    markdown: &str,
-    quality: Option<&nab::content::quality::QualityScore>,
-) -> ResponseClassification {
-    let is_html = content_type.is_some_and(|value| value.contains("html"));
+    /// The page as extracted to markdown (or the raw text for other outputs).
+    markdown: &'a str,
+    quality: Option<&'a nab::content::quality::QualityScore>,
+}
+
+/// Classify one fetched response once; the routing and the warnings share it.
+fn classify_fetch(page: PageFacts<'_>) -> ResponseClassification {
+    let is_html = page
+        .content_type
+        .is_some_and(|value| value.contains("html"));
     classify_response(ResponseAnalysis {
-        status,
-        body: raw_text,
-        content_type,
-        html_bytes: is_html.then_some(html_len),
-        markdown: is_html.then_some(markdown),
-        markdown_chars: is_html.then_some(markdown.len()),
-        quality,
+        status: page.status,
+        body: page.raw_text,
+        content_type: page.content_type,
+        html_bytes: is_html.then_some(page.html_len),
+        markdown: is_html.then_some(page.markdown),
+        markdown_chars: is_html.then_some(page.markdown.len()),
+        quality: page.quality,
     })
 }
 
@@ -2136,30 +2149,30 @@ fn build_fetch_diagnostics(
     quality: Option<&nab::content::quality::QualityScore>,
     allow_jina_fallback: bool,
 ) -> Vec<String> {
-    let classification =
-        classify_fetch(status, raw_text, content_type, html_len, body_text, quality);
-    build_fetch_diagnostics_for(
-        &classification,
+    let page = PageFacts {
         status,
         raw_text,
         content_type,
         html_len,
-        body_text,
+        markdown: body_text,
         quality,
-        allow_jina_fallback,
-    )
+    };
+    build_fetch_diagnostics_for(&classify_fetch(page), page, allow_jina_fallback)
 }
 
 fn build_fetch_diagnostics_for(
     classification: &ResponseClassification,
-    status: u16,
-    raw_text: &str,
-    content_type: Option<&str>,
-    html_len: usize,
-    body_text: &str,
-    quality: Option<&nab::content::quality::QualityScore>,
+    page: PageFacts<'_>,
     allow_jina_fallback: bool,
 ) -> Vec<String> {
+    let PageFacts {
+        status,
+        raw_text,
+        content_type,
+        html_len,
+        markdown: body_text,
+        quality,
+    } = page;
     let mut warnings = Vec::new();
     let markdown_len = body_text.len();
 
