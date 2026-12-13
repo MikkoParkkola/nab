@@ -5095,6 +5095,29 @@ mod emptied_section_tests {
     }
 
     #[test]
+    fn a_spinner_only_mount_is_still_a_shell() {
+        let react = "<html><head><script type=\"module\" src=\"/main.js\"></script></head><body><div id=\"root\"><div class=\"spinner\"></div></div></body></html>";
+        assert!(
+            looks_like_js_shell(react, ""),
+            "a child element that holds no text is not content"
+        );
+        assert!(!mount_is_populated(react));
+        let angular = "<html><body><app-root><div class=\"loader\"></div></app-root></body></html>";
+        assert!(!mount_is_populated(angular));
+    }
+
+    #[test]
+    fn a_short_server_rendered_page_is_not_an_empty_shell_for_any_check() {
+        let html = "<html><head><script src=\"/main.js\"></script></head><body><app-root><h1>Hello</h1><p>A short server rendered page.</p></app-root></body></html>";
+        assert!(mount_is_populated(html));
+        assert_eq!(
+            detect_empty_spa_shell(html, "# Hello\n\nA short server rendered page."),
+            None,
+            "the exit check must agree with the routing check"
+        );
+    }
+
+    #[test]
     fn looks_like_js_shell_reads_script_attributes_not_substrings() {
         let spaced = "<html><head><title>T</title><script type=\"module\" src = \"/app.js\"></script></head><body><div id=\"root\"></div></body></html>";
         assert!(
