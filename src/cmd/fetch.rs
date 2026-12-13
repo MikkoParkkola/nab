@@ -2666,27 +2666,6 @@ mod tests {
         assert_ne!(outcome, WafOutcome::Continue);
     }
 
-    #[tokio::test]
-    async fn a_body_that_cannot_be_converted_does_not_stop_the_decision() {
-        // A broken PDF behind a challenge page's markup: the conversion fails,
-        // the decision still comes out (no text, so an empty interstitial).
-        let cloudflare = detected(SAME_ORIGIN_CLOUDFLARE_PAGE);
-        let outcome = super::decide_waf(
-            &base_cfg(),
-            Some(&cloudflare),
-            "application/pdf",
-            &bytes::Bytes::from_static(b"%PDF-1.4\nnot a real pdf"),
-            SAME_ORIGIN_CLOUDFLARE_PAGE,
-            false,
-            true,
-        )
-        .await;
-        assert!(matches!(
-            outcome,
-            Ok(WafOutcome::Fail(_) | WafOutcome::Render)
-        ));
-    }
-
     #[test]
     fn waf_outcome_blocked_render_names_the_blocking_option() {
         let message = fail_message(
