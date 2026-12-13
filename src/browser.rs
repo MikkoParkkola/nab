@@ -2259,6 +2259,21 @@ mod tests {
         assert!(submission_js().contains("JSON.stringify(effective(this))"));
     }
 
+    /// MIK-11224 rev4: a submitter override that is present but empty is still
+    /// an override (HTML attribute presence), with the default value: GET for
+    /// the method, the document URL for the action, no target.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_present_but_empty_submitter_override_still_overrides() {
+        // Presence, not non-emptiness, decides an override.
+        assert!(!EFFECTIVE_JS.contains("getAttribute(name) !== ''"));
+        assert!(EFFECTIVE_JS.contains("hasAttribute(name)"));
+        // The form's own target counts when present, even if empty.
+        assert!(EFFECTIVE_JS.contains("form.hasAttribute('target')"));
+        // An empty action is the document URL.
+        assert!(EFFECTIVE_JS.contains("doc.URL"));
+    }
+
     #[test]
     fn only_the_default_port_pair_may_change_scheme_and_other_ports_are_refused() {
         // MIK-11224: the same scheme means the same port; plain http to https is
