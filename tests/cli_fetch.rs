@@ -527,7 +527,6 @@ fn x_article_in_a_batch_fails_that_entry_with_the_remedy() {
             "compact",
             "--batch",
             batch.to_str().expect("utf-8 path"),
-            "https://example.invalid/unused",
         ])
         .timeout(Duration::from_secs(90))
         .assert()
@@ -662,7 +661,6 @@ fn x_article_head_request_is_not_blocked() {
             "compact",
             "--batch",
             batch.to_str().expect("utf-8 path"),
-            "https://example.invalid/unused",
         ])
         .timeout(Duration::from_secs(60))
         .assert()
@@ -688,7 +686,6 @@ fn x_article_in_a_batch_says_to_fetch_it_alone_in_browser_builds() {
             "compact",
             "--batch",
             batch.to_str().expect("utf-8 path"),
-            "https://example.invalid/unused",
         ])
         .timeout(Duration::from_secs(60))
         .assert()
