@@ -94,6 +94,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The light PDF reader's page count is a heuristic: it now reads the page-tree
+  root's `/Count` in two passes over the file and gives no count when anything
+  looks off. Crafted files that no longer produce a wrong count: a comment
+  between `/Type` and `/Page`, an `endstream` inside the data, a `/Length` or
+  `/Filter` hidden in a comment or a nested dictionary, names written with `#`
+  escapes, and a fake page tree inside a string or after the last `%%EOF`. A
+  damaged or hand-made PDF may show no page count where it showed one before.
 - A failed connection now says which address the name resolved to
   (`the name resolved to 104.21.2.51; connecting to 104.21.2.51:443 failed`),
   and names AdGuard's block address (94.140.14.33) as a DNS filter that
