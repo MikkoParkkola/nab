@@ -101,9 +101,7 @@ async fn attempt(
 /// Whether the login flow stopped because 1Password has no login saved for
 /// exactly this host, so a login for a parent domain is worth asking about.
 fn needs_parent_login(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.to_string() == "No credentials found in 1Password for this URL")
+    nab::login_needs_saved_login(error)
 }
 
 /// Create HTTP client with cookie support and return cookie header.
@@ -121,26 +119,4 @@ fn create_login_client(cookies: &str, url: &str) -> Result<(AcceleratedClient, O
     };
 
     Ok((client, cookie_header))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::needs_parent_login;
-
-    #[test]
-    fn only_the_missing_credentials_error_asks_about_a_parent_login() {
-        // MIK-11345 round 1: a parent-domain login is asked about only when the
-        // flow reached the step that needs a credential and had none.
-        let missing = anyhow::anyhow!("No credentials found in 1Password for this URL");
-        assert!(needs_parent_login(&missing));
-        let wrapped = missing.context("login failed");
-        assert!(needs_parent_login(&wrapped));
-        for other in [
-            "Failed to fetch the login page",
-            "1Password authentication required but not enabled",
-            "No login form found",
-        ] {
-            assert!(!needs_parent_login(&anyhow::anyhow!(other)), "{other}");
-        }
-    }
 }

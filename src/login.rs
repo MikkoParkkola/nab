@@ -249,9 +249,7 @@ impl LoginFlow {
         if self.login.is_none() && self.one_password.is_none() {
             anyhow::bail!("1Password authentication required but not enabled");
         }
-        let login = self
-            .resolve_login(url)?
-            .context("No credentials found in 1Password for this URL")?;
+        let login = self.resolve_login(url)?.ok_or_else(no_saved_login)?;
         let credential = login.credential();
 
         info!("Found credential: {}", credential.title);
@@ -723,6 +721,31 @@ impl SecretTransport {
     }
 }
 
+/// The login flow found a form that needs a credential and 1Password has none
+/// saved for exactly this host.
+#[derive(Debug)]
+pub(crate) struct NoSavedLogin;
+
+impl std::fmt::Display for NoSavedLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No credentials found in 1Password for this URL")
+    }
+}
+
+impl std::error::Error for NoSavedLogin {}
+
+fn no_saved_login() -> anyhow::Error {
+    anyhow::Error::new(NoSavedLogin)
+}
+
+/// Whether `error` (or a cause) is the login flow's "no saved login for this host".
+#[must_use]
+pub fn login_needs_saved_login(error: &anyhow::Error) -> bool {
+    // Stub (MIK-11345 RED): never.
+    let _ = error;
+    false
+}
+
 fn is_https(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
 }
@@ -970,6 +993,25 @@ mod tests {
         assert!(check("https://evil.example/collect").is_err());
         assert!(check("https://api.github.com/session").is_err());
         assert!(check("http://github.com/session").is_err());
+    }
+
+    #[test]
+    fn the_flows_own_missing_login_error_is_recognised_through_context() {
+        // MIK-11345: the CLI asks about a parent-domain login only for this error.
+        let missing = no_saved_login();
+        assert!(login_needs_saved_login(&missing));
+        assert!(login_needs_saved_login(&missing.context("login failed")));
+        assert_eq!(
+            no_saved_login().to_string(),
+            "No credentials found in 1Password for this URL"
+        );
+        for other in [
+            "Failed to fetch the login page",
+            "1Password authentication required but not enabled",
+            "No credentials found in 1Password for this URL, said a page",
+        ] {
+            assert!(!login_needs_saved_login(&anyhow::anyhow!(other)), "{other}");
+        }
     }
 
     #[test]
