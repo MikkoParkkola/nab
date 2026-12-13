@@ -57,8 +57,10 @@ pub fn guard_fetch_output_with_notice(
 /// server's text (a final URL after a redirect), and a tracing event reaches
 /// stderr, so no path, query or fragment is logged.
 pub(crate) fn log_host(url: &str) -> String {
-    // Stub (MIK-8749 RED): the whole URL.
-    url.to_owned()
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "unparseable".to_owned())
 }
 
 /// What a server-supplied URL or header value is replaced with when it still
@@ -93,10 +95,7 @@ pub(crate) fn guard_server_url_with_config(
     }
     // Only the host is logged: the URL is the server's text, and a tracing
     // event reaches stderr.
-    let host = url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_owned))
-        .unwrap_or_else(|| "unparseable".to_owned());
+    let host = log_host(url);
     // The fragment first (removed, never the body banner), then the value
     // that is left.
     let screened = crate::security::hidden_channels::screen_url(url, config)?;
@@ -164,7 +163,7 @@ pub(crate) fn screen_server_text(
     if fragments.removed > 0 {
         tracing::warn!(
             surface,
-            url,
+            url = %log_host(url),
             removed = fragments.removed,
             dropped = fragments.dropped,
             "URL fragment screen removed fragments"
@@ -204,7 +203,7 @@ pub fn guard_fetch_bytes(bytes: &[u8], surface: &str, url: &str) -> Result<()> {
     if config.bypass {
         tracing::warn!(
             surface,
-            url,
+            url = %log_host(url),
             "NAB_YARA_BYPASS=1 active; fetch-time YARA-X guard bypassed"
         );
         return Ok(());
@@ -212,7 +211,7 @@ pub fn guard_fetch_bytes(bytes: &[u8], surface: &str, url: &str) -> Result<()> {
 
     let report = crate::security::yara_engine::YaraEngine::default().scan(bytes)?;
     if report.matches.is_empty() {
-        tracing::debug!(surface, url, "fetch-time YARA-X byte scan clean");
+        tracing::debug!(surface, url = %log_host(url), "fetch-time YARA-X byte scan clean");
         return Ok(());
     }
 
@@ -222,7 +221,7 @@ pub fn guard_fetch_bytes(bytes: &[u8], surface: &str, url: &str) -> Result<()> {
     let rules = rules.join(",");
     tracing::warn!(
         surface,
-        url,
+        url = %log_host(url),
         rules,
         match_count = report.matches.len(),
         "fetch-time YARA-X guard refused a file save"
@@ -236,7 +235,7 @@ fn audit_guard_result(guarded: &GuardedBody, surface: &str, url: &str) {
     if guarded.bypassed {
         tracing::warn!(
             surface,
-            url,
+            url = %log_host(url),
             "NAB_YARA_BYPASS=1 active; fetch-time YARA-X guard bypassed"
         );
         return;
@@ -245,7 +244,7 @@ fn audit_guard_result(guarded: &GuardedBody, surface: &str, url: &str) {
     if guarded.report.matches.is_empty() {
         tracing::debug!(
             surface,
-            url,
+            url = %log_host(url),
             elapsed_us = guarded.report.elapsed.as_micros(),
             "fetch-time YARA-X scan clean"
         );
@@ -261,7 +260,7 @@ fn audit_guard_result(guarded: &GuardedBody, surface: &str, url: &str) {
         .join(",");
     tracing::warn!(
         surface,
-        url,
+        url = %log_host(url),
         rules,
         match_count = guarded.report.matches.len(),
         elapsed_us = guarded.report.elapsed.as_micros(),

@@ -458,7 +458,10 @@ impl FetchTool {
         elapsed_ms: f64,
         diagnostics: &FetchDiagnosticMetadata,
     ) -> Result<CallToolResult, CallToolError> {
-        let (markdown, screen_notices) = screen_fetch_markdown(markdown, &self.url)?;
+        let (markdown, mut screen_notices) = screen_fetch_markdown(markdown, &self.url)?;
+        // The server chose its Content-Type too: screened like any header value.
+        let content_type = screen_content_type(content_type, &mut screen_notices)?;
+        let content_type = content_type.as_str();
         let emptied_sections = screen_headings(&diagnostics.emptied_sections);
         if let Some(warning) = nab::content::html::emptied_sections_warning(&emptied_sections) {
             let _ = writeln!(output, "⚠️ {warning}");
@@ -556,6 +559,21 @@ pub(crate) fn screen_fetch_markdown(
         .map(|notice| notice.lines().map(str::to_owned).collect())
         .unwrap_or_default();
     Ok((text, notices))
+}
+
+/// The server's Content-Type as the MCP result may report it. A value the
+/// screen changes is reported as changed in the result's notices; a refusing
+/// policy fails the fetch.
+pub(crate) fn screen_content_type(
+    content_type: &str,
+    notices: &mut Vec<String>,
+) -> Result<String, CallToolError> {
+    let screened = nab::security::guard_server_url(content_type, "mcp_content_type")
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+    if screened != content_type {
+        notices.push("⚠️  The response Content-Type was changed by the content screen".to_owned());
+    }
+    Ok(screened)
 }
 
 /// The headings extraction dropped, after the content screen; a heading the

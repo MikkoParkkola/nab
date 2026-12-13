@@ -502,6 +502,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // No-op for explicit `--cookies <browser>` and for non-challenge responses.
     let (status, version, set_cookies, content_type, response_headers, body_bytes, cap_note) =
         maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
+    // Decided before anything is printed, diffed or saved: the server's own
+    // text the output will show passes the content screen first, so a refusal
+    // leaves no half-written output or updated baseline behind.
+    let content_type =
+        decide_output_text(&content_type, &response_headers, cfg.show_headers, &cfg.url)?;
 
     let elapsed = start.elapsed();
     let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
@@ -839,13 +844,30 @@ fn extraction_exit_error(
     None
 }
 
-/// The `name=value` of each Set-Cookie header, as it may be printed.
+/// The server's own text the output will show, decided up front: the screened
+/// Content-Type (the value every later step uses) and, with `--headers`, every
+/// header value passes the screen now, so a refusing policy ends the fetch
+/// before any output, diff baseline or file is written.
+fn decide_output_text(
+    content_type: &str,
+    headers: &[(String, String)],
+    show_headers: bool,
+    url: &str,
+) -> Result<String> {
+    // Stub (MIK-8749 RED): nothing is screened.
+    let _ = (headers, show_headers, url);
+    Ok(content_type.to_owned())
+}
+
+/// The `name=value` of each Set-Cookie header, as it may be printed: the
+/// server chose the text, so each line goes through the content screen as a
+/// short server-supplied value (a refusing policy fails the fetch).
 fn set_cookie_lines(set_cookies: &[String]) -> Result<Vec<String>> {
-    // Stub (MIK-8749 RED): the server's text as it came.
-    Ok(set_cookies
+    set_cookies
         .iter()
-        .filter_map(|cookie| cookie.split(';').next().map(str::to_owned))
-        .collect())
+        .filter_map(|cookie| cookie.split(';').next())
+        .map(|name_value| nab::security::guard_server_url(name_value, "cli_set_cookie"))
+        .collect()
 }
 
 /// `--capture-cookies`: print the name=value of each Set-Cookie header.
