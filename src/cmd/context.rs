@@ -172,6 +172,8 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
     }
 
     let response = request.send().await?;
+    // A link that only redirects to an X Article is the empty shell too.
+    super::refuse_article_landing(response.url().as_str())?;
     let content_type = response
         .headers()
         .get("content-type")

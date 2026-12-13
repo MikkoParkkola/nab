@@ -186,6 +186,14 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
 
     match request.send().await {
         Ok(response) => {
+            // A link that only redirects to an X Article is the empty shell;
+            // the wire response (`--raw-html`, `-X HEAD`) stays as sent.
+            if !params.raw_html
+                && !params.method.eq_ignore_ascii_case("HEAD")
+                && nab::url_class::is_x_article_url(response.url().as_str())
+            {
+                return serde_json::json!({"url": url, "error": x_article_batch_error()});
+            }
             let elapsed = start.elapsed();
             let status = response.status().as_u16();
             let content_type = response

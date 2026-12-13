@@ -232,8 +232,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // release binary lack chromiumoxide), an X Article cannot be read as text:
     // its body is filled in by the logged-in page after it loads, and the
     // normal fetch ladder only returns a thin shell. Implicit text extraction
-    // of such a URL therefore goes to `cmd_fetch_render_dom`, whose
-    // no-browser stub fails before any request to the site, with the remedy.
+    // of such a URL therefore goes to `cmd_fetch_x_article`, which in a build
+    // without the feature fails before any request to the site, with the
+    // remedy.
     // This replaces the earlier silent fall-through on purpose.
     //
     // Explicit choices win: `--render`/`--interactive` (external Chrome)
@@ -255,6 +256,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             return Err(anyhow::anyhow!(
                 "--render-dom cannot be combined with --batch; render one URL at a time"
             ));
+        }
+        if nab::url_class::is_x_article_url(&cfg.url) {
+            return cmd_fetch_x_article(cfg).await;
         }
         return cmd_fetch_render_dom(cfg).await;
     }
@@ -412,8 +416,21 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // domain, the response may be a Cloudflare/bot challenge. Retry with the
     // remaining available browser profiles and adopt the first clean response.
     // No-op for explicit `--cookies <browser>` and for non-challenge responses.
-    let (status, version, set_cookies, content_type, response_headers, body_bytes, cap_note) =
-        maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
+    let (
+        status,
+        version,
+        set_cookies,
+        content_type,
+        response_headers,
+        body_bytes,
+        cap_note,
+        final_url,
+    ) = maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
+    // A link that only redirects to an X Article is the empty shell. The wire
+    // response (`--raw-html`, `-X HEAD`, a byte-for-byte `-o`) stays as sent.
+    if !cfg.raw_html && !is_head && file_destination.is_none() {
+        super::refuse_article_landing(&final_url)?;
+    }
 
     let elapsed = start.elapsed();
     let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
@@ -1094,14 +1111,12 @@ where
 /// — the "Native cookie extraction succeeded" path) for the target host and flow
 /// in memory only; values are never printed or logged here.
 ///
-/// Reached from [`cmd_fetch`] for `--render-dom` (any URL) and, automatically,
-/// for X Article URLs. Requires the `browser` feature.
+/// Reached from [`cmd_fetch`] for `--render-dom` on any URL that is not an X
+/// Article (those go through [`cmd_fetch_x_article`]). Requires the `browser`
+/// feature.
 #[cfg(feature = "browser")]
 async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
-    // An X Article lives on x.com whatever host the link names, and x.com's
-    // login cookies are the ones that count: look up, scope and navigate
-    // with the canonical URL.
-    let url = nab::url_class::canonical_x_article_url(&cfg.url).unwrap_or_else(|| cfg.url.clone());
+    let url = cfg.url.clone();
     let domain = super::extract_domain(&url);
     // Resolve cookies through the native extraction path (HashMap<name,value>).
     let flat = match super::resolve_browser_name(&cfg.cookies) {
@@ -1143,14 +1158,33 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
 /// single `.await` call site; the stub has nothing to await.
 #[cfg(not(feature = "browser"))]
 #[allow(clippy::unused_async)]
-async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
-    if !cfg.render_dom {
-        // Reached only through the automatic X Article route.
-        return Err(anyhow::anyhow!(nab::url_class::X_ARTICLE_REMEDY));
-    }
+async fn cmd_fetch_render_dom(_cfg: &FetchConfig) -> Result<()> {
     Err(anyhow::anyhow!(
         "authed DOM render requires the `browser` feature (chromiumoxide); rebuild with `--features browser`"
     ))
+}
+
+/// An X Article: the one shared library route reads it through the user's
+/// logged-in browser session (or fails with the remedy in a build without the
+/// `browser` feature), then the text is printed like any fetch.
+async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
+    let browser = super::resolve_browser_name(&cfg.cookies);
+    let (markdown, cookie_count) =
+        nab::url_class::x_article_markdown(&cfg.url, browser.as_deref()).await?;
+    if matches!(cfg.format, OutputFormat::Full) {
+        // Count only — never the names or values.
+        write_stdout_line(&format!(
+            "🌐 Authed DOM render: {cookie_count} session cookie(s) for x.com"
+        ))?;
+    }
+    let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
+    output_body(
+        &markdown,
+        cfg.output_file.as_deref(),
+        cfg.links,
+        cfg.max_body,
+    )?;
+    Ok(())
 }
 
 /// Screened fetch result: token-budgeted markdown plus the raw wire body, so
@@ -1216,7 +1250,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
-    let (_status, _version, _set_cookies, content_type, _headers, body_bytes, cap_note) =
+    let (_status, _version, _set_cookies, content_type, _headers, body_bytes, cap_note, _final_url) =
         maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
 
     let raw = String::from_utf8_lossy(&body_bytes).to_string();
@@ -1278,6 +1312,7 @@ async fn execute_safe_get(
     };
 
     let cap_note = safe_resp.cap_note();
+    let final_url = safe_resp.url.to_string();
     Ok((
         safe_resp.status,
         format!("{:?}", safe_resp.version),
@@ -1286,6 +1321,7 @@ async fn execute_safe_get(
         resp_headers,
         safe_resp.body,
         cap_note,
+        final_url,
     ))
 }
 
@@ -1409,6 +1445,7 @@ async fn execute_manual_request(
     };
 
     let cap_note = safe_resp.cap_note();
+    let final_url = safe_resp.url.to_string();
     Ok((
         safe_resp.status,
         format!("{:?}", safe_resp.version),
@@ -1417,13 +1454,15 @@ async fn execute_manual_request(
         resp_headers,
         safe_resp.body,
         cap_note,
+        final_url,
     ))
 }
 
-/// The seven-field response payload threaded through the fetch pipeline: status,
+/// The eight-field response payload threaded through the fetch pipeline: status,
 /// HTTP version, `Set-Cookie` values, content type, headers (with `--headers`),
-/// body, and the warning for a body that is not the whole representation (cut
-/// at the download cap, or a partial 206), from `SafeFetchResponse::cap_note`.
+/// body, the warning for a body that is not the whole representation (cut
+/// at the download cap, or a partial 206), from `SafeFetchResponse::cap_note`,
+/// and the final URL after redirects.
 type FetchResponseTuple = (
     reqwest::StatusCode,
     String,
@@ -1432,6 +1471,7 @@ type FetchResponseTuple = (
     Vec<(String, String)>,
     bytes::Bytes,
     Option<String>,
+    String,
 );
 
 /// Browser-profile fallback for `--cookies auto` (issue #117).
