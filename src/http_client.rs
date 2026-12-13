@@ -2305,6 +2305,158 @@ mod tests {
         assert!(!NameCheck::LiteralsOnly.resolver_applies());
     }
 
+    // ─── Resolver decisions ──────────────────────────────────────────────
+
+    async fn resolve_answers(
+        policy: SsrfPolicy,
+        exempt: &[&str],
+        answers: Vec<SocketAddr>,
+    ) -> std::result::Result<Vec<SocketAddr>, String> {
+        use reqwest::dns::Resolve;
+        let lookup: GuardLookup = Arc::new(move |_| answers.clone());
+        let resolver = SsrfResolver {
+            policy,
+            exempt: exempt.iter().map(|host| (*host).to_owned()).collect(),
+            lookup: Some(lookup),
+            admit: Vec::new(),
+        };
+        match resolver.resolve("x.test".parse().expect("a name")).await {
+            Ok(found) => Ok(found.collect()),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn sock(text: &str) -> SocketAddr {
+        text.parse().expect("socket address")
+    }
+
+    #[tokio::test]
+    async fn the_resolver_refuses_a_name_with_any_denied_answer() {
+        let public = sock("93.184.216.34:0");
+        assert_eq!(
+            resolve_answers(SsrfPolicy::deny_all(), &[], vec![public]).await,
+            Ok(vec![public])
+        );
+        for denied in ["127.0.0.1:0", "10.0.0.5:0", "169.254.169.254:0"] {
+            let refused = resolve_answers(SsrfPolicy::deny_all(), &[], vec![public, sock(denied)])
+                .await
+                .expect_err("one denied answer refuses the whole name");
+            assert!(refused.contains("denied"), "{denied}: {refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_resolver_judges_an_ipv4_mapped_address_by_its_ipv4_form() {
+        let denied = resolve_answers(
+            SsrfPolicy::deny_all(),
+            &[],
+            vec![sock("[::ffff:127.0.0.1]:0")],
+        )
+        .await;
+        assert!(denied.is_err(), "{denied:?}");
+        let permitted = sock("[::ffff:93.184.216.34]:0");
+        assert_eq!(
+            resolve_answers(SsrfPolicy::deny_all(), &[], vec![permitted]).await,
+            Ok(vec![permitted])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_resolver_refuses_a_name_with_no_answers() {
+        assert!(
+            resolve_answers(SsrfPolicy::deny_all(), &[], Vec::new())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_opt_out_admits_private_answers_but_never_loopback() {
+        let private = sock("10.0.0.5:0");
+        let relaxed = SsrfPolicy::deny_all().with_allow_private(true);
+        assert_eq!(
+            resolve_answers(relaxed.clone(), &[], vec![private]).await,
+            Ok(vec![private])
+        );
+        assert!(
+            resolve_answers(relaxed.clone(), &[], vec![sock("127.0.0.1:0")])
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_answers(relaxed, &[], vec![sock("169.254.169.254:0")])
+                .await
+                .is_err()
+        );
+        let listed = SsrfPolicy::deny_all().with_allowlist_entries(["10.0.0.0/8"].iter());
+        assert_eq!(
+            resolve_answers(listed, &[], vec![private]).await,
+            Ok(vec![private])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_environments_proxy_host_is_resolved_without_the_policy() {
+        let private = sock("10.0.0.5:0");
+        assert!(
+            resolve_answers(SsrfPolicy::deny_all(), &[], vec![private])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            resolve_answers(SsrfPolicy::deny_all(), &["X.TEST"], vec![private]).await,
+            Ok(vec![private])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_guarded_client_sends_a_cookie_the_page_set_on_the_next_request() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_in_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(2, move |request| {
+            seen_in_server.lock().unwrap().push(request.clone());
+            let mut response = TestResponse::ok("ok", "text/plain");
+            if request.starts_with("GET /form ") {
+                response
+                    .headers
+                    .push(("Set-Cookie".to_string(), "s=1; Path=/".to_string()));
+            }
+            response
+        })
+        .await;
+        let addr: SocketAddr = base.trim_start_matches("http://").parse().expect("addr");
+        let client = AcceleratedClient::new_guarded_for_test(
+            SsrfPolicy::deny_all(),
+            Redirects::Follow,
+            lookup_to("cookie.test", addr),
+            vec![addr],
+        )
+        .expect("guarded client");
+
+        let port = addr.port();
+        client
+            .inner()
+            .get(format!("http://cookie.test:{port}/form"))
+            .send()
+            .await
+            .expect("form page");
+        client
+            .inner()
+            .post(format!("http://cookie.test:{port}/submit"))
+            .body("a=b")
+            .send()
+            .await
+            .expect("submit");
+
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests[1].to_ascii_lowercase().contains("cookie: s=1"),
+            "the cookie was not carried: {}",
+            requests[1]
+        );
+        server.await.unwrap();
+    }
+
     // ─── Existing tests ──────────────────────────────────────────────────
 
     #[tokio::test]
