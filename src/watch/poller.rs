@@ -106,6 +106,7 @@ pub async fn poll_one(
             handle_robots_skip(watch, &url, reason, storage_dir)
         }
         Ok(FetchOutcome::NotModified) => handle_not_modified(watch, storage_dir),
+        Ok(FetchOutcome::Truncated) => handle_fetch_error(watch, truncation_message(), storage_dir),
         Ok(FetchOutcome::Backoff { status }) => handle_backoff(watch, status, storage_dir),
         Ok(FetchOutcome::Body {
             body,
@@ -180,6 +181,8 @@ enum FetchOutcome {
         url: String,
         reason: Reason,
     },
+    /// The response was cut at the body size cap.
+    Truncated,
     Body {
         body: bytes::Bytes,
         etag: Option<String>,
@@ -220,6 +223,15 @@ fn watch_options(max_redirects: u32) -> SafeRequestOptions {
         ssrf_policy: SsrfPolicy::from_env(),
         ..SafeRequestOptions::default()
     }
+}
+
+/// Why a response cut at the body size cap is not taken: it would be a
+/// partial page, and its validators would not match the whole one.
+pub(super) fn truncation_message() -> String {
+    format!(
+        "response larger than the {} MiB size cap: not taken as a snapshot",
+        crate::ssrf::DEFAULT_MAX_BODY_SIZE / (1024 * 1024)
+    )
 }
 
 /// Runs `work` under one deadline: a watch request with all its hops,
@@ -270,6 +282,9 @@ async fn fetch_with_conditional_get(
             })
         }
         status if !status.is_success() => anyhow::bail!("HTTP {status}"),
+        // A body cut at the size cap is not the page: never a snapshot, never
+        // a source of validators.
+        _ if response.truncated => Ok(FetchOutcome::Truncated),
         _ => Ok(FetchOutcome::Body {
             etag: header_value(&response.headers, "etag"),
             last_modified: header_value(&response.headers, "last-modified"),
