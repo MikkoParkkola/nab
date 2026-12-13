@@ -627,22 +627,28 @@ mod tests {
     }
 
     /// MIK-8749 round 3: a repeated fragment is decoded and scanned once,
-    /// decided before any decoding.
+    /// decided before any decoding: once per distinct form (the decoded
+    /// original, and its separator-normalised form when that differs).
     #[test]
     fn a_repeated_fragment_is_scanned_once() {
-        let body = (0..50)
-            .map(|i| format!("[l{i}](/p{i}#{PAYLOAD_ENCODED})"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut scans = 0;
-        let screen = screen_fragments_with(&body, REDACT, |_| {
-            scans += 1;
-            Ok(Vec::new())
-        })
-        .unwrap();
-        assert_eq!(screen.removed, 0);
-        // The decoded original and its normal form, once each.
-        assert_eq!(scans, 2, "{scans}");
+        let count = |fragment: &str| {
+            let body = (0..50)
+                .map(|i| format!("[l{i}](/p{i}#{fragment})"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut scans = 0;
+            let screen = screen_fragments_with(&body, REDACT, |_| {
+                scans += 1;
+                Ok(Vec::new())
+            })
+            .unwrap();
+            assert_eq!(screen.removed, 0);
+            scans
+        };
+        // The decoded form `a-b+c` differs from its normal form `a b c`: two.
+        assert_eq!(count("a-b%2Bc"), 2);
+        // Spaces only: the normal form is the same string, so one scan.
+        assert_eq!(count(PAYLOAD_ENCODED), 1);
     }
 
     /// MIK-8749 round 3: the path and query of a server URL are decoded and

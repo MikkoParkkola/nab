@@ -463,7 +463,13 @@ impl FetchTool {
         let content_type = screen_content_type(content_type, &mut screen_notices)?;
         let content_type = content_type.as_str();
         let emptied_sections = screen_headings(&diagnostics.emptied_sections);
-        let withheld = diagnostics.emptied_sections.len() - emptied_sections.len();
+        // A heading is withheld when it was left out or replaced by the
+        // screen's placeholder (the default policy replaces).
+        let withheld = diagnostics
+            .emptied_sections
+            .iter()
+            .filter(|heading| !emptied_sections.contains(heading))
+            .count();
         if withheld > 0 {
             screen_notices.push(format!(
                 "⚠️  {withheld} heading(s) were left out by the content screen"
