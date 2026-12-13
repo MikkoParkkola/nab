@@ -430,7 +430,7 @@ impl LoadGuard<'_> {
                 self.origin.clone(),
                 Slot::Ready {
                     robots,
-                    expires: Instant::now() + ttl,
+                    expires: expiry(ttl),
                 },
             );
         }
@@ -574,6 +574,14 @@ impl RobotsCache {
         guard.finish(robots, ttl);
         answer
     }
+}
+
+/// When an answer kept for `ttl` expires. A TTL too long for the clock
+/// saturates at a hundred years instead of overflowing.
+fn expiry(ttl: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(ttl)
+        .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 3600))
 }
 
 /// Make room for one more origin: drop the expired ones, then the one that
