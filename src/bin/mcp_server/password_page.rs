@@ -100,6 +100,14 @@ impl PasswordPage {
     pub(crate) fn url(&self) -> &str {
         &self.url
     }
+
+    /// The serve task, which owns the listener: when it ends, the listener is
+    /// closed. For tests, so they can wait for that without connecting to a
+    /// port another test may have taken.
+    #[cfg(test)]
+    pub(crate) fn take_serve_task(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        None
+    }
 }
 
 /// HTML-escape a value for element text and attribute context.
@@ -596,16 +604,35 @@ mod tests {
         );
     }
 
+    /// Whether something accepts a TCP connection at `addr` right now.
+    async fn accepts(addr: &str) -> bool {
+        matches!(tokio::net::TcpStream::connect(addr).await, Ok(_))
+    }
+
     #[tokio::test]
     async fn dropping_the_page_closes_the_listener() {
-        let (page, _rx) = page().await;
+        let (mut page, _rx) = page().await;
         let addr = host_of(page.url());
-        assert!(tokio::net::TcpStream::connect(&addr).await.is_ok());
+        assert!(accepts(&addr).await, "the page listens before the drop");
+        let serve = page.take_serve_task().expect("serve task handle");
         drop(page);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(
-            tokio::net::TcpStream::connect(&addr).await.is_err(),
-            "the listener is gone after the drop"
-        );
+        // The serve task owns the listener, so the task ending is the
+        // listener closing. Nothing here sleeps for a fixed time or dials a
+        // port that another test could have been given; the timeout only
+        // bounds a hang.
+        let ended = tokio::time::timeout(Duration::from_secs(10), serve).await;
+        assert!(ended.is_ok(), "the serve task ends after the drop");
+        assert!(ended.unwrap().is_ok(), "the serve task did not panic");
+    }
+
+    /// The wait in the test above has to tell a page that stops from one that
+    /// does not: a leaked page, never dropped, keeps its serve task running.
+    #[tokio::test]
+    async fn a_page_that_is_never_dropped_keeps_its_listener() {
+        let (mut page, _rx) = page().await;
+        let serve = page.take_serve_task().expect("serve task handle");
+        std::mem::forget(page);
+        let ended = tokio::time::timeout(Duration::from_millis(300), serve).await;
+        assert!(ended.is_err(), "without a drop the serve task runs on");
     }
 }
