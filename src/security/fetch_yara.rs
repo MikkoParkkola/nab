@@ -321,4 +321,21 @@ mod round_tests {
         assert!(notice.contains("4096"), "{notice}");
         assert!(!notice.contains("256"), "{notice}");
     }
+
+    /// MIK-8749 round 5: a link dropped past the link scan limit is reported
+    /// against that limit, not the fragment one.
+    #[test]
+    fn a_dropped_link_is_reported_against_the_link_limit() {
+        let mut body = String::new();
+        for i in 0..4200 {
+            body.push_str(&format!("[l{i}](/blog/post-{i}) "));
+        }
+        let screened = super::screen_server_text(&body, "t", "https://e.com/", redact()).unwrap();
+        let notice = screened.notices.join("\n");
+        assert!(
+            notice.contains("4096") && notice.contains("link"),
+            "{notice}"
+        );
+        assert!(!notice.contains("256"), "{notice}");
+    }
 }
