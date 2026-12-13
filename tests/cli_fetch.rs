@@ -10,6 +10,7 @@ mod common;
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -154,6 +155,133 @@ fn cloudflare_shell() -> String {
          <script>/* {} */</script></body></html>",
         "x".repeat(8_000)
     )
+}
+
+/// An eight-section HTML page; only part 5 answers a refund question.
+fn focus_page() -> String {
+    let mut body =
+        String::from("<html><head><title>Guide</title></head><body><h1>Guide</h1><p>Intro.</p>");
+    for i in 1..=8 {
+        let text = if i == 5 {
+            "The refund window is thirty days from delivery."
+        } else {
+            "Shipping, packaging and unrelated notes about warehouses."
+        };
+        let _ = write!(
+            body,
+            "<h2>Part {i}</h2><p>{text} {}</p>",
+            "filler words ".repeat(40)
+        );
+    }
+    body.push_str("</body></html>");
+    body
+}
+
+/// An eight-section page with the answer in the last section.
+fn late_answer_page() -> String {
+    let mut body = String::from("# Guide\n\nIntro.\n\n");
+    for i in 1..=8 {
+        let text = if i == 8 {
+            "The refund window is thirty days from delivery."
+        } else {
+            "Shipping and unrelated notes about warehouses."
+        };
+        let filler = "filler words ".repeat(25);
+        let _ = write!(body, "## Part {i}\n\n{text}\n\n{filler}\n\n{filler}\n\n");
+    }
+    body
+}
+
+/// A plain markdown response. The token budget works block by block on
+/// markdown, so a page served as markdown shows it cutting the last section.
+fn markdown_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// MIK-9960: with a small token budget the answer in the last section is cut
+/// from the page; `--focus` keeps it, because the budget is spent on the
+/// matching sections only.
+#[test]
+fn fetch_focus_recovers_an_answer_the_token_budget_would_cut() {
+    let page = late_answer_page();
+    for (focus, expected) in [(None, false), (Some("refund window"), true)] {
+        let (proxy_url, proxy_result) = spawn_test_proxy(markdown_response(&page), |_| {});
+        let mut args: Vec<String> = ["fetch", "--cookies", "none", "--no-save", "--proxy"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        args.extend([
+            proxy_url,
+            "--max-output-tokens".to_owned(),
+            "400".to_owned(),
+        ]);
+        if let Some(query) = focus {
+            args.extend(["--focus".to_owned(), query.to_owned()]);
+        }
+        args.push(format!("{PROXY_TEST_ORIGIN}/guide"));
+
+        let assert = nab()
+            .args(&args)
+            .timeout(PROXY_COMMAND_TIMEOUT)
+            .assert()
+            .success();
+        let stdout = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
+        assert_eq!(
+            stdout.contains("refund window is thirty days"),
+            expected,
+            "focus {focus:?}: {stdout}"
+        );
+        wait_for_test_proxy(&proxy_result);
+    }
+}
+
+/// MIK-9960: `--focus` prints the matching passage and leaves the rest out.
+#[test]
+fn fetch_focus_prints_only_the_matching_sections() {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&focus_page()), |_| {});
+
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            "--focus",
+            "refund window",
+            &format!("{PROXY_TEST_ORIGIN}/guide"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("refund window is thirty days"))
+        .stdout(predicate::str::contains("Part 2").not());
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-9960: `--focus` with the wire HTML is refused in one plain sentence,
+/// before any request.
+#[test]
+fn fetch_focus_with_raw_html_is_refused() {
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--raw-html",
+            "--focus",
+            "refund",
+            "http://93.184.216.34/guide",
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--focus"));
 }
 
 /// MIK-11312: a detected challenge whose page extracts to almost nothing ends
