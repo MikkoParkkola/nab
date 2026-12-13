@@ -182,6 +182,8 @@ impl WatchManager {
         };
 
         storage::delete_watch(&self.storage_dir, id).context("delete watch file")?;
+        // A deleted watch leaves no "already reported" marker behind.
+        poller::forget_watch(id);
 
         // GC snapshot files no longer referenced by any watch.
         let still_referenced = self.all_snapshot_hashes().await;
@@ -318,23 +320,13 @@ async fn initial_fetch(
         .await
         .context("initial fetch failed")?;
 
-    if !resp.status().is_success() {
-        bail!("initial fetch returned HTTP {}", resp.status());
+    if !resp.status.is_success() {
+        bail!("initial fetch returned HTTP {}", resp.status);
     }
 
-    let etag = resp
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-
-    let last_modified = resp
-        .headers()
-        .get(reqwest::header::LAST_MODIFIED)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-
-    let body = resp.bytes().await.context("read initial body")?;
+    let etag = poller::header_value(&resp.headers, "etag");
+    let last_modified = poller::header_value(&resp.headers, "last-modified");
+    let body = resp.body;
     let content = diff::extract_content(
         &String::from_utf8_lossy(&body),
         selector,
@@ -355,7 +347,7 @@ async fn load_initial_content(
     selector: Option<&str>,
     options: &WatchOptions,
 ) -> Result<String> {
-    let body = poller::registration_get(url).await?.bytes().await?;
+    let body = poller::registration_get(url).await?.body;
 
     Ok(diff::extract_content(
         &String::from_utf8_lossy(&body),

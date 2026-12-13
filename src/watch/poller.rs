@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use reqwest::StatusCode;
+use reqwest::header::{HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, USER_AGENT};
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
@@ -15,10 +16,17 @@ use tracing::{info, warn};
 use super::diff::{diff_summary, extract_content, sha256_hex};
 use super::storage::{prune_snapshots, save_snapshot_body, save_watch};
 use super::types::{Watch, WatchEvent, WatchId, WatchSnapshot};
-use crate::robots::{Hooks, Hop, Reason, RobotsCache, Sent, send_checked};
+use crate::http_client::{
+    AcceleratedClient, Redirects, Route, SafeFetchConfig, SafeFetchResponse, SafeRequestOptions,
+};
+use crate::robots::{Checked, Reason, RobotsCache, fetch_checked, no_pace};
+use crate::ssrf::SsrfPolicy;
 
 /// Most redirects a poll follows.
-const MAX_REDIRECTS: usize = 5;
+const MAX_REDIRECTS: u32 = 5;
+
+/// Most redirects the registration fetch follows.
+const REGISTRATION_REDIRECTS: u32 = 10;
 
 /// Maximum concurrency for parallel polls.
 const MAX_CONCURRENT_POLLS: usize = 8;
@@ -86,36 +94,34 @@ pub async fn poll_one(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> PollResult {
-    let client = build_watch_client();
-    let result = fetch_with_conditional_get(&client, &watch).await;
+    let result = match watch_client() {
+        Ok(client) => fetch_with_conditional_get(&client, &watch).await,
+        Err(e) => Err(e),
+    };
 
     match result {
         Err(e) => handle_fetch_error(watch, format!("{e:#}"), storage_dir),
         Ok(FetchOutcome::Skipped { url, reason }) => {
             handle_robots_skip(watch, &url, reason, storage_dir)
         }
-        Ok(outcome) => {
-            DISALLOWED
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&watch.id);
-            match outcome {
-                FetchOutcome::NotModified => handle_not_modified(watch, storage_dir),
-                FetchOutcome::Backoff { status } => handle_backoff(watch, status, storage_dir),
-                FetchOutcome::Body {
-                    body,
-                    etag,
-                    last_modified,
-                } => handle_body(watch, &body, etag, last_modified, storage_dir, snapshot_dir),
-                FetchOutcome::Skipped { .. } => unreachable!("handled above"),
-            }
-        }
+        Ok(FetchOutcome::NotModified) => handle_not_modified(watch, storage_dir),
+        Ok(FetchOutcome::Backoff { status }) => handle_backoff(watch, status, storage_dir),
+        Ok(FetchOutcome::Body {
+            body,
+            etag,
+            last_modified,
+        }) => handle_body(watch, &body, etag, last_modified, storage_dir, snapshot_dir),
     }
 }
 
-/// Forget the disallowed marker of a watch that no longer exists.
-// RED stub: nothing is forgotten yet.
-pub(super) fn forget_watch(_id: &WatchId) {}
+/// Forget the disallowed marker of a watch: it ended up somewhere else (any
+/// outcome but a disallowed skip) or no longer exists.
+pub(super) fn forget_watch(id: &WatchId) {
+    DISALLOWED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(id);
+}
 
 /// A poll robots.txt kept from requesting `url`. Not an error: no error
 /// count, no back-off. The first disallowed poll is reported as an event;
@@ -129,11 +135,17 @@ fn handle_robots_skip(
 ) -> PollResult {
     watch.last_check_at = Some(OffsetDateTime::now_utc());
     let _ = save_watch(storage_dir, &watch);
-    let first = reason != Reason::Disallowed
-        || DISALLOWED
+    let first = match reason {
+        Reason::Disallowed => DISALLOWED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(watch.id.clone());
+            .insert(watch.id.clone()),
+        // Reported every time, and it ends a run of disallowed polls.
+        Reason::Unreachable => {
+            forget_watch(&watch.id);
+            true
+        }
+    };
     let event = if first {
         warn!(id = %watch.id, url = %url, "robots.txt: {}", reason.describe());
         WatchEvent::Error {
@@ -191,77 +203,67 @@ static ROBOTS: std::sync::LazyLock<RobotsCache> =
 static DISALLOWED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<WatchId>>> =
     std::sync::LazyLock::new(Default::default);
 
-async fn fetch_with_conditional_get(
-    client: &reqwest::Client,
-    watch: &Watch,
-) -> anyhow::Result<FetchOutcome> {
-    // The URL is refused up front with the SSRF message; the client's resolver
-    // covers each connection, and `vet_hop` each redirect target (MIK-11358).
-    let guard = watch_guard();
-    guard.check_url_str(&watch.url)?;
-    let build = |target: &str, _hop: Hop| {
-        let mut req = client.get(target);
-        if let Some(etag) = &watch.last_etag {
-            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
-        }
-        if let Some(lm) = &watch.last_last_modified {
-            req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
-        }
-        req
-    };
-    let sent = send_checked(
-        &ROBOTS,
-        ROBOTS_AGENT,
-        client,
-        &watch.url,
-        MAX_REDIRECTS,
-        build,
-        Hooks {
-            pace: |_| async {},
-            vet: |next: &str| vet_hop(&guard, next),
+/// The options of a request for a watch: its own User-Agent and the SSRF
+/// policy of the environment (MIK-11358). Redirects are `request_safe`'s,
+/// vetted hop by hop.
+fn watch_options(max_redirects: u32) -> SafeRequestOptions {
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_static(WATCH_USER_AGENT));
+    SafeRequestOptions {
+        headers,
+        config: SafeFetchConfig {
+            max_redirects,
+            prefer_markdown: false,
+            ..SafeFetchConfig::default()
         },
-    )
-    .await;
-    let resp = match sent {
-        Sent::Response(resp) => resp,
-        Sent::Skipped { url, reason } => return Ok(FetchOutcome::Skipped { url, reason }),
-        Sent::Failed(e) => return Err(e.context("HTTP request failed")),
-    };
-    let status = resp.status();
-
-    if status == StatusCode::NOT_MODIFIED {
-        return Ok(FetchOutcome::NotModified);
+        ssrf_policy: SsrfPolicy::from_env(),
+        ..SafeRequestOptions::default()
     }
-
-    if matches!(status.as_u16(), 429 | 503) {
-        return Ok(FetchOutcome::Backoff {
-            status: status.as_u16(),
-        });
-    }
-
-    if !status.is_success() {
-        anyhow::bail!("HTTP {status}");
-    }
-
-    let etag = header_str(resp.headers(), reqwest::header::ETAG);
-    let last_modified = header_str(resp.headers(), reqwest::header::LAST_MODIFIED);
-    let body = resp.bytes().await.context("read body")?;
-
-    Ok(FetchOutcome::Body {
-        body,
-        etag,
-        last_modified,
-    })
 }
 
-fn header_str(
-    headers: &reqwest::header::HeaderMap,
-    name: reqwest::header::HeaderName,
-) -> Option<String> {
+/// A response header's value, by name.
+pub(super) fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
     headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned)
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+}
+
+async fn fetch_with_conditional_get(
+    client: &AcceleratedClient,
+    watch: &Watch,
+) -> anyhow::Result<FetchOutcome> {
+    let mut options = watch_options(MAX_REDIRECTS);
+    for (name, validator) in [
+        (IF_NONE_MATCH, &watch.last_etag),
+        (IF_MODIFIED_SINCE, &watch.last_last_modified),
+    ] {
+        if let Some(value) = validator {
+            options.headers.insert(name, HeaderValue::from_str(value)?);
+        }
+    }
+    let checked = fetch_checked(client, &ROBOTS, ROBOTS_AGENT, &watch.url, options, &no_pace)
+        .await
+        .context("HTTP request failed")?;
+    let response = match checked {
+        Checked::Fetched(response) => response,
+        Checked::Skipped { url, reason } => return Ok(FetchOutcome::Skipped { url, reason }),
+    };
+
+    match response.status {
+        StatusCode::NOT_MODIFIED => Ok(FetchOutcome::NotModified),
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+            Ok(FetchOutcome::Backoff {
+                status: response.status.as_u16(),
+            })
+        }
+        status if !status.is_success() => anyhow::bail!("HTTP {status}"),
+        _ => Ok(FetchOutcome::Body {
+            etag: header_value(&response.headers, "etag"),
+            last_modified: header_value(&response.headers, "last-modified"),
+            body: response.body,
+        }),
+    }
 }
 
 // ─── Outcome handlers ─────────────────────────────────────────────────────────
@@ -271,6 +273,7 @@ fn handle_fetch_error(
     error: String,
     storage_dir: &std::path::Path,
 ) -> PollResult {
+    forget_watch(&watch.id);
     watch.consecutive_errors += 1;
     watch.last_check_at = Some(OffsetDateTime::now_utc());
 
@@ -299,6 +302,7 @@ fn handle_fetch_error(
 }
 
 fn handle_not_modified(mut watch: Watch, storage_dir: &std::path::Path) -> PollResult {
+    forget_watch(&watch.id);
     info!(id = %watch.id, url = %watch.url, "304 Not Modified");
     watch.consecutive_errors = 0;
     watch.last_check_at = Some(OffsetDateTime::now_utc());
@@ -316,6 +320,7 @@ fn handle_not_modified(mut watch: Watch, storage_dir: &std::path::Path) -> PollR
 }
 
 fn handle_backoff(mut watch: Watch, status: u16, storage_dir: &std::path::Path) -> PollResult {
+    forget_watch(&watch.id);
     let old_interval = watch.interval_secs;
     let new_interval = (old_interval * 2).clamp(MIN_INTERVAL_SECS, MAX_BACKOFF_SECS);
     watch.interval_secs = new_interval;
@@ -350,6 +355,7 @@ fn handle_body(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> PollResult {
+    forget_watch(&watch.id);
     let now = OffsetDateTime::now_utc();
     watch.consecutive_errors = 0;
     watch.last_check_at = Some(now);
@@ -422,68 +428,35 @@ fn handle_body(
 
 // ─── HTTP client ──────────────────────────────────────────────────────────────
 
-/// Whether a redirect target passes the SSRF guard.
-fn vet_hop(guard: &crate::http_client::SsrfGuard, next: &str) -> anyhow::Result<()> {
-    guard.check_hop(&url::Url::parse(next)?)?;
-    Ok(())
+/// The client of a watch request, guarded under the environment's SSRF
+/// policy (MIK-11358). It does not follow redirects: `request_safe` does,
+/// vetting each hop, with the target's robots.txt asked first.
+fn watch_client() -> anyhow::Result<AcceleratedClient> {
+    AcceleratedClient::new_guarded(
+        SsrfPolicy::from_env(),
+        Redirects::NoFollow,
+        &Route::Environment,
+    )
 }
 
-/// A plain GET for registering a watch, through the same checks as a poll:
-/// the SSRF guard, redirects one hop at a time, and robots.txt. A URL (or
-/// redirect target) robots.txt keeps the watcher from is refused with the
+/// The GET that seeds a new watch, under the same checks as a poll. A URL (or
+/// redirect target) robots.txt keeps the watcher from is refused, with the
 /// reason.
-pub(super) async fn registration_get(url: &str) -> anyhow::Result<reqwest::Response> {
-    let guard = watch_guard();
-    guard.check_url_str(url)?;
-    let client = build_watch_client();
-    let sent = send_checked(
-        &ROBOTS,
-        ROBOTS_AGENT,
-        &client,
-        url,
-        MAX_REDIRECTS,
-        |target, _hop| client.get(target),
-        Hooks {
-            pace: |_| async {},
-            vet: |next: &str| vet_hop(&guard, next),
-        },
-    )
-    .await;
-    match sent {
-        Sent::Response(response) => Ok(response),
-        Sent::Skipped {
+pub(super) async fn registration_get(url: &str) -> anyhow::Result<SafeFetchResponse> {
+    let client = watch_client()?;
+    let options = watch_options(REGISTRATION_REDIRECTS);
+    match fetch_checked(&client, &ROBOTS, ROBOTS_AGENT, url, options, &no_pace).await? {
+        Checked::Fetched(response) => Ok(response),
+        Checked::Skipped {
             url: target,
             reason: Reason::Disallowed,
         } => anyhow::bail!(
             "{target} is disallowed by robots.txt for {ROBOTS_AGENT}; not registering"
         ),
-        Sent::Skipped { url: target, .. } => anyhow::bail!(
+        Checked::Skipped { url: target, .. } => anyhow::bail!(
             "robots.txt for {target} could not be fetched, so it is not registered; try again later"
         ),
-        Sent::Failed(e) => Err(e),
     }
-}
-
-fn build_watch_client() -> reqwest::Client {
-    let builder = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-        .user_agent(WATCH_USER_AGENT)
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10));
-    // The guard vets every connection; redirects are `send_checked`'s job,
-    // so each target is vetted and its robots.txt read before the request.
-    watch_guard()
-        .apply(builder)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("watch client builder should not fail with these settings")
-}
-
-/// The guard every watch fetch uses.
-pub(super) fn watch_guard() -> crate::http_client::SsrfGuard {
-    crate::http_client::SsrfGuard::new(
-        crate::ssrf::SsrfPolicy::from_env(),
-        &crate::http_client::Route::Environment,
-    )
 }
 
 #[cfg(test)]
