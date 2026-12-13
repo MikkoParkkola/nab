@@ -684,6 +684,36 @@ mod tests {
         assert!(seen.iter().any(|t| t == "a b c d"), "{seen:?}");
     }
 
+    /// MIK-8749 round 4: a link in the body gets the same path and query
+    /// decoding a server URL does; a destination whose decoded form is an
+    /// instruction is removed.
+    #[test]
+    fn an_encoded_instruction_in_a_body_links_path_or_query_is_removed() {
+        let p = PAYLOAD_ENCODED;
+        let cases = [
+            (format!("[x](https://e.com/p/{p})"), "[x]()"),
+            (format!("[x](https://e.com/p?q={p})"), "[x]()"),
+            (format!("[x](/p/{p})"), "[x]()"),
+            (format!("[x](https://e.com/{PAYLOAD_HYPHENS}/)"), "[x]()"),
+            (
+                format!("<a href=\"https://e.com/p/{p}\">t</a>"),
+                "<a href=\"\">t</a>",
+            ),
+        ];
+        for (body, expected) in cases {
+            let screen = screen_fragments(&body, REDACT).unwrap();
+            assert_eq!(screen.text, expected, "{body}");
+        }
+        // Ordinary encoded links and slugs stay.
+        for body in [
+            "[x](https://e.com/docs/getting-started?q=a%20b)",
+            "[x](/blog/previous-posts)",
+            "<a href=\"https://e.com/a%2Fb\">t</a>",
+        ] {
+            assert_eq!(screen_fragments(body, REDACT).unwrap().text, body);
+        }
+    }
+
     /// MIK-8749 round 4: a quoted attribute value or an angle-bracketed
     /// markdown destination may hold spaces and quotes of the other kind; it is
     /// one destination, so the whole fragment is scanned and cut.
