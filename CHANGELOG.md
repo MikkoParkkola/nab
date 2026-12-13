@@ -26,9 +26,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   posts, or the post and its top replies, read from Bluesky's public API.
   Before, `bsky.app` returned a thin page because the site renders in the
   browser.
+- `nab fetch` now treats episodes on podcast hosting platforms (Buzzsprout,
+  Libsyn, Simplecast, Transistor, Captivate, Podbean, Megaphone, Art19,
+  RedCircle, Fireside, Pinecast) as media and transcribes them, where it used
+  to return the player page. yt-dlp's audio extraction was checked on
+  Buzzsprout only; the other hosts rely on yt-dlp's generic extractor. Media
+  detection now reads the
+  URL's host, so a page that only
+  mentions `youtube.com` in its path or query is no longer taken for a video.
+  A media transcript separates speakers by default (SPEAKER_00, SPEAKER_01,
+  ...); `--no-diarize` turns that off, and if the speaker model is missing
+  nab says so and gives the plain transcript. When a media URL cannot be
+  transcribed, `nab fetch` now says so on stderr before it shows the page
+  text (MIK-7508). Library callers: `nab::content::media::MediaFetchResult`
+  has a new public field, `diarization_note`, which is set when speaker
+  separation was asked for but could not run.
 
 ### Changed
 
+- **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
+  for an AWS WAF challenge declared in the response header
+  (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
+  properties; a `match` on `ChallengeKind` needs an arm for it. New function
+  `nab::waf::aws_challenge_declared(headers)`. `detect_challenge` returns
+  `AwsWaf(..)` as before when the page has `gokuProps`, and
+  `solve_replay(AwsWafDeclared)` reports that there is nothing to replay.
 - The optional `pdf` feature now needs `pdfium-render` 0.9.7 or later within
   0.9, which makes the unmaintained `chrono` (RUSTSEC-2026-0543) opt-in through
   its own `dates` feature; nab does not enable it. With all of nab's own
@@ -92,8 +114,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports a login the site rejects (the login form shown again, an error
   status) as an error.
 
+### Deprecated
+
+- Giving a URL together with `nab fetch --batch FILE`. The URL has always been
+  ignored in batch mode (it was only there because the command line required
+  one); it still works and now prints `a URL with --batch is ignored; drop it`
+  on stderr. The next major release refuses the combination (MIK-11366).
+
 ### Fixed
 
+- `nab fetch --batch urls.txt` now works as the README documents it, with no
+  URL on the command line. Before, clap refused it unless a placeholder URL was
+  also given, which batch mode ignored (MIK-11366).
+- An AWS WAF Challenge or CAPTCHA that the response declares in its
+  `x-amzn-waf-action` header is now treated as a challenge even when the page
+  has no `gokuProps` to replay, and whatever the content type. AWS sends its
+  interstitial script only when the request accepts `text/html`; otherwise the
+  response is the status (202 or 405) and the header, and `nab fetch` used to
+  return that as content. It gets the same named error, or browser
+  render, as a Cloudflare or DataDome challenge. The header is read without
+  `--headers`. A page with `gokuProps` is replayed as before. The header
+  counts however much text the response holds, and `--waf-mode replay`, `js`
+  and `browser` end with the same named error instead of a solver error or the
+  challenge as output.
+- The light PDF reader's page count is a heuristic: it now reads the page-tree
+  root's `/Count` in two passes over the file and gives no count when anything
+  looks off. Crafted files that no longer produce a wrong count: a comment
+  between `/Type` and `/Page`, an `endstream` inside the data, a `/Length` or
+  `/Filter` hidden in a comment or a nested dictionary, names written with `#`
+  escapes, and a fake page tree inside a string or after the last `%%EOF`. A
+  damaged or hand-made PDF may show no page count where it showed one before.
 - A failed connection now says which address the name resolved to
   (`the name resolved to 104.21.2.51; connecting to 104.21.2.51:443 failed`),
   and names AdGuard's block address (94.140.14.33) as a DNS filter that
@@ -350,6 +400,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bundled list current), a run makes no version request at all, and a first
   fetch offline no longer waits on two outside services. A stale Chrome version
   in a binary that is never upgraded is the cost (MIK-11367).
+- Every HTTP client nab builds for a URL it was given now refuses a connection
+  or redirect hop to a loopback, link-local (169.254.169.254), private or
+  otherwise denied address, under the same policy and message as `nab fetch`
+  (MIK-11358). Before, `nab fetch --batch`, `nab context` (and the site
+  providers it uses), `nab submit` (the form page and the POST to the form's
+  `action`, which the page chooses), `nab spa`, `nab bench`, `nab login`,
+  `nab provider install`, the watch poller, prefetch, media downloads, the
+  native HLS client, the HTTP/3 probe and fetch, the Google export client, and
+  the MCP shared and `analyze` clients followed redirects and connected to
+  whatever a name resolved to. Every connection now resolves its name through
+  the policy, so the address that was checked is the one connected to. The
+  opt-out is the one `nab fetch` has: `NAB_SSRF_ALLOW_PRIVATE` /
+  `NAB_SSRF_ALLOWLIST` work the same on all of them (`--allow-private-ip*`
+  stays on `nab fetch`, including `--batch`); loopback and link-local are
+  never relaxed. A configured proxy resolves names itself, so there the name
+  is checked by resolving it locally (failing closed); under `--tor` names
+  resolve remotely, so only the scheme and an IP-literal host are checked.
+  `NO_PROXY` is honoured per URL. The MCP shared client uses the environment's
+  policy; a tool's per-call relaxation still applies through `request_safe`.
+  A test fails when a production call builds an unguarded client outside a
+  short, justified allow-list.
+- API: new `AcceleratedClient::new_guarded`, `new_guarded_http1_only` and
+  `check_url`, and the `Redirects` and `Route` types. `AcceleratedClient::new()`
+  and its siblings are unchanged and unguarded: use `new_guarded` for any URL
+  that user, page or redirect input can influence.
 - The library 1Password lookups (`OnePasswordAuth::get_credential_for_url`,
   `get_all_credentials_for_url`, `get_totp`, and the login flow's own lookup)
   now ignore a login saved only for a parent domain, such as `github.com` on

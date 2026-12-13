@@ -111,8 +111,9 @@ enum OverlayStyleArg {
 enum Commands {
     /// Fetch a URL (token-optimized output available)
     Fetch {
-        /// URL to fetch
-        url: String,
+        /// URL to fetch (not used with --batch)
+        #[arg(required_unless_present = "batch")]
+        url: Option<String>,
 
         /// Show response headers
         #[arg(short = 'H', long)]
@@ -273,6 +274,17 @@ enum Commands {
         /// Pass this flag to disable that behaviour and fetch the page as plain HTML instead.
         #[arg(long)]
         no_transcribe: bool,
+
+        /// Do not separate speakers in a media transcript.
+        /// Speaker separation is on by default, so an interview comes out
+        /// attributed (speaker 1, speaker 2, ...). If the speaker model is
+        /// missing, nab prints a note and gives the transcript without
+        /// speakers. Expected speed on Apple Silicon: transcription about
+        /// 150x realtime (usually faster) and speaker separation about 120x
+        /// realtime, so a one-hour episode takes roughly 25 seconds to
+        /// transcribe and 30 more to separate speakers.
+        #[arg(long)]
+        no_diarize: bool,
 
         /// BCP-47 language hint for transcription (e.g. "fi", "en-US", "de").
         /// Defaults to auto-detection when omitted.
@@ -1081,6 +1093,7 @@ async fn run_cli() -> Result<()> {
                 no_save,
                 no_ocr,
                 no_transcribe,
+                no_diarize,
                 language,
                 detect_labyrinth,
                 waf_mode,
@@ -1088,6 +1101,17 @@ async fn run_cli() -> Result<()> {
                 allow_private_ip,
                 ..
             } => {
+                // Clap requires a URL unless --batch is given. A URL together
+                // with --batch is ignored, as it always was, with a notice:
+                // scripts had to pass one before this release.
+                let url = match (url, &batch) {
+                    (Some(_), Some(_)) => {
+                        diag!("a URL with --batch is ignored; drop it");
+                        String::new()
+                    }
+                    (Some(url), None) => url,
+                    (None, _) => String::new(),
+                };
                 let ssrf_policy = nab::SsrfPolicy::from_env()
                     .with_allow_private(allow_private_ips)
                     .with_allowlist_entries(allow_private_ip.iter());
@@ -1124,6 +1148,7 @@ async fn run_cli() -> Result<()> {
                     no_save,
                     no_ocr,
                     no_transcribe,
+                    no_diarize,
                     language,
                     detect_labyrinth,
                     waf_mode: waf_mode.parse().unwrap_or_default(),

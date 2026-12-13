@@ -25,7 +25,7 @@ use anyhow::{Context, Result};
 use tokio::process::Command;
 use tracing::{info, warn};
 
-use crate::analyze::{TranscribeOptions, TranscriptionResult, default_backend};
+use crate::analyze::{AnalysisError, TranscribeOptions, TranscriptionResult, default_backend};
 use crate::http_client::{AcceleratedClient, SafeFetchConfig};
 
 // ─── URL detection ─────────────────────────────────────────────────────────────
@@ -44,6 +44,18 @@ const MEDIA_HOSTS: &[&str] = &[
     "dailymotion.com",
     "rumble.com",
     "bitchute.com",
+    // Podcast hosting platforms: their episode pages are player shells.
+    "buzzsprout.com",
+    "libsyn.com",
+    "simplecast.com",
+    "transistor.fm",
+    "captivate.fm",
+    "podbean.com",
+    "megaphone.fm",
+    "art19.com",
+    "redcircle.com",
+    "fireside.fm",
+    "pinecast.com",
 ];
 
 /// File extensions (before the query string) that indicate a direct media file.
@@ -56,7 +68,8 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 /// should transcribe rather than render as HTML.
 ///
 /// Matches on:
-/// - Known video/audio hosting platforms (case-insensitive host check).
+/// - Known video/audio hosting platforms: the URL's parsed host is one of them
+///   or a subdomain of one (never a mention in the path or query).
 /// - Direct media file extensions in the URL path (before the query string).
 ///
 /// # Examples
@@ -70,12 +83,34 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 /// ```
 #[must_use]
 pub fn is_media_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    if MEDIA_HOSTS.iter().any(|h| lower.contains(h)) {
+    if on_media_host(url) {
         return true;
     }
+    let lower = url.to_lowercase();
     let path_part = lower.split('?').next().unwrap_or(&lower);
     MEDIA_EXTENSIONS.iter().any(|ext| path_part.ends_with(ext))
+}
+
+/// Whether the host of `url` (scheme optional) is a [`MEDIA_HOSTS`] entry or
+/// a subdomain of one.
+fn on_media_host(url: &str) -> bool {
+    // A scheme is a `://` before any path, query or fragment character.
+    let has_scheme = url
+        .find("://")
+        .is_some_and(|i| !url[..i].contains(['/', '?', '#']));
+    let with_scheme = if has_scheme {
+        url.to_owned()
+    } else {
+        format!("https://{url}")
+    };
+    url::Url::parse(&with_scheme)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|host| {
+            MEDIA_HOSTS
+                .iter()
+                .any(|h| host == *h || host.strip_suffix(h).is_some_and(|p| p.ends_with('.')))
+        })
 }
 
 // ─── Metadata ──────────────────────────────────────────────────────────────────
@@ -103,6 +138,9 @@ pub struct MediaFetchResult {
     pub metadata: MediaMetadata,
     /// Raw transcription result including all segments, `RTFx`, model info, etc.
     pub transcription: TranscriptionResult,
+    /// Set when speaker separation was asked for but could not run, so the
+    /// transcript has no speaker labels; says why.
+    pub diarization_note: Option<String>,
 }
 
 // ─── Public API ────────────────────────────────────────────────────────────────
@@ -175,18 +213,17 @@ pub async fn fetch_media_as_markdown(
         );
     }
 
-    let opts = TranscribeOptions {
-        language: language.map(String::from),
-        word_timestamps: true,
-        diarize,
-        ..Default::default()
-    };
-
     info!(url, backend = backend.name(), "transcribing media");
-    let result = backend
-        .transcribe(&wav_path, opts)
-        .await
-        .context("transcription failed")?;
+    let (result, diarization_note) = transcribe_with_degrade(diarize, |diarize| {
+        let opts = TranscribeOptions {
+            language: language.map(String::from),
+            word_timestamps: true,
+            diarize,
+            ..Default::default()
+        };
+        backend.transcribe(&wav_path, opts)
+    })
+    .await?;
 
     let markdown = format_transcript_markdown(&metadata, &result);
 
@@ -194,7 +231,32 @@ pub async fn fetch_media_as_markdown(
         markdown,
         metadata,
         transcription: result,
+        diarization_note,
     })
+}
+
+/// Run `run(diarize)`; when speaker separation fails, run it once more
+/// without it and return a note saying why the transcript has no speakers.
+/// Any other failure is returned as it is.
+async fn transcribe_with_degrade<F, Fut>(
+    diarize: bool,
+    mut run: F,
+) -> Result<(TranscriptionResult, Option<String>)>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: std::future::Future<Output = crate::analyze::Result<TranscriptionResult>>,
+{
+    match run(diarize).await {
+        Ok(result) => Ok((result, None)),
+        Err(AnalysisError::Diarization(why)) if diarize => {
+            let result = run(false).await.context("transcription failed")?;
+            let note = format!(
+                "speaker separation was not available ({why}); the transcript has no speaker labels"
+            );
+            Ok((result, Some(note)))
+        }
+        Err(e) => Err(anyhow::Error::new(e).context("transcription failed")),
+    }
 }
 
 // ─── Internals ─────────────────────────────────────────────────────────────────
@@ -748,7 +810,11 @@ async fn resolve_apple_episode(url: &str) -> Result<Option<AppleEpisode>> {
         "Apple Podcasts show pages have no single audio file; \
          use an episode URL (it ends in ?i=<episode id>)",
     )?;
-    let client = AcceleratedClient::new()?;
+    let client = AcceleratedClient::new_guarded(
+        crate::ssrf::SsrfPolicy::from_env(),
+        crate::http_client::Redirects::Follow,
+        &crate::http_client::Route::Environment,
+    )?;
     let cfg = SafeFetchConfig {
         max_body_size: LOOKUP_MAX_BYTES,
         prefer_markdown: false,
@@ -782,10 +848,14 @@ async fn resolve_apple_episode(url: &str) -> Result<Option<AppleEpisode>> {
 async fn download_apple_audio(audio_url: &str, dest: &Path) -> Result<&'static str> {
     let url = apple_audio_url(audio_url)?;
     let cfg = apple_audio_config();
-    let resp = AcceleratedClient::new()?
-        .fetch_safe(url.as_str(), &cfg)
-        .await
-        .context("download Apple episode audio")?;
+    let resp = AcceleratedClient::new_guarded(
+        crate::ssrf::SsrfPolicy::from_env(),
+        crate::http_client::Redirects::Follow,
+        &crate::http_client::Route::Environment,
+    )?
+    .fetch_safe(url.as_str(), &cfg)
+    .await
+    .context("download Apple episode audio")?;
     anyhow::ensure!(
         resp.status.is_success(),
         "Apple episode audio download returned HTTP {}",
@@ -958,6 +1028,134 @@ mod tests {
         // GIVEN a plain HTML article URL
         // THEN it is NOT recognised as media
         assert!(!is_media_url("https://example.com/article"));
+    }
+
+    #[test]
+    fn podcast_hosting_platforms_are_media() {
+        for url in [
+            "https://www.buzzsprout.com/1234567/episodes/12345678-the-title",
+            "https://thatshow.libsyn.com/episode-12",
+            "https://thatshow.simplecast.com/episodes/abc-123",
+            "https://share.transistor.fm/s/abc123",
+            "https://player.captivate.fm/episode/abc-123",
+            "https://thatshow.podbean.com/e/the-title/",
+            "https://player.megaphone.fm/ABC1234567890",
+            "https://art19.com/shows/thatshow/episodes/abc-123",
+            "https://redcircle.com/shows/thatshow/episodes/abc-123",
+            "https://thatshow.fireside.fm/12",
+            "https://pinecast.com/listen/abc-123",
+        ] {
+            assert!(is_media_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn media_hosts_match_the_host_not_the_text() {
+        for url in [
+            "https://m.youtube.com/watch?v=abc",
+            "https://music.youtube.com/watch?v=abc",
+            "youtube.com/watch?v=abc",
+            "HTTPS://WWW.BUZZSPROUT.COM/1/episodes/2",
+        ] {
+            assert!(is_media_url(url), "{url}");
+        }
+        for url in [
+            "https://news.test/article?ref=youtube.com",
+            "https://news.test/post/buzzsprout.com-review",
+            "https://notbuzzsprout.com/post",
+            "https://buzzsprout.com.evil.test/post",
+            "https://user@news.test/#youtube.com",
+        ] {
+            assert!(!is_media_url(url), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn diarization_failure_retries_without_it_and_says_so() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (_, note) = transcribe_with_degrade(true, |d| {
+            calls.borrow_mut().push(d);
+            let r = if d {
+                Err(AnalysisError::Diarization("model missing".into()))
+            } else {
+                Ok(make_result(vec![]))
+            };
+            async move { r }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*calls.borrow(), vec![true, false]);
+        let note = note.expect("a note");
+        assert!(note.contains("model missing"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn diarization_success_needs_no_retry_and_no_note() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (_, note) = transcribe_with_degrade(true, |d| {
+            calls.borrow_mut().push(d);
+            async move { Ok(make_result(vec![])) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*calls.borrow(), vec![true]);
+        assert_eq!(note, None);
+    }
+
+    #[tokio::test]
+    async fn other_failures_and_plain_runs_are_not_retried() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let err = transcribe_with_degrade(true, |d| {
+            calls.borrow_mut().push(d);
+            async move { Err(AnalysisError::Whisper("boom".into())) }
+        })
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("boom"), "{err:#}");
+        assert_eq!(*calls.borrow(), vec![true]);
+
+        let calls = std::cell::RefCell::new(Vec::new());
+        let err = transcribe_with_degrade(false, |d| {
+            calls.borrow_mut().push(d);
+            async move { Err(AnalysisError::Diarization("x".into())) }
+        })
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(format!("{err:#}").contains('x'), "{err:#}");
+        assert_eq!(*calls.borrow(), vec![false]);
+    }
+
+    #[test]
+    fn two_speakers_are_attributed_per_segment() {
+        let seg = |text: &str, start: f64, speaker: &str| TranscriptSegment {
+            text: text.to_string(),
+            start,
+            end: start + 2.0,
+            confidence: 0.9,
+            language: None,
+            speaker: Some(speaker.to_string()),
+            words: None,
+        };
+        let result = make_result(vec![
+            seg("Welcome to the show.", 0.0, "SPEAKER_00"),
+            seg("Thanks for having me.", 4.0, "SPEAKER_01"),
+            seg("Let us start.", 9.0, "SPEAKER_00"),
+        ]);
+        let md = format_transcript_markdown(
+            &make_metadata(Some("Interview"), "https://x.test/e"),
+            &result,
+        );
+        assert!(
+            md.contains("**[0:00] SPEAKER_00** Welcome to the show."),
+            "{md}"
+        );
+        assert!(
+            md.contains("**[0:04] SPEAKER_01** Thanks for having me."),
+            "{md}"
+        );
+        assert!(md.contains("**[0:09] SPEAKER_00** Let us start."), "{md}");
     }
 
     #[test]

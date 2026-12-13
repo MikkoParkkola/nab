@@ -14,11 +14,11 @@ use crate::http::{Accept, HttpChild, Observed, Proto};
 use crate::listen::DualListener;
 use crate::wire::{self, Caps, Field};
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     net_tests_enabled()
 }
 
-fn idle() -> Check {
+pub(crate) fn idle() -> Check {
     // Job split: mcp-2026 sets NAB_NET_TESTS. ubuntu-default leaves it unset.
     Ok(())
 }
@@ -68,9 +68,16 @@ fn relaxable(ip: IpAddr) -> bool {
 }
 
 fn fetch_listener() -> Result<(DualListener, Option<String>), String> {
+    routed_listener(wire::FETCH_BODY)
+}
+
+/// A listener on the host's routed address, and the `NAB_SSRF_ALLOWLIST`
+/// value that admits it. Loopback can never be allowed, so every case that
+/// makes the server connect to a local fixture goes through this.
+pub(crate) fn routed_listener(body: &str) -> Result<(DualListener, Option<String>), String> {
     let ip = routed_ip()?;
     let allow = host_allowance(ip)?;
-    let listener = DualListener::bind_ip(ip, wire::FETCH_BODY)?;
+    let listener = DualListener::bind_ip(ip, body)?;
     Ok((listener, allow))
 }
 
@@ -432,8 +439,10 @@ fn watch_1() -> Check {
     if !enabled() {
         return idle();
     }
-    let listener = DualListener::bind_loopback(wire::BATCH_BODY)?;
-    let mut child = StdioChild::start();
+    // The watch's fetches are guarded: loopback is refused, so the fixture is
+    // on the routed address and allowed through the environment (MIK-11358).
+    let (listener, allow) = routed_listener(wire::BATCH_BODY)?;
+    let mut child = StdioChild::start_allow(allow.as_deref());
     let init = child.exchange(
         &wire::initialize(wire::V2025, Field::Absent, json!({})),
         wire::TWO,
@@ -490,8 +499,10 @@ fn e1_subscribe() -> Check {
     if !enabled() {
         return idle();
     }
-    let listener = DualListener::bind_loopback(wire::BATCH_BODY)?;
-    let mut child = StdioChild::start();
+    // The watch's fetches are guarded: loopback is refused, so the fixture is
+    // on the routed address and allowed through the environment (MIK-11358).
+    let (listener, allow) = routed_listener(wire::BATCH_BODY)?;
+    let mut child = StdioChild::start_allow(allow.as_deref());
     let init = child.exchange(
         &wire::initialize(wire::V2025, Field::Absent, json!({})),
         wire::TWO,
