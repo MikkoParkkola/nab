@@ -18,15 +18,31 @@ use nab::site::rules::config::SiteRuleConfig;
 use nab::site::rules::provider::ApiRuleProvider;
 
 use common::bench::{Bench, ORIGIN_HOST, Route};
-use common::nab;
 
 const FALLBACK_ONLY: &str = "BENCH-FALLBACK-ONLY";
+
+/// A fresh profile whose browser-version cache is current. Without it `nab`
+/// refreshes that cache on first use, with two requests to the browser
+/// vendors that go around the bench proxy (the namespace run of CI showed
+/// them failing). The cache sits under the config directory of the platform.
+fn offline_profile() -> tempfile::TempDir {
+    let profile = tempfile::tempdir().expect("profile directory");
+    let versions = serde_json::to_string(&nab::fingerprint::autoupdate::BrowserVersions::default())
+        .expect("serialize the default browser versions");
+    for dir in [".config/nab", "Library/Application Support/nab"] {
+        let dir = profile.path().join(dir);
+        std::fs::create_dir_all(&dir).expect("create the config directory");
+        std::fs::write(dir.join("versions.json"), &versions).expect("seed the version cache");
+    }
+    profile
+}
 
 /// Fetch `path` through `bench` and return the printed markdown. The case
 /// fails, with the request log, when the command fails or anything unmapped
 /// was requested.
 fn fetch(bench: &Bench, path: &str) -> String {
-    let output = nab()
+    let profile = offline_profile();
+    let output = common::nab_in(&profile)
         .env_remove("NAB_BROWSER_CDP_WS")
         .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
         .arg(bench.url())
@@ -240,7 +256,7 @@ fn mcp_fetch(bench: &Bench, path: &str) -> String {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
 
-    let home = tempfile::tempdir().expect("temp home");
+    let home = offline_profile();
     let mut command = Command::new(env!("CARGO_BIN_EXE_nab-mcp"));
     for var in [
         "HTTP_PROXY",
@@ -258,6 +274,7 @@ fn mcp_fetch(bench: &Bench, path: &str) -> String {
     }
     let mut child = command
         .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
         .env("XDG_DATA_HOME", home.path())
         .env("HTTP_PROXY", bench.url())
         .stdin(Stdio::piped())
@@ -328,12 +345,32 @@ fn shipped_rule(toml: &str, endpoint: &str, local_path: &str) -> ApiRuleProvider
         .expect("rule builds")
 }
 
+/// A fixed browser profile. Every generated profile reads the browser-version
+/// cache of the real home directory (and refreshes it over the network when
+/// stale), which an in-process test must not do.
+fn bench_profile() -> nab::fingerprint::BrowserProfile {
+    nab::fingerprint::BrowserProfile {
+        user_agent: "nab-bench/1".into(),
+        accept: "*/*".into(),
+        accept_language: "en".into(),
+        accept_encoding: "identity".into(),
+        sec_ch_ua: String::new(),
+        sec_ch_ua_mobile: "?0".into(),
+        sec_ch_ua_platform: "\"Linux\"".into(),
+        sec_fetch_dest: "document".into(),
+        sec_fetch_mode: "navigate".into(),
+        sec_fetch_site: "none".into(),
+        sec_fetch_user: "?1".into(),
+    }
+}
+
 fn bench_client(bench: &Bench) -> AcceleratedClient {
     let proxied = nab::tls::reqwest_builder(nab::tls::Alpn::Http1)
         .proxy(reqwest::Proxy::http(bench.url()).expect("proxy url"))
         .build()
         .expect("proxied client");
-    AcceleratedClient::from_clients(proxied.clone(), proxied).expect("accelerated client")
+    AcceleratedClient::from_clients_with_profile(proxied.clone(), proxied, bench_profile())
+        .expect("accelerated client")
 }
 
 #[tokio::test]
@@ -500,7 +537,8 @@ fn a_request_outside_the_routes_is_recorded_and_refused() {
         "/mapped",
         include_str!("fixtures/bench/html-direct.html"),
     )]);
-    let output = nab()
+    let profile = offline_profile();
+    let output = common::nab_in(&profile)
         .env_remove("NAB_BROWSER_CDP_WS")
         .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
         .arg(bench.url())
