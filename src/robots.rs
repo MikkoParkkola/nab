@@ -64,15 +64,21 @@ impl Rule {
     /// empty one) says nothing.
     fn from_value(allow: bool, value: &str) -> Option<Self> {
         let written = normalise_path(value);
+        let rank = written.len();
+        // Only a trailing `$` anchors; one inside the value is the character.
+        let written = match written.strip_suffix('$') {
+            Some(body) => format!("{}$", body.replace('$', "%24")),
+            None => written.replace('$', "%24"),
+        };
         let pattern = match value.chars().next()? {
-            '/' => written.clone(),
+            '/' => written,
             '*' => format!("/{written}"),
             _ => return None,
         };
         Some(Self {
             allow,
             pattern,
-            rank: written.len(),
+            rank,
         })
     }
 }
