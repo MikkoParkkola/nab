@@ -4140,18 +4140,6 @@ mod tests {
             return;
         }
         // The caller's client carries a default header nab cannot see or remove.
-        let mut defaults = HeaderMap::new();
-        defaults.insert(
-            reqwest::header::HeaderName::from_static("x-api-key"),
-            "client-default-key".parse().unwrap(),
-        );
-        let hop = crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
-            .redirect(reqwest::redirect::Policy::none())
-            .default_headers(defaults)
-            .build()
-            .unwrap();
-        let client = AcceleratedClient::from_clients(test_client(), hop).unwrap();
-
         let target_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let target_url = format!("http://target.test:{}/final", target_addr.port());
         let (origin_base, origin_server) = spawn_test_server(1, move |request| {
@@ -4164,6 +4152,22 @@ mod tests {
         })
         .await;
         let origin_addr = addr_of(&origin_base);
+
+        let mut defaults = HeaderMap::new();
+        defaults.insert(
+            reqwest::header::HeaderName::from_static("x-api-key"),
+            "client-default-key".parse().unwrap(),
+        );
+        // A client the caller built resolves the test host name itself: nab does
+        // not pin the connection on such a client.
+        let hop = crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+            .redirect(reqwest::redirect::Policy::none())
+            .default_headers(defaults)
+            .resolve("origin.test", origin_addr)
+            .build()
+            .unwrap();
+        let client = AcceleratedClient::from_clients(test_client(), hop).unwrap();
+
         let resolver = two_host_resolver(origin_addr, target_addr);
         let mut notice = Vec::new();
         let resp = client
