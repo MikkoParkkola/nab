@@ -758,8 +758,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         markdown && !cfg.links,
         &render_availability(cfg, session_cookies),
     );
-    let routed = route_class_render(route, || {
-        super::browser::cmd_browser_markdown(&browser_config(cfg, true))
+    let routed = route_class_render(route, || async {
+        let browser = browser_config(cfg, true);
+        super::browser::cmd_browser_markdown(&browser).await
     })
     .await?;
     if let Some(notice) = &routed.notice {
