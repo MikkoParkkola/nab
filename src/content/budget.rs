@@ -148,12 +148,19 @@ pub fn max_tokens_with_output_headroom(max_tokens: usize) -> usize {
 ///
 /// # Block preservation
 ///
-/// Whole blocks are selected first: a block that exceeds the remaining budget
-/// is skipped rather than partially included, **except** for P0 blocks which
-/// are always included regardless of size.  Leftover budget is then spent on a
-/// line- or word-boundary prefix of the best dropped paragraph, list item or
-/// blockquote — the only kinds whose prefix is still valid markdown of the same
-/// kind.  Code blocks, tables and front matter are never split.
+/// Blocks are chosen whole, by priority: one that does not fit what is left is
+/// skipped. The budget is measured on the assembled output, `\n\n` separators
+/// included. The title (the first heading) always stays, even when it alone
+/// exceeds the budget. The first paragraph stays whole when it fits next to the
+/// title. Otherwise ordinary prose is cut to a prefix, while a paragraph with
+/// no safe prefix, raw HTML and indented code are left out, and the result is
+/// flagged truncated. Prose keeps the heading it sits under. Any room left over
+/// goes to a prefix, cut at a line or word boundary, of the best skipped
+/// paragraph, list item or blockquote; code blocks, tables and front matter are
+/// never cut.
+///
+/// Blocks end at blank lines and at top-level heading lines, so a page that was
+/// converted from HTML, which uses single newlines, still has structure to cut.
 ///
 /// # Truncation marker
 ///
@@ -587,8 +594,10 @@ fn select_blocks(blocks: &[Block], budget: usize) -> (Vec<Cow<'_, str>>, bool) {
     let mut kept = 0usize;
     let mut heading_used = 0usize;
     let mut included = vec![false; blocks.len()];
-    // A first paragraph that alone overruns the budget, cut to a prefix.
-    let mut p0_cut: Option<(usize, String)> = None;
+    // Blocks shown as a prefix: the first paragraph when it overruns the budget,
+    // and the optional fill at the end.
+    let mut cuts: Vec<(usize, String)> = Vec::new();
+    let governing = governing_headings(blocks);
 
     for &idx in &order {
         let block = &blocks[idx];
@@ -596,28 +605,44 @@ fn select_blocks(blocks: &[Block], budget: usize) -> (Vec<Cow<'_, str>>, bool) {
 
         if prio == Priority::P0 {
             let sep = if kept > 0 { SEPARATOR_CHARS } else { 0 };
-            let cost = block.text.len() + sep;
-            // The title is always kept. The first paragraph is kept whole when
-            // it fits, and otherwise cut to a prefix, so a page with no headings
-            // obeys the cap (MIK-11376). Raw HTML and indented code stay whole:
-            // a prefix of them is not valid markup.
-            if cost > remaining
-                && is_prose_paragraph(block)
-                && let Some(text) =
-                    prefix_within(&block.text, remaining.saturating_sub(sep), 1, true)
-            {
-                p0_cut = Some((idx, text));
+            if matches!(block.kind, BlockKind::Heading(_)) {
+                // The title is always kept, even past a tiny budget.
                 included[idx] = true;
                 kept += 1;
-                remaining = 0;
+                heading_used += block.text.len();
+                remaining = remaining.saturating_sub(block.text.len() + sep);
                 continue;
+            }
+            // The first paragraph brings the heading it sits under. It is shown
+            // whole when it fits; otherwise prose is cut to a prefix, and a
+            // paragraph with no safe prefix (or raw HTML, or code) is left out
+            // and the output is reported truncated.
+            let heading_idx = governing[idx].filter(|&h| !included[h]);
+            let extra = heading_idx.map_or(0, |h| blocks[h].text.len() + SEPARATOR_CHARS);
+            let mut used = None;
+            if block.text.len() + sep + extra <= remaining {
+                used = Some(block.text.len() + sep);
+            } else if is_prose_paragraph(block) {
+                let room = remaining.saturating_sub(sep + extra);
+                if let Some(text) = prefix_within(&block.text, room, 1, true) {
+                    used = Some(text.len() + sep);
+                    cuts.push((idx, text));
+                }
+            }
+            let Some(used) = used else {
+                continue;
+            };
+            if let Some(h) = heading_idx {
+                included[h] = true;
+                kept += 1;
             }
             included[idx] = true;
             kept += 1;
-            remaining = remaining.saturating_sub(cost);
-            if matches!(block.kind, BlockKind::Heading(_)) {
-                heading_used += block.text.len();
-            }
+            remaining = remaining.saturating_sub(used + extra);
+            continue;
+        }
+
+        if included[idx] {
             continue;
         }
 
@@ -625,12 +650,17 @@ fn select_blocks(blocks: &[Block], budget: usize) -> (Vec<Cow<'_, str>>, bool) {
         let is_heading = matches!(block.kind, BlockKind::Heading(_));
         let sep = if kept > 0 { SEPARATOR_CHARS } else { 0 };
 
-        // A section's prose never appears without its heading: when the heading
-        // is not kept yet, it is kept with the prose and both are charged.
-        let heading_idx = if is_heading {
-            None
+        // Section prose never appears without its heading: when the heading is
+        // not kept yet, it comes along and both are charged. Code and tables
+        // are self-contained and bring no heading.
+        let brings_heading = matches!(
+            block.kind,
+            BlockKind::Paragraph | BlockKind::ListItem | BlockKind::Blockquote
+        );
+        let heading_idx = if brings_heading {
+            governing[idx].filter(|&h| !included[h])
         } else {
-            governing_heading(blocks, idx).filter(|&h| !included[h])
+            None
         };
         let extra = heading_idx.map_or(0, |h| blocks[h].text.len() + SEPARATOR_CHARS);
 
@@ -684,9 +714,8 @@ fn select_blocks(blocks: &[Block], budget: usize) -> (Vec<Cow<'_, str>>, bool) {
     // Counted in characters, not tokens: `estimate_tokens` rounds the whole
     // assembled string up once, so charging a whole token per join reserves
     // about twice what the joins cost.
-    let mut partial: Option<(usize, String)> = p0_cut;
-    let mut partial_heading: Option<usize> = None;
-    if partial.is_none() {
+    let mut fill_heading: Option<usize> = None;
+    {
         for &idx in &order {
             let block = &blocks[idx];
             let eligible = match block.kind {
@@ -698,7 +727,7 @@ fn select_blocks(blocks: &[Block], budget: usize) -> (Vec<Cow<'_, str>>, bool) {
                 continue;
             }
             // The prose brings its heading, and both are charged.
-            let heading_idx = governing_heading(blocks, idx).filter(|&h| !included[h]);
+            let heading_idx = governing[idx].filter(|&h| !included[h]);
             let extra = heading_idx.map_or(0, |h| blocks[h].text.len() + SEPARATOR_CHARS);
             let sep = if kept > 0 { SEPARATOR_CHARS } else { 0 };
             let room = remaining.saturating_sub(sep + extra);
@@ -708,25 +737,25 @@ fn select_blocks(blocks: &[Block], budget: usize) -> (Vec<Cow<'_, str>>, bool) {
             if let Some(text) =
                 prefix_within(&block.text, room, MIN_FILL_TOKENS * CHARS_PER_TOKEN, false)
             {
-                partial = Some((idx, text));
-                partial_heading = heading_idx;
+                cuts.push((idx, text));
+                fill_heading = heading_idx;
                 break;
             }
         }
     }
-    if let Some(h) = partial_heading {
+    if let Some(h) = fill_heading {
         included[h] = true;
     }
-    let omitted = partial.is_some() || included.iter().any(|&inc| !inc);
+    let omitted = !cuts.is_empty() || included.iter().any(|&inc| !inc);
 
     // Return in document order.
     let selected = blocks
         .iter()
         .enumerate()
-        .filter_map(|(i, b)| match &partial {
-            Some((pi, text)) if *pi == i => Some(Cow::Owned(text.clone())),
-            _ if included[i] => Some(Cow::Borrowed(b.text.as_str())),
-            _ => None,
+        .filter_map(|(i, b)| match cuts.iter().find(|(ci, _)| *ci == i) {
+            Some((_, text)) => Some(Cow::Owned(text.clone())),
+            None if included[i] => Some(Cow::Borrowed(b.text.as_str())),
+            None => None,
         })
         .collect();
     (selected, omitted)
@@ -742,11 +771,20 @@ fn is_prose_paragraph(block: &Block) -> bool {
         && !first.starts_with('\t')
 }
 
-/// The nearest heading block before `idx`, if any.
-fn governing_heading(blocks: &[Block], idx: usize) -> Option<usize> {
-    blocks[..idx]
+/// For every block, the nearest heading block before it, in one forward pass.
+fn governing_headings(blocks: &[Block]) -> Vec<Option<usize>> {
+    let mut current = None;
+    blocks
         .iter()
-        .rposition(|b| matches!(b.kind, BlockKind::Heading(_)))
+        .enumerate()
+        .map(|(i, b)| {
+            let governing = current;
+            if matches!(b.kind, BlockKind::Heading(_)) {
+                current = Some(i);
+            }
+            governing
+        })
+        .collect()
 }
 
 /// True when `text` leaves a fenced code block open.
