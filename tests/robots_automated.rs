@@ -226,6 +226,52 @@ fn note(text: &str) {
     let _ = writeln!(std::io::stderr(), "{text}");
 }
 
+/// Runs `command` to its end, or kills and reaps it when `limit` passes and
+/// fails the test: a stuck tool must not hang the run.
+fn output_within(
+    command: &mut std::process::Command,
+    limit: std::time::Duration,
+) -> std::process::Output {
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn a tool");
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let drain = |reader: &mut dyn Read| {
+        let mut bytes = Vec::new();
+        let _ = reader.read_to_end(&mut bytes);
+        bytes
+    };
+    let (out, err) = (
+        thread::spawn(move || drain(&mut stdout)),
+        thread::spawn(move || drain(&mut stderr)),
+    );
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait().expect("wait for a tool") {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "{:?} did not finish within {limit:?}",
+                    command.get_program()
+                );
+            }
+            None => thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+    std::process::Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    }
+}
+
 /// Kills and waits for a spawned server on every path, a panic included.
 struct Reaped(std::process::Child);
 
@@ -299,10 +345,10 @@ mod watch {
         }
 
         fn nab(&self, args: &[&str]) -> Output {
-            self.command(env!("CARGO_BIN_EXE_nab"))
-                .args(args)
-                .output()
-                .expect("run nab")
+            output_within(
+                self.command(env!("CARGO_BIN_EXE_nab")).args(args),
+                Duration::from_secs(60),
+            )
         }
 
         fn add(&self, url: &str) -> Output {
@@ -791,8 +837,19 @@ mod mcp {
     /// (one private address) on the SSRF allowlist, and returns the tool result.
     fn fetch_batch(urls: &[String], allow: &str) -> Value {
         let home = tempfile::tempdir().unwrap();
+        let mut server = Command::new(env!("CARGO_BIN_EXE_nab-mcp"));
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            server.env_remove(name);
+        }
         let mut child = Reaped(
-            Command::new(env!("CARGO_BIN_EXE_nab-mcp"))
+            server
                 .env("HOME", home.path())
                 .env("XDG_DATA_HOME", home.path())
                 .env_remove("NAB_SSRF_ALLOW_PRIVATE")
@@ -804,19 +861,33 @@ mod mcp {
                 .expect("spawn nab-mcp"),
         );
         let mut stdin = child.0.stdin.take().unwrap();
-        let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+        // A reader thread hands over each line, so a silent server fails the
+        // test at a deadline instead of hanging it.
+        let (lines_tx, lines_rx) = std::sync::mpsc::channel::<String>();
+        let stdout = child.0.stdout.take().unwrap();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if lines_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
         let mut send = |message: Value| {
             writeln!(stdin, "{message}").unwrap();
             stdin.flush().unwrap();
         };
-        let mut reply = |id: i64| -> Value {
-            for line in lines.by_ref() {
-                let value: Value = serde_json::from_str(&line.unwrap()).unwrap_or(Value::Null);
+        let reply = |id: i64| -> Value {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let line = lines_rx
+                    .recv_timeout(left)
+                    .unwrap_or_else(|e| panic!("nab-mcp did not answer {id}: {e}"));
+                let value: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
                 if value["id"] == json!(id) {
                     return value;
                 }
             }
-            panic!("nab-mcp closed before answering {id}");
         };
         send(
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
