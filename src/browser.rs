@@ -2408,7 +2408,10 @@ mod tests {
         let form = EFFECTIVE_JS
             .find("form.hasAttribute('target')")
             .expect("form target");
-        let base = EFFECTIVE_JS.find("base[target]").expect("base target");
+        // The base tag is looked up first but only consulted last.
+        let base = EFFECTIVE_JS
+            .find("base.getAttribute('target')")
+            .expect("base target");
         assert!(formtarget < form && form < base);
         // Properties like `form.action` can be shadowed by a field of that name.
         assert!(!EFFECTIVE_JS.contains("form.action") && !EFFECTIVE_JS.contains("form.target"));
