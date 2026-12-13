@@ -79,6 +79,8 @@ pub struct FetchConfig {
     pub no_ocr: bool,
     /// When `true`, do not auto-transcribe media URLs; fall back to normal HTML fetch.
     pub no_transcribe: bool,
+    /// When `true`, transcribe media without speaker separation.
+    pub no_diarize: bool,
     /// Optional BCP-47 language hint for transcription (e.g. `"fi"`, `"en-US"`).
     pub language: Option<String>,
     /// When `true`, run the Cloudflare AI Labyrinth detector on the
@@ -136,6 +138,7 @@ impl FetchConfig {
             no_save: true,
             no_ocr: true,
             no_transcribe: true,
+            no_diarize: false,
             language: None,
             detect_labyrinth: false,
             waf_mode: WafMode::Auto,
@@ -347,10 +350,17 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && nab::content::media::is_media_url(&cfg.url)
     {
         tracing::info!(url = %cfg.url, "detected media URL — transcribing");
-        match nab::content::media::fetch_media_as_markdown(&cfg.url, cfg.language.as_deref(), false)
-            .await
+        match nab::content::media::fetch_media_as_markdown(
+            &cfg.url,
+            cfg.language.as_deref(),
+            !cfg.no_diarize,
+        )
+        .await
         {
             Ok(result) => {
+                if let Some(note) = &result.diarization_note {
+                    diag!("note: {note}");
+                }
                 let (markdown, screen_notice) = nab::security::guard_fetch_output_with_notice(
                     &result.markdown,
                     "cli_fetch_media",
@@ -373,6 +383,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             }
             Err(e) => {
                 tracing::warn!("media transcription failed ({e:#}), falling back to normal fetch");
+                diag!("{}", media_fallback_notice(&e));
             }
         }
     }
@@ -474,7 +485,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     let fetched = if let Some(copy) = llms_copy {
         copy
     } else if is_simple_get {
-        execute_safe_get(&client, &cfg.url, cfg.show_headers, &cfg.ssrf_policy).await?
+        execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
@@ -503,48 +514,56 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // any content conversion so no WAF interstitial leaks into the output of
     // the explicit modes.
     let mut challenge = None;
-    if !matches!(cfg.waf_mode, WafMode::Off) && content_type.contains("html") {
-        let header_slice: Vec<(&str, &str)> = response_headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        if let Some(kind) = nab::waf::detect_challenge(&raw_text, header_slice.iter().copied()) {
-            diag!(
-                "⚠️  WAF challenge detected ({}), mode={}…",
-                challenge_vendor(&kind),
-                cfg.waf_mode.as_str()
-            );
-            // Replay tier (explicit `--waf-mode replay` only).
-            if matches!(cfg.waf_mode, WafMode::Replay)
-                && let Err(e) = nab::waf::solve_replay(&kind)
-            {
-                diag!("   replay solver failed: {e}");
-                return Err(anyhow::anyhow!("waf replay failed: {e}"));
-            }
-            // JS tier (placeholder — full Promise-driven executor lives in
-            // the js-engine module; the CLI defers running it until the
-            // replay tier cannot proceed).
-            if matches!(cfg.waf_mode, WafMode::Js) {
-                diag!("   js solver not yet wired in CLI — falling through");
-            }
-            // Browser escape hatch.
-            if matches!(cfg.waf_mode, WafMode::Browser) {
-                diag!("   opening default browser for manual solve (60s)…");
-                #[cfg(any(feature = "browser", feature = "browser-launcher"))]
-                {
-                    let _ = nab::browser::open_and_wait(
-                        &cfg.url,
-                        std::time::Duration::from_mins(1),
-                        None,
-                    );
-                }
-                #[cfg(not(any(feature = "browser", feature = "browser-launcher")))]
-                {
-                    diag!("   (build lacks browser-launcher feature — cannot open browser)");
-                }
-            }
-            challenge = Some(kind);
+    let header_slice: Vec<(&str, &str)> = response_headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    // An AWS WAF response declares its challenge in a header: that holds for a
+    // script or XHR client too, whose response is not HTML.
+    let declared_aws = nab::waf::aws_challenge_declared(header_slice.iter().copied());
+    if !matches!(cfg.waf_mode, WafMode::Off)
+        && (content_type.contains("html") || declared_aws)
+        && let Some(kind) = nab::waf::detect_challenge(&raw_text, header_slice.iter().copied())
+    {
+        diag!(
+            "⚠️  WAF challenge detected ({}), mode={}…",
+            challenge_vendor(&kind),
+            cfg.waf_mode.as_str()
+        );
+        // A header-declared AWS challenge has nothing to replay, no js to
+        // run and nothing a manual solve could hand back: the explicit modes
+        // end with the named error instead of the generic solver one or
+        // the challenge as output.
+        if let Some(error) = declared_challenge_error(&kind, cfg.waf_mode) {
+            return Err(error);
         }
+        // Replay tier (explicit `--waf-mode replay` only).
+        if matches!(cfg.waf_mode, WafMode::Replay)
+            && let Err(e) = nab::waf::solve_replay(&kind)
+        {
+            diag!("   replay solver failed: {e}");
+            return Err(anyhow::anyhow!("waf replay failed: {e}"));
+        }
+        // JS tier (placeholder — full Promise-driven executor lives in
+        // the js-engine module; the CLI defers running it until the
+        // replay tier cannot proceed).
+        if matches!(cfg.waf_mode, WafMode::Js) {
+            diag!("   js solver not yet wired in CLI — falling through");
+        }
+        // Browser escape hatch.
+        if matches!(cfg.waf_mode, WafMode::Browser) {
+            diag!("   opening default browser for manual solve (60s)…");
+            #[cfg(any(feature = "browser", feature = "browser-launcher"))]
+            {
+                let _ =
+                    nab::browser::open_and_wait(&cfg.url, std::time::Duration::from_mins(1), None);
+            }
+            #[cfg(not(any(feature = "browser", feature = "browser-launcher")))]
+            {
+                diag!("   (build lacks browser-launcher feature — cannot open browser)");
+            }
+        }
+        challenge = Some(kind);
     }
 
     // ── Cloudflare AI Labyrinth (and similar) bot-trap detection ──────────
@@ -992,6 +1011,16 @@ async fn decide_waf(
     if cfg.waf_mode != WafMode::Auto {
         return Ok(WafOutcome::Continue);
     }
+    // The header is AWS's own word that this response is the challenge: it
+    // goes straight to the render-or-error decision, whatever its body holds.
+    if matches!(kind, nab::waf::ChallengeKind::AwsWafDeclared) {
+        return Ok(waf_outcome(
+            Some(kind),
+            cfg.waf_mode,
+            true,
+            render_availability(cfg, session_cookies),
+        ));
+    }
     // A metadata-only Next.js shell is repaired by chunk recovery in the normal
     // path below, so a widget marker on it must not reject it first. A
     // confirmed whole-page interstitial is never exempted: it may carry an empty
@@ -1003,6 +1032,8 @@ async fn decide_waf(
     {
         return Ok(WafOutcome::Continue);
     }
+    // A body that cannot be converted has no text; the normal path reports the
+    // error itself if the page is let through.
     let converted = convert_body_to_markdown(
         body_bytes,
         content_type,
@@ -1010,25 +1041,22 @@ async fn decide_waf(
         cfg.format,
         cfg.html_options,
     )
-    .await?;
+    .await
+    .ok();
+    let markdown = converted.as_ref().map_or("", |c| c.markdown.as_str());
     let guard_thin = can_recover
         && extraction_exit_error(
             Some(content_type),
             raw_text,
             body_bytes.len(),
-            &converted.markdown,
-            converted.quality.as_ref(),
+            markdown,
+            converted.as_ref().and_then(|c| c.quality.as_ref()),
         )
         .is_some();
     Ok(waf_outcome(
         Some(kind),
         cfg.waf_mode,
-        challenge_page_is_empty(
-            kind,
-            raw_text,
-            converted.markdown.chars().count(),
-            guard_thin,
-        ),
+        challenge_page_is_empty(kind, raw_text, markdown.chars().count(), guard_thin),
         render_availability(cfg, session_cookies),
     ))
 }
@@ -1100,9 +1128,31 @@ pub(super) fn rendered_challenge_message(kind: &nab::waf::ChallengeKind) -> Stri
     )
 }
 
+/// The named challenge error for a header-declared AWS WAF challenge in an
+/// explicit `--waf-mode` (`replay`, `js`, `browser`), where nab has only the
+/// original response and cannot do anything with it.
+fn declared_challenge_error(
+    kind: &nab::waf::ChallengeKind,
+    mode: WafMode,
+) -> Option<anyhow::Error> {
+    if !matches!(kind, nab::waf::ChallengeKind::AwsWafDeclared)
+        || !matches!(mode, WafMode::Replay | WafMode::Js | WafMode::Browser)
+    {
+        return None;
+    }
+    Some(anyhow::anyhow!(challenge_message(
+        kind,
+        &format!(
+            "the response is the challenge itself, and --waf-mode {} cannot get past it. Without --waf-mode (auto), nab renders it in a browser when a CDP endpoint is configured.",
+            mode.as_str()
+        ),
+        false,
+    )))
+}
+
 fn challenge_vendor(kind: &nab::waf::ChallengeKind) -> &'static str {
     match kind {
-        nab::waf::ChallengeKind::AwsWaf(_) => "AWS WAF",
+        nab::waf::ChallengeKind::AwsWaf(_) | nab::waf::ChallengeKind::AwsWafDeclared => "AWS WAF",
         nab::waf::ChallengeKind::Cloudflare => "Cloudflare",
         nab::waf::ChallengeKind::DataDome => "DataDome",
     }
@@ -1290,7 +1340,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     let is_simple_get = plain_get_request(cfg, &cookie_header);
 
     let fetched = if is_simple_get {
-        execute_safe_get(&client, &cfg.url, cfg.show_headers, &cfg.ssrf_policy).await?
+        execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
@@ -1327,7 +1377,6 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
 async fn execute_safe_get(
     client: &AcceleratedClient,
     url: &str,
-    show_headers: bool,
     ssrf_policy: &nab::SsrfPolicy,
 ) -> Result<FetchResponseTuple> {
     let config = SafeFetchConfig::default();
@@ -1349,11 +1398,9 @@ async fn execute_safe_get(
         .map(|(_, v)| v.clone())
         .collect();
 
-    let resp_headers = if show_headers {
-        safe_resp.headers.clone()
-    } else {
-        Vec::new()
-    };
+    // Always kept: WAF detection reads them (an AWS challenge is declared in a
+    // header). They are printed only under `--headers`.
+    let resp_headers = safe_resp.headers.clone();
 
     let cap_note = safe_resp.cap_note();
     Ok((
@@ -1480,11 +1527,7 @@ async fn execute_manual_request(
         .map(|(_, v)| v.clone())
         .collect();
 
-    let resp_headers: Vec<(String, String)> = if cfg.show_headers {
-        safe_resp.headers.clone()
-    } else {
-        Vec::new()
-    };
+    let resp_headers: Vec<(String, String)> = safe_resp.headers.clone();
 
     let cap_note = safe_resp.cap_note();
     Ok((
@@ -1499,9 +1542,10 @@ async fn execute_manual_request(
 }
 
 /// The seven-field response payload threaded through the fetch pipeline: status,
-/// HTTP version, `Set-Cookie` values, content type, headers (with `--headers`),
-/// body, and the warning for a body that is not the whole representation (cut
-/// at the download cap, or a partial 206), from `SafeFetchResponse::cap_note`.
+/// HTTP version, `Set-Cookie` values, content type, headers (always kept; the
+/// `--headers` flag only controls whether they are printed), body, and the
+/// warning for a body that is not the whole representation (cut at the download
+/// cap, or a partial 206), from `SafeFetchResponse::cap_note`.
 type FetchResponseTuple = (
     reqwest::StatusCode,
     String,
@@ -2352,6 +2396,12 @@ fn build_client_with_proxy(proxy_url: &str, no_redirect: bool) -> Result<Acceler
 // Re-export from mod.rs for internal use.
 pub(super) use super::non_empty;
 
+/// What `nab fetch` tells the caller when a media URL could not be transcribed
+/// and the page itself is read instead.
+fn media_fallback_notice(error: &anyhow::Error) -> String {
+    format!("note: could not transcribe this media ({error:#}); showing the page text instead")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2359,8 +2409,9 @@ mod tests {
         RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, baseline_diff, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, cookie_load_notice, cookie_report,
         emptied_sections_diagnostic, enrich_with_ocr_using, json_output, llms_substitute,
-        llms_txt_applies, ocr_then_screen, render_blocker, rendered_challenge_message, resolve_waf,
-        screen_header_value, screen_title, screened_headings, still_a_challenge, waf_outcome,
+        llms_txt_applies, media_fallback_notice, ocr_then_screen, render_blocker,
+        rendered_challenge_message, resolve_waf, screen_header_value, screen_title,
+        screened_headings, still_a_challenge, waf_outcome,
     };
     use nab::content::diff::ContentSnapshot;
     use std::time::SystemTime;
@@ -2401,6 +2452,7 @@ mod tests {
             no_save: true,
             no_ocr: true,
             no_transcribe: true,
+            no_diarize: false,
             language: None,
             detect_labyrinth: false,
             waf_mode: WafMode::Auto,
@@ -2487,6 +2539,17 @@ mod tests {
         for (reason, cfg) in &skipped {
             assert!(!llms_txt_applies(cfg, "", false), "{reason}");
         }
+    }
+
+    #[test]
+    fn a_failed_transcription_says_the_page_text_follows() {
+        let notice = media_fallback_notice(&anyhow::anyhow!("yt-dlp could not extract audio"));
+        assert!(notice.contains("could not transcribe"), "{notice}");
+        assert!(
+            notice.contains("yt-dlp could not extract audio"),
+            "{notice}"
+        );
+        assert!(notice.contains("page text"), "{notice}");
     }
 
     #[test]
@@ -3075,6 +3138,91 @@ mod tests {
                 assert!(!message.contains(internal), "{message}");
             }
         }
+    }
+
+    #[test]
+    fn a_declared_aws_challenge_renders_or_names_the_challenge() {
+        let kind = nab::waf::ChallengeKind::AwsWafDeclared;
+        assert_eq!(
+            waf_outcome(Some(&kind), WafMode::Auto, true, RenderAvailability::Ready),
+            WafOutcome::Render
+        );
+        let WafOutcome::Fail(message) =
+            waf_outcome(Some(&kind), WafMode::Auto, true, RenderAvailability::NoCdp)
+        else {
+            panic!("expected Fail");
+        };
+        assert!(message.contains("AWS WAF challenge"), "{message}");
+        assert!(message.contains("NAB_BROWSER_CDP_WS"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_declared_aws_challenge_is_decided_whatever_the_body() {
+        // A script or XHR client gets the status and header: an empty body, or
+        // a JSON one. Both are the challenge, not content.
+        let kind = nab::waf::ChallengeKind::AwsWafDeclared;
+        for (content_type, body) in [("", ""), ("application/json", "{}"), ("text/html", "")] {
+            let outcome = super::decide_waf(
+                &base_cfg(),
+                Some(&kind),
+                content_type,
+                &bytes::Bytes::from(body.to_string()),
+                body,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_ne!(outcome, WafOutcome::Continue, "{content_type:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_modes_end_a_declared_challenge_with_the_named_error() {
+        // replay, js and browser have only the original declared response.
+        let kind = nab::waf::ChallengeKind::AwsWafDeclared;
+        for mode in [WafMode::Replay, WafMode::Js, WafMode::Browser] {
+            let err = super::declared_challenge_error(&kind, mode)
+                .unwrap_or_else(|| panic!("{mode:?}: expected an error"));
+            let message = format!("{err:#}");
+            assert!(message.contains("AWS WAF challenge"), "{mode:?}: {message}");
+            assert!(
+                !message.contains("vendor not implemented"),
+                "{mode:?}: {message}"
+            );
+        }
+        // Auto and Off decide elsewhere; other kinds keep their own handling.
+        for mode in [WafMode::Auto, WafMode::Off] {
+            assert!(super::declared_challenge_error(&kind, mode).is_none());
+        }
+        let cloudflare = nab::waf::ChallengeKind::Cloudflare;
+        for mode in [WafMode::Replay, WafMode::Js, WafMode::Browser] {
+            assert!(super::declared_challenge_error(&cloudflare, mode).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_content_rich_response_with_the_declared_header_is_still_the_challenge() {
+        // The header is AWS's word that this response is the challenge, so a
+        // long body does not make it content (the 500-character rule is for
+        // pages that only look like interstitials).
+        let kind = nab::waf::ChallengeKind::AwsWafDeclared;
+        let body = format!(
+            "<html><body>{}</body></html>",
+            "<p>words words</p>".repeat(200)
+        );
+        let outcome = super::decide_waf(
+            &base_cfg(),
+            Some(&kind),
+            "text/html",
+            &bytes::Bytes::from(body.clone()),
+            &body,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_ne!(outcome, WafOutcome::Continue);
     }
 
     #[test]
