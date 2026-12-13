@@ -51,10 +51,28 @@ pub enum WafError {
 pub enum ChallengeKind {
     /// AWS WAF `gokuProps` challenge.
     AwsWaf(Box<GokuContext>),
+    /// AWS WAF declared a challenge in a response header (`x-amzn-waf-action`
+    /// set to `challenge` or `captcha`) but the page has no replay properties:
+    /// a script or XHR client gets the status and header without the
+    /// interstitial script.
+    AwsWafDeclared,
     /// Cloudflare / Turnstile — placeholder, not solved in replay yet.
     Cloudflare,
     /// `DataDome` — placeholder, not solved in replay yet.
     DataDome,
+}
+
+/// Whether the response headers declare an AWS WAF Challenge or CAPTCHA action
+/// (`x-amzn-waf-action` set to `challenge` or `captcha`).
+#[must_use]
+pub fn aws_challenge_declared<'a, I>(headers: I) -> bool
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    headers.into_iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("x-amzn-waf-action")
+            && (value.eq_ignore_ascii_case("challenge") || value.eq_ignore_ascii_case("captcha"))
+    })
 }
 
 /// Detect which WAF challenge (if any) the response is emitting.
@@ -71,20 +89,18 @@ pub fn detect_challenge<'a, I>(html: &str, headers: I) -> Option<ChallengeKind>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    // 1. AWS WAF — header-first path.
-    let mut aws_by_header = false;
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("x-amzn-waf-action")
-            && (value.eq_ignore_ascii_case("challenge") || value.eq_ignore_ascii_case("captcha"))
-        {
-            aws_by_header = true;
-            break;
-        }
-    }
-    if (aws_by_header || html.contains("awswaf.com"))
+    // 1. AWS WAF. The response header is the declaration; the page's
+    // `gokuProps` are what a replay needs. A declared challenge whose page has
+    // none (a script or XHR client gets the status and header only) is still a
+    // challenge, just not one nab can replay.
+    let declared = aws_challenge_declared(headers);
+    if (declared || html.contains("awswaf.com"))
         && let Some(ctx) = aws::extract_goku_props(html)
     {
         return Some(ChallengeKind::AwsWaf(Box::new(ctx)));
+    }
+    if declared {
+        return Some(ChallengeKind::AwsWafDeclared);
     }
 
     // 2. Cloudflare / Turnstile.
@@ -186,7 +202,7 @@ fn url_host(url: &str) -> Option<String> {
 #[must_use]
 pub fn is_whole_page_interstitial(kind: &ChallengeKind, html: &str) -> bool {
     match kind {
-        ChallengeKind::AwsWaf(_) => true,
+        ChallengeKind::AwsWaf(_) | ChallengeKind::AwsWafDeclared => true,
         ChallengeKind::Cloudflare => has_cloudflare_challenge_markup(html),
         ChallengeKind::DataDome => has_resource_url(html, "captcha-delivery.com"),
     }
@@ -219,6 +235,9 @@ pub struct Cookie {
 pub fn solve_replay(kind: &ChallengeKind) -> Result<SolvedChallenge, WafError> {
     match kind {
         ChallengeKind::AwsWaf(ctx) => Ok(aws::solve_replay(ctx)?),
+        ChallengeKind::AwsWafDeclared => Err(WafError::NotImplemented(
+            "aws waf (the page has no replay properties)",
+        )),
         ChallengeKind::Cloudflare => Err(WafError::NotImplemented("cloudflare")),
         ChallengeKind::DataDome => Err(WafError::NotImplemented("datadome")),
     }
@@ -226,7 +245,10 @@ pub fn solve_replay(kind: &ChallengeKind) -> Result<SolvedChallenge, WafError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChallengeKind, detect_challenge, is_whole_page_interstitial, solve_replay};
+    use super::{
+        ChallengeKind, WafError, aws_challenge_declared, detect_challenge,
+        is_whole_page_interstitial, solve_replay,
+    };
 
     const AWS_FIXTURE: &str = r#"
         <html><head>
@@ -362,6 +384,102 @@ mod tests {
             assert!(matches!(kind, ChallengeKind::Cloudflare), "{html}");
             assert!(is_whole_page_interstitial(&kind, html), "{html}");
         }
+    }
+
+    #[test]
+    fn a_declared_aws_challenge_without_replay_properties_is_detected() {
+        // The documented script/XHR case: status and header, no interstitial.
+        for action in ["challenge", "captcha", "Challenge"] {
+            let headers = [("x-amzn-waf-action", action)];
+            assert_eq!(
+                detect_challenge("", headers),
+                Some(ChallengeKind::AwsWafDeclared),
+                "{action}"
+            );
+            assert_eq!(
+                detect_challenge("<html><body>Please wait.</body></html>", headers),
+                Some(ChallengeKind::AwsWafDeclared),
+                "{action}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_aws_header_name_is_case_insensitive() {
+        assert!(aws_challenge_declared([("X-Amzn-WAF-Action", "challenge")]));
+        assert!(aws_challenge_declared([
+            ("content-type", "text/html"),
+            ("x-amzn-waf-action", "captcha"),
+        ]));
+    }
+
+    #[test]
+    fn other_aws_actions_and_missing_headers_are_not_a_declared_challenge() {
+        assert!(!aws_challenge_declared(std::iter::empty::<(&str, &str)>()));
+        assert!(!aws_challenge_declared([("x-amzn-waf-action", "allow")]));
+        assert!(!aws_challenge_declared([("x-amzn-waf-action", "block")]));
+        assert!(!aws_challenge_declared([("x-other", "challenge")]));
+        assert!(detect_challenge("", [("x-amzn-waf-action", "block")]).is_none());
+        assert!(detect_challenge("<p>hi</p>", std::iter::empty::<(&str, &str)>()).is_none());
+    }
+
+    #[test]
+    fn a_declared_challenge_with_replay_properties_keeps_the_replay_kind() {
+        // WAF.3: a page with gokuProps is detected as before, header or not.
+        let headers = [("x-amzn-waf-action", "challenge")];
+        let kind = detect_challenge(AWS_FIXTURE, headers).expect("detected");
+        assert!(matches!(kind, ChallengeKind::AwsWaf(_)));
+    }
+
+    #[test]
+    fn replay_is_attempted_only_when_the_properties_parse() {
+        let err = solve_replay(&ChallengeKind::AwsWafDeclared).unwrap_err();
+        assert!(matches!(err, WafError::NotImplemented(_)), "{err}");
+    }
+
+    #[test]
+    fn a_declared_aws_challenge_is_the_whole_response() {
+        assert!(is_whole_page_interstitial(
+            &ChallengeKind::AwsWafDeclared,
+            ""
+        ));
+    }
+
+    #[test]
+    fn the_header_set_aws_documents_for_a_challenge_response_is_detected() {
+        // The response contents AWS's developer guide lists for the Challenge
+        // action (the status is the 202 of the guide): the action header and the
+        // CORS headers that expose it. Taken from the guide, not a live capture.
+        let documented = [
+            ("x-amzn-waf-action", "challenge"),
+            ("access-control-expose-headers", "x-amzn-waf-action"),
+            ("access-control-allow-origin", "https://example.test"),
+        ];
+        assert!(aws_challenge_declared(documented));
+        assert_eq!(
+            detect_challenge("", documented),
+            Some(ChallengeKind::AwsWafDeclared)
+        );
+        // A header that only exposes the action's name is not the declaration.
+        assert!(!aws_challenge_declared([(
+            "access-control-expose-headers",
+            "x-amzn-waf-action"
+        )]));
+    }
+
+    #[test]
+    fn the_aws_declaration_wins_over_another_vendors_markers() {
+        // The header is AWS's own word that this response is its challenge.
+        let page = "<body><script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\">\
+            </script></body>";
+        assert_eq!(
+            detect_challenge(page, [("x-amzn-waf-action", "captcha")]),
+            Some(ChallengeKind::AwsWafDeclared)
+        );
+        assert!(matches!(
+            detect_challenge(page, std::iter::empty::<(&str, &str)>()),
+            Some(ChallengeKind::Cloudflare)
+        ));
     }
 
     #[test]

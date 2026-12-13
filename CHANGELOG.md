@@ -29,6 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
+  for an AWS WAF challenge declared in the response header
+  (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
+  properties; a `match` on `ChallengeKind` needs an arm for it. New function
+  `nab::waf::aws_challenge_declared(headers)`. `detect_challenge` returns
+  `AwsWaf(..)` as before when the page has `gokuProps`, and
+  `solve_replay(AwsWafDeclared)` reports that there is nothing to replay.
 - The optional `pdf` feature now needs `pdfium-render` 0.9.7 or later within
   0.9, which makes the unmaintained `chrono` (RUSTSEC-2026-0543) opt-in through
   its own `dates` feature; nab does not enable it. With all of nab's own
@@ -94,6 +101,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An AWS WAF Challenge or CAPTCHA that the response declares in its
+  `x-amzn-waf-action` header is now treated as a challenge even when the page
+  has no `gokuProps` to replay, and whatever the content type. AWS sends its
+  interstitial script only when the request accepts `text/html`; otherwise the
+  response is the status (202 or 405) and the header, and `nab fetch` used to
+  return that as content. It gets the same named error, or browser
+  render, as a Cloudflare or DataDome challenge. The header is read without
+  `--headers`. A page with `gokuProps` is replayed as before. The header
+  counts however much text the response holds, and `--waf-mode replay`, `js`
+  and `browser` end with the same named error instead of a solver error or the
+  challenge as output.
 - The light PDF reader's page count is a heuristic: it now reads the page-tree
   root's `/Count` in two passes over the file and gives no count when anything
   looks off. Crafted files that no longer produce a wrong count: a comment
