@@ -1012,6 +1012,11 @@ mod tests {
         ] {
             assert!(!login_needs_saved_login(&anyhow::anyhow!(other)), "{other}");
         }
+        // An unrelated error whose text is exactly the missing-login message
+        // is not the flow's own error.
+        let lookalike = anyhow::anyhow!("No credentials found in 1Password for this URL");
+        assert!(!login_needs_saved_login(&lookalike));
+        assert!(!login_needs_saved_login(&lookalike.context("login failed")));
     }
 
     #[test]
