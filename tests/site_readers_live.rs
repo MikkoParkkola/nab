@@ -22,7 +22,9 @@
 //! `complete` only after the last
 //! probe, so a run that stopped early is never read as a full one.
 //!
-//! Readers that need a login are listed in `MANUAL_ONLY`.
+//! Readers that need a login are listed in `MANUAL_ONLY`. Readers whose host
+//! challenges the runner's network but not a residential one are listed in
+//! `RUNNER_LIMITED`; their named challenge is shown as `blocked`, not broken.
 //!
 //! Run: `cargo test --test site_readers_live -- --ignored --nocapture`
 
@@ -281,6 +283,27 @@ fn outside_code_fences(body: &str) -> String {
     prose
 }
 
+/// Readers whose host challenges the GitHub runner's network but serves
+/// residential ones (checked from a Mac and from Spark, 2026-12-12). On the
+/// runner (`CI` set) the reader's own named Cloudflare-challenge error is the
+/// expected state: it is printed as `blocked`, never as a pass, and files no
+/// report. Any other failure of these readers is still broken, and off the
+/// runner a challenge is a finding.
+const RUNNER_LIMITED: &[&str] = &["substack"];
+
+/// The Substack reader's error wording (src/site/substack.rs), matched whole.
+const SUBSTACK_CHALLENGE: &str =
+    "Substack served a Cloudflare browser challenge instead of the post";
+
+/// Whether the router answered `check` with the reader's named challenge on
+/// the runner: no content, and the reader's logged warning is its own error.
+fn is_runner_challenge(check: &Check, (routed, log): &(Routed, String), on_runner: bool) -> bool {
+    on_runner
+        && RUNNER_LIMITED.contains(&check.reader)
+        && matches!(routed, Ok(None))
+        && log.contains(SUBSTACK_CHALLENGE)
+}
+
 /// `Some(observation)` when the reader is broken, `None` when it passes.
 fn judge(check: &Check, (routed, log): (Routed, String)) -> Option<String> {
     let content = match routed {
@@ -327,6 +350,70 @@ fn judge(check: &Check, (routed, log): (Routed, String)) -> Option<String> {
     None
 }
 
+/// A documentation page no site reader handles: it goes through the generic
+/// HTML pipeline, and a code block there must keep its lines and spaces
+/// (MIK-11333).
+struct DocPage {
+    name: &'static str,
+    url: &'static str,
+    /// Each must appear in the markdown, newlines and spaces exactly.
+    present: &'static [&'static str],
+    /// Heading texts, each the end of an `#` heading line (the Python page
+    /// numbers its chapter titles, so the number is not part of the match).
+    headings: &'static [&'static str],
+    /// The collapsed forms the old converter produced.
+    absent: &'static [&'static str],
+}
+
+const DOC_PAGES: &[DocPage] = &[
+    DocPage {
+        name: "html-python-docs",
+        url: "https://docs.python.org/3/tutorial/controlflow.html",
+        present: &[
+            ">>> if x < 0:\n...     x = 0\n...     print('Negative changed to zero')\n",
+            "```\n>>> x = int(input(\"Please enter an integer: \"))\n",
+        ],
+        headings: &["More Control Flow Tools"],
+        absent: &["ifx<0", ">>> x=int(", "elifx==0"],
+    },
+    DocPage {
+        name: "html-rust-blog",
+        url: "https://blog.rust-lang.org/2024/11/28/Rust-1.83.0/",
+        present: &[
+            "static S: i32 = 25;\nconst C: &i32 = &S;",
+            "\n### New const capabilities\n",
+            "\n**References to statics.** So far, const contexts",
+        ],
+        headings: &["Announcing Rust 1.83.0"],
+        absent: &["###New", "capabilities ###", "statics.**So far"],
+    },
+];
+
+/// `Some(observation)` when the generic conversion of `page` lost its code.
+fn judge_doc_page(page: &DocPage, markdown: &str) -> Option<String> {
+    let body = format!("\n{}\n", markdown.trim());
+    let shown: String = body.chars().take(1500).collect();
+    for wanted in page.present {
+        if !body.contains(wanted) {
+            return Some(format!("{wanted:?} missing from the markdown:\n\n{shown}"));
+        }
+    }
+    for wanted in page.headings {
+        let found = body
+            .lines()
+            .any(|l| l.starts_with('#') && l.trim_end().ends_with(wanted));
+        if !found {
+            return Some(format!("no heading ends with {wanted:?}:\n\n{shown}"));
+        }
+    }
+    for unwanted in page.absent {
+        if body.contains(unwanted) {
+            return Some(format!("{unwanted:?} found in the markdown:\n\n{shown}"));
+        }
+    }
+    None
+}
+
 /// Whether `err` is the Reddit reader's named refusal (HTTP 401, 403 or 429).
 fn is_named_refusal(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ReaderRefused>()
@@ -355,6 +442,72 @@ fn judge_reddit((routed, log): (Routed, String)) -> Result<&'static str, String>
             }
         }
     }
+}
+
+#[test]
+fn only_a_named_challenge_on_a_runner_limited_reader_is_expected() {
+    let substack = CHECKS.iter().find(|c| c.reader == "substack").unwrap();
+    let github = CHECKS.iter().find(|c| c.reader == "github").unwrap();
+    let challenge =
+        "WARN substack: Substack served a Cloudflare browser challenge instead of the post";
+    let named = || (Ok(None), challenge.to_string());
+    assert!(is_runner_challenge(substack, &named(), true));
+    // Off the runner a challenge is a finding, not the expected state.
+    assert!(!is_runner_challenge(substack, &named(), false));
+    // Another reader's challenge is a broken reader.
+    assert!(!is_runner_challenge(github, &named(), true));
+    // A silent empty result, or any other failure, is still broken.
+    assert!(!is_runner_challenge(
+        substack,
+        &(Ok(None), String::new()),
+        true
+    ));
+    assert!(!is_runner_challenge(
+        substack,
+        &(Err(anyhow::anyhow!("boom")), challenge.to_string()),
+        true
+    ));
+    // Another block (a CAPTCHA page, a login wall) is not the named challenge.
+    let captcha = "WARN substack: Substack served a CAPTCHA instead of the post";
+    assert!(!is_runner_challenge(
+        substack,
+        &(Ok(None), captcha.to_string()),
+        true
+    ));
+}
+
+/// The probe's expected-state wording is the production error, not a copy: an
+/// interstitial goes through the real router (offline, as prefetched html) and
+/// the probe judges what the router actually returned and logged.
+#[tokio::test]
+async fn the_probe_recognises_the_routers_own_substack_challenge_outcome() {
+    let url = "https://astralcodexten.substack.com/p/still-alive";
+    let interstitial = r#"<html><head><title>Just a moment...</title></head><body><noscript><div class="h2"><span id="challenge-error-text">Enable JavaScript and cookies to continue</span></div></noscript><script>window._cf_chl_opt={cvId:'3'};</script></body></html>"#;
+    let client = AcceleratedClient::new().expect("client");
+
+    // A scoped subscriber, so this does not depend on (or disturb) a global one.
+    let log = Captured::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_ansi(false)
+        .finish();
+    let _scoped = tracing::subscriber::set_default(subscriber);
+    let outcome = SiteRouter::new()
+        .try_extract_with_html(url, &client, None, Some(interstitial.as_bytes()))
+        .await;
+    let logged = log.take();
+
+    let substack = CHECKS.iter().find(|c| c.reader == "substack").unwrap();
+    assert!(
+        is_runner_challenge(substack, &(outcome, logged.clone()), true),
+        "the router's logged warning must be the reader's own error: {logged}"
+    );
+    assert!(
+        logged.contains("--render 'https://astralcodexten.substack.com/p/still-alive'"),
+        "{logged}"
+    );
 }
 
 #[test]
@@ -427,7 +580,15 @@ async fn every_no_login_reader_reads_its_known_page() {
 
     let mut broken = Vec::new();
     for check in CHECKS {
-        match judge(check, route(&router, check.url, &client, log).await) {
+        let probe = route(&router, check.url, &client, log).await;
+        if is_runner_challenge(check, &probe, std::env::var_os("CI").is_some()) {
+            println!(
+                "blocked {:<16} {} (named Cloudflare challenge; expected from the runner)",
+                check.reader, check.url
+            );
+            continue;
+        }
+        match judge(check, probe) {
             None => println!("ok      {:<16} {}", check.reader, check.url),
             Some(observed) => {
                 write_report(&report_dir, check.reader, check.url, &observed);
@@ -440,6 +601,23 @@ async fn every_no_login_reader_reads_its_known_page() {
         Err(observed) => {
             write_report(&report_dir, "reddit", REDDIT_URL, &observed);
             broken.push("reddit");
+        }
+    }
+
+    for page in DOC_PAGES {
+        let observed = match client.fetch_text(page.url).await {
+            Ok(html) => {
+                let markdown = nab::content::html::html_to_markdown_with_url(&html, Some(page.url));
+                judge_doc_page(page, &markdown)
+            }
+            Err(e) => Some(format!("fetch failed: {e:#}")),
+        };
+        match observed {
+            None => println!("ok      {:<16} {}", page.name, page.url),
+            Some(observed) => {
+                write_report(&report_dir, page.name, page.url, &observed);
+                broken.push(page.name);
+            }
         }
     }
 
