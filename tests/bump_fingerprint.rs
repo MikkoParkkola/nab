@@ -118,7 +118,7 @@ fn a_bump_updates_chrome_and_firefox_and_keeps_safari() {
     );
     // Safari is not a bumped field: its list is exactly what it was.
     let safari = list(&run.rewritten, "safari");
-    assert!(!safari.is_empty(), "the Safari list is empty");
+    assert_ne!(safari, "", "the Safari list is empty");
     assert_eq!(safari, list(&run.original, "safari"));
 
     // The three lists still close, and the stamp moved.
@@ -144,7 +144,7 @@ fn a_comment_after_a_closing_line_does_not_swallow_the_next_list() {
         edited
     });
     let safari = list(&run.rewritten, "safari");
-    assert!(!safari.is_empty(), "the Safari list is empty");
+    assert_ne!(safari, "", "the Safari list is empty");
     assert_eq!(safari, list(&run.original, "safari"));
     assert_eq!(list(&run.rewritten, "firefox").lines().count(), 4);
     assert!(run.rewritten.contains("            ], // newest first\n"));
