@@ -1453,36 +1453,37 @@ mod tests {
 
     #[cfg(feature = "browser")]
     impl LoginPage for FakePage {
-        #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
-        async fn current_url(&self) -> Option<String> {
+        // The fake never awaits: each method answers at once with a ready future.
+        fn current_url(&self) -> impl std::future::Future<Output = Option<String>> {
             self.events.lock().unwrap().push("url");
             // Each read consumes one scripted URL; the last one stays.
             let mut urls = self.urls.lock().unwrap();
-            if urls.len() > 1 {
+            let next = if urls.len() > 1 {
                 Some(urls.remove(0))
             } else {
                 urls.first().cloned()
-            }
+            };
+            std::future::ready(next)
         }
 
-        #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
-        async fn select_first(&self, _selectors: &[&str]) -> Result<bool> {
+        fn select_first(
+            &self,
+            _selectors: &[&str],
+        ) -> impl std::future::Future<Output = Result<bool>> {
             self.events.lock().unwrap().push("select");
-            Ok(true)
+            std::future::ready(Ok(true))
         }
 
-        #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
-        async fn type_selected(&self, text: &str) -> Result<()> {
+        fn type_selected(&self, text: &str) -> impl std::future::Future<Output = Result<()>> {
             self.events.lock().unwrap().push("type");
             self.typed.lock().unwrap().push(text.to_owned());
-            Ok(())
+            std::future::ready(Ok(()))
         }
 
-        #[allow(clippy::unused_async, reason = "fake trait impl: the trait is async")]
-        async fn click_selected(&self) -> Result<()> {
+        fn click_selected(&self) -> impl std::future::Future<Output = Result<()>> {
             self.events.lock().unwrap().push("click");
             *self.clicked.lock().unwrap() = true;
-            Ok(())
+            std::future::ready(Ok(()))
         }
     }
 
