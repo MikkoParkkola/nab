@@ -1799,9 +1799,14 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
     Ok(())
 }
 
-/// `--focus`: keep only the sections matching the query (RED stub: passthrough).
-fn apply_focus(markdown: &str, _focus: Option<&str>) -> String {
-    markdown.to_string()
+/// `--focus`: keep only the sections matching the query, same as the MCP
+/// `focus` option. The result carries its own one-line note when nothing
+/// matched.
+fn apply_focus(markdown: &str, focus: Option<&str>) -> String {
+    match focus {
+        Some(query) => nab::content::focus::extract_focused(markdown, query).markdown,
+        None => markdown.to_string(),
+    }
 }
 
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
