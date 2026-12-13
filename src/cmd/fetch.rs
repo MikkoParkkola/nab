@@ -1835,9 +1835,7 @@ fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
 /// Why `--focus` cannot be combined with this fetch, if it cannot: the
 /// output is the wire bytes, so there are no sections to choose from.
 fn focus_refusal(cfg: &FetchConfig) -> Option<&'static str> {
-    if cfg.focus.is_none() {
-        return None;
-    }
+    cfg.focus.as_ref()?;
     let byte_file = cfg
         .output_file
         .as_deref()
@@ -2915,6 +2913,7 @@ mod tests {
 
     /// A page of eight sections, one of which answers the query.
     fn focus_fixture() -> String {
+        use std::fmt::Write as _;
         let mut page = String::from("# Guide\n\nIntro text.\n\n");
         for i in 1..=8 {
             let body = if i == 5 {
@@ -2922,10 +2921,7 @@ mod tests {
             } else {
                 "Shipping, packaging and unrelated notes about warehouses."
             };
-            page.push_str(&format!(
-                "## Part {i}\n\n{body} {}\n\n",
-                "filler ".repeat(40)
-            ));
+            let _ = write!(page, "## Part {i}\n\n{body} {}\n\n", "filler ".repeat(40));
         }
         page
     }
@@ -2963,7 +2959,7 @@ mod tests {
         cfg.focus = Some("refund window".to_owned());
         let browser = browser_config(&cfg, true);
         assert_eq!(browser.focus.as_deref(), Some("refund window"));
-        let shown = super::browser::apply_browser_focus(&browser, &page);
+        let shown = crate::cmd::browser::apply_browser_focus(&browser, &page);
         assert!(shown.len() < page.len(), "the render path ignored --focus");
     }
 
