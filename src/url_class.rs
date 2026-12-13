@@ -83,9 +83,114 @@ pub fn canonical_x_article_url(url: &str) -> Option<String> {
     Some(parsed.into())
 }
 
+/// Why a plain fetch of an X Article is useless, and what to do. True in every
+/// build: the page is filled in after it loads, so only a logged-in render of
+/// one article at a time reads it.
+const X_ARTICLE_NEEDS_RENDER: &str = "X Articles are filled in by the logged-in page \
+     after it loads, so a plain fetch returns an empty shell. Fetch one article at a time \
+     with a nab built with the `browser` feature (`cargo install nab --features browser`) \
+     and Chrome running with --remote-debugging-port=9222.";
+
+/// Fewest characters of rendered markdown that count as an article body; the
+/// same floor as the response classifier's thin-content test.
+#[cfg(any(feature = "browser", test))]
+const X_ARTICLE_MIN_MARKDOWN: usize = 800;
+
+/// One Chrome tab: concurrent callers wait their turn.
+#[cfg(feature = "browser")]
+static X_ARTICLE_RENDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Markdown of an X Article read through the user's logged-in browser
+/// session, plus the number of session cookies used (never their values).
+///
+/// `url` must be an X Article URL on any [`X_ARTICLE_HOSTS`] host; it is
+/// re-canonicalised to `https://x.com/...` before any cookie is loaded.
+/// `cookie_browser` names the browser whose cookies to use (`None`: none).
+///
+/// # Errors
+/// Without the `browser` feature this always fails with the remedy text. With
+/// it, it fails when `url` is not an Article, Chrome is not reachable, or the
+/// rendered page has no article body.
+pub async fn x_article_markdown(
+    url: &str,
+    cookie_browser: Option<&str>,
+) -> anyhow::Result<(String, usize)> {
+    let Some(canonical) = canonical_x_article_url(url) else {
+        anyhow::bail!("not an X Article URL");
+    };
+    render_x_article(&canonical, cookie_browser).await
+}
+
+#[cfg(not(feature = "browser"))]
+#[allow(clippy::unused_async)]
+async fn render_x_article(_: &str, _: Option<&str>) -> anyhow::Result<(String, usize)> {
+    Err(anyhow::anyhow!(X_ARTICLE_NEEDS_RENDER))
+}
+
+#[cfg(feature = "browser")]
+async fn render_x_article(
+    canonical: &str,
+    cookie_browser: Option<&str>,
+) -> anyhow::Result<(String, usize)> {
+    let _one_tab = X_ARTICLE_RENDER.lock().await;
+    let domain = Url::parse(canonical)?
+        .host_str()
+        .unwrap_or("x.com")
+        .to_owned();
+    let flat = match cookie_browser {
+        Some(b) => crate::CookieSource::from_browser_name(b)
+            .get_cookies(&domain)
+            .unwrap_or_default(),
+        None => std::collections::HashMap::new(),
+    };
+    let cookies = crate::browser::cookies_for_host(canonical, &flat);
+    let browser = crate::BrowserLogin::connect(None).await.map_err(|e| {
+        anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
+    })?;
+    let markdown = browser.render_with_cookies(canonical, &cookies).await?;
+    article_body(markdown, cookies.len())
+}
+
+/// The rendered markdown when it is a real article body, else an error.
+#[cfg(any(feature = "browser", test))]
+fn article_body(markdown: String, cookie_count: usize) -> anyhow::Result<(String, usize)> {
+    if markdown.chars().count() < X_ARTICLE_MIN_MARKDOWN {
+        anyhow::bail!(
+            "the rendered X Article page has no article body ({cookie_count} session cookie(s) \
+             used); log in to x.com in the browser nab reads cookies from, then retry"
+        );
+    }
+    Ok((markdown, cookie_count))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thin_render_is_an_error_not_markdown() {
+        // GIVEN a rendered page with only the login shell text
+        let thin = "Something went wrong. Try again.".to_owned();
+        // THEN it is refused, with the cookie count (never values) in the message
+        let err = article_body(thin, 3).unwrap_err().to_string();
+        assert!(err.contains("no article body") && err.contains("3 session cookie"));
+    }
+
+    #[test]
+    fn full_render_passes_through_with_its_cookie_count() {
+        let body = "word ".repeat(300);
+        let (md, n) = article_body(body.clone(), 7).unwrap();
+        assert_eq!((md, n), (body, 7));
+    }
+
+    #[tokio::test]
+    async fn non_article_url_is_refused_before_any_cookie_is_read() {
+        let err = x_article_markdown("https://x.com/home", Some("chrome"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "not an X Article URL");
+    }
 
     #[test]
     fn x_article_url_matches_apex_host() {

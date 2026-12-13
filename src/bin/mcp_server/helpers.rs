@@ -17,7 +17,7 @@ use nab::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 
 // ─── Cookie helpers ───────────────────────────────────────────────────────────
 
-fn resolve_cookie_browser_name(browser: Option<&str>) -> Option<String> {
+pub(crate) fn resolve_cookie_browser_name(browser: Option<&str>) -> Option<String> {
     resolve_cookie_browser_name_with(browser, || {
         nab::detect_default_browser().map_or_else(
             |_| "chrome".to_string(),

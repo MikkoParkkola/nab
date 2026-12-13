@@ -25,6 +25,11 @@ use crate::helpers::{
 use crate::structured::{FetchStructuredParams, build_fetch_structured_v2, truncate_markdown};
 use crate::tools::client::{get_client, persist_session, resolve_session};
 
+/// Set once at startup when nab-mcp serves over HTTP. The operator's logged-in
+/// browser session is only for the local stdio client.
+pub(crate) static HTTP_TRANSPORT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Debug, Clone, Default)]
 struct FetchDiagnosticMetadata {
     response_class: Option<&'static str>,
@@ -167,6 +172,32 @@ pub struct FetchTool {
 }
 
 impl FetchTool {
+    /// Reads an X Article through the operator's logged-in browser session.
+    /// Only the local stdio client may use that session; over HTTP the
+    /// request is refused.
+    async fn run_x_article(&self) -> Result<CallToolResult, CallToolError> {
+        if HTTP_TRANSPORT.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(CallToolError::from_message(
+                "Authenticated X Article rendering is local-only: it is not offered over the HTTP transport.",
+            ));
+        }
+        let browser = crate::helpers::resolve_cookie_browser_name(self.cookies.as_deref());
+        let (markdown, cookie_count) =
+            nab::url_class::x_article_markdown(&self.url, browser.as_deref())
+                .await
+                .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let max_tok = self
+            .max_tokens
+            .map(|t| usize::try_from(t).unwrap_or(usize::MAX))
+            .map(max_tokens_with_output_headroom);
+        let markdown = truncate_to_budget(&markdown, max_tok).markdown;
+        let output =
+            format!("🌐 Authed DOM render: {cookie_count} session cookie(s)\n\n{markdown}");
+        Ok(CallToolResult::text_content(vec![TextContent::from(
+            output,
+        )]))
+    }
+
     /// Builds the SSRF policy for this call: the env-derived default
     /// ([`nab::SsrfPolicy::from_env`]) layered with the per-call MCP params.
     ///
@@ -196,6 +227,12 @@ impl FetchTool {
         );
 
         let start = Instant::now();
+
+        // An X Article is filled in by the logged-in page: render it with the
+        // user's own session (stdio only) or fail with the remedy.
+        if nab::url_class::is_x_article_url(&self.url) {
+            return self.run_x_article().await;
+        }
 
         // When `--tor` is requested build a dedicated client that routes through
         // the Tor SOCKS5 proxy.  On failure (Tor not running) fall back to the
