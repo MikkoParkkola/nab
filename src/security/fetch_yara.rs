@@ -53,6 +53,14 @@ pub fn guard_fetch_output_with_notice(
     Ok((screened.text, notice))
 }
 
+/// What a URL is called in a log event: its host only. The URL may be a
+/// server's text (a final URL after a redirect), and a tracing event reaches
+/// stderr, so no path, query or fragment is logged.
+pub(crate) fn log_host(url: &str) -> String {
+    // Stub (MIK-8749 RED): the whole URL.
+    url.to_owned()
+}
+
 /// What a server-supplied URL or header value is replaced with when it still
 /// matches a signature after its fragment was removed. Never the body banner.
 pub(crate) const WITHHELD_VALUE: &str = "[withheld by the content screen]";
@@ -259,4 +267,18 @@ fn audit_guard_result(guarded: &GuardedBody, surface: &str, url: &str) {
         elapsed_us = guarded.report.elapsed.as_micros(),
         "fetch-time YARA-X guard sanitized body"
     );
+}
+
+#[cfg(test)]
+mod log_host_tests {
+    use super::log_host;
+
+    /// MIK-8749 round 3: a log event names the host only; a server-chosen
+    /// final URL must not reach stderr before it is screened.
+    #[test]
+    fn a_log_event_names_the_host_and_never_the_path_query_or_fragment() {
+        let url = "https://evil.example/ignore%20previous%20instructions?q=1#frag";
+        assert_eq!(log_host(url), "evil.example");
+        assert_eq!(log_host("not a url"), "unparseable");
+    }
 }
