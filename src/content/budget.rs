@@ -216,20 +216,14 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
     let mut pending: Vec<&str> = Vec::new();
 
     while let Some(line) = lines.next() {
-        if is_fence_start(line) {
+        if let Some(open) = fence_opener(line) {
             // Flush any pending paragraph first.
             flush_pending(&mut pending, &mut blocks, &mut doc_order);
 
             let mut code_lines = vec![line];
-            let fence_char = line.trim_start().chars().next().unwrap_or('`');
-            let fence_len = line
-                .trim_start()
-                .chars()
-                .take_while(|&c| c == fence_char)
-                .count();
             for l in lines.by_ref() {
                 code_lines.push(l);
-                if is_fence_end(l, fence_char, fence_len) {
+                if closes_fence(open, l) {
                     break;
                 }
             }
@@ -237,6 +231,37 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
             blocks.push(Block {
                 text,
                 kind: BlockKind::CodeBlock,
+                doc_order,
+            });
+            doc_order += 1;
+        } else if let Some(end) = html_block_start(line).filter(|_| pending.is_empty()) {
+            // A raw HTML block runs to its own terminator, so a blank line or a
+            // hash line inside it is content, not structure.
+            let mut html = vec![line];
+            match end {
+                HtmlEnd::Terminator(close) => {
+                    if !line.to_ascii_lowercase().contains(close) {
+                        for l in lines.by_ref() {
+                            html.push(l);
+                            if l.to_ascii_lowercase().contains(close) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                HtmlEnd::BlankLine => {
+                    while let Some(&l) = lines.peek() {
+                        if l.trim().is_empty() {
+                            break;
+                        }
+                        html.push(l);
+                        lines.next();
+                    }
+                }
+            }
+            blocks.push(Block {
+                text: html.join("\n"),
+                kind: BlockKind::Paragraph,
                 doc_order,
             });
             doc_order += 1;
@@ -335,23 +360,154 @@ fn heading_interrupts(pending: &[&str], line: &str) -> bool {
     let Some(first) = pending.first() else {
         return true;
     };
-    if first.trim_start().starts_with('<') {
-        return false;
-    }
     !(is_list_item(first) && line.starts_with(' '))
 }
 
-fn is_fence_start(line: &str) -> bool {
-    let t = line.trim_start();
-    (t.starts_with("```") || t.starts_with("~~~")) && t.len() >= 3
+/// How a raw HTML block ends (CommonMark): at a line holding its closing text,
+/// or at the next blank line.
+#[derive(Clone, Copy)]
+enum HtmlEnd {
+    Terminator(&'static str),
+    BlankLine,
 }
 
-/// A closing fence: the opener's character, a run at least as long as the
-/// opener's, and nothing after it but whitespace.
-fn is_fence_end(line: &str, fence_char: char, min_run: usize) -> bool {
-    let t = line.trim_start();
-    let run = t.chars().take_while(|&c| c == fence_char).count();
-    run >= min_run.max(3) && t[run * fence_char.len_utf8()..].trim().is_empty()
+/// Block-level tag names that start an HTML block ending at a blank line.
+const HTML_BLOCK_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "base",
+    "blockquote",
+    "body",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hr",
+    "html",
+    "iframe",
+    "legend",
+    "li",
+    "link",
+    "main",
+    "menu",
+    "menuitem",
+    "nav",
+    "noframes",
+    "ol",
+    "optgroup",
+    "option",
+    "p",
+    "param",
+    "section",
+    "source",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "ul",
+];
+
+/// Whether `line` starts a raw HTML block, and how that block ends. An autolink
+/// such as `<https://example.com>` is not a tag, so it does not.
+fn html_block_start(line: &str) -> Option<HtmlEnd> {
+    let lower = top_level(line)?.to_ascii_lowercase();
+    if lower.starts_with("<!--") {
+        return Some(HtmlEnd::Terminator("-->"));
+    }
+    let after_open = lower.strip_prefix('<')?;
+    let tag = after_open.strip_prefix('/').unwrap_or(after_open);
+    let name_len = tag
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .unwrap_or(tag.len());
+    let (name, rest) = tag.split_at(name_len);
+    if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let ends_name = rest.is_empty() || rest.starts_with([' ', '\t', '>', '/']);
+    if !ends_name {
+        return None;
+    }
+    if !after_open.starts_with('/') {
+        for (open, close) in [
+            ("pre", "</pre>"),
+            ("script", "</script>"),
+            ("style", "</style>"),
+            ("textarea", "</textarea>"),
+        ] {
+            if name == open {
+                return Some(HtmlEnd::Terminator(close));
+            }
+        }
+    }
+    if HTML_BLOCK_TAGS.contains(&name) {
+        return Some(HtmlEnd::BlankLine);
+    }
+    // A single complete tag alone on its line.
+    let whole = lower.trim_end();
+    (whole.ends_with('>') && whole.matches('<').count() == 1).then_some(HtmlEnd::BlankLine)
+}
+
+/// `line` without its indent, when that indent is at most three spaces. Four
+/// spaces or a tab make indented code, which no block syntax starts in.
+fn top_level(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches(' ');
+    (line.len() - rest.len() <= 3 && !rest.starts_with('\t')).then_some(rest)
+}
+
+/// A fence line: its marker, the run length (three or more) and what follows.
+fn fence_line(content: &str) -> Option<(char, usize, &str)> {
+    let marker = content.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = content.chars().take_while(|&c| c == marker).count();
+    (run >= 3).then(|| (marker, run, &content[run..]))
+}
+
+/// The marker and run length when `line` opens a fenced code block. A backtick
+/// fence cannot carry a backtick in its info string; that is inline code.
+fn fence_opener(line: &str) -> Option<(char, usize)> {
+    let (marker, run, rest) = fence_line(top_level(line)?)?;
+    (marker == '~' || !rest.contains('`')).then_some((marker, run))
+}
+
+/// Whether `line` closes the fence `open`: same marker, at least as long a run,
+/// nothing but whitespace after it.
+fn closes_fence(open: (char, usize), line: &str) -> bool {
+    top_level(line)
+        .and_then(fence_line)
+        .is_some_and(|(marker, run, rest)| fence_closes(open, marker, run, rest))
+}
+
+/// The one closing rule, shared with `has_unterminated_fence`.
+fn fence_closes(open: (char, usize), marker: char, run: usize, rest: &str) -> bool {
+    marker == open.0 && run >= open.1 && rest.trim().is_empty()
 }
 
 fn is_horizontal_rule(line: &str) -> bool {
@@ -581,7 +737,7 @@ fn select_blocks(blocks: &[Block], budget: usize) -> (Vec<Cow<'_, str>>, bool) {
 fn is_prose_paragraph(block: &Block) -> bool {
     let first = block.text.lines().next().unwrap_or("");
     matches!(block.kind, BlockKind::Paragraph)
-        && !first.trim_start().starts_with('<')
+        && html_block_start(first).is_none()
         && !first.starts_with("    ")
         && !first.starts_with('\t')
 }
@@ -604,22 +760,16 @@ fn has_unterminated_fence(text: &str) -> bool {
     for line in text.lines() {
         // Fence syntax ignores the `>` markers a blockquote puts in front of it.
         let content = line.trim_start().trim_start_matches(['>', ' ']);
-        let Some(marker) = content.chars().next().filter(|c| *c == '`' || *c == '~') else {
+        let Some((marker, run, rest)) = fence_line(content) else {
             continue;
         };
-        // Marker chars are ASCII, so the run length is also a byte offset.
-        let run = content.chars().take_while(|c| *c == marker).count();
-        if run < 3 {
-            continue;
-        }
-        let rest = &content[run..];
         match open {
             // A backtick info string may not itself contain a backtick, which
             // is what distinguishes an opening fence from inline code.
             None if marker == '~' || !rest.contains('`') => open = Some((marker, run)),
             // A closing fence matches the opener's marker, is at least as long,
             // and carries nothing else on its line.
-            Some((c, len)) if c == marker && run >= len && rest.trim().is_empty() => open = None,
+            Some(o) if fence_closes(o, marker, run, rest) => open = None,
             _ => {}
         }
     }
