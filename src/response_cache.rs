@@ -123,6 +123,12 @@ pub(crate) fn effective_limit(max_age: u64, origin_max_age: Option<u64>) -> u64 
         .min(RETENTION_CEILING_SECS)
 }
 
+/// A cache key is the 64-hex-digit hash [`cache_key`] makes; anything else could
+/// name a path outside the cache directory.
+fn is_valid_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// A page as kept on disk.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StoredPage {
@@ -159,15 +165,104 @@ impl DiskCache {
     }
 
     /// The stored page for `key` when it is at most `max_age_secs` old at `now`.
+    ///
+    /// Any trouble with the entry (missing, corrupt, truncated, future-dated)
+    /// is a miss. A `max_age_secs` of 0 never hits.
     pub(crate) fn lookup(&self, key: &str, max_age_secs: u64, now: u64) -> Option<StoredPage> {
-        let _ = (key, max_age_secs, now, &self.dir);
-        None // RED stub
+        if !is_valid_key(key) {
+            return None;
+        }
+        let bytes = std::fs::read(self.entry_path(key)).ok()?;
+        let page: StoredPage = serde_json::from_slice(&bytes).ok()?;
+        // A future-dated entry has no meaningful age: refetch.
+        let age = now.checked_sub(page.stored_at)?;
+        let limit = effective_limit(max_age_secs, page.origin_max_age);
+        (limit > 0 && age <= limit).then_some(page)
+    }
+
+    fn entry_path(&self, key: &str) -> PathBuf {
+        self.dir.join(format!("{key}.json"))
     }
 
     /// Store `page` under `key`, then trim the directory to its byte budget.
+    ///
+    /// The write is atomic (temp file, then rename), and the directory and the
+    /// file are owner-only. An `Err` is for the caller to ignore: a cache that
+    /// cannot write must never fail the fetch.
     pub(crate) fn store(&self, key: &str, page: &StoredPage) -> std::io::Result<()> {
-        let _ = (key, page, self.budget_bytes);
-        Ok(()) // RED stub
+        use std::io::{Error, ErrorKind, Write as _};
+        if !is_valid_key(key) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "cache key is not a hash",
+            ));
+        }
+        if page.markdown.len() > MAX_ENTRY_BYTES {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "page too large to cache",
+            ));
+        }
+        let bytes = serde_json::to_vec(page).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        if bytes.len() as u64 > self.budget_bytes {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "page exceeds the cache budget",
+            ));
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let tmp = self
+            .dir
+            .join(format!("{key}.json.tmp{}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let written = options.open(&tmp).and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        });
+        if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, self.entry_path(key))) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        self.trim_to_budget();
+        Ok(())
+    }
+
+    /// Delete the oldest entries until the directory fits the byte budget.
+    // ponytail: a stale `.tmp<pid>` from a crashed process is not swept; they
+    // are one entry each, so a sweep can wait until one is ever seen.
+    fn trim_to_budget(&self) {
+        let Ok(read) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = read
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .filter_map(|e| {
+                let meta = e.metadata().ok()?;
+                Some((meta.modified().ok()?, meta.len(), e.path()))
+            })
+            .collect();
+        let mut total: u64 = entries.iter().map(|(_, len, _)| len).sum();
+        entries.sort_by_key(|(modified, _, _)| *modified);
+        for (_, len, path) in entries {
+            if total <= self.budget_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
     }
 }
 
