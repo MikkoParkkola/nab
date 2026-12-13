@@ -231,11 +231,14 @@ fn llms_txt_applies(cfg: &FetchConfig, cookie_header: &str, env_proxy: bool) -> 
         && cfg.warmup_url.is_none()
 }
 
-/// The response the normal pipeline takes for a llms.txt copy, or `None` when
-/// the copy fails `screen` (the same security screen the pipeline applies):
-/// then the page is fetched the usual way, with no error and no notice.
+/// The response the normal pipeline takes for a llms.txt copy read from
+/// `source` (the URL it really came from, after redirects, which is the final
+/// URL of that response), or `None` when the copy fails `screen` (the same
+/// security screen the pipeline applies): then the page is fetched the usual
+/// way, with no error and no notice.
 fn llms_substitute(
     markdown: &str,
+    source: &str,
     screen: impl FnOnce(&str) -> Result<()>,
 ) -> Option<FetchResponseTuple> {
     screen(markdown).ok()?;
@@ -247,6 +250,7 @@ fn llms_substitute(
         Vec::new(),
         bytes::Bytes::from(markdown.to_owned()),
         None,
+        source.to_owned(),
     ))
 }
 
@@ -448,7 +452,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             let found =
                 nab::site::llms_txt::from_site(&cfg.url, &client, non_empty(&cookie_header)).await;
             found.and_then(|found| {
-                llms_substitute(&found.markdown, |text| {
+                llms_substitute(&found.markdown, &found.source, |text| {
                     nab::security::guard_fetch_output_with_notice(text, "cli_fetch", &cfg.url)
                         .map(|_| ())
                 })
@@ -2598,9 +2602,11 @@ mod tests {
     #[test]
     fn a_llms_txt_copy_becomes_an_ordinary_ok_response_for_the_pipeline() {
         let copy = "> Source: llms.txt (https://s.example/llms.txt)\n\n# S\n";
-        let (status, version, set_cookies, content_type, headers, body, cap_note) =
-            llms_substitute(copy, |_| Ok(())).expect("a clean copy is used");
+        let (status, version, set_cookies, content_type, headers, body, cap_note, final_url) =
+            llms_substitute(copy, "https://s.example/llms.txt", |_| Ok(()))
+                .expect("a clean copy is used");
         assert_eq!(status.as_u16(), 200);
+        assert_eq!(final_url, "https://s.example/llms.txt");
         assert_eq!(version, "llms.txt");
         assert_eq!(set_cookies, Vec::<String>::new());
         assert_eq!(headers, Vec::<(String, String)>::new());
@@ -2611,7 +2617,9 @@ mod tests {
 
     #[test]
     fn a_copy_the_screen_refuses_falls_through_without_an_error() {
-        let refused = llms_substitute("# S\n", |_| Err(anyhow::anyhow!("refused by policy")));
+        let refused = llms_substitute("# S\n", "https://s.example/llms.txt", |_| {
+            Err(anyhow::anyhow!("refused by policy"))
+        });
         assert!(refused.is_none());
     }
 
