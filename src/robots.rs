@@ -64,12 +64,14 @@ impl Rule {
     /// empty one) says nothing.
     fn from_value(allow: bool, value: &str) -> Option<Self> {
         let written = normalise_path(value);
-        let rank = written.len();
         // Only a trailing `$` anchors; one inside the value is the character.
         let written = match written.strip_suffix('$') {
             Some(body) => format!("{}$", body.replace('$', "%24")),
             None => written.replace('$', "%24"),
         };
+        // Rules rank by their length as written, after the escaping and
+        // before a synthetic leading slash is added.
+        let rank = written.len();
         let pattern = match value.chars().next()? {
             '/' => written,
             '*' => format!("/{written}"),
@@ -152,11 +154,11 @@ impl Robots {
     /// `path_and_query`.
     #[must_use]
     pub fn allows(&self, agent: &str, path_and_query: &str) -> bool {
-        let path = normalise_url_path(path_and_query);
         // robots.txt itself is always fetchable.
-        if path == "/robots.txt" || path.starts_with("/robots.txt?") {
+        if is_robots_txt(path_and_query) {
             return true;
         }
+        let path = normalise_url_path(path_and_query);
         if self.blocked {
             return false;
         }
@@ -519,6 +521,10 @@ impl RobotsCache {
         let Some((origin, path)) = origin_and_path(url) else {
             return Verdict::Allowed;
         };
+        // The robots.txt itself needs no policy, so none is asked for.
+        if is_robots_txt(&path) {
+            return Verdict::Allowed;
+        }
         let guard = loop {
             let step = {
                 let mut slots = self.lock();
@@ -619,11 +625,14 @@ fn make_room(slots: &mut HashMap<String, Slot>, capacity: usize) -> bool {
     }
 }
 
+/// Whether `path_and_query` is the robots.txt itself, which is always
+/// fetchable whatever the policy (compared in the normalised form).
+fn is_robots_txt(path_and_query: &str) -> bool {
+    let path = normalise_url_path(path_and_query);
+    path == "/robots.txt" || path.starts_with("/robots.txt?")
+}
+
 fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {
-    // The robots.txt itself is always fetchable, whatever the policy.
-    if path == "/robots.txt" || path.starts_with("/robots.txt?") {
-        return Verdict::Allowed;
-    }
     match robots {
         None => Verdict::Skipped(Reason::Unreachable),
         Some(robots) if robots.allows(agent, path) => Verdict::Allowed,
@@ -632,10 +641,11 @@ fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {
 }
 
 /// Whether the status of a robots.txt response alone decides its answer, so
-/// its body is not read: a 4xx (no file) and a 3xx that ended the redirect
-/// chain (no usable `Location`, or a 304).
+/// its body is not read: every status but a 2xx (a 4xx has no file, a 3xx
+/// that ended the redirect chain has no usable `Location`, a 5xx is
+/// unreachable whatever it says).
 fn status_decides(status: reqwest::StatusCode) -> bool {
-    status.is_client_error() || status.is_redirection()
+    !matches!(classify_status(status.as_u16()), StatusClass::Body)
 }
 
 /// What a caller does before each request it sends (the per-domain rate
@@ -997,13 +1007,13 @@ mod tests {
     #[test]
     fn a_status_that_alone_decides_a_robots_txt_skips_its_body() {
         use reqwest::StatusCode;
-        for code in [301, 302, 304, 307, 400, 403, 404, 410, 429] {
+        for code in [301, 302, 304, 307, 400, 403, 404, 410, 429, 500, 503] {
             assert!(
                 status_decides(StatusCode::from_u16(code).unwrap()),
                 "{code}"
             );
         }
-        for code in [200, 204, 500, 503] {
+        for code in [200, 204, 206] {
             assert!(
                 !status_decides(StatusCode::from_u16(code).unwrap()),
                 "{code}"
@@ -1023,6 +1033,23 @@ mod tests {
             )
             .await;
         assert_eq!(verdict, Verdict::Allowed);
+    }
+
+    #[tokio::test]
+    async fn the_robots_txt_url_needs_no_policy_in_any_spelling() {
+        let cache = RobotsCache::new(DAY, DAY);
+        let (calls, seen) = probe();
+        for url in [
+            "https://h.test/robots.txt",
+            "https://h.test/robots.txt?x=1",
+            "https://h.test/%72obots.txt",
+        ] {
+            let verdict = cache
+                .check(url, "nab", counting(Fetched::Unreachable, &calls, &seen))
+                .await;
+            assert_eq!(verdict, Verdict::Allowed, "{url}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "a policy was asked for");
     }
 
     #[test]

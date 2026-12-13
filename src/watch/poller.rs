@@ -275,7 +275,9 @@ async fn fetch_with_conditional_get(
         (IF_NONE_MATCH, &watch.last_etag),
         (IF_MODIFIED_SINCE, &watch.last_last_modified),
     ] {
-        if let Some(value) = validator {
+        // A validator an older build stored from a non-text header is no
+        // validator.
+        if let Some(value) = validator.as_deref().filter(|value| *value != "<binary>") {
             options.headers.insert(name, HeaderValue::from_str(value)?);
         }
     }
