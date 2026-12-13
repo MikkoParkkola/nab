@@ -22,7 +22,9 @@
 //! `complete` only after the last
 //! probe, so a run that stopped early is never read as a full one.
 //!
-//! Readers that need a login are listed in `MANUAL_ONLY`.
+//! Readers that need a login are listed in `MANUAL_ONLY`. Readers whose host
+//! challenges the runner's network but not a residential one are listed in
+//! `RUNNER_LIMITED`; their named challenge is shown as `blocked`, not broken.
 //!
 //! Run: `cargo test --test site_readers_live -- --ignored --nocapture`
 
@@ -281,6 +283,27 @@ fn outside_code_fences(body: &str) -> String {
     prose
 }
 
+/// Readers whose host challenges the GitHub runner's network but serves
+/// residential ones (checked from a Mac and from Spark, 2026-12-12). On the
+/// runner (`CI` set) the reader's own named Cloudflare-challenge error is the
+/// expected state: it is printed as `blocked`, never as a pass, and files no
+/// report. Any other failure of these readers is still broken, and off the
+/// runner a challenge is a finding.
+const RUNNER_LIMITED: &[&str] = &["substack"];
+
+/// The Substack reader's error wording (src/site/substack.rs), matched whole.
+const SUBSTACK_CHALLENGE: &str =
+    "Substack served a Cloudflare browser challenge instead of the post";
+
+/// Whether the router answered `check` with the reader's named challenge on
+/// the runner: no content, and the reader's logged warning is its own error.
+fn is_runner_challenge(check: &Check, (routed, log): &(Routed, String), on_runner: bool) -> bool {
+    on_runner
+        && RUNNER_LIMITED.contains(&check.reader)
+        && matches!(routed, Ok(None))
+        && log.contains(SUBSTACK_CHALLENGE)
+}
+
 /// `Some(observation)` when the reader is broken, `None` when it passes.
 fn judge(check: &Check, (routed, log): (Routed, String)) -> Option<String> {
     let content = match routed {
@@ -422,6 +445,72 @@ fn judge_reddit((routed, log): (Routed, String)) -> Result<&'static str, String>
 }
 
 #[test]
+fn only_a_named_challenge_on_a_runner_limited_reader_is_expected() {
+    let substack = CHECKS.iter().find(|c| c.reader == "substack").unwrap();
+    let github = CHECKS.iter().find(|c| c.reader == "github").unwrap();
+    let challenge =
+        "WARN substack: Substack served a Cloudflare browser challenge instead of the post";
+    let named = || (Ok(None), challenge.to_string());
+    assert!(is_runner_challenge(substack, &named(), true));
+    // Off the runner a challenge is a finding, not the expected state.
+    assert!(!is_runner_challenge(substack, &named(), false));
+    // Another reader's challenge is a broken reader.
+    assert!(!is_runner_challenge(github, &named(), true));
+    // A silent empty result, or any other failure, is still broken.
+    assert!(!is_runner_challenge(
+        substack,
+        &(Ok(None), String::new()),
+        true
+    ));
+    assert!(!is_runner_challenge(
+        substack,
+        &(Err(anyhow::anyhow!("boom")), challenge.to_string()),
+        true
+    ));
+    // Another block (a CAPTCHA page, a login wall) is not the named challenge.
+    let captcha = "WARN substack: Substack served a CAPTCHA instead of the post";
+    assert!(!is_runner_challenge(
+        substack,
+        &(Ok(None), captcha.to_string()),
+        true
+    ));
+}
+
+/// The probe's expected-state wording is the production error, not a copy: an
+/// interstitial goes through the real router (offline, as prefetched html) and
+/// the probe judges what the router actually returned and logged.
+#[tokio::test]
+async fn the_probe_recognises_the_routers_own_substack_challenge_outcome() {
+    let url = "https://astralcodexten.substack.com/p/still-alive";
+    let interstitial = r#"<html><head><title>Just a moment...</title></head><body><noscript><div class="h2"><span id="challenge-error-text">Enable JavaScript and cookies to continue</span></div></noscript><script>window._cf_chl_opt={cvId:'3'};</script></body></html>"#;
+    let client = AcceleratedClient::new().expect("client");
+
+    // A scoped subscriber, so this does not depend on (or disturb) a global one.
+    let log = Captured::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_ansi(false)
+        .finish();
+    let _scoped = tracing::subscriber::set_default(subscriber);
+    let outcome = SiteRouter::new()
+        .try_extract_with_html(url, &client, None, Some(interstitial.as_bytes()))
+        .await;
+    let logged = log.take();
+
+    let substack = CHECKS.iter().find(|c| c.reader == "substack").unwrap();
+    assert!(
+        is_runner_challenge(substack, &(outcome, logged.clone()), true),
+        "the router's logged warning must be the reader's own error: {logged}"
+    );
+    assert!(
+        logged.contains("--render 'https://astralcodexten.substack.com/p/still-alive'"),
+        "{logged}"
+    );
+}
+
+#[test]
 fn every_rule_reader_is_probed_or_manual() {
     for (name, _) in nab::site::rules::embedded_rules() {
         assert!(
@@ -491,7 +580,15 @@ async fn every_no_login_reader_reads_its_known_page() {
 
     let mut broken = Vec::new();
     for check in CHECKS {
-        match judge(check, route(&router, check.url, &client, log).await) {
+        let probe = route(&router, check.url, &client, log).await;
+        if is_runner_challenge(check, &probe, std::env::var_os("CI").is_some()) {
+            println!(
+                "blocked {:<16} {} (named Cloudflare challenge; expected from the runner)",
+                check.reader, check.url
+            );
+            continue;
+        }
+        match judge(check, probe) {
             None => println!("ok      {:<16} {}", check.reader, check.url),
             Some(observed) => {
                 write_report(&report_dir, check.reader, check.url, &observed);
