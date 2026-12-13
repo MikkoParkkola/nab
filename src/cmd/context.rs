@@ -381,4 +381,29 @@ mod tests {
             "error message should be descriptive, got: {msg}"
         );
     }
+
+    // ── SSRF (MIK-11358) ─────────────────────────────────────────────────────
+
+    async fn untouched(listener: &tokio::net::TcpListener) -> bool {
+        tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept())
+            .await
+            .is_err()
+    }
+
+    #[tokio::test]
+    async fn a_context_source_on_loopback_is_refused_and_never_reached() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let source = fetch_one(&format!("http://{addr}/"), "none", 10_000).await;
+        assert!(!source.ok, "{}", source.body);
+        assert!(source.body.contains("denied range"), "{}", source.body);
+        assert!(untouched(&listener).await, "the target was reached");
+    }
+
+    #[tokio::test]
+    async fn a_context_source_on_the_metadata_address_is_refused() {
+        let source = fetch_one("http://169.254.169.254/latest/meta-data/", "none", 10_000).await;
+        assert!(!source.ok, "{}", source.body);
+        assert!(source.body.contains("denied range"), "{}", source.body);
+    }
 }

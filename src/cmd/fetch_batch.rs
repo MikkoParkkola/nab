@@ -355,3 +355,72 @@ fn print_batch_full(results: &[serde_json::Value], show_body: bool, max_body: us
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    fn params() -> BatchRequestParams {
+        BatchRequestParams {
+            cookies: "none".to_owned(),
+            method: "GET".to_owned(),
+            data: None,
+            custom_headers: Vec::new(),
+            proxy: None,
+            tor: false,
+            no_redirect: false,
+            auto_referer: false,
+            raw_html: false,
+            html_options: HtmlConversionOptions::default(),
+            max_output_tokens: None,
+            ssrf_policy: nab::SsrfPolicy::deny_all(),
+        }
+    }
+
+    /// A listener standing for a protected target, and whether anything
+    /// connected to it.
+    async fn target() -> (TcpListener, std::net::SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        (listener, addr)
+    }
+
+    async fn untouched(listener: &TcpListener) -> bool {
+        tokio::time::timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err()
+    }
+
+    #[tokio::test]
+    async fn a_batch_entry_on_loopback_is_refused_and_never_reached() {
+        let (listener, addr) = target().await;
+        let entry = fetch_one_batch_url(format!("http://{addr}/"), &params()).await;
+        let error = entry["error"].as_str().expect("the entry carries an error");
+        assert!(error.contains("denied range"), "{entry}");
+        assert!(untouched(&listener).await, "the target was reached");
+    }
+
+    #[tokio::test]
+    async fn a_batch_entry_on_the_metadata_address_is_refused() {
+        let entry = fetch_one_batch_url(
+            "http://169.254.169.254/latest/meta-data/".to_owned(),
+            &params(),
+        )
+        .await;
+        let error = entry["error"].as_str().expect("the entry carries an error");
+        assert!(error.contains("denied range"), "{entry}");
+    }
+
+    #[tokio::test]
+    async fn a_batch_entry_posting_to_loopback_is_refused_and_never_reached() {
+        let (listener, addr) = target().await;
+        let mut post = params();
+        post.method = "POST".to_owned();
+        post.data = Some("{}".to_owned());
+        let entry = fetch_one_batch_url(format!("http://{addr}/"), &post).await;
+        assert!(entry["error"].is_string(), "{entry}");
+        assert!(untouched(&listener).await, "the target was reached");
+    }
+}

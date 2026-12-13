@@ -90,3 +90,38 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(url: String) -> SubmitConfig {
+        SubmitConfig {
+            url,
+            field_args: Vec::new(),
+            csrf_from: None,
+            show_headers: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_form_page_on_loopback_is_refused_and_never_reached() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let error = cmd_submit(&config(format!("http://{addr}/form")))
+            .await
+            .expect_err("a loopback form page is refused");
+        assert!(format!("{error:#}").contains("denied range"), "{error:#}");
+        let reached =
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept()).await;
+        assert!(reached.is_err(), "the target was reached");
+    }
+
+    #[tokio::test]
+    async fn a_form_page_on_the_metadata_address_is_refused() {
+        let error = cmd_submit(&config("http://169.254.169.254/latest/".to_owned()))
+            .await
+            .expect_err("the metadata address is refused");
+        assert!(format!("{error:#}").contains("denied range"), "{error:#}");
+    }
+}
