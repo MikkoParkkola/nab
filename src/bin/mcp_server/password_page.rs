@@ -35,7 +35,7 @@ pub(crate) struct PasswordPage {
 
 impl Drop for PasswordPage {
     fn drop(&mut self) {
-        self.stop.send_replace(true);
+        // MUTATION (red/ branch only): drop no longer signals the stop.
     }
 }
 
