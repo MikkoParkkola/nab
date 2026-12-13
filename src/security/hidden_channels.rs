@@ -312,6 +312,8 @@ fn remove_ranges(body: &str, cuts: &[Range<usize>]) -> String {
 fn token_spans(body: &str) -> Vec<Range<usize>> {
     let is_delimiter =
         |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '[' | ']' | '`');
+    let enclosed = enclosed_spans(body);
+    let mut next = 0;
     let mut spans = Vec::new();
     let mut start: Option<usize> = None;
     let mut depth = 0usize;
@@ -321,6 +323,20 @@ fn token_spans(body: &str) -> Vec<Range<usize>> {
         }
     };
     for (at, c) in body.char_indices() {
+        // A quoted or bracketed destination is one span, whatever it holds.
+        while next < enclosed.len() && at >= enclosed[next].end {
+            next += 1;
+        }
+        if let Some(inside) = enclosed.get(next).filter(|r| at >= r.start) {
+            if at == inside.start {
+                if let Some(from) = start.take() {
+                    close(from, at);
+                }
+                depth = 0;
+                close(inside.start, inside.end);
+            }
+            continue;
+        }
         let ends = is_delimiter(c)
             || match (start, c) {
                 (None, '(' | ')') => true,
@@ -345,6 +361,41 @@ fn token_spans(body: &str) -> Vec<Range<usize>> {
     }
     if let Some(from) = start {
         close(from, body.len());
+    }
+    spans
+}
+
+/// The interiors of every quoted attribute value (`= "..."` or `= '...'`) and
+/// every angle-bracketed markdown destination (`](<...>)`), in order. Each
+/// is one destination: it may hold spaces, and quotes of the other kind.
+fn enclosed_spans(body: &str) -> Vec<Range<usize>> {
+    let bytes = body.as_bytes();
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let open = match bytes[at] {
+            b'=' => {
+                let mut quote = at + 1;
+                while bytes.get(quote).is_some_and(u8::is_ascii_whitespace) {
+                    quote += 1;
+                }
+                matches!(bytes.get(quote), Some(b'"' | b'\'')).then_some((quote, bytes[quote]))
+            }
+            b'<' if at > 0 && bytes[at - 1] == b'(' => Some((at, b'>')),
+            _ => None,
+        };
+        let Some((open_at, closer)) = open else {
+            at += 1;
+            continue;
+        };
+        match bytes[open_at + 1..].iter().position(|b| *b == closer) {
+            Some(offset) => {
+                let end = open_at + 1 + offset;
+                spans.push(open_at + 1..end);
+                at = end + 1;
+            }
+            None => at += 1,
+        }
     }
     spans
 }
