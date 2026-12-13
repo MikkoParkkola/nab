@@ -96,7 +96,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   response is the status (202 or 405) and the header, and `nab fetch` used to
   return that as content. It gets the same named error, or browser
   render, as a Cloudflare or DataDome challenge. The header is read without
-  `--headers`. A page with `gokuProps` is replayed as before. When `nab fetch`
+  `--headers`. A page with `gokuProps` is replayed as before. The header
+  counts however much text the response holds, and `--waf-mode replay`, `js`
+  and `browser` end with the same named error instead of a solver error or the
+  challenge as output. When `nab fetch`
   judges a detected challenge, a body that cannot be converted to text now
   counts as having no text (it used to stop the fetch with the conversion
   error); a page that is let through still reports that error.

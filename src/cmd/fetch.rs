@@ -441,6 +441,13 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 challenge_vendor(&kind),
                 cfg.waf_mode.as_str()
             );
+            // A header-declared AWS challenge has nothing to replay, no js to
+            // run and nothing a manual solve could hand back: the explicit modes
+            // end with the named error instead of the generic solver one or
+            // the challenge as output.
+            if let Some(error) = declared_challenge_error(&kind, cfg.waf_mode) {
+                return Err(error);
+            }
             // Replay tier (explicit `--waf-mode replay` only).
             if matches!(cfg.waf_mode, WafMode::Replay)
                 && let Err(e) = nab::waf::solve_replay(&kind)
@@ -916,6 +923,16 @@ async fn decide_waf(
     if cfg.waf_mode != WafMode::Auto {
         return Ok(WafOutcome::Continue);
     }
+    // The header is AWS's own word that this response is the challenge: it
+    // goes straight to the render-or-error decision, whatever its body holds.
+    if matches!(kind, nab::waf::ChallengeKind::AwsWafDeclared) {
+        return Ok(waf_outcome(
+            Some(kind),
+            cfg.waf_mode,
+            true,
+            render_availability(cfg, session_cookies),
+        ));
+    }
     // A metadata-only Next.js shell is repaired by chunk recovery in the normal
     // path below, so a widget marker on it must not reject it first. A
     // confirmed whole-page interstitial is never exempted: it may carry an empty
@@ -1030,8 +1047,19 @@ fn declared_challenge_error(
     kind: &nab::waf::ChallengeKind,
     mode: WafMode,
 ) -> Option<anyhow::Error> {
-    let _ = (kind, mode);
-    None
+    if !matches!(kind, nab::waf::ChallengeKind::AwsWafDeclared)
+        || !matches!(mode, WafMode::Replay | WafMode::Js | WafMode::Browser)
+    {
+        return None;
+    }
+    Some(anyhow::anyhow!(challenge_message(
+        kind,
+        &format!(
+            "the response is the challenge itself, and --waf-mode {} cannot get past it. Without --waf-mode (auto), nab renders it in a browser when a CDP endpoint is configured.",
+            mode.as_str()
+        ),
+        false,
+    )))
 }
 
 fn challenge_vendor(kind: &nab::waf::ChallengeKind) -> &'static str {
