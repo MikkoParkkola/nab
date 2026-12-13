@@ -209,6 +209,23 @@ fn a_closed_stdout_is_still_a_quiet_success() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
+/// Whether `captured` holds at least `wanted` of the server's allowlist
+/// warnings, waiting up to ten seconds for the stderr reader to catch up.
+fn wait_for_warnings(captured: &std::sync::Mutex<String>, wanted: usize) -> bool {
+    let count = || {
+        captured
+            .lock()
+            .expect("stderr buffer")
+            .matches("malformed allowlist entry")
+            .count()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while count() < wanted && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    count() >= wanted
+}
+
 /// Runs the MCP server through `initialize` and two `fetch` calls with `sink`
 /// as its stderr, and returns what it wrote there (captured for a writable
 /// stderr only). A malformed allowlist entry makes every `fetch` call log a
@@ -291,13 +308,6 @@ fn mcp_fetch_calls(sink: Sink) -> String {
     let init_reply = wait(1);
     assert!(init_reply.get("error").is_none(), "{init_reply}");
     send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
-    let warnings = || {
-        captured
-            .lock()
-            .expect("stderr buffer")
-            .matches("malformed allowlist entry")
-            .count()
-    };
     for (index, id) in [2_u32, 3].into_iter().enumerate() {
         send(&call(id));
         let reply = wait(id);
@@ -306,13 +316,8 @@ fn mcp_fetch_calls(sink: Sink) -> String {
         assert!(reply["result"].to_string().contains("hello"), "{reply}");
         if matches!(sink, Sink::Writable) {
             // Each call writes its own warning, not just one somewhere in the session.
-            let wanted = index + 1;
-            let deadline = std::time::Instant::now() + Wait::from_secs(10);
-            while warnings() < wanted && std::time::Instant::now() < deadline {
-                std::thread::sleep(Wait::from_millis(50));
-            }
             assert!(
-                warnings() >= wanted,
+                wait_for_warnings(&captured, index + 1),
                 "call {id} wrote no new warning: {}",
                 captured.lock().expect("stderr buffer")
             );
