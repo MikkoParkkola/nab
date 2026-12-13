@@ -452,6 +452,46 @@ async fn the_instagram_rule_renders_an_oembed_reply() {
     assert_eq!(content.metadata.platform, "Instagram");
 }
 
+/// A statically compiled MDX page: the data block holds only metadata, so the
+/// text lives in a content chunk that nab finds through the webpack runtime
+/// and the page component (three more requests, all to the bench).
+#[tokio::test]
+async fn webpack_content_chunk_is_followed_to_the_text() {
+    let js = "application/javascript";
+    let bench = Bench::routed(vec![
+        Route::ok(
+            "/_next/static/chunks/webpack-aaa111.js",
+            js,
+            include_str!("fixtures/bench/webpack-runtime.js"),
+        ),
+        Route::ok(
+            "/_next/static/chunks/pages/blog/post-bbb222.js",
+            js,
+            include_str!("fixtures/bench/page-component.js"),
+        ),
+        Route::ok(
+            "/_next/static/chunks/264.cc333dd.js",
+            js,
+            include_str!("fixtures/bench/content-chunk.js"),
+        ),
+    ]);
+    let recovered = nab::util::recover_nextjs_chunks(
+        &bench_client(&bench),
+        include_str!("fixtures/bench/next-mdx.html"),
+        &format!("http://{ORIGIN_HOST}/blog/bench-post"),
+    )
+    .await
+    .unwrap_or_else(|| panic!("no recovery; requests: {:?}", bench.requests()));
+    bench.assert_no_unmapped();
+    assert_eq!(bench.requests().len(), 3, "{:?}", bench.requests());
+    assert!(recovered.contains("BENCH-WEBPACK-MARKER"), "{recovered}");
+    assert!(
+        recovered.contains("A second paragraph follows"),
+        "{recovered}"
+    );
+    assert!(!recovered.contains(FALLBACK_ONLY), "{recovered}");
+}
+
 /// The proof the bench is closed: a request the routes do not map is
 /// answered 599, recorded, and fails `assert_no_unmapped`.
 #[test]
