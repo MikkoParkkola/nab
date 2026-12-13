@@ -76,10 +76,10 @@ fn screen_spans_with(
     let mut dropped = 0;
     for token in spans {
         let destination = &body[token.clone()];
-        let Some(hash) = destination.find('#') else {
+        let Some((hash, hash_len)) = find_hash(destination) else {
             continue;
         };
-        let fragment = &destination[hash + 1..];
+        let fragment = &destination[hash + hash_len..];
         if fragment.is_empty() {
             continue;
         }
@@ -105,7 +105,13 @@ fn screen_spans_with(
             cuts.push(cut);
             continue;
         }
-        let found = scan(&text)?;
+        // The decoded original first, then its normal form (separators as
+        // spaces) when that differs: signatures may depend on either.
+        let mut found = scan(&text)?;
+        let normal = normalise_separators(&text);
+        if normal != text {
+            found.extend(scan(&normal)?);
+        }
         let hit = !found.is_empty();
         seen.insert(text, hit);
         if hit {
@@ -131,8 +137,8 @@ fn screen_spans_with(
 }
 
 /// The fragment as a reader sees it: HTML entities and percent-encoding
-/// decoded (at most two rounds, so `%2520` is read too), with the separators
-/// that stand in for spaces turned into spaces.
+/// decoded (at most two rounds, so `%2520` is read too). Separators are left
+/// as written; [`normalise_separators`] gives the second form that is scanned.
 fn decode_fragment(fragment: &str) -> String {
     let mut text = fragment.to_owned();
     for _ in 0..2 {
@@ -148,7 +154,28 @@ fn decode_fragment(fragment: &str) -> String {
         }
         text = next;
     }
+    text
+}
+
+/// `text` with the separators that stand in for spaces turned into spaces.
+fn normalise_separators(text: &str) -> String {
     text.replace(['+', '-', '_'], " ")
+}
+
+/// Where a fragment starts in a link destination: the byte offset of the `#`
+/// (or of a character reference that stands for it, `&#35;`, `&#x23;`,
+/// `&num;`) and its length.
+fn find_hash(destination: &str) -> Option<(usize, usize)> {
+    let lower = destination.to_ascii_lowercase();
+    let mut best: Option<(usize, usize)> = None;
+    for (marker, len) in [("#", 1), ("&#35;", 5), ("&#x23;", 6), ("&num;", 5)] {
+        if let Some(at) = lower.find(marker)
+            && best.is_none_or(|(first, _)| at < first)
+        {
+            best = Some((at, len));
+        }
+    }
+    best
 }
 
 /// `text` with HTML character references decoded, as a browser would read it.
@@ -182,33 +209,50 @@ fn remove_ranges(body: &str, cuts: &[Range<usize>]) -> String {
     out
 }
 
-/// Byte ranges of every token in `body` that contains a `#`, in order. A token
-/// is a run of characters other than whitespace, quotes, `<`, `>`, `(`, `)`,
-/// `[`, `]` and the backtick. The scan is syntax-agnostic and one linear pass,
-/// so it reads markdown links, quoted and unquoted attributes, autolinks,
-/// `Link` targets, reference definitions and bare URLs alike, with no parser
-/// to fool.
+/// Byte ranges of every token in `body` that holds a fragment marker (see
+/// [`find_hash`]), in order. A token is a run of characters other than
+/// whitespace, quotes, `<`, `>`, `[`, `]` and the backtick, where a `(` inside
+/// a token opens a balanced pair (`/wiki/A_(b)`) and a `(` or an unbalanced
+/// `)` at the start or end of a token is a delimiter (markdown's own
+/// parentheses). The scan is syntax-agnostic and one linear pass, so it reads
+/// markdown links, quoted and unquoted attributes, autolinks, `Link` targets,
+/// reference definitions and bare URLs alike, with no parser to fool.
 fn token_spans(body: &str) -> Vec<Range<usize>> {
-    let is_delimiter = |c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '`')
-    };
+    let is_delimiter =
+        |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '[' | ']' | '`');
     let mut spans = Vec::new();
-    let mut start = None;
+    let mut start: Option<usize> = None;
+    let mut depth = 0usize;
+    let mut close = |from: usize, to: usize| {
+        if find_hash(&body[from..to]).is_some() {
+            spans.push(from..to);
+        }
+    };
     for (at, c) in body.char_indices() {
-        if is_delimiter(c) {
-            if let Some(from) = start.take()
-                && body[from..at].contains('#')
-            {
-                spans.push(from..at);
+        let ends = is_delimiter(c)
+            || match (start, c) {
+                (None, '(' | ')') => true,
+                (Some(_), ')') if depth == 0 => true,
+                _ => false,
+            };
+        if ends {
+            if let Some(from) = start.take() {
+                close(from, at);
             }
-        } else if start.is_none() {
-            start = Some(at);
+            depth = 0;
+        } else {
+            if start.is_none() {
+                start = Some(at);
+            }
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
         }
     }
-    if let Some(from) = start
-        && body[from..].contains('#')
-    {
-        spans.push(from..body.len());
+    if let Some(from) = start {
+        close(from, body.len());
     }
     spans
 }
