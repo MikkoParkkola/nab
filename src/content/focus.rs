@@ -134,10 +134,29 @@ fn split_sections(markdown: &str) -> Vec<Section> {
     let mut sections: Vec<Section> = Vec::new();
     let mut current = String::new();
     let mut current_level: u8 = 0;
+    let mut fence: Option<(char, usize)> = None;
     let mut i = 0;
 
     while i < lines.len() {
         let line = lines[i];
+        // Inside a fenced block every line is code, whatever it looks like.
+        if let Some(marker) = fence_marker(line) {
+            fence = match fence {
+                None => Some(marker),
+                Some((c, n)) if marker.0 == c && marker.1 >= n && is_bare_fence(line) => None,
+                keep => keep,
+            };
+            current.push_str(line);
+            current.push('\n');
+            i += 1;
+            continue;
+        }
+        if fence.is_some() {
+            current.push_str(line);
+            current.push('\n');
+            i += 1;
+            continue;
+        }
         let setext = lines.get(i + 1).and_then(|next| setext_level(line, next));
         if let Some(level) = heading_level(line).or(setext) {
             if !current.is_empty() {
@@ -165,16 +184,48 @@ fn split_sections(markdown: &str) -> Vec<Section> {
     sections
 }
 
-/// The level of a setext heading: `text` on one line and exactly ten `=` (1)
-/// or `-` (2) under it, the form `html2md` writes for `h1` and `h2`.
+/// The character and length of a code fence on this line (three or more
+/// backticks or tildes), if it is one.
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let c = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let len = trimmed.chars().take_while(|x| *x == c).count();
+    (len >= 3).then_some((c, len))
+}
+
+/// A fence line with nothing after the fence characters, which is the only
+/// kind that closes a block.
+fn is_bare_fence(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| trimmed.trim_start_matches(c).is_empty())
+}
+
+/// The level of a setext heading, by the CommonMark rule: a run of three or
+/// more `=` (level 1) or `-` (level 2), with only spaces around it, directly
+/// under a text line. A blank line above it, or a line that is itself a rule,
+/// makes it a thematic break instead.
 fn setext_level(text: &str, underline: &str) -> Option<u8> {
-    if text.trim().is_empty() {
+    let text = text.trim();
+    if text.is_empty()
+        || text
+            .chars()
+            .all(|c| matches!(c, '-' | '=' | '*' | '_' | ' '))
+    {
         return None;
     }
-    match underline.trim() {
-        "==========" => Some(1),
-        "----------" => Some(2),
-        _ => None,
+    let run = underline.trim();
+    if run.len() < 3 {
+        return None;
+    }
+    if run.chars().all(|c| c == '=') {
+        Some(1)
+    } else if run.chars().all(|c| c == '-') {
+        Some(2)
+    } else {
+        None
     }
 }
 

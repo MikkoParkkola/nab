@@ -1931,7 +1931,7 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
 /// `--focus`: keep only the sections matching the query, same as the MCP
 /// `focus` option. The result carries its own one-line note when nothing
 /// matched.
-fn apply_focus(markdown: &str, focus: Option<&str>) -> String {
+pub(super) fn apply_focus(markdown: &str, focus: Option<&str>) -> String {
     match focus {
         Some(query) => nab::content::focus::extract_focused(markdown, query).markdown,
         None => markdown.to_string(),
@@ -1961,8 +1961,8 @@ fn focus_refusal(cfg: &FetchConfig) -> Option<&'static str> {
         .output_file
         .as_deref()
         .is_some_and(|path| destination_for(path) == Destination::File);
-    (cfg.raw_html || byte_file).then_some(
-        "--focus works on text, so it cannot be used with --raw-html or a non-text -o file",
+    (cfg.raw_html || cfg.links || byte_file).then_some(
+        "--focus works on text sections, so it cannot be used with --raw-html, --links or a non-text -o file",
     )
 }
 
@@ -3307,7 +3307,7 @@ mod tests {
         cfg.focus = Some("refund window".to_owned());
         let browser = browser_config(&cfg, true);
         assert_eq!(browser.focus.as_deref(), Some("refund window"));
-        let shown = crate::cmd::browser::apply_browser_focus(&browser, &page);
+        let shown = apply_focus(&page, browser.focus.as_deref());
         assert!(shown.len() < page.len(), "the render path ignored --focus");
     }
 
