@@ -82,6 +82,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A failed connection now says which address the name resolved to
+  (`the name resolved to 104.21.2.51; connecting to 104.21.2.51:443 failed`),
+  and names AdGuard's block address (94.140.14.33) as a DNS filter that
+  probably blocks the site. Before, a filtered site failed with
+  `received fatal alert: InternalError`, which reads as a TLS bug. A URL typed
+  as an IP address only gets `connecting to <address> failed`, and requests a
+  proxy carries (`NO_PROXY` decides, per URL) or Tor name no address, because
+  the proxy resolves the host (MIK-9873).
 - A browser cookie load that fails for lack of a Keychain key is no longer
   silent in `nab fetch`. When encrypted cookies are skipped because the
   browser's Keychain item is unavailable or was not approved, nab logs one
