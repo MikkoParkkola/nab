@@ -2269,10 +2269,11 @@ pub(super) use super::non_empty;
 mod tests {
     use super::{
         FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat, PROXY_ENV_VARS,
-        RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, build_client,
-        build_fetch_diagnostics, challenge_page_is_empty, cookie_load_notice, cookie_report,
-        emptied_sections_diagnostic, enrich_with_ocr_using, json_output, render_blocker,
-        rendered_challenge_message, resolve_waf, still_a_challenge, waf_outcome,
+        RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, apply_focus, browser_config,
+        build_client, build_fetch_diagnostics, challenge_page_is_empty, cookie_load_notice,
+        cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal,
+        json_output, render_blocker, rendered_challenge_message, resolve_waf, shown_markdown,
+        still_a_challenge, stored_markdown, waf_outcome,
     };
 
     #[test]
