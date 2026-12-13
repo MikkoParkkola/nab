@@ -23,6 +23,8 @@ pub struct BrowserConfig {
     pub output_file: Option<PathBuf>,
     pub max_body: usize,
     pub max_output_tokens: Option<usize>,
+    /// Keep only the sections matching this query (`nab fetch --focus`).
+    pub focus: Option<String>,
     pub cdp_url: Option<String>,
     pub headers_env: String,
     pub wait_ms: u64,
@@ -306,6 +308,11 @@ fn parse_header_overrides(raw: &str) -> Result<Vec<(HeaderName, HeaderValue)>> {
             Ok((name, value))
         })
         .collect()
+}
+
+/// Keep only the sections matching the config's focus query. RED stub.
+pub(super) fn apply_browser_focus(_cfg: &BrowserConfig, markdown: &str) -> String {
+    markdown.to_string()
 }
 
 fn apply_browser_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {

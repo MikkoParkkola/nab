@@ -1161,6 +1161,7 @@ async fn run_cli() -> Result<()> {
                     output_file: output,
                     max_body,
                     max_output_tokens,
+                    focus: None,
                     cdp_url,
                     headers_env,
                     wait_ms,

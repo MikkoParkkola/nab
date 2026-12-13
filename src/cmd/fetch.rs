@@ -768,6 +768,7 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         output_file: cfg.output_file.clone(),
         max_body: cfg.max_body,
         max_output_tokens: cfg.max_output_tokens,
+        focus: None, // RED: the focus is not carried yet
         cdp_url: cfg.browser_cdp_url.clone(),
         headers_env: cfg.browser_headers_env.clone(),
         wait_ms: cfg.browser_wait_ms,
@@ -1807,6 +1808,24 @@ fn apply_focus(markdown: &str, focus: Option<&str>) -> String {
         Some(query) => nab::content::focus::extract_focused(markdown, query).markdown,
         None => markdown.to_string(),
     }
+}
+
+/// The page as stored (Hebb) and diffed. RED stub: still focused.
+fn stored_markdown(cfg: &FetchConfig, markdown: &str) -> String {
+    apply_output_token_budget(
+        &apply_focus(markdown, cfg.focus.as_deref()),
+        cfg.max_output_tokens,
+    )
+}
+
+/// The page as shown. RED stub: same as stored.
+fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
+    stored_markdown(cfg, markdown)
+}
+
+/// Why `--focus` cannot be combined with this fetch, if it cannot. RED stub.
+fn focus_refusal(_cfg: &FetchConfig) -> Option<&'static str> {
+    None
 }
 
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
@@ -2897,6 +2916,50 @@ mod tests {
         let out = apply_focus(&page, Some("refund window"));
         assert!(out.contains("refund window is thirty days"), "{out}");
         assert!(out.len() < page.len(), "{} !< {}", out.len(), page.len());
+    }
+
+    #[test]
+    fn what_is_stored_and_diffed_is_never_focused() {
+        let page = focus_fixture();
+        let mut cfg = base_cfg();
+        cfg.focus = Some("refund window".to_owned());
+        assert_eq!(stored_markdown(&cfg, &page), page);
+    }
+
+    #[test]
+    fn what_is_shown_is_focused() {
+        let page = focus_fixture();
+        let mut cfg = base_cfg();
+        cfg.focus = Some("refund window".to_owned());
+        let shown = shown_markdown(&cfg, &page);
+        assert!(shown.contains("refund window is thirty days"), "{shown}");
+        assert!(shown.len() < page.len());
+    }
+
+    #[test]
+    fn the_render_paths_carry_the_focus() {
+        let page = focus_fixture();
+        let mut cfg = base_cfg();
+        cfg.focus = Some("refund window".to_owned());
+        let browser = browser_config(&cfg, true);
+        assert_eq!(browser.focus.as_deref(), Some("refund window"));
+        let shown = super::browser::apply_browser_focus(&browser, &page);
+        assert!(shown.len() < page.len(), "the render path ignored --focus");
+    }
+
+    #[test]
+    fn focus_is_refused_with_raw_html_or_a_byte_for_byte_file() {
+        let mut cfg = base_cfg();
+        assert!(focus_refusal(&cfg).is_none());
+        cfg.focus = Some("q".to_owned());
+        assert!(focus_refusal(&cfg).is_none());
+        cfg.raw_html = true;
+        assert!(focus_refusal(&cfg).is_some());
+        cfg.raw_html = false;
+        cfg.output_file = Some(std::path::PathBuf::from("logo.png"));
+        assert!(focus_refusal(&cfg).is_some());
+        cfg.output_file = Some(std::path::PathBuf::from("page.md"));
+        assert!(focus_refusal(&cfg).is_none());
     }
 
     #[test]
