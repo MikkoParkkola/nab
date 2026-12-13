@@ -2104,8 +2104,9 @@ fn fetch_prints_server_header_and_cookie_text_only_after_the_screen() {
         );
     }
     // Each server-chosen field is shown as the screen's placeholder, on its
-    // own line: the Content-Type header, X-Note, and the cookie.
-    for prefix in ["content-type:", "x-note:", "note="] {
+    // own line: the Content-Type header, X-Note, and the cookie (whose whole
+    // name=value is replaced).
+    for prefix in ["content-type:", "x-note:"] {
         assert!(
             stdout.lines().any(
                 |line| line.contains(prefix) && line.contains("withheld by the content screen")
@@ -2113,4 +2114,9 @@ fn fetch_prints_server_header_and_cookie_text_only_after_the_screen() {
             "no screened {prefix} line: {stdout}"
         );
     }
+    let placeholders = stdout
+        .lines()
+        .filter(|line| line.contains("withheld by the content screen"))
+        .count();
+    assert!(placeholders >= 3, "{placeholders} screened lines: {stdout}");
 }
