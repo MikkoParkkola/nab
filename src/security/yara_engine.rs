@@ -324,14 +324,14 @@ pub fn guard_fetch_body(
     body: &str,
     config: &FetchGuardConfig,
 ) -> Result<GuardedBody, YaraEngineError> {
-    guard_fetch_body_with(body, config, false)
+    guard_fetch_body_with(body, *config, false)
 }
 
 /// [`guard_fetch_body`], with `injection_elsewhere` set when another screen
 /// already found an injection on the page (see [`redact_body_with`]).
 pub(crate) fn guard_fetch_body_with(
     body: &str,
-    config: &FetchGuardConfig,
+    config: FetchGuardConfig,
     injection_elsewhere: bool,
 ) -> Result<GuardedBody, YaraEngineError> {
     if config.bypass {
@@ -447,6 +447,7 @@ pub(crate) fn sanitized_banner(matches: &[SignatureMatch]) -> String {
     )
 }
 
+#[cfg(test)]
 fn redact_body(body: &str, matches: &[SignatureMatch]) -> (String, ScreenStats) {
     redact_body_with(body, matches, false)
 }

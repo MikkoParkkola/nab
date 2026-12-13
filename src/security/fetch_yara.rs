@@ -141,7 +141,7 @@ pub(crate) fn screen_server_text(
     // dropped at the work limit is not.
     let flagged = fragments.removed - fragments.dropped;
     let guarded =
-        crate::security::yara_engine::guard_fetch_body_with(&fragments.text, &config, flagged > 0)?;
+        crate::security::yara_engine::guard_fetch_body_with(&fragments.text, config, flagged > 0)?;
     audit_guard_result(&guarded, surface);
     let mut notices = Vec::new();
     notices.extend(crate::security::yara_engine::sanitize_notice(
@@ -265,6 +265,7 @@ fn audit_guard_result(guarded: &GuardedBody, surface: &str) {
 
 #[cfg(test)]
 mod round_tests {
+    use std::fmt::Write as _;
     /// MIK-8749 round 3: a code example is kept as documentation only when no
     /// injection is on the page, and a hidden fragment is an injection.
     #[test]
@@ -300,7 +301,7 @@ mod round_tests {
     fn a_benign_fragment_dropped_at_the_limit_does_not_stop_a_kept_example() {
         let mut body = String::new();
         for i in 0..=crate::security::hidden_channels::MAX_FRAGMENTS {
-            body.push_str(&format!("[l{i}](/p#section-{i}) "));
+            let _ = write!(body, "[l{i}](/p#section-{i}) ");
         }
         body.push_str("\n\n");
         body.push_str(EXAMPLE);
@@ -314,7 +315,7 @@ mod round_tests {
     fn the_scan_limit_notice_names_the_limit_that_applied() {
         let mut body = String::new();
         for i in 0..4200 {
-            body.push_str(&format!("[a{i}](/p#a{i}) "));
+            let _ = write!(body, "[a{i}](/p#a{i}) ");
         }
         let screened = super::screen_server_text(&body, "t", "https://e.com/", redact()).unwrap();
         let notice = screened.notices.join("\n");
