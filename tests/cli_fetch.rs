@@ -45,7 +45,7 @@ where
 {
     let response = response.as_ref().to_vec();
     let inspect = Mutex::new(Some(inspect_request));
-    let bench = Bench::with_handler(Arc::new(move |request: &str| {
+    let bench = Bench::one_shot(Arc::new(move |request: &str| {
         if let Some(inspect) = inspect.lock().unwrap().take() {
             inspect(request);
         }

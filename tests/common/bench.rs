@@ -6,8 +6,12 @@
 //! anything it does not map gets a 599 and is recorded, so a test that tries
 //! to leave the bench fails in [`Bench::assert_no_unmapped`].
 //!
-//! One request per connection (`Connection: close`), a read timeout, a 405 for
-//! `CONNECT`, and the listener shuts down when the [`Bench`] is dropped.
+//! One request per connection (`Connection: close`), a read timeout, a 405
+//! (recorded as unmapped) for anything but `GET`, and the listener shuts down
+//! when the [`Bench`] is dropped. A malformed, truncated or timed-out request,
+//! a failed write and (on [`Bench::one_shot`]) a second request are failures
+//! that [`Bench::wait_for_requests`] returns. Routes match path only; a test
+//! that cares about the query reads it from [`Bench::requests`].
 
 #![allow(dead_code)]
 
@@ -79,6 +83,16 @@ pub struct Bench {
 impl Bench {
     /// A proxy that answers every request with `handler`.
     pub fn with_handler(handler: Handler) -> Self {
+        Self::start(handler, false)
+    }
+
+    /// A proxy for a test that makes exactly one request: any later request
+    /// is answered 503 and recorded as a failure the waiter sees.
+    pub fn one_shot(handler: Handler) -> Self {
+        Self::start(handler, true)
+    }
+
+    fn start(handler: Handler, once: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the local bench proxy");
         listener
             .set_nonblocking(true)
@@ -101,12 +115,17 @@ impl Bench {
         );
         let accept = thread::spawn(move || {
             let (log, failures, done, stop) = shared;
+            let mut accepted = 0_usize;
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        accepted += 1;
+                        let extra = once && accepted > 1;
                         let (handler, log) = (Arc::clone(&handler), Arc::clone(&log));
                         let (failures, done) = (Arc::clone(&failures), Arc::clone(&done));
-                        thread::spawn(move || serve(stream, &handler, &log, &failures, &done));
+                        thread::spawn(move || {
+                            serve(stream, &handler, extra, &log, &failures, &done)
+                        });
                     }
                     Err(_) => thread::sleep(Duration::from_millis(10)),
                 }
@@ -125,7 +144,8 @@ impl Bench {
             let line = request.lines().next().unwrap_or_default();
             let mut parts = line.split(' ');
             let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            if method == "CONNECT" {
+            if method != "GET" {
+                // CONNECT (a tunnel) and any other verb leave the bench's mapped GET routes.
                 seen.lock().unwrap().push(line.to_string());
                 return http_bytes_response("405 Method Not Allowed", None, b"");
             }
@@ -198,25 +218,23 @@ impl Drop for Bench {
     }
 }
 
-/// Read one request, answer it, count it. Never panics: a handler panic is
-/// recorded and answered with 500.
-fn serve(
-    mut stream: TcpStream,
-    handler: &Handler,
-    log: &Mutex<Vec<String>>,
-    failures: &Mutex<Vec<String>>,
-    done: &AtomicUsize,
-) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+/// Read one whole request: the head, then `Content-Length` bytes of body.
+/// An empty, truncated, timed-out or over-limit request is an `Err` naming why.
+fn read_request(stream: &mut TcpStream) -> Result<String, String> {
     let mut request = Vec::new();
     let mut buffer = [0_u8; 4096];
-    while request.len() <= MAX_REQUEST {
-        let Ok(read) = stream.read(&mut buffer) else {
-            break;
-        };
+    loop {
+        if request.len() > MAX_REQUEST {
+            return Err("request over the size limit".to_string());
+        }
+        let read = stream
+            .read(&mut buffer)
+            .map_err(|error| format!("reading the request failed: {error}"))?;
         if read == 0 {
-            break;
+            return Err(format!(
+                "connection closed after {} request bytes",
+                request.len()
+            ));
         }
         request.extend_from_slice(&buffer[..read]);
         let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -232,23 +250,56 @@ fn serve(
             })
             .unwrap_or(0);
         if request.len() >= end + 4 + length {
-            break;
+            return Ok(String::from_utf8_lossy(&request).into_owned());
         }
     }
-    let text = String::from_utf8_lossy(&request).into_owned();
-    log.lock()
-        .unwrap()
-        .push(text.lines().next().unwrap_or_default().to_string());
-    let response = catch_unwind(AssertUnwindSafe(|| handler(&text))).unwrap_or_else(|panic| {
-        let message = panic
-            .downcast_ref::<&str>()
-            .map(|m| (*m).to_string())
-            .or_else(|| panic.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "test proxy panicked".to_string());
-        failures.lock().unwrap().push(message);
-        http_bytes_response("500 Internal Server Error", None, b"")
-    });
-    let _ = stream.write_all(&response);
-    let _ = stream.flush();
+}
+
+/// Read one request, answer it, count it. Never panics: a handler panic, a
+/// malformed request, an extra request on a one-shot proxy and a failed write
+/// are each recorded for the waiter.
+fn serve(
+    mut stream: TcpStream,
+    handler: &Handler,
+    extra: bool,
+    log: &Mutex<Vec<String>>,
+    failures: &Mutex<Vec<String>>,
+    done: &AtomicUsize,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let response = match read_request(&mut stream) {
+        Err(failure) => {
+            failures.lock().unwrap().push(failure);
+            http_bytes_response("400 Bad Request", None, b"")
+        }
+        Ok(text) => {
+            let line = text.lines().next().unwrap_or_default().to_string();
+            log.lock().unwrap().push(line.clone());
+            if extra {
+                failures
+                    .lock()
+                    .unwrap()
+                    .push(format!("unexpected extra request: {line}"));
+                http_bytes_response("503 Service Unavailable", None, b"")
+            } else {
+                catch_unwind(AssertUnwindSafe(|| handler(&text))).unwrap_or_else(|panic| {
+                    let message = panic
+                        .downcast_ref::<&str>()
+                        .map(|m| (*m).to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "test proxy panicked".to_string());
+                    failures.lock().unwrap().push(message);
+                    http_bytes_response("500 Internal Server Error", None, b"")
+                })
+            }
+        }
+    };
+    if let Err(error) = stream.write_all(&response).and_then(|()| stream.flush()) {
+        failures
+            .lock()
+            .unwrap()
+            .push(format!("writing the response failed: {error}"));
+    }
     done.fetch_add(1, Ordering::SeqCst);
 }

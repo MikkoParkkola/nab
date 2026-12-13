@@ -84,6 +84,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: bash scripts/install-vendor-lint-cap.sh
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # The bench target builds only with its feature, so --all-targets skips it.
+      - run: cargo clippy --locked --features bench-offline --test bench_hermetic -- -D warnings
 
   test:
     name: Test (${{ matrix.name }})
@@ -201,7 +203,10 @@ jobs:
   # The hermetic bench (MIK-9961): synthetic pages through a local proxy, run
   # in a network namespace that holds a loopback interface and nothing else.
   # A request that tries to leave the machine cannot succeed, so a pass shows
-  # the extraction and injection-scan tests need no outbound network.
+  # the extraction and injection-scan tests need no outbound network (not that
+  # none was attempted; the bench proxy's request log covers proxied requests).
+  # The bench builds only with `--features bench-offline`, so the default test
+  # jobs never run it with network available.
   # (`unshare -rn` is refused on this runner by AppArmor; `sudo unshare -n`
   # works, see the probe of 2026-12-13.)
   bench-offline:
@@ -216,14 +221,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: bash scripts/install-vendor-lint-cap.sh
       - name: Build the bench
-        run: cargo test --locked --test bench_hermetic --no-run
+        run: cargo test --locked --features bench-offline --test bench_hermetic --no-run
         env:
           RUSTFLAGS: -Dwarnings
       - name: Run the bench with loopback only
         env:
           RUSTFLAGS: -Dwarnings
         run: |
-          bin=$(cargo test --locked --test bench_hermetic --no-run --message-format=json \
+          bin=$(cargo test --locked --features bench-offline --test bench_hermetic --no-run --message-format=json \
             | jq -r 'select(.executable != null and .target.name == "bench_hermetic") | .executable' \
             | tail -1)
           test -x "${bin}"
