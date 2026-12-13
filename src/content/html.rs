@@ -4724,7 +4724,10 @@ mod emptied_section_tests {
 
     // ── Pipeline and surfaces (E9-E11) ─────────────────────────────────────
 
-    use super::{HtmlConversionOptions, convert_html_with_sources, emptied_sections_warning};
+    use super::{
+        HtmlConversionOptions, convert_html_with_sources, detect_empty_spa_shell,
+        emptied_sections_warning, looks_like_js_shell,
+    };
     use crate::content::spa_extract::{SpaCandidate, SpaSource};
 
     fn convert(

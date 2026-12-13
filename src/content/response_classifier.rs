@@ -781,8 +781,8 @@ fn is_thin_content(html_len: usize, markdown_len: usize) -> bool {
 mod tests {
     use super::{
         AuthRequiredKind, BrowserChallengeKind, ResponseAnalysis, ResponseClass,
-        ResponseDiagnosticKind, classify_http_response, classify_obfuscated_content,
-        classify_response,
+        ResponseClassification, ResponseDiagnosticKind, classify_http_response,
+        classify_obfuscated_content, classify_response,
     };
 
     #[test]
