@@ -352,6 +352,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `check_url`, and the `Redirects` and `Route` types. `AcceleratedClient::new()`
   and its siblings are unchanged and unguarded: use `new_guarded` for any URL
   that user, page or redirect input can influence.
+- The library 1Password lookups (`OnePasswordAuth::get_credential_for_url`,
+  `get_all_credentials_for_url`, `get_totp`, and the login flow's own lookup)
+  now ignore a login saved only for a parent domain, such as `github.com` on
+  `gist.github.com`. `nab auth` and `nab login` ask first on a terminal and
+  otherwise refuse, naming the saved host. `nab fetch --1password` shows only
+  a login saved for the exact host. `nab otp` generates a one-time code only
+  for the saved host and, when only a parent-domain login exists, says which
+  host it is saved for. `nab login` asks about a parent-domain login only after
+  the login flow found no login saved for the host (a flow that cookie
+  authentication completes before the credential lookup never asks). The new public function `nab::login_needs_saved_login`
+  tells a caller that the login flow stopped for that reason.
 - Browser renders (`nab browser`, including through `--cdp-url` /
   `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
   separate browser context whose TCP traffic all goes through a proxy nab

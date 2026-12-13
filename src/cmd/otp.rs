@@ -20,8 +20,15 @@ pub fn cmd_otp(domain: &str) -> Result<()> {
         if let Some(expires) = otp.expires_in_seconds {
             outln!("   Expires in: {expires}s");
         }
+        // A code from SMS or email says nothing about the saved login: say so.
+        if let Some(note) = parent_login_note(&clean_domain) {
+            outln!("\n{note}");
+        }
     } else {
         outln!("❌ No OTP code found from any source");
+        if let Some(note) = parent_login_note(&clean_domain) {
+            outln!("\n{note}");
+        }
         outln!("\nSearched:");
         outln!("   1. 1Password TOTP");
         outln!("   2. SMS via Beeper");
@@ -29,4 +36,17 @@ pub fn cmd_otp(domain: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The note for a 1Password login saved for another host than `domain`:
+/// 1Password gives no code for it, and without the note it would look as if
+/// nothing was saved.
+fn parent_login_note(domain: &str) -> Option<String> {
+    if !nab::OnePasswordAuth::is_available() {
+        return None;
+    }
+    let logins = nab::OnePasswordAuth::new(None)
+        .get_all_logins_for_url(&format!("https://{domain}"))
+        .ok()?;
+    super::parent_login::otp_elsewhere_note(logins.first()?.host_check())
 }
