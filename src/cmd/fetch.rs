@@ -755,7 +755,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         &classification,
         gate_is_whole_page,
         cfg.waf_mode,
-        markdown && !cfg.links,
+        class_route_applies(markdown, cfg.links, &content_type),
         &render_availability(cfg, session_cookies),
     );
     let plain_chars = page_as_extracted.markdown.trim().chars().count();
@@ -1278,6 +1278,15 @@ struct RouteResult {
     notice: Option<String>,
     /// The screened render, when it ran and recovered the page.
     page: Option<super::browser::RenderedPage>,
+}
+
+/// Whether this fetch's output is a candidate for a class-driven render: an
+/// HTML document printed as markdown, not a link list or another content type.
+///
+/// RED stub (MIK-6331): ignores the content type.
+fn class_route_applies(markdown_output: bool, links: bool, content_type: &str) -> bool {
+    let _ = content_type;
+    markdown_output && !links
 }
 
 /// Whether the cookies of this fetch came from a profile the render browser
@@ -2583,10 +2592,10 @@ mod tests {
         ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat,
         PROXY_ENV_VARS, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, browser_config,
         build_client, build_fetch_diagnostics, challenge_page_is_empty, class_route,
-        cookie_load_notice, cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using,
-        gate_page_is_whole, json_output, llms_substitute, llms_txt_applies, media_fallback_notice,
-        render_availability, render_blocker, rendered_challenge_message, resolve_waf,
-        route_class_render, session_cookies_sent, still_a_challenge, waf_outcome,
+        class_route_applies, cookie_load_notice, cookie_report, emptied_sections_diagnostic,
+        enrich_with_ocr_using, gate_page_is_whole, json_output, llms_substitute, llms_txt_applies,
+        media_fallback_notice, render_availability, render_blocker, rendered_challenge_message,
+        resolve_waf, route_class_render, session_cookies_sent, still_a_challenge, waf_outcome,
     };
 
     /// A plain `GET` of one URL with every option at its default.
@@ -4138,5 +4147,43 @@ mod tests {
             ),
             ClassRoute::Render
         );
+    }
+
+    #[test]
+    fn a_class_render_applies_to_html_documents_only() {
+        assert!(class_route_applies(true, false, "text/html; charset=utf-8"));
+        assert!(class_route_applies(true, false, "application/xhtml+xml"));
+        assert!(!class_route_applies(true, false, "application/json"));
+        assert!(!class_route_applies(true, false, "text/plain"));
+        assert!(!class_route_applies(false, false, "text/html"));
+        assert!(!class_route_applies(true, true, "text/html"));
+    }
+
+    #[test]
+    fn a_short_page_without_gate_evidence_is_not_a_gate() {
+        let markdown = "# Pricing\n\nPlans start at five euros a month.";
+        let body = "<html><body><h1>Pricing</h1><p>Plans start at five euros a month.</p><div class='cf-turnstile'></div><script src='turnstile.js'></script></body></html>";
+        let found = classify_page(200, body, markdown);
+        assert!(found.has_class(ResponseClass::BotChallenge), "{found:?}");
+        // Short is not enough: the page also has to read like a gate.
+        assert!(!gate_page_is_whole(markdown));
+        assert_eq!(
+            class_route(
+                &found,
+                gate_page_is_whole(markdown),
+                WafMode::Auto,
+                true,
+                &RenderAvailability::Ready
+            ),
+            ClassRoute::Continue,
+            "a short pricing page with a widget keeps its result"
+        );
+        for gate in [
+            "Verify you are human",
+            "Sign in to continue",
+            "Checking your browser",
+        ] {
+            assert!(gate_page_is_whole(gate), "{gate}");
+        }
     }
 }

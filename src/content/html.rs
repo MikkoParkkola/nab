@@ -5104,4 +5104,16 @@ mod emptied_section_tests {
             "a readable body with a module widget is not a shell"
         );
     }
+
+    #[test]
+    fn an_empty_mount_beside_a_short_article_is_not_a_shell() {
+        let text = "A short note about the weekly meeting: Tuesday at ten, room four, bring the quarterly numbers.";
+        let html = format!(
+            "<html><head><title>Note</title><script type=\"module\" src=\"/widget.js\"></script></head><body><article><p>{text}</p></article><div id=\"root\"></div></body></html>"
+        );
+        assert!(
+            !looks_like_js_shell(&html, text),
+            "the body reads fine; the empty mount is only a widget slot"
+        );
+    }
 }

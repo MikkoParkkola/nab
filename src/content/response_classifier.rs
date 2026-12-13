@@ -1281,4 +1281,13 @@ mod tests {
         assert!(!found.has_terminal(), "{found:?}");
         assert!(found.wants_render());
     }
+
+    #[test]
+    fn rate_limit_evidence_beats_an_incidental_widget() {
+        let body = "<html><body><h1>Too many requests</h1><p>You are being rate limited, try again later.</p><div class='cf-turnstile'></div><script src='turnstile.js'></script></body></html>";
+        let found = classify_page(429, body, "Too many requests");
+        assert!(found.has_class(ResponseClass::RateLimited), "{found:?}");
+        assert!(found.has_terminal());
+        assert!(!found.wants_render(), "a rate limit is not rendered");
+    }
 }
