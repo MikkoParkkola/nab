@@ -58,7 +58,7 @@ pub(crate) fn screen_fragments_with(
     config: FetchGuardConfig,
     scan: impl FnMut(&str) -> Result<Vec<SignatureMatch>, YaraEngineError>,
 ) -> Result<FragmentScreen, YaraEngineError> {
-    screen_spans_with(body, &token_spans(body), config, scan)
+    screen_spans_with(body, &token_spans(body, true), config, true, scan)
 }
 
 /// The screen over the given destination `spans` of `body`.
@@ -66,6 +66,7 @@ fn screen_spans_with(
     body: &str,
     spans: &[Range<usize>],
     config: FetchGuardConfig,
+    links: bool,
     mut scan: impl FnMut(&str) -> Result<Vec<SignatureMatch>, YaraEngineError>,
 ) -> Result<FragmentScreen, YaraEngineError> {
     let unchanged = || FragmentScreen {
@@ -83,6 +84,8 @@ fn screen_spans_with(
     // the same by the fragment as written, so a repeat is not decoded again.
     let mut seen: HashMap<String, bool> = HashMap::new();
     let mut raw_seen: HashMap<&str, bool> = HashMap::new();
+    let mut link_seen: HashMap<&str, bool> = HashMap::new();
+    let mut link_scans = 0usize;
     let (mut decoded_scans, mut plain_scans) = (0usize, 0usize);
     let mut matches: Vec<SignatureMatch> = Vec::new();
     let mut cuts: Vec<Range<usize>> = Vec::new();
@@ -91,6 +94,35 @@ fn screen_spans_with(
     let mut dropped_plain = 0;
     for token in spans {
         let destination = &body[token.clone()];
+        // The path and query of a link, decoded the way a server URL's are
+        // (the same function), before its fragment is looked at.
+        let before_fragment =
+            find_hash(destination).map_or(destination, |(hash, _)| &destination[..hash]);
+        if links && link_needs_decoding(before_fragment) {
+            let hit = if let Some(&hit) = link_seen.get(before_fragment) {
+                hit
+            } else if link_scans >= MAX_LINK_SCANS {
+                // Past the work cap a link is not scanned: it is dropped.
+                capped = true;
+                dropped += 1;
+                cuts.push(token.clone());
+                continue;
+            } else {
+                link_scans += 1;
+                let mut found = Vec::new();
+                for form in decoded_forms(before_fragment) {
+                    found.extend(scan(&form)?);
+                }
+                let hit = !found.is_empty();
+                matches.extend(found);
+                link_seen.insert(before_fragment, hit);
+                hit
+            };
+            if hit {
+                cuts.push(token.clone());
+                continue;
+            }
+        }
         let Some((hash, hash_len)) = find_hash(destination) else {
             continue;
         };
@@ -219,6 +251,26 @@ pub(crate) fn decoded_forms(text: &str) -> Vec<String> {
     forms
 }
 
+/// Most link destinations whose path and query are decoded and scanned in one
+/// response; later ones are dropped unscanned, as fragments are.
+pub(crate) const MAX_LINK_SCANS: usize = 4096;
+
+/// Whether a link destination (before its fragment) is worth decoding: an
+/// absolute or root-relative URL holding anything encoded or a separator that
+/// stands for a space.
+fn link_needs_decoding(destination: &str) -> bool {
+    (destination.contains("://") || destination.starts_with('/'))
+        && destination
+            .bytes()
+            .any(|b| matches!(b, b'%' | b'&' | b'-' | b'_' | b'+'))
+}
+
+/// A token is kept when it holds a fragment or a link whose path or query may
+/// hide an instruction.
+fn is_wanted(token: &str, links: bool) -> bool {
+    find_hash(token).is_some() || (links && link_needs_decoding(token))
+}
+
 /// Where a fragment starts in a link destination: the byte offset of the `#`
 /// (or of a character reference that stands for it: `&num;`, or a numeric
 /// reference to 35 in either base, with any leading zeros) and its length.
@@ -309,7 +361,7 @@ fn remove_ranges(body: &str, cuts: &[Range<usize>]) -> String {
 /// parentheses). The scan is syntax-agnostic and one linear pass, so it reads
 /// markdown links, quoted and unquoted attributes, autolinks, `Link` targets,
 /// reference definitions and bare URLs alike, with no parser to fool.
-fn token_spans(body: &str) -> Vec<Range<usize>> {
+fn token_spans(body: &str, links: bool) -> Vec<Range<usize>> {
     let is_delimiter =
         |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '[' | ']' | '`');
     let enclosed = enclosed_spans(body);
@@ -318,7 +370,7 @@ fn token_spans(body: &str) -> Vec<Range<usize>> {
     let mut start: Option<usize> = None;
     let mut depth = 0usize;
     let mut close = |from: usize, to: usize| {
-        if find_hash(&body[from..to]).is_some() {
+        if is_wanted(&body[from..to], links) {
             spans.push(from..to);
         }
     };
@@ -425,8 +477,12 @@ pub(crate) fn screen_url(
     config: FetchGuardConfig,
 ) -> Result<FragmentScreen, YaraEngineError> {
     // A server URL or a header value is screened as text: its tokens with a
-    // `#`, so a `Link` value keeps its `rel` parameters.
-    screen_fragments(url, config)
+    // `#`, so a `Link` value keeps its `rel` parameters. Its path and query
+    // are decoded by `guard_server_url` itself, which withholds the value.
+    let engine = crate::security::yara_engine::YaraEngine::default();
+    screen_spans_with(url, &token_spans(url, false), config, false, |fragment| {
+        Ok(engine.scan(fragment.as_bytes())?.matches)
+    })
 }
 
 #[cfg(test)]
