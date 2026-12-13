@@ -3923,10 +3923,10 @@ mod tests {
 
     #[tokio::test]
     async fn headers_dropped_on_the_way_out_stay_dropped_on_the_way_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         if environment_proxies_loopback() {
             return;
         }
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let target_url = Arc::new(Mutex::new(String::new()));
         let origin_final = Arc::new(Mutex::new(String::new()));
         let origin_hits = Arc::new(AtomicUsize::new(0));
