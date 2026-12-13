@@ -69,26 +69,29 @@ fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     let page = render_page(cfg).await?;
+    let budgeted = apply_browser_output_token_budget(&page.markdown, cfg.max_output_tokens);
     print_browser_output(
         cfg,
         &BrowserResponse {
             final_url: &page.final_url,
             title: &page.title,
             html_bytes: page.html.len(),
-            markdown: &page.markdown,
+            markdown: &budgeted,
             elapsed: page.elapsed,
             conversion_elapsed_ms: page.conversion_elapsed_ms,
         },
     )
 }
 
-/// A page the browser rendered, screened and budgeted, not yet printed. The
-/// caller decides how to print and save it.
+/// A page the browser rendered and screened, not yet budgeted or printed. The
+/// caller decides how to budget, print and save it.
 pub struct RenderedPage {
     pub markdown: String,
     pub html: String,
     pub final_url: String,
     pub title: String,
+    /// Extraction quality of the rendered page, for the caller's recovery check.
+    pub quality: Option<nab::content::quality::QualityScore>,
     pub(super) elapsed: Duration,
     pub(super) conversion_elapsed_ms: f64,
 }
@@ -147,7 +150,9 @@ pub async fn render_page(cfg: &BrowserConfig) -> Result<RenderedPage> {
     let converted = html_to_markdown(
         rendered.html.clone(),
         rendered.final_url.clone(),
-        cfg.format,
+        // Printing nothing is part of render_page's contract: the converter's
+        // page-count lines (full format only) would go to stdout.
+        OutputFormat::Compact,
         cfg.html_options,
     )
     .await?;
@@ -164,9 +169,10 @@ pub async fn render_page(cfg: &BrowserConfig) -> Result<RenderedPage> {
     {
         bail!(super::fetch::rendered_challenge_message(&kind));
     }
-    let guarded =
+    // The page is handed back screened but not budgeted: the caller compares
+    // it with the plain fetch's text before any budget and applies its own once.
+    let markdown =
         nab::security::guard_fetch_output(&converted.markdown, "cli_browser", &rendered.final_url)?;
-    let markdown = apply_browser_output_token_budget(&guarded, cfg.max_output_tokens);
     let elapsed = started.elapsed();
 
     Ok(RenderedPage {
@@ -174,6 +180,7 @@ pub async fn render_page(cfg: &BrowserConfig) -> Result<RenderedPage> {
         html: rendered.html,
         final_url: rendered.final_url,
         title: rendered.title,
+        quality: converted.quality,
         elapsed,
         conversion_elapsed_ms: converted.elapsed_ms,
     })
