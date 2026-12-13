@@ -140,18 +140,17 @@ fn split_sections(markdown: &str) -> Vec<Section> {
     while i < lines.len() {
         let line = lines[i];
         // Inside a fenced block every line is code, whatever it looks like.
-        if let Some(marker) = fence_marker(line) {
-            fence = match fence {
-                None => Some(marker),
-                Some((c, n)) if marker.0 == c && marker.1 >= n && is_bare_fence(line) => None,
-                keep => keep,
-            };
+        if let Some(open) = fence {
+            if closes_fence(line, open) {
+                fence = None;
+            }
             current.push_str(line);
             current.push('\n');
             i += 1;
             continue;
         }
-        if fence.is_some() {
+        if let Some(open) = opens_fence(line) {
+            fence = Some(open);
             current.push_str(line);
             current.push('\n');
             i += 1;
@@ -184,49 +183,73 @@ fn split_sections(markdown: &str) -> Vec<Section> {
     sections
 }
 
-/// The character and length of a code fence on this line (three or more
-/// backticks or tildes), if it is one.
-fn fence_marker(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.trim_start();
-    let c = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))?;
-    let len = trimmed.chars().take_while(|x| *x == c).count();
-    (len >= 3).then_some((c, len))
+/// The line without its indent when that indent is at most three spaces (four
+/// or more, or a tab, makes the line indented code, never a fence).
+fn fence_indent(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches(' ');
+    ((line.len() - rest.len()) <= 3 && !rest.starts_with('\t')).then_some(rest)
 }
 
-/// A fence line with nothing after the fence characters, which is the only
-/// kind that closes a block.
-fn is_bare_fence(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed
-        .chars()
-        .next()
-        .is_some_and(|c| trimmed.trim_start_matches(c).is_empty())
+/// The marker and length of an opening code fence: three or more backticks or
+/// tildes after at most three spaces. A backtick fence's info string may not
+/// hold a backtick, which is what tells it from inline code.
+fn opens_fence(line: &str) -> Option<(char, usize)> {
+    let text = fence_indent(line)?;
+    let marker = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = text.chars().take_while(|c| *c == marker).count();
+    let rest = &text[run..];
+    (run >= 3 && !(marker == '`' && rest.contains('`'))).then_some((marker, run))
 }
 
-/// The level of a setext heading, by the `CommonMark` rule: a run of three or
-/// more `=` (level 1) or `-` (level 2), with only spaces around it, directly
-/// under a text line. A blank line above it, or a line that is itself a rule,
-/// makes it a thematic break instead.
+/// Whether `line` closes the block opened with `open`: the same marker, at
+/// least as long a run, after at most three spaces, and nothing but trailing
+/// whitespace.
+fn closes_fence(line: &str, open: (char, usize)) -> bool {
+    let Some(text) = fence_indent(line) else {
+        return false;
+    };
+    let run = text.chars().take_while(|c| *c == open.0).count();
+    run >= open.1 && text[run..].trim().is_empty()
+}
+
+/// The level of a setext heading: a run of `=` (level 1, one or more) or of
+/// `-` (level 2, three or more, so a short `-` line is not mistaken for a
+/// list marker), with at most three spaces before it and only spaces after,
+/// directly under a text line. A list item, a line that is itself a rule, or
+/// a blank line above makes it something else: a thematic break.
+///
+/// The heading text is the one line above the underline. `html2md` leaves no
+/// blank line between a paragraph and the heading that follows it, so taking
+/// the whole preceding paragraph would swallow that paragraph into the heading.
 fn setext_level(text: &str, underline: &str) -> Option<u8> {
     let text = text.trim();
     if text.is_empty()
+        || is_list_item(text)
         || text
             .chars()
             .all(|c| matches!(c, '-' | '=' | '*' | '_' | ' '))
     {
         return None;
     }
-    let run = underline.trim();
-    if run.len() < 3 {
-        return None;
-    }
-    if run.chars().all(|c| c == '=') {
+    let run = fence_indent(underline)?.trim_end();
+    if !run.is_empty() && run.chars().all(|c| c == '=') {
         Some(1)
-    } else if run.chars().all(|c| c == '-') {
+    } else if run.len() >= 3 && run.chars().all(|c| c == '-') {
         Some(2)
     } else {
         None
     }
+}
+
+/// A bullet (`-`, `*`, `+`) or numbered (`1.`, `1)`) list item.
+fn is_list_item(text: &str) -> bool {
+    let bullet = ["- ", "* ", "+ "].iter().any(|b| text.starts_with(b));
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    let numbered = digits > 0
+        && text[digits..]
+            .strip_prefix(['.', ')'])
+            .is_some_and(|rest| rest.starts_with(' '));
+    bullet || numbered
 }
 
 /// Parse a heading prefix and return its level (1–6), or `None`.
@@ -337,7 +360,8 @@ fn find_inline_link(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)>
     Some((close_bracket, open_paren, k))
 }
 
-/// Tokenise text into lowercase ASCII words (≥2 chars).
+/// Tokenise text into lowercase words: runs of letters and digits, one
+/// character or longer.
 fn tokenise(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -627,6 +651,45 @@ mod tests {
         assert_eq!(split_sections("Part\n--\nBody.").len(), 1);
         // Mixed characters are not an underline.
         assert_eq!(split_sections("Part\n-=-\nBody.").len(), 1);
+    }
+
+    /// The fence rules of `CommonMark`: at most three spaces of indent, a
+    /// closer of the same marker and at least the opener's length with nothing
+    /// after it, and no backtick in a backtick fence's info string.
+    #[test]
+    fn only_a_valid_fence_hides_headings() {
+        // Four spaces of indent is indented code, not a fence: the heading splits.
+        assert_eq!(split_sections("Intro.\n    ```\n## Real\nBody.").len(), 2);
+        // A shorter closer does not close a longer opener.
+        assert_eq!(
+            split_sections("Intro.\n````\n```\n## in\n````\n## Real\nBody.").len(),
+            2
+        );
+        // A closer with text after it does not close.
+        assert_eq!(
+            split_sections("Intro.\n```\n``` x\n## in\n```\n## Real\nBody.").len(),
+            2
+        );
+        // A backtick in the info string means inline code, not a fence.
+        assert_eq!(split_sections("Intro.\n```a`b\n## Real\nBody.").len(), 2);
+        // Three spaces of indent is still a fence.
+        assert_eq!(split_sections("Intro.\n   ```\n## in\n   ```\n").len(), 1);
+    }
+
+    #[test]
+    fn a_list_item_over_a_dash_line_is_not_a_heading() {
+        assert_eq!(split_sections("- item\n---\nBody.").len(), 1);
+        assert_eq!(split_sections("1. item\n---\nBody.").len(), 1);
+        assert_eq!(split_sections("* item\n===\nBody.").len(), 1);
+    }
+
+    #[test]
+    fn a_short_equals_underline_is_a_heading_and_a_short_dash_line_is_not() {
+        let equals = split_sections("Intro.\nTitle\n=\nBody.");
+        assert_eq!(equals.len(), 2);
+        assert_eq!(equals[1].level, 1);
+        assert_eq!(split_sections("Intro.\nTitle\n-\nBody.").len(), 1);
+        assert_eq!(split_sections("Intro.\nTitle\n----\nBody.").len(), 2);
     }
 
     #[test]

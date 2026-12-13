@@ -1953,8 +1953,9 @@ fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
     )
 }
 
-/// Why `--focus` cannot be combined with this fetch, if it cannot: the
-/// output is the wire bytes, so there are no sections to choose from.
+/// Why `--focus` cannot be combined with this fetch, if it cannot: there are
+/// no text sections to choose from. `--raw-html` and a byte-for-byte `-o` file
+/// output the wire bytes, and `--links` prints a link list, not the page.
 /// `byte_file` is whether `-o` names a byte-for-byte file, already worked out
 /// by the caller.
 fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
