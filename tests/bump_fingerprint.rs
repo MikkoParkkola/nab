@@ -1,5 +1,5 @@
 //! The bump-fingerprint workflow's rewrite of the bundled browser versions
-//! (MIK-11367). The workflow runs scripts/bump_fingerprint.py; this runs the
+//! (MIK-11367). The workflow runs `scripts/bump_fingerprint.py`; this runs the
 //! same script on a copy of the real source file with fixture versions, so a
 //! rewrite that deletes a field, or leaves the list unchanged, fails here
 //! before it reaches a weekly bump. The fixture versions are newer than any
@@ -117,11 +117,9 @@ fn a_bump_updates_chrome_and_firefox_and_keeps_safari() {
         ]
     );
     // Safari is not a bumped field: its list is exactly what it was.
-    assert_eq!(
-        list(&run.rewritten, "safari"),
-        list(&run.original, "safari")
-    );
-    assert!(!list(&run.rewritten, "safari").is_empty());
+    let safari = list(&run.rewritten, "safari");
+    assert!(!safari.is_empty(), "the Safari list is empty");
+    assert_eq!(safari, list(&run.original, "safari"));
 
     // The three lists still close, and the stamp moved.
     assert_eq!(run.rewritten.matches(&format!("\n{CLOSER}")).count(), 3);
@@ -146,7 +144,7 @@ fn a_comment_after_a_closing_line_does_not_swallow_the_next_list() {
         edited
     });
     let safari = list(&run.rewritten, "safari");
-    assert!(!safari.is_empty());
+    assert!(!safari.is_empty(), "the Safari list is empty");
     assert_eq!(safari, list(&run.original, "safari"));
     assert_eq!(list(&run.rewritten, "firefox").lines().count(), 4);
     assert!(run.rewritten.contains("            ], // newest first\n"));
