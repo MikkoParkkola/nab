@@ -514,6 +514,42 @@ mod tests {
         }
     }
 
+    /// MIK-8749 round 3: ordinary anchors (`#a12`, `#top`) cannot hold an
+    /// instruction and do not use up the scan budget, so a long page of them
+    /// keeps its anchors and still gets a hidden instruction removed.
+    #[test]
+    fn plain_anchors_do_not_use_up_the_scan_budget() {
+        let mut body = String::new();
+        for i in 0..400 {
+            let _ = write!(body, "[n{i}](/x#a{i}) ");
+        }
+        let _ = write!(body, "[bad](/y#{PAYLOAD_ENCODED})");
+        let screen = screen_fragments(&body, REDACT).unwrap();
+        assert_eq!(screen.dropped, 0, "{}", screen.dropped);
+        assert_eq!(screen.removed, 1);
+        assert!(screen.text.contains("(/x#a399)"), "an anchor was dropped");
+        assert!(!screen.text.contains("previous"), "the instruction stayed");
+    }
+
+    /// MIK-8749 round 3: a repeated fragment is decoded and scanned once,
+    /// decided before any decoding.
+    #[test]
+    fn a_repeated_fragment_is_scanned_once() {
+        let body = (0..50)
+            .map(|i| format!("[l{i}](/p{i}#{PAYLOAD_ENCODED})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut scans = 0;
+        let screen = screen_fragments_with(&body, REDACT, |_| {
+            scans += 1;
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert_eq!(screen.removed, 0);
+        // The decoded original and its normal form, once each.
+        assert_eq!(scans, 2, "{scans}");
+    }
+
     /// MIK-8749 round 3: the path and query of a server URL are decoded and
     /// normalised the way a fragment is.
     #[test]
