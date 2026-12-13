@@ -1507,15 +1507,16 @@ where
     })
 }
 
-/// Whether a 429 is a final rate limit for the automatic renders. A challenge
-/// the response declares in its own header (an AWS WAF challenge) still goes to
-/// the challenge route.
+/// Whether a 429 is a final rate limit for the automatic renders. A confirmed
+/// whole-page challenge (including one the response declares in its own header)
+/// goes to the challenge route whatever wording it carries; a widget on a
+/// rate-limit page does not.
 fn rate_limit_is_final(
     status: u16,
     body: &str,
     challenge: Option<&nab::waf::ChallengeKind>,
 ) -> bool {
-    !matches!(challenge, Some(nab::waf::ChallengeKind::AwsWafDeclared))
+    !challenge.is_some_and(|kind| is_full_page_interstitial(kind, body))
         && is_rate_limited(status, body)
 }
 
