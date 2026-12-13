@@ -696,6 +696,25 @@ mod tests {
         assert!(seen.iter().any(|t| t == "a b c d"), "{seen:?}");
     }
 
+    /// MIK-8749 round 4: any numeric reference to `#`, with leading zeros, in
+    /// either base and with or without the semicolon, opens a fragment.
+    #[test]
+    fn numeric_references_to_a_hash_of_any_spelling_open_a_fragment() {
+        let p = PAYLOAD_ENCODED;
+        for marker in [
+            "&#00035;",
+            "&#x00023;",
+            "&#X23;",
+            "&#35",
+            "&#0000000035;",
+            "&NUM;",
+        ] {
+            let body = format!("<a href=\"/x{marker}{p}\">t</a>");
+            let screen = screen_fragments(&body, REDACT).unwrap();
+            assert_eq!(screen.text, "<a href=\"/x\">t</a>", "{marker}");
+        }
+    }
+
     /// MIK-8749 round 3: a `#` written as an HTML character reference still
     /// opens a fragment, and a URL may hold parentheses.
     #[test]
