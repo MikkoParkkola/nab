@@ -10,11 +10,22 @@ use nab::auth::{HostCheck, SavedLogin};
 /// The first login that may be used for the visited URL: an exact-host login
 /// as is, a parent-domain login only after the user agrees at a terminal.
 pub fn choose(logins: Vec<SavedLogin>) -> Result<Option<SavedLogin>> {
-    let Some(login) = logins.into_iter().next() else {
+    let checks: Vec<HostCheck> = logins.iter().map(|l| l.host_check().clone()).collect();
+    let Some(at) = pick_login(&checks) else {
+        return Ok(None);
+    };
+    let Some(login) = logins.into_iter().nth(at) else {
         return Ok(None);
     };
     allow(login.host_check(), ask_on_terminal)?;
     Ok(Some(login))
+}
+
+/// Which login to use: the first exact-host one wherever it sits in the list,
+/// else the first of the rest (which then needs the user's agreement).
+fn pick_login(checks: &[HostCheck]) -> Option<usize> {
+    // Stub (MIK-11345 RED): the first login, whatever its host check.
+    (!checks.is_empty()).then_some(0)
 }
 
 /// `Ok` when the login's host check lets it be used, else the refusal.
@@ -81,10 +92,12 @@ fn ask_on_terminal(saved_host: &str, visited_host: &str) -> bool {
 mod tests {
     use super::*;
 
+    // Two hosts that are not substrings of each other, so a test can tell the
+    // saved host from the visited one.
     fn parent() -> HostCheck {
         HostCheck::Confirm {
-            saved_host: "github.com".into(),
-            visited_host: "gist.github.com".into(),
+            saved_host: "accounts.example.org".into(),
+            visited_host: "app.example.org".into(),
         }
     }
 
@@ -96,8 +109,11 @@ mod tests {
     #[test]
     fn parent_login_without_confirmation_is_refused_naming_both_hosts() {
         let err = allow(&parent(), |_, _| false).unwrap_err().to_string();
-        assert!(err.contains("github.com"), "{err}");
-        assert!(err.contains("gist.github.com"), "{err}");
+        assert!(
+            err.contains("saved for accounts.example.org, not app.example.org"),
+            "{err}"
+        );
+        assert!(err.contains("save a login for app.example.org"), "{err}");
     }
 
     #[test]
@@ -110,7 +126,10 @@ mod tests {
         assert!(used.is_ok());
         assert_eq!(
             asked,
-            Some(("github.com".to_owned(), "gist.github.com".to_owned()))
+            Some((
+                "accounts.example.org".to_owned(),
+                "app.example.org".to_owned()
+            ))
         );
     }
 
@@ -118,8 +137,21 @@ mod tests {
     fn otp_note_names_both_hosts_only_for_a_parent_login() {
         assert_eq!(otp_elsewhere_note(&HostCheck::Exact), None);
         let note = otp_elsewhere_note(&parent()).expect("note");
-        assert!(note.contains("github.com"), "{note}");
-        assert!(note.contains("gist.github.com"), "{note}");
+        assert!(
+            note.contains("saved for accounts.example.org, not app.example.org"),
+            "{note}"
+        );
+        assert!(note.contains("save a login for app.example.org"), "{note}");
+    }
+
+    #[test]
+    fn an_exact_login_wins_wherever_it_sits_in_the_list() {
+        // MIK-11345 round 1: a parent-domain login ranked first must not be
+        // asked about or used while an exact-host login exists.
+        assert_eq!(pick_login(&[]), None);
+        assert_eq!(pick_login(&[HostCheck::Exact, parent()]), Some(0));
+        assert_eq!(pick_login(&[parent(), HostCheck::Exact]), Some(1));
+        assert_eq!(pick_login(&[parent(), parent()]), Some(0));
     }
 
     #[test]
