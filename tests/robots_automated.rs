@@ -329,7 +329,8 @@ mod watch {
                 .first()
                 .expect("no watch is registered: the add did not succeed")["last_check_at"]
                 .clone();
-            if let Some(left) = Duration::from_millis(1300).checked_sub(self.since.elapsed()) {
+            if let Some(left) = Duration::from_millis(1300).checked_sub(self.since.get().elapsed())
+            {
                 thread::sleep(left);
             }
             let _server = Reaped(

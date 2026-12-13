@@ -463,7 +463,7 @@ fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {
 pub async fn fetch_robots(
     client: &reqwest::Client,
     url: &str,
-    vet: &dyn Fn(&str) -> anyhow::Result<()>,
+    vet: &(dyn Fn(&str) -> anyhow::Result<()> + Sync),
 ) -> Fetched {
     let mut target = url.to_string();
     for _ in 0..=MAX_ROBOTS_REDIRECTS {
@@ -556,7 +556,7 @@ where
     B: Fn(&str, Hop) -> reqwest::RequestBuilder,
     P: Fn(String) -> PF,
     PF: Future<Output = ()>,
-    V: Fn(&str) -> anyhow::Result<()>,
+    V: Fn(&str) -> anyhow::Result<()> + Sync,
 {
     let first = url.to_string();
     let mut target = first.clone();
