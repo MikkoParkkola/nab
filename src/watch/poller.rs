@@ -15,6 +15,10 @@ use tracing::{info, warn};
 use super::diff::{diff_summary, extract_content, sha256_hex};
 use super::storage::{prune_snapshots, save_snapshot_body, save_watch};
 use super::types::{Watch, WatchEvent, WatchId, WatchSnapshot};
+use crate::robots::{Hop, Reason, RobotsCache, Sent, send_checked};
+
+/// Most redirects a poll follows.
+const MAX_REDIRECTS: usize = 5;
 
 /// Maximum concurrency for parallel polls.
 const MAX_CONCURRENT_POLLS: usize = 8;
@@ -87,13 +91,61 @@ pub async fn poll_one(
 
     match result {
         Err(e) => handle_fetch_error(watch, e.to_string(), storage_dir),
-        Ok(FetchOutcome::NotModified) => handle_not_modified(watch, storage_dir),
-        Ok(FetchOutcome::Backoff { status }) => handle_backoff(watch, status, storage_dir),
-        Ok(FetchOutcome::Body {
-            body,
-            etag,
-            last_modified,
-        }) => handle_body(watch, &body, etag, last_modified, storage_dir, snapshot_dir),
+        Ok(FetchOutcome::Skipped { url, reason }) => {
+            handle_robots_skip(watch, &url, reason, storage_dir)
+        }
+        Ok(outcome) => {
+            DISALLOWED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&watch.id);
+            match outcome {
+                FetchOutcome::NotModified => handle_not_modified(watch, storage_dir),
+                FetchOutcome::Backoff { status } => handle_backoff(watch, status, storage_dir),
+                FetchOutcome::Body {
+                    body,
+                    etag,
+                    last_modified,
+                } => handle_body(watch, &body, etag, last_modified, storage_dir, snapshot_dir),
+                FetchOutcome::Skipped { .. } => unreachable!("handled above"),
+            }
+        }
+    }
+}
+
+/// A poll robots.txt kept from requesting `url`. Not an error: no error
+/// count, no back-off. The first disallowed poll is reported as an event;
+/// the polls after it, while still disallowed, are quiet checks. An
+/// unreachable robots.txt is reported every time, as it may clear.
+fn handle_robots_skip(
+    mut watch: Watch,
+    url: &str,
+    reason: Reason,
+    storage_dir: &std::path::Path,
+) -> PollResult {
+    watch.last_check_at = Some(OffsetDateTime::now_utc());
+    let _ = save_watch(storage_dir, &watch);
+    let first = reason != Reason::Disallowed
+        || DISALLOWED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(watch.id.clone());
+    let event = if first {
+        warn!(id = %watch.id, url = %url, "robots.txt: {}", reason.describe());
+        WatchEvent::Error {
+            id: watch.id.clone(),
+            error: format!("{url}: {} (nab-watch)", reason.describe()),
+        }
+    } else {
+        WatchEvent::Checked {
+            id: watch.id.clone(),
+            changed: false,
+        }
+    };
+    PollResult {
+        id: watch.id.clone(),
+        event,
+        updated_watch: watch,
     }
 }
 
@@ -105,6 +157,12 @@ enum FetchOutcome {
     Backoff {
         status: u16,
     },
+    /// robots.txt keeps this poll from requesting `url` (the watch's URL or a
+    /// redirect target).
+    Skipped {
+        url: String,
+        reason: Reason,
+    },
     Body {
         body: bytes::Bytes,
         etag: Option<String>,
@@ -112,20 +170,52 @@ enum FetchOutcome {
     },
 }
 
+/// The robots.txt token the watcher goes by.
+const ROBOTS_AGENT: &str = "nab-watch";
+
+/// How long a watched site's robots.txt is kept: the poll interval is
+/// usually far shorter, and the site's own caching hint is at most a day
+/// (RFC 9309 2.4). An unreachable one is asked again at the next poll.
+const ROBOTS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+static ROBOTS: std::sync::LazyLock<RobotsCache> =
+    std::sync::LazyLock::new(|| RobotsCache::new(ROBOTS_TTL, Duration::ZERO));
+
+/// Watches whose last poll was skipped as disallowed: only the first of a run
+/// of such polls is reported as an event. In memory; a restart reports once
+/// more.
+static DISALLOWED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<WatchId>>> =
+    std::sync::LazyLock::new(Default::default);
+
 async fn fetch_with_conditional_get(
     client: &reqwest::Client,
     watch: &Watch,
 ) -> anyhow::Result<FetchOutcome> {
-    let mut req = client.get(&watch.url);
-
-    if let Some(etag) = &watch.last_etag {
-        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
-    }
-    if let Some(lm) = &watch.last_last_modified {
-        req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
-    }
-
-    let resp = req.send().await.context("HTTP request failed")?;
+    let build = |target: &str, _hop: Hop| {
+        let mut req = client.get(target);
+        if let Some(etag) = &watch.last_etag {
+            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        }
+        if let Some(lm) = &watch.last_last_modified {
+            req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
+        }
+        req
+    };
+    let sent = send_checked(
+        &ROBOTS,
+        ROBOTS_AGENT,
+        client,
+        &watch.url,
+        MAX_REDIRECTS,
+        build,
+        |_| async {},
+    )
+    .await;
+    let resp = match sent {
+        Sent::Response(resp) => resp,
+        Sent::Skipped { url, reason } => return Ok(FetchOutcome::Skipped { url, reason }),
+        Sent::Failed(e) => return Err(anyhow::Error::new(e).context("HTTP request failed")),
+    };
     let status = resp.status();
 
     if status == StatusCode::NOT_MODIFIED {
@@ -321,12 +411,43 @@ fn handle_body(
 
 // ─── HTTP client ──────────────────────────────────────────────────────────────
 
+/// A plain GET for registering a watch, through the same robots.txt check and
+/// redirect handling as a poll. A URL (or redirect target) robots.txt keeps
+/// the watcher from is refused with the reason.
+pub(super) async fn registration_get(url: &str) -> anyhow::Result<reqwest::Response> {
+    let client = build_watch_client();
+    let sent = send_checked(
+        &ROBOTS,
+        ROBOTS_AGENT,
+        &client,
+        url,
+        MAX_REDIRECTS,
+        |target, _hop| client.get(target),
+        |_| async {},
+    )
+    .await;
+    match sent {
+        Sent::Response(response) => Ok(response),
+        Sent::Skipped {
+            url: target,
+            reason: Reason::Disallowed,
+        } => anyhow::bail!(
+            "{target} is disallowed by robots.txt for {ROBOTS_AGENT}; not registering"
+        ),
+        Sent::Skipped { url: target, .. } => anyhow::bail!(
+            "robots.txt for {target} could not be fetched, so it is not registered; try again later"
+        ),
+        Sent::Failed(e) => Err(anyhow::Error::new(e)),
+    }
+}
+
 fn build_watch_client() -> reqwest::Client {
     crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .user_agent(WATCH_USER_AGENT)
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        // Redirects are followed in `send_checked`, so robots.txt is read for each target.
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("watch client builder should not fail with these settings")
 }
