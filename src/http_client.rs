@@ -1084,17 +1084,35 @@ impl AcceleratedClient {
         url: &str,
         options: SafeRequestOptions,
     ) -> Result<SafeFetchResponse> {
+        self.request_safe_with_gate(url, options, &NoGate, ReadBody::Always)
+            .await
+    }
+
+    /// [`Self::request_safe`] with a gate on every hop and a say in whether the
+    /// final body is read, validated under `options.ssrf_policy` all the same.
+    pub(crate) async fn request_safe_with_gate(
+        &self,
+        url: &str,
+        options: SafeRequestOptions,
+        gate: &dyn HopGate,
+        read_body: ReadBody,
+    ) -> Result<SafeFetchResponse> {
         let initial_policy = options.ssrf_policy.clone();
         let redirect_policy = options.ssrf_policy.clone();
-        self.request_safe_with_validators(
+        self.request_safe_gated(
             url,
             options,
             move |u: &Url| ssrf::validate_url_with_policy(u, &initial_policy),
             move |u: &Url| validate_redirect_target_and_pin_with_policy(u, &redirect_policy),
+            gate,
+            read_body,
         )
         .await
     }
 
+    /// [`Self::request_safe_gated`] with no gate and the caller's validators
+    /// (tests inject their own).
+    #[cfg(test)]
     async fn request_safe_with_validators<V, R>(
         &self,
         url: &str,

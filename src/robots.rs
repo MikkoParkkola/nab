@@ -12,7 +12,17 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
+use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use tokio::sync::Notify;
+use tokio::sync::futures::OwnedNotified;
+use url::Url;
+
+use crate::http_client::{
+    AcceleratedClient, BadLocation, HopGate, ReadBody, SafeFetchConfig, SafeFetchResponse,
+    SafeRequestOptions, TooManyRedirects,
+};
+use crate::ssrf::SsrfPolicy;
 
 /// The most origins a cache holds.
 const MAX_ORIGINS: usize = 4096;
@@ -24,7 +34,11 @@ pub const MAX_ROBOTS_BYTES: usize = 500 * 1024;
 #[derive(Debug, Clone)]
 struct Rule {
     allow: bool,
+    /// What is matched against the path (always starts with `/`).
     pattern: String,
+    /// What the rules are ranked by: the length of the value as written, so a
+    /// value `*`, matched as `/*`, still ranks as one character.
+    rank: usize,
 }
 
 /// The rules of the `User-agent` lines that precede them.
@@ -43,6 +57,26 @@ pub struct Robots {
     blocked: bool,
 }
 
+impl Rule {
+    /// The rule a value makes, read as Google's parser reads it (the de facto
+    /// standard): a value starting with `/` as written, one starting with `*`
+    /// as `/` + value but ranked by its own length, any other value (and an
+    /// empty one) says nothing.
+    fn from_value(allow: bool, value: &str) -> Option<Self> {
+        let written = normalise_path(value);
+        let pattern = match value.chars().next()? {
+            '/' => written.clone(),
+            '*' => format!("/{written}"),
+            _ => return None,
+        };
+        Some(Self {
+            allow,
+            pattern,
+            rank: written.len(),
+        })
+    }
+}
+
 impl Robots {
     /// Parse the text of a robots.txt.
     #[must_use]
@@ -52,7 +86,8 @@ impl Robots {
         // True once the last group has a rule: the next `User-agent` starts a
         // new group instead of joining it.
         let mut has_rules = false;
-        for line in text.lines() {
+        // A lone CR ends a line too (old Mac files).
+        for line in text.split(['\n', '\r']) {
             let line = line.split('#').next().unwrap_or("").trim();
             let Some((key, value)) = line.split_once(':') else {
                 continue;
@@ -78,11 +113,8 @@ impl Robots {
                     // `User-agent` line are ignored.
                     if let Some(group) = groups.last_mut() {
                         has_rules = true;
-                        if !value.is_empty() {
-                            group.rules.push(Rule {
-                                allow,
-                                pattern: normalise_path(value),
-                            });
+                        if let Some(rule) = Rule::from_value(allow, value) {
+                            group.rules.push(rule);
                         }
                     }
                 }
@@ -114,7 +146,7 @@ impl Robots {
     /// `path_and_query`.
     #[must_use]
     pub fn allows(&self, agent: &str, path_and_query: &str) -> bool {
-        let path = normalise_path(path_and_query);
+        let path = normalise_url_path(path_and_query);
         // robots.txt itself is always fetchable.
         if path == "/robots.txt" || path.starts_with("/robots.txt?") {
             return true;
@@ -140,7 +172,7 @@ impl Robots {
         let best = rules
             .into_iter()
             .filter(|rule| pattern_matches(&rule.pattern, &path))
-            .max_by_key(|rule| (rule.pattern.len(), rule.allow));
+            .max_by_key(|rule| (rule.rank, rule.allow));
         best.is_none_or(|rule| rule.allow)
     }
 }
@@ -187,6 +219,7 @@ pub fn normalise_path(path: &str) -> String {
         if byte == b'%'
             && let Some(decoded) = bytes
                 .get(i + 1..i + 3)
+                .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
                 .and_then(|hex| std::str::from_utf8(hex).ok())
                 .and_then(|hex| u8::from_str_radix(hex, 16).ok())
         {
@@ -207,16 +240,24 @@ pub fn normalise_path(path: &str) -> String {
     out
 }
 
-/// The text of a robots.txt body read up to [`MAX_ROBOTS_BYTES`]: when the cap
-/// cut the body (`truncated`), the partial final line is dropped.
-// RED stub: `truncated` is not read yet.
+/// A URL's path and query in the form the rules are compared in: as
+/// [`normalise_path`], and a literal `*` or `$` of the URL escaped, so that
+/// only a rule's own `*` and trailing `$` act as syntax and a rule's `%2A` or
+/// `%24` match the character itself.
 #[must_use]
-pub fn robots_text(body: &[u8], _truncated: bool) -> String {
-    let kept = if body.len() > MAX_ROBOTS_BYTES {
-        let head = &body[..MAX_ROBOTS_BYTES];
-        head.iter()
+pub fn normalise_url_path(path: &str) -> String {
+    normalise_path(path).replace('*', "%2A").replace('$', "%24")
+}
+
+/// The text of a robots.txt body (at most [`MAX_ROBOTS_BYTES`], as the caller
+/// capped it): when the cap cut it (`truncated`), a partial final line is
+/// dropped.
+#[must_use]
+pub fn robots_text(body: &[u8], truncated: bool) -> String {
+    let kept = if truncated && body.last() != Some(&b'\n') {
+        body.iter()
             .rposition(|&b| b == b'\n')
-            .map_or(&head[..0], |end| &head[..=end])
+            .map_or(&body[..0], |end| &body[..=end])
     } else {
         body
     };
@@ -250,7 +291,7 @@ pub enum StatusClass {
 }
 
 /// The redirects followed when fetching a robots.txt (RFC 9309 2.3.1.2).
-pub const MAX_ROBOTS_REDIRECTS: usize = 5;
+pub const MAX_ROBOTS_REDIRECTS: u32 = 5;
 
 /// Classify a robots.txt response status.
 #[must_use]
@@ -310,10 +351,20 @@ pub fn origin_and_path(url: &str) -> Option<(String, String)> {
     Some((origin, path))
 }
 
+/// One load of an origin's robots.txt, shared by the task doing it and every
+/// task waiting for it. The answer is delivered through the cell, not through
+/// the map, so it reaches the waiters whatever the TTL says.
+struct LoadCell {
+    done: Arc<Notify>,
+    /// `None` until the load finishes; then the policy (`None` inside: the
+    /// robots.txt could not be fetched).
+    result: Mutex<Option<Option<Arc<Robots>>>>,
+}
+
 /// One origin's entry.
 enum Slot {
-    /// Someone is fetching it; wait for the notification, then look again.
-    Loading(Arc<Notify>),
+    /// Someone is fetching it.
+    Loading(Arc<LoadCell>),
     /// `None`: the robots.txt could not be fetched.
     Ready {
         robots: Option<Arc<Robots>>,
@@ -325,7 +376,11 @@ enum Slot {
 pub struct RobotsCache {
     ttl: Duration,
     unreachable_ttl: Duration,
+    capacity: usize,
     slots: Mutex<HashMap<String, Slot>>,
+    /// Woken when an entry becomes evictable or goes away, for a new origin
+    /// that found every slot loading.
+    freed: Arc<Notify>,
 }
 
 impl std::fmt::Debug for RobotsCache {
@@ -334,22 +389,58 @@ impl std::fmt::Debug for RobotsCache {
     }
 }
 
-/// Clears a `Loading` slot and wakes its waiters if the loader is dropped
-/// before it stored an answer.
+/// The task that loads an origin. It stores the answer with [`Self::finish`];
+/// dropped without that (cancelled), it clears its own slot and wakes the
+/// waiters, one of whom loads instead.
 struct LoadGuard<'a> {
     cache: &'a RobotsCache,
-    origin: &'a str,
-    notify: Arc<Notify>,
+    origin: String,
+    cell: Arc<LoadCell>,
+    finished: bool,
+}
+
+impl LoadGuard<'_> {
+    /// Hand the answer to the waiters and keep it for `ttl`.
+    fn finish(mut self, robots: Option<Arc<Robots>>, ttl: Duration) {
+        self.finished = true;
+        *self
+            .cell
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(robots.clone());
+        let mut slots = self.cache.lock();
+        if self.owns(slots.get(&self.origin)) {
+            slots.insert(
+                self.origin.clone(),
+                Slot::Ready {
+                    robots,
+                    expires: Instant::now() + ttl,
+                },
+            );
+        }
+        drop(slots);
+        self.cell.done.notify_waiters();
+        self.cache.freed.notify_waiters();
+    }
+
+    /// Whether `slot` is this guard's own load, not a newer one.
+    fn owns(&self, slot: Option<&Slot>) -> bool {
+        matches!(slot, Some(Slot::Loading(cell)) if Arc::ptr_eq(cell, &self.cell))
+    }
 }
 
 impl Drop for LoadGuard<'_> {
     fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
         let mut slots = self.cache.lock();
-        if matches!(slots.get(self.origin), Some(Slot::Loading(_))) {
-            slots.remove(self.origin);
+        if self.owns(slots.get(&self.origin)) {
+            slots.remove(&self.origin);
         }
         drop(slots);
-        self.notify.notify_waiters();
+        self.cell.done.notify_waiters();
+        self.cache.freed.notify_waiters();
     }
 }
 
@@ -362,17 +453,14 @@ impl RobotsCache {
     }
 
     /// [`Self::new`] holding at most `capacity` origins.
-    // RED stub: the bound is not applied yet.
     #[must_use]
-    pub(crate) fn with_capacity(
-        ttl: Duration,
-        unreachable_ttl: Duration,
-        _capacity: usize,
-    ) -> Self {
+    pub(crate) fn with_capacity(ttl: Duration, unreachable_ttl: Duration, capacity: usize) -> Self {
         Self {
             ttl,
             unreachable_ttl,
+            capacity: capacity.max(1),
             slots: Mutex::new(HashMap::new()),
+            freed: Arc::new(Notify::new()),
         }
     }
 
@@ -399,32 +487,62 @@ impl RobotsCache {
         let Some((origin, path)) = origin_and_path(url) else {
             return Verdict::Allowed;
         };
-        let notify = loop {
-            let wait = {
+        enum Step {
+            /// Someone else loads it: wait for their answer.
+            Wait(Arc<LoadCell>, OwnedNotified),
+            /// Every slot is loading: wait for one to free up.
+            Full(OwnedNotified),
+            /// This task loads it.
+            Load(Arc<LoadCell>),
+        }
+        let guard = loop {
+            let step = {
                 let mut slots = self.lock();
                 match slots.get(&origin) {
                     Some(Slot::Ready { robots, expires }) if Instant::now() < *expires => {
                         return verdict(robots.as_deref(), agent, &path);
                     }
-                    Some(Slot::Loading(notify)) => {
+                    Some(Slot::Loading(cell)) => {
                         // Created under the lock, so the wake-up cannot be missed.
-                        Some(Arc::clone(notify).notified_owned())
+                        Step::Wait(Arc::clone(cell), Arc::clone(&cell.done).notified_owned())
                     }
                     _ => {
-                        let notify = Arc::new(Notify::new());
-                        slots.insert(origin.clone(), Slot::Loading(Arc::clone(&notify)));
-                        break notify;
+                        if !slots.contains_key(&origin) && !make_room(&mut slots, self.capacity) {
+                            Step::Full(Arc::clone(&self.freed).notified_owned())
+                        } else {
+                            let cell = Arc::new(LoadCell {
+                                done: Arc::new(Notify::new()),
+                                result: Mutex::new(None),
+                            });
+                            slots.insert(origin.clone(), Slot::Loading(Arc::clone(&cell)));
+                            Step::Load(cell)
+                        }
                     }
                 }
             };
-            if let Some(woken) = wait {
-                woken.await;
+            match step {
+                Step::Wait(cell, woken) => {
+                    woken.await;
+                    let finished = cell
+                        .result
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(robots) = finished {
+                        return verdict(robots.as_deref(), agent, &path);
+                    }
+                    // The load was cancelled: look again, and load it.
+                }
+                Step::Full(woken) => woken.await,
+                Step::Load(cell) => {
+                    break LoadGuard {
+                        cache: self,
+                        origin: origin.clone(),
+                        cell,
+                        finished: false,
+                    };
+                }
             }
-        };
-        let guard = LoadGuard {
-            cache: self,
-            origin: &origin,
-            notify,
         };
         let robots = match fetch(format!("{origin}/robots.txt")).await {
             Fetched::Body(text) => Some(Arc::new(Robots::parse(&text))),
@@ -437,15 +555,35 @@ impl RobotsCache {
             self.unreachable_ttl
         };
         let answer = verdict(robots.as_deref(), agent, &path);
-        self.lock().insert(
-            origin.clone(),
-            Slot::Ready {
-                robots,
-                expires: Instant::now() + ttl,
-            },
-        );
-        drop(guard);
+        guard.finish(robots, ttl);
         answer
+    }
+}
+
+/// Make room for one more origin: drop the expired ones, then the one that
+/// expires first. Never a loading one. `false` when every slot is loading.
+fn make_room(slots: &mut HashMap<String, Slot>, capacity: usize) -> bool {
+    if slots.len() < capacity {
+        return true;
+    }
+    let now = Instant::now();
+    slots.retain(|_, slot| match slot {
+        Slot::Ready { expires, .. } => *expires > now,
+        Slot::Loading(_) => true,
+    });
+    if slots.len() < capacity {
+        return true;
+    }
+    let first_to_expire = slots
+        .iter()
+        .filter_map(|(origin, slot)| match slot {
+            Slot::Ready { expires, .. } => Some((*expires, origin.clone())),
+            Slot::Loading(_) => None,
+        })
+        .min();
+    match first_to_expire {
+        Some((_, origin)) => slots.remove(&origin).is_some(),
+        None => false,
     }
 }
 
@@ -457,153 +595,165 @@ fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {
     }
 }
 
-/// Fetch a robots.txt with a client that does not follow redirects: follow up
-/// to [`MAX_ROBOTS_REDIRECTS`] hops here (each target vetted by `vet`; one it
-/// refuses makes the file unreachable), read at most [`MAX_ROBOTS_BYTES`].
-pub async fn fetch_robots(
-    client: &reqwest::Client,
-    url: &str,
-    vet: &dyn Fn(&str) -> anyhow::Result<()>,
-) -> Fetched {
-    let mut target = url.to_string();
-    for _ in 0..=MAX_ROBOTS_REDIRECTS {
-        let Ok(mut response) = client.get(&target).send().await else {
-            return Fetched::Unreachable;
+/// What a caller does before each request it sends (the per-domain rate
+/// limit): `fn(&Url) -> BoxFuture<()>`. [`no_pace`] does nothing.
+pub type Pace<'a> = &'a (dyn for<'u> Fn(&'u Url) -> BoxFuture<'u, ()> + Send + Sync);
+
+/// A [`Pace`] that does not wait.
+#[must_use]
+pub fn no_pace(_url: &Url) -> BoxFuture<'_, ()> {
+    Box::pin(std::future::ready(()))
+}
+
+/// What [`fetch_checked`] came to.
+pub enum Checked {
+    /// The response of the last hop.
+    Fetched(SafeFetchResponse),
+    /// robots.txt kept `url` (the first URL or a redirect target) from being
+    /// requested.
+    Skipped { url: String, reason: Reason },
+}
+
+/// The gate's refusal, carried as the error of the request it ended.
+#[derive(Debug, thiserror::Error)]
+#[error("{url}: {}", .reason.describe())]
+struct RobotsSkip {
+    url: String,
+    reason: Reason,
+}
+
+/// Paces every hop and admits it: the gate of a robots.txt request.
+struct PaceGate<'a>(Pace<'a>);
+
+impl HopGate for PaceGate<'_> {
+    fn admit<'a>(&'a self, url: &'a Url) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            (self.0)(url).await;
+            Ok(())
+        })
+    }
+}
+
+/// The gate of a page request: each hop's robots.txt is checked first (on
+/// the hop's own origin), then the admitted hop is paced.
+struct RobotsGate<'a> {
+    cache: &'a RobotsCache,
+    agent: &'a str,
+    client: &'a AcceleratedClient,
+    pace: Pace<'a>,
+    /// The page request's User-Agent, which the robots.txt request carries
+    /// too; nothing else of the page request does.
+    user_agent: Option<HeaderValue>,
+    policy: SsrfPolicy,
+}
+
+impl RobotsGate<'_> {
+    /// Fetch one origin's robots.txt: through the same safe redirect loop as
+    /// a page, paced on its own, with fresh options.
+    async fn fetch_policy(&self, robots_url: String) -> Fetched {
+        let mut headers = HeaderMap::new();
+        if let Some(user_agent) = &self.user_agent {
+            headers.insert(USER_AGENT, user_agent.clone());
+        }
+        let options = SafeRequestOptions {
+            headers,
+            config: SafeFetchConfig {
+                max_redirects: MAX_ROBOTS_REDIRECTS,
+                max_body_size: MAX_ROBOTS_BYTES,
+                prefer_markdown: false,
+            },
+            ssrf_policy: self.policy.clone(),
+            ..SafeRequestOptions::default()
         };
-        match classify_status(response.status().as_u16()) {
-            StatusClass::Body => {
-                let mut body = Vec::new();
-                while body.len() <= MAX_ROBOTS_BYTES {
-                    match response.chunk().await {
-                        Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-                        Ok(None) => break,
-                        Err(_) => return Fetched::Unreachable,
-                    }
-                }
-                return Fetched::Body(robots_text(&body, false));
+        let sent = self
+            .client
+            .request_safe_with_gate(
+                &robots_url,
+                options,
+                &PaceGate(self.pace),
+                // A 4xx decides the answer; a stalled error body must not.
+                ReadBody::UnlessStatus(|status| status.is_client_error()),
+            )
+            .await;
+        match sent {
+            Ok(response) => match classify_status(response.status.as_u16()) {
+                StatusClass::Body => Fetched::Body(robots_text(&response.body, response.truncated)),
+                // A terminal 3xx (304, no Location) is no file either.
+                StatusClass::Redirect | StatusClass::Unavailable => Fetched::Unavailable,
+                StatusClass::Unreachable => Fetched::Unreachable,
+            },
+            Err(error)
+                if error.downcast_ref::<TooManyRedirects>().is_some()
+                    || error.downcast_ref::<BadLocation>().is_some() =>
+            {
+                Fetched::Unavailable
             }
-            StatusClass::Redirect => {
-                let next = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| response.url().join(v).ok());
-                match next {
-                    Some(next) if vet(next.as_str()).is_ok() => target = next.to_string(),
-                    Some(_) => return Fetched::Unreachable,
-                    None => return Fetched::Unavailable,
-                }
-            }
-            StatusClass::Unavailable => return Fetched::Unavailable,
-            StatusClass::Unreachable => return Fetched::Unreachable,
+            Err(_) => Fetched::Unreachable,
         }
     }
-    Fetched::Unavailable // more than five redirects: as if there were none
 }
 
-/// Where a redirect hop stands, for the caller that builds its request.
-#[derive(Debug, Clone, Copy)]
-pub struct Hop {
-    /// Same origin as the first request: credentials may travel.
-    pub same_origin: bool,
-    /// 307/308: the method and body stay; otherwise the hop is a plain GET.
-    pub keep_method: bool,
+impl HopGate for RobotsGate<'_> {
+    fn admit<'a>(&'a self, url: &'a Url) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let verdict = self
+                .cache
+                .check(url.as_str(), self.agent, |robots_url| {
+                    self.fetch_policy(robots_url)
+                })
+                .await;
+            if let Verdict::Skipped(reason) = verdict {
+                return Err(anyhow::Error::new(RobotsSkip {
+                    url: url.to_string(),
+                    reason,
+                }));
+            }
+            (self.pace)(url).await;
+            Ok(())
+        })
+    }
 }
 
-/// What [`send_checked`] came to.
-pub enum Sent {
-    Response(reqwest::Response),
-    /// Skipped before requesting `url` (the first URL or a redirect target).
-    Skipped {
-        url: String,
-        reason: Reason,
-    },
-    /// The request failed, or `vet` refused a redirect target.
-    Failed(anyhow::Error),
-}
-
-/// A `vet` that admits every URL, for paths with no SSRF guard of their own.
+/// Send a request on an automated path through `request_safe`'s redirect
+/// loop, with robots.txt checked for the first URL and for every redirect
+/// target on its own origin: a disallowed or unreachable one is not requested
+/// and comes back as [`Checked::Skipped`]. `options` carries everything else
+/// (method, body, headers, hop limit, SSRF policy); `pace` runs before each
+/// page hop.
 ///
 /// # Errors
-/// Never.
-pub fn admit_all(_url: &str) -> anyhow::Result<()> {
-    Ok(())
-}
-
-/// What a caller of [`send_checked`] hooks in: `pace` runs before each request
-/// (the per-domain rate limit), robots.txt requests included; `vet` is asked
-/// about every redirect target first, robots.txt redirects included, and an
-/// `Err` ends the request.
-pub struct Hooks<P, V> {
-    pub pace: P,
-    pub vet: V,
-}
-
-/// Send a request on an automated path: robots.txt is checked for the first
-/// URL and again for every redirect target, on the target's own origin, and a
-/// disallowed target is not requested. `client` must not follow redirects;
-/// `max_redirects` 0 returns a 3xx as is.
-pub async fn send_checked<B, P, PF, V>(
+///
+/// The request's own errors: an SSRF refusal, a transport failure, too many
+/// redirects.
+pub async fn fetch_checked(
+    client: &AcceleratedClient,
     cache: &RobotsCache,
     agent: &str,
-    client: &reqwest::Client,
     url: &str,
-    max_redirects: usize,
-    build: B,
-    hooks: Hooks<P, V>,
-) -> Sent
-where
-    B: Fn(&str, Hop) -> reqwest::RequestBuilder,
-    P: Fn(String) -> PF,
-    PF: Future<Output = ()>,
-    V: Fn(&str) -> anyhow::Result<()>,
-{
-    let first = url.to_string();
-    let mut target = first.clone();
-    let mut hop = Hop {
-        same_origin: true,
-        keep_method: true,
+    options: SafeRequestOptions,
+    pace: Pace<'_>,
+) -> anyhow::Result<Checked> {
+    let gate = RobotsGate {
+        cache,
+        agent,
+        client,
+        pace,
+        user_agent: options.headers.get(USER_AGENT).cloned(),
+        policy: options.ssrf_policy.clone(),
     };
-    let (pace, vet) = (&hooks.pace, &hooks.vet);
-    for followed in 0..=max_redirects {
-        let robots_fetch = |robots_url: String| async move {
-            pace(robots_url.clone()).await;
-            fetch_robots(client, &robots_url, vet).await
-        };
-        if let Verdict::Skipped(reason) = cache.check(&target, agent, robots_fetch).await {
-            return Sent::Skipped {
-                url: target,
-                reason,
-            };
-        }
-        pace(target.clone()).await;
-        let response = match build(&target, hop).send().await {
-            Ok(response) => response,
-            Err(e) => return Sent::Failed(e.into()),
-        };
-        let status = response.status();
-        if followed == max_redirects || !status.is_redirection() {
-            return Sent::Response(response);
-        }
-        let Some(next) = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| response.url().join(v).ok())
-        else {
-            return Sent::Response(response);
-        };
-        if let Err(e) = vet(next.as_str()) {
-            return Sent::Failed(e);
-        }
-        hop = Hop {
-            same_origin: origin_and_path(first.as_str()).map(|o| o.0)
-                == origin_and_path(next.as_str()).map(|o| o.0),
-            keep_method: matches!(status.as_u16(), 307 | 308),
-        };
-        target = next.to_string();
+    match client
+        .request_safe_with_gate(url, options, &gate, ReadBody::Always)
+        .await
+    {
+        Ok(response) => Ok(Checked::Fetched(response)),
+        Err(error) => match error.downcast::<RobotsSkip>() {
+            Ok(skip) => Ok(Checked::Skipped {
+                url: skip.url,
+                reason: skip.reason,
+            }),
+            Err(error) => Err(error),
+        },
     }
-    unreachable!("the loop returns on its last pass")
 }
 
 #[cfg(test)]
