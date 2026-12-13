@@ -368,7 +368,7 @@ async fn fetch_off_domain(hop: &StoppedHop) -> Result<ImpersonatedResponse> {
     let client = crate::http_client::AcceleratedClient::new_guarded(
         crate::ssrf::SsrfPolicy::deny_all(),
         crate::http_client::Redirects::Follow,
-        crate::http_client::Route::Environment,
+        &crate::http_client::Route::Environment,
     )?;
     let response = client.request_safe(&hop.target, options).await?;
     within_body_cap(response.body.len(), &hop.target)?;

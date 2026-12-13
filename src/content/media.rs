@@ -751,7 +751,7 @@ async fn resolve_apple_episode(url: &str) -> Result<Option<AppleEpisode>> {
     let client = AcceleratedClient::new_guarded(
         crate::ssrf::SsrfPolicy::from_env(),
         crate::http_client::Redirects::Follow,
-        crate::http_client::Route::Environment,
+        &crate::http_client::Route::Environment,
     )?;
     let cfg = SafeFetchConfig {
         max_body_size: LOOKUP_MAX_BYTES,
@@ -789,7 +789,7 @@ async fn download_apple_audio(audio_url: &str, dest: &Path) -> Result<&'static s
     let resp = AcceleratedClient::new_guarded(
         crate::ssrf::SsrfPolicy::from_env(),
         crate::http_client::Redirects::Follow,
-        crate::http_client::Route::Environment,
+        &crate::http_client::Route::Environment,
     )?
     .fetch_safe(url.as_str(), &cfg)
     .await

@@ -206,7 +206,7 @@ async fn install_from_url(url: &str, base_dir: &Path) -> Result<InstalledProvide
     let guarded = nab::AcceleratedClient::new_guarded(
         nab::SsrfPolicy::from_env(),
         nab::Redirects::Follow,
-        nab::Route::Environment,
+        &nab::Route::Environment,
     )?;
     guarded.check_url(&manifest_url)?;
     let client = guarded.inner();

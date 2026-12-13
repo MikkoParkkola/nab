@@ -81,7 +81,7 @@ fn create_login_client(cookies: &str, url: &str) -> Result<(AcceleratedClient, O
     let client = AcceleratedClient::new_guarded(
         nab::SsrfPolicy::from_env(),
         nab::Redirects::Follow,
-        nab::Route::Environment,
+        &nab::Route::Environment,
     )?;
 
     let domain = super::extract_domain(url);

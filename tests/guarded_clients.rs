@@ -123,7 +123,9 @@ fn every_production_client_is_built_guarded() {
         let uses_raw_builder = production
             .iter()
             .any(|line| !line.trim_start().starts_with("//") && line.contains("reqwest_builder("));
-        let applies_guard = production.iter().any(|line| line.contains("SsrfGuard"));
+        let applies_guard = production
+            .iter()
+            .any(|line| line.contains("SsrfGuard") || line.contains(".guarded("));
         if uses_raw_builder
             && !applies_guard
             && !RAW_BUILDERS.iter().any(|(path, _)| *path == relative)

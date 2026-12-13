@@ -30,7 +30,7 @@ pub async fn get_client() -> &'static AcceleratedClient {
             AcceleratedClient::new_guarded(
                 nab::SsrfPolicy::from_env(),
                 nab::Redirects::Follow,
-                nab::Route::Environment,
+                &nab::Route::Environment,
             )
             .expect("Failed to create HTTP client")
         })

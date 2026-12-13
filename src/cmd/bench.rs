@@ -8,7 +8,7 @@ pub async fn cmd_bench(urls: &str, iterations: usize) -> Result<()> {
     let client = AcceleratedClient::new_guarded(
         nab::SsrfPolicy::from_env(),
         nab::Redirects::Follow,
-        nab::Route::Environment,
+        &nab::Route::Environment,
     )?;
     let urls: Vec<&str> = urls.split(',').map(str::trim).collect();
 

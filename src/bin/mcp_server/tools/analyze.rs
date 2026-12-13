@@ -258,7 +258,7 @@ async fn apply_active_reading(
     let client = match nab::AcceleratedClient::new_guarded(
         nab::SsrfPolicy::from_env(),
         nab::Redirects::Follow,
-        nab::Route::Environment,
+        &nab::Route::Environment,
     ) {
         Ok(c) => Arc::new(c),
         Err(e) => {

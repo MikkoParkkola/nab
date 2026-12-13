@@ -1816,12 +1816,12 @@ pub(super) fn build_client(
         None => nab::Route::Environment,
     };
 
-    match AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, route) {
+    match AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, &route) {
         Err(e) if tor && proxy.is_none() => {
             // Tor was requested but the client could not be built; warn and
             // fall back to a direct connection so the caller still gets a result.
             diag!("⚠️  Tor proxy unavailable ({e:#}); falling back to direct connection");
-            AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, nab::Route::Direct)
+            AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, &nab::Route::Direct)
         }
         built => built,
     }

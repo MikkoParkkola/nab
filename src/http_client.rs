@@ -162,31 +162,6 @@ pub enum Route {
 #[cfg(test)]
 pub(crate) type GuardLookup = Arc<dyn Fn(&str) -> Vec<SocketAddr> + Send + Sync>;
 
-#[cfg(test)]
-static TEST_HOSTS: std::sync::Mutex<Vec<(String, SocketAddr)>> = std::sync::Mutex::new(Vec::new());
-
-/// Test support: make every guarded client resolve `name` to `addr` and admit
-/// that socket under the policy (a fixture's own listener), so a test can
-/// drive a command's real client against a local server by name. Use a name
-/// no other test uses.
-#[cfg(test)]
-pub(crate) fn register_test_host(name: &str, addr: SocketAddr) {
-    TEST_HOSTS
-        .lock()
-        .unwrap()
-        .push((name.to_ascii_lowercase(), addr));
-}
-
-#[cfg(test)]
-fn registered_test_host(name: &str) -> Option<SocketAddr> {
-    TEST_HOSTS
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(host, _)| host.eq_ignore_ascii_case(name))
-        .map(|(_, addr)| *addr)
-}
-
 /// Resolves a name and refuses it unless every answer passes the SSRF policy,
 /// so a connection can only go to an address the policy approved: the checked
 /// answer is the one connected to (MIK-11358).
@@ -214,16 +189,10 @@ impl reqwest::dns::Resolve for SsrfResolver {
         #[cfg(test)]
         let lookup = self.lookup.clone();
         #[cfg(test)]
-        let mut admit = self.admit.clone();
-        #[cfg(test)]
-        let registered = registered_test_host(&host);
-        #[cfg(test)]
-        admit.extend(registered);
+        let admit = self.admit.clone();
         Box::pin(async move {
             #[cfg(test)]
-            let found = lookup
-                .map(|lookup| lookup(&host))
-                .or_else(|| registered.map(|addr| vec![addr]));
+            let found = lookup.map(|lookup| lookup(&host));
             #[cfg(not(test))]
             let found: Option<Vec<SocketAddr>> = None;
             let answers: Vec<SocketAddr> = match found {
@@ -713,11 +682,11 @@ impl AcceleratedClient {
     /// host and each redirect hop's scheme are checked too. Behind a proxy
     /// the proxy resolves names: see [`Route`] for what is checked then.
     /// [`Self::check_url`] checks the first URL, for a clear early error.
-    pub fn new_guarded(policy: SsrfPolicy, redirects: Redirects, route: Route) -> Result<Self> {
+    pub fn new_guarded(policy: SsrfPolicy, redirects: Redirects, route: &Route) -> Result<Self> {
         Self::with_guard(
-            SsrfGuard::new(policy, &route),
+            SsrfGuard::new(policy, route),
             redirects,
-            &route,
+            route,
             TransportMode::Http2Adaptive,
         )
     }
@@ -727,12 +696,12 @@ impl AcceleratedClient {
     pub fn new_guarded_http1_only(
         policy: SsrfPolicy,
         redirects: Redirects,
-        route: Route,
+        route: &Route,
     ) -> Result<Self> {
         Self::with_guard(
-            SsrfGuard::new(policy, &route),
+            SsrfGuard::new(policy, route),
             redirects,
-            &route,
+            route,
             TransportMode::Http1Only,
         )
     }

@@ -35,7 +35,7 @@ impl PrefetchManager {
             client: AcceleratedClient::new_guarded(
                 crate::ssrf::SsrfPolicy::from_env(),
                 crate::http_client::Redirects::Follow,
-                crate::http_client::Route::Environment,
+                &crate::http_client::Route::Environment,
             )?,
         })
     }

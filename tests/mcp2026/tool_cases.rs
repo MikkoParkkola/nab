@@ -180,7 +180,12 @@ fn tp_c3() {
 }
 
 fn c3() -> Check {
-    let listener = DualListener::bind_loopback(wire::BATCH_BODY)?;
+    // The watch's first fetch is guarded: loopback is refused, so the fixture
+    // is on the routed address, allowed through the environment (MIK-11358).
+    if !crate::net_cases::enabled() {
+        return crate::net_cases::idle();
+    }
+    let (listener, allow) = crate::net_cases::routed_listener(wire::BATCH_BODY)?;
     let message = tool(
         "watch_create",
         json!({"url": listener.url(), "interval": "1h"}),
@@ -188,11 +193,14 @@ fn c3() -> Check {
         Caps::Empty,
         None,
     );
-    check::both(c3_http(&message), c3_stdio(&message))
+    check::both(
+        c3_http(&message, allow.as_deref()),
+        c3_stdio(&message, allow.as_deref()),
+    )
 }
 
-fn c3_http(message: &Value) -> Check {
-    let mut child = HttpChild::start();
+fn c3_http(message: &Value, allow: Option<&str>) -> Check {
+    let mut child = HttpChild::start_allow(allow);
     let observed = child.post(
         message,
         Proto::Value(wire::V2026),
@@ -247,8 +255,8 @@ fn watch_follow_http(child: &mut HttpChild, id: &str) -> Check {
     }
 }
 
-fn c3_stdio(message: &Value) -> Check {
-    let mut child = StdioChild::start();
+fn c3_stdio(message: &Value, allow: Option<&str>) -> Check {
+    let mut child = StdioChild::start_allow(allow);
     let exchange = child.exchange(message, wire::LISTENER, Answer::Record);
     let result = check::stdio_tool(&exchange)?;
     check::text_has(result, "Watch created.")?;
