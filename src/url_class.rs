@@ -163,6 +163,12 @@ async fn render_x_article(
     Ok((markdown, cookies.len()))
 }
 
+/// Whether the rendered DOM holds the article, not the logged-out wall.
+/// RED stub: accepts anything.
+fn check_article_dom(_html: &str) -> anyhow::Result<()> {
+    Ok(())
+}
+
 /// The rendered markdown when it is a real article body, else an error.
 fn article_body(markdown: String, cookie_count: usize) -> anyhow::Result<(String, usize)> {
     if markdown.chars().count() < X_ARTICLE_MIN_MARKDOWN {
@@ -177,6 +183,32 @@ fn article_body(markdown: String, cookie_count: usize) -> anyhow::Result<(String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dom_check_accepts_a_page_with_the_article_element() {
+        let html =
+            r#"<main><div data-testid="twitterArticleRichTextView"><p>Body.</p></div></main>"#;
+        check_article_dom(html).unwrap();
+    }
+
+    #[test]
+    fn the_dom_check_refuses_the_login_wall_and_names_the_login() {
+        let wall = r#"<main><a data-testid="loginButton" href="/login">Log in</a></main>"#;
+        let err = check_article_dom(wall).unwrap_err().to_string();
+        assert!(err.contains("log in to x.com"), "{err}");
+    }
+
+    #[test]
+    fn the_dom_check_refuses_a_page_without_the_article_element() {
+        let shell = "<html><body>Something went wrong. Try again.</body></html>";
+        assert!(check_article_dom(shell).is_err());
+    }
+
+    #[test]
+    fn the_login_wall_wins_over_an_article_element() {
+        let both = r#"<div data-testid="twitterArticleRichTextView">x</div><a data-testid="loginButton">Log in</a>"#;
+        assert!(check_article_dom(both).is_err());
+    }
 
     /// With the browser feature and nothing on Chrome's debug port, the call
     /// fails with the Chrome message and no markdown. A machine that does have

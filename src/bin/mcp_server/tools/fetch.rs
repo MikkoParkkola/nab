@@ -25,6 +25,17 @@ use crate::helpers::{
 use crate::structured::{FetchStructuredParams, build_fetch_structured_v2, truncate_markdown};
 use crate::tools::client::{get_client, persist_session, resolve_session};
 
+/// Whether this server may read an X Article with the operator's logged-in
+/// browser session: only the local stdio client may.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ArticleAccess {
+    /// Any client that is not the local operator (HTTP): refused.
+    #[default]
+    Remote,
+    /// The stdio client, which is the local operator.
+    LocalStdio,
+}
+
 /// Set once at startup when nab-mcp serves over HTTP. The operator's logged-in
 /// browser session is only for the local stdio client.
 pub(crate) static HTTP_TRANSPORT: std::sync::atomic::AtomicBool =
@@ -174,9 +185,16 @@ pub struct FetchTool {
 
 impl FetchTool {
     /// Reads an X Article through the operator's logged-in browser session.
-    /// Only the local stdio client may use that session; over HTTP the
-    /// request is refused.
-    async fn run_x_article(&self) -> Result<CallToolResult, CallToolError> {
+    /// `render` stands in for the browser, so tests need no Chrome.
+    pub(crate) async fn run_x_article<R, Fut>(
+        &self,
+        _access: ArticleAccess,
+        render: R,
+    ) -> Result<CallToolResult, CallToolError>
+    where
+        R: FnOnce(String, Option<String>) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<(String, usize)>>,
+    {
         if HTTP_TRANSPORT.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(CallToolError::from_message(format!(
                 "{} Authenticated rendering is local-only: it is not offered over the HTTP transport.",
@@ -184,10 +202,9 @@ impl FetchTool {
             )));
         }
         let browser = crate::helpers::resolve_cookie_browser_name(self.cookies.as_deref());
-        let (markdown, cookie_count) =
-            nab::url_class::x_article_markdown(&self.url, browser.as_deref())
-                .await
-                .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let (markdown, cookie_count) = render(self.url.clone(), browser)
+            .await
+            .map_err(|e| CallToolError::from_message(e.to_string()))?;
         let max_tok = self
             .max_tokens
             .map(|t| usize::try_from(t).unwrap_or(usize::MAX))
@@ -212,7 +229,7 @@ impl FetchTool {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub async fn run(&self) -> Result<CallToolResult, CallToolError> {
+    pub async fn run(&self, access: ArticleAccess) -> Result<CallToolResult, CallToolError> {
         let url_host = url::Url::parse(&self.url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_owned))
@@ -233,7 +250,11 @@ impl FetchTool {
         // An X Article is filled in by the logged-in page: render it with the
         // user's own session (stdio only) or fail with the remedy.
         if nab::url_class::is_x_article_url(&self.url) {
-            return self.run_x_article().await;
+            return self
+                .run_x_article(access, |url, browser| async move {
+                    nab::url_class::x_article_markdown(&url, browser.as_deref()).await
+                })
+                .await;
         }
 
         // When `--tor` is requested build a dedicated client that routes through

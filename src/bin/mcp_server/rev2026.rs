@@ -200,7 +200,7 @@ impl NabHook {
         let sampling = sampling_advertised(message);
         let outcome = ask::scope(
             Ask::Refuse { sampling },
-            crate::run_named_tool(parsed, None),
+            crate::run_named_tool(parsed, None, crate::tools::fetch::ArticleAccess::Remote),
         )
         .await;
         match outcome {
