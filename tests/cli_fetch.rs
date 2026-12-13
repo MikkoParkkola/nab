@@ -11,14 +11,15 @@ mod common;
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
-use std::io::{Read, Write};
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::process::Command as StdCommand;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use common::bench::{Bench, http_bytes_response};
 use common::{nab, net_tests_enabled, net_tests_enabled_for};
 
 /// Public IP literal used as the logical destination for local proxy tests.
@@ -27,10 +28,13 @@ use common::{nab, net_tests_enabled, net_tests_enabled_for};
 /// prevents any connection to the address itself.
 const PROXY_TEST_ORIGIN: &str = "http://93.184.216.34";
 const PROXY_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
-const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const PROXY_COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
 const PROXY_COMPLETION_TIMEOUT: Duration = Duration::from_secs(35);
 
+/// One canned response for one request, on the shared bench proxy
+/// (`tests/common/bench.rs`). `inspect_request` sees the request text once.
+/// The receiver reports whether the request arrived and `inspect_request`
+/// ran without a panic.
 fn spawn_test_proxy<F>(
     response: impl AsRef<[u8]>,
     inspect_request: F,
@@ -38,90 +42,21 @@ fn spawn_test_proxy<F>(
 where
     F: FnOnce(&str) + Send + 'static,
 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test proxy");
-    listener
-        .set_nonblocking(true)
-        .expect("make local test proxy nonblocking");
-    let address = listener
-        .local_addr()
-        .expect("read local test proxy address");
     let response = response.as_ref().to_vec();
+    let inspect = Mutex::new(Some(inspect_request));
+    let bench = Bench::with_handler(Arc::new(move |request: &str| {
+        if let Some(inspect) = inspect.lock().unwrap().take() {
+            inspect(request);
+        }
+        response.clone()
+    }));
+    let address = bench.url();
     let (result_sender, result_receiver) = mpsc::channel();
-
     thread::spawn(move || {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let deadline = Instant::now() + PROXY_ACCEPT_TIMEOUT;
-            let (mut stream, _) = loop {
-                match listener.accept() {
-                    Ok(connection) => break connection,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "timed out waiting for proxied request"
-                        );
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("accept proxied request: {error}"),
-                }
-            };
-            stream
-                .set_nonblocking(false)
-                .expect("make proxied connection blocking");
-            stream
-                .set_read_timeout(Some(PROXY_READ_TIMEOUT))
-                .expect("set proxied request read timeout");
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 4096];
-
-            loop {
-                let read = stream.read(&mut buffer).expect("read proxied request");
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                assert!(
-                    request.len() <= 1024 * 1024,
-                    "proxied request exceeded 1 MiB"
-                );
-
-                let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
-                else {
-                    continue;
-                };
-                let headers = String::from_utf8_lossy(&request[..header_end]);
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().expect("valid content length"))
-                    })
-                    .unwrap_or(0);
-                if request.len() >= header_end + 4 + content_length {
-                    break;
-                }
-            }
-
-            let request = String::from_utf8(request).expect("HTTP request should be UTF-8");
-            inspect_request(&request);
-            stream.write_all(&response).expect("write proxy response");
-        }));
-
-        let outcome = outcome.map_err(|panic| {
-            panic.downcast_ref::<&str>().map_or_else(
-                || {
-                    panic.downcast_ref::<String>().map_or_else(
-                        || "test proxy panicked".to_owned(),
-                        std::clone::Clone::clone,
-                    )
-                },
-                |message| (*message).to_owned(),
-            )
-        });
+        let outcome = bench.wait_for_requests(1, PROXY_ACCEPT_TIMEOUT);
         let _ = result_sender.send(outcome);
     });
-
-    (format!("http://{address}"), result_receiver)
+    (address, result_receiver)
 }
 
 fn wait_for_test_proxy(result: &Receiver<Result<(), String>>) {
@@ -1186,19 +1121,6 @@ fn fetch_piped_to_head_exits_without_broken_pipe_panic() {
 /// Not a decodable image: what matters is bytes invalid as UTF-8 (0x89, 0xFF, 0xFE).
 const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\x00\x10tail\xff";
 const PDF_BYTES: &[u8] = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nendobj\n\xff\x00%%EOF\n";
-
-fn http_bytes_response(status: &str, content_type: Option<&str>, body: &[u8]) -> Vec<u8> {
-    let content_type_line = content_type
-        .map(|content_type| format!("Content-Type: {content_type}\r\n"))
-        .unwrap_or_default();
-    let head = format!(
-        "HTTP/1.1 {status}\r\n{content_type_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let mut response = head.into_bytes();
-    response.extend_from_slice(body);
-    response
-}
 
 /// Fetch one proxied response into `path` and return the command's assertion.
 fn fetch_into(
