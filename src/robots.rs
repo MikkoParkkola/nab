@@ -131,7 +131,7 @@ impl Robots {
         let own_group = self
             .groups
             .iter()
-            .any(|group| group.agents.iter().any(|a| *a == agent));
+            .any(|group| group.agents.contains(&agent));
         let rules = if own_group { named(&agent) } else { named("*") };
         // The longest matching pattern wins; a tie goes to `Allow`.
         let best = rules
@@ -362,7 +362,9 @@ impl RobotsCache {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
-        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether `agent` may fetch `url`. `fetch` gets the robots.txt URL and
@@ -783,7 +785,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const DAY: Duration = Duration::from_secs(86_400);
+    const DAY: Duration = Duration::from_hours(24);
 
     /// A fetcher that counts its calls, records the URL asked for and answers
     /// with `answer`.

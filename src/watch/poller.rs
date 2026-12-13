@@ -97,7 +97,7 @@ pub async fn poll_one(
         Ok(outcome) => {
             DISALLOWED
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&watch.id);
             match outcome {
                 FetchOutcome::NotModified => handle_not_modified(watch, storage_dir),
@@ -128,7 +128,7 @@ fn handle_robots_skip(
     let first = reason != Reason::Disallowed
         || DISALLOWED
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(watch.id.clone());
     let event = if first {
         warn!(id = %watch.id, url = %url, "robots.txt: {}", reason.describe());
@@ -176,7 +176,7 @@ const ROBOTS_AGENT: &str = "nab-watch";
 /// How long a watched site's robots.txt is kept: the poll interval is
 /// usually far shorter, and the site's own caching hint is at most a day
 /// (RFC 9309 2.4). An unreachable one is asked again at the next poll.
-const ROBOTS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const ROBOTS_TTL: Duration = Duration::from_hours(24);
 
 static ROBOTS: std::sync::LazyLock<RobotsCache> =
     std::sync::LazyLock::new(|| RobotsCache::new(ROBOTS_TTL, Duration::ZERO));
