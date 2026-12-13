@@ -228,9 +228,14 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
 
             let mut code_lines = vec![line];
             let fence_char = line.trim_start().chars().next().unwrap_or('`');
+            let fence_len = line
+                .trim_start()
+                .chars()
+                .take_while(|&c| c == fence_char)
+                .count();
             for l in lines.by_ref() {
                 code_lines.push(l);
-                if is_fence_end(l, fence_char) {
+                if is_fence_end(l, fence_char, fence_len) {
                     break;
                 }
             }
@@ -241,7 +246,7 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
                 doc_order,
             });
             doc_order += 1;
-        } else if is_atx_heading_line(line) {
+        } else if heading_interrupts(&pending, line) {
             // A heading line ends the paragraph before it and stands alone, as
             // in CommonMark. The HTML converter writes blocks with single
             // newlines, so without this a whole page is one block.
@@ -306,14 +311,18 @@ fn classify_block(text: &str) -> BlockKind {
 // ── Block classification helpers ──────────────────────────────────────────────
 
 fn heading_level(line: &str) -> Option<u8> {
-    let trimmed = line.trim_start();
+    // Four spaces or a tab of indent make indented code, where `#` is just text.
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
     if hashes == 0 || hashes > 6 {
         return None;
     }
-    // Must be followed by a space or end of line.
+    // A space, a tab or the end of the line must follow the hashes.
     let rest = &trimmed[hashes..];
-    if rest.is_empty() || rest.starts_with(' ') {
+    if rest.is_empty() || rest.starts_with([' ', '\t']) {
         // SAFETY: hashes is in 1..=6, always fits in u8.
         #[allow(clippy::cast_possible_truncation)]
         Some(hashes as u8)
@@ -322,13 +331,20 @@ fn heading_level(line: &str) -> Option<u8> {
     }
 }
 
-/// An ATX heading line that may interrupt a paragraph: at most three spaces of
-/// indent, and no tab. Four spaces or a tab make an indented code line, where a
-/// leading `#` is just text.
-fn is_atx_heading_line(line: &str) -> bool {
-    let after = line.trim_start_matches(' ');
-    let indent = line.len() - after.len();
-    indent < 4 && !after.starts_with('\t') && heading_level(after).is_some()
+/// Whether `line` is a top-level heading that ends the lines gathered so far.
+/// Inside a raw HTML block, or indented under a list item, a `#` line is
+/// content of that container, not a heading.
+fn heading_interrupts(pending: &[&str], line: &str) -> bool {
+    if heading_level(line).is_none() {
+        return false;
+    }
+    let Some(first) = pending.first() else {
+        return true;
+    };
+    if first.trim_start().starts_with('<') {
+        return false;
+    }
+    !(is_list_item(first) && line.starts_with(' '))
 }
 
 fn is_fence_start(line: &str) -> bool {
@@ -336,13 +352,12 @@ fn is_fence_start(line: &str) -> bool {
     (t.starts_with("```") || t.starts_with("~~~")) && t.len() >= 3
 }
 
-fn is_fence_end(line: &str, fence_char: char) -> bool {
+/// A closing fence: the opener's character, a run at least as long as the
+/// opener's, and nothing after it but whitespace.
+fn is_fence_end(line: &str, fence_char: char, min_run: usize) -> bool {
     let t = line.trim_start();
-    match fence_char {
-        '`' => t.starts_with("```"),
-        '~' => t.starts_with("~~~"),
-        _ => false,
-    }
+    let run = t.chars().take_while(|&c| c == fence_char).count();
+    run >= min_run.max(3) && t[run * fence_char.len_utf8()..].trim().is_empty()
 }
 
 fn is_horizontal_rule(line: &str) -> bool {
