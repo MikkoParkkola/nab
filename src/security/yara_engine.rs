@@ -447,6 +447,16 @@ pub(crate) fn sanitized_banner(matches: &[SignatureMatch]) -> String {
     )
 }
 
+/// Whether the line just above byte offset `at` of `body` is a warning line
+/// this screen wrote.
+fn has_warning_above(body: &str, at: usize) -> bool {
+    body[..at]
+        .trim_end_matches('\n')
+        .lines()
+        .next_back()
+        .is_some_and(|line| line.starts_with(DOC_WARNING_PREFIX))
+}
+
 fn redact_body(body: &str, matches: &[SignatureMatch]) -> (String, ScreenStats) {
     redact_body_with(body, matches, false)
 }
@@ -487,7 +497,13 @@ fn redact_body_with(
         held.clear();
         ranges = redaction_ranges(bytes, &redacted);
     }
-    let mut warn_at: Vec<usize> = held.iter().map(|&i| fences[i].open.start).collect();
+    let mut warn_at: Vec<usize> = held
+        .iter()
+        .map(|&i| fences[i].open.start)
+        // A fence whose line above already carries the warning (a stored
+        // baseline screened again) is not warned about twice.
+        .filter(|&at| !has_warning_above(body, at))
+        .collect();
     warn_at.sort_unstable();
     warn_at.dedup();
     let removed: usize = ranges.iter().map(ExactSizeIterator::len).sum();
