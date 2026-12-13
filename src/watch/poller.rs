@@ -86,7 +86,7 @@ pub async fn poll_one(
     let result = fetch_with_conditional_get(&client, &watch).await;
 
     match result {
-        Err(e) => handle_fetch_error(watch, e.to_string(), storage_dir),
+        Err(e) => handle_fetch_error(watch, format!("{e:#}"), storage_dir),
         Ok(FetchOutcome::NotModified) => handle_not_modified(watch, storage_dir),
         Ok(FetchOutcome::Backoff { status }) => handle_backoff(watch, status, storage_dir),
         Ok(FetchOutcome::Body {
@@ -116,6 +116,9 @@ async fn fetch_with_conditional_get(
     client: &reqwest::Client,
     watch: &Watch,
 ) -> anyhow::Result<FetchOutcome> {
+    // Refused up front with the SSRF message; the client's resolver and
+    // redirect check cover every connection after it (MIK-11358).
+    watch_guard().check_url_str(&watch.url)?;
     let mut req = client.get(&watch.url);
 
     if let Some(etag) = &watch.last_etag {
@@ -321,14 +324,28 @@ fn handle_body(
 
 // ─── HTTP client ──────────────────────────────────────────────────────────────
 
+/// The watch client, guarded (MIK-11358): a watched URL is registered by a
+/// user or an agent and fetched on a schedule, so every connection and
+/// redirect hop is vetted under the environment's SSRF policy.
 fn build_watch_client() -> reqwest::Client {
-    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-        .user_agent(WATCH_USER_AGENT)
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::limited(5))
+    watch_guard()
+        .guarded(
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                .user_agent(WATCH_USER_AGENT)
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(10)),
+            5,
+        )
         .build()
         .expect("watch client builder should not fail with these settings")
+}
+
+/// The guard every watch fetch uses.
+pub(super) fn watch_guard() -> crate::http_client::SsrfGuard {
+    crate::http_client::SsrfGuard::new(
+        crate::ssrf::SsrfPolicy::from_env(),
+        &crate::http_client::Route::Environment,
+    )
 }
 
 #[cfg(test)]

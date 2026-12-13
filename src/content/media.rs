@@ -810,7 +810,11 @@ async fn resolve_apple_episode(url: &str) -> Result<Option<AppleEpisode>> {
         "Apple Podcasts show pages have no single audio file; \
          use an episode URL (it ends in ?i=<episode id>)",
     )?;
-    let client = AcceleratedClient::new()?;
+    let client = AcceleratedClient::new_guarded(
+        crate::ssrf::SsrfPolicy::from_env(),
+        crate::http_client::Redirects::Follow,
+        &crate::http_client::Route::Environment,
+    )?;
     let cfg = SafeFetchConfig {
         max_body_size: LOOKUP_MAX_BYTES,
         prefer_markdown: false,
@@ -844,10 +848,14 @@ async fn resolve_apple_episode(url: &str) -> Result<Option<AppleEpisode>> {
 async fn download_apple_audio(audio_url: &str, dest: &Path) -> Result<&'static str> {
     let url = apple_audio_url(audio_url)?;
     let cfg = apple_audio_config();
-    let resp = AcceleratedClient::new()?
-        .fetch_safe(url.as_str(), &cfg)
-        .await
-        .context("download Apple episode audio")?;
+    let resp = AcceleratedClient::new_guarded(
+        crate::ssrf::SsrfPolicy::from_env(),
+        crate::http_client::Redirects::Follow,
+        &crate::http_client::Route::Environment,
+    )?
+    .fetch_safe(url.as_str(), &cfg)
+    .await
+    .context("download Apple episode audio")?;
     anyhow::ensure!(
         resp.status.is_success(),
         "Apple episode audio download returned HTTP {}",
