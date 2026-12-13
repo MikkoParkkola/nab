@@ -1141,6 +1141,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_credential_post_that_cannot_connect_names_the_address_it_was_pinned_to() {
+        // A named session pins each approved hop to an address, so a refused
+        // connection can be blamed on it: the message says where nab went. The
+        // URL is an IP literal, never a DNS answer, so it is not blamed on a
+        // DNS filter. The connection must be direct: stand down under a proxy.
+        if crate::http_client::environment_proxies_loopback() {
+            return;
+        }
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let login = format!("http://{addr}/session");
+        let entry = crate::session::build_transient_entry(None, Some(&login)).unwrap();
+        let client = AcceleratedClient::from_test_session(&entry, addr).unwrap();
+        let mut target = SecretTarget {
+            login_url: &login,
+            action_url: login.clone(),
+            content_type: "application/x-www-form-urlencoded",
+            transport: SecretTransport::of(&login),
+        };
+        let error = post_secret(&client, &mut target, &[], "password=hunter2")
+            .await
+            .expect_err("nothing listens there");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&format!("connecting to {addr} failed")),
+            "{text}"
+        );
+        assert!(!text.contains("DNS filter"), "{text}");
+        // The password never appears in the message.
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    #[tokio::test]
     async fn the_otp_is_posted_into_its_field_and_a_repeat_challenge_fails() {
         let otp_page = r#"<form method="post" action="mfa">
             <input type="hidden" name="authenticity_token" value="t0k">

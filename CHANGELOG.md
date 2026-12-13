@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nab fetch` now reads a site's `/llms.txt` when no site reader produced the
+  page: for the site root, and for a page whose markdown copy the file links.
+  The output starts with `> Source: llms.txt (URL)`. One extra request per
+  site (2 s limit, kept for an hour, also when the site has none); a failed
+  request changes nothing. The copy goes through the normal pipeline (screen,
+  save, output) in place of the page's own response. Only for a plain GET shown
+  as markdown: not with cookies, custom headers, a body, `--no-redirect`,
+  `--proxy`, `--tor` or a proxy in the environment, a warm-up URL,
+  `--format json` or `compact`, `--headers`, cookie capture, `--diff` or
+  `--links`. A page the file lists without a markdown copy is fetched as
+  before. The fetch order is now written down in `docs/fetch-order.md` and
+  pinned by a test (MIK-9895).
 - Bluesky profile and post URLs (`bsky.app/profile/HANDLE`,
   `bsky.app/profile/HANDLE/post/ID`) now return the profile text and latest
   posts, or the post and its top replies, read from Bluesky's public API.
@@ -89,6 +101,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `/Filter` hidden in a comment or a nested dictionary, names written with `#`
   escapes, and a fake page tree inside a string or after the last `%%EOF`. A
   damaged or hand-made PDF may show no page count where it showed one before.
+- A failed connection now says which address the name resolved to
+  (`the name resolved to 104.21.2.51; connecting to 104.21.2.51:443 failed`),
+  and names AdGuard's block address (94.140.14.33) as a DNS filter that
+  probably blocks the site. Before, a filtered site failed with
+  `received fatal alert: InternalError`, which reads as a TLS bug. A URL typed
+  as an IP address only gets `connecting to <address> failed`, and requests a
+  proxy carries (`NO_PROXY` decides, per URL) or Tor name no address, because
+  the proxy resolves the host (MIK-9873).
 - A browser cookie load that fails for lack of a Keychain key is no longer
   silent in `nab fetch`. When encrypted cookies are skipped because the
   browser's Keychain item is unavailable or was not approved, nab logs one
