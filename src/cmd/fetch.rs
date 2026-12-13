@@ -12,8 +12,8 @@ use nab::content::diff::ContentSnapshot;
 use nab::content::diff_format::format_diff_terminal;
 use nab::content::ocr::fetch_integration::{FetchOcrEnricher, markdown_has_image_reference};
 use nab::content::response_classifier::{
-    ResponseAnalysis, ResponseClass, ThinContentDiagnostic, classify_response,
-    classify_thin_content,
+    ResponseAnalysis, ResponseClass, ResponseClassification, ThinContentDiagnostic,
+    classify_response, classify_thin_content,
 };
 use nab::content::snapshot_store::SnapshotStore;
 use nab::{AcceleratedClient, OnePasswordAuth, SafeFetchConfig, SafeRequestOptions};
@@ -1208,6 +1208,61 @@ where
     }
 }
 
+/// What the response class asks of the render path (MIK-6331).
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)] // RED stub: wired in by the fix
+enum ClassRoute {
+    /// Hand the URL to the configured CDP browser.
+    Render,
+    /// Eligible for a render, but no CDP endpoint is set: print the setup line.
+    Hint,
+    /// Keep the normal fetch result.
+    Continue,
+}
+
+/// What a class-driven route did: whether the render produced the output, and
+/// the one plain line to print, if any.
+#[derive(Debug, PartialEq, Eq)]
+#[allow(dead_code)] // RED stub: wired in by the fix
+struct RouteResult {
+    rendered: bool,
+    notice: Option<String>,
+}
+
+/// Decide the class-driven route for one fetch. `interstitial` is whether the
+/// body is a whole-page challenge (only then may a classifier-only
+/// `BotChallenge` render); `markdown_output` is false for raw HTML and links.
+///
+/// RED stub: always `Continue`.
+#[allow(dead_code)] // RED stub: wired in by the fix
+fn class_route(
+    classification: &ResponseClassification,
+    interstitial: bool,
+    mode: WafMode,
+    markdown_output: bool,
+    render: &RenderAvailability,
+) -> ClassRoute {
+    let _ = (classification, interstitial, mode, markdown_output, render);
+    ClassRoute::Continue
+}
+
+/// Run a class-driven route. A failed render falls back to the plain fetch
+/// with one notice instead of an error.
+///
+/// RED stub: never renders.
+#[allow(dead_code)] // RED stub: wired in by the fix
+async fn route_class_render<R, Fut>(route: ClassRoute, render: R) -> Result<RouteResult>
+where
+    R: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let _ = (route, render);
+    Ok(RouteResult {
+        rendered: false,
+        notice: None,
+    })
+}
+
 /// Authed DOM-render path: inject the user's existing browser session cookies
 /// into a CDP browser context BEFORE navigation, wait for the post-hydration
 /// XHR to paint, convert the rendered DOM to markdown, and print it.
@@ -2035,7 +2090,7 @@ fn build_fetch_diagnostics(
             ResponseClass::ObfuscatedContent => {
                 obfuscated_content_message(status, markdown_len, html_len)
             }
-            ResponseClass::ThinContent => String::new(),
+            ResponseClass::ThinContent | ResponseClass::JsShell => String::new(),
         };
         if !warning.is_empty() {
             warnings.push(warning);
@@ -2349,13 +2404,18 @@ fn media_fallback_notice(error: &anyhow::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    use nab::content::response_classifier::{
+        ResponseAnalysis, ResponseClass, ResponseClassification, classify_response,
+    };
+
     use super::{
-        FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat, PROXY_ENV_VARS,
-        RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, build_client,
-        build_fetch_diagnostics, challenge_page_is_empty, cookie_load_notice, cookie_report,
-        emptied_sections_diagnostic, enrich_with_ocr_using, json_output, llms_substitute,
-        llms_txt_applies, media_fallback_notice, render_blocker, rendered_challenge_message,
-        resolve_waf, still_a_challenge, waf_outcome,
+        ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat,
+        PROXY_ENV_VARS, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, build_client,
+        build_fetch_diagnostics, challenge_page_is_empty, class_route, cookie_load_notice,
+        cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using, json_output,
+        llms_substitute, llms_txt_applies, media_fallback_notice, render_blocker,
+        rendered_challenge_message, resolve_waf, route_class_render, still_a_challenge,
+        waf_outcome,
     };
 
     /// A plain `GET` of one URL with every option at its default.
@@ -3586,5 +3646,184 @@ mod tests {
             result.is_err(),
             "invalid proxy URL must return an error, not panic"
         );
+    }
+
+    // ---- MIK-6331: class-driven render routing.
+
+    /// The epochal.com shape: a 2,559-byte Vite shell (title, module script,
+    /// empty mount element).
+    fn epochal_shape() -> String {
+        let head = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Introducing Epochal</title><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><script type=\"module\" crossorigin src=\"/assets/index-9c1d2e.js\"></script><link rel=\"stylesheet\" href=\"/assets/index-4f3a1b.css\"></head><body><div id=\"root\"></div>";
+        let tail = "</body></html>";
+        let pad = 2559 - head.len() - tail.len() - "<!---->".len();
+        format!("{head}<!--{}-->{tail}", "x".repeat(pad))
+    }
+
+    fn classify_page(status: u16, html: &str, markdown: &str) -> ResponseClassification {
+        classify_response(ResponseAnalysis {
+            status,
+            body: html,
+            content_type: Some("text/html"),
+            html_bytes: Some(html.len()),
+            markdown: Some(markdown),
+            markdown_chars: Some(markdown.len()),
+            quality: None,
+        })
+    }
+
+    #[test]
+    fn class_route_renders_a_shell_only_when_cdp_is_ready_in_auto_mode() {
+        let shell = classify_page(200, &epochal_shape(), "# Introducing Epochal");
+        let route = |mode, markdown, render: &RenderAvailability| {
+            class_route(&shell, false, mode, markdown, render)
+        };
+        assert_eq!(
+            route(WafMode::Auto, true, &RenderAvailability::Ready),
+            ClassRoute::Render
+        );
+        assert_eq!(
+            route(WafMode::Auto, true, &RenderAvailability::NoCdp),
+            ClassRoute::Hint
+        );
+        assert_eq!(
+            route(
+                WafMode::Auto,
+                true,
+                &RenderAvailability::Blocked("--proxy".into())
+            ),
+            ClassRoute::Continue
+        );
+        for mode in [WafMode::Off, WafMode::Replay, WafMode::Js, WafMode::Browser] {
+            assert_eq!(
+                route(mode, true, &RenderAvailability::Ready),
+                ClassRoute::Continue,
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            route(WafMode::Auto, false, &RenderAvailability::Ready),
+            ClassRoute::Continue,
+            "raw html and link output are never re-rendered"
+        );
+    }
+
+    #[test]
+    fn class_route_leaves_clean_pages_and_final_verdicts_alone() {
+        let clean = ResponseClassification::default();
+        let shell_behind_401 = classify_page(401, &epochal_shape(), "# Introducing Epochal");
+        for availability in [
+            RenderAvailability::Ready,
+            RenderAvailability::NoCdp,
+            RenderAvailability::Blocked("--proxy".into()),
+        ] {
+            for classification in [&clean, &shell_behind_401] {
+                assert_eq!(
+                    class_route(classification, false, WafMode::Auto, true, &availability),
+                    ClassRoute::Continue
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_widget_page_renders_only_when_the_page_is_a_whole_page_interstitial() {
+        let body = "<html><body><h1>Pricing</h1><p>Plans start at five euros a month and include everything.</p><div class='cf-turnstile'></div><script src='turnstile.js'></script></body></html>";
+        let found = classify_page(200, body, "# Pricing\n\nPlans start at five euros a month.");
+        assert!(found.has_class(ResponseClass::BotChallenge), "{found:?}");
+        let ready = RenderAvailability::Ready;
+        assert_eq!(
+            class_route(&found, false, WafMode::Auto, true, &ready),
+            ClassRoute::Continue,
+            "a content page with a widget keeps the WAF route's decision"
+        );
+        assert_eq!(
+            class_route(&found, true, WafMode::Auto, true, &ready),
+            ClassRoute::Render
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_render_escalates_js_shell() {
+        let shell = classify_page(200, &epochal_shape(), "# Introducing Epochal");
+        let route = class_route(
+            &shell,
+            false,
+            WafMode::Auto,
+            true,
+            &RenderAvailability::Ready,
+        );
+        let calls = std::cell::Cell::new(0);
+        let result = route_class_render(route, || async {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.get(), 1, "the render runs once");
+        assert!(result.rendered, "the rendered DOM is the output");
+        assert_eq!(result.notice, None);
+    }
+
+    #[tokio::test]
+    async fn normal_content_does_not_render() {
+        let article = "word ".repeat(300);
+        let page = format!("<html><body><article><p>{article}</p></article></body></html>");
+        let clean = classify_page(200, &page, &article);
+        let route = class_route(
+            &clean,
+            false,
+            WafMode::Auto,
+            true,
+            &RenderAvailability::Ready,
+        );
+        let calls = std::cell::Cell::new(0);
+        let result = route_class_render(route, || async {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.get(), 0, "no render call for a normal page");
+        assert!(!result.rendered);
+    }
+
+    #[tokio::test]
+    async fn a_failed_class_render_falls_back_with_one_notice() {
+        let result = route_class_render(ClassRoute::Render, || async {
+            Err(anyhow::anyhow!("CDP socket closed"))
+        })
+        .await
+        .expect("a class-driven render failure is not an error");
+        assert!(!result.rendered, "the plain fetch is shown");
+        let notice = result.notice.expect("one plain line");
+        assert_eq!(notice.lines().count(), 1, "{notice}");
+        assert!(notice.contains("render failed"), "{notice}");
+        assert!(notice.contains("CDP socket closed"), "{notice}");
+        assert!(notice.contains("plain fetch"), "{notice}");
+    }
+
+    #[tokio::test]
+    async fn missing_cdp_endpoint_hint() {
+        let shell = classify_page(200, &epochal_shape(), "# Introducing Epochal");
+        let route = class_route(
+            &shell,
+            false,
+            WafMode::Auto,
+            true,
+            &RenderAvailability::NoCdp,
+        );
+        let calls = std::cell::Cell::new(0);
+        let result = route_class_render(route, || async {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.get(), 0, "no endpoint, no render");
+        assert!(!result.rendered);
+        let hint = result.notice.expect("one hint line");
+        assert_eq!(hint.lines().count(), 1, "{hint}");
+        assert_eq!(hint.matches("NAB_BROWSER_CDP_WS").count(), 1, "{hint}");
+        assert!(!hint.contains("nab-session-bridge"), "{hint}");
     }
 }

@@ -147,9 +147,31 @@ pub enum ResponseClass {
     RateLimited,
     ObfuscatedContent,
     ThinContent,
+    /// A client-rendered page whose static HTML holds only a mount point and
+    /// scripts: nothing readable until JavaScript runs.
+    JsShell,
 }
 
 impl ResponseClass {
+    /// Whether a live browser render can recover the page from this verdict.
+    ///
+    /// RED stub (MIK-6331): the real predicate lands with the fix.
+    #[must_use]
+    pub fn is_render_recoverable(self) -> bool {
+        let _ = self;
+        false
+    }
+
+    /// Whether the verdict is final: a render does not change an
+    /// authentication, permission or rate-limit answer.
+    #[must_use]
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Unauthorized | Self::Forbidden | Self::RateLimited
+        )
+    }
+
     /// Stable machine-readable code for structured output.
     #[must_use]
     pub fn code(self) -> &'static str {
@@ -161,6 +183,7 @@ impl ResponseClass {
             Self::RateLimited => "rate_limited",
             Self::ObfuscatedContent => "obfuscated_content",
             Self::ThinContent => "thin_content",
+            Self::JsShell => "js_shell",
         }
     }
 }
@@ -196,6 +219,22 @@ impl ResponseClassification {
     #[must_use]
     pub fn has_class(&self, class: ResponseClass) -> bool {
         self.signals.iter().any(|signal| signal.class == class)
+    }
+
+    /// Whether a final verdict (401, 403, 429 shaped) is present. A render
+    /// does not change those, so they are never overridden by a shell signal.
+    #[must_use]
+    pub fn has_terminal(&self) -> bool {
+        self.signals.iter().any(|signal| signal.class.is_terminal())
+    }
+
+    /// Whether this classification asks for an automatic browser render.
+    ///
+    /// RED stub (MIK-6331): the real rule lands with the fix.
+    #[must_use]
+    pub fn wants_render(&self) -> bool {
+        let _ = self;
+        false
     }
 }
 
@@ -1095,5 +1134,94 @@ mod tests {
                 ResponseDiagnosticKind::BrowserChallenge(BrowserChallengeKind::Turnstile)
             );
         }
+    }
+
+    // ---- MIK-6331: render escalation by response class.
+
+    fn classify_page(status: u16, html: &str, markdown: &str) -> ResponseClassification {
+        classify_response(ResponseAnalysis {
+            status,
+            body: html,
+            content_type: Some("text/html"),
+            html_bytes: Some(html.len()),
+            markdown: Some(markdown),
+            markdown_chars: Some(markdown.len()),
+            quality: None,
+        })
+    }
+
+    #[test]
+    fn auto_render_escalation_predicate() {
+        use ResponseClass::{
+            BotChallenge, Forbidden, JsShell, LoginRequired, ObfuscatedContent, RateLimited,
+            ThinContent, Unauthorized,
+        };
+        for class in [
+            BotChallenge,
+            LoginRequired,
+            ThinContent,
+            ObfuscatedContent,
+            JsShell,
+        ] {
+            assert!(class.is_render_recoverable(), "{class:?} must escalate");
+        }
+        for class in [Unauthorized, Forbidden, RateLimited] {
+            assert!(
+                !class.is_render_recoverable(),
+                "{class:?} must not escalate"
+            );
+            assert!(class.is_terminal(), "{class:?} is a final verdict");
+        }
+        assert!(!ResponseClassification::default().wants_render());
+    }
+
+    #[test]
+    fn js_shell_is_classified_for_the_epochal_and_modaic_shapes() {
+        use crate::content::js_shell_fixtures::{epochal_shell, modaic_shell};
+        let epochal = epochal_shell();
+        assert_eq!(epochal.len(), 2559, "the fixture is the 2,559-byte repro");
+        let found = classify_page(200, &epochal, "# Introducing Epochal");
+        assert!(found.has_class(ResponseClass::JsShell), "{found:?}");
+        assert!(found.wants_render());
+        let modaic = classify_page(200, &modaic_shell(), "");
+        assert!(modaic.has_class(ResponseClass::JsShell), "{modaic:?}");
+        assert!(modaic.wants_render());
+    }
+
+    #[test]
+    fn pages_that_are_not_shells_stay_unclassified() {
+        use crate::content::js_shell_fixtures::{
+            populated_mount, static_page_with_module_script, tiny_static_page,
+        };
+        for (name, (html, markdown)) in [
+            (
+                "static page with a module script",
+                static_page_with_module_script(),
+            ),
+            ("populated mount element", populated_mount()),
+            ("tiny static page", tiny_static_page()),
+        ] {
+            let found = classify_page(200, &html, &markdown);
+            assert!(
+                !found.has_class(ResponseClass::JsShell),
+                "{name}: {found:?}"
+            );
+            assert!(!found.wants_render(), "{name} must not render");
+        }
+    }
+
+    #[test]
+    fn a_final_verdict_is_never_overridden_by_a_shell() {
+        use crate::content::js_shell_fixtures::epochal_shell;
+        // Pin: 401 is terminal, so the shell body beside it must not ask for a render.
+        let found = classify_page(401, &epochal_shell(), "# Introducing Epochal");
+        assert!(found.has_class(ResponseClass::Unauthorized));
+        assert!(found.has_terminal());
+        assert!(!found.wants_render(), "{found:?}");
+    }
+
+    #[test]
+    fn js_shell_has_a_stable_code() {
+        assert_eq!(ResponseClass::JsShell.code(), "js_shell");
     }
 }

@@ -592,6 +592,18 @@ pub fn detect_empty_spa_shell(html: &str, markdown: &str) -> Option<String> {
     ))
 }
 
+/// Whether `html` is a client-rendered shell: an empty mount element or a
+/// module script with a source, and next to no extracted text. Unlike
+/// [`detect_empty_spa_shell`] it names no framework and has no size floor, so
+/// it covers a 2 KB Vite or React `index.html`.
+///
+/// RED stub (MIK-6331): the real test lands with the fix.
+#[must_use]
+pub fn looks_like_js_shell(html: &str, markdown: &str) -> bool {
+    let _ = (html, markdown);
+    false
+}
+
 /// Fetch content from Jina reader as an opt-in fallback for JS-rendered pages.
 ///
 /// Jina reader (`r.jina.ai`) renders JavaScript and returns clean markdown.
@@ -4962,5 +4974,35 @@ mod emptied_section_tests {
         );
         assert_eq!(markdown, body, "page data must return early");
         assert_eq!(emptied, Vec::<String>::new());
+    }
+
+    #[test]
+    fn looks_like_js_shell_matches_vite_and_react_shells_only() {
+        use crate::content::js_shell_fixtures::{
+            epochal_shell, modaic_shell, populated_mount, static_page_with_module_script,
+            tiny_static_page,
+        };
+        assert!(looks_like_js_shell(
+            &epochal_shell(),
+            "# Introducing Epochal"
+        ));
+        assert!(looks_like_js_shell(&modaic_shell(), ""));
+        for (name, (html, markdown)) in [
+            ("static page", static_page_with_module_script()),
+            ("populated mount", populated_mount()),
+            ("tiny static page", tiny_static_page()),
+        ] {
+            assert!(!looks_like_js_shell(&html, &markdown), "{name}");
+        }
+        // Text enough to read: not a shell even when the mount element is empty.
+        assert!(!looks_like_js_shell(&epochal_shell(), &"word ".repeat(60)));
+    }
+
+    #[test]
+    fn the_empty_spa_exit_check_is_unchanged_by_the_shell_detector() {
+        // Exit codes must not move: the Vite shell still exits 0 through
+        // detect_empty_spa_shell (it names no framework marker).
+        let html = crate::content::js_shell_fixtures::epochal_shell();
+        assert_eq!(detect_empty_spa_shell(&html, "# Introducing Epochal"), None);
     }
 }
