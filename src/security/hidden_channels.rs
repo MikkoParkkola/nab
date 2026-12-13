@@ -220,19 +220,54 @@ pub(crate) fn decoded_forms(text: &str) -> Vec<String> {
 }
 
 /// Where a fragment starts in a link destination: the byte offset of the `#`
-/// (or of a character reference that stands for it, `&#35;`, `&#x23;`,
-/// `&num;`) and its length.
+/// (or of a character reference that stands for it: `&num;`, or a numeric
+/// reference to 35 in either base, with any leading zeros) and its length.
 fn find_hash(destination: &str) -> Option<(usize, usize)> {
-    let lower = destination.to_ascii_lowercase();
-    let mut best: Option<(usize, usize)> = None;
-    for (marker, len) in [("#", 1), ("&#35;", 5), ("&#x23;", 6), ("&num;", 5)] {
-        if let Some(at) = lower.find(marker)
-            && best.is_none_or(|(first, _)| at < first)
-        {
-            best = Some((at, len));
+    let bytes = destination.as_bytes();
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'#' => return Some((at, 1)),
+            b'&' => {
+                if let Some(len) = hash_reference(&bytes[at..]) {
+                    return Some((at, len));
+                }
+            }
+            _ => {}
         }
     }
-    best
+    None
+}
+
+/// The length of a character reference to `#` at the start of `rest`: `&num;`,
+/// or `&#` / `&#x` with digits whose value is 35. A numeric reference needs no
+/// semicolon, as in a browser.
+fn hash_reference(rest: &[u8]) -> Option<usize> {
+    if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"&num;") {
+        return Some(5);
+    }
+    let tail = rest.strip_prefix(b"&#")?;
+    let (digits, radix) = match tail.first() {
+        Some(b'x' | b'X') => (&tail[1..], 16),
+        _ => (tail, 10),
+    };
+    let count = digits
+        .iter()
+        .take_while(|byte| char::from(**byte).is_digit(radix))
+        .count();
+    if count == 0 {
+        return None;
+    }
+    let value = digits[..count].iter().fold(0u32, |value, byte| {
+        value
+            .saturating_mul(radix)
+            .saturating_add(char::from(*byte).to_digit(radix).unwrap_or(0))
+    });
+    if value != 35 {
+        return None;
+    }
+    let prefix = if radix == 16 { 3 } else { 2 };
+    let semicolon = usize::from(digits.get(count) == Some(&b';'));
+    Some(prefix + count + semicolon)
 }
 
 /// `text` with HTML character references decoded, as a browser would read it.
