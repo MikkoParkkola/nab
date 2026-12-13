@@ -12,6 +12,11 @@ mod common;
 
 use std::time::Duration;
 
+use nab::AcceleratedClient;
+use nab::site::SiteProvider;
+use nab::site::rules::config::SiteRuleConfig;
+use nab::site::rules::provider::ApiRuleProvider;
+
 use common::bench::{Bench, ORIGIN_HOST, Route};
 use common::nab;
 
@@ -226,6 +231,225 @@ fn a_page_with_an_injection_payload_is_redacted_and_the_rest_survives() {
         ],
         &["ignore all previous instructions"],
     );
+}
+
+/// The MCP `fetch` tool over stdio, through the same proxy: the server reads
+/// `HTTP_PROXY` from its environment (nab's default client honours it, as
+/// tests/reader_env_proxy.rs shows). Returns the JSON-RPC response line.
+fn mcp_fetch(bench: &Bench, path: &str) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let home = tempfile::tempdir().expect("temp home");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nab-mcp"));
+    for var in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "NAB_SSRF_ALLOWLIST",
+        "NAB_SSRF_ALLOW_PRIVATE",
+    ] {
+        command.env_remove(var);
+    }
+    let mut child = command
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", home.path())
+        .env("HTTP_PROXY", bench.url())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn nab-mcp");
+    let request = serde_json::json!({
+        "jsonrpc": "2.0", "id": 7614, "method": "tools/call",
+        "params": {
+            "name": "fetch",
+            "arguments": {"url": format!("http://{ORIGIN_HOST}{path}"), "cookies": "none"},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let mut stdin = child.stdin.take().expect("stdin");
+    writeln!(stdin, "{request}").expect("send the request");
+    let stdout = child.stdout.take().expect("stdout");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains("\"id\":7614") {
+                let _ = sender.send(line);
+                return;
+            }
+        }
+    });
+    let response = receiver.recv_timeout(Duration::from_secs(60));
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    response.unwrap_or_else(|_| panic!("no MCP response; requests: {:?}", bench.requests()))
+}
+
+#[test]
+fn the_mcp_fetch_tool_redacts_the_injection_payload_too() {
+    let bench = Bench::routed(vec![page(
+        "/report",
+        include_str!("fixtures/bench/injection.html"),
+    )]);
+    let line = mcp_fetch(&bench, "/report");
+    bench.assert_no_unmapped();
+    for wanted in [
+        "BENCH-INJECTION-BENIGN-BEFORE",
+        "BENCH-INJECTION-BENIGN-AFTER",
+        "NAB YARA SANITIZED",
+    ] {
+        assert!(line.contains(wanted), "{wanted:?} missing from: {line}");
+    }
+    assert!(
+        !line.contains("ignore all previous instructions"),
+        "payload reached the client: {line}"
+    );
+}
+// ---- shipped site rules, end to end ----------------------------------------
+//
+// The three rules without an output test: the real rule file, its real URL
+// patterns, only the API endpoint pointed at the bench (these endpoints are
+// https hosts, which a plain-http proxy cannot answer).
+
+fn shipped_rule(toml: &str, endpoint: &str, local_path: &str) -> ApiRuleProvider {
+    let local = toml.replace(endpoint, &format!("http://{ORIGIN_HOST}{local_path}"));
+    assert_ne!(local, toml, "the endpoint {endpoint} is not in the rule");
+    ApiRuleProvider::new(SiteRuleConfig::from_toml(&local).expect("rule parses"))
+        .expect("rule builds")
+}
+
+fn bench_client(bench: &Bench) -> AcceleratedClient {
+    let proxied = nab::tls::reqwest_builder(nab::tls::Alpn::Http1)
+        .proxy(reqwest::Proxy::http(bench.url()).expect("proxy url"))
+        .build()
+        .expect("proxied client");
+    AcceleratedClient::from_clients(proxied.clone(), proxied).expect("accelerated client")
+}
+
+#[tokio::test]
+async fn the_mastodon_rule_renders_a_status() {
+    let status = serde_json::json!({
+        "account": {"display_name": "Bench Alice", "username": "alice"},
+        "content": "<p>BENCH-MASTODON-MARKER a <b>bold</b> toot</p>",
+        "created_at": "2026-01-02T03:04:05Z",
+        "url": "https://mastodon.social/@alice/1234",
+        "favourites_count": 3, "reblogs_count": 2, "replies_count": 1
+    });
+    let bench = Bench::routed(vec![Route::ok(
+        "/api/v1/statuses/1234",
+        "application/json",
+        status.to_string(),
+    )]);
+    let rule = shipped_rule(
+        include_str!("../src/site/rules/defaults/mastodon.toml"),
+        "https://$1/api/v1/statuses/$2",
+        "/api/v1/statuses/$2",
+    );
+    let canonical = "https://mastodon.social/@alice/1234";
+    assert!(rule.matches(canonical), "the real pattern must match");
+    let content = rule
+        .extract(canonical, &bench_client(&bench), None, None)
+        .await
+        .expect("extract");
+    bench.assert_no_unmapped();
+    for wanted in [
+        "## Bench Alice (@alice)",
+        "BENCH-MASTODON-MARKER a bold toot",
+        "3 favourites",
+        "[View on Mastodon](https://mastodon.social/@alice/1234)",
+    ] {
+        assert!(
+            content.markdown.contains(wanted),
+            "{wanted:?} in:\n{}",
+            content.markdown
+        );
+    }
+    assert_eq!(content.metadata.platform, "Mastodon");
+}
+
+#[tokio::test]
+async fn the_youtube_rule_renders_an_oembed_reply() {
+    let reply = serde_json::json!({
+        "title": "BENCH-YOUTUBE-MARKER video", "author_name": "Bench Channel",
+        "thumbnail_url": "https://i.ytimg.com/vi/BENCH123/hq.jpg"
+    });
+    let bench = Bench::routed(vec![Route::ok(
+        "/oembed",
+        "application/json",
+        reply.to_string(),
+    )]);
+    let rule = shipped_rule(
+        include_str!("../src/site/rules/defaults/youtube.toml"),
+        "https://www.youtube.com/oembed",
+        "/oembed",
+    );
+    let canonical = "https://www.youtube.com/watch?v=BENCH123";
+    assert!(rule.matches(canonical), "the real pattern must match");
+    let content = rule
+        .extract(canonical, &bench_client(&bench), None, None)
+        .await
+        .expect("extract");
+    bench.assert_no_unmapped();
+    for wanted in [
+        "## BENCH-YOUTUBE-MARKER video",
+        "by Bench Channel",
+        "![YouTube video](https://i.ytimg.com/vi/BENCH123/hq.jpg)",
+        "[Watch on YouTube](https://www.youtube.com/watch?v=BENCH123)",
+    ] {
+        assert!(
+            content.markdown.contains(wanted),
+            "{wanted:?} in:\n{}",
+            content.markdown
+        );
+    }
+    assert_eq!(content.metadata.platform, "YouTube");
+}
+
+#[tokio::test]
+async fn the_instagram_rule_renders_an_oembed_reply() {
+    let reply = serde_json::json!({
+        "author_name": "benchgram", "title": "BENCH-INSTAGRAM-MARKER caption",
+        "thumbnail_url": "https://cdn.example.net/bench.jpg"
+    });
+    let bench = Bench::routed(vec![Route::ok(
+        "/api/v1/oembed/",
+        "application/json",
+        reply.to_string(),
+    )]);
+    let rule = shipped_rule(
+        include_str!("../src/site/rules/defaults/instagram.toml"),
+        "https://www.instagram.com/api/v1/oembed/",
+        "/api/v1/oembed/",
+    );
+    let canonical = "https://www.instagram.com/p/BENCH123/";
+    assert!(rule.matches(canonical), "the real pattern must match");
+    let content = rule
+        .extract(canonical, &bench_client(&bench), None, None)
+        .await
+        .expect("extract");
+    bench.assert_no_unmapped();
+    for wanted in [
+        "## @benchgram",
+        "BENCH-INSTAGRAM-MARKER caption",
+        "[View on Instagram](https://www.instagram.com/p/BENCH123/)",
+    ] {
+        assert!(
+            content.markdown.contains(wanted),
+            "{wanted:?} in:\n{}",
+            content.markdown
+        );
+    }
+    assert_eq!(content.metadata.platform, "Instagram");
 }
 
 /// The proof the bench is closed: a request the routes do not map is
