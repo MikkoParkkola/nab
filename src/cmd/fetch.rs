@@ -434,51 +434,49 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // An AWS WAF response declares its challenge in a header: that holds for a
     // script or XHR client too, whose response is not HTML.
     let declared_aws = nab::waf::aws_challenge_declared(header_slice.iter().copied());
-    if !matches!(cfg.waf_mode, WafMode::Off) && (content_type.contains("html") || declared_aws) {
-        if let Some(kind) = nab::waf::detect_challenge(&raw_text, header_slice.iter().copied()) {
-            diag!(
-                "⚠️  WAF challenge detected ({}), mode={}…",
-                challenge_vendor(&kind),
-                cfg.waf_mode.as_str()
-            );
-            // A header-declared AWS challenge has nothing to replay, no js to
-            // run and nothing a manual solve could hand back: the explicit modes
-            // end with the named error instead of the generic solver one or
-            // the challenge as output.
-            if let Some(error) = declared_challenge_error(&kind, cfg.waf_mode) {
-                return Err(error);
-            }
-            // Replay tier (explicit `--waf-mode replay` only).
-            if matches!(cfg.waf_mode, WafMode::Replay)
-                && let Err(e) = nab::waf::solve_replay(&kind)
-            {
-                diag!("   replay solver failed: {e}");
-                return Err(anyhow::anyhow!("waf replay failed: {e}"));
-            }
-            // JS tier (placeholder — full Promise-driven executor lives in
-            // the js-engine module; the CLI defers running it until the
-            // replay tier cannot proceed).
-            if matches!(cfg.waf_mode, WafMode::Js) {
-                diag!("   js solver not yet wired in CLI — falling through");
-            }
-            // Browser escape hatch.
-            if matches!(cfg.waf_mode, WafMode::Browser) {
-                diag!("   opening default browser for manual solve (60s)…");
-                #[cfg(any(feature = "browser", feature = "browser-launcher"))]
-                {
-                    let _ = nab::browser::open_and_wait(
-                        &cfg.url,
-                        std::time::Duration::from_mins(1),
-                        None,
-                    );
-                }
-                #[cfg(not(any(feature = "browser", feature = "browser-launcher")))]
-                {
-                    diag!("   (build lacks browser-launcher feature — cannot open browser)");
-                }
-            }
-            challenge = Some(kind);
+    if !matches!(cfg.waf_mode, WafMode::Off)
+        && (content_type.contains("html") || declared_aws)
+        && let Some(kind) = nab::waf::detect_challenge(&raw_text, header_slice.iter().copied())
+    {
+        diag!(
+            "⚠️  WAF challenge detected ({}), mode={}…",
+            challenge_vendor(&kind),
+            cfg.waf_mode.as_str()
+        );
+        // A header-declared AWS challenge has nothing to replay, no js to
+        // run and nothing a manual solve could hand back: the explicit modes
+        // end with the named error instead of the generic solver one or
+        // the challenge as output.
+        if let Some(error) = declared_challenge_error(&kind, cfg.waf_mode) {
+            return Err(error);
         }
+        // Replay tier (explicit `--waf-mode replay` only).
+        if matches!(cfg.waf_mode, WafMode::Replay)
+            && let Err(e) = nab::waf::solve_replay(&kind)
+        {
+            diag!("   replay solver failed: {e}");
+            return Err(anyhow::anyhow!("waf replay failed: {e}"));
+        }
+        // JS tier (placeholder — full Promise-driven executor lives in
+        // the js-engine module; the CLI defers running it until the
+        // replay tier cannot proceed).
+        if matches!(cfg.waf_mode, WafMode::Js) {
+            diag!("   js solver not yet wired in CLI — falling through");
+        }
+        // Browser escape hatch.
+        if matches!(cfg.waf_mode, WafMode::Browser) {
+            diag!("   opening default browser for manual solve (60s)…");
+            #[cfg(any(feature = "browser", feature = "browser-launcher"))]
+            {
+                let _ =
+                    nab::browser::open_and_wait(&cfg.url, std::time::Duration::from_mins(1), None);
+            }
+            #[cfg(not(any(feature = "browser", feature = "browser-launcher")))]
+            {
+                diag!("   (build lacks browser-launcher feature — cannot open browser)");
+            }
+        }
+        challenge = Some(kind);
     }
 
     // ── Cloudflare AI Labyrinth (and similar) bot-trap detection ──────────
