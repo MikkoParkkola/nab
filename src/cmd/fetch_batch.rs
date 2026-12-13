@@ -124,6 +124,55 @@ struct BatchRequestParams {
     ssrf_policy: nab::SsrfPolicy,
 }
 
+/// The request for one batch entry: the method, body, browser headers,
+/// cookies, referer and the caller's own headers, on the entry's guarded client.
+fn batch_request(
+    client: &nab::AcceleratedClient,
+    url: &str,
+    params: &BatchRequestParams,
+    profile_headers: reqwest::header::HeaderMap,
+    cookie_header: &str,
+) -> reqwest::RequestBuilder {
+    let mut request = match params.method.to_uppercase().as_str() {
+        "POST" => client.inner().post(url),
+        "PUT" => client.inner().put(url),
+        "PATCH" => client.inner().patch(url),
+        "DELETE" => client.inner().delete(url),
+        "HEAD" => client.inner().head(url),
+        _ => client.inner().get(url),
+    };
+
+    if let Some(body_data) = &params.data {
+        request = request.body(body_data.clone());
+        if !params
+            .custom_headers
+            .iter()
+            .any(|h| h.to_lowercase().starts_with("content-type"))
+        {
+            request = request.header("Content-Type", "application/json");
+        }
+    }
+
+    request = request.headers(profile_headers);
+    if !cookie_header.is_empty() {
+        request = request.header("Cookie", cookie_header);
+    }
+
+    if params.auto_referer
+        && let Some(referer) = super::build_referer(url)
+    {
+        request = request.header("Referer", referer);
+    }
+
+    for header_str in &params.custom_headers {
+        let parts: Vec<&str> = header_str.splitn(2, ':').collect();
+        if parts.len() == 2 {
+            request = request.header(parts[0].trim(), parts[1].trim());
+        }
+    }
+    request
+}
+
 /// Fetch a single URL in a batch context and return a JSON result.
 async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_json::Value {
     // A batch never renders, and an X Article's text only exists after the
@@ -159,43 +208,7 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
 
     let cookie_header = super::resolve_cookie_header(&params.cookies, &domain);
 
-    let mut request = match params.method.to_uppercase().as_str() {
-        "POST" => client.inner().post(&url),
-        "PUT" => client.inner().put(&url),
-        "PATCH" => client.inner().patch(&url),
-        "DELETE" => client.inner().delete(&url),
-        "HEAD" => client.inner().head(&url),
-        _ => client.inner().get(&url),
-    };
-
-    if let Some(body_data) = &params.data {
-        request = request.body(body_data.clone());
-        if !params
-            .custom_headers
-            .iter()
-            .any(|h| h.to_lowercase().starts_with("content-type"))
-        {
-            request = request.header("Content-Type", "application/json");
-        }
-    }
-
-    request = request.headers(profile.to_headers());
-    if !cookie_header.is_empty() {
-        request = request.header("Cookie", &cookie_header);
-    }
-
-    if params.auto_referer
-        && let Some(referer) = super::build_referer(&url)
-    {
-        request = request.header("Referer", referer);
-    }
-
-    for header_str in &params.custom_headers {
-        let parts: Vec<&str> = header_str.splitn(2, ':').collect();
-        if parts.len() == 2 {
-            request = request.header(parts[0].trim(), parts[1].trim());
-        }
-    }
+    let request = batch_request(&client, &url, params, profile.to_headers(), &cookie_header);
 
     match request.send().await {
         Ok(response) => {
