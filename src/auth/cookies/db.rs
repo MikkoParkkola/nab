@@ -263,7 +263,8 @@ pub(super) fn parse_rich_cookie_rows(stdout: &str) -> Vec<RichCookieRow> {
 /// Decrypt cookie rows into a map of `name -> plaintext value`.
 ///
 /// Rows with a plaintext `value` are returned as-is.
-/// Encrypted rows require `key`; without a key they are skipped.
+/// Encrypted rows require `key`; without a key they are skipped, and the
+/// count is logged as one warning (see [`warn_keyless_rows`]).
 ///
 /// `has_domain_tag` — when `true` (DB schema ≥ [`SCHEMA_VERSION_WITH_DOMAIN_TAG`]),
 /// the first 32 bytes of each decrypted value are `SHA-256(host_key)` and are stripped.
@@ -273,6 +274,7 @@ pub(super) fn decrypt_rows(
     has_domain_tag: bool,
 ) -> HashMap<String, String> {
     let mut cookies = HashMap::new();
+    let mut keyless = 0_usize;
 
     for row in rows {
         if !row.value.is_empty() {
@@ -285,10 +287,7 @@ pub(super) fn decrypt_rows(
         }
 
         let Some(k) = key else {
-            debug!(
-                "Skipping encrypted cookie '{}' — no key available",
-                row.name
-            );
+            keyless += 1;
             continue;
         };
 
@@ -297,12 +296,27 @@ pub(super) fn decrypt_rows(
                 cookies.insert(row.name, plain);
             }
             Err(e) => {
-                warn!("Cookie decryption failed for '{}': {}", row.name, e);
+                warn!("A cookie failed to decrypt: {e}");
             }
         }
     }
 
+    warn_keyless_rows(keyless);
     cookies
+}
+
+/// One warning for the encrypted rows skipped because no key was available.
+///
+/// Without it a locked or unapproved Keychain looks the same as a browser that
+/// holds no cookies for the domain (MIK-11339). Silent when nothing was skipped;
+/// never names a cookie.
+fn warn_keyless_rows(skipped: usize) {
+    if skipped > 0 {
+        warn!(
+            "{skipped} encrypted cookies skipped: no decryption key (the browser's \
+             Keychain item is unavailable or was not approved)"
+        );
+    }
 }
 
 /// Decrypt rich cookie rows into faithful Playwright cookies.
@@ -320,6 +334,7 @@ pub(super) fn decrypt_rich_rows(
     };
 
     let mut cookies = Vec::with_capacity(rows.len());
+    let mut keyless = 0_usize;
     for row in rows {
         let value = if !row.value.is_empty() {
             row.value
@@ -329,15 +344,12 @@ pub(super) fn decrypt_rich_rows(
             match decrypt_cookie_value(&row.encrypted_bytes, k, has_domain_tag) {
                 Ok(plain) => plain,
                 Err(e) => {
-                    warn!("Cookie decryption failed for '{}': {}", row.name, e);
+                    warn!("A cookie failed to decrypt: {e}");
                     continue;
                 }
             }
         } else {
-            debug!(
-                "Skipping encrypted cookie '{}' — no key available",
-                row.name
-            );
+            keyless += 1;
             continue;
         };
 
@@ -352,6 +364,7 @@ pub(super) fn decrypt_rich_rows(
             same_site: chromium_samesite_to_playwright(row.samesite),
         });
     }
+    warn_keyless_rows(keyless);
     cookies
 }
 /// Query the schema version of `temp_db` and return whether domain tags are present.
@@ -497,6 +510,173 @@ mod tests {
         assert_eq!(
             decrypt_rich_rows(rows, None, false),
             [] as [crate::auth::cookies::storage_state::PlaywrightCookie; 0]
+        );
+    }
+
+    /// Collects the level and message of every event a closure logs.
+    struct EventLog(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventLog {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, field: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{v:?}");
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), message.0));
+        }
+    }
+
+    /// Runs `f` and returns its result with every event it logged.
+    fn events_during<T>(f: impl FnOnce() -> T) -> (T, Vec<(tracing::Level, String)>) {
+        use tracing_subscriber::prelude::*;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(EventLog(seen.clone()));
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let events = seen.lock().unwrap().clone();
+        (out, events)
+    }
+
+    /// Like [`events_during`], keeping only the warning-or-worse messages.
+    fn warnings_during<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let (out, events) = events_during(f);
+        let warnings = events
+            .into_iter()
+            .filter(|(level, _)| *level <= tracing::Level::WARN)
+            .map(|(_, message)| message)
+            .collect();
+        (out, warnings)
+    }
+
+    fn encrypted(name: &str) -> CookieRow {
+        CookieRow {
+            name: name.into(),
+            value: String::new(),
+            encrypted_bytes: vec![1, 2, 3],
+        }
+    }
+
+    fn plain(name: &str) -> CookieRow {
+        CookieRow {
+            name: name.into(),
+            value: "v".into(),
+            encrypted_bytes: Vec::new(),
+        }
+    }
+
+    fn rich_encrypted(name: &str) -> RichCookieRow {
+        RichCookieRow {
+            name: name.into(),
+            value: String::new(),
+            encrypted_bytes: vec![1, 2, 3],
+            host_key: ".x.com".into(),
+            path: "/".into(),
+            expires_utc: 0,
+            is_httponly: false,
+            is_secure: true,
+            samesite: 1,
+        }
+    }
+
+    // MIK-11339: a missing Keychain key was invisible; it is now one warning.
+
+    #[test]
+    fn encrypted_rows_without_a_key_give_one_warning_with_the_count() {
+        let rows = vec![encrypted("session_tok"), encrypted("auth_tok"), plain("p")];
+        let (cookies, warnings) = warnings_during(|| decrypt_rows(rows, None, false));
+        assert_eq!(cookies.len(), 1, "only the plaintext row survives");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let warning = &warnings[0];
+        assert!(warning.contains("2 encrypted cookies skipped"), "{warning}");
+        assert!(warning.contains("Keychain"), "names the cause: {warning}");
+        // Cookie names never reach the warning.
+        assert!(!warning.contains("tok"), "{warning}");
+    }
+
+    #[test]
+    fn rich_encrypted_rows_without_a_key_give_one_warning_with_the_count() {
+        let rows = vec![rich_encrypted("session_tok"), rich_encrypted("auth_tok")];
+        let (cookies, warnings) = warnings_during(|| decrypt_rich_rows(rows, None, false));
+        assert_eq!(
+            cookies,
+            [] as [crate::auth::cookies::storage_state::PlaywrightCookie; 0]
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("2 encrypted cookies skipped"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("Keychain"), "{warnings:?}");
+        assert!(!warnings[0].contains("tok"), "{warnings:?}");
+    }
+
+    #[test]
+    fn no_encrypted_rows_and_no_key_stay_silent() {
+        let (_, warnings) =
+            warnings_during(|| decrypt_rows(vec![plain("a"), plain("b")], None, false));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let (_, warnings) = warnings_during(|| decrypt_rows(Vec::new(), None, false));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// Review round 1 (MIK-11339): the no-key warning names no cookie, so the
+    /// older per-row lines must not name one at any level either.
+    #[test]
+    fn no_log_line_at_any_level_names_a_cookie() {
+        let key = [7u8; 16];
+        let mut events = Vec::new();
+        // No key: the per-row skip line.
+        events.extend(events_during(|| decrypt_rows(vec![encrypted("plain_tok")], None, false)).1);
+        events.extend(
+            events_during(|| decrypt_rich_rows(vec![rich_encrypted("rich_tok")], None, false)).1,
+        );
+        // A key that cannot decrypt these bytes: the failure line.
+        let failed =
+            events_during(|| decrypt_rows(vec![encrypted("failing_tok")], Some(&key), false)).1;
+        events.extend(failed.clone());
+        events.extend(
+            events_during(|| {
+                decrypt_rich_rows(vec![rich_encrypted("failing_rich_tok")], Some(&key), false)
+            })
+            .1,
+        );
+        // Two no-key warnings and two failure warnings at the least.
+        assert!(events.len() >= 4, "{events:?}");
+        for (level, line) in &events {
+            assert!(!line.contains("tok"), "{level}: {line}");
+        }
+        // The failure itself is still reported, only without the name.
+        assert!(
+            failed
+                .iter()
+                .any(|(level, line)| *level == tracing::Level::WARN
+                    && line.contains("failed to decrypt")),
+            "{failed:?}"
+        );
+    }
+
+    #[test]
+    fn a_present_key_gives_no_skipped_warning() {
+        // The key is there, so nothing is skipped for lack of one; these bytes
+        // fail to decrypt, which has its own, different warning.
+        let key = [7u8; 16];
+        let (_, warnings) =
+            warnings_during(|| decrypt_rows(vec![encrypted("x")], Some(&key), false));
+        assert!(
+            warnings.iter().all(|w| !w.contains("skipped")),
+            "{warnings:?}"
         );
     }
 }

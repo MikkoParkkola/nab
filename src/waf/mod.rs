@@ -88,16 +88,108 @@ where
     }
 
     // 2. Cloudflare / Turnstile.
-    if html.contains("challenges.cloudflare.com") || html.contains("cf-turnstile") {
+    if html.contains("challenges.cloudflare.com")
+        || html.contains("cf-turnstile")
+        || has_cloudflare_challenge_markup(html)
+    {
         return Some(ChallengeKind::Cloudflare);
     }
 
-    // 3. DataDome.
-    if html.contains(".datadome.co") || html.contains("dd_cookie_test") {
+    // 3. DataDome. A challenge page loads its script and iframe from
+    // `captcha-delivery.com` (as a resource URL, not a mention in the text);
+    // `.datadome.co` is the bot-protection tag.
+    if has_resource_url(html, "captcha-delivery.com")
+        || html.contains(".datadome.co")
+        || html.contains("dd_cookie_test")
+    {
         return Some(ChallengeKind::DataDome);
     }
 
     None
+}
+
+/// Markup only a Cloudflare challenge page carries, served from the page's own
+/// origin or hosted. Read from markup roles, never from text on the page (a
+/// support article may quote these names):
+/// * a `<script src>` pointing at `/orchestrate/chl_page/`;
+/// * an inline `<script>` that sets `_cf_chl_opt` or loads that path;
+/// * an `id`, `name` or `class` value containing `cf-chl-`.
+///
+/// Cloudflare's passive `challenge-platform/scripts/jsd` script is on ordinary
+/// pages and is not one.
+fn has_cloudflare_challenge_markup(html: &str) -> bool {
+    // An ordinary page has none of the names: skip the parse.
+    if !(html.contains("_cf_chl_opt")
+        || html.contains("/orchestrate/chl_page/")
+        || html.contains("cf-chl-"))
+    {
+        return false;
+    }
+    let document = scraper::Html::parse_document(html);
+    let (Ok(scripts), Ok(named)) = (
+        scraper::Selector::parse("script"),
+        scraper::Selector::parse("[id], [name], [class]"),
+    ) else {
+        return false;
+    };
+    let in_script = document.select(&scripts).any(|script| {
+        if let Some(src) = script.value().attr("src") {
+            src.contains("/orchestrate/chl_page/")
+        } else {
+            let code: String = script.text().collect();
+            code.contains("_cf_chl_opt") || code.contains("/orchestrate/chl_page/")
+        }
+    });
+    in_script
+        || document.select(&named).any(|element| {
+            ["id", "name", "class"]
+                .into_iter()
+                .filter_map(|attribute| element.value().attr(attribute))
+                .any(|value| value.contains("cf-chl-"))
+        })
+}
+
+/// Whether a `<script src>` or `<iframe src>` loads from `domain` or one of its
+/// subdomains: judged on the parsed URL's host, not on the text of the page, so
+/// a link, a quoted URL or a lookalike host does not count.
+fn has_resource_url(html: &str, domain: &str) -> bool {
+    if !html.contains(domain) {
+        return false;
+    }
+    let document = scraper::Html::parse_document(html);
+    let Ok(resources) = scraper::Selector::parse("script[src], iframe[src]") else {
+        return false;
+    };
+    document.select(&resources).any(|element| {
+        element
+            .value()
+            .attr("src")
+            .and_then(url_host)
+            .is_some_and(|host| host == domain || host.ends_with(&format!(".{domain}")))
+    })
+}
+
+/// The lowercase host of an absolute or protocol-relative URL.
+fn url_host(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("//")
+        .or_else(|| url.split_once("://").map(|(_, rest)| rest))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// Whether the page is a whole-page interstitial, not a real page that only
+/// embeds a challenge widget or bot-protection tag (a Turnstile widget on a
+/// login form, `DataDome`'s tag on a normal page).
+#[must_use]
+pub fn is_whole_page_interstitial(kind: &ChallengeKind, html: &str) -> bool {
+    match kind {
+        ChallengeKind::AwsWaf(_) => true,
+        ChallengeKind::Cloudflare => has_cloudflare_challenge_markup(html),
+        ChallengeKind::DataDome => has_resource_url(html, "captcha-delivery.com"),
+    }
 }
 
 /// Minimal cookie produced by a successful challenge solve.
@@ -134,7 +226,7 @@ pub fn solve_replay(kind: &ChallengeKind) -> Result<SolvedChallenge, WafError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChallengeKind, detect_challenge, solve_replay};
+    use super::{ChallengeKind, detect_challenge, is_whole_page_interstitial, solve_replay};
 
     const AWS_FIXTURE: &str = r#"
         <html><head>
@@ -177,6 +269,99 @@ mod tests {
         let kind =
             detect_challenge(html, std::iter::empty::<(&str, &str)>()).expect("datadome detected");
         assert!(matches!(kind, ChallengeKind::DataDome));
+    }
+
+    #[test]
+    fn detects_datadome_challenge_page_host() {
+        // A real DataDome interstitial loads from captcha-delivery.com.
+        let html = r#"<html><head><script src="https://ct.captcha-delivery.com/c.js"></script></head>
+            <body><iframe src="https://geo.captcha-delivery.com/interstitial/?x=1"></iframe></body></html>"#;
+        let kind =
+            detect_challenge(html, std::iter::empty::<(&str, &str)>()).expect("datadome detected");
+        assert!(matches!(kind, ChallengeKind::DataDome));
+    }
+
+    #[test]
+    fn detects_a_same_origin_cloudflare_challenge() {
+        let html = "<body><script>window._cf_chl_opt = {};</script>\
+            <script src=\"/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1\"></script></body>";
+        assert!(matches!(
+            detect_challenge(html, std::iter::empty::<(&str, &str)>()),
+            Some(ChallengeKind::Cloudflare)
+        ));
+    }
+
+    #[test]
+    fn cloudflare_passive_script_alone_is_not_a_challenge() {
+        let html = "<body><p>Welcome</p>\
+            <script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script></body>";
+        assert!(detect_challenge(html, std::iter::empty::<(&str, &str)>()).is_none());
+    }
+
+    #[test]
+    fn mentioning_the_datadome_host_in_text_is_not_a_challenge() {
+        let html = "<body><p>See captcha-delivery.com for details.</p></body>";
+        assert!(detect_challenge(html, std::iter::empty::<(&str, &str)>()).is_none());
+    }
+
+    #[test]
+    fn datadome_resource_may_have_spaces_around_the_equals_sign() {
+        let html = "<head><script src = \"https://ct.captcha-delivery.com/c.js\"></script></head>";
+        let kind = detect_challenge(html, std::iter::empty::<(&str, &str)>()).expect("detected");
+        assert!(matches!(kind, ChallengeKind::DataDome));
+        assert!(is_whole_page_interstitial(&kind, html));
+    }
+
+    #[test]
+    fn datadome_iframe_and_protocol_relative_urls_count() {
+        let html =
+            "<body><iframe src='//geo.captcha-delivery.com/interstitial/?a=1'></iframe></body>";
+        let kind = detect_challenge(html, std::iter::empty::<(&str, &str)>()).expect("detected");
+        assert!(is_whole_page_interstitial(&kind, html));
+    }
+
+    #[test]
+    fn a_link_to_the_datadome_host_is_not_a_challenge() {
+        let html =
+            "<body><p>Report it <a href=\"https://geo.captcha-delivery.com/x\">here</a></p></body>";
+        assert!(detect_challenge(html, std::iter::empty::<(&str, &str)>()).is_none());
+    }
+
+    #[test]
+    fn a_lookalike_host_is_not_the_datadome_host() {
+        let html = "<script src=\"https://notcaptcha-delivery.com/c.js\"></script>\
+            <script src=\"https://captcha-delivery.com.evil.test/c.js\"></script>";
+        assert!(detect_challenge(html, std::iter::empty::<(&str, &str)>()).is_none());
+    }
+
+    #[test]
+    fn cloudflare_markers_quoted_in_text_are_not_a_challenge() {
+        // A support article that quotes the names a challenge page uses.
+        let html = "<body><h1>Fixing a verification loop</h1><p>The page sets \
+            <code>window._cf_chl_opt</code>, loads the orchestrate/chl_page script \
+            <code>/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1</code> \
+            and renders cf-chl- fields.</p>\
+            <a href=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\">link</a></body>";
+        assert!(detect_challenge(html, std::iter::empty::<(&str, &str)>()).is_none());
+    }
+
+    #[test]
+    fn cloudflare_markers_in_markup_roles_are_detected() {
+        for html in [
+            // inline options object
+            "<script>var x=1;window._cf_chl_opt = {cvId:'3'};</script>",
+            // script src, with spaces around the equals sign
+            "<script src = \"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\"></script>",
+            // script added by an inline script
+            "<script>const s=document.createElement('script');s.src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?z=1\";document.head.append(s);</script>",
+            // challenge form field
+            "<form><input type=\"hidden\" name=\"cf-chl-bypass\" value=\"1\"></form>",
+        ] {
+            let kind = detect_challenge(html, std::iter::empty::<(&str, &str)>())
+                .unwrap_or_else(|| panic!("not detected: {html}"));
+            assert!(matches!(kind, ChallengeKind::Cloudflare), "{html}");
+            assert!(is_whole_page_interstitial(&kind, html), "{html}");
+        }
     }
 
     #[test]
