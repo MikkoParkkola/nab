@@ -275,6 +275,17 @@ enum Commands {
         #[arg(long)]
         no_transcribe: bool,
 
+        /// Do not separate speakers in a media transcript.
+        /// Speaker separation is on by default, so an interview comes out
+        /// attributed (speaker 1, speaker 2, ...). If the speaker model is
+        /// missing, nab prints a note and gives the transcript without
+        /// speakers. Expected speed on Apple Silicon: transcription about
+        /// 150x realtime (usually faster) and speaker separation about 120x
+        /// realtime, so a one-hour episode takes roughly 25 seconds to
+        /// transcribe and 30 more to separate speakers.
+        #[arg(long)]
+        no_diarize: bool,
+
         /// BCP-47 language hint for transcription (e.g. "fi", "en-US", "de").
         /// Defaults to auto-detection when omitted.
         #[arg(long)]
@@ -1082,6 +1093,7 @@ async fn run_cli() -> Result<()> {
                 no_save,
                 no_ocr,
                 no_transcribe,
+                no_diarize,
                 language,
                 detect_labyrinth,
                 waf_mode,
@@ -1136,6 +1148,7 @@ async fn run_cli() -> Result<()> {
                     no_save,
                     no_ocr,
                     no_transcribe,
+                    no_diarize,
                     language,
                     detect_labyrinth,
                     waf_mode: waf_mode.parse().unwrap_or_default(),
