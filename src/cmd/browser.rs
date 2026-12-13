@@ -90,6 +90,8 @@ pub struct RenderedPage {
     pub html: String,
     pub final_url: String,
     pub title: String,
+    /// HTTP status of the rendered main document; 0 when the browser did not say.
+    pub status: u16,
     /// Extraction quality of the rendered page, for the caller's recovery check.
     pub quality: Option<nab::content::quality::QualityScore>,
     pub(super) elapsed: Duration,
@@ -180,6 +182,7 @@ pub async fn render_page(cfg: &BrowserConfig) -> Result<RenderedPage> {
         html: rendered.html,
         final_url: rendered.final_url,
         title: rendered.title,
+        status: rendered.status,
         quality: converted.quality,
         elapsed,
         conversion_elapsed_ms: converted.elapsed_ms,

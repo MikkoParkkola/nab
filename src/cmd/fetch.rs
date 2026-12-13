@@ -4062,6 +4062,7 @@ mod tests {
             html: html.to_string(),
             final_url: "https://s.example/".to_string(),
             title: "Rendered".to_string(),
+            status: 200,
             quality: None,
             elapsed: std::time::Duration::ZERO,
             conversion_elapsed_ms: 0.0,

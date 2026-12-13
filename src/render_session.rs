@@ -215,8 +215,9 @@ pub struct BrowserRenderResult {
     pub final_url: String,
     pub title: String,
     pub html: String,
-    /// One note per event worth telling the caller about: a JS dialog nab
-    /// answered (or could not), credentials the site rejected, a permission
+    /// HTTP status of the main document, or 0 when the browser did not report it.
+    pub status: u16,
+    /// One note per event worth telling the caller about: a JS dialog nab    /// answered (or could not), credentials the site rejected, a permission
     /// Chrome would not deny.
     pub notes: Vec<String>,
 }
@@ -289,6 +290,7 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
         final_url: dom.url,
         title: dom.title,
         html: dom.html,
+        status: dom.status,
         notes,
     })
 }
@@ -509,7 +511,9 @@ async fn drive_render(
 
 /// Script that snapshots the shown document for the render.
 const DOM_SNAPSHOT: &str = "(() => { const el = document.documentElement; \
-    return { url: location.href, title: document.title || '', html: el ? el.outerHTML : '' }; })()";
+    const nav = performance.getEntriesByType('navigation')[0]; \
+    return { url: location.href, title: document.title || '', html: el ? el.outerHTML : '', \
+    status: (nav && nav.responseStatus) || 0 }; })()";
 
 /// Reads the shown document's DOM, then makes sure every document the main
 /// frame showed meanwhile was admitted too and that nothing was denied or
@@ -761,6 +765,10 @@ struct RenderedDom {
     url: String,
     title: String,
     html: String,
+    /// The main document's HTTP status as the browser's navigation timing
+    /// reports it; 0 when the browser does not say.
+    #[serde(default)]
+    status: u16,
 }
 
 type CdpStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
