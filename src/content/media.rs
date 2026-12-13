@@ -1115,7 +1115,7 @@ mod tests {
         .await
         .map(|_| ())
         .unwrap_err();
-        assert!(format!("{err:#}").contains("x"), "{err:#}");
+        assert!(format!("{err:#}").contains('x'), "{err:#}");
         assert_eq!(*calls.borrow(), vec![false]);
     }
 

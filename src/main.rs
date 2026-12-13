@@ -276,7 +276,7 @@ enum Commands {
 
         /// Do not separate speakers in a media transcript.
         /// Speaker separation is on by default, so an interview comes out
-        /// attributed (SPEAKER_00, SPEAKER_01, ...). If the speaker model is
+        /// attributed (speaker 1, speaker 2, ...). If the speaker model is
         /// missing, nab prints a note and gives the transcript without
         /// speakers. Expected speed on Apple Silicon: transcription about
         /// 150x realtime (usually faster) and speaker separation about 120x
