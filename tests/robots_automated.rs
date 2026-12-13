@@ -375,7 +375,8 @@ mod watch {
                 .first()
                 .expect("no watch is registered: the add did not succeed")["last_check_at"]
                 .clone();
-            if let Some(left) = Duration::from_millis(1300).checked_sub(self.since.elapsed()) {
+            if let Some(left) = Duration::from_millis(1300).checked_sub(self.since.get().elapsed())
+            {
                 thread::sleep(left);
             }
             let _server = Reaped(
@@ -748,6 +749,20 @@ mod batch {
         assert!(ok, "{text}");
         assert_eq!(site.count("/ok"), 0);
         assert!(text.contains("robots.txt unreachable"), "{text}");
+    }
+
+    #[test]
+    fn a_header_given_with_h_replaces_the_one_of_the_same_name() {
+        net_only!();
+        let site = Site::start(vec![("/robots.txt", robots("")), ("/p", page("fine"))]);
+        let (ok, text) = run_batch(&[site.url("/p")], &["-H", "User-Agent: my-agent"]);
+        assert!(ok, "{text}");
+        let sent = site.last_headers("/p");
+        assert_eq!(sent.matches("user-agent:").count(), 1, "{sent}");
+        assert!(sent.contains("user-agent: my-agent"), "{sent}");
+        // The robots.txt request carries the page request's User-Agent.
+        let asked = site.last_headers("/robots.txt");
+        assert!(asked.contains("user-agent: my-agent"), "{asked}");
     }
 
     #[test]
