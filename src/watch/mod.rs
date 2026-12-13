@@ -316,9 +316,7 @@ async fn initial_fetch(
     selector: Option<&str>,
     options: &WatchOptions,
 ) -> Result<(Option<String>, Option<String>, Option<WatchSnapshot>)> {
-    let resp = poller::registration_get(url)
-        .await
-        .context("initial fetch failed")?;
+    let resp = poller::registration_get(url).await?;
 
     if !resp.status.is_success() {
         bail!("initial fetch returned HTTP {}", resp.status);

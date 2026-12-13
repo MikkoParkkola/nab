@@ -356,9 +356,17 @@ pub fn origin_and_path(url: &str) -> Option<(String, String)> {
 /// the map, so it reaches the waiters whatever the TTL says.
 struct LoadCell {
     done: Arc<Notify>,
-    /// `None` until the load finishes; then the policy (`None` inside: the
-    /// robots.txt could not be fetched).
-    result: Mutex<Option<Option<Arc<Robots>>>>,
+    result: Mutex<LoadState>,
+}
+
+/// How far a load has come.
+#[derive(Clone)]
+enum LoadState {
+    /// Running, or cancelled before it stored an answer.
+    Open,
+    /// Finished: the policy, or `None` when the robots.txt could not be
+    /// fetched.
+    Done(Option<Arc<Robots>>),
 }
 
 /// One origin's entry.
@@ -407,7 +415,7 @@ impl LoadGuard<'_> {
             .cell
             .result
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(robots.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = LoadState::Done(robots.clone());
         let mut slots = self.cache.lock();
         if self.owns(slots.get(&self.origin)) {
             slots.insert(
@@ -484,9 +492,6 @@ impl RobotsCache {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Fetched>,
     {
-        let Some((origin, path)) = origin_and_path(url) else {
-            return Verdict::Allowed;
-        };
         enum Step {
             /// Someone else loads it: wait for their answer.
             Wait(Arc<LoadCell>, OwnedNotified),
@@ -495,6 +500,9 @@ impl RobotsCache {
             /// This task loads it.
             Load(Arc<LoadCell>),
         }
+        let Some((origin, path)) = origin_and_path(url) else {
+            return Verdict::Allowed;
+        };
         let guard = loop {
             let step = {
                 let mut slots = self.lock();
@@ -512,7 +520,7 @@ impl RobotsCache {
                         } else {
                             let cell = Arc::new(LoadCell {
                                 done: Arc::new(Notify::new()),
-                                result: Mutex::new(None),
+                                result: Mutex::new(LoadState::Open),
                             });
                             slots.insert(origin.clone(), Slot::Loading(Arc::clone(&cell)));
                             Step::Load(cell)
@@ -523,12 +531,12 @@ impl RobotsCache {
             match step {
                 Step::Wait(cell, woken) => {
                     woken.await;
-                    let finished = cell
+                    let state = cell
                         .result
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone();
-                    if let Some(robots) = finished {
+                    if let LoadState::Done(robots) = state {
                         return verdict(robots.as_deref(), agent, &path);
                     }
                     // The load was cancelled: look again, and load it.
@@ -601,7 +609,6 @@ fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {
 pub type Pace<'a> = &'a (dyn Fn(&Url) -> BoxFuture<'static, ()> + Send + Sync);
 
 /// A [`Pace`] that does not wait.
-#[must_use]
 pub fn no_pace(_url: &Url) -> BoxFuture<'static, ()> {
     Box::pin(std::future::ready(()))
 }

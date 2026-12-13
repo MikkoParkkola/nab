@@ -722,7 +722,12 @@ mod batch {
         ]);
         let (ok, text) = run_batch(
             &[site.url("/start")],
-            &["-H", "Authorization: Bearer abc", "-H", "Cookie: s=1"],
+            &[
+                "--add-header",
+                "Authorization: Bearer abc",
+                "--add-header",
+                "Cookie: s=1",
+            ],
         );
         assert!(ok, "{text}");
         let first = site.last_headers("/start");
@@ -752,10 +757,10 @@ mod batch {
     }
 
     #[test]
-    fn a_header_given_with_h_replaces_the_one_of_the_same_name() {
+    fn an_added_header_replaces_the_one_of_the_same_name() {
         net_only!();
         let site = Site::start(vec![("/robots.txt", robots("")), ("/p", page("fine"))]);
-        let (ok, text) = run_batch(&[site.url("/p")], &["-H", "User-Agent: my-agent"]);
+        let (ok, text) = run_batch(&[site.url("/p")], &["--add-header", "User-Agent: my-agent"]);
         assert!(ok, "{text}");
         let sent = site.last_headers("/p");
         assert_eq!(sent.matches("user-agent:").count(), 1, "{sent}");

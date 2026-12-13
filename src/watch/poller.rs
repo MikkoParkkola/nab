@@ -16,6 +16,7 @@ use tracing::{info, warn};
 use super::diff::{diff_summary, extract_content, sha256_hex};
 use super::storage::{prune_snapshots, save_snapshot_body, save_watch};
 use super::types::{Watch, WatchEvent, WatchId, WatchSnapshot};
+use crate::error::NabError;
 use crate::http_client::{
     AcceleratedClient, Redirects, Route, SafeFetchConfig, SafeFetchResponse, SafeRequestOptions,
 };
@@ -445,7 +446,18 @@ fn watch_client() -> anyhow::Result<AcceleratedClient> {
 pub(super) async fn registration_get(url: &str) -> anyhow::Result<SafeFetchResponse> {
     let client = watch_client()?;
     let options = watch_options(REGISTRATION_REDIRECTS);
-    match fetch_checked(&client, &ROBOTS, ROBOTS_AGENT, url, options, &no_pace).await? {
+    // An SSRF refusal stays the message of the error; any other failure is
+    // named as the initial fetch's.
+    let checked = fetch_checked(&client, &ROBOTS, ROBOTS_AGENT, url, options, &no_pace)
+        .await
+        .map_err(|error| {
+            if error.is::<NabError>() {
+                error
+            } else {
+                error.context("initial fetch failed")
+            }
+        })?;
+    match checked {
         Checked::Fetched(response) => Ok(response),
         Checked::Skipped {
             url: target,
@@ -526,7 +538,7 @@ mod tests {
         for event in [&first.event, &second.event] {
             match event {
                 WatchEvent::Error { error, .. } => {
-                    assert!(error.contains("unreachable"), "{error}")
+                    assert!(error.contains("unreachable"), "{error}");
                 }
                 other => panic!("expected an error event, got {other:?}"),
             }
