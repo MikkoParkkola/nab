@@ -758,37 +758,39 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         markdown && !cfg.links,
         &render_availability(cfg, session_cookies),
     );
-    let routed = route_class_render(route, || async {
+    let plain_chars = page_as_extracted.markdown.trim().chars().count();
+    let routed = route_class_render(route, plain_chars, || async {
         let browser = browser_config(cfg, true);
-        super::browser::cmd_browser_markdown(&browser).await
+        super::browser::render_page(&browser).await
     })
     .await?;
     if let Some(notice) = &routed.notice {
         diag!("{notice}");
     }
-    if routed.rendered {
-        // The render printed the page; the normal save policy runs once on it.
-        if let Some(rendered) = &routed.content
-            && !cfg.no_save
-        {
-            save_to_hebb(&cfg.url, rendered, &raw_text).await;
-        }
-        return Ok(());
-    }
 
-    for warning in build_fetch_diagnostics_for(
-        &classification,
-        PageFacts {
-            markdown: &body_text,
-            ..page_as_extracted
-        },
-        cfg.html_options.allow_jina_fallback,
-    ) {
-        diag!("⚠️  {warning}");
+    // The warnings describe the plain fetch; a recovered render replaces it.
+    if routed.page.is_none() {
+        for warning in build_fetch_diagnostics_for(
+            &classification,
+            PageFacts {
+                markdown: &body_text,
+                ..page_as_extracted
+            },
+            cfg.html_options.allow_jina_fallback,
+        ) {
+            diag!("⚠️  {warning}");
+        }
+        if let Some(warning) = emptied_sections_diagnostic(&emptied_sections) {
+            diag!("⚠️  {warning}");
+        }
     }
-    if let Some(warning) = emptied_sections_diagnostic(&emptied_sections) {
-        diag!("⚠️  {warning}");
-    }
+    // A recovered render goes through this fetch's own output and save, so
+    // the format, the `-o` file and the single save follow `nab fetch`, not the
+    // browser command; the response's status and headers stay the fetch's.
+    let (raw_text, body_text, quality) = match routed.page {
+        Some(page) => (page.html, page.markdown, None),
+        None => (raw_text, body_text, quality),
+    };
 
     // The thin-content check at the end judges the page, not the token budget.
     let untruncated_text = body_text.clone();
@@ -1270,14 +1272,12 @@ enum ClassRoute {
     Continue,
 }
 
-/// What a class-driven route did: whether the render produced the output, and
-/// the one plain line to print, if any.
-#[derive(Debug, PartialEq, Eq)]
+/// What a class-driven route did: the rendered page when the render recovered
+/// the content, and the one plain line to print, if any.
 struct RouteResult {
-    rendered: bool,
     notice: Option<String>,
-    /// The screened markdown the render printed, when it ran.
-    content: Option<String>,
+    /// The screened render, when it ran and recovered the page.
+    page: Option<super::browser::RenderedPage>,
 }
 
 /// Whether the cookies of this fetch came from a profile the render browser
@@ -1342,34 +1342,43 @@ const CDP_SETUP_STEP: &str = "set NAB_BROWSER_CDP_WS to a local Chrome DevTools 
 /// confirmed cause.
 const CLASS_RENDER_LEAD: &str = "If this page needs JavaScript or a sign-in to show its content,";
 
-/// Run a class-driven route. A failed render falls back to the plain fetch
-/// with one notice instead of an error. The render returns the screened
-/// markdown it printed, so the caller can run the normal save once.
-async fn route_class_render<R, Fut>(route: ClassRoute, render: R) -> Result<RouteResult>
+/// Whether the render gave the page back: it holds more text than the plain
+/// fetch did, and it no longer classifies as a page that needs a render.
+///
+/// RED stub (MIK-6331): any render counts.
+fn render_recovered(page: &super::browser::RenderedPage, plain_chars: usize) -> bool {
+    let _ = (page, plain_chars);
+    true
+}
+
+/// Run a class-driven route. The render prints nothing; its page goes back to
+/// the caller when it recovered the content. A failed or unrecovered render
+/// falls back to the plain fetch with one notice instead of an error.
+async fn route_class_render<R, Fut>(
+    route: ClassRoute,
+    plain_chars: usize,
+    render: R,
+) -> Result<RouteResult>
 where
     R: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<String>>,
+    Fut: std::future::Future<Output = Result<super::browser::RenderedPage>>,
 {
-    let result = |rendered, notice, content| {
-        Ok(RouteResult {
-            rendered,
-            notice,
-            content,
-        })
-    };
+    let result = |notice, page| Ok(RouteResult { notice, page });
     match route {
-        ClassRoute::Continue => result(false, None, None),
-        ClassRoute::Hint => result(
-            false,
-            Some(format!("{CLASS_RENDER_LEAD} {CDP_SETUP_STEP}.")),
-            None,
-        ),
+        ClassRoute::Continue => result(None, None),
+        ClassRoute::Hint => result(Some(format!("{CLASS_RENDER_LEAD} {CDP_SETUP_STEP}.")), None),
         ClassRoute::Render => match render().await {
-            Ok(text) => result(true, None, Some(text)),
+            Ok(page) if render_recovered(&page, plain_chars) => result(None, Some(page)),
+            Ok(_) => result(
+                Some(
+                    "The browser render did not recover the page; showing the plain fetch."
+                        .to_string(),
+                ),
+                None,
+            ),
             Err(err) => {
                 let reason = format!("{err:#}").replace('\n', " ");
                 result(
-                    false,
                     Some(format!(
                         "The browser render failed ({reason}); showing the plain fetch."
                     )),
@@ -2572,12 +2581,12 @@ mod tests {
 
     use super::{
         ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat,
-        PROXY_ENV_VARS, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, build_client,
-        build_fetch_diagnostics, challenge_page_is_empty, class_route, cookie_load_notice,
-        cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using, gate_page_is_whole,
-        json_output, llms_substitute, llms_txt_applies, media_fallback_notice, render_availability,
-        render_blocker, rendered_challenge_message, resolve_waf, route_class_render,
-        session_cookies_sent, still_a_challenge, waf_outcome,
+        PROXY_ENV_VARS, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, browser_config,
+        build_client, build_fetch_diagnostics, challenge_page_is_empty, class_route,
+        cookie_load_notice, cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using,
+        gate_page_is_whole, json_output, llms_substitute, llms_txt_applies, media_fallback_notice,
+        render_availability, render_blocker, rendered_challenge_message, resolve_waf,
+        route_class_render, session_cookies_sent, still_a_challenge, waf_outcome,
     };
 
     /// A plain `GET` of one URL with every option at its default.
@@ -3904,6 +3913,18 @@ mod tests {
         );
     }
 
+    /// A rendered page for the route tests: nothing printed, timings zero.
+    fn rendered_page(markdown: &str, html: &str) -> super::super::browser::RenderedPage {
+        super::super::browser::RenderedPage {
+            markdown: markdown.to_string(),
+            html: html.to_string(),
+            final_url: "https://s.example/".to_string(),
+            title: "Rendered".to_string(),
+            elapsed: std::time::Duration::ZERO,
+            conversion_elapsed_ms: 0.0,
+        }
+    }
+
     #[tokio::test]
     async fn auto_render_escalates_js_shell() {
         let shell = classify_page(200, &epochal_shape(), "# Introducing Epochal");
@@ -3915,20 +3936,24 @@ mod tests {
             &RenderAvailability::Ready,
         );
         let calls = std::cell::Cell::new(0);
-        let result = route_class_render(route, || async {
+        let article = "<html><body><article><h1>Introducing Epochal</h1><p>The rendered article text.</p></article></body></html>";
+        let result = route_class_render(route, 21, || async {
             calls.set(calls.get() + 1);
-            Ok("# Introducing Epochal\n\nThe rendered article.".to_string())
+            Ok(rendered_page(
+                "# Introducing Epochal\n\nThe rendered article text.",
+                article,
+            ))
         })
         .await
         .unwrap();
         assert_eq!(calls.get(), 1, "the render runs once");
-        assert!(result.rendered, "the rendered DOM is the output");
         assert_eq!(result.notice, None);
+        let page = result.page.expect("the recovered page goes back to fetch");
         assert_eq!(
-            result.content.as_deref(),
-            Some("# Introducing Epochal\n\nThe rendered article."),
-            "the rendered text goes back so the normal save runs once"
+            page.markdown,
+            "# Introducing Epochal\n\nThe rendered article text."
         );
+        assert_eq!(page.title, "Rendered");
     }
 
     #[tokio::test]
@@ -3944,24 +3969,24 @@ mod tests {
             &RenderAvailability::Ready,
         );
         let calls = std::cell::Cell::new(0);
-        let result = route_class_render(route, || async {
+        let result = route_class_render(route, article.len(), || async {
             calls.set(calls.get() + 1);
-            Ok(String::new())
+            Ok(rendered_page("", ""))
         })
         .await
         .unwrap();
         assert_eq!(calls.get(), 0, "no render call for a normal page");
-        assert!(!result.rendered);
+        assert!(result.page.is_none());
     }
 
     #[tokio::test]
     async fn a_failed_class_render_falls_back_with_one_notice() {
-        let result = route_class_render(ClassRoute::Render, || async {
+        let result = route_class_render(ClassRoute::Render, 10, || async {
             Err(anyhow::anyhow!("CDP socket closed"))
         })
         .await
         .expect("a class-driven render failure is not an error");
-        assert!(!result.rendered, "the plain fetch is shown");
+        assert!(result.page.is_none(), "the plain fetch is shown");
         let notice = result.notice.expect("one plain line");
         assert_eq!(notice.lines().count(), 1, "{notice}");
         assert!(notice.contains("render failed"), "{notice}");
@@ -3980,14 +4005,14 @@ mod tests {
             &RenderAvailability::NoCdp,
         );
         let calls = std::cell::Cell::new(0);
-        let result = route_class_render(route, || async {
+        let result = route_class_render(route, 21, || async {
             calls.set(calls.get() + 1);
-            Ok(String::new())
+            Ok(rendered_page("", ""))
         })
         .await
         .unwrap();
         assert_eq!(calls.get(), 0, "no endpoint, no render");
-        assert!(!result.rendered);
+        assert!(result.page.is_none());
         let hint = result.notice.expect("one hint line");
         assert_eq!(hint.lines().count(), 1, "{hint}");
         assert_eq!(hint.matches("NAB_BROWSER_CDP_WS").count(), 1, "{hint}");
@@ -3996,6 +4021,48 @@ mod tests {
             hint.starts_with("If this page"),
             "a possible recovery, not a confirmed cause: {hint}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_render_that_did_not_recover_the_page_keeps_the_plain_fetch() {
+        let wall = "<html><body><form><p>Sign in to continue</p><input type=\"password\"></form></body></html>";
+        let cases = [
+            (
+                "empty text",
+                10,
+                rendered_page("", "<html><body></body></html>"),
+            ),
+            (
+                "a login wall",
+                5,
+                rendered_page("Sign in to continue", wall),
+            ),
+            (
+                "less than the plain fetch",
+                200,
+                rendered_page("tiny", "<html><body><p>tiny</p></body></html>"),
+            ),
+        ];
+        for (name, plain_chars, page) in cases {
+            let result = route_class_render(ClassRoute::Render, plain_chars, || async { Ok(page) })
+                .await
+                .unwrap();
+            assert!(result.page.is_none(), "{name}: the original stays");
+            let notice = result.notice.expect("one notice line");
+            assert_eq!(notice.lines().count(), 1, "{name}: {notice}");
+            assert!(notice.contains("plain fetch"), "{name}: {notice}");
+        }
+    }
+
+    #[test]
+    fn an_automatic_render_never_offers_1password() {
+        let automatic = browser_config(&plain_fetch(), true);
+        assert!(
+            !super::super::browser::allows_one_password(&automatic),
+            "fetch never asked for 1Password"
+        );
+        let explicit = browser_config(&plain_fetch(), false);
+        assert!(super::super::browser::allows_one_password(&explicit));
     }
 
     #[test]

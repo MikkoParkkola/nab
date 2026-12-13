@@ -68,12 +68,44 @@ fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
 }
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
-    cmd_browser_markdown(cfg).await.map(|_| ())
+    let page = render_page(cfg).await?;
+    print_browser_output(
+        cfg,
+        &BrowserResponse {
+            final_url: &page.final_url,
+            title: &page.title,
+            html_bytes: page.html.len(),
+            markdown: &page.markdown,
+            elapsed: page.elapsed,
+            conversion_elapsed_ms: page.conversion_elapsed_ms,
+        },
+    )
 }
 
-/// [`cmd_browser`], handing back the screened markdown it printed so a caller
-/// can save it.
-pub async fn cmd_browser_markdown(cfg: &BrowserConfig) -> Result<String> {
+/// A page the browser rendered, screened and budgeted, not yet printed. The
+/// caller decides how to print and save it.
+pub struct RenderedPage {
+    pub markdown: String,
+    pub html: String,
+    pub final_url: String,
+    pub title: String,
+    pub(super) elapsed: Duration,
+    pub(super) conversion_elapsed_ms: f64,
+}
+
+/// Whether this render may answer a Basic-auth challenge with 1Password
+/// credentials. An explicit `nab browser` may; an automatic render started by
+/// `nab fetch` may not, since the fetch caller never asked for 1Password.
+///
+/// RED stub (MIK-6331): always.
+pub(super) fn allows_one_password(cfg: &BrowserConfig) -> bool {
+    let _ = cfg;
+    true
+}
+
+/// Render `cfg.url`, convert and screen the page, and hand it back without
+/// printing anything.
+pub async fn render_page(cfg: &BrowserConfig) -> Result<RenderedPage> {
     let started = Instant::now();
     let cdp_url = resolve_cdp_url(cfg.cdp_url.as_deref())?;
     let headers = load_header_overrides(&cfg.headers_env)?;
@@ -89,7 +121,11 @@ pub async fn cmd_browser_markdown(cfg: &BrowserConfig) -> Result<String> {
         page_load_timeout: PAGE_LOAD_TIMEOUT,
         render_timeout: RENDER_TIMEOUT,
         cookies: Vec::new(),
-        basic_auth: Some(std::sync::Arc::new(one_password_basic_auth)),
+        basic_auth: if allows_one_password(cfg) {
+            Some(std::sync::Arc::new(one_password_basic_auth))
+        } else {
+            None
+        },
     })
     .await?;
     for note in &rendered.notes {
@@ -135,18 +171,14 @@ pub async fn cmd_browser_markdown(cfg: &BrowserConfig) -> Result<String> {
     let markdown = apply_browser_output_token_budget(&guarded, cfg.max_output_tokens);
     let elapsed = started.elapsed();
 
-    print_browser_output(
-        cfg,
-        &BrowserResponse {
-            final_url: &rendered.final_url,
-            title: &rendered.title,
-            html_bytes: rendered.html.len(),
-            markdown: &markdown,
-            elapsed,
-            conversion_elapsed_ms: converted.elapsed_ms,
-        },
-    )?;
-    Ok(markdown)
+    Ok(RenderedPage {
+        markdown,
+        html: rendered.html,
+        final_url: rendered.final_url,
+        title: rendered.title,
+        elapsed,
+        conversion_elapsed_ms: converted.elapsed_ms,
+    })
 }
 
 struct ConvertedBrowserBody {
