@@ -641,13 +641,19 @@ mod tests {
     }
 
     /// The wait in the test above has to tell a page that stops from one that
-    /// does not: a leaked page, never dropped, keeps its serve task running.
+    /// does not: while the page is alive its serve task keeps running, and it
+    /// ends only once the page is dropped.
     #[tokio::test]
-    async fn a_page_that_is_never_dropped_keeps_its_listener() {
+    async fn a_live_page_keeps_its_listener_until_it_is_dropped() {
         let (mut page, _rx) = page().await;
-        let serve = page.take_serve_task().expect("serve task handle");
-        std::mem::forget(page);
-        let ended = tokio::time::timeout(Duration::from_millis(300), serve).await;
-        assert!(ended.is_err(), "without a drop the serve task runs on");
+        let mut serve = page.take_serve_task().expect("serve task handle");
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut serve).await;
+        assert!(early.is_err(), "a live page keeps its serve task running");
+        drop(page);
+        let ended = tokio::time::timeout(Duration::from_secs(10), serve).await;
+        assert!(
+            ended.is_ok(),
+            "the serve task ends once the page is dropped"
+        );
     }
 }
