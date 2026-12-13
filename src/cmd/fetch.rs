@@ -1316,7 +1316,7 @@ fn session_cookies_sent(initial_cookie_header: &str, fallback_supplied: bool) ->
 /// size standard the WAF route uses for an empty challenge page, and what
 /// text it has reads like a gate. A short pricing page is not one.
 fn gate_page_is_whole(markdown: &str) -> bool {
-    const GATE_WORDS: [&str; 9] = [
+    const GATE_WORDS: [&str; 12] = [
         "verify you are human",
         "are you a robot",
         "checking your browser",
@@ -1325,7 +1325,10 @@ fn gate_page_is_whole(markdown: &str) -> bool {
         "sign in",
         "log in",
         "login",
-        "password",
+        "authentication required",
+        "please authenticate",
+        "enter your password",
+        "forgot your password",
     ];
     let text = markdown.trim();
     if text.chars().count() >= MIN_CHALLENGE_PAGE_TEXT_CHARS {
@@ -1498,10 +1501,10 @@ fn rate_limit_is_final(
 
 /// Whether a Content-Type names an HTML document: the media type itself, not a
 /// parameter that happens to mention html.
-///
-/// RED stub (MIK-6331): looks anywhere in the value.
 fn is_html_media_type(content_type: &str) -> bool {
-    content_type.to_ascii_lowercase().contains("html")
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("text/html")
+        || media_type.eq_ignore_ascii_case("application/xhtml+xml")
 }
 
 /// Authed DOM-render path: inject the user's existing browser session cookies
