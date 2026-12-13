@@ -437,8 +437,13 @@ fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {
 }
 
 /// Fetch a robots.txt with a client that does not follow redirects: follow up
-/// to [`MAX_ROBOTS_REDIRECTS`] hops here, read at most [`MAX_ROBOTS_BYTES`].
-pub async fn fetch_robots(client: &reqwest::Client, url: &str) -> Fetched {
+/// to [`MAX_ROBOTS_REDIRECTS`] hops here (each target vetted by `vet`; one it
+/// refuses makes the file unreachable), read at most [`MAX_ROBOTS_BYTES`].
+pub async fn fetch_robots(
+    client: &reqwest::Client,
+    url: &str,
+    vet: &dyn Fn(&str) -> anyhow::Result<()>,
+) -> Fetched {
     let mut target = url.to_string();
     for _ in 0..=MAX_ROBOTS_REDIRECTS {
         let Ok(mut response) = client.get(&target).send().await else {
@@ -463,7 +468,8 @@ pub async fn fetch_robots(client: &reqwest::Client, url: &str) -> Fetched {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| response.url().join(v).ok());
                 match next {
-                    Some(next) => target = next.to_string(),
+                    Some(next) if vet(next.as_str()).is_ok() => target = next.to_string(),
+                    Some(_) => return Fetched::Unreachable,
                     None => return Fetched::Unavailable,
                 }
             }
@@ -491,27 +497,45 @@ pub enum Sent {
         url: String,
         reason: Reason,
     },
-    Failed(reqwest::Error),
+    /// The request failed, or `vet` refused a redirect target.
+    Failed(anyhow::Error),
+}
+
+/// A `vet` that admits every URL, for paths with no SSRF guard of their own.
+///
+/// # Errors
+/// Never.
+pub fn admit_all(_url: &str) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// What a caller of [`send_checked`] hooks in: `pace` runs before each request
+/// (the per-domain rate limit), robots.txt requests included; `vet` is asked
+/// about every redirect target first, robots.txt redirects included, and an
+/// `Err` ends the request.
+pub struct Hooks<P, V> {
+    pub pace: P,
+    pub vet: V,
 }
 
 /// Send a request on an automated path: robots.txt is checked for the first
 /// URL and again for every redirect target, on the target's own origin, and a
 /// disallowed target is not requested. `client` must not follow redirects;
-/// `max_redirects` 0 returns a 3xx as is. `pace` runs before each request
-/// (the per-domain rate limit), robots.txt requests included.
-pub async fn send_checked<B, P, PF>(
+/// `max_redirects` 0 returns a 3xx as is.
+pub async fn send_checked<B, P, PF, V>(
     cache: &RobotsCache,
     agent: &str,
     client: &reqwest::Client,
     url: &str,
     max_redirects: usize,
     build: B,
-    pace: P,
+    hooks: Hooks<P, V>,
 ) -> Sent
 where
     B: Fn(&str, Hop) -> reqwest::RequestBuilder,
     P: Fn(String) -> PF,
     PF: Future<Output = ()>,
+    V: Fn(&str) -> anyhow::Result<()>,
 {
     let first = url.to_string();
     let mut target = first.clone();
@@ -519,11 +543,11 @@ where
         same_origin: true,
         keep_method: true,
     };
-    let pace = &pace;
+    let (pace, vet) = (&hooks.pace, &hooks.vet);
     for followed in 0..=max_redirects {
         let robots_fetch = |robots_url: String| async move {
             pace(robots_url.clone()).await;
-            fetch_robots(client, &robots_url).await
+            fetch_robots(client, &robots_url, vet).await
         };
         if let Verdict::Skipped(reason) = cache.check(&target, agent, robots_fetch).await {
             return Sent::Skipped {
@@ -534,7 +558,7 @@ where
         pace(target.clone()).await;
         let response = match build(&target, hop).send().await {
             Ok(response) => response,
-            Err(e) => return Sent::Failed(e),
+            Err(e) => return Sent::Failed(e.into()),
         };
         let status = response.status();
         if followed == max_redirects || !status.is_redirection() {
@@ -548,6 +572,9 @@ where
         else {
             return Sent::Response(response);
         };
+        if let Err(e) = vet(next.as_str()) {
+            return Sent::Failed(e);
+        }
         hop = Hop {
             same_origin: origin_and_path(first.as_str()).map(|o| o.0)
                 == origin_and_path(next.as_str()).map(|o| o.0),

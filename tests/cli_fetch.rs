@@ -690,7 +690,6 @@ fn x_article_in_a_batch_fails_that_entry_with_the_remedy() {
             "compact",
             "--batch",
             batch.to_str().expect("utf-8 path"),
-            "https://example.invalid/unused",
         ])
         .timeout(Duration::from_secs(90))
         .assert()
@@ -699,6 +698,57 @@ fn x_article_in_a_batch_fails_that_entry_with_the_remedy() {
         matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
         "a request left for the batch article entry"
     );
+}
+
+/// The documented batch command line (README, docs/getting-started.md) is
+/// accepted as written: no positional URL (MIK-11366.BATCH.1).
+#[test]
+fn the_documented_batch_command_line_needs_no_url() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://twitter.com/i/article/1\n").expect("write batch file");
+    let output = nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "--parallel",
+            "8",
+        ])
+        .timeout(Duration::from_secs(90))
+        .output()
+        .expect("run nab");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("required arguments were not provided"),
+        "the documented command was refused: {stderr}"
+    );
+}
+
+/// A URL together with `--batch` still works, as it always did, with one
+/// stderr notice: scripts had to pass a placeholder before (MIK-11366.BATCH.2).
+#[test]
+fn a_url_with_batch_is_ignored_with_a_notice() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://twitter.com/i/article/1\n").expect("write batch file");
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "https://example.invalid/unused",
+        ])
+        .timeout(Duration::from_secs(90))
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "a URL with --batch is ignored; drop it",
+        ));
 }
 
 /// `-o *.md` is text extraction too, so it fails fast like stdout, before
@@ -774,7 +824,6 @@ fn x_article_head_request_is_not_blocked() {
             "compact",
             "--batch",
             batch.to_str().expect("utf-8 path"),
-            "https://example.invalid/unused",
         ])
         .timeout(Duration::from_secs(60))
         .assert()
@@ -800,7 +849,6 @@ fn x_article_in_a_batch_says_to_fetch_it_alone_in_browser_builds() {
             "compact",
             "--batch",
             batch.to_str().expect("utf-8 path"),
-            "https://example.invalid/unused",
         ])
         .timeout(Duration::from_secs(60))
         .assert()

@@ -4,7 +4,7 @@ use std::fmt::Write as FmtWrite;
 use std::time::{Duration, Instant};
 
 use nab::AcceleratedClient;
-use nab::robots::{Reason, RobotsCache, Sent, send_checked};
+use nab::robots::{Hooks, Reason, RobotsCache, Sent, send_checked};
 use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent, schema_utils::CallToolError};
 use serde::{Deserialize, Serialize};
@@ -37,8 +37,15 @@ impl FetchBatchTool {
         let start = Instant::now();
         // The batch asks robots.txt, so redirects are followed here, one hop at
         // a time, with the check on each target. One answer per origin per call.
-        let client = AcceleratedClient::new_no_redirect()
-            .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        // The client is guarded like the shared one (MIK-11358): the first URL
+        // and every redirect target go through its check before a request.
+        let client = AcceleratedClient::new_guarded(
+            nab::SsrfPolicy::from_env(),
+            nab::Redirects::NoFollow,
+            &nab::Route::Environment,
+        )
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let client = &client;
         let http = client.inner();
         let day = Duration::from_hours(24);
         let robots = RobotsCache::new(day, day);
@@ -51,16 +58,24 @@ impl FetchBatchTool {
                 let robots = &robots;
                 async move {
                     let fetch_start = Instant::now();
-                    let result = send_checked(
-                        robots,
-                        "nab",
-                        http,
-                        &url,
-                        MAX_REDIRECTS,
-                        |target, _hop| http.get(target),
-                        |_| async {},
-                    )
-                    .await;
+                    let result = match client.check_url(&url) {
+                        Err(e) => Sent::Failed(e),
+                        Ok(()) => {
+                            send_checked(
+                                robots,
+                                "nab",
+                                http,
+                                &url,
+                                MAX_REDIRECTS,
+                                |target, _hop| http.get(target),
+                                Hooks {
+                                    pace: |_| async {},
+                                    vet: |next: &str| client.check_url(next),
+                                },
+                            )
+                            .await
+                        }
+                    };
                     (url, result, fetch_start.elapsed())
                 }
             })
@@ -115,7 +130,7 @@ impl FetchBatchTool {
                     }));
                 }
                 Sent::Failed(e) => {
-                    let msg = e.to_string();
+                    let msg = format!("{e:#}");
                     let _ = writeln!(output, "Error: {msg}\n");
                     structured_items.push(serde_json::json!({
                         "url": url,

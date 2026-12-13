@@ -114,6 +114,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports a login the site rejects (the login form shown again, an error
   status) as an error.
 
+### Deprecated
+
+- Giving a URL together with `nab fetch --batch FILE`. The URL has always been
+  ignored in batch mode (it was only there because the command line required
+  one); it still works and now prints `a URL with --batch is ignored; drop it`
+  on stderr. The next major release refuses the combination (MIK-11366).
+
 ### Fixed
 
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
@@ -128,6 +135,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   none; one that cannot be fetched (5xx, network error) skips that run or poll
   and is asked again next time. A single `nab fetch <url>` is unchanged and
   does not read `robots.txt`.
+- `nab fetch --batch urls.txt` now works as the README documents it, with no
+  URL on the command line. Before, clap refused it unless a placeholder URL was
+  also given, which batch mode ignored (MIK-11366).
 - An AWS WAF Challenge or CAPTCHA that the response declares in its
   `x-amzn-waf-action` header is now treated as a challenge even when the page
   has no `gokuProps` to replay, and whatever the content type. AWS sends its
@@ -379,6 +389,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Every HTTP client nab builds for a URL it was given now refuses a connection
+  or redirect hop to a loopback, link-local (169.254.169.254), private or
+  otherwise denied address, under the same policy and message as `nab fetch`
+  (MIK-11358). Before, `nab fetch --batch`, `nab context` (and the site
+  providers it uses), `nab submit` (the form page and the POST to the form's
+  `action`, which the page chooses), `nab spa`, `nab bench`, `nab login`,
+  `nab provider install`, the watch poller, prefetch, media downloads, the
+  native HLS client, the HTTP/3 probe and fetch, the Google export client, and
+  the MCP shared and `analyze` clients followed redirects and connected to
+  whatever a name resolved to. Every connection now resolves its name through
+  the policy, so the address that was checked is the one connected to. The
+  opt-out is the one `nab fetch` has: `NAB_SSRF_ALLOW_PRIVATE` /
+  `NAB_SSRF_ALLOWLIST` work the same on all of them (`--allow-private-ip*`
+  stays on `nab fetch`, including `--batch`); loopback and link-local are
+  never relaxed. A configured proxy resolves names itself, so there the name
+  is checked by resolving it locally (failing closed); under `--tor` names
+  resolve remotely, so only the scheme and an IP-literal host are checked.
+  `NO_PROXY` is honoured per URL. The MCP shared client uses the environment's
+  policy; a tool's per-call relaxation still applies through `request_safe`.
+  A test fails when a production call builds an unguarded client outside a
+  short, justified allow-list.
+- API: new `AcceleratedClient::new_guarded`, `new_guarded_http1_only` and
+  `check_url`, and the `Redirects` and `Route` types. `AcceleratedClient::new()`
+  and its siblings are unchanged and unguarded: use `new_guarded` for any URL
+  that user, page or redirect input can influence.
 - The library 1Password lookups (`OnePasswordAuth::get_credential_for_url`,
   `get_all_credentials_for_url`, `get_totp`, and the login flow's own lookup)
   now ignore a login saved only for a parent domain, such as `github.com` on

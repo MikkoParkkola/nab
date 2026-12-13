@@ -11,7 +11,7 @@ use nab::content::ContentRouter;
 use nab::content::budget::{max_tokens_with_output_headroom, truncate_to_budget};
 use nab::content::html::HtmlConversionOptions;
 use nab::rate_limit::DomainRateLimiter;
-use nab::robots::{Reason, RobotsCache, Sent, fetch_robots, send_checked};
+use nab::robots::{Hooks, Reason, RobotsCache, Sent, fetch_robots, send_checked};
 
 use super::fetch::{FetchConfig, build_client};
 use crate::OutputFormat;
@@ -75,6 +75,7 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
         raw_html: cfg.raw_html,
         html_options: cfg.html_options,
         max_output_tokens: cfg.max_output_tokens,
+        ssrf_policy: cfg.ssrf_policy.clone(),
     });
 
     for url in urls {
@@ -141,6 +142,8 @@ struct BatchRequestParams {
     raw_html: bool,
     html_options: HtmlConversionOptions,
     max_output_tokens: Option<usize>,
+    /// The SSRF policy every entry's client is guarded with (MIK-11358).
+    ssrf_policy: nab::SsrfPolicy,
 }
 
 /// Fetch a single URL in a batch context and return a JSON result.
@@ -161,11 +164,22 @@ async fn fetch_one_batch_url(
     }
 
     // Redirects are followed here, one hop at a time, so robots.txt is read
-    // for each target (`--no-redirect` returns the 3xx as is).
-    let client = match build_client(true, params.proxy.as_deref(), params.tor) {
+    // for each target (`--no-redirect` returns the 3xx as is). The client is
+    // guarded all the same (MIK-11358): a first URL it refuses ends the entry
+    // before any request, and every redirect target is vetted the same way.
+    let client = match build_client(
+        true,
+        params.proxy.as_deref(),
+        params.tor,
+        &params.ssrf_policy,
+    ) {
         Ok(c) => c,
         Err(e) => return serde_json::json!({"url": url, "error": e.to_string()}),
     };
+    if let Err(e) = client.check_url(&url) {
+        return serde_json::json!({"url": url, "error": e.to_string()});
+    }
+    let vet = |next: &str| client.check_url(next);
     let pace = |target: String| async move {
         gate.limiter.wait(&super::extract_domain(&target)).await;
     };
@@ -176,7 +190,7 @@ async fn fetch_one_batch_url(
         .robots
         .check(&url, ROBOTS_AGENT, |robots_url| async move {
             pace(robots_url.clone()).await;
-            fetch_robots(http, &robots_url).await
+            fetch_robots(http, &robots_url, &vet).await
         })
         .await;
     if let nab::robots::Verdict::Skipped(reason) = verdict {
@@ -210,7 +224,7 @@ async fn fetch_one_batch_url(
         &url,
         max_redirects,
         build,
-        pace,
+        Hooks { pace, vet },
     )
     .await;
 
@@ -220,7 +234,9 @@ async fn fetch_one_batch_url(
             reason,
         } => skipped_entry(&url, &target, reason),
         Sent::Response(response) => response_entry(response, &url, params, start).await,
-        Sent::Failed(e) => serde_json::json!({"url": url, "error": e.to_string()}),
+        // `{:#}` keeps the cause chain: an SSRF refusal is the cause of the
+        // send error, and the bare error would hide it.
+        Sent::Failed(e) => serde_json::json!({"url": url, "error": format!("{e:#}")}),
     }
 }
 
@@ -469,5 +485,84 @@ fn print_batch_full(results: &[serde_json::Value], show_body: bool, max_body: us
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    fn params() -> BatchRequestParams {
+        BatchRequestParams {
+            cookies: "none".to_owned(),
+            method: "GET".to_owned(),
+            data: None,
+            custom_headers: Vec::new(),
+            proxy: None,
+            tor: false,
+            no_redirect: false,
+            auto_referer: false,
+            raw_html: false,
+            html_options: HtmlConversionOptions::default(),
+            max_output_tokens: None,
+            ssrf_policy: nab::SsrfPolicy::deny_all(),
+        }
+    }
+
+    /// A listener standing for a protected target, and whether anything
+    /// connected to it.
+    async fn target() -> (TcpListener, std::net::SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("address");
+        (listener, addr)
+    }
+
+    /// One entry through a fresh gate (no pacing, nothing cached).
+    async fn entry_for(url: String, params: &BatchRequestParams) -> serde_json::Value {
+        let gate = Gate {
+            semaphore: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            limiter: std::sync::Arc::new(DomainRateLimiter::new(Duration::ZERO)),
+            robots: RobotsCache::new(Duration::ZERO, Duration::ZERO),
+        };
+        fetch_one_batch_url(url, params, &gate).await
+    }
+
+    async fn untouched(listener: &TcpListener) -> bool {
+        tokio::time::timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err()
+    }
+
+    #[tokio::test]
+    async fn a_batch_entry_on_loopback_is_refused_and_never_reached() {
+        let (listener, addr) = target().await;
+        let entry = entry_for(format!("http://{addr}/"), &params()).await;
+        let error = entry["error"].as_str().expect("the entry carries an error");
+        assert!(error.contains("denied range"), "{entry}");
+        assert!(untouched(&listener).await, "the target was reached");
+    }
+
+    #[tokio::test]
+    async fn a_batch_entry_on_the_metadata_address_is_refused() {
+        let entry = entry_for(
+            "http://169.254.169.254/latest/meta-data/".to_owned(),
+            &params(),
+        )
+        .await;
+        let error = entry["error"].as_str().expect("the entry carries an error");
+        assert!(error.contains("denied range"), "{entry}");
+    }
+
+    #[tokio::test]
+    async fn a_batch_entry_posting_to_loopback_is_refused_and_never_reached() {
+        let (listener, addr) = target().await;
+        let mut post = params();
+        post.method = "POST".to_owned();
+        post.data = Some("{}".to_owned());
+        let entry = entry_for(format!("http://{addr}/"), &post).await;
+        assert!(entry["error"].is_string(), "{entry}");
+        assert!(untouched(&listener).await, "the target was reached");
     }
 }

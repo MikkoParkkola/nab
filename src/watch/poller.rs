@@ -15,7 +15,7 @@ use tracing::{info, warn};
 use super::diff::{diff_summary, extract_content, sha256_hex};
 use super::storage::{prune_snapshots, save_snapshot_body, save_watch};
 use super::types::{Watch, WatchEvent, WatchId, WatchSnapshot};
-use crate::robots::{Hop, Reason, RobotsCache, Sent, send_checked};
+use crate::robots::{Hooks, Hop, Reason, RobotsCache, Sent, send_checked};
 
 /// Most redirects a poll follows.
 const MAX_REDIRECTS: usize = 5;
@@ -90,7 +90,7 @@ pub async fn poll_one(
     let result = fetch_with_conditional_get(&client, &watch).await;
 
     match result {
-        Err(e) => handle_fetch_error(watch, e.to_string(), storage_dir),
+        Err(e) => handle_fetch_error(watch, format!("{e:#}"), storage_dir),
         Ok(FetchOutcome::Skipped { url, reason }) => {
             handle_robots_skip(watch, &url, reason, storage_dir)
         }
@@ -191,6 +191,10 @@ async fn fetch_with_conditional_get(
     client: &reqwest::Client,
     watch: &Watch,
 ) -> anyhow::Result<FetchOutcome> {
+    // The URL is refused up front with the SSRF message; the client's resolver
+    // covers each connection, and `vet_hop` each redirect target (MIK-11358).
+    let guard = watch_guard();
+    guard.check_url_str(&watch.url)?;
     let build = |target: &str, _hop: Hop| {
         let mut req = client.get(target);
         if let Some(etag) = &watch.last_etag {
@@ -208,13 +212,16 @@ async fn fetch_with_conditional_get(
         &watch.url,
         MAX_REDIRECTS,
         build,
-        |_| async {},
+        Hooks {
+            pace: |_| async {},
+            vet: |next: &str| vet_hop(&guard, next),
+        },
     )
     .await;
     let resp = match sent {
         Sent::Response(resp) => resp,
         Sent::Skipped { url, reason } => return Ok(FetchOutcome::Skipped { url, reason }),
-        Sent::Failed(e) => return Err(anyhow::Error::new(e).context("HTTP request failed")),
+        Sent::Failed(e) => return Err(e.context("HTTP request failed")),
     };
     let status = resp.status();
 
@@ -411,10 +418,19 @@ fn handle_body(
 
 // ─── HTTP client ──────────────────────────────────────────────────────────────
 
-/// A plain GET for registering a watch, through the same robots.txt check and
-/// redirect handling as a poll. A URL (or redirect target) robots.txt keeps
-/// the watcher from is refused with the reason.
+/// Whether a redirect target passes the SSRF guard.
+fn vet_hop(guard: &crate::http_client::SsrfGuard, next: &str) -> anyhow::Result<()> {
+    guard.check_hop(&url::Url::parse(next)?)?;
+    Ok(())
+}
+
+/// A plain GET for registering a watch, through the same checks as a poll:
+/// the SSRF guard, redirects one hop at a time, and robots.txt. A URL (or
+/// redirect target) robots.txt keeps the watcher from is refused with the
+/// reason.
 pub(super) async fn registration_get(url: &str) -> anyhow::Result<reqwest::Response> {
+    let guard = watch_guard();
+    guard.check_url_str(url)?;
     let client = build_watch_client();
     let sent = send_checked(
         &ROBOTS,
@@ -423,7 +439,10 @@ pub(super) async fn registration_get(url: &str) -> anyhow::Result<reqwest::Respo
         url,
         MAX_REDIRECTS,
         |target, _hop| client.get(target),
-        |_| async {},
+        Hooks {
+            pace: |_| async {},
+            vet: |next: &str| vet_hop(&guard, next),
+        },
     )
     .await;
     match sent {
@@ -437,19 +456,30 @@ pub(super) async fn registration_get(url: &str) -> anyhow::Result<reqwest::Respo
         Sent::Skipped { url: target, .. } => anyhow::bail!(
             "robots.txt for {target} could not be fetched, so it is not registered; try again later"
         ),
-        Sent::Failed(e) => Err(anyhow::Error::new(e)),
+        Sent::Failed(e) => Err(e),
     }
 }
 
 fn build_watch_client() -> reqwest::Client {
-    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+    let builder = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .user_agent(WATCH_USER_AGENT)
         .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
-        // Redirects are followed in `send_checked`, so robots.txt is read for each target.
+        .connect_timeout(Duration::from_secs(10));
+    // The guard vets every connection; redirects are `send_checked`'s job,
+    // so each target is vetted and its robots.txt read before the request.
+    watch_guard()
+        .apply(builder)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("watch client builder should not fail with these settings")
+}
+
+/// The guard every watch fetch uses.
+pub(super) fn watch_guard() -> crate::http_client::SsrfGuard {
+    crate::http_client::SsrfGuard::new(
+        crate::ssrf::SsrfPolicy::from_env(),
+        &crate::http_client::Route::Environment,
+    )
 }
 
 #[cfg(test)]

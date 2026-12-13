@@ -2,9 +2,9 @@
 //!
 //! A fixture site on a local listener serves pages and a robots.txt and
 //! records every request path, so a test can say "this path was never asked
-//! for". The watch client and the batch client do not go through the SSRF
-//! guard, so loopback works for them; the tests that need the guard use a
-//! routed private address instead.
+//! for". Every client nab uses here is SSRF-guarded (MIK-11358), and loopback
+//! is never admitted, so the site binds the machine's routed private address
+//! and each test allows that one address (`NAB_SSRF_ALLOWLIST`).
 
 #![allow(deprecated)] // cargo_bin deprecation — replacement not yet stable
 
@@ -34,7 +34,16 @@ struct Site {
 
 impl Site {
     fn start(routes: Vec<(&str, Route)>) -> Self {
-        Self::start_on("127.0.0.1", routes)
+        let ip = routed_private_ip().expect("these tests need a routed private IPv4 address");
+        // The in-process watch code reads the allowlist from the environment
+        // of this test process, once, before the first fixture serves.
+        static ALLOWED: std::sync::Once = std::sync::Once::new();
+        ALLOWED.call_once(|| {
+            // SAFETY: runs once, before any test of this binary reads the
+            // variable; a test that spawns a child sets its own environment.
+            unsafe { std::env::set_var("NAB_SSRF_ALLOWLIST", ip.to_string()) };
+        });
+        Self::start_on(&ip.to_string(), routes)
     }
 
     fn start_on(ip: &str, routes: Vec<(&str, Route)>) -> Self {
@@ -124,6 +133,18 @@ fn robots(text: &str) -> Route {
 /// A skip notice on stderr; a failed write is not a test failure.
 fn note(text: &str) {
     let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+/// The machine's routed private IPv4 address, if it has one. Loopback is never
+/// admitted by nab's SSRF guard (MIK-11358), so a fixture lives on this
+/// address and the test allows that one address.
+fn routed_private_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?; // no packet is sent
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_private() => Some(std::net::IpAddr::V4(ip)),
+        _ => None,
+    }
 }
 
 // ─── Watch ────────────────────────────────────────────────────────────────────
@@ -318,14 +339,14 @@ mod batch {
         ] {
             command.env_remove(name);
         }
-        // `fetch` still demands a URL next to `--batch` (MIK-11366; cli_fetch.rs
-        // does the same); batch mode ignores it.
+        let ip = routed_private_ip().expect("a routed private IPv4 address");
         command
+            .env_remove("NAB_SSRF_ALLOW_PRIVATE")
+            .env("NAB_SSRF_ALLOWLIST", ip.to_string())
             .args(["fetch", "--batch"])
             .arg(&file)
             .args(["--cookies", "none", "--no-save"])
             .args(extra)
-            .arg("https://example.invalid/unused")
             .timeout(Duration::from_secs(60));
         let output = command.output().expect("run nab");
         let text = format!(
@@ -448,19 +469,7 @@ mod batch {
 
 mod single {
     use super::*;
-    use std::net::{IpAddr, UdpSocket};
     use std::time::Duration;
-
-    /// The machine's routed private IPv4 address, if it has one: a fixture on
-    /// it passes the SSRF guard once the test allows that one address.
-    pub(super) fn routed_private_ip() -> Option<IpAddr> {
-        let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-        socket.connect("192.0.2.1:9").ok()?; // no packet is sent
-        match socket.local_addr().ok()?.ip() {
-            IpAddr::V4(ip) if ip.is_private() => Some(IpAddr::V4(ip)),
-            _ => None,
-        }
-    }
 
     #[test]
     fn a_plain_fetch_of_a_disallowed_url_still_fetches_it_and_never_reads_robots_txt() {
@@ -590,7 +599,7 @@ mod mcp {
     }
 
     fn private_site(routes: Vec<(&str, Route)>) -> Option<(Site, String)> {
-        let Some(ip) = single::routed_private_ip() else {
+        let Some(ip) = routed_private_ip() else {
             note("skipped: no routed private address on this machine");
             return None;
         };
