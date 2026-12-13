@@ -272,7 +272,13 @@ impl WatchManager {
         info!("Polling {} due watches", due.len());
 
         let results = poller::poll_batch(due, &self.storage_dir, &self.snapshot_dir).await;
+        self.apply_results(results).await;
+    }
 
+    /// Write the results of a poll back to the table. A watch removed while
+    /// it was being polled is not brought back.
+    // RED stub: every result is written back.
+    async fn apply_results(&self, results: Vec<poller::PollResult>) {
         let mut table = self.watches.write().await;
         for result in results {
             table.insert(result.id.clone(), result.updated_watch);
@@ -365,6 +371,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = Arc::new(WatchManager::with_storage_dir(dir.path().to_owned()).unwrap());
         (mgr, dir)
+    }
+
+    #[tokio::test]
+    async fn a_watch_removed_during_its_poll_is_not_brought_back() {
+        let (mgr, _dir) = manager_with_tmp();
+        let watch = Watch {
+            id: "gone0001".into(),
+            url: "https://x.test/p".into(),
+            selector: None,
+            interval_secs: 3600,
+            created_at: OffsetDateTime::now_utc(),
+            last_check_at: None,
+            last_change_at: None,
+            last_etag: None,
+            last_last_modified: None,
+            snapshots: vec![],
+            consecutive_errors: 0,
+            options: WatchOptions::default(),
+        };
+        // The poll's handler wrote the file; the watch left the table meanwhile.
+        storage::save_watch(&mgr.storage_dir, &watch).unwrap();
+        let result = poller::PollResult {
+            id: watch.id.clone(),
+            event: WatchEvent::Checked {
+                id: watch.id.clone(),
+                changed: false,
+            },
+            updated_watch: watch.clone(),
+        };
+        mgr.apply_results(vec![result]).await;
+        assert!(mgr.list().await.is_empty(), "the watch came back");
+        assert!(
+            storage::load_watch(&mgr.storage_dir, &watch.id).is_none(),
+            "its file came back"
+        );
     }
 
     #[test]

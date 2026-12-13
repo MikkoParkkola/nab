@@ -948,6 +948,41 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_cr_only_file_keeps_its_complete_rules() {
+        // Cut in the middle of the third line; the first two are whole.
+        let body = "User-agent: nab\rDisallow: /secret\rDisallow: /par";
+        let text = robots_text(body.as_bytes(), true);
+        assert!(!allowed(&text, "nab", "/secret"), "{text:?}");
+        assert!(
+            allowed(&text, "nab", "/partial"),
+            "the cut line was kept: {text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_huge_ttl_does_not_panic_and_still_answers() {
+        let cache = RobotsCache::new(Duration::MAX, Duration::MAX);
+        let (calls, seen) = probe();
+        let verdict = cache
+            .check(
+                "https://h.test/x",
+                "nab",
+                counting(Fetched::Unreachable, &calls, &seen),
+            )
+            .await;
+        assert_eq!(verdict, Verdict::Skipped(Reason::Unreachable));
+        // And it is remembered: the second check does not ask again.
+        let _ = cache
+            .check(
+                "https://h.test/x",
+                "nab",
+                counting(Fetched::Unreachable, &calls, &seen),
+            )
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn a_lone_carriage_return_ends_a_line() {
         let text = "User-agent: nab\rDisallow: /x\r";
         assert!(!allowed(text, "nab", "/x"));
