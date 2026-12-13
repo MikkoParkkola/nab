@@ -41,6 +41,8 @@ pub struct FetchConfig {
     pub links: bool,
     pub max_body: usize,
     pub max_output_tokens: Option<usize>,
+    /// Keep only the sections that match this query (`--focus`).
+    pub focus: Option<String>,
     pub custom_headers: Vec<String>,
     pub auto_referer: bool,
     pub warmup_url: Option<String>,
@@ -114,6 +116,7 @@ impl FetchConfig {
             links: false,
             max_body: 0,
             max_output_tokens: None,
+            focus: None,
             custom_headers: Vec::new(),
             auto_referer: false,
             warmup_url: None,
@@ -352,6 +355,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             if let Some(notice) = screen_notice {
                 diag!("{notice}");
             }
+            let markdown = apply_focus(&markdown, cfg.focus.as_deref());
             let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
             output_body(
                 &markdown,
@@ -647,6 +651,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     // The thin-content check at the end judges the page, not the token budget.
     let untruncated_text = body_text.clone();
+    let body_text = apply_focus(&body_text, cfg.focus.as_deref());
     let body_text = apply_output_token_budget(&body_text, cfg.max_output_tokens);
 
     // The note goes in front of rendered markdown only: the checks above judge
@@ -1123,6 +1128,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
     let markdown = browser.render_with_cookies(&url, &cookies).await?;
+    let markdown = apply_focus(&markdown, cfg.focus.as_deref());
     let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
     output_body(
         &markdown,
@@ -1791,6 +1797,11 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `--focus`: keep only the sections matching the query (RED stub: passthrough).
+fn apply_focus(markdown: &str, _focus: Option<&str>) -> String {
+    markdown.to_string()
 }
 
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
@@ -2856,6 +2867,49 @@ mod tests {
 
     fn base_cfg() -> FetchConfig {
         FetchConfig::for_url(URL.to_string(), crate::OutputFormat::Full)
+    }
+
+    /// A page of eight sections, one of which answers the query.
+    fn focus_fixture() -> String {
+        let mut page = String::from("# Guide\n\nIntro text.\n\n");
+        for i in 1..=8 {
+            let body = if i == 5 {
+                "The refund window is thirty days from delivery."
+            } else {
+                "Shipping, packaging and unrelated notes about warehouses."
+            };
+            page.push_str(&format!(
+                "## Part {i}\n\n{body} {}\n\n",
+                "filler ".repeat(40)
+            ));
+        }
+        page
+    }
+
+    #[test]
+    fn focus_keeps_the_matching_section_and_gives_fewer_bytes() {
+        let page = focus_fixture();
+        let out = apply_focus(&page, Some("refund window"));
+        assert!(out.contains("refund window is thirty days"), "{out}");
+        assert!(out.len() < page.len(), "{} !< {}", out.len(), page.len());
+    }
+
+    #[test]
+    fn no_focus_leaves_the_page_untouched() {
+        let page = focus_fixture();
+        assert_eq!(apply_focus(&page, None), page);
+    }
+
+    #[test]
+    fn the_fetch_command_takes_a_focus_flag() {
+        use clap::Parser;
+        let cli =
+            crate::Cli::try_parse_from(["nab", "fetch", "https://x.test/", "--focus", "refund"])
+                .expect("--focus parses");
+        match cli.command {
+            crate::Commands::Fetch { focus, .. } => assert_eq!(focus.as_deref(), Some("refund")),
+            _ => panic!("not a fetch command"),
+        }
     }
 
     /// One option and the edit that sets it on a config.
