@@ -7,7 +7,7 @@
 //! makes Substack posts first-class and keeps post chrome out of the returned
 //! markdown before budget/focus post-processing runs.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
 use url::Url;
@@ -15,6 +15,7 @@ use url::Url;
 use super::{SiteContent, SiteMetadata, SiteProvider};
 use crate::content::readability;
 use crate::http_client::AcceleratedClient;
+use crate::waf::{ChallengeKind, is_whole_page_interstitial};
 use crate::{SafeFetchConfig, SafeRequestOptions};
 
 /// Provider for Substack post URLs.
@@ -95,10 +96,37 @@ async fn fetch_html(
     Ok(String::from_utf8_lossy(&response.body).into_owned())
 }
 
+/// A browser-challenge interstitial is a sentence or two; a post is hundreds
+/// of words. Below this many extracted characters, a page that also carries an
+/// active Cloudflare challenge marker is the challenge, not the post. The
+/// markers come from the shared [`is_whole_page_interstitial`]: script and
+/// attribute markup only, never page text, and not Cloudflare's passive `jsd`
+/// script, which Substack posts, login pages and paywall teasers all load.
+const INTERSTITIAL_MAX_CHARS: usize = 500;
+
+/// `value` as one single-quoted shell word.
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
 fn site_content_from_html(html: &str, url: &str) -> Result<SiteContent> {
-    let article = readability::extract_article(html, url)
-        .with_context(|| format!("Substack article body not found for {url}"))?;
-    let markdown = readability::article_to_markdown(&article);
+    let article = readability::extract_article(html, url);
+    let markdown = article
+        .as_ref()
+        .map(readability::article_to_markdown)
+        .unwrap_or_default();
+    if markdown.chars().count() < INTERSTITIAL_MAX_CHARS
+        && is_whole_page_interstitial(&ChallengeKind::Cloudflare, html)
+    {
+        // The weekly live probe matches this wording (tests/site_readers_live.rs).
+        bail!(
+            "Substack served a Cloudflare browser challenge instead of the post: \
+             retry with `nab fetch --render {}` or with cookies from a \
+             browser that already passed it",
+            shell_quote(url)
+        );
+    }
+    let article = article.with_context(|| format!("Substack article body not found for {url}"))?;
     let canonical_url = canonicalize_url(url);
 
     Ok(SiteContent {
@@ -162,6 +190,12 @@ mod tests {
             </html>
             "#
         )
+    }
+
+    /// The markdown converter escapes `_` (`snake\_case`); compare on the text
+    /// a reader sees.
+    fn unescaped(markdown: &str) -> String {
+        markdown.replace('\\', "")
     }
 
     fn body_ratio(markdown: &str, body: &[&str]) -> f64 {
@@ -255,6 +289,121 @@ mod tests {
                 body_ratio(&content.markdown, &body),
                 content.markdown
             );
+        }
+    }
+
+    /// Cloudflare's managed-challenge interstitial, as served to a flagged
+    /// client for a Substack post (MIK-11335). The structure is the page the
+    /// weekly runner got: the reader's "content" was the `<noscript>` markup
+    /// below, as text (nab issue 473).
+    const CLOUDFLARE_CHALLENGE: &str = r#"<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><meta http-equiv="X-UA-Compatible" content="IE=Edge"><meta name="robots" content="noindex,nofollow"><meta name="viewport" content="width=device-width,initial-scale=1"><style>*{box-sizing:border-box;margin:0;padding:0}body{display:flex;flex-direction:column;height:100vh;min-height:100vh}.main-content{margin:8rem auto;padding-left:1.5rem;max-width:60rem}</style><meta http-equiv="refresh" content="390"></head><body class="no-js"><div class="main-wrapper" role="main"><div class="main-content"><noscript><div class="h2"><span id="challenge-error-text">Enable JavaScript and cookies to continue</span></div></noscript></div></div><script>(function(){window._cf_chl_opt={cvId:'3',cZone:'astralcodexten.substack.com'};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1';document.getElementsByTagName('head')[0].appendChild(a);})();</script></body></html>"#;
+
+    #[test]
+    fn a_cloudflare_challenge_is_a_named_error_not_post_content() {
+        let url = "https://astralcodexten.substack.com/p/still-alive";
+        let err = site_content_from_html(CLOUDFLARE_CHALLENGE, url)
+            .expect_err("a challenge page is not a post");
+        let message = err.to_string();
+        assert!(
+            message.contains("Cloudflare browser challenge"),
+            "{message}"
+        );
+        assert!(
+            message.contains("--render 'https://astralcodexten.substack.com/p/still-alive'"),
+            "names the next step with the real, shell-quoted URL: {message}"
+        );
+    }
+
+    #[test]
+    fn the_render_advice_quotes_a_url_for_the_shell() {
+        let ampersand = "https://writer.substack.com/p/a-post?a=1&b=2";
+        let message = site_content_from_html(CLOUDFLARE_CHALLENGE, ampersand)
+            .expect_err("a challenge page is not a post")
+            .to_string();
+        assert!(
+            message.contains(&format!("--render '{ampersand}'")),
+            "{message}"
+        );
+        // A single quote closes, escapes and reopens the quoting.
+        let quote = "https://writer.substack.com/p/it's-here";
+        let message = site_content_from_html(CLOUDFLARE_CHALLENGE, quote)
+            .expect_err("a challenge page is not a post")
+            .to_string();
+        assert!(
+            message.contains(r"--render 'https://writer.substack.com/p/it'\''s-here'"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_short_post_that_quotes_the_challenge_markers_in_its_text_is_not_a_challenge() {
+        let url = "https://writer.substack.com/p/what-cf-chl-opt-means";
+        let body = [
+            "The page sets window._cf_chl_opt, loads /orchestrate/chl_page/ and tags nodes cf-chl-widget.",
+        ];
+        let html = substack_fixture("What _cf_chl_opt means", &body, 1);
+        let content = site_content_from_html(&html, url).expect("prose is not a challenge");
+        assert!(
+            unescaped(&content.markdown).contains("_cf_chl_opt"),
+            "{}",
+            content.markdown
+        );
+    }
+
+    /// Substack pages sit behind Cloudflare, so even a normal page carries the
+    /// passive `jsd` script; that script is not a challenge.
+    const PASSIVE_CF_SCRIPT: &str =
+        r#"<script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script></body>"#;
+
+    #[test]
+    fn a_short_post_with_the_passive_cloudflare_script_is_not_a_challenge() {
+        let url = "https://writer.substack.com/p/a-two-line-note";
+        let body = ["Two short sentences, no more. That is the whole post."];
+        let html =
+            substack_fixture("A two line note", &body, 1).replace("</body>", PASSIVE_CF_SCRIPT);
+        let content = site_content_from_html(&html, url).expect("a short post is still a post");
+        assert!(content.markdown.contains(body[0]), "{}", content.markdown);
+    }
+
+    #[test]
+    fn a_short_paywall_teaser_is_not_a_challenge() {
+        let url = "https://writer.substack.com/p/members-only";
+        let body = ["This post is for paid subscribers. Subscribe to continue reading."];
+        let html = substack_fixture("Members only", &body, 1).replace("</body>", PASSIVE_CF_SCRIPT);
+        let content = site_content_from_html(&html, url).expect("a teaser is not a challenge");
+        assert!(
+            content.markdown.contains("paid subscribers"),
+            "{}",
+            content.markdown
+        );
+    }
+
+    #[test]
+    fn a_long_post_that_quotes_challenge_wording_is_still_read() {
+        let url = "https://writer.substack.com/p/what-a-challenge-page-says";
+        let body = [
+            "The page said Just a moment... and then Enable JavaScript and cookies to continue, which is what a flagged client sees.",
+            "This paragraph and the ones around it make the post far longer than any interstitial, so extraction must keep it whole.",
+            "A real post is hundreds of words; an interstitial is a sentence. The reader tells them apart by how little text came back.",
+            "Substack sits behind Cloudflare, so even a normal post page references the challenge platform script, as injected below.",
+            "A fifth paragraph keeps the extracted markdown comfortably above the five hundred character floor that separates a post from a one-line interstitial.",
+            "A post about Cloudflare may even quote the settings object, window._cf_chl_opt, from the page it describes.",
+        ];
+        // An embedded page script that does carry a marker (say, a captured
+        // page pasted into the post's markup): the marker is there, so only the
+        // length gate keeps this a post.
+        let html = substack_fixture("What a challenge page says", &body, 20).replace(
+            "</body>",
+            "<script>window._cf_chl_opt={cvId:'3'};</script></body>",
+        );
+        assert!(is_whole_page_interstitial(
+            &ChallengeKind::Cloudflare,
+            &html
+        ));
+        let content = site_content_from_html(&html, url).expect("a real post is not a challenge");
+        let text = unescaped(&content.markdown);
+        for paragraph in &body {
+            assert!(text.contains(paragraph), "{}", content.markdown);
         }
     }
 }
