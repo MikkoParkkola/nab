@@ -1865,7 +1865,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "browser")]
     const LOGIN: &str = "https://login.example.com/signin";
 
     #[cfg(feature = "browser")]
