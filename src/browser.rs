@@ -213,7 +213,7 @@ impl BrowserLogin {
             Ok(cookies) => Ok(cookies),
             Err(err) => {
                 let _ = page.close().await;
-                Err(err)
+                Err(explain_failure(&guard, err))
             }
         }
     }
@@ -592,6 +592,16 @@ async fn fill_login_form_on(
         page.click_selected().await?;
     }
     Ok(())
+}
+
+/// What a failed browser login reports: a refusal the Fetch guard recorded is
+/// the cause of the browser error that follows it (the refused navigation tears
+/// down the page the next command was aimed at), so it comes first.
+#[cfg(feature = "browser")]
+fn explain_failure(guard: &SsrfFetchGuard, error: anyhow::Error) -> anyhow::Error {
+    // Stub (MIK-11224 RED): the browser's own error is reported as it is.
+    let _ = guard;
+    error
 }
 
 /// Refuses the first document navigation the Fetch guard failed.
@@ -1610,6 +1620,38 @@ mod tests {
         assert!(carries_body(None, 1));
         assert!(!carries_body(None, 0));
         assert!(!carries_body(Some(false), 0));
+    }
+
+    /// MIK-11224 live proof: a refused POST tears down the page, so the next
+    /// browser command fails with a node error. The refusal is the cause.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_recorded_refusal_is_reported_before_the_browser_error_that_follows_it() {
+        let guard = SsrfFetchGuard {
+            blocked: std::sync::Arc::default(),
+            rejected: std::sync::Arc::default(),
+            credential_login_url: std::sync::Arc::default(),
+            credential_refused: std::sync::Arc::default(),
+            policy: crate::ssrf::SsrfPolicy::deny_all(),
+        };
+        let browser = || anyhow::anyhow!("Error -32000: No node found for given backend id");
+        // Nothing recorded: the browser's own error is reported as it is.
+        assert_eq!(
+            explain_failure(&guard, browser()).to_string(),
+            "Error -32000: No node found for given backend id"
+        );
+        // A refused body is the cause, and comes first.
+        guard.arm_credentials(LOGIN);
+        let reason = guard
+            .credential_refusal("POST", true, "https://login.example.com:8443/collect")
+            .expect("another port is refused");
+        *guard.credential_refused.lock().unwrap() = Some(reason);
+        let explained = explain_failure(&guard, browser()).to_string();
+        assert!(
+            explained.starts_with("browser login stopped: refused a POST"),
+            "{explained}"
+        );
+        assert!(explained.contains("No node found"), "{explained}");
     }
 
     /// The Fetch guard's decision for a request while credentials are armed,
