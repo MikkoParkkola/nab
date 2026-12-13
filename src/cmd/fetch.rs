@@ -1488,15 +1488,13 @@ where
 /// Whether a 429 is a final rate limit for the automatic renders. A challenge
 /// the response declares in its own header (an AWS WAF challenge) still goes to
 /// the challenge route.
-///
-/// RED stub (MIK-6331): ignores the declared challenge.
 fn rate_limit_is_final(
     status: u16,
     body: &str,
     challenge: Option<&nab::waf::ChallengeKind>,
 ) -> bool {
-    let _ = challenge;
-    is_rate_limited(status, body)
+    !matches!(challenge, Some(nab::waf::ChallengeKind::AwsWafDeclared))
+        && is_rate_limited(status, body)
 }
 
 /// Whether a Content-Type names an HTML document: the media type itself, not a
