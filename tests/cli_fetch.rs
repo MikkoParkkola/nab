@@ -252,6 +252,157 @@ fn fetch_render_refuses_a_private_address_without_the_opt_out() {
         .stderr(predicate::str::contains("SSRF blocked").not());
 }
 
+/// An HTTP/1.1 response text: the status line, the given header lines, a
+/// `Content-Length` for `body`, then the body.
+fn raw_response(status: &str, header_lines: &[&str], body: &str) -> String {
+    let mut head = format!("HTTP/1.1 {status}\r\n");
+    for line in header_lines {
+        head.push_str(line);
+        head.push_str("\r\n");
+    }
+    format!(
+        "{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Serves `raw` (a complete HTTP response) as the page `/aws` through the test
+/// proxy and runs `nab fetch` on it with no browser endpoint configured.
+/// `extra` goes between the fixed options and the URL.
+fn run_against_aws_response_with(raw: String, extra: &[&str]) -> assert_cmd::assert::Assert {
+    let (proxy_url, proxy_result) = spawn_test_proxy(raw, |_| {});
+    let mut command = nab();
+    command.env_remove("NAB_BROWSER_CDP_WS");
+    command.timeout(PROXY_COMMAND_TIMEOUT);
+    command.args(["fetch", "--cookies", "none", "--no-save", "--proxy"]);
+    command.arg(&proxy_url);
+    command.args(extra);
+    command.arg(format!("{PROXY_TEST_ORIGIN}/aws"));
+    let outcome = command.assert();
+    wait_for_test_proxy(&proxy_result);
+    outcome
+}
+
+fn run_against_aws_response(raw: String) -> assert_cmd::assert::Assert {
+    run_against_aws_response_with(raw, &[])
+}
+
+/// MIK-11343: AWS WAF says in a response header that this response is its
+/// Challenge. A page with no `gokuProps` and no awswaf script is still that
+/// challenge, and the header counts without `--headers`.
+#[test]
+fn fetch_aws_challenge_header_is_seen_without_the_headers_flag() {
+    let raw = raw_response(
+        "202 Accepted",
+        &["Content-Type: text/html", "x-amzn-waf-action: challenge"],
+        "<html><body><p>One moment while the browser is checked.</p></body></html>",
+    );
+    run_against_aws_response(raw)
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("AWS WAF challenge"))
+        .stderr(predicate::str::contains("near-zero").not());
+}
+
+/// MIK-11343: a script or XHR client gets the status and the header and no body
+/// at all. That is still the challenge, whatever the content type.
+#[test]
+fn fetch_aws_challenge_with_an_empty_202_is_named() {
+    let raw = raw_response("202 Accepted", &["x-amzn-waf-action: challenge"], "");
+    run_against_aws_response(raw)
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: the CAPTCHA action (405, `captcha`) is the same case.
+#[test]
+fn fetch_aws_captcha_header_is_named() {
+    let raw = raw_response(
+        "405 Method Not Allowed",
+        &["Content-Type: text/html", "x-amzn-waf-action: captcha"],
+        "<html><body><p>Prove you are not a robot.</p></body></html>",
+    );
+    run_against_aws_response(raw)
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: a request with its own header takes the manual request path, which
+/// kept the response headers only under `--headers` too. An empty proxied 405
+/// CAPTCHA is still named.
+#[test]
+fn fetch_aws_captcha_through_the_manual_request_path_is_named() {
+    let raw = raw_response(
+        "405 Method Not Allowed",
+        &["x-amzn-waf-action: captcha"],
+        "",
+    );
+    run_against_aws_response_with(raw, &["--add-header", "Accept: application/json"])
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: the header is AWS's word that this response is the challenge, so a
+/// long body does not make it content.
+#[test]
+fn fetch_aws_declared_challenge_with_a_long_body_is_still_the_challenge() {
+    let line = "Plenty of readable words sit on this page, more than any interstitial has.";
+    let body = format!(
+        "<html><body>{}</body></html>",
+        format!("<p>{line}</p>").repeat(30)
+    );
+    let raw = raw_response(
+        "200 OK",
+        &["Content-Type: text/html", "x-amzn-waf-action: challenge"],
+        &body,
+    );
+    run_against_aws_response(raw)
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: the explicit modes have only the original declared response and
+/// end with the same named error, not the solver wording and not the challenge
+/// as output. (`--waf-mode browser` would open a real browser, so a unit test
+/// covers it.)
+#[test]
+fn fetch_aws_declared_challenge_in_replay_and_js_modes_is_named() {
+    for mode in ["replay", "js"] {
+        let raw = raw_response(
+            "202 Accepted",
+            &["Content-Type: text/html", "x-amzn-waf-action: challenge"],
+            "<html><body><p>One moment.</p></body></html>",
+        );
+        run_against_aws_response_with(raw, &["--waf-mode", mode])
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("AWS WAF challenge"))
+            .stderr(predicate::str::contains("vendor not implemented").not());
+    }
+}
+
+/// MIK-11343: an `allow` action on a normal page is not a challenge.
+#[test]
+fn fetch_aws_allow_header_is_not_a_challenge() {
+    let line = "Each entry says what changed, who changed it and how to confirm it.";
+    let body = format!(
+        "<html><head><title>Changes</title></head><body><article>{}</article></body></html>",
+        format!("<p>{line}</p>").repeat(12)
+    );
+    let raw = raw_response(
+        "200 OK",
+        &["Content-Type: text/html", "x-amzn-waf-action: allow"],
+        &body,
+    );
+    run_against_aws_response(raw)
+        .success()
+        .stdout(predicate::str::contains("what changed"));
+}
+
 /// MIK-11312: a small login page that carries a Turnstile widget is not a
 /// challenge interstitial: exit 0, with the detection still reported.
 #[test]
@@ -336,6 +487,18 @@ fn fetch_help_includes_explicit_browser_render_flags() {
         .stdout(predicate::str::contains("--render"))
         .stdout(predicate::str::contains("--interactive"))
         .stdout(predicate::str::contains("--browser-cdp-url"));
+}
+
+#[test]
+fn fetch_help_states_the_diarization_default_and_the_cost() {
+    let out = nab().args(["fetch", "--help"]).output().expect("run nab");
+    let help = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(help.contains("--no-diarize"), "{help}");
+    // The help text wraps lines; compare on words.
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("on by default"), "{flat}");
+    assert!(flat.contains("150x realtime"), "{flat}");
+    assert!(flat.contains("120x realtime"), "{flat}");
 }
 
 #[test]
@@ -463,7 +626,6 @@ fn x_article_in_a_batch_fails_that_entry_with_the_remedy() {
             "compact",
             "--batch",
             batch.to_str().expect("utf-8 path"),
-            "https://example.invalid/unused",
         ])
         .timeout(Duration::from_secs(90))
         .assert()
@@ -472,6 +634,57 @@ fn x_article_in_a_batch_fails_that_entry_with_the_remedy() {
         matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
         "a request left for the batch article entry"
     );
+}
+
+/// The documented batch command line (README, docs/getting-started.md) is
+/// accepted as written: no positional URL (MIK-11366.BATCH.1).
+#[test]
+fn the_documented_batch_command_line_needs_no_url() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://twitter.com/i/article/1\n").expect("write batch file");
+    let output = nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "--parallel",
+            "8",
+        ])
+        .timeout(Duration::from_secs(90))
+        .output()
+        .expect("run nab");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("required arguments were not provided"),
+        "the documented command was refused: {stderr}"
+    );
+}
+
+/// A URL together with `--batch` still works, as it always did, with one
+/// stderr notice: scripts had to pass a placeholder before (MIK-11366.BATCH.2).
+#[test]
+fn a_url_with_batch_is_ignored_with_a_notice() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://twitter.com/i/article/1\n").expect("write batch file");
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "https://example.invalid/unused",
+        ])
+        .timeout(Duration::from_secs(90))
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "a URL with --batch is ignored; drop it",
+        ));
 }
 
 /// `-o *.md` is text extraction too, so it fails fast like stdout, before
@@ -547,7 +760,6 @@ fn x_article_head_request_is_not_blocked() {
             "compact",
             "--batch",
             batch.to_str().expect("utf-8 path"),
-            "https://example.invalid/unused",
         ])
         .timeout(Duration::from_secs(60))
         .assert()
@@ -573,7 +785,6 @@ fn x_article_in_a_batch_says_to_fetch_it_alone_in_browser_builds() {
             "compact",
             "--batch",
             batch.to_str().expect("utf-8 path"),
-            "https://example.invalid/unused",
         ])
         .timeout(Duration::from_secs(60))
         .assert()
