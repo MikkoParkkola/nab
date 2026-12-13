@@ -203,6 +203,9 @@ impl std::str::FromStr for WafMode {
 
 #[allow(clippy::too_many_lines)] // Orchestration function; splitting would hurt readability
 pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
+    if let Some(reason) = focus_refusal(cfg) {
+        return Err(anyhow::anyhow!(reason));
+    }
     // `-o logo.png` asks for the file itself, not its text: skip every path
     // that produces markdown (browser rendering, transcription, site
     // providers) so the real response can be saved byte for byte.
@@ -309,10 +312,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 if let Some(notice) = screen_notice {
                     diag!("{notice}");
                 }
-                let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
+                let stored = stored_markdown(cfg, &markdown);
                 if !cfg.no_save {
-                    save_to_hebb(&cfg.url, &markdown, "").await;
+                    save_to_hebb(&cfg.url, &stored, "").await;
                 }
+                let markdown = shown_markdown(cfg, &markdown);
                 output_body(
                     &markdown,
                     cfg.output_file.as_deref(),
@@ -355,8 +359,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             if let Some(notice) = screen_notice {
                 diag!("{notice}");
             }
-            let markdown = apply_focus(&markdown, cfg.focus.as_deref());
-            let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
+            let markdown = shown_markdown(cfg, &markdown);
             output_body(
                 &markdown,
                 cfg.output_file.as_deref(),
@@ -651,27 +654,32 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     // The thin-content check at the end judges the page, not the token budget.
     let untruncated_text = body_text.clone();
-    let body_text = apply_focus(&body_text, cfg.focus.as_deref());
-    let body_text = apply_output_token_budget(&body_text, cfg.max_output_tokens);
+    let stored_text = stored_markdown(cfg, &body_text);
+    let body_text = shown_markdown(cfg, &body_text);
 
     // The note goes in front of rendered markdown only: the checks above judge
     // the page itself, JSON carries it as a field, and raw HTML or a link list
     // must stay as the server sent them (stderr has the note for those). What
     // is stored or written to disk carries it too, so a later reader or diff
     // knows the download was incomplete.
-    let noted_text = if markdown && !cfg.links {
-        nab::http_client::prefix_truncation_note(body_text.clone(), cap_note.as_deref())
-    } else {
-        body_text.clone()
+    let with_note = |text: &str| {
+        if markdown && !cfg.links {
+            nab::http_client::prefix_truncation_note(text.to_owned(), cap_note.as_deref())
+        } else {
+            text.to_owned()
+        }
     };
+    let noted_text = with_note(&body_text);
+    let noted_stored = with_note(&stored_text);
 
     // ── Auto-save to hebb kv:urls ──────────────────────────────────────────
+    // The saved page and the diff use the page as fetched, never the excerpt.
     if !cfg.no_save {
-        save_to_hebb(&cfg.url, &noted_text, &raw_text).await;
+        save_to_hebb(&cfg.url, &noted_stored, &raw_text).await;
     }
 
     if cfg.show_diff {
-        emit_diff(&cfg.url, &noted_text, cfg.format)?;
+        emit_diff(&cfg.url, &noted_stored, cfg.format)?;
     }
 
     let shown_text = if matches!(cfg.format, OutputFormat::Json) {
@@ -768,7 +776,7 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         output_file: cfg.output_file.clone(),
         max_body: cfg.max_body,
         max_output_tokens: cfg.max_output_tokens,
-        focus: None, // RED: the focus is not carried yet
+        focus: cfg.focus.clone(),
         cdp_url: cfg.browser_cdp_url.clone(),
         headers_env: cfg.browser_headers_env.clone(),
         wait_ms: cfg.browser_wait_ms,
@@ -1129,8 +1137,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
     let markdown = browser.render_with_cookies(&url, &cookies).await?;
-    let markdown = apply_focus(&markdown, cfg.focus.as_deref());
-    let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
+    let markdown = shown_markdown(cfg, &markdown);
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
@@ -1810,22 +1817,34 @@ fn apply_focus(markdown: &str, focus: Option<&str>) -> String {
     }
 }
 
-/// The page as stored (Hebb) and diffed. RED stub: still focused.
+/// The page as stored (Hebb) and diffed: within the budget, never focused, so
+/// a focused run cannot overwrite the saved page or break a diff.
 fn stored_markdown(cfg: &FetchConfig, markdown: &str) -> String {
+    apply_output_token_budget(markdown, cfg.max_output_tokens)
+}
+
+/// The page as shown: focused first, then budgeted. The one place `--focus`
+/// is applied to text on its way to the screen or a file.
+fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
     apply_output_token_budget(
         &apply_focus(markdown, cfg.focus.as_deref()),
         cfg.max_output_tokens,
     )
 }
 
-/// The page as shown. RED stub: same as stored.
-fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
-    stored_markdown(cfg, markdown)
-}
-
-/// Why `--focus` cannot be combined with this fetch, if it cannot. RED stub.
-fn focus_refusal(_cfg: &FetchConfig) -> Option<&'static str> {
-    None
+/// Why `--focus` cannot be combined with this fetch, if it cannot: the
+/// output is the wire bytes, so there are no sections to choose from.
+fn focus_refusal(cfg: &FetchConfig) -> Option<&'static str> {
+    if cfg.focus.is_none() {
+        return None;
+    }
+    let byte_file = cfg
+        .output_file
+        .as_deref()
+        .is_some_and(|path| destination_for(path) == Destination::File);
+    (cfg.raw_html || byte_file).then_some(
+        "--focus works on text, so it cannot be used with --raw-html or a non-text -o file",
+    )
 }
 
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {

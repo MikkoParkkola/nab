@@ -158,7 +158,7 @@ enum Commands {
         #[arg(long)]
         max_output_tokens: Option<usize>,
 
-        /// Keep only the sections that match this query
+        /// Keep only the sections that match this query (short pages are returned whole)
         #[arg(long)]
         focus: Option<String>,
 

@@ -278,13 +278,14 @@ fn average_len(tokenised: &[Vec<String>]) -> f64 {
     (total as f64 / tokenised.len() as f64).max(1.0)
 }
 
-/// IDF with Laplace smoothing: `ln((N + 1) / (df + 1))`.
+/// Smoothed IDF, `ln(1 + (N - df + 0.5) / (df + 0.5))`: always positive, so a
+/// term every section contains still counts as a match.
 fn compute_idf(term: &str, tokenised: &[Vec<String>], n: f64) -> f64 {
     let df = tokenised
         .iter()
         .filter(|tokens| tokens.iter().any(|t| t == term))
         .count() as f64;
-    ((n + 1.0) / (df + 1.0)).ln().max(0.0)
+    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
 }
 
 /// BM25 score for a single section against all query terms.

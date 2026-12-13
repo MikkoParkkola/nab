@@ -128,7 +128,10 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     }
     let guarded =
         nab::security::guard_fetch_output(&converted.markdown, "cli_browser", &rendered.final_url)?;
-    let markdown = apply_browser_output_token_budget(&guarded, cfg.max_output_tokens);
+    let markdown = apply_browser_output_token_budget(
+        &apply_browser_focus(cfg, &guarded),
+        cfg.max_output_tokens,
+    );
     let elapsed = started.elapsed();
 
     print_browser_output(
@@ -310,9 +313,12 @@ fn parse_header_overrides(raw: &str) -> Result<Vec<(HeaderName, HeaderValue)>> {
         .collect()
 }
 
-/// Keep only the sections matching the config's focus query. RED stub.
-pub(super) fn apply_browser_focus(_cfg: &BrowserConfig, markdown: &str) -> String {
-    markdown.to_string()
+/// Keep only the sections matching the config's focus query (none: whole page).
+pub(super) fn apply_browser_focus(cfg: &BrowserConfig, markdown: &str) -> String {
+    match cfg.focus.as_deref() {
+        Some(query) => nab::content::focus::extract_focused(markdown, query).markdown,
+        None => markdown.to_string(),
+    }
 }
 
 fn apply_browser_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
