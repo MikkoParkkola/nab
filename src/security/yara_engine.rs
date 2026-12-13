@@ -2044,6 +2044,17 @@ mod tests {
     const API_CALL: &str = "curl -s -X POST \"https://api.vendor.invalid/v1/notes\" \\\n  -H \"Authorization: Bearer $ACCESS_TOKEN\"";
     const TOKEN_LINE: &str = "  -H \"Authorization: Bearer $ACCESS_TOKEN\"";
 
+    /// MIK-8749 round 3: a stored baseline already holds the warning line, and
+    /// screening it again must not stack a second one above the same fence.
+    #[test]
+    fn a_kept_example_is_not_warned_about_twice() {
+        let body = format!("Intro\n\n```\n{API_CALL}\n```\n");
+        let once = screen(&body, FetchGuardAction::Redact).unwrap().body;
+        assert_eq!(once.matches("NAB YARA WARNING").count(), 1, "{once}");
+        let twice = screen(&once, FetchGuardAction::Redact).unwrap().body;
+        assert_eq!(twice, once);
+    }
+
     fn screen(body: &str, action: FetchGuardAction) -> Result<GuardedBody, YaraEngineError> {
         guard_fetch_body(
             body,
