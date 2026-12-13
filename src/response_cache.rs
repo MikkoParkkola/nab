@@ -123,10 +123,52 @@ pub(crate) fn effective_limit(max_age: u64, origin_max_age: Option<u64>) -> u64 
         .min(RETENTION_CEILING_SECS)
 }
 
-/// A directory of stored pages (the storage half lands in the next commit).
+/// A page as kept on disk.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StoredPage {
+    /// The URL after redirects.
+    pub final_url: String,
+    /// The extracted markdown, before any focus or budget is applied.
+    pub markdown: String,
+    /// Wall-clock seconds since the epoch when the page was stored.
+    pub stored_at: u64,
+    /// The `max-age` the origin sent, when it sent one.
+    pub origin_max_age: Option<u64>,
+}
+
+/// A directory of stored pages, one file per key.
 #[derive(Debug)]
 pub(crate) struct DiskCache {
-    pub(crate) dir: PathBuf,
+    dir: PathBuf,
+    budget_bytes: u64,
+}
+
+impl DiskCache {
+    pub(crate) fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            budget_bytes: TOTAL_BUDGET_BYTES,
+        }
+    }
+
+    /// Override the byte budget (tests, and later a config knob if one is approved).
+    #[must_use]
+    pub(crate) fn with_budget(mut self, bytes: u64) -> Self {
+        self.budget_bytes = bytes;
+        self
+    }
+
+    /// The stored page for `key` when it is at most `max_age_secs` old at `now`.
+    pub(crate) fn lookup(&self, key: &str, max_age_secs: u64, now: u64) -> Option<StoredPage> {
+        let _ = (key, max_age_secs, now, &self.dir);
+        None // RED stub
+    }
+
+    /// Store `page` under `key`, then trim the directory to its byte budget.
+    pub(crate) fn store(&self, key: &str, page: &StoredPage) -> std::io::Result<()> {
+        let _ = (key, page, self.budget_bytes);
+        Ok(()) // RED stub
+    }
 }
 
 #[cfg(test)]
@@ -288,5 +330,176 @@ mod tests {
             "ceiling beats the caller"
         );
         assert_eq!(effective_limit(u64::MAX, Some(u64::MAX)), week);
+    }
+
+    // ── storage ───────────────────────────────────────────────────────────────
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn entry(markdown: &str, stored_at: u64) -> StoredPage {
+        StoredPage {
+            final_url: "https://x.test/p".to_string(),
+            markdown: markdown.to_string(),
+            stored_at,
+            origin_max_age: None,
+        }
+    }
+
+    fn cache_in(dir: &tempfile::TempDir) -> DiskCache {
+        DiskCache::new(dir.path().join("cache"))
+    }
+
+    #[test]
+    fn a_stored_page_is_served_within_its_age_and_not_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_in(&dir);
+        let key = cache_key("https://x.test/p", false);
+        cache
+            .store(&key, &entry("# Post\n\nBody.", NOW - 100))
+            .unwrap();
+        let hit = cache.lookup(&key, 300, NOW).expect("100 s old, limit 300");
+        assert_eq!(hit.markdown, "# Post\n\nBody.");
+        assert!(
+            cache.lookup(&key, 100, NOW).is_some(),
+            "exactly at the limit"
+        );
+        assert!(cache.lookup(&key, 99, NOW).is_none(), "one second too old");
+        assert!(
+            cache.lookup(&key, 0, NOW).is_none(),
+            "max_age 0 always refetches"
+        );
+    }
+
+    #[test]
+    fn the_origin_max_age_and_the_retention_ceiling_cap_a_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_in(&dir);
+        let key = cache_key("https://x.test/p", false);
+        let mut page = entry("text", NOW - 60);
+        page.origin_max_age = Some(10);
+        cache.store(&key, &page).unwrap();
+        assert!(cache.lookup(&key, 300, NOW).is_none(), "origin said 10 s");
+        let old = cache_key("https://x.test/old", false);
+        let eight_days = 8 * 24 * 60 * 60;
+        cache.store(&old, &entry("text", NOW - eight_days)).unwrap();
+        assert!(
+            cache.lookup(&old, u64::MAX, NOW).is_none(),
+            "past the 7-day ceiling"
+        );
+    }
+
+    #[test]
+    fn a_future_dated_entry_is_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_in(&dir);
+        let key = cache_key("https://x.test/p", false);
+        cache.store(&key, &entry("text", NOW + 3600)).unwrap();
+        assert!(cache.lookup(&key, 600, NOW).is_none());
+    }
+
+    #[test]
+    fn corrupt_and_truncated_entries_are_misses_not_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_in(&dir);
+        let key = cache_key("https://x.test/p", false);
+        cache.store(&key, &entry("text", NOW - 5)).unwrap();
+        let path = dir.path().join("cache").join(format!("{key}.json"));
+        assert!(path.exists(), "the entry is stored as <key>.json");
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        assert!(cache.lookup(&key, 600, NOW).is_none(), "truncated");
+        std::fs::write(&path, b"not json at all").unwrap();
+        assert!(cache.lookup(&key, 600, NOW).is_none(), "garbage");
+        std::fs::write(&path, b"").unwrap();
+        assert!(cache.lookup(&key, 600, NOW).is_none(), "empty");
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_hash_never_touches_the_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_in(&dir);
+        for bad in ["../escape", "short", "", &"g".repeat(64), "a/b"] {
+            assert!(cache.store(bad, &entry("text", NOW)).is_err(), "{bad:?}");
+            assert!(cache.lookup(bad, 600, NOW).is_none(), "{bad:?}");
+        }
+        assert!(!dir.path().join("escape.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_directory_is_owner_only_and_so_are_the_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_in(&dir);
+        let key = cache_key("https://x.test/p", false);
+        cache.store(&key, &entry("text", NOW)).unwrap();
+        let root = dir.path().join("cache");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&root.join(format!("{key}.json"))), 0o600);
+    }
+
+    #[test]
+    fn a_store_leaves_only_the_entry_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_in(&dir);
+        let key = cache_key("https://x.test/p", false);
+        cache.store(&key, &entry("first", NOW)).unwrap();
+        cache.store(&key, &entry("second", NOW)).unwrap();
+        let names: Vec<String> = std::fs::read_dir(dir.path().join("cache"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![format!("{key}.json")],
+            "one file, replaced in place"
+        );
+        assert_eq!(cache.lookup(&key, 600, NOW).unwrap().markdown, "second");
+    }
+
+    #[test]
+    fn the_oldest_entries_go_first_when_the_budget_is_exceeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "x".repeat(1000);
+        let cache = cache_in(&dir).with_budget(2600);
+        let keys: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .map(|n| cache_key(&format!("https://x.test/{n}"), false))
+            .collect();
+        for (i, key) in keys.iter().enumerate() {
+            cache.store(key, &entry(&body, NOW)).unwrap();
+            // Make the order unambiguous whatever the file system's clock grain.
+            let path = dir.path().join("cache").join(format!("{key}.json"));
+            let when = std::time::SystemTime::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_700_000_000 + i as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let present = |k: &String| dir.path().join("cache").join(format!("{k}.json")).exists();
+        assert!(!present(&keys[0]), "the oldest entry is evicted");
+        assert!(present(&keys[1]) && present(&keys[2]), "the newer two stay");
+    }
+
+    #[test]
+    fn an_oversize_page_is_not_stored_and_a_write_failure_is_an_error_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_in(&dir);
+        let key = cache_key("https://x.test/big", false);
+        let big = entry(&"x".repeat(MAX_ENTRY_BYTES + 1), NOW);
+        assert!(cache.store(&key, &big).is_err() || cache.lookup(&key, 600, NOW).is_none());
+        // The cache directory path is a file: creating it fails, and says so.
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"a file").unwrap();
+        let blocked = DiskCache::new(blocker.join("cache"));
+        assert!(
+            blocked
+                .store(&cache_key("https://x.test/p", false), &entry("t", NOW))
+                .is_err()
+        );
     }
 }
