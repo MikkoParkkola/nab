@@ -240,6 +240,20 @@ impl RenderProxy {
         self.shared.exhausted.load(Ordering::SeqCst)
     }
 
+    /// Confines the proxy to the one https origin of `origin_url`, as an
+    /// awaited barrier: the strict rule is installed, every connection or dial
+    /// admitted under the old rule is cancelled and drained, and only then does
+    /// this return. A caller types credentials only after it returns.
+    ///
+    /// # Errors
+    /// [`NabError::SsrfBlocked`] when `origin_url` is not an https URL, or the
+    /// proxy has already stopped.
+    pub async fn arm(&self, origin_url: &str) -> Result<(), NabError> {
+        // Stub (MIK-11224 RED): nothing is confined.
+        let _ = origin_url;
+        Ok(())
+    }
+
     /// The SSRF error for a render whose page itself was denied: `page_urls`
     /// are the render target and every URL its main frame navigated to.
     /// `None` when only sub-resources were denied.
@@ -2389,5 +2403,92 @@ mod tests {
         let (server, _) = origin(OK_HELLO).await;
         let (proxy, _) = test_proxy(server).await;
         assert!(proxy.shutdown().await.is_ok());
+    }
+
+    // ── armed mode (MIK-11224): confined to the login origin ───────────────
+
+    /// After `arm`, only the login origin gets a tunnel; any other gets a 403
+    /// and no dial, and the login origin still works.
+    #[tokio::test]
+    async fn armed_proxy_serves_only_the_login_origin() {
+        let server = echo_server().await;
+        let (proxy, calls) = test_proxy(server).await;
+        proxy.arm("https://a.test/signin").await.unwrap();
+        let (_, answer) = connect(&proxy, "b.test:443").await;
+        assert_ne!(answer, ESTABLISHED, "another origin got a tunnel");
+        assert!(dialled(&calls).iter().all(|a| *a != pin(PIN_B)));
+        let (_, other_port) = connect(&proxy, "a.test:8443").await;
+        assert_ne!(other_port, ESTABLISHED, "another port got a tunnel");
+        let (mut tunnel, answer) = connect(&proxy, "a.test:443").await;
+        assert_eq!(answer, ESTABLISHED);
+        tunnel.write_all(b"ok").await.unwrap();
+        let mut echoed = [0u8; 2];
+        tunnel.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ok");
+    }
+
+    /// `arm` returns only once everything admitted before it is gone: an open
+    /// tunnel (even to the login origin) is closed, so the browser must
+    /// reconnect under the strict rule.
+    #[tokio::test]
+    async fn arming_closes_every_tunnel_admitted_under_the_old_rule() {
+        let server = echo_server().await;
+        let (proxy, _) = test_proxy(server).await;
+        let (mut cdn, answer) = connect(&proxy, "b.test:443").await;
+        assert_eq!(answer, ESTABLISHED);
+        let (mut login, answer) = connect(&proxy, "a.test:443").await;
+        assert_eq!(answer, ESTABLISHED);
+        proxy.arm("https://a.test/").await.unwrap();
+        for tunnel in [&mut cdn, &mut login] {
+            let _ = tunnel.write_all(b"late").await;
+            let mut buf = [0u8; 4];
+            let got = tokio::time::timeout(Duration::from_secs(2), tunnel.read(&mut buf)).await;
+            assert!(
+                matches!(got, Ok(Ok(0) | Err(_))),
+                "an old tunnel survived arm: {got:?}"
+            );
+        }
+    }
+
+    /// A dial still in flight when `arm` is called must not complete after it.
+    #[tokio::test]
+    async fn arming_cancels_a_dial_that_was_still_in_flight() {
+        let server = echo_server().await;
+        let calls = Arc::new(Calls::default());
+        let slow: Dial = Arc::new(move |_addr| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                TcpStream::connect(server).await
+            })
+        });
+        let proxy = proxy_with(fake_check(calls), slow, RENDER_BYTE_BUDGET).await;
+        let mut conn = TcpStream::connect(("127.0.0.1", proxy.port)).await.unwrap();
+        conn.write_all(b"CONNECT b.test:443 HTTP/1.1\r\nHost: b.test:443\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        proxy.arm("https://a.test/").await.unwrap();
+        let mut buf = vec![0u8; ESTABLISHED.len()];
+        let got = tokio::time::timeout(Duration::from_secs(2), conn.read_exact(&mut buf)).await;
+        assert!(
+            !matches!(got, Ok(Ok(_))) || buf != ESTABLISHED,
+            "a dial admitted before arm opened a tunnel after it"
+        );
+    }
+
+    /// Armed denials are recorded as fixed codes, never the destination: it
+    /// is page-controlled and may hold the credential itself.
+    #[tokio::test]
+    async fn armed_denials_record_a_code_and_never_the_destination() {
+        let server = echo_server().await;
+        let (proxy, _) = test_proxy(server).await;
+        proxy.arm("https://a.test/").await.unwrap();
+        let _ = connect(&proxy, "secret-password-host.test:443").await;
+        let denials = proxy.denials();
+        assert_eq!(denials.len(), 1, "{denials:?}");
+        assert!(
+            denials.iter().all(|d| !d.contains("secret-password")),
+            "{denials:?}"
+        );
     }
 }
