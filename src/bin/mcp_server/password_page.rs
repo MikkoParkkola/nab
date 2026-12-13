@@ -82,7 +82,6 @@ impl PasswordPage {
             .with_state(page);
 
         let mut done = stopped.clone();
-        #[cfg_attr(not(test), allow(unused_variables))]
         let serve_task = tokio::spawn(async move {
             let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
                 let _ = stopped.wait_for(|v| *v).await;
@@ -97,6 +96,10 @@ impl PasswordPage {
             }
         });
         let url = format!("http://127.0.0.1:{port}/login/{token}");
+        // Outside tests nothing waits for the task; dropping the handle only
+        // detaches it.
+        #[cfg(not(test))]
+        drop(serve_task);
         Ok((
             Self {
                 url,
@@ -618,7 +621,7 @@ mod tests {
 
     /// Whether something accepts a TCP connection at `addr` right now.
     async fn accepts(addr: &str) -> bool {
-        matches!(tokio::net::TcpStream::connect(addr).await, Ok(_))
+        tokio::net::TcpStream::connect(addr).await.is_ok()
     }
 
     #[tokio::test]
