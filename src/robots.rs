@@ -6,21 +6,90 @@
 //! that fetch in bulk or on a schedule ask [`RobotsCache::check`] before they
 //! request a URL, and report a skip instead of making the request.
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::future::Future;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
 
 /// The most of a robots.txt that is read (RFC 9309 2.5: at least 500 KiB).
 pub const MAX_ROBOTS_BYTES: usize = 500 * 1024;
 
+/// One `Allow` or `Disallow` line, its pattern already normalised.
+#[derive(Debug, Clone)]
+struct Rule {
+    allow: bool,
+    pattern: String,
+}
+
+/// The rules of the `User-agent` lines that precede them.
+#[derive(Debug, Clone)]
+struct Group {
+    /// Lower-case product tokens, `*` for any.
+    agents: Vec<String>,
+    rules: Vec<Rule>,
+}
+
 /// A parsed robots.txt.
 #[derive(Debug, Clone, Default)]
-pub struct Robots {}
+pub struct Robots {
+    groups: Vec<Group>,
+    /// `Disallow: /` for every agent (a server that could not be asked).
+    blocked: bool,
+}
 
 impl Robots {
     /// Parse the text of a robots.txt.
     #[must_use]
-    pub fn parse(_text: &str) -> Self {
-        Self::default()
+    pub fn parse(text: &str) -> Self {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut groups: Vec<Group> = Vec::new();
+        // True once the last group has a rule: the next `User-agent` starts a
+        // new group instead of joining it.
+        let mut has_rules = false;
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
+            match key.as_str() {
+                "user-agent" => {
+                    let agent = value.to_ascii_lowercase();
+                    match groups.last_mut() {
+                        Some(group) if !has_rules => group.agents.push(agent),
+                        _ => groups.push(Group {
+                            agents: vec![agent],
+                            rules: Vec::new(),
+                        }),
+                    }
+                    has_rules = false;
+                }
+                "allow" | "disallow" => {
+                    let allow = key == "allow";
+                    // An empty `Disallow` allows everything and an empty
+                    // `Allow` says nothing, but either line still ends the
+                    // group's `User-agent` list. Rules before any
+                    // `User-agent` line are ignored.
+                    if let Some(group) = groups.last_mut() {
+                        has_rules = true;
+                        if !value.is_empty() {
+                            group.rules.push(Rule {
+                                allow,
+                                pattern: normalise_path(value),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            groups,
+            blocked: false,
+        }
     }
 
     /// No rule at all: everything is allowed.
@@ -32,28 +101,122 @@ impl Robots {
     /// `Disallow: /` for every agent.
     #[must_use]
     pub fn disallow_all() -> Self {
-        Self::default()
+        Self {
+            groups: Vec::new(),
+            blocked: true,
+        }
     }
 
     /// Whether `agent` (a product token such as `nab`) may fetch
     /// `path_and_query`.
     #[must_use]
-    pub fn allows(&self, _agent: &str, _path_and_query: &str) -> bool {
-        true
+    pub fn allows(&self, agent: &str, path_and_query: &str) -> bool {
+        let path = normalise_path(path_and_query);
+        // robots.txt itself is always fetchable.
+        if path == "/robots.txt" || path.starts_with("/robots.txt?") {
+            return true;
+        }
+        if self.blocked {
+            return false;
+        }
+        let agent = agent.to_ascii_lowercase();
+        let named = |token: &str| {
+            self.groups
+                .iter()
+                .filter(|group| group.agents.iter().any(|a| a == token))
+                .flat_map(|group| group.rules.iter())
+                .collect::<Vec<_>>()
+        };
+        // The group for this agent; the `*` group only when it has none.
+        let own_group = self
+            .groups
+            .iter()
+            .any(|group| group.agents.iter().any(|a| *a == agent));
+        let rules = if own_group { named(&agent) } else { named("*") };
+        // The longest matching pattern wins; a tie goes to `Allow`.
+        let best = rules
+            .into_iter()
+            .filter(|rule| pattern_matches(&rule.pattern, &path))
+            .max_by_key(|rule| (rule.pattern.len(), rule.allow));
+        best.is_none_or(|rule| rule.allow)
     }
 }
 
-/// A path or rule pattern in the form both sides are compared in.
+/// Whether `pattern` (`*` any run, a trailing `$` the end) matches the start
+/// of `path`.
+fn pattern_matches(pattern: &str, path: &str) -> bool {
+    let (pattern, anchored) = pattern
+        .strip_suffix('$')
+        .map_or((pattern, false), |p| (p, true));
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let first = parts[0];
+    if !path.starts_with(first) {
+        return false;
+    }
+    let mut at = first.len();
+    if parts.len() == 1 {
+        return !anchored || path.len() == at;
+    }
+    let last = parts.len() - 1;
+    for (i, part) in parts.iter().enumerate().skip(1) {
+        if i == last && anchored {
+            return path.len() >= at + part.len() && path.ends_with(part);
+        }
+        match path[at..].find(part) {
+            Some(found) => at += found + part.len(),
+            None => return false,
+        }
+    }
+    true
+}
+
+/// A path or rule pattern in the form both sides are compared in: non-ASCII
+/// characters as percent-encoded UTF-8, `%xx` digits in upper case, `%xx` of
+/// unreserved characters decoded, everything else (including `*` and `$`)
+/// as written.
 #[must_use]
 pub fn normalise_path(path: &str) -> String {
-    path.to_string()
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(path.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == b'%'
+            && let Some(decoded) = bytes
+                .get(i + 1..i + 3)
+                .and_then(|hex| std::str::from_utf8(hex).ok())
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            if decoded.is_ascii_alphanumeric() || b"-._~".contains(&decoded) {
+                out.push(char::from(decoded));
+            } else {
+                let _ = write!(out, "%{decoded:02X}");
+            }
+            i += 3;
+        } else if byte.is_ascii() {
+            out.push(char::from(byte));
+            i += 1;
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+            i += 1;
+        }
+    }
+    out
 }
 
 /// The text of a robots.txt body read up to [`MAX_ROBOTS_BYTES`]: when the cap
 /// cut the body, the partial final line is dropped.
 #[must_use]
 pub fn robots_text(body: &[u8]) -> String {
-    String::from_utf8_lossy(body).into_owned()
+    let kept = if body.len() > MAX_ROBOTS_BYTES {
+        let head = &body[..MAX_ROBOTS_BYTES];
+        head.iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(&head[..0], |end| &head[..=end])
+    } else {
+        body
+    };
+    String::from_utf8_lossy(kept).into_owned()
 }
 
 /// What fetching `/robots.txt` came to.
@@ -87,8 +250,13 @@ pub const MAX_ROBOTS_REDIRECTS: usize = 5;
 
 /// Classify a robots.txt response status.
 #[must_use]
-pub fn classify_status(_status: u16) -> StatusClass {
-    StatusClass::Unreachable
+pub fn classify_status(status: u16) -> StatusClass {
+    match status {
+        200..=299 => StatusClass::Body,
+        300..=399 => StatusClass::Redirect,
+        400..=499 => StatusClass::Unavailable,
+        _ => StatusClass::Unreachable,
+    }
 }
 
 /// Why a URL was skipped.
@@ -104,7 +272,10 @@ impl Reason {
     /// The words reports use.
     #[must_use]
     pub fn describe(self) -> &'static str {
-        ""
+        match self {
+            Self::Disallowed => "disallowed by robots.txt",
+            Self::Unreachable => "robots.txt unreachable, skipped this run",
+        }
     }
 }
 
@@ -117,31 +288,149 @@ pub enum Verdict {
 
 /// Split a URL into its origin (`scheme://host[:port]`) and `path?query`.
 #[must_use]
-pub fn origin_and_path(_url: &str) -> Option<(String, String)> {
-    None
+pub fn origin_and_path(url: &str) -> Option<(String, String)> {
+    let url = url::Url::parse(url).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    // `Url` lower-cases the host and drops a default port.
+    let host = url.host_str()?;
+    let origin = match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    };
+    let path = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
+    };
+    Some((origin, path))
+}
+
+/// One origin's entry.
+enum Slot {
+    /// Someone is fetching it; wait for the notification, then look again.
+    Loading(Arc<Notify>),
+    /// `None`: the robots.txt could not be fetched.
+    Ready {
+        robots: Option<Arc<Robots>>,
+        expires: Instant,
+    },
 }
 
 /// robots.txt policies by origin, one fetch per origin.
-#[derive(Debug)]
-pub struct RobotsCache {}
+pub struct RobotsCache {
+    ttl: Duration,
+    unreachable_ttl: Duration,
+    slots: Mutex<HashMap<String, Slot>>,
+}
+
+impl std::fmt::Debug for RobotsCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RobotsCache").finish_non_exhaustive()
+    }
+}
+
+/// Clears a `Loading` slot and wakes its waiters if the loader is dropped
+/// before it stored an answer.
+struct LoadGuard<'a> {
+    cache: &'a RobotsCache,
+    origin: &'a str,
+    notify: Arc<Notify>,
+}
+
+impl Drop for LoadGuard<'_> {
+    fn drop(&mut self) {
+        let mut slots = self.cache.lock();
+        if matches!(slots.get(self.origin), Some(Slot::Loading(_))) {
+            slots.remove(self.origin);
+        }
+        drop(slots);
+        self.notify.notify_waiters();
+    }
+}
 
 impl RobotsCache {
     /// `ttl` keeps a fetched policy; `unreachable_ttl` keeps an unreachable
     /// answer (zero: ask again next time).
     #[must_use]
-    pub fn new(_ttl: Duration, _unreachable_ttl: Duration) -> Self {
-        Self {}
+    pub fn new(ttl: Duration, unreachable_ttl: Duration) -> Self {
+        Self {
+            ttl,
+            unreachable_ttl,
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Whether `agent` may fetch `url`. `fetch` gets the robots.txt URL and
     /// runs at most once per origin while the answer is cached, through
     /// whatever client the caller fetches pages with.
-    pub async fn check<F, Fut>(&self, _url: &str, _agent: &str, _fetch: F) -> Verdict
+    pub async fn check<F, Fut>(&self, url: &str, agent: &str, fetch: F) -> Verdict
     where
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Fetched>,
     {
-        Verdict::Allowed
+        let Some((origin, path)) = origin_and_path(url) else {
+            return Verdict::Allowed;
+        };
+        let notify = loop {
+            let wait = {
+                let mut slots = self.lock();
+                match slots.get(&origin) {
+                    Some(Slot::Ready { robots, expires }) if Instant::now() < *expires => {
+                        return verdict(robots.as_deref(), agent, &path);
+                    }
+                    Some(Slot::Loading(notify)) => {
+                        // Created under the lock, so the wake-up cannot be missed.
+                        Some(Arc::clone(notify).notified_owned())
+                    }
+                    _ => {
+                        let notify = Arc::new(Notify::new());
+                        slots.insert(origin.clone(), Slot::Loading(Arc::clone(&notify)));
+                        break notify;
+                    }
+                }
+            };
+            if let Some(woken) = wait {
+                woken.await;
+            }
+        };
+        let guard = LoadGuard {
+            cache: self,
+            origin: &origin,
+            notify,
+        };
+        let robots = match fetch(format!("{origin}/robots.txt")).await {
+            Fetched::Body(text) => Some(Arc::new(Robots::parse(&text))),
+            Fetched::Unavailable => Some(Arc::new(Robots::allow_all())),
+            Fetched::Unreachable => None,
+        };
+        let ttl = if robots.is_some() {
+            self.ttl
+        } else {
+            self.unreachable_ttl
+        };
+        let answer = verdict(robots.as_deref(), agent, &path);
+        self.lock().insert(
+            origin.clone(),
+            Slot::Ready {
+                robots,
+                expires: Instant::now() + ttl,
+            },
+        );
+        drop(guard);
+        answer
+    }
+}
+
+fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {
+    match robots {
+        None => Verdict::Skipped(Reason::Unreachable),
+        Some(robots) if robots.allows(agent, path) => Verdict::Allowed,
+        Some(_) => Verdict::Skipped(Reason::Disallowed),
     }
 }
 
