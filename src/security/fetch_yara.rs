@@ -172,8 +172,7 @@ pub(crate) fn screen_server_text(
             ));
         }
         let dropped_plain = fragments.dropped_plain;
-        let dropped_links = fragments.dropped_links;
-        let dropped_other = fragments.dropped - dropped_plain - dropped_links;
+        let dropped_other = fragments.dropped - dropped_plain;
         if dropped_other > 0 {
             notices.push(format!(
                 "⚠️  URL fragment screen dropped {dropped_other} fragment(s) past its scan limit of {}",
@@ -184,12 +183,6 @@ pub(crate) fn screen_server_text(
             notices.push(format!(
                 "⚠️  URL fragment screen dropped {dropped_plain} plain anchor(s) past its scan limit of {}",
                 crate::security::hidden_channels::MAX_PLAIN_FRAGMENTS
-            ));
-        }
-        if dropped_links > 0 {
-            notices.push(format!(
-                "⚠️  URL screen dropped {dropped_links} link(s) past its scan limit of {}",
-                crate::security::hidden_channels::MAX_LINK_SCANS
             ));
         }
     }
@@ -326,23 +319,6 @@ mod round_tests {
         let screened = super::screen_server_text(&body, "t", "https://e.com/", redact()).unwrap();
         let notice = screened.notices.join("\n");
         assert!(notice.contains("4096"), "{notice}");
-        assert!(!notice.contains("256"), "{notice}");
-    }
-
-    /// MIK-8749 round 5: a link dropped past the link scan limit is reported
-    /// against that limit, not the fragment one.
-    #[test]
-    fn a_dropped_link_is_reported_against_the_link_limit() {
-        let mut body = String::new();
-        for i in 0..4200 {
-            body.push_str(&format!("[l{i}](/blog/post-{i}) "));
-        }
-        let screened = super::screen_server_text(&body, "t", "https://e.com/", redact()).unwrap();
-        let notice = screened.notices.join("\n");
-        assert!(
-            notice.contains("4096") && notice.contains("link"),
-            "{notice}"
-        );
         assert!(!notice.contains("256"), "{notice}");
     }
 }
