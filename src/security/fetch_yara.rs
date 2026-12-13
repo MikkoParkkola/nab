@@ -99,14 +99,16 @@ pub(crate) fn guard_server_url_with_config(
     // The fragment first (removed, never the body banner), then the value
     // that is left.
     let screened = crate::security::hidden_channels::screen_url(url, config)?;
-    let kept =
-        crate::security::yara_engine::YaraEngine::default().scan(screened.text.as_bytes())?;
-    if !kept.matches.is_empty() {
+    let engine = crate::security::yara_engine::YaraEngine::default();
+    // The value as written, then as a reader decodes it (a percent-encoded or
+    // hyphenated instruction in the path or query).
+    let mut matches = engine.scan(screened.text.as_bytes())?.matches;
+    for form in crate::security::hidden_channels::decoded_forms(&screened.text) {
+        matches.extend(engine.scan(form.as_bytes())?.matches);
+    }
+    if !matches.is_empty() {
         if config.action == crate::security::yara_engine::FetchGuardAction::Refuse {
-            return Err(crate::security::yara_engine::YaraEngineError::Refused {
-                matches: kept.matches,
-            }
-            .into());
+            return Err(crate::security::yara_engine::YaraEngineError::Refused { matches }.into());
         }
         tracing::warn!(
             surface,

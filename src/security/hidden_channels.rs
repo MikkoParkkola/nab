@@ -162,6 +162,22 @@ fn normalise_separators(text: &str) -> String {
     text.replace(['+', '-', '_'], " ")
 }
 
+/// The forms of a server-supplied string a reader would also see: its decoded
+/// form (percent-encoding and character references) and that form with the
+/// separators as spaces, each only when it differs from `text`.
+pub(crate) fn decoded_forms(text: &str) -> Vec<String> {
+    let decoded = decode_fragment(text);
+    let normal = normalise_separators(&decoded);
+    let mut forms = Vec::new();
+    if decoded != text {
+        forms.push(decoded.clone());
+    }
+    if normal != decoded && normal != text {
+        forms.push(normal);
+    }
+    forms
+}
+
 /// Where a fragment starts in a link destination: the byte offset of the `#`
 /// (or of a character reference that stands for it, `&#35;`, `&#x23;`,
 /// `&num;`) and its length.
