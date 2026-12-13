@@ -246,6 +246,7 @@ pub(crate) fn screen_url(
 mod tests {
     use super::*;
     use crate::security::yara_engine::FetchGuardAction;
+    use std::fmt::Write as _;
 
     const REDACT: FetchGuardConfig = FetchGuardConfig {
         action: FetchGuardAction::Redact,
@@ -371,7 +372,7 @@ mod tests {
     fn the_work_cap_applies_the_configured_policy() {
         let mut links = String::new();
         for i in 0..=MAX_FRAGMENTS {
-            links.push_str(&format!("[l{i}](https://example.com/p#section-{i}) "));
+            write!(links, "[l{i}](https://example.com/p#section-{i}) ").unwrap();
         }
         // Redact: the fragments past the cap are dropped, with a rule that says why.
         let screen = screen_fragments(&links, REDACT).unwrap();
@@ -458,7 +459,7 @@ mod tests {
     fn the_notice_counts_instruction_fragments_and_scan_limit_drops_separately() {
         let mut body = format!("[x](https://example.com/p#{PAYLOAD_ENCODED}) ");
         for i in 0..=MAX_FRAGMENTS {
-            body.push_str(&format!("[l{i}](/p#section-{i}) "));
+            write!(body, "[l{i}](/p#section-{i}) ").unwrap();
         }
         let screened = crate::security::fetch_yara::screen_server_text(
             &body,

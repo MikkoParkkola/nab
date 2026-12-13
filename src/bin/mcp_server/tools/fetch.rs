@@ -684,9 +684,9 @@ mod tests {
 
     fn tool(extra: serde_json::Value) -> FetchTool {
         let mut spec = serde_json::json!({ "url": "https://example.com/" });
-        spec.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
+        if let serde_json::Value::Object(fields) = extra {
+            spec.as_object_mut().unwrap().extend(fields);
+        }
         serde_json::from_value(spec).expect("a valid fetch request")
     }
 
