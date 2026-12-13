@@ -93,7 +93,6 @@ pub const X_ARTICLE_REMEDY: &str = "X Articles are filled in by the logged-in pa
 
 /// Fewest characters of rendered markdown that count as an article body; the
 /// same floor as the response classifier's thin-content test.
-#[cfg(any(feature = "browser", test))]
 const X_ARTICLE_MIN_MARKDOWN: usize = 800;
 
 /// One Chrome tab: concurrent callers wait their turn.
@@ -115,10 +114,23 @@ pub async fn x_article_markdown(
     url: &str,
     cookie_browser: Option<&str>,
 ) -> anyhow::Result<(String, usize)> {
-    let Some(canonical) = canonical_x_article_url(url) else {
-        anyhow::bail!("not an X Article URL");
-    };
-    render_x_article(&canonical, cookie_browser).await
+    x_article_via(url, |canonical| async move {
+        render_x_article(&canonical, cookie_browser).await
+    })
+    .await
+}
+
+/// The route around any render: canonical URL in, article body out. The render
+/// is a parameter so a test can stand in for Chrome.
+async fn x_article_via<F, Fut>(url: &str, render: F) -> anyhow::Result<(String, usize)>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(String, usize)>>,
+{
+    let canonical =
+        canonical_x_article_url(url).ok_or_else(|| anyhow::anyhow!("not an X Article URL"))?;
+    let (markdown, cookie_count) = render(canonical).await?;
+    article_body(markdown, cookie_count)
 }
 
 #[cfg(not(feature = "browser"))]
@@ -148,11 +160,10 @@ async fn render_x_article(
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
     let markdown = browser.render_with_cookies(canonical, &cookies).await?;
-    article_body(markdown, cookies.len())
+    Ok((markdown, cookies.len()))
 }
 
 /// The rendered markdown when it is a real article body, else an error.
-#[cfg(any(feature = "browser", test))]
 fn article_body(markdown: String, cookie_count: usize) -> anyhow::Result<(String, usize)> {
     if markdown.chars().count() < X_ARTICLE_MIN_MARKDOWN {
         anyhow::bail!(
@@ -166,6 +177,59 @@ fn article_body(markdown: String, cookie_count: usize) -> anyhow::Result<(String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the browser feature and nothing on Chrome's debug port, the call
+    /// fails with the Chrome message and no markdown. A machine that does have
+    /// Chrome listening there is skipped, so the test never drives a real tab.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn chrome_absent_fails_with_the_chrome_message() {
+        if std::net::TcpStream::connect(("127.0.0.1", 9222)).is_ok() {
+            return;
+        }
+        let err = x_article_markdown("https://x.com/i/article/5", None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("needs Chrome on --remote-debugging-port=9222"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fake_render_gets_the_canonical_url_and_its_body_comes_back() {
+        let body = "paragraph ".repeat(200);
+        let seen = std::sync::Mutex::new(String::new());
+        let fake = |u: String| {
+            *seen.lock().unwrap() = u;
+            let body = body.clone();
+            async move { Ok((body, 4)) }
+        };
+        let out = x_article_via("http://mobile.twitter.com/i/article/77?s=1", fake)
+            .await
+            .unwrap();
+        assert_eq!(*seen.lock().unwrap(), "https://x.com/i/article/77?s=1");
+        assert_eq!(out, (body, 4));
+    }
+
+    #[tokio::test]
+    async fn a_fake_render_with_only_the_login_shell_is_an_error() {
+        let fake = |_: String| async { Ok(("Something went wrong.".to_owned(), 2)) };
+        let err = x_article_via("https://x.com/i/article/1", fake)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no article body"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_fake_render_is_never_called_for_a_non_article() {
+        let fake = |_: String| async { Err(anyhow::anyhow!("render must not run")) };
+        let err = x_article_via("https://x.com/u/status/1", fake)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "not an X Article URL");
+    }
 
     #[test]
     fn thin_render_is_an_error_not_markdown() {
