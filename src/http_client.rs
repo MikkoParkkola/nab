@@ -1106,6 +1106,33 @@ impl AcceleratedClient {
         V: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
         R: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
     {
+        let mut dropped = Vec::new();
+        let result = self
+            .request_safe_hops(
+                url,
+                options,
+                validate_url,
+                validate_redirect_target,
+                &mut dropped,
+            )
+            .await;
+        result
+    }
+
+    /// The redirect loop behind [`Self::request_safe`]. `dropped` collects, per
+    /// cross-origin hop, the caller headers that were not sent on.
+    async fn request_safe_hops<V, R>(
+        &self,
+        url: &str,
+        options: SafeRequestOptions,
+        validate_url: V,
+        validate_redirect_target: R,
+        dropped: &mut Vec<DroppedHeaders>,
+    ) -> Result<SafeFetchResponse>
+    where
+        V: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
+        R: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
+    {
         let config = &options.config;
         let mut current_url: Url = url
             .parse()
@@ -1411,6 +1438,42 @@ pub(crate) fn strip_cross_origin_redirect_headers(headers: &mut HeaderMap, from:
     headers.remove(PROXY_AUTHORIZATION);
     headers.remove(ORIGIN);
     headers.remove(REFERER);
+}
+
+/// The caller headers one cross-origin redirect hop did not send on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DroppedHeaders {
+    /// Origin the redirect left, as `scheme://host[:port]`.
+    pub(crate) from: String,
+    /// Origin the redirect went to, as `scheme://host[:port]`.
+    pub(crate) to: String,
+    /// Header names only, lower-case, each once.
+    pub(crate) names: Vec<String>,
+}
+
+/// `scheme://host[:port]` of `url`, with no userinfo, path or query (a query
+/// can hold a signed token).
+pub(crate) fn origin_label(url: &Url) -> String {
+    url.to_string()
+}
+
+/// On a hop that leaves the origin (any change of scheme, host or port), drop
+/// every caller-supplied header and say which. `keeps_body` is true when the
+/// hop resends a body: then Content-Type and Content-Encoding, which describe
+/// it, stay, and Content-Length is left for the outgoing body to set.
+pub(crate) fn drop_caller_headers_cross_origin(
+    _headers: &mut HeaderMap,
+    _from: &Url,
+    _to: &Url,
+    _keeps_body: bool,
+) -> Option<DroppedHeaders> {
+    None
+}
+
+/// The one stderr line for a request's dropped headers; `None` when nothing
+/// was dropped. Names only, never values.
+pub(crate) fn dropped_headers_notice(_dropped: &[DroppedHeaders]) -> Option<String> {
+    None
 }
 
 /// Configuration for [`AcceleratedClient::fetch_safe`].
@@ -3461,6 +3524,366 @@ mod tests {
         assert!(!target_request.contains("origin:"), "{target_request}");
         assert!(!target_request.contains("referer:"), "{target_request}");
 
+        origin_server.await.unwrap();
+        target_server.await.unwrap();
+    }
+
+    /// Resolver for the host names the redirect tests use.
+    fn two_host_resolver(
+        origin: SocketAddr,
+        target: SocketAddr,
+    ) -> impl Fn(&Url) -> std::result::Result<SocketAddr, NabError> + Clone {
+        move |url: &Url| match url.host_str() {
+            Some("origin.test") => Ok(origin),
+            Some("target.test") => Ok(target),
+            _ => loopback_redirect_allowed_for_tests(url),
+        }
+    }
+
+    /// Caller headers that carry (or could carry) a secret.
+    fn caller_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("x-api-key", "key-123"),
+            ("cookie2", "v=2"),
+            ("x-token", "tok-456"),
+            ("accept", "application/x-secret-accept"),
+            ("user-agent", "secret-agent/9"),
+            ("cookie", "session=s"),
+            ("authorization", "Bearer b"),
+        ] {
+            headers.insert(
+                reqwest::header::HeaderName::from_static(name),
+                value.parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn addr_of(base_url: &str) -> SocketAddr {
+        base_url
+            .strip_prefix("http://")
+            .unwrap()
+            .parse()
+            .expect("test server address")
+    }
+
+    #[tokio::test]
+    async fn a_cross_origin_redirect_drops_every_caller_header() {
+        let seen = Arc::new(Mutex::new(String::new()));
+        let seen_by_target = Arc::clone(&seen);
+        let (target_base, target_server) = spawn_test_server(1, move |request| {
+            *seen_by_target.lock().unwrap() = request.to_ascii_lowercase();
+            TestResponse::ok("target reached", "text/plain")
+        })
+        .await;
+        let target_addr = addr_of(&target_base);
+        let target_url = format!("http://target.test:{}/final", target_addr.port());
+        let (origin_base, origin_server) = spawn_test_server(1, move |request| {
+            assert!(request.to_ascii_lowercase().contains("x-api-key: key-123"));
+            TestResponse::redirect(&target_url)
+        })
+        .await;
+        let origin_addr = addr_of(&origin_base);
+        let origin_url = format!("http://origin.test:{}/start", origin_addr.port());
+
+        let resolver = two_host_resolver(origin_addr, target_addr);
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let resp = client
+            .request_safe_with_validators(
+                &origin_url,
+                SafeRequestOptions {
+                    headers: caller_headers(),
+                    ..SafeRequestOptions::default()
+                },
+                resolver.clone(),
+                resolver,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, StatusCode::OK);
+
+        let request = seen.lock().unwrap().clone();
+        for secret in [
+            "x-api-key",
+            "key-123",
+            "cookie2",
+            "x-token",
+            "tok-456",
+            "secret-agent",
+            "x-secret-accept",
+            "session=s",
+            "bearer b",
+        ] {
+            assert!(
+                !request.contains(secret),
+                "{secret} reached target: {request}"
+            );
+        }
+        // nab's own default Accept is what the second origin gets instead.
+        assert!(request.contains("accept: text/markdown"), "{request}");
+
+        origin_server.await.unwrap();
+        target_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_same_origin_redirect_forwards_every_caller_header() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(2, move |request| {
+            let mut seen = seen_by_server.lock().unwrap();
+            seen.push(request.to_ascii_lowercase());
+            if seen.len() == 1 {
+                TestResponse::redirect("/final")
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let url = format!("http://origin.test:{}/start", addr.port());
+        let resolver = two_host_resolver(addr, addr);
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        client
+            .request_safe_with_validators(
+                &url,
+                SafeRequestOptions {
+                    headers: caller_headers(),
+                    ..SafeRequestOptions::default()
+                },
+                resolver.clone(),
+                resolver,
+            )
+            .await
+            .unwrap();
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        for request in &seen {
+            for header in ["x-api-key: key-123", "cookie2: v=2", "x-token: tok-456"] {
+                assert!(request.contains(header), "{header} missing: {request}");
+            }
+        }
+        server.await.unwrap();
+    }
+
+    fn url(text: &str) -> Url {
+        text.parse().unwrap()
+    }
+
+    fn header_map(names: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for name in names {
+            headers.insert(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                "v".parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn leaving_the_origin_drops_every_caller_header_and_names_them() {
+        let mut headers = header_map(&["x-api-key", "accept", "content-type", "content-length"]);
+        let dropped = drop_caller_headers_cross_origin(
+            &mut headers,
+            &url("https://a.test/start?token=secret"),
+            &url("https://b.test:8443/next"),
+            false,
+        )
+        .expect("a cross-origin hop reports what it dropped");
+        assert!(headers.is_empty(), "{headers:?}");
+        assert_eq!(dropped.from, "https://a.test");
+        assert_eq!(dropped.to, "https://b.test:8443");
+        // Content-Length is framing, not something the caller chose to send.
+        assert_eq!(dropped.names, ["accept", "content-type", "x-api-key"]);
+    }
+
+    #[test]
+    fn a_resent_body_keeps_only_the_headers_that_describe_it() {
+        let mut headers = header_map(&[
+            "x-api-key",
+            "content-type",
+            "content-encoding",
+            "content-length",
+        ]);
+        let dropped = drop_caller_headers_cross_origin(
+            &mut headers,
+            &url("https://a.test/"),
+            &url("https://b.test/"),
+            true,
+        )
+        .unwrap();
+        let mut left: Vec<_> = headers.keys().map(|k| k.as_str().to_string()).collect();
+        left.sort();
+        assert_eq!(left, ["content-encoding", "content-type"]);
+        assert_eq!(dropped.names, ["x-api-key"]);
+    }
+
+    #[test]
+    fn a_same_origin_hop_touches_nothing() {
+        let mut headers = header_map(&["x-api-key", "cookie2"]);
+        let dropped = drop_caller_headers_cross_origin(
+            &mut headers,
+            &url("https://a.test/one"),
+            &url("https://a.test/two"),
+            false,
+        );
+        assert_eq!(dropped, None);
+        assert_eq!(headers.len(), 2);
+    }
+
+    #[test]
+    fn origin_comparison_covers_scheme_host_port_and_spelling() {
+        for (a, b, same) in [
+            ("https://a.test/x", "https://a.test/y?q=1", true),
+            ("https://A.TEST/x", "https://a.test/y", true),
+            ("https://a.test/x", "https://a.test:443/y", true),
+            ("http://a.test/x", "http://a.test:80/y", true),
+            ("https://u:p@a.test/x", "https://a.test/y", true),
+            ("http://a.test/x", "https://a.test/x", false),
+            ("https://a.test/x", "https://a.test:8443/x", false),
+            ("http://a.test:80/x", "http://a.test:8080/x", false),
+            ("https://a.test/x", "https://www.a.test/x", false),
+            ("https://a.test/x", "https://a.test./x", false),
+            (
+                "https://münchen.test/x",
+                "https://xn--mnchen-3ya.test/x",
+                true,
+            ),
+        ] {
+            assert_eq!(same_origin(&url(a), &url(b)), same, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn the_origin_label_has_no_userinfo_path_or_query() {
+        assert_eq!(
+            origin_label(&url("https://user:pw@a.test/path?sig=secret#frag")),
+            "https://a.test"
+        );
+        assert_eq!(
+            origin_label(&url("http://a.test:8080/x")),
+            "http://a.test:8080"
+        );
+        assert_eq!(origin_label(&url("https://a.test:443/x")), "https://a.test");
+    }
+
+    #[test]
+    fn the_notice_is_one_line_of_names_and_origins() {
+        assert_eq!(dropped_headers_notice(&[]), None);
+        let one = DroppedHeaders {
+            from: "https://a.test".to_string(),
+            to: "https://b.test".to_string(),
+            names: vec!["cookie2".to_string(), "x-api-key".to_string()],
+        };
+        assert_eq!(
+            dropped_headers_notice(std::slice::from_ref(&one)).unwrap(),
+            "note: these request headers were not sent after the redirect from \
+             https://a.test to https://b.test: cookie2, x-api-key"
+        );
+        let two = DroppedHeaders {
+            from: "https://b.test".to_string(),
+            to: "https://c.test".to_string(),
+            names: vec!["x-token".to_string()],
+        };
+        let line = dropped_headers_notice(&[one, two]).unwrap();
+        assert!(!line.contains('\n'), "{line}");
+        assert!(
+            line.contains("https://b.test to https://c.test: x-token"),
+            "{line}"
+        );
+    }
+
+    #[tokio::test]
+    async fn headers_dropped_on_the_way_out_stay_dropped_on_the_way_back() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let target_url = Arc::new(Mutex::new(String::new()));
+        let origin_final = Arc::new(Mutex::new(String::new()));
+        let origin_hits = Arc::new(AtomicUsize::new(0));
+        let (origin_hits_in_server, target_url_in_server) =
+            (Arc::clone(&origin_hits), Arc::clone(&target_url));
+        let (origin_base, origin_server) = spawn_test_server(2, move |request| {
+            let request = request.to_ascii_lowercase();
+            if origin_hits_in_server.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert!(request.contains("x-api-key: key-123"), "{request}");
+                TestResponse::redirect(&target_url_in_server.lock().unwrap())
+            } else {
+                assert!(!request.contains("x-api-key"), "back at origin: {request}");
+                TestResponse::ok("back home", "text/plain")
+            }
+        })
+        .await;
+        let origin_addr = addr_of(&origin_base);
+        *origin_final.lock().unwrap() = format!("http://origin.test:{}/final", origin_addr.port());
+        let origin_final_in_server = Arc::clone(&origin_final);
+        let (target_base, target_server) = spawn_test_server(1, move |request| {
+            assert!(!request.to_ascii_lowercase().contains("x-api-key"));
+            TestResponse::redirect(&origin_final_in_server.lock().unwrap())
+        })
+        .await;
+        let target_addr = addr_of(&target_base);
+        *target_url.lock().unwrap() = format!("http://target.test:{}/mid", target_addr.port());
+
+        let resolver = two_host_resolver(origin_addr, target_addr);
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let mut dropped = Vec::new();
+        let resp = client
+            .request_safe_hops(
+                &format!("http://origin.test:{}/start", origin_addr.port()),
+                SafeRequestOptions {
+                    headers: caller_headers(),
+                    ..SafeRequestOptions::default()
+                },
+                resolver.clone(),
+                resolver,
+                &mut dropped,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.text_lossy(), "back home");
+        // Only the way out had anything left to drop, so one notice entry.
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].names.contains(&"x-api-key".to_string()));
+        assert_eq!(dropped_headers_notice(&dropped).unwrap().lines().count(), 1);
+        origin_server.await.unwrap();
+        target_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_that_fails_after_a_drop_still_reports_it() {
+        let (target_base, target_server) = spawn_test_server(1, |_request| {
+            TestResponse::redirect("http://blocked.test/x")
+        })
+        .await;
+        let target_addr = addr_of(&target_base);
+        let target_url = format!("http://target.test:{}/mid", target_addr.port());
+        let (origin_base, origin_server) =
+            spawn_test_server(1, move |_request| TestResponse::redirect(&target_url)).await;
+        let origin_addr = addr_of(&origin_base);
+
+        let resolver = move |url: &Url| match url.host_str() {
+            Some("origin.test") => Ok(origin_addr),
+            Some("target.test") => Ok(target_addr),
+            _ => Err(NabError::SsrfBlocked("blocked.test".to_string())),
+        };
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let mut dropped = Vec::new();
+        let result = client
+            .request_safe_hops(
+                &format!("http://origin.test:{}/start", origin_addr.port()),
+                SafeRequestOptions {
+                    headers: caller_headers(),
+                    ..SafeRequestOptions::default()
+                },
+                resolver,
+                resolver,
+                &mut dropped,
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
         origin_server.await.unwrap();
         target_server.await.unwrap();
     }
