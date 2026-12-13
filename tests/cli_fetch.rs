@@ -538,6 +538,57 @@ fn x_article_in_a_batch_fails_that_entry_with_the_remedy() {
     );
 }
 
+/// The documented batch command line (README, docs/getting-started.md) is
+/// accepted as written: no positional URL (MIK-11366.BATCH.1).
+#[test]
+fn the_documented_batch_command_line_needs_no_url() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://twitter.com/i/article/1\n").expect("write batch file");
+    let output = nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "--parallel",
+            "8",
+        ])
+        .timeout(Duration::from_secs(90))
+        .output()
+        .expect("run nab");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("required arguments were not provided"),
+        "the documented command was refused: {stderr}"
+    );
+}
+
+/// A URL and `--batch` together are refused in one plain sentence, not
+/// silently ignored (MIK-11366.BATCH.2).
+#[test]
+fn a_url_and_batch_together_are_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let batch = dir.path().join("urls.txt");
+    fs::write(&batch, "https://twitter.com/i/article/1\n").expect("write batch file");
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--batch",
+            batch.to_str().expect("utf-8 path"),
+            "https://example.invalid/unused",
+        ])
+        .timeout(Duration::from_secs(90))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Give a URL or --batch <file>, not both.",
+        ));
+}
+
 /// `-o *.md` is text extraction too, so it fails fast like stdout, before
 /// any request to the site.
 #[cfg(not(feature = "browser"))]
