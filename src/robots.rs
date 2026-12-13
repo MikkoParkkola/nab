@@ -1354,6 +1354,33 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_same_origin_waiters_and_a_loader_that_finishes_at_once_never_hang() {
+        for round in 0..50 {
+            let cache = Arc::new(RobotsCache::new(DAY, DAY));
+            let tasks: Vec<_> = (0..16)
+                .map(|_| {
+                    let cache = Arc::clone(&cache);
+                    tokio::spawn(async move {
+                        cache
+                            .check("https://h.test/p", "nab", |_| async {
+                                tokio::task::yield_now().await;
+                                Fetched::Unavailable
+                            })
+                            .await
+                    })
+                })
+                .collect();
+            for task in tasks {
+                let verdict = tokio::time::timeout(Duration::from_secs(5), task)
+                    .await
+                    .unwrap_or_else(|_| panic!("a waiter hung in round {round}"))
+                    .unwrap();
+                assert_eq!(verdict, Verdict::Allowed);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn urls_robots_txt_does_not_cover_are_allowed_without_a_fetch() {
         let cache = RobotsCache::new(DAY, DAY);
