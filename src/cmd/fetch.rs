@@ -750,7 +750,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     );
     let routed = route_class_render(route, || async {
         diag!("   this page needs a real browser: rendering through the configured CDP browser…");
-        super::browser::cmd_browser(&browser_config(cfg, true)).await
+        super::browser::cmd_browser(&browser_config(cfg, true))
+            .await
+            .map(|()| String::new())
     })
     .await?;
     if let Some(notice) = &routed.notice {
@@ -1260,6 +1262,29 @@ enum ClassRoute {
 struct RouteResult {
     rendered: bool,
     notice: Option<String>,
+    /// The screened markdown the render printed, when it ran.
+    content: Option<String>,
+}
+
+/// Whether the cookies of this fetch came from a profile the render browser
+/// would not have. The initial request's cookies count, and so do the ones a
+/// fallback browser profile supplied for the response that was accepted.
+///
+/// RED stub (MIK-6331): ignores the fallback.
+#[allow(dead_code)] // RED stub: wired in by the fix
+fn session_cookies_sent(initial_cookie_header: &str, fallback_supplied: bool) -> bool {
+    let _ = fallback_supplied;
+    !initial_cookie_header.is_empty()
+}
+
+/// Whether the page is small enough to be the whole gate (a challenge or a
+/// login wall) instead of content that merely carries a widget or a form.
+///
+/// RED stub (MIK-6331): never.
+#[allow(dead_code)] // RED stub: wired in by the fix
+fn gate_page_is_whole(markdown: &str) -> bool {
+    let _ = markdown;
+    false
 }
 
 /// Decide the class-driven route for one fetch. `interstitial` is whether the
@@ -1308,21 +1333,30 @@ const CLASS_RENDER_LEAD: &str =
     "This page shows its content only after JavaScript runs or a sign-in;";
 
 /// Run a class-driven route. A failed render falls back to the plain fetch
-/// with one notice instead of an error.
+/// with one notice instead of an error. The render returns the screened
+/// markdown it printed, so the caller can run the normal save once.
 async fn route_class_render<R, Fut>(route: ClassRoute, render: R) -> Result<RouteResult>
 where
     R: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
+    Fut: std::future::Future<Output = Result<String>>,
 {
-    let result = |rendered, notice| Ok(RouteResult { rendered, notice });
+    let result = |rendered, notice, content| {
+        Ok(RouteResult {
+            rendered,
+            notice,
+            content,
+        })
+    };
     match route {
-        ClassRoute::Continue => result(false, None),
+        ClassRoute::Continue => result(false, None, None),
         ClassRoute::Hint => result(
             false,
             Some(format!("{CLASS_RENDER_LEAD} {CDP_SETUP_STEP}.")),
+            None,
         ),
         ClassRoute::Render => match render().await {
-            Ok(()) => result(true, None),
+            // RED stub (MIK-6331): the rendered text is dropped.
+            Ok(_) => result(true, None, None),
             Err(err) => {
                 let reason = format!("{err:#}").replace('\n', " ");
                 result(
@@ -1330,6 +1364,7 @@ where
                     Some(format!(
                         "The browser render failed ({reason}); showing the plain fetch."
                     )),
+                    None,
                 )
             }
         },
@@ -2524,10 +2559,10 @@ mod tests {
         ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat,
         PROXY_ENV_VARS, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, class_route, cookie_load_notice,
-        cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using, json_output,
-        llms_substitute, llms_txt_applies, media_fallback_notice, render_blocker,
-        rendered_challenge_message, resolve_waf, route_class_render, still_a_challenge,
-        waf_outcome,
+        cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using, gate_page_is_whole,
+        json_output, llms_substitute, llms_txt_applies, media_fallback_notice, render_availability,
+        render_blocker, rendered_challenge_message, resolve_waf, route_class_render,
+        session_cookies_sent, still_a_challenge, waf_outcome,
     };
 
     /// A plain `GET` of one URL with every option at its default.
@@ -3867,13 +3902,18 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let result = route_class_render(route, || async {
             calls.set(calls.get() + 1);
-            Ok(())
+            Ok("# Introducing Epochal\n\nThe rendered article.".to_string())
         })
         .await
         .unwrap();
         assert_eq!(calls.get(), 1, "the render runs once");
         assert!(result.rendered, "the rendered DOM is the output");
         assert_eq!(result.notice, None);
+        assert_eq!(
+            result.content.as_deref(),
+            Some("# Introducing Epochal\n\nThe rendered article."),
+            "the rendered text goes back so the normal save runs once"
+        );
     }
 
     #[tokio::test]
@@ -3891,7 +3931,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let result = route_class_render(route, || async {
             calls.set(calls.get() + 1);
-            Ok(())
+            Ok(String::new())
         })
         .await
         .unwrap();
@@ -3927,7 +3967,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let result = route_class_render(route, || async {
             calls.set(calls.get() + 1);
-            Ok(())
+            Ok(String::new())
         })
         .await
         .unwrap();
@@ -3937,5 +3977,84 @@ mod tests {
         assert_eq!(hint.lines().count(), 1, "{hint}");
         assert_eq!(hint.matches("NAB_BROWSER_CDP_WS").count(), 1, "{hint}");
         assert!(!hint.contains("nab-session-bridge"), "{hint}");
+        assert!(
+            hint.starts_with("If this page"),
+            "a possible recovery, not a confirmed cause: {hint}"
+        );
+    }
+
+    #[test]
+    fn session_cookies_include_a_fallback_profile() {
+        assert!(session_cookies_sent("", true), "fallback cookies count");
+        assert!(session_cookies_sent("a=b", false));
+        assert!(!session_cookies_sent("", false));
+        // The render browser does not have those cookies, so it is blocked.
+        let blocked = render_availability(&plain_fetch(), session_cookies_sent("", true));
+        assert!(
+            matches!(blocked, RenderAvailability::Blocked(_)),
+            "{blocked:?}"
+        );
+    }
+
+    #[test]
+    fn a_gate_is_the_whole_page_only_when_the_page_is_short() {
+        assert!(gate_page_is_whole("Verify you are human"));
+        assert!(!gate_page_is_whole(&"word ".repeat(200)));
+    }
+
+    #[test]
+    fn a_captcha_page_found_only_by_the_classifier_renders_when_it_is_the_whole_page() {
+        let body = "<div class='cf-turnstile'></div><script src='turnstile.js'></script>";
+        let markdown = "Verify you are human";
+        let found = classify_page(200, body, markdown);
+        assert!(found.has_class(ResponseClass::BotChallenge), "{found:?}");
+        let whole = gate_page_is_whole(markdown);
+        assert_eq!(
+            class_route(
+                &found,
+                whole,
+                WafMode::Auto,
+                true,
+                &RenderAvailability::Ready
+            ),
+            ClassRoute::Render
+        );
+    }
+
+    #[test]
+    fn a_content_page_with_a_sign_in_form_does_not_render() {
+        let article = "word ".repeat(300);
+        let page = format!(
+            "<html><body><article><p>{article}</p></article><form><p>Sign in to continue</p><input type=\"password\"></form></body></html>"
+        );
+        let found = classify_page(200, &page, &article);
+        assert!(found.has_class(ResponseClass::LoginRequired), "{found:?}");
+        let whole = gate_page_is_whole(&article);
+        assert!(!whole);
+        assert_eq!(
+            class_route(
+                &found,
+                whole,
+                WafMode::Auto,
+                true,
+                &RenderAvailability::Ready
+            ),
+            ClassRoute::Continue,
+            "sign-in does not gate the content here"
+        );
+        // The same markers on a page that holds nothing else do gate it.
+        let wall = "<html><body><form><p>Sign in to continue</p><input type=\"password\"></form></body></html>";
+        let found = classify_page(200, wall, "Sign in to continue");
+        assert!(found.has_class(ResponseClass::LoginRequired), "{found:?}");
+        assert_eq!(
+            class_route(
+                &found,
+                gate_page_is_whole("Sign in to continue"),
+                WafMode::Auto,
+                true,
+                &RenderAvailability::Ready
+            ),
+            ClassRoute::Render
+        );
     }
 }

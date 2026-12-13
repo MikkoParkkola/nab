@@ -1243,4 +1243,23 @@ mod tests {
     fn js_shell_has_a_stable_code() {
         assert_eq!(ResponseClass::JsShell.code(), "js_shell");
     }
+
+    #[test]
+    fn a_bare_403_or_429_is_a_final_verdict_even_beside_a_shell_body() {
+        use crate::content::js_shell_fixtures::epochal_shell;
+        for status in [403, 429] {
+            let found = classify_page(status, &epochal_shell(), "# Introducing Epochal");
+            assert!(found.has_terminal(), "{status}: {found:?}");
+            assert!(!found.wants_render(), "{status} must not render");
+        }
+    }
+
+    #[test]
+    fn a_403_that_is_a_positively_identified_challenge_keeps_it() {
+        let body = "<html><body><script src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'></script></body></html>";
+        let found = classify_page(403, body, "");
+        assert!(found.has_class(ResponseClass::BotChallenge), "{found:?}");
+        assert!(!found.has_terminal(), "{found:?}");
+        assert!(found.wants_render());
+    }
 }

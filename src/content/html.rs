@@ -5069,4 +5069,26 @@ mod emptied_section_tests {
         let html = crate::content::js_shell_fixtures::epochal_shell();
         assert_eq!(detect_empty_spa_shell(&html, "# Introducing Epochal"), None);
     }
+
+    #[test]
+    fn looks_like_js_shell_reads_script_attributes_not_substrings() {
+        let spaced = "<html><head><title>T</title><script type=\"module\" src = \"/app.js\"></script></head><body><div id=\"root\"></div></body></html>";
+        assert!(
+            looks_like_js_shell(spaced, "T"),
+            "spaces around = are still the src attribute"
+        );
+        let lazy = "<html><head><title>T</title><script data-src=\"/lazy.js\" type=\"module\"></script></head><body></body></html>";
+        assert!(
+            !looks_like_js_shell(lazy, "T"),
+            "data-src is not a script source"
+        );
+        let text = "A short but readable page about the weekly meeting time and place.";
+        let readable = format!(
+            "<html><head><title>Hi</title><script type=\"module\" src=\"/widget.js\"></script></head><body><p>{text}</p></body></html>"
+        );
+        assert!(
+            !looks_like_js_shell(&readable, text),
+            "a readable body with a module widget is not a shell"
+        );
+    }
 }
