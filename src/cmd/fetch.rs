@@ -2305,13 +2305,14 @@ struct PageFacts<'a> {
 
 /// Classify one fetched response once; the routing and the warnings share it.
 fn classify_fetch(page: PageFacts<'_>) -> ResponseClassification {
-    let is_html = page
-        .content_type
-        .is_some_and(|value| value.contains("html"));
+    // Media types are case-insensitive; the classifier reads them as written, so
+    // it gets the lowercase form, the same reading the route's own check uses.
+    let content_type = page.content_type.map(str::to_ascii_lowercase);
+    let is_html = content_type.as_deref().is_some_and(is_html_media_type);
     classify_response(ResponseAnalysis {
         status: page.status,
         body: page.raw_text,
-        content_type: page.content_type,
+        content_type: content_type.as_deref(),
         html_bytes: is_html.then_some(page.html_len),
         markdown: is_html.then_some(page.markdown),
         markdown_chars: is_html.then_some(page.markdown.len()),
