@@ -751,8 +751,9 @@ const EFFECTIVE_JS: &str = r"const effective = (el) => {
   const attr = (name) => form.getAttribute(name) || '';
   const base = doc.querySelector('base[target]');
   // Presence decides an override, as in HTML: an empty one still overrides
-  // (formmethod="" is GET, formaction="" is the document URL, formtarget=""
-  // is no target), so the form's own and the base's values do not show through.
+  // (an empty formmethod is GET, an empty formaction is the document URL, an
+  // empty formtarget is no target), so the form's own and the base's values
+  // do not show through.
   const target = own('formtarget') ? el.getAttribute('formtarget')
     : form.hasAttribute('target') ? form.getAttribute('target')
     : base ? base.getAttribute('target') : '';
