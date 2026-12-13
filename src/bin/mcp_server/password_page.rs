@@ -28,6 +28,9 @@ const DRAIN: Duration = Duration::from_secs(2);
 pub(crate) struct PasswordPage {
     url: String,
     stop: Arc<watch::Sender<bool>>,
+    /// The task that owns the listener; kept so tests can wait for it to end.
+    #[cfg(test)]
+    serve_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for PasswordPage {
@@ -79,7 +82,8 @@ impl PasswordPage {
             .with_state(page);
 
         let mut done = stopped.clone();
-        tokio::spawn(async move {
+        #[cfg_attr(not(test), allow(unused_variables))]
+        let serve_task = tokio::spawn(async move {
             let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
                 let _ = stopped.wait_for(|v| *v).await;
             });
@@ -93,7 +97,15 @@ impl PasswordPage {
             }
         });
         let url = format!("http://127.0.0.1:{port}/login/{token}");
-        Ok((Self { url, stop }, rx))
+        Ok((
+            Self {
+                url,
+                stop,
+                #[cfg(test)]
+                serve_task: Some(serve_task),
+            },
+            rx,
+        ))
     }
 
     /// The URL the user opens, token included.
@@ -106,7 +118,7 @@ impl PasswordPage {
     /// port another test may have taken.
     #[cfg(test)]
     pub(crate) fn take_serve_task(&mut self) -> Option<tokio::task::JoinHandle<()>> {
-        None
+        self.serve_task.take()
     }
 }
 
