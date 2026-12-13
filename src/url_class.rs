@@ -83,17 +83,24 @@ pub fn canonical_x_article_url(url: &str) -> Option<String> {
     Some(parsed.into())
 }
 
-/// Why a plain fetch of an X Article is useless, and what to do. True in every
-/// build: the page is filled in after it loads, so only a logged-in render of
-/// one article at a time reads it.
-pub const X_ARTICLE_REMEDY: &str = "X Articles are filled in by the logged-in page \
-     after it loads, so a plain fetch returns an empty shell. Fetch one article at a time \
-     with a nab built with the `browser` feature (`cargo install nab --features browser`) \
-     and Chrome running with --remote-debugging-port=9222.";
+/// What to do about an X Article, in every build: read one article at a time
+/// with `nab fetch`. The page is filled in after it loads, so a plain fetch
+/// gets an empty shell and only a logged-in render reads it.
+#[cfg(feature = "browser")]
+pub const X_ARTICLE_REMEDY: &str = "Fetch one article at a time with `nab fetch <url>`: \
+     X Articles are filled in by the logged-in page after it loads, so a plain fetch returns \
+     an empty shell. Start Chrome with --remote-debugging-port=9222 and log in to x.com in \
+     the browser nab reads cookies from, then retry.";
 
-/// Fewest characters of rendered markdown that count as an article body; the
-/// same floor as the response classifier's thin-content test.
-const X_ARTICLE_MIN_MARKDOWN: usize = 800;
+/// What to do about an X Article, in every build: read one article at a time
+/// with `nab fetch`. The page is filled in after it loads, so a plain fetch
+/// gets an empty shell and only a logged-in render reads it.
+#[cfg(not(feature = "browser"))]
+pub const X_ARTICLE_REMEDY: &str = "Fetch one article at a time with `nab fetch <url>`: \
+     X Articles are filled in by the logged-in page after it loads, so a plain fetch returns \
+     an empty shell. Reading one needs a nab built with the `browser` feature \
+     (`cargo install nab --features browser`), Chrome started with \
+     --remote-debugging-port=9222, and a login to x.com in the browser nab reads cookies from.";
 
 /// One Chrome tab: concurrent callers wait their turn.
 #[cfg(feature = "browser")]
@@ -120,8 +127,9 @@ pub async fn x_article_markdown(
     .await
 }
 
-/// The route around any render: canonical URL in, article body out. The render
-/// is a parameter so a test can stand in for Chrome.
+/// The route around any render: canonical URL in, article markdown out. The
+/// render, which returns the rendered DOM and the cookie count, is a parameter
+/// so a test can stand in for Chrome. The DOM is checked before conversion.
 async fn x_article_via<F, Fut>(url: &str, render: F) -> anyhow::Result<(String, usize)>
 where
     F: FnOnce(String) -> Fut,
@@ -129,8 +137,11 @@ where
 {
     let canonical =
         canonical_x_article_url(url).ok_or_else(|| anyhow::anyhow!("not an X Article URL"))?;
-    let (markdown, cookie_count) = render(canonical).await?;
-    article_body(markdown, cookie_count)
+    let (html, cookie_count) = render(canonical.clone()).await?;
+    check_article_dom(&html)?;
+    let markdown = crate::content::html::html_to_markdown_with_url(&html, Some(&canonical));
+    let markdown = crate::security::guard_fetch_output(&markdown, "x_article", &canonical)?;
+    Ok((markdown, cookie_count))
 }
 
 #[cfg(not(feature = "browser"))]
@@ -152,32 +163,41 @@ async fn render_x_article(
     let flat = match cookie_browser {
         Some(b) => crate::CookieSource::from_browser_name(b)
             .get_cookies(&domain)
-            .unwrap_or_default(),
+            .map_err(|e| anyhow::anyhow!("could not read the browser cookie store: {e}"))?,
         None => std::collections::HashMap::new(),
     };
     let cookies = crate::browser::cookies_for_host(canonical, &flat);
     let browser = crate::BrowserLogin::connect(None).await.map_err(|e| {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
-    let markdown = browser.render_with_cookies(canonical, &cookies).await?;
-    Ok((markdown, cookies.len()))
+    let html = browser
+        .render_html_with_cookies(canonical, &cookies)
+        .await?;
+    Ok((html, cookies.len()))
 }
 
-/// Whether the rendered DOM holds the article, not the logged-out wall.
-/// RED stub: accepts anything.
-fn check_article_dom(_html: &str) -> anyhow::Result<()> {
-    Ok(())
-}
+/// The element X puts around an Article's body text, and the control it shows
+/// a logged-out visitor. Observed names, not a contract: the render stays
+/// labelled experimental until it has been proven against a live session.
+const ARTICLE_BODY_MARKER: &str = r#"data-testid="twitterArticleRichTextView""#;
+const LOGIN_WALL_MARKER: &str = r#"data-testid="loginButton""#;
 
-/// The rendered markdown when it is a real article body, else an error.
-fn article_body(markdown: String, cookie_count: usize) -> anyhow::Result<(String, usize)> {
-    if markdown.chars().count() < X_ARTICLE_MIN_MARKDOWN {
+/// Ok when the rendered DOM holds the article body and no login wall; the
+/// error says what to do about it.
+fn check_article_dom(html: &str) -> anyhow::Result<()> {
+    if html.contains(LOGIN_WALL_MARKER) {
         anyhow::bail!(
-            "the rendered X Article page has no article body ({cookie_count} session cookie(s) \
-             used); log in to x.com in the browser nab reads cookies from, then retry"
+            "X showed its login wall instead of the article; log in to x.com in the browser \
+             nab reads cookies from, then retry"
         );
     }
-    Ok((markdown, cookie_count))
+    if !html.contains(ARTICLE_BODY_MARKER) {
+        anyhow::bail!(
+            "the rendered page has no article body; log in to x.com in the browser nab reads \
+             cookies from and check the link, then retry"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -229,29 +249,31 @@ mod tests {
         );
     }
 
+    const ARTICLE_HTML: &str = r#"<main><h1>Title</h1><div data-testid="twitterArticleRichTextView"><p>The refund window is thirty days.</p></div></main>"#;
+
     #[tokio::test]
-    async fn a_fake_render_gets_the_canonical_url_and_its_body_comes_back() {
-        let body = "paragraph ".repeat(200);
+    async fn a_fake_render_gets_the_canonical_url_and_its_markdown_comes_back() {
         let seen = std::sync::Mutex::new(String::new());
         let fake = |u: String| {
             *seen.lock().unwrap() = u;
-            let body = body.clone();
-            async move { Ok((body, 4)) }
+            async move { Ok((ARTICLE_HTML.to_owned(), 4)) }
         };
-        let out = x_article_via("http://mobile.twitter.com/i/article/77?s=1", fake)
+        let (md, n) = x_article_via("http://mobile.twitter.com/i/article/77?s=1", fake)
             .await
             .unwrap();
         assert_eq!(*seen.lock().unwrap(), "https://x.com/i/article/77?s=1");
-        assert_eq!(out, (body, 4));
+        assert!(md.contains("refund window is thirty days"), "{md}");
+        assert_eq!(n, 4);
     }
 
     #[tokio::test]
-    async fn a_fake_render_with_only_the_login_shell_is_an_error() {
-        let fake = |_: String| async { Ok(("Something went wrong.".to_owned(), 2)) };
+    async fn a_fake_render_that_is_the_login_wall_is_an_error() {
+        let wall = r#"<a data-testid="loginButton">Log in</a>"#;
+        let fake = |_: String| async move { Ok((wall.to_owned(), 2)) };
         let err = x_article_via("https://x.com/i/article/1", fake)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("no article body"), "{err}");
+        assert!(err.to_string().contains("log in to x.com"), "{err}");
     }
 
     #[tokio::test]
@@ -261,22 +283,6 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "not an X Article URL");
-    }
-
-    #[test]
-    fn thin_render_is_an_error_not_markdown() {
-        // GIVEN a rendered page with only the login shell text
-        let thin = "Something went wrong. Try again.".to_owned();
-        // THEN it is refused, with the cookie count (never values) in the message
-        let err = article_body(thin, 3).unwrap_err().to_string();
-        assert!(err.contains("no article body") && err.contains("3 session cookie"));
-    }
-
-    #[test]
-    fn full_render_passes_through_with_its_cookie_count() {
-        let body = "word ".repeat(300);
-        let (md, n) = article_body(body.clone(), 7).unwrap();
-        assert_eq!((md, n), (body, 7));
     }
 
     #[tokio::test]

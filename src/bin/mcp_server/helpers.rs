@@ -65,6 +65,20 @@ pub(crate) struct FetchedPage {
     /// download cap, or a partial 206); the same text goes to the summary and
     /// to `structuredContent`.
     pub download_note: Option<String>,
+    /// The URL the response came from, after redirects.
+    pub final_url: String,
+}
+
+/// An X Article is filled in by the logged-in page, so a response that came
+/// from one (a link that only redirects there) is the empty shell, never
+/// content: the one answer is the remedy.
+pub(crate) fn refuse_article_landing(final_url: &str) -> Result<(), CallToolError> {
+    if nab::url_class::is_x_article_url(final_url) {
+        return Err(CallToolError::from_message(
+            nab::url_class::X_ARTICLE_REMEDY,
+        ));
+    }
+    Ok(())
 }
 
 /// Fetch via `request_safe` and return the response components.
@@ -95,13 +109,7 @@ pub(crate) async fn fetch_safe_response(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
-    // A link that only redirects to an X Article gets the article's answer,
-    // never the thin logged-out shell it lands on.
-    if nab::url_class::is_x_article_url(safe_resp.url.as_str()) {
-        return Err(CallToolError::from_message(
-            nab::url_class::X_ARTICLE_REMEDY,
-        ));
-    }
+    let final_url = safe_resp.url.to_string();
     let download_note = safe_resp.cap_note();
     Ok(FetchedPage {
         status: safe_resp.status,
@@ -110,6 +118,7 @@ pub(crate) async fn fetch_safe_response(
         body: safe_resp.body,
         elapsed,
         download_note,
+        final_url,
     })
 }
 
@@ -144,13 +153,7 @@ pub(crate) async fn fetch_with_cookies(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
-    // A link that only redirects to an X Article gets the article's answer,
-    // never the thin logged-out shell it lands on.
-    if nab::url_class::is_x_article_url(safe_resp.url.as_str()) {
-        return Err(CallToolError::from_message(
-            nab::url_class::X_ARTICLE_REMEDY,
-        ));
-    }
+    let final_url = safe_resp.url.to_string();
     let download_note = safe_resp.cap_note();
     Ok(FetchedPage {
         status: safe_resp.status,
@@ -159,6 +162,7 @@ pub(crate) async fn fetch_with_cookies(
         body: safe_resp.body,
         elapsed,
         download_note,
+        final_url,
     })
 }
 

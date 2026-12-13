@@ -336,6 +336,23 @@ impl BrowserLogin {
             .await
     }
 
+    /// The rendered DOM itself, from the same render as
+    /// [`Self::render_with_cookies`], for a caller that must inspect the page
+    /// before it is converted.
+    pub(crate) async fn render_html_with_cookies(
+        &self,
+        url: &str,
+        cookies: &[Cookie],
+    ) -> Result<String> {
+        let options = render_options(
+            self.browser.websocket_address(),
+            url,
+            cookies,
+            COOKIE_RENDER_SETTLE,
+        );
+        Ok(crate::render_session::render(options).await?.html)
+    }
+
     /// Renders `url` through [`crate::render_session`], the routine `nab
     /// browser` uses: its own CDP connection to this browser, a fresh
     /// proxied context that goes away with that connection, and the caller's

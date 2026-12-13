@@ -36,11 +36,6 @@ pub(crate) enum ArticleAccess {
     LocalStdio,
 }
 
-/// Set once at startup when nab-mcp serves over HTTP. The operator's logged-in
-/// browser session is only for the local stdio client.
-pub(crate) static HTTP_TRANSPORT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 #[derive(Debug, Clone, Default)]
 struct FetchDiagnosticMetadata {
     response_class: Option<&'static str>,
@@ -188,33 +183,51 @@ impl FetchTool {
     /// `render` stands in for the browser, so tests need no Chrome.
     pub(crate) async fn run_x_article<R, Fut>(
         &self,
-        _access: ArticleAccess,
+        access: ArticleAccess,
         render: R,
     ) -> Result<CallToolResult, CallToolError>
     where
         R: FnOnce(String, Option<String>) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<(String, usize)>>,
     {
-        if HTTP_TRANSPORT.load(std::sync::atomic::Ordering::Relaxed) {
+        if access != ArticleAccess::LocalStdio {
             return Err(CallToolError::from_message(format!(
                 "{} Authenticated rendering is local-only: it is not offered over the HTTP transport.",
                 nab::url_class::X_ARTICLE_REMEDY
             )));
         }
+        // The render uses the operator's own browser and its cookies, so a
+        // proxy or a named session cannot be honoured and never silently
+        // falls back to them.
+        if self.tor {
+            return Err(CallToolError::from_message(
+                "An X Article is read with your own logged-in browser, which cannot go through \
+                 tor; fetch it without tor.",
+            ));
+        }
+        if self.session.is_some() {
+            return Err(CallToolError::from_message(
+                "An X Article is read with your own logged-in browser, not a named session; \
+                 fetch it without session.",
+            ));
+        }
+        let start = Instant::now();
         let browser = crate::helpers::resolve_cookie_browser_name(self.cookies.as_deref());
         let (markdown, cookie_count) = render(self.url.clone(), browser)
             .await
             .map_err(|e| CallToolError::from_message(e.to_string()))?;
-        let max_tok = self
-            .max_tokens
-            .map(|t| usize::try_from(t).unwrap_or(usize::MAX))
-            .map(max_tokens_with_output_headroom);
-        let markdown = truncate_to_budget(&markdown, max_tok).markdown;
-        let output =
-            format!("🌐 Authed DOM render: {cookie_count} session cookie(s)\n\n{markdown}");
-        Ok(CallToolResult::text_content(vec![TextContent::from(
+        let output = format!(
+            "🌐 Fetching: {}\n🌐 Authed DOM render: {cookie_count} session cookie(s)\n",
+            self.url
+        );
+        self.finish_fetch(
             output,
-        )]))
+            &markdown,
+            200,
+            "text/markdown",
+            start.elapsed().as_secs_f64() * 1000.0,
+            &FetchDiagnosticMetadata::default(),
+        )
     }
 
     /// Builds the SSRF policy for this call: the env-derived default
@@ -310,8 +323,12 @@ impl FetchTool {
                 body: body_bytes,
                 elapsed,
                 download_note,
+                final_url,
             } = fetch_with_session_response(&session_client, &self.url, start).await?;
             persist_session(session_name).await?;
+            // After the save: the session's cookie updates are kept even when
+            // the answer is the remedy.
+            crate::helpers::refuse_article_landing(&final_url)?;
             let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
 
             write_response_summary(
@@ -405,6 +422,7 @@ impl FetchTool {
                 body: body_bytes,
                 elapsed,
                 download_note,
+                final_url,
             } = if cookie_header.is_empty() {
                 fetch_safe_response(client, &self.url, &config, &ssrf_policy, start).await?
             } else {
@@ -418,6 +436,7 @@ impl FetchTool {
                 )
                 .await?
             };
+            crate::helpers::refuse_article_landing(&final_url)?;
             let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
 
             write_response_summary(

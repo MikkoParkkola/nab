@@ -1540,7 +1540,6 @@ async fn run_http(
     use rust_mcp_sdk::event_store::InMemoryEventStore;
     use rust_mcp_sdk::mcp_server::{HyperServerOptions, hyper_server};
 
-    tools::fetch::HTTP_TRANSPORT.store(true, std::sync::atomic::Ordering::Relaxed);
     // Parse bind address.
     let (host, port) = parse_bind_address(bind)?;
 
