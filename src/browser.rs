@@ -158,6 +158,44 @@ impl chromiumoxide::Command for RawCdp {
     type Response = serde_json::Value;
 }
 
+/// Installs [`confine_js`] so it runs in every document and frame of `page`
+/// before any page script.
+#[cfg(feature = "browser")]
+async fn install_confinement(page: &chromiumoxide::Page) -> Result<()> {
+    page.execute(RawCdp {
+        method: "Page.addScriptToEvaluateOnNewDocument",
+        params: serde_json::json!({ "source": confine_js() }),
+    })
+    .await
+    .context("could not install the login confinement script")?;
+    Ok(())
+}
+
+/// Requires the page to report every non-proxied API gone; a Chrome that did
+/// not apply the script, or a document where it did not run, refuses the
+/// credentialed login. There is no flag that overrides this.
+#[cfg(feature = "browser")]
+async fn verify_confinement(page: &chromiumoxide::Page) -> Result<()> {
+    let reply = page
+        .execute(RawCdp {
+            method: "Runtime.evaluate",
+            params: serde_json::json!({
+                "expression": confinement_check_js(),
+                "returnByValue": true,
+            }),
+        })
+        .await
+        .context("could not verify the login confinement")?
+        .result;
+    if reply["result"]["value"] == serde_json::json!(true) {
+        Ok(())
+    } else {
+        anyhow::bail!(
+            "the browser still offers channels outside nab's proxy, so credentials were not typed"
+        )
+    }
+}
+
 /// The isolated browser context a credentialed login runs in: every request
 /// of every target in it goes through nab's own proxy, which is confined to
 /// the login origin before a credential is typed. The user's own context, and
@@ -373,6 +411,12 @@ impl BrowserLogin {
         let (page, guard) = self
             .open_guarded(confined.map(|c| c.context_id.as_str()))
             .await?;
+        if confined.is_some()
+            && let Err(err) = install_confinement(&page).await
+        {
+            let _ = page.close().await;
+            return Err(err);
+        }
         if let Err(err) = goto_guarded(&page, &guard, url).await {
             let _ = page.close().await;
             return Err(err);
@@ -477,6 +521,9 @@ impl BrowserLogin {
             let Some(confined) = confined else {
                 anyhow::bail!("credentials were not typed: no confined login context");
             };
+            // Fail closed: if the removal did not take effect in this
+            // document, there may be a channel outside the proxy.
+            verify_confinement(page).await?;
             confined.proxy.arm(url).await?;
             // From here a request to any other origin is refused.
             guard.arm_credentials(url);
@@ -730,8 +777,32 @@ const NON_PROXIED_APIS: [&str; 6] = [
 /// from every document and frame of the login context before page code runs.
 #[cfg(feature = "browser")]
 fn confine_js() -> String {
-    // Stub (MIK-11224 RED).
-    String::new()
+    let names = NON_PROXIED_APIS
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r"(function() {{
+  for (const name of [{names}]) {{
+    try {{ Object.defineProperty(self, name, {{ value: undefined, configurable: false, writable: false }}); }} catch (_) {{}}
+  }}
+  try {{ Object.defineProperty(Navigator.prototype, 'serviceWorker', {{ get: () => undefined, configurable: false }}); }} catch (_) {{}}
+}})();"
+    )
+}
+
+/// The page-side check that [`confine_js`] took effect: every API gone.
+#[cfg(feature = "browser")]
+fn confinement_check_js() -> String {
+    let names = NON_PROXIED_APIS
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "[{names}].every((name) => typeof self[name] === 'undefined') && navigator.serviceWorker === undefined"
+    )
 }
 
 #[cfg(feature = "browser")]
