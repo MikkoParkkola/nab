@@ -12,7 +12,14 @@ pub fn cmd_auth(url: &str) -> Result<()> {
     outln!("🔐 Searching 1Password for: {url}");
 
     let auth = OnePasswordAuth::new(None);
-    match auth.get_credential_for_url(url)? {
+    // An exact-host login is shown with its TOTP. A parent-domain login is
+    // shown only after the user agrees, and without a generated TOTP.
+    let cred = match auth.get_credential_for_url(url)? {
+        Some(cred) => Some(cred),
+        None => super::parent_login::choose(auth.get_all_logins_for_url(url)?)?
+            .map(|login| login.credential().clone()),
+    };
+    match cred {
         Some(cred) => {
             outln!("\n✅ Found credential:");
             outln!("   Title: {}", cred.title);

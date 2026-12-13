@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod models;
 pub mod otp;
 pub mod output;
+pub mod parent_login;
 pub mod provider;
 pub mod spa;
 pub mod stream;
@@ -47,7 +48,7 @@ pub use models::{cmd_models_fetch, cmd_models_list, cmd_models_update, cmd_model
 pub use otp::cmd_otp;
 pub use provider::{cmd_provider_install, cmd_provider_list, cmd_provider_remove};
 pub use spa::{SpaConfig, cmd_spa};
-pub use stream::{StreamCmdConfig, cmd_stream};
+pub use stream::{StreamCmdConfig, cmd_stream, resolve_stream_id};
 pub use submit::{SubmitConfig, cmd_submit};
 pub use upgrade::{UpgradeConfig, check_upgrade, cmd_upgrade};
 pub use validate::cmd_validate;

@@ -138,6 +138,400 @@ fn http_response(status: &str, body: &str) -> String {
     )
 }
 
+fn html_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A Cloudflare interstitial shell: a challenge script plus enough inline
+/// script to read as a large page that extracts to almost nothing.
+fn cloudflare_shell() -> String {
+    format!(
+        "<html><head><title>Just a moment...</title></head><body>\
+         <script src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=1\"></script>\
+         <script>/* {} */</script></body></html>",
+        "x".repeat(8_000)
+    )
+}
+
+/// MIK-11312: a detected challenge whose page extracts to almost nothing ends
+/// in an error that names the challenge and the next step, not in the generic
+/// "near-zero content" error or the internal solver wording.
+#[test]
+fn fetch_thin_cloudflare_challenge_names_the_next_step() {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&cloudflare_shell()), |_| {});
+
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/challenge"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Cloudflare challenge"))
+        .stderr(predicate::str::contains("cannot honour --proxy"))
+        .stderr(predicate::str::contains(
+            "run the same command again with --cookies chrome",
+        ))
+        .stderr(predicate::str::contains("nab fetch --render").not())
+        .stderr(predicate::str::contains("near-zero").not())
+        .stderr(predicate::str::contains("vendor not implemented").not())
+        .stderr(predicate::str::contains("replay solver").not());
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: a small challenge interstitial (a typical `DataDome` page is about
+/// 2 KB, under the thin-content size floor) with almost no text is still a
+/// challenge, not content.
+#[test]
+fn fetch_small_datadome_interstitial_names_the_next_step() {
+    let body = format!(
+        "<html><head><script src=\"https://ct.captcha-delivery.com/c.js\"></script></head>\
+         <body><p>Please enable JavaScript to continue.</p><!-- {} --></body></html>",
+        "x".repeat(1_800)
+    );
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&body), |_| {});
+
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/interstitial"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("DataDome challenge"))
+        .stderr(predicate::str::contains("cannot honour --proxy"));
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: with a CDP endpoint configured, a request the render would not
+/// honour (here a proxy) is not sent to the browser: the run fails and names
+/// the option, and nothing connects to the endpoint (port 9 is closed).
+#[test]
+fn fetch_challenge_is_not_rendered_when_a_proxy_is_set() {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&cloudflare_shell()), |_| {});
+
+    nab()
+        .env(
+            "NAB_BROWSER_CDP_WS",
+            "ws://127.0.0.1:9/devtools/browser/none",
+        )
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/challenge"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Cloudflare challenge"))
+        .stderr(predicate::str::contains("cannot honour --proxy"))
+        .stderr(predicate::str::contains("browser render failed").not());
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: a proxy set through the environment blocks the automatic render
+/// as well: the render would ignore it and expose the caller's address.
+#[test]
+fn fetch_challenge_is_not_rendered_when_the_environment_sets_a_proxy() {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&cloudflare_shell()), |_| {});
+
+    let mut command = nab();
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "http_proxy",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .env(
+            "NAB_BROWSER_CDP_WS",
+            "ws://127.0.0.1:9/devtools/browser/none",
+        )
+        .env("HTTP_PROXY", &proxy_url)
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            &format!("{PROXY_TEST_ORIGIN}/challenge"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Cloudflare challenge"))
+        .stderr(predicate::str::contains("cannot honour HTTP_PROXY"))
+        .stderr(predicate::str::contains("browser render failed").not());
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: `--render` takes nab fetch's own SSRF policy, so a private
+/// address is refused before any browser is involved unless the caller opts
+/// out for it; with the scoped opt-out the render gets as far as the (closed)
+/// CDP endpoint. Loopback stays blocked under every opt-out.
+#[test]
+fn fetch_render_refuses_a_private_address_without_the_opt_out() {
+    let cdp = "ws://127.0.0.1:9/devtools/browser/none";
+    let render = |extra: &[&str]| {
+        let mut command = nab();
+        command
+            .env("NAB_BROWSER_CDP_WS", cdp)
+            .env_remove("NAB_SSRF_ALLOW_PRIVATE")
+            .env_remove("NAB_SSRF_ALLOWLIST")
+            .args(["fetch", "--render"])
+            .args(extra)
+            .arg("http://10.1.2.3/page")
+            .timeout(PROXY_COMMAND_TIMEOUT);
+        command.assert().failure()
+    };
+
+    render(&[])
+        .stderr(predicate::str::contains("SSRF blocked"))
+        .stderr(predicate::str::contains("failed to connect to CDP").not());
+    render(&["--allow-private-ip", "10.1.2.3/32"])
+        .stderr(predicate::str::contains("failed to connect to CDP"))
+        .stderr(predicate::str::contains("SSRF blocked").not());
+}
+
+/// An HTTP/1.1 response text: the status line, the given header lines, a
+/// `Content-Length` for `body`, then the body.
+fn raw_response(status: &str, header_lines: &[&str], body: &str) -> String {
+    let mut head = format!("HTTP/1.1 {status}\r\n");
+    for line in header_lines {
+        head.push_str(line);
+        head.push_str("\r\n");
+    }
+    format!(
+        "{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Serves `raw` (a complete HTTP response) as the page `/aws` through the test
+/// proxy and runs `nab fetch` on it with no browser endpoint configured.
+/// `extra` goes between the fixed options and the URL.
+fn run_against_aws_response_with(raw: String, extra: &[&str]) -> assert_cmd::assert::Assert {
+    let (proxy_url, proxy_result) = spawn_test_proxy(raw, |_| {});
+    let mut command = nab();
+    command.env_remove("NAB_BROWSER_CDP_WS");
+    command.timeout(PROXY_COMMAND_TIMEOUT);
+    command.args(["fetch", "--cookies", "none", "--no-save", "--proxy"]);
+    command.arg(&proxy_url);
+    command.args(extra);
+    command.arg(format!("{PROXY_TEST_ORIGIN}/aws"));
+    let outcome = command.assert();
+    wait_for_test_proxy(&proxy_result);
+    outcome
+}
+
+fn run_against_aws_response(raw: String) -> assert_cmd::assert::Assert {
+    run_against_aws_response_with(raw, &[])
+}
+
+/// MIK-11343: AWS WAF says in a response header that this response is its
+/// Challenge. A page with no `gokuProps` and no awswaf script is still that
+/// challenge, and the header counts without `--headers`.
+#[test]
+fn fetch_aws_challenge_header_is_seen_without_the_headers_flag() {
+    let raw = raw_response(
+        "202 Accepted",
+        &["Content-Type: text/html", "x-amzn-waf-action: challenge"],
+        "<html><body><p>One moment while the browser is checked.</p></body></html>",
+    );
+    run_against_aws_response(raw)
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("AWS WAF challenge"))
+        .stderr(predicate::str::contains("near-zero").not());
+}
+
+/// MIK-11343: a script or XHR client gets the status and the header and no body
+/// at all. That is still the challenge, whatever the content type.
+#[test]
+fn fetch_aws_challenge_with_an_empty_202_is_named() {
+    let raw = raw_response("202 Accepted", &["x-amzn-waf-action: challenge"], "");
+    run_against_aws_response(raw)
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: the CAPTCHA action (405, `captcha`) is the same case.
+#[test]
+fn fetch_aws_captcha_header_is_named() {
+    let raw = raw_response(
+        "405 Method Not Allowed",
+        &["Content-Type: text/html", "x-amzn-waf-action: captcha"],
+        "<html><body><p>Prove you are not a robot.</p></body></html>",
+    );
+    run_against_aws_response(raw)
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: a request with its own header takes the manual request path, which
+/// kept the response headers only under `--headers` too. An empty proxied 405
+/// CAPTCHA is still named.
+#[test]
+fn fetch_aws_captcha_through_the_manual_request_path_is_named() {
+    let raw = raw_response(
+        "405 Method Not Allowed",
+        &["x-amzn-waf-action: captcha"],
+        "",
+    );
+    run_against_aws_response_with(raw, &["--add-header", "Accept: application/json"])
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: the header is AWS's word that this response is the challenge, so a
+/// long body does not make it content.
+#[test]
+fn fetch_aws_declared_challenge_with_a_long_body_is_still_the_challenge() {
+    let line = "Plenty of readable words sit on this page, more than any interstitial has.";
+    let body = format!(
+        "<html><body>{}</body></html>",
+        format!("<p>{line}</p>").repeat(30)
+    );
+    let raw = raw_response(
+        "200 OK",
+        &["Content-Type: text/html", "x-amzn-waf-action: challenge"],
+        &body,
+    );
+    run_against_aws_response(raw)
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: the explicit modes have only the original declared response and
+/// end with the same named error, not the solver wording and not the challenge
+/// as output. (`--waf-mode browser` would open a real browser, so a unit test
+/// covers it.)
+#[test]
+fn fetch_aws_declared_challenge_in_replay_and_js_modes_is_named() {
+    for mode in ["replay", "js"] {
+        let raw = raw_response(
+            "202 Accepted",
+            &["Content-Type: text/html", "x-amzn-waf-action: challenge"],
+            "<html><body><p>One moment.</p></body></html>",
+        );
+        run_against_aws_response_with(raw, &["--waf-mode", mode])
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("AWS WAF challenge"))
+            .stderr(predicate::str::contains("vendor not implemented").not());
+    }
+}
+
+/// MIK-11343: an `allow` action on a normal page is not a challenge.
+#[test]
+fn fetch_aws_allow_header_is_not_a_challenge() {
+    let line = "Each entry says what changed, who changed it and how to confirm it.";
+    let body = format!(
+        "<html><head><title>Changes</title></head><body><article>{}</article></body></html>",
+        format!("<p>{line}</p>").repeat(12)
+    );
+    let raw = raw_response(
+        "200 OK",
+        &["Content-Type: text/html", "x-amzn-waf-action: allow"],
+        &body,
+    );
+    run_against_aws_response(raw)
+        .success()
+        .stdout(predicate::str::contains("what changed"));
+}
+
+/// MIK-11312: a small login page that carries a Turnstile widget is not a
+/// challenge interstitial: exit 0, with the detection still reported.
+#[test]
+fn fetch_small_login_page_with_a_turnstile_widget_succeeds() {
+    let body = "<html><head><title>Sign in</title></head><body><form>\
+        <script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\"></script>\
+        <label>Email <input name=\"email\"></label><div class=\"cf-turnstile\"></div>\
+        <button>Sign in</button></form></body></html>";
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(body), |_| {});
+
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/login"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "WAF challenge detected (Cloudflare)",
+        ))
+        .stderr(predicate::str::contains("Cloudflare challenge:").not());
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: challenge detection can misfire on a real page (a login form
+/// with a Turnstile widget). Real content keeps today's result: exit 0.
+#[test]
+fn fetch_real_page_with_a_challenge_marker_still_succeeds() {
+    let paragraph = "This guide explains how the release pipeline publishes each artefact, \
+        who approves it, and what to check afterwards before announcing it to users.";
+    let body = format!(
+        "<html><head><title>Release guide</title></head><body><article><h1>Release guide</h1>{}\
+         <div class=\"cf-turnstile\" data-sitekey=\"x\"></div></article></body></html>",
+        format!("<p>{paragraph}</p>").repeat(12)
+    );
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&body), |_| {});
+
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/guide"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "WAF challenge detected (Cloudflare)",
+        ))
+        .stdout(predicate::str::contains("release pipeline publishes"));
+    wait_for_test_proxy(&proxy_result);
+}
+
 #[test]
 fn external_network_tests_are_explicitly_opt_in() {
     assert!(!net_tests_enabled_for(None));
@@ -157,6 +551,18 @@ fn fetch_help_includes_explicit_browser_render_flags() {
         .stdout(predicate::str::contains("--render"))
         .stdout(predicate::str::contains("--interactive"))
         .stdout(predicate::str::contains("--browser-cdp-url"));
+}
+
+#[test]
+fn fetch_help_states_the_diarization_default_and_the_cost() {
+    let out = nab().args(["fetch", "--help"]).output().expect("run nab");
+    let help = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(help.contains("--no-diarize"), "{help}");
+    // The help text wraps lines; compare on words.
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("on by default"), "{flat}");
+    assert!(flat.contains("150x realtime"), "{flat}");
+    assert!(flat.contains("120x realtime"), "{flat}");
 }
 
 #[test]
