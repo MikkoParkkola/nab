@@ -165,7 +165,7 @@ pub struct GuardedBody {
     screen: ScreenStats,
 }
 
-/// Outcome of [`redact_body`], kept beside the body so the stderr notice need
+/// Outcome of [`redact_body_with`], kept beside the body so the stderr notice need
 /// not search the body for its own markers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ScreenStats {
@@ -447,14 +447,9 @@ pub(crate) fn sanitized_banner(matches: &[SignatureMatch]) -> String {
     )
 }
 
-#[cfg(test)]
-fn redact_body(body: &str, matches: &[SignatureMatch]) -> (String, ScreenStats) {
-    redact_body_with(body, matches, false)
-}
-
-/// [`redact_body`], with `injection_elsewhere` set when something outside this
-/// scan (a hidden URL fragment) already counts as an injection on the page, so
-/// no code example is kept as documentation.
+/// Redacts `matches` out of `body`. `injection_elsewhere` is set when
+/// something outside this scan (a hidden URL fragment) already counts as an
+/// injection on the page, so no code example is kept as documentation.
 fn redact_body_with(
     body: &str,
     matches: &[SignatureMatch],
@@ -1087,7 +1082,7 @@ mod tests {
     fn redacted(body: &str) -> String {
         let report = YaraEngine::default().scan(body.as_bytes()).unwrap();
         assert!(!report.matches.is_empty(), "fixture must match a rule");
-        redact_body(body, &report.matches).0
+        redact_body_with(body, &report.matches, false).0
     }
 
     #[test]
@@ -1213,7 +1208,7 @@ mod tests {
         let hit = &report.matches[0].ranges[0];
         assert!(!body.is_char_boundary(hit.start - SECRET_WINDOW_BYTES));
         assert!(!body.is_char_boundary(hit.end + SECRET_WINDOW_BYTES));
-        let out = redact_body(&body, &report.matches).0;
+        let out = redact_body_with(&body, &report.matches, false).0;
         assert!(!out.contains(&fake_key()));
         assert!(out.len() * 100 > body.len() * 99);
     }
@@ -1278,7 +1273,7 @@ mod tests {
         let body = format!("{line}\nnext line");
         assert!(line.len() > LONG_LINE_BYTES);
         let report = engine.scan(body.as_bytes()).unwrap();
-        let (out, screen) = redact_body(&body, &report.matches);
+        let (out, screen) = redact_body_with(&body, &report.matches, false);
         assert!(!out.contains("k="), "a hit past the cap survived");
         assert_eq!(screen.kept_bytes, 0, "part of an unjudged body was kept");
     }
@@ -1293,7 +1288,7 @@ mod tests {
         .unwrap();
         let body = format!("{}k=last-secret\n", "k=\n".repeat(MAX_MATCHES_PER_PATTERN));
         let report = engine.scan(body.as_bytes()).unwrap();
-        let (out, screen) = redact_body(&body, &report.matches);
+        let (out, screen) = redact_body_with(&body, &report.matches, false);
         assert!(!out.contains("last-secret"), "a hit past the cap survived");
         assert_eq!(screen.kept_bytes, 0, "part of an unjudged body was kept");
     }
