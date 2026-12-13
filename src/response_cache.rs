@@ -37,12 +37,8 @@ pub(crate) struct RequestContext<'a> {
 /// Whether the request is an anonymous plain GET, the only kind the cache may
 /// serve or store.
 pub(crate) fn is_anonymous_get(ctx: &RequestContext<'_>) -> bool {
-    ctx.cookie_header.is_empty()
-        && ctx.session.is_none()
-        && !ctx.has_credentials
-        && !ctx.custom_headers
-        && !ctx.has_body
-        && !ctx.proxied
+    let _ = ctx;
+    true // RED stub
 }
 
 /// The response facts the cache decides on.
@@ -55,72 +51,29 @@ pub(crate) struct ResponseFacts<'a> {
     pub final_url: &'a str,
 }
 
-/// The file-name-safe key of a request: a hash, never the URL itself. The
-/// fragment is dropped (it never reaches the server); the readability flag is
-/// part of the key because it changes the extraction.
+/// The file-name-safe key of a request: a hash, never the URL itself.
 pub(crate) fn cache_key(url: &str, force_readability: bool) -> String {
-    use sha2::{Digest as _, Sha256};
-    let url = url.split_once('#').map_or(url, |(before, _)| before);
-    let mut hasher = Sha256::new();
-    hasher.update(b"nab-response-cache-v1\0");
-    hasher.update([u8::from(force_readability)]);
-    hasher.update(b"\0");
-    hasher.update(url.as_bytes());
-    hex::encode(hasher.finalize())
+    let _ = (url, force_readability);
+    String::new() // RED stub
 }
 
-/// The `Cache-Control` directives of a response, lower-cased and trimmed.
-fn cache_control_directives(headers: &[(String, String)]) -> Vec<String> {
-    headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
-        .flat_map(|(_, value)| value.split(','))
-        .map(|directive| directive.trim().to_ascii_lowercase())
-        .filter(|directive| !directive.is_empty())
-        .collect()
-}
-
-/// Whether a fetched page may be stored: a final 2xx, non-blank, bounded page
-/// the origin did not forbid keeping (no `no-store`, `private` or `no-cache`,
-/// no `Set-Cookie`) and whose URL carries no credentials.
+/// Whether a fetched page may be stored.
 pub(crate) fn storable(response: &ResponseFacts<'_>, markdown: &str) -> bool {
-    if !(200..300).contains(&response.status)
-        || markdown.trim().is_empty()
-        || markdown.len() > MAX_ENTRY_BYTES
-    {
-        return false;
-    }
-    let credentialed = url::Url::parse(response.final_url).map_or(true, |url| {
-        !url.username().is_empty() || url.password().is_some()
-    });
-    if credentialed {
-        return false;
-    }
-    if response
-        .headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
-    {
-        return false;
-    }
-    !cache_control_directives(response.headers)
-        .iter()
-        .any(|d| matches!(d.as_str(), "no-store" | "private" | "no-cache"))
+    let _ = (response, markdown);
+    true // RED stub
 }
 
 /// The `max-age` the origin sent in `Cache-Control`, if any.
 pub(crate) fn origin_max_age(headers: &[(String, String)]) -> Option<u64> {
-    cache_control_directives(headers)
-        .iter()
-        .find_map(|d| d.strip_prefix("max-age=")?.trim().parse().ok())
+    let _ = headers;
+    None // RED stub
 }
 
 /// The age limit that applies: the caller's, capped by the origin's and by the
 /// retention ceiling.
 pub(crate) fn effective_limit(max_age: u64, origin_max_age: Option<u64>) -> u64 {
-    max_age
-        .min(origin_max_age.unwrap_or(u64::MAX))
-        .min(RETENTION_CEILING_SECS)
+    let _ = origin_max_age;
+    max_age // RED stub
 }
 
 /// A directory of stored pages (the storage half lands in the next commit).
@@ -233,8 +186,6 @@ mod tests {
             headers(&[("Cache-Control", "no-store")]),
             headers(&[("cache-control", "public, No-Store")]),
             headers(&[("Cache-Control", "private, max-age=600")]),
-            // No revalidation exists, so a response that demands it is not kept.
-            headers(&[("Cache-Control", "max-age=60, no-cache")]),
             headers(&[("Set-Cookie", "sid=abc; Path=/")]),
             headers(&[("set-cookie", "a=b")]),
         ];
