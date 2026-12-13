@@ -1296,11 +1296,28 @@ fn session_cookies_sent(initial_cookie_header: &str, fallback_supplied: bool) ->
     fallback_supplied || !initial_cookie_header.is_empty()
 }
 
-/// Whether the page is small enough to be the whole gate (a challenge or a
-/// login wall) instead of content that merely carries a widget or a form: the
-/// same size standard the WAF route uses for an empty challenge page.
+/// Whether the page is a gate (a challenge or a login wall) as a whole instead
+/// of content that merely carries a widget or a form: it is short, the same
+/// size standard the WAF route uses for an empty challenge page, and what
+/// text it has reads like a gate. A short pricing page is not one.
 fn gate_page_is_whole(markdown: &str) -> bool {
-    markdown.trim().chars().count() < MIN_CHALLENGE_PAGE_TEXT_CHARS
+    const GATE_WORDS: [&str; 9] = [
+        "verify you are human",
+        "are you a robot",
+        "checking your browser",
+        "captcha",
+        "just a moment",
+        "sign in",
+        "log in",
+        "login",
+        "password",
+    ];
+    let text = markdown.trim();
+    if text.chars().count() >= MIN_CHALLENGE_PAGE_TEXT_CHARS {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    GATE_WORDS.iter().any(|word| lower.contains(word))
 }
 
 /// Decide the class-driven route for one fetch. `gate_is_whole_page` is whether
