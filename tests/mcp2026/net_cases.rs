@@ -439,8 +439,10 @@ fn watch_1() -> Check {
     if !enabled() {
         return idle();
     }
-    let listener = DualListener::bind_loopback(wire::BATCH_BODY)?;
-    let mut child = StdioChild::start();
+    // The watch's fetches are guarded: loopback is refused, so the fixture is
+    // on the routed address and allowed through the environment (MIK-11358).
+    let (listener, allow) = routed_listener(wire::BATCH_BODY)?;
+    let mut child = StdioChild::start_allow(allow.as_deref());
     let init = child.exchange(
         &wire::initialize(wire::V2025, Field::Absent, json!({})),
         wire::TWO,
@@ -497,8 +499,10 @@ fn e1_subscribe() -> Check {
     if !enabled() {
         return idle();
     }
-    let listener = DualListener::bind_loopback(wire::BATCH_BODY)?;
-    let mut child = StdioChild::start();
+    // The watch's fetches are guarded: loopback is refused, so the fixture is
+    // on the routed address and allowed through the environment (MIK-11358).
+    let (listener, allow) = routed_listener(wire::BATCH_BODY)?;
+    let mut child = StdioChild::start_allow(allow.as_deref());
     let init = child.exchange(
         &wire::initialize(wire::V2025, Field::Absent, json!({})),
         wire::TWO,
