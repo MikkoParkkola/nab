@@ -725,6 +725,9 @@ fn the_documented_batch_command_line_needs_no_url() {
         !stderr.contains("required arguments were not provided"),
         "the documented command was refused: {stderr}"
     );
+    // It ran to the end: exit 0 and a summary for the one entry given.
+    assert!(output.status.success(), "{output:?}");
+    assert!(stderr.contains("Batch complete: 0/1 succeeded"), "{stderr}");
 }
 
 /// A URL together with `--batch` still works, as it always did, with one
@@ -746,9 +749,14 @@ fn a_url_with_batch_is_ignored_with_a_notice() {
         .timeout(Duration::from_secs(90))
         .assert()
         .success()
-        .stderr(predicate::str::contains(
-            "a URL with --batch is ignored; drop it",
-        ));
+        // Exactly once, and as a whole line of its own.
+        .stderr(predicate::function(|stderr: &str| {
+            stderr
+                .lines()
+                .filter(|line| *line == "a URL with --batch is ignored; drop it")
+                .count()
+                == 1
+        }));
 }
 
 /// `-o *.md` is text extraction too, so it fails fast like stdout, before
