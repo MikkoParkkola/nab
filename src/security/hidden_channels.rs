@@ -513,4 +513,44 @@ mod tests {
             assert_eq!(guard(url, "test", REDACT).unwrap(), url);
         }
     }
+
+    /// MIK-8749 round 3: the normal form drops punctuation signatures may
+    /// depend on, so the decoded original is scanned as well.
+    #[test]
+    fn the_decoded_original_is_scanned_as_well_as_the_normalised_form() {
+        let body = "[x](https://e.com/p#a-b_c%2Bd)";
+        let mut seen: Vec<String> = Vec::new();
+        screen_fragments_with(body, REDACT, |text| {
+            seen.push(text.to_owned());
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert!(seen.iter().any(|t| t == "a-b_c+d"), "{seen:?}");
+        assert!(seen.iter().any(|t| t == "a b c d"), "{seen:?}");
+    }
+
+    /// MIK-8749 round 3: a `#` written as an HTML character reference still
+    /// opens a fragment, and a URL may hold parentheses.
+    #[test]
+    fn a_hash_written_as_a_character_reference_or_a_parenthesised_url_is_screened() {
+        let p = PAYLOAD_ENCODED;
+        let cases = [
+            (
+                format!("<a href=\"/x&#35;{p}\">t</a>"),
+                "<a href=\"/x\">t</a>",
+            ),
+            (
+                format!("<a href=\"/x&num;{p}\">t</a>"),
+                "<a href=\"/x\">t</a>",
+            ),
+            (
+                format!("[w](https://en.example/wiki/A_(b)#{p})"),
+                "[w](https://en.example/wiki/A_(b))",
+            ),
+        ];
+        for (body, expected) in cases {
+            let screen = screen_fragments(&body, REDACT).unwrap();
+            assert_eq!(screen.text, expected, "{body}");
+        }
+    }
 }
