@@ -927,6 +927,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parse_blocks_keeps_list_and_html_containers_together() {
+        // A `#` line inside a list item or a raw HTML block is not a top-level heading.
+        for md in [
+            "- item\n  # inner\n  more",
+            "<pre>\n# not a heading\ntext\n</pre>",
+        ] {
+            assert_eq!(parse_blocks(md).len(), 1, "{md:?} must stay one block");
+        }
+    }
+
+    #[test]
+    fn parse_blocks_closes_a_fence_only_with_a_matching_closer() {
+        // A longer opener needs a closer at least as long; a closer carries no text.
+        let long_opener = parse_blocks("````\ncode\n```\nstill code\n````\nafter");
+        assert_eq!(long_opener.len(), 2);
+        assert_eq!(long_opener[0].kind, BlockKind::CodeBlock);
+        assert!(long_opener[0].text.contains("still code"));
+
+        let with_info = parse_blocks("```\ncode\n```rust\nmore code\n```\nafter");
+        assert_eq!(with_info.len(), 2);
+        assert!(with_info[0].text.contains("more code"));
+
+        // The other fence character does not close it either.
+        let tilde = parse_blocks("```\ncode\n~~~\nmore\n```\nafter");
+        assert_eq!(tilde[0].kind, BlockKind::CodeBlock);
+        assert!(tilde[0].text.contains("more"));
+    }
+
     // ── truncate_to_budget ────────────────────────────────────────────────────
 
     #[test]
