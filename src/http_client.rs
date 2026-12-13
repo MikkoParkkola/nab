@@ -840,19 +840,26 @@ impl AcceleratedClient {
     /// Create client from existing normal and no-redirect clients with a fixed profile.
     ///
     /// A client made this way cannot submit credentials: see [`Self::from_client`].
+    ///
+    /// A redirect that leaves the origin is not followed on such a client:
+    /// the answer is the redirect response itself. The supplied no-redirect
+    /// client may carry default headers nab cannot see or remove, and nab
+    /// cannot send a hop without them.
     pub fn from_clients_with_profile(
         client: Client,
         no_redirect_client: Client,
         profile: BrowserProfile,
     ) -> Result<Self> {
-        Ok(Self::from_parts(
+        let mut built = Self::from_parts(
             client,
             no_redirect_client,
             profile,
             None,
             None,
             SecretTwin::Opaque,
-        ))
+        );
+        built.callers_hop_client = true;
+        Ok(built)
     }
 
     /// Create a client that routes all traffic through the Tor SOCKS5 proxy.
@@ -1242,30 +1249,43 @@ impl AcceleratedClient {
                     .join(location)
                     .map_err(|e| anyhow::anyhow!("Invalid redirect URL '{location}': {e}"))?;
 
-                // Validate redirect target against SSRF deny list
-                pinned_addr = validate_redirect_target(&next_url)?;
-                debug!("Redirect hop {redirect_count}: {current_url} -> {next_url}");
-                // A hop that leaves the origin sends none of the caller's
-                // headers on (a 307/308 body keeps only the ones describing it).
-                let resends_body = body.is_some() && !should_redirect_with_get(status, &method);
-                if let Some(hop) = drop_caller_headers_cross_origin(
-                    &mut request_headers,
-                    &current_url,
-                    &next_url,
-                    resends_body,
-                ) {
-                    dropped.push(hop);
-                }
+                if self.callers_hop_client && !same_origin(&current_url, &next_url) {
+                    // The caller's own hop client may carry default headers nab
+                    // cannot see or remove, so the hop is not sent: the redirect
+                    // response is the answer, and the notice says so.
+                    redirect_count -= 1;
+                    dropped.push(DroppedHeaders {
+                        from: origin_label(&current_url),
+                        to: origin_label(&next_url),
+                        names: Vec::new(),
+                        followed: false,
+                    });
+                } else {
+                    // Validate redirect target against SSRF deny list
+                    pinned_addr = validate_redirect_target(&next_url)?;
+                    debug!("Redirect hop {redirect_count}: {current_url} -> {next_url}");
+                    // A hop that leaves the origin sends none of the caller's
+                    // headers on (a 307/308 body keeps only the ones describing it).
+                    let resends_body = body.is_some() && !should_redirect_with_get(status, &method);
+                    if let Some(hop) = drop_caller_headers_cross_origin(
+                        &mut request_headers,
+                        &current_url,
+                        &next_url,
+                        resends_body,
+                    ) {
+                        dropped.push(hop);
+                    }
 
-                if should_redirect_with_get(status, &method) {
-                    method = Method::GET;
-                    body = None;
-                    request_headers.remove(CONTENT_LENGTH);
-                    request_headers.remove(CONTENT_TYPE);
-                }
+                    if should_redirect_with_get(status, &method) {
+                        method = Method::GET;
+                        body = None;
+                        request_headers.remove(CONTENT_LENGTH);
+                        request_headers.remove(CONTENT_TYPE);
+                    }
 
-                current_url = next_url;
-                continue;
+                    current_url = next_url;
+                    continue;
+                }
             }
 
             // Read body with size cap
@@ -1524,10 +1544,7 @@ pub(crate) fn drop_caller_headers_cross_origin(
             continue;
         }
         headers.remove(&name);
-        // Content-Length is framing the body sets again, not a caller choice.
-        if name != CONTENT_LENGTH {
-            names.push(name.as_str().to_string());
-        }
+        names.push(name.as_str().to_string());
     }
     names.sort();
     (!names.is_empty()).then(|| DroppedHeaders {
@@ -1544,14 +1561,31 @@ pub(crate) fn dropped_headers_notice(dropped: &[DroppedHeaders]) -> Option<Strin
     if dropped.is_empty() {
         return None;
     }
-    let hops: Vec<String> = dropped
+    let sent: Vec<String> = dropped
         .iter()
+        .filter(|d| d.followed)
         .map(|d| format!("from {} to {}: {}", d.from, d.to, d.names.join(", ")))
         .collect();
-    Some(format!(
-        "note: these request headers were not sent after the redirect {}",
-        hops.join("; and after the redirect ")
-    ))
+    let refused: Vec<String> = dropped
+        .iter()
+        .filter(|d| !d.followed)
+        .map(|d| {
+            format!(
+                "the redirect from {} to {} was not followed: this client carries \
+                 default headers nab cannot remove",
+                d.from, d.to
+            )
+        })
+        .collect();
+    let mut parts = Vec::new();
+    if !sent.is_empty() {
+        parts.push(format!(
+            "these request headers were not sent after the redirect {}",
+            sent.join("; and after the redirect ")
+        ));
+    }
+    parts.extend(refused);
+    Some(format!("note: {}", parts.join("; ")))
 }
 
 /// Configuration for [`AcceleratedClient::fetch_safe`].
