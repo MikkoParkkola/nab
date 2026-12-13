@@ -765,17 +765,17 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         &render_availability(cfg, session_cookies),
     );
     let plain_chars = page_as_extracted.markdown.trim().chars().count();
-    let routed = route_class_render(route, plain_chars, || async {
+    let outcome = run_class_render(route, plain_chars, || async {
         let browser = browser_config(cfg, true);
         super::browser::render_page(&browser).await
     })
     .await?;
-    if let Some(notice) = &routed.notice {
+    if let Some(notice) = &outcome.notice {
         diag!("{notice}");
     }
 
     // The warnings describe the plain fetch; a recovered render replaces it.
-    if routed.page.is_none() {
+    if outcome.swap.is_none() {
         for warning in build_fetch_diagnostics_for(
             &classification,
             PageFacts {
@@ -792,10 +792,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     }
     // A recovered render goes through this fetch's own output and save, so
     // the format, the `-o` file and the single save follow `nab fetch`, not the
-    // browser command; the response's status and headers stay the fetch's.
-    let (raw_text, body_text, quality) = match routed.page {
-        Some(page) => (page.html, page.markdown, None),
-        None => (raw_text, body_text, quality),
+    // browser command; the response's status and headers stay the fetch's. Its
+    // size and the missing cap note are the rendered page's, not the fetch's.
+    let (raw_text, body_text, quality, body_len, cap_note) = match outcome.swap {
+        Some(swap) => (swap.raw_text, swap.markdown, None, swap.body_len, None),
+        None => (raw_text, body_text, quality, body_len, cap_note),
     };
 
     // The thin-content check at the end judges the page, not the token budget.
@@ -1473,10 +1474,9 @@ struct ClassOutcome {
 }
 
 /// Route, render, check recovery and build the swap, in one place so it can be
-/// driven with an injected renderer.
-///
-/// RED stub (MIK-6331): keeps the rendered HTML as it came and a zero size.
-#[allow(dead_code)] // RED stub: wired in by the fix
+/// driven with an injected renderer. The rendered title is the one thing of the
+/// page's HTML that the output and the save read, so it goes through the output
+/// screen here and the swap carries a minimal document holding only it.
 async fn run_class_render<R, Fut>(
     route: ClassRoute,
     plain_chars: usize,
@@ -1487,13 +1487,25 @@ where
     Fut: std::future::Future<Output = Result<super::browser::RenderedPage>>,
 {
     let routed = route_class_render(route, plain_chars, render).await?;
+    let swap = match routed.page {
+        Some(page) => {
+            let title =
+                nab::security::guard_fetch_output(&page.title, "cli_fetch_title", &page.final_url)?;
+            let title = title
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            Some(Swap {
+                raw_text: format!("<html><head><title>{title}</title></head><body></body></html>"),
+                markdown: page.markdown,
+                body_len: page.html.len(),
+            })
+        }
+        None => None,
+    };
     Ok(ClassOutcome {
         notice: routed.notice,
-        swap: routed.page.map(|page| Swap {
-            raw_text: page.html,
-            markdown: page.markdown,
-            body_len: 0,
-        }),
+        swap,
     })
 }
 
