@@ -34,16 +34,13 @@ struct Site {
 
 impl Site {
     fn start(routes: Vec<(&str, Route)>) -> Self {
-        let ip = routed_private_ip().expect("these tests need a routed private IPv4 address");
-        // The in-process watch code reads the allowlist from the environment
-        // of this test process, once, before the first fixture serves.
-        static ALLOWED: std::sync::Once = std::sync::Once::new();
-        ALLOWED.call_once(|| {
-            // SAFETY: runs once, before any test of this binary reads the
-            // variable; a test that spawns a child sets its own environment.
-            unsafe { std::env::set_var("NAB_SSRF_ALLOWLIST", ip.to_string()) };
-        });
+        let ip = routed_private_ip().expect("NAB_NET_TESTS needs a routed private IPv4 address");
         Self::start_on(&ip.to_string(), routes)
+    }
+
+    /// The policy that admits this site's address and nothing else private.
+    fn policy(&self) -> nab::SsrfPolicy {
+        nab::SsrfPolicy::deny_all().with_allowlist_entries([self.addr.ip().to_string()])
     }
 
     fn start_on(ip: &str, routes: Vec<(&str, Route)>) -> Self {
@@ -130,6 +127,19 @@ fn robots(text: &str) -> Route {
     Route::Text(200, "text/plain", text.to_string())
 }
 
+/// The fixture tests serve on the machine's routed private address, which
+/// the default CI jobs cannot be assumed to have: like the other network
+/// cases they run only under `NAB_NET_TESTS=1`, and then a missing address
+/// fails loudly.
+macro_rules! net_only {
+    () => {
+        if !common::net_tests_enabled() {
+            note("skipped: the fixture tests run under NAB_NET_TESTS=1");
+            return;
+        }
+    };
+}
+
 /// A skip notice on stderr; a failed write is not a test failure.
 fn note(text: &str) {
     let _ = writeln!(std::io::stderr(), "{text}");
@@ -152,7 +162,7 @@ fn routed_private_ip() -> Option<std::net::IpAddr> {
 mod watch {
     use super::*;
     use nab::watch::WatchManager;
-    use nab::watch::poller::poll_one;
+    use nab::watch::poller::poll_one_with_policy;
     use nab::watch::types::{AddOptions, Watch, WatchEvent, WatchOptions};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use time::OffsetDateTime;
@@ -177,9 +187,9 @@ mod watch {
         }
     }
 
-    async fn poll(watch: Watch) -> nab::watch::poller::PollResult {
+    async fn poll(site: &Site, watch: Watch) -> nab::watch::poller::PollResult {
         let dir = tempfile::tempdir().unwrap();
-        poll_one(watch, dir.path(), dir.path()).await
+        poll_one_with_policy(watch, dir.path(), dir.path(), &site.policy()).await
     }
 
     fn skip_text(event: &WatchEvent) -> Option<&str> {
@@ -191,11 +201,12 @@ mod watch {
 
     #[tokio::test]
     async fn a_poll_of_a_disallowed_url_makes_no_page_request_and_is_not_an_error() {
+        net_only!();
         let site = Site::start(vec![
             ("/robots.txt", robots(BLOCK_PRIVATE)),
             ("/private", page("secret")),
         ]);
-        let result = poll(watch_for(&site.url("/private"))).await;
+        let result = poll(&site, watch_for(&site.url("/private"))).await;
         assert_eq!(
             site.count("/private"),
             0,
@@ -214,24 +225,26 @@ mod watch {
 
     #[tokio::test]
     async fn an_allowed_url_is_still_polled() {
+        net_only!();
         let site = Site::start(vec![
             ("/robots.txt", robots(BLOCK_PRIVATE)),
             ("/ok", page("fine")),
         ]);
-        let result = poll(watch_for(&site.url("/ok"))).await;
+        let result = poll(&site, watch_for(&site.url("/ok"))).await;
         assert_eq!(site.count("/ok"), 1);
         assert!(skip_text(&result.event).is_none(), "{:?}", result.event);
     }
 
     #[tokio::test]
     async fn a_watch_that_stays_disallowed_reports_once() {
+        net_only!();
         let site = Site::start(vec![
             ("/robots.txt", robots(BLOCK_PRIVATE)),
             ("/private", page("secret")),
         ]);
-        let first = poll(watch_for(&site.url("/private"))).await;
+        let first = poll(&site, watch_for(&site.url("/private"))).await;
         assert!(skip_text(&first.event).is_some());
-        let second = poll(first.updated_watch).await;
+        let second = poll(&site, first.updated_watch).await;
         assert!(
             matches!(second.event, WatchEvent::Checked { changed: false, .. }),
             "{:?}",
@@ -242,11 +255,12 @@ mod watch {
 
     #[tokio::test]
     async fn an_unreachable_robots_txt_skips_the_poll_and_is_asked_again_next_time() {
+        net_only!();
         let site = Site::start(vec![
             ("/robots.txt", Route::Text(503, "text/plain", String::new())),
             ("/ok", page("fine")),
         ]);
-        let first = poll(watch_for(&site.url("/ok"))).await;
+        let first = poll(&site, watch_for(&site.url("/ok"))).await;
         let text = skip_text(&first.event).expect("a skip event");
         assert!(text.contains("unreachable"), "{text}");
         assert_eq!(
@@ -257,7 +271,7 @@ mod watch {
         assert_eq!(first.updated_watch.consecutive_errors, 0);
 
         site.set("/robots.txt", robots(BLOCK_PRIVATE));
-        let second = poll(first.updated_watch).await;
+        let second = poll(&site, first.updated_watch).await;
         assert_eq!(
             site.count("/ok"),
             1,
@@ -268,12 +282,13 @@ mod watch {
 
     #[tokio::test]
     async fn a_redirect_into_a_disallowed_path_is_not_followed() {
+        net_only!();
         let site = Site::start(vec![
             ("/robots.txt", robots(BLOCK_PRIVATE)),
             ("/start", Route::Redirect("/private".into())),
             ("/private", page("secret")),
         ]);
-        let result = poll(watch_for(&site.url("/start"))).await;
+        let result = poll(&site, watch_for(&site.url("/start"))).await;
         assert_eq!(site.count("/start"), 1);
         assert_eq!(
             site.count("/private"),
@@ -290,13 +305,16 @@ mod watch {
 
     #[tokio::test]
     async fn registering_a_watch_on_a_disallowed_url_is_refused() {
+        net_only!();
         let site = Site::start(vec![
             ("/robots.txt", robots(BLOCK_PRIVATE)),
             ("/private", page("secret")),
             ("/ok", page("fine")),
         ]);
         let dir = tempfile::tempdir().unwrap();
-        let manager = WatchManager::with_storage_dir(dir.path().join("watches")).unwrap();
+        let manager =
+            WatchManager::with_storage_dir_and_policy(dir.path().join("watches"), site.policy())
+                .unwrap();
         let err = manager
             .add(&site.url("/private"), AddOptions::with_interval(3600))
             .await
@@ -359,6 +377,7 @@ mod batch {
 
     #[test]
     fn a_batch_skips_a_disallowed_url_and_reports_it() {
+        net_only!();
         let site = Site::start(vec![
             ("/robots.txt", robots(BLOCK_PRIVATE)),
             ("/ok", page("fine")),
@@ -383,6 +402,7 @@ mod batch {
 
     #[test]
     fn a_batch_where_every_url_is_skipped_still_exits_zero() {
+        net_only!();
         let site = Site::start(vec![
             ("/robots.txt", robots("User-agent: *\nDisallow: /\n")),
             ("/a", page("a")),
@@ -396,6 +416,7 @@ mod batch {
 
     #[test]
     fn a_redirect_into_a_disallowed_path_is_not_followed_by_a_batch() {
+        net_only!();
         let site = Site::start(vec![
             ("/robots.txt", robots(BLOCK_PRIVATE)),
             ("/start", Route::Redirect("/private".into())),
@@ -414,6 +435,7 @@ mod batch {
 
     #[test]
     fn a_skip_is_a_json_entry_without_a_status() {
+        net_only!();
         let site = Site::start(vec![
             ("/robots.txt", robots(BLOCK_PRIVATE)),
             ("/private", page("secret")),
@@ -427,6 +449,7 @@ mod batch {
 
     #[test]
     fn an_unreachable_robots_txt_skips_the_run_and_says_so() {
+        net_only!();
         let site = Site::start(vec![
             ("/robots.txt", Route::Text(500, "text/plain", String::new())),
             ("/ok", page("fine")),
@@ -443,6 +466,7 @@ mod batch {
 
     #[test]
     fn a_batch_obeys_the_nab_group_not_the_watchers() {
+        net_only!();
         let site = Site::start(vec![
             (
                 "/robots.txt",
@@ -457,6 +481,7 @@ mod batch {
 
     #[test]
     fn a_missing_robots_txt_allows_everything() {
+        net_only!();
         let site = Site::start(vec![("/ok", page("fine"))]);
         let (ok, text) = run_batch(&[site.url("/ok")], &[]);
         assert!(ok, "{text}");
@@ -473,10 +498,8 @@ mod single {
 
     #[test]
     fn a_plain_fetch_of_a_disallowed_url_still_fetches_it_and_never_reads_robots_txt() {
-        let Some(ip) = routed_private_ip() else {
-            note("skipped: no routed private address on this machine");
-            return;
-        };
+        net_only!();
+        let ip = routed_private_ip().expect("NAB_NET_TESTS needs a routed private IPv4 address");
         let site = Site::start_on(
             &ip.to_string(),
             vec![
@@ -599,10 +622,11 @@ mod mcp {
     }
 
     fn private_site(routes: Vec<(&str, Route)>) -> Option<(Site, String)> {
-        let Some(ip) = routed_private_ip() else {
-            note("skipped: no routed private address on this machine");
+        if !common::net_tests_enabled() {
+            note("skipped: the fixture tests run under NAB_NET_TESTS=1");
             return None;
-        };
+        }
+        let ip = routed_private_ip().expect("NAB_NET_TESTS needs a routed private IPv4 address");
         Some((Site::start_on(&ip.to_string(), routes), ip.to_string()))
     }
 
