@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+//! `robots.txt` for nab's automated paths (batch fetch, watch): RFC 9309.
+//!
+//! A one-off fetch the user asks for is not governed by this module. The paths
+//! that fetch in bulk or on a schedule ask [`RobotsCache::check`] before they
+//! request a URL, and report a skip instead of making the request.
+
+use std::future::Future;
+use std::time::Duration;
+
+/// The most of a robots.txt that is read (RFC 9309 2.5: at least 500 KiB).
+pub const MAX_ROBOTS_BYTES: usize = 500 * 1024;
+
+/// A parsed robots.txt.
+#[derive(Debug, Clone, Default)]
+pub struct Robots {}
+
+impl Robots {
+    /// Parse the text of a robots.txt.
+    #[must_use]
+    pub fn parse(_text: &str) -> Self {
+        Self::default()
+    }
+
+    /// No rule at all: everything is allowed.
+    #[must_use]
+    pub fn allow_all() -> Self {
+        Self::default()
+    }
+
+    /// `Disallow: /` for every agent.
+    #[must_use]
+    pub fn disallow_all() -> Self {
+        Self::default()
+    }
+
+    /// Whether `agent` (a product token such as `nab`) may fetch
+    /// `path_and_query`.
+    #[must_use]
+    pub fn allows(&self, _agent: &str, _path_and_query: &str) -> bool {
+        true
+    }
+}
+
+/// A path or rule pattern in the form both sides are compared in.
+#[must_use]
+pub fn normalise_path(path: &str) -> String {
+    path.to_string()
+}
+
+/// The text of a robots.txt body read up to [`MAX_ROBOTS_BYTES`]: when the cap
+/// cut the body, the partial final line is dropped.
+#[must_use]
+pub fn robots_text(body: &[u8]) -> String {
+    String::from_utf8_lossy(body).into_owned()
+}
+
+/// What fetching `/robots.txt` came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fetched {
+    /// The file.
+    Body(String),
+    /// Not available (a 4xx, or a redirect that could not be followed): no
+    /// restrictions.
+    Unavailable,
+    /// The server could not be asked (5xx, network error, timeout): the paths
+    /// that can wait skip this run.
+    Unreachable,
+}
+
+/// How a robots.txt response status is handled (RFC 9309 2.3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusClass {
+    /// 2xx: read the body.
+    Body,
+    /// 3xx: follow, up to [`MAX_ROBOTS_REDIRECTS`].
+    Redirect,
+    /// 4xx: no restrictions.
+    Unavailable,
+    /// 5xx and anything else: unreachable.
+    Unreachable,
+}
+
+/// The redirects followed when fetching a robots.txt (RFC 9309 2.3.1.2).
+pub const MAX_ROBOTS_REDIRECTS: usize = 5;
+
+/// Classify a robots.txt response status.
+#[must_use]
+pub fn classify_status(_status: u16) -> StatusClass {
+    StatusClass::Unreachable
+}
+
+/// Why a URL was skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// robots.txt disallows it.
+    Disallowed,
+    /// robots.txt could not be fetched, so this run does not fetch the URL.
+    Unreachable,
+}
+
+impl Reason {
+    /// The words reports use.
+    #[must_use]
+    pub fn describe(self) -> &'static str {
+        ""
+    }
+}
+
+/// The answer for one URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Allowed,
+    Skipped(Reason),
+}
+
+/// Split a URL into its origin (`scheme://host[:port]`) and `path?query`.
+#[must_use]
+pub fn origin_and_path(_url: &str) -> Option<(String, String)> {
+    None
+}
+
+/// robots.txt policies by origin, one fetch per origin.
+#[derive(Debug)]
+pub struct RobotsCache {}
+
+impl RobotsCache {
+    /// `ttl` keeps a fetched policy; `unreachable_ttl` keeps an unreachable
+    /// answer (zero: ask again next time).
+    #[must_use]
+    pub fn new(_ttl: Duration, _unreachable_ttl: Duration) -> Self {
+        Self {}
+    }
+
+    /// Whether `agent` may fetch `url`. `fetch` gets the robots.txt URL and
+    /// runs at most once per origin while the answer is cached, through
+    /// whatever client the caller fetches pages with.
+    pub async fn check<F, Fut>(&self, _url: &str, _agent: &str, _fetch: F) -> Verdict
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Fetched>,
+    {
+        Verdict::Allowed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowed(text: &str, agent: &str, path: &str) -> bool {
+        Robots::parse(text).allows(agent, path)
+    }
+
+    #[test]
+    fn no_rules_allows_everything() {
+        assert!(allowed("", "nab", "/anything"));
+        assert!(allowed("# only a comment\n", "nab", "/anything"));
+        assert!(Robots::allow_all().allows("nab", "/x"));
+    }
+
+    #[test]
+    fn disallow_all_blocks_every_path_but_robots_txt() {
+        let robots = Robots::disallow_all();
+        assert!(!robots.allows("nab", "/"));
+        assert!(!robots.allows("nab-watch", "/a/b?c=d"));
+        assert!(robots.allows("nab", "/robots.txt"));
+    }
+
+    #[test]
+    fn a_disallow_blocks_its_prefix_for_a_named_agent() {
+        let text = "User-agent: nab\nDisallow: /private\n";
+        assert!(!allowed(text, "nab", "/private"));
+        assert!(!allowed(text, "nab", "/private/x?y=1"));
+        assert!(allowed(text, "nab", "/public"));
+        assert!(allowed(text, "nab", "/priv"));
+    }
+
+    #[test]
+    fn the_star_group_applies_when_the_agent_has_no_group() {
+        let text = "User-agent: *\nDisallow: /a\n\nUser-agent: other\nDisallow: /b\n";
+        assert!(!allowed(text, "nab", "/a"));
+        assert!(allowed(text, "nab", "/b"));
+    }
+
+    #[test]
+    fn a_named_group_replaces_the_star_group_it_does_not_add_to_it() {
+        let text = "User-agent: *\nDisallow: /a\n\nUser-agent: nab\nDisallow: /b\n";
+        assert!(allowed(text, "nab", "/a"));
+        assert!(!allowed(text, "nab", "/b"));
+    }
+
+    #[test]
+    fn each_client_uses_only_its_own_token() {
+        // The watcher never falls back to the `nab` group.
+        let text = "User-agent: nab\nDisallow: /\n\nUser-agent: *\nDisallow: /star\n";
+        assert!(!allowed(text, "nab", "/page"));
+        assert!(allowed(text, "nab-watch", "/page"));
+        assert!(!allowed(text, "nab-watch", "/star"));
+    }
+
+    #[test]
+    fn agent_and_directive_names_ignore_case_and_groups_with_one_token_merge() {
+        let text = "USER-AGENT: NAB\ndisallow: /a\n\nuser-agent: nab\nDISALLOW: /b\n";
+        assert!(!allowed(text, "nab", "/a"));
+        assert!(!allowed(text, "nab", "/b"));
+        assert!(!allowed(text, "NaB", "/a"));
+    }
+
+    #[test]
+    fn consecutive_user_agent_lines_share_their_rules() {
+        let text = "User-agent: a\nUser-agent: nab\nDisallow: /x\n";
+        assert!(!allowed(text, "nab", "/x"));
+        assert!(!allowed(text, "a", "/x"));
+        assert!(allowed(text, "other", "/x"));
+    }
+
+    #[test]
+    fn the_longest_matching_rule_wins_and_a_tie_allows() {
+        let text = "User-agent: nab\nDisallow: /a\nAllow: /a/b\nDisallow: /a/b/c\n\
+                    Disallow: /t\nAllow: /t\n";
+        assert!(!allowed(text, "nab", "/a/x"));
+        assert!(allowed(text, "nab", "/a/b/x"));
+        assert!(!allowed(text, "nab", "/a/b/c/d"));
+        assert!(allowed(text, "nab", "/t"), "a tie allows");
+    }
+
+    #[test]
+    fn wildcards_and_the_end_anchor_follow_rfc_9309() {
+        let text = "User-agent: nab\nDisallow: /*.pdf$\nDisallow: /tmp*/cache\n\
+                    Allow: /tmp/ok/cache\n";
+        assert!(!allowed(text, "nab", "/doc.pdf"));
+        assert!(allowed(text, "nab", "/doc.pdf?x=1"), "the $ ends the match");
+        assert!(allowed(text, "nab", "/doc.pdfx"));
+        assert!(!allowed(text, "nab", "/tmp123/cache"));
+        assert!(allowed(text, "nab", "/tmp/ok/cache"));
+    }
+
+    #[test]
+    fn an_empty_disallow_allows_everything_and_a_slash_blocks_everything() {
+        assert!(allowed("User-agent: nab\nDisallow:\n", "nab", "/x"));
+        assert!(!allowed("User-agent: nab\nDisallow: /\n", "nab", "/x"));
+    }
+
+    #[test]
+    fn robots_txt_itself_is_always_allowed() {
+        let text = "User-agent: *\nDisallow: /\n";
+        assert!(allowed(text, "nab", "/robots.txt"));
+    }
+
+    #[test]
+    fn a_bom_comments_unknown_lines_and_crlf_are_tolerated() {
+        let text = "\u{feff}# c\r\nSitemap: /s.xml\r\nUser-agent: nab # trailing\r\n\
+                    Crawl-delay: 5\r\nDisallow: /x # why\r\n";
+        assert!(!allowed(text, "nab", "/x"));
+        assert!(allowed(text, "nab", "/y"));
+    }
+
+    #[test]
+    fn rules_before_any_user_agent_line_are_ignored() {
+        assert!(allowed(
+            "Disallow: /x\nUser-agent: nab\nDisallow: /y\n",
+            "nab",
+            "/x"
+        ));
+    }
+
+    #[test]
+    fn the_query_string_is_part_of_the_matched_path() {
+        let text = "User-agent: nab\nDisallow: /search?q=\n";
+        assert!(!allowed(text, "nab", "/search?q=cats"));
+        assert!(allowed(text, "nab", "/search"));
+    }
+
+    #[test]
+    fn paths_are_compared_in_one_percent_encoding() {
+        assert_eq!(normalise_path("/a%2fb"), "/a%2Fb", "hex digits upper-case");
+        assert_eq!(normalise_path("/%7Euser"), "/~user", "unreserved decoded");
+        assert_eq!(normalise_path("/%41%2D"), "/A-");
+        assert_eq!(normalise_path("/caf\u{e9}"), "/caf%C3%A9", "UTF-8 encoded");
+        assert_eq!(normalise_path("/caf%c3%a9"), "/caf%C3%A9");
+        assert_eq!(normalise_path("/a*b$"), "/a*b$", "wildcard syntax kept");
+        assert_eq!(
+            normalise_path("/a%2"),
+            "/a%2",
+            "a broken escape is left alone"
+        );
+    }
+
+    #[test]
+    fn an_encoded_rule_and_a_raw_path_match_each_other() {
+        let text = "User-agent: nab\nDisallow: /caf%c3%a9\nDisallow: /%7Ehome\n";
+        assert!(!allowed(text, "nab", "/caf\u{e9}"));
+        assert!(!allowed(text, "nab", "/caf%C3%A9/menu"));
+        assert!(!allowed(text, "nab", "/~home"));
+        assert!(allowed(text, "nab", "/cafe"));
+    }
+
+    #[test]
+    fn a_body_over_the_cap_is_cut_and_loses_its_partial_last_line() {
+        let line = "Disallow: /abcdefgh1\n"; // 21 bytes; the cap falls inside a line
+        assert_eq!(line.len(), 21);
+        let body = line.repeat(30_000);
+        let text = robots_text(body.as_bytes());
+        assert!(text.len() <= MAX_ROBOTS_BYTES);
+        assert!(text.ends_with('\n'));
+        assert_eq!(text.len(), 21 * (MAX_ROBOTS_BYTES / 21));
+        let small = "User-agent: nab\nDisallow: /x";
+        assert_eq!(robots_text(small.as_bytes()), small, "under the cap: as is");
+    }
+
+    #[test]
+    fn statuses_are_classified_the_way_rfc_9309_says() {
+        for status in [200, 204, 206] {
+            assert_eq!(classify_status(status), StatusClass::Body, "{status}");
+        }
+        for status in [301, 302, 303, 307, 308] {
+            assert_eq!(classify_status(status), StatusClass::Redirect, "{status}");
+        }
+        for status in [400, 401, 403, 404, 410, 429] {
+            assert_eq!(
+                classify_status(status),
+                StatusClass::Unavailable,
+                "{status}"
+            );
+        }
+        for status in [500, 502, 503, 599, 0, 100] {
+            assert_eq!(
+                classify_status(status),
+                StatusClass::Unreachable,
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_two_reasons_read_differently() {
+        assert_eq!(Reason::Disallowed.describe(), "disallowed by robots.txt");
+        assert_eq!(
+            Reason::Unreachable.describe(),
+            "robots.txt unreachable, skipped this run"
+        );
+    }
+
+    #[test]
+    fn a_url_splits_into_its_origin_and_its_path_with_query() {
+        let split = |url: &str| origin_and_path(url);
+        assert_eq!(
+            split("https://Example.com/a/b?c=1#frag"),
+            Some(("https://example.com".into(), "/a/b?c=1".into()))
+        );
+        assert_eq!(
+            split("http://h:8080"),
+            Some(("http://h:8080".into(), "/".into()))
+        );
+        assert_eq!(
+            split("https://h:443/x"),
+            Some(("https://h".into(), "/x".into()))
+        );
+        assert_ne!(
+            split("http://h/x"),
+            split("https://h/x"),
+            "scheme is part of it"
+        );
+        assert_eq!(split("ftp://h/x"), None);
+        assert_eq!(split("not a url"), None);
+    }
+
+    // ── Cache ────────────────────────────────────────────────────────────────
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const DAY: Duration = Duration::from_secs(86_400);
+
+    /// A fetcher that counts its calls, records the URL asked for and answers
+    /// with `answer`.
+    fn counting(
+        answer: Fetched,
+        calls: &Arc<AtomicUsize>,
+        seen: &Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> impl FnOnce(String) -> std::future::Ready<Fetched> {
+        let calls = Arc::clone(calls);
+        let seen = Arc::clone(seen);
+        move |url| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            seen.lock().unwrap().push(url);
+            std::future::ready(answer)
+        }
+    }
+
+    fn probe() -> (Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+        (Arc::new(AtomicUsize::new(0)), Arc::default())
+    }
+
+    #[tokio::test]
+    async fn a_policy_is_fetched_once_per_origin_and_applied_to_every_url() {
+        let cache = RobotsCache::new(DAY, DAY);
+        let (calls, seen) = probe();
+        let body = Fetched::Body("User-agent: nab\nDisallow: /private\n".into());
+        let first = cache
+            .check(
+                "https://h.test/ok",
+                "nab",
+                counting(body.clone(), &calls, &seen),
+            )
+            .await;
+        let second = cache
+            .check(
+                "https://h.test/private/x",
+                "nab",
+                counting(body, &calls, &seen),
+            )
+            .await;
+        assert_eq!(first, Verdict::Allowed);
+        assert_eq!(second, Verdict::Skipped(Reason::Disallowed));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*seen.lock().unwrap(), vec!["https://h.test/robots.txt"]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_checks_for_one_origin_share_one_fetch() {
+        let cache = Arc::new(RobotsCache::new(DAY, DAY));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..8)
+            .map(|i| {
+                let cache = Arc::clone(&cache);
+                let calls = Arc::clone(&calls);
+                tokio::spawn(async move {
+                    cache
+                        .check(
+                            &format!("https://h.test/p{i}"),
+                            "nab",
+                            move |_| async move {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                Fetched::Body("User-agent: *\nDisallow: /p3\n".into())
+                            },
+                        )
+                        .await
+                })
+            })
+            .collect();
+        let mut skipped = 0;
+        for task in tasks {
+            if task.await.unwrap() == Verdict::Skipped(Reason::Disallowed) {
+                skipped += 1;
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(skipped, 1);
+    }
+
+    #[tokio::test]
+    async fn the_scheme_host_and_port_each_make_their_own_origin() {
+        let cache = RobotsCache::new(DAY, DAY);
+        let (calls, seen) = probe();
+        for url in [
+            "http://h.test/a",
+            "https://h.test/a",
+            "https://h.test:8443/a",
+            "https://o.test/a",
+        ] {
+            let _ = cache
+                .check(url, "nab", counting(Fetched::Unavailable, &calls, &seen))
+                .await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_robots_txt_allows_everything() {
+        let cache = RobotsCache::new(DAY, DAY);
+        let (calls, seen) = probe();
+        let verdict = cache
+            .check(
+                "https://h.test/x",
+                "nab",
+                counting(Fetched::Unavailable, &calls, &seen),
+            )
+            .await;
+        assert_eq!(verdict, Verdict::Allowed);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_robots_txt_skips_and_is_asked_again_when_not_cached() {
+        let cache = RobotsCache::new(DAY, Duration::ZERO);
+        let (calls, seen) = probe();
+        for _ in 0..2 {
+            let verdict = cache
+                .check(
+                    "https://h.test/x",
+                    "nab",
+                    counting(Fetched::Unreachable, &calls, &seen),
+                )
+                .await;
+            assert_eq!(verdict, Verdict::Skipped(Reason::Unreachable));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "retried, not remembered");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_answer_is_remembered_for_its_ttl() {
+        let cache = RobotsCache::new(DAY, DAY);
+        let (calls, seen) = probe();
+        for _ in 0..3 {
+            let _ = cache
+                .check(
+                    "https://h.test/x",
+                    "nab",
+                    counting(Fetched::Unreachable, &calls, &seen),
+                )
+                .await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_policy_is_fetched_again() {
+        let cache = RobotsCache::new(Duration::ZERO, Duration::ZERO);
+        let (calls, seen) = probe();
+        for _ in 0..2 {
+            let _ = cache
+                .check(
+                    "https://h.test/x",
+                    "nab",
+                    counting(Fetched::Unavailable, &calls, &seen),
+                )
+                .await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn urls_robots_txt_does_not_cover_are_allowed_without_a_fetch() {
+        let cache = RobotsCache::new(DAY, DAY);
+        let (calls, seen) = probe();
+        for url in ["ftp://h.test/x", "not a url", "file:///etc/passwd"] {
+            let verdict = cache
+                .check(url, "nab", counting(Fetched::Unreachable, &calls, &seen))
+                .await;
+            assert_eq!(verdict, Verdict::Allowed, "{url}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
