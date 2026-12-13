@@ -463,6 +463,12 @@ impl FetchTool {
         let content_type = screen_content_type(content_type, &mut screen_notices)?;
         let content_type = content_type.as_str();
         let emptied_sections = screen_headings(&diagnostics.emptied_sections);
+        let withheld = diagnostics.emptied_sections.len() - emptied_sections.len();
+        if withheld > 0 {
+            screen_notices.push(format!(
+                "⚠️  {withheld} heading(s) were left out by the content screen"
+            ));
+        }
         if let Some(warning) = nab::content::html::emptied_sections_warning(&emptied_sections) {
             let _ = writeln!(output, "⚠️ {warning}");
         }
