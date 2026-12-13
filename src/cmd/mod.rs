@@ -101,34 +101,6 @@ pub(crate) fn refuse_article_landing(final_url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod article_landing_tests {
-    use super::refuse_article_landing;
-
-    #[test]
-    fn a_response_that_landed_on_an_article_is_refused_with_the_remedy() {
-        for url in [
-            "https://x.com/i/article/123",
-            "https://twitter.com/i/article/1?s=2",
-            "https://mobile.twitter.com/i/article/3/",
-        ] {
-            let err = refuse_article_landing(url).unwrap_err().to_string();
-            assert_eq!(err, nab::url_class::X_ARTICLE_REMEDY, "{url}");
-        }
-    }
-
-    #[test]
-    fn any_other_landing_is_fine() {
-        for url in [
-            "https://x.com/home",
-            "https://x.com/u/status/1",
-            "https://example.com/i/article/1",
-        ] {
-            refuse_article_landing(url).unwrap();
-        }
-    }
-}
-
 /// Return `Some(s)` if non-empty, `None` otherwise.
 ///
 /// Useful when passing optional cookie/header strings to APIs that take `Option<&str>`.
@@ -144,4 +116,32 @@ pub fn non_empty(s: &str) -> Option<&str> {
 pub fn resolve_cookie_header(cookies: &str, domain: &str) -> String {
     let browser = resolve_browser_name(cookies);
     nab::util::resolve_cookie_header_for_domain(domain, browser.as_deref())
+}
+
+#[cfg(test)]
+mod article_landing_tests {
+    use super::refuse_article_landing;
+
+    #[test]
+    fn landing_on_an_article_gives_the_remedy() {
+        for landed in [
+            "https://x.com/i/article/123",
+            "https://twitter.com/i/article/1?s=2",
+            "https://mobile.twitter.com/i/article/3/",
+        ] {
+            let message = refuse_article_landing(landed).unwrap_err().to_string();
+            assert_eq!(message, nab::url_class::X_ARTICLE_REMEDY, "{landed}");
+        }
+    }
+
+    #[test]
+    fn landing_anywhere_else_is_allowed() {
+        for landed in [
+            "https://x.com/home",
+            "https://x.com/u/status/1",
+            "https://example.com/i/article/1",
+        ] {
+            assert!(refuse_article_landing(landed).is_ok(), "{landed}");
+        }
+    }
 }

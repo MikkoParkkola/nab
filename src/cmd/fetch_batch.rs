@@ -146,43 +146,7 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
 
     let cookie_header = super::resolve_cookie_header(&params.cookies, &domain);
 
-    let mut request = match params.method.to_uppercase().as_str() {
-        "POST" => client.inner().post(&url),
-        "PUT" => client.inner().put(&url),
-        "PATCH" => client.inner().patch(&url),
-        "DELETE" => client.inner().delete(&url),
-        "HEAD" => client.inner().head(&url),
-        _ => client.inner().get(&url),
-    };
-
-    if let Some(body_data) = &params.data {
-        request = request.body(body_data.clone());
-        if !params
-            .custom_headers
-            .iter()
-            .any(|h| h.to_lowercase().starts_with("content-type"))
-        {
-            request = request.header("Content-Type", "application/json");
-        }
-    }
-
-    request = request.headers(profile.to_headers());
-    if !cookie_header.is_empty() {
-        request = request.header("Cookie", &cookie_header);
-    }
-
-    if params.auto_referer
-        && let Some(referer) = super::build_referer(&url)
-    {
-        request = request.header("Referer", referer);
-    }
-
-    for header_str in &params.custom_headers {
-        let parts: Vec<&str> = header_str.splitn(2, ':').collect();
-        if parts.len() == 2 {
-            request = request.header(parts[0].trim(), parts[1].trim());
-        }
-    }
+    let request = batch_request(client.inner(), &url, params, &profile, &cookie_header);
 
     match request.send().await {
         Ok(response) => {
@@ -243,6 +207,61 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
         }
         Err(e) => serde_json::json!({"url": url, "error": e.to_string()}),
     }
+}
+
+/// Adds the request body, and a JSON content type unless the caller set one.
+fn attach_body(
+    builder: reqwest::RequestBuilder,
+    params: &BatchRequestParams,
+) -> reqwest::RequestBuilder {
+    let Some(body) = &params.data else {
+        return builder;
+    };
+    let builder = builder.body(body.clone());
+    let caller_set_type = params
+        .custom_headers
+        .iter()
+        .any(|h| h.to_lowercase().starts_with("content-type"));
+    if caller_set_type {
+        builder
+    } else {
+        builder.header("Content-Type", "application/json")
+    }
+}
+
+/// Builds the request for one batch entry.
+fn batch_request(
+    client: &reqwest::Client,
+    url: &str,
+    params: &BatchRequestParams,
+    profile: &nab::fingerprint::BrowserProfile,
+    cookie_header: &str,
+) -> reqwest::RequestBuilder {
+    let verb = params.method.to_uppercase();
+    let builder = match verb.as_str() {
+        "POST" => client.post(url),
+        "PUT" => client.put(url),
+        "PATCH" => client.patch(url),
+        "DELETE" => client.delete(url),
+        "HEAD" => client.head(url),
+        _ => client.get(url),
+    };
+    let mut builder = attach_body(builder, params).headers(profile.to_headers());
+    if !cookie_header.is_empty() {
+        builder = builder.header("Cookie", cookie_header);
+    }
+    if params.auto_referer
+        && let Some(referer) = super::build_referer(url)
+    {
+        builder = builder.header("Referer", referer);
+    }
+    params
+        .custom_headers
+        .iter()
+        .filter_map(|line| line.split_once(':'))
+        .fold(builder, |b, (name, value)| {
+            b.header(name.trim(), value.trim())
+        })
 }
 
 /// Why a batch cannot read an X Article: the one shared remedy, which says to
