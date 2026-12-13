@@ -11,6 +11,7 @@ mod common;
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
+use std::io::Write;
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::process::Command as StdCommand;
