@@ -18,8 +18,8 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use reqwest::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, ORIGIN,
-    PROXY_AUTHORIZATION, REFERER,
+    ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap,
+    ORIGIN, PROXY_AUTHORIZATION, REFERER,
 };
 use reqwest::{Client, Method, Response, StatusCode};
 use tokio::sync::RwLock;
@@ -1116,6 +1116,10 @@ impl AcceleratedClient {
                 &mut dropped,
             )
             .await;
+        // One line when the request ends, whether it succeeded or failed.
+        if let Some(notice) = dropped_headers_notice(&dropped) {
+            diag!("{notice}");
+        }
         result
     }
 
@@ -1211,7 +1215,17 @@ impl AcceleratedClient {
                 // Validate redirect target against SSRF deny list
                 pinned_addr = validate_redirect_target(&next_url)?;
                 debug!("Redirect hop {redirect_count}: {current_url} -> {next_url}");
-                strip_cross_origin_redirect_headers(&mut request_headers, &current_url, &next_url);
+                // A hop that leaves the origin sends none of the caller's
+                // headers on (a 307/308 body keeps only the ones describing it).
+                let resends_body = body.is_some() && !should_redirect_with_get(status, &method);
+                if let Some(hop) = drop_caller_headers_cross_origin(
+                    &mut request_headers,
+                    &current_url,
+                    &next_url,
+                    resends_body,
+                ) {
+                    dropped.push(hop);
+                }
 
                 if should_redirect_with_get(status, &method) {
                     method = Method::GET;
@@ -1454,7 +1468,7 @@ pub(crate) struct DroppedHeaders {
 /// `scheme://host[:port]` of `url`, with no userinfo, path or query (a query
 /// can hold a signed token).
 pub(crate) fn origin_label(url: &Url) -> String {
-    url.to_string()
+    url.origin().ascii_serialization()
 }
 
 /// On a hop that leaves the origin (any change of scheme, host or port), drop
@@ -1462,18 +1476,48 @@ pub(crate) fn origin_label(url: &Url) -> String {
 /// hop resends a body: then Content-Type and Content-Encoding, which describe
 /// it, stay, and Content-Length is left for the outgoing body to set.
 pub(crate) fn drop_caller_headers_cross_origin(
-    _headers: &mut HeaderMap,
-    _from: &Url,
-    _to: &Url,
-    _keeps_body: bool,
+    headers: &mut HeaderMap,
+    from: &Url,
+    to: &Url,
+    keeps_body: bool,
 ) -> Option<DroppedHeaders> {
-    None
+    if same_origin(from, to) {
+        return None;
+    }
+    let present: Vec<_> = headers.keys().cloned().collect();
+    let mut names = Vec::new();
+    for name in present {
+        if keeps_body && (name == CONTENT_TYPE || name == CONTENT_ENCODING) {
+            continue;
+        }
+        headers.remove(&name);
+        // Content-Length is framing the body sets again, not a caller choice.
+        if name != CONTENT_LENGTH {
+            names.push(name.as_str().to_string());
+        }
+    }
+    names.sort();
+    (!names.is_empty()).then(|| DroppedHeaders {
+        from: origin_label(from),
+        to: origin_label(to),
+        names,
+    })
 }
 
 /// The one stderr line for a request's dropped headers; `None` when nothing
 /// was dropped. Names only, never values.
-pub(crate) fn dropped_headers_notice(_dropped: &[DroppedHeaders]) -> Option<String> {
-    None
+pub(crate) fn dropped_headers_notice(dropped: &[DroppedHeaders]) -> Option<String> {
+    if dropped.is_empty() {
+        return None;
+    }
+    let hops: Vec<String> = dropped
+        .iter()
+        .map(|d| format!("from {} to {}: {}", d.from, d.to, d.names.join(", ")))
+        .collect();
+    Some(format!(
+        "note: these request headers were not sent after the redirect {}",
+        hops.join("; and after the redirect ")
+    ))
 }
 
 /// Configuration for [`AcceleratedClient::fetch_safe`].
