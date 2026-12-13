@@ -1102,8 +1102,8 @@ impl AcceleratedClient {
         self.request_safe_gated(
             url,
             options,
-            move |u: &Url| ssrf::validate_url_with_policy(u, &initial_policy),
-            move |u: &Url| validate_redirect_target_and_pin_with_policy(u, &redirect_policy),
+            move |u: &Url| self.validate_first_url(u, &initial_policy),
+            move |u: &Url| self.validate_redirect_hop(u, &redirect_policy),
             gate,
             read_body,
         )
@@ -1282,6 +1282,27 @@ impl AcceleratedClient {
                 redirect_count,
             });
         }
+    }
+
+    /// Vet the first URL of a request: the address it will connect to (the
+    /// one the connection is pinned to).
+    // RED stub: resolves the name here whatever the route.
+    pub(crate) fn validate_first_url(
+        &self,
+        url: &Url,
+        policy: &SsrfPolicy,
+    ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+        ssrf::validate_url_with_policy(url, policy)
+    }
+
+    /// Vet a redirect target the same way.
+    // RED stub: resolves the name here whatever the route.
+    pub(crate) fn validate_redirect_hop(
+        &self,
+        url: &Url,
+        policy: &SsrfPolicy,
+    ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+        validate_redirect_target_and_pin_with_policy(url, policy)
     }
 
     /// Get the underlying reqwest client
@@ -3227,6 +3248,23 @@ mod tests {
         )
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after 3 s")))
+    }
+
+    #[test]
+    fn a_tor_client_vets_a_name_without_resolving_it_here() {
+        let policy = SsrfPolicy::deny_all();
+        let client =
+            AcceleratedClient::new_guarded(policy.clone(), Redirects::NoFollow, &Route::Tor)
+                .unwrap();
+        // Tor resolves names remotely: a name nothing here resolves is not
+        // refused for that, and no lookup leaves this machine.
+        let name = Url::parse("http://never-resolves-here.invalid/x").unwrap();
+        assert!(client.validate_first_url(&name, &policy).is_ok());
+        assert!(client.validate_redirect_hop(&name, &policy).is_ok());
+        // A literal address is still checked.
+        let literal = Url::parse("http://127.0.0.1/").unwrap();
+        assert!(client.validate_first_url(&literal, &policy).is_err());
+        assert!(client.validate_redirect_hop(&literal, &policy).is_err());
     }
 
     #[tokio::test]

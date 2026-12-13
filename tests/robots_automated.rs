@@ -501,6 +501,35 @@ mod watch {
         assert_eq!(watch["consecutive_errors"], 0);
     }
 
+    /// A page larger than the 10 MiB body cap.
+    fn too_big() -> Route {
+        Route::Text(200, "text/html", "x".repeat(11 * 1024 * 1024))
+    }
+
+    #[test]
+    fn a_response_cut_at_the_size_cap_is_not_registered() {
+        net_only!();
+        let site = Site::start(vec![("/robots.txt", robots("")), ("/big", too_big())]);
+        let home = Home::new(&site);
+        let out = home.add(&site.url("/big"));
+        assert!(!registered(&out), "{}", text(&out));
+        assert!(text(&out).contains("larger than"), "{}", text(&out));
+        assert!(home.watches().is_empty());
+    }
+
+    #[test]
+    fn a_poll_cut_at_the_size_cap_keeps_the_snapshot_and_is_reported_as_an_error() {
+        net_only!();
+        let site = Site::start(vec![("/robots.txt", robots("")), ("/p", page("small"))]);
+        let home = Home::new(&site);
+        assert!(registered(&home.add(&site.url("/p"))));
+        site.set("/p", too_big());
+
+        let watch = home.poll();
+        assert_eq!(watch["snapshots"].as_array().map(Vec::len), Some(1));
+        assert_eq!(watch["consecutive_errors"], 1, "{watch}");
+    }
+
     #[test]
     fn registering_a_watch_on_a_disallowed_url_is_refused() {
         net_only!();
