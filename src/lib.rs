@@ -84,7 +84,6 @@ pub mod mfa;
 pub mod plugin;
 pub mod prefetch;
 pub mod rate_limit;
-// Crate-private until the operator approves the public surface (MIK-9960).
 /// Per-render SSRF proxy for browser renders; used by nab's own CLI only.
 #[doc(hidden)]
 pub mod render_proxy;
@@ -92,7 +91,6 @@ pub mod render_proxy;
 /// command and the library's browser renders; used by nab itself only.
 #[doc(hidden)]
 pub mod render_session;
-mod response_cache;
 pub mod security;
 pub mod session;
 pub mod site;
