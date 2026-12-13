@@ -200,7 +200,7 @@ fn auth_response(creds: Option<(String, String)>) -> Value {
 /// `clipboardSanitizedWrite` (names of the `PermissionType` enum that
 /// `Browser.grantPermissions` uses) are rejected as "Invalid
 /// `PermissionDescriptor` name".
-const DENIED_PERMISSIONS: [&str; 7] = [
+pub(crate) const DENIED_PERMISSIONS: [&str; 7] = [
     "geolocation",
     "notifications",
     "clipboard-read",
@@ -299,9 +299,11 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
 /// the context goes away with the connection that made it.
 #[must_use]
 pub(crate) fn proxied_context_params(proxy_server: &str) -> Value {
-    // Stub (MIK-11224 RED).
-    let _ = proxy_server;
-    Value::Null
+    json!({
+        "proxyServer": proxy_server,
+        "proxyBypassList": "<-loopback>",
+        "disposeOnDetach": true,
+    })
 }
 
 /// Creates the proxied browser context and a target inside it, keeping the
@@ -312,13 +314,8 @@ async fn render_target(
     proxy: &crate::render_proxy::RenderProxy,
     context_id: &mut Option<String>,
 ) -> Result<RenderedDom> {
-    // All of the context's traffic, loopback too, goes via nab's proxy:
-    // `<-loopback>` drops Chrome's built-in loopback bypass.
-    let context = json!({
-        "proxyServer": proxy.server(),
-        "proxyBypassList": "<-loopback>",
-        "disposeOnDetach": true,
-    });
+    // All of the context's traffic goes via nab's proxy.
+    let context = proxied_context_params(&proxy.server());
     let created = client
         .command("Target.createBrowserContext", context, None)
         .await?;
@@ -659,7 +656,7 @@ fn unadmitted_commit(commits: &[(String, String)], documents: &[DocumentRecord])
 }
 
 /// How long the browser gets to show its traffic really reaches the proxy.
-const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CHALLENGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How often the namespace check looks at the proxy while reading CDP frames.
 const CHALLENGE_POLL: Duration = Duration::from_millis(25);

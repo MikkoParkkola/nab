@@ -128,6 +128,138 @@ fn login_cookie_params(
         .build()
 }
 
+/// A CDP command given as a method name and JSON parameters, for the calls
+/// `render_session` already builds as JSON (one set of parameters for both).
+#[cfg(feature = "browser")]
+struct RawCdp {
+    method: &'static str,
+    params: serde_json::Value,
+}
+
+#[cfg(feature = "browser")]
+impl serde::Serialize for RawCdp {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.params.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "browser")]
+impl chromiumoxide::Method for RawCdp {
+    fn identifier(&self) -> chromiumoxide::types::MethodId {
+        self.method.into()
+    }
+}
+
+#[cfg(feature = "browser")]
+impl chromiumoxide::Command for RawCdp {
+    type Response = serde_json::Value;
+}
+
+/// The isolated browser context a credentialed login runs in: every request
+/// of every target in it goes through nab's own proxy, which is confined to
+/// the login origin before a credential is typed. The user's own context, and
+/// the session in it, is never used for a credential.
+#[cfg(feature = "browser")]
+struct ConfinedContext {
+    proxy: crate::render_proxy::RenderProxy,
+    context_id: String,
+}
+
+#[cfg(feature = "browser")]
+impl ConfinedContext {
+    /// Starts the proxy (which refuses a denied login target first), creates
+    /// the proxied context with the render path's own parameters, denies
+    /// downloads and sensitive permissions in it, and requires the proxy to
+    /// see the browser's traffic. Any failure leaves nothing behind.
+    async fn open(browser: &chromiumoxide::Browser, login_url: &str) -> Result<Self> {
+        let proxy =
+            crate::render_proxy::RenderProxy::start(crate::ssrf::SsrfPolicy::from_env(), login_url)
+                .await?;
+        let created = browser
+            .execute(RawCdp {
+                method: "Target.createBrowserContext",
+                params: crate::render_session::proxied_context_params(&proxy.server()),
+            })
+            .await
+            .context("failed to create the isolated login context")?;
+        let Some(context_id) = created.result["browserContextId"]
+            .as_str()
+            .map(str::to_owned)
+        else {
+            anyhow::bail!("the browser did not name the isolated login context");
+        };
+        let confined = Self { proxy, context_id };
+        if let Err(error) = confined.prepare(browser).await {
+            confined.close(browser).await;
+            return Err(error);
+        }
+        Ok(confined)
+    }
+
+    /// No downloads and no sensitive permission in the context.
+    async fn prepare(&self, browser: &chromiumoxide::Browser) -> Result<()> {
+        browser
+            .execute(RawCdp {
+                method: "Browser.setDownloadBehavior",
+                params: serde_json::json!({
+                    "behavior": "deny",
+                    "browserContextId": self.context_id,
+                }),
+            })
+            .await
+            .context("failed to deny downloads in the login context")?;
+        for name in crate::render_session::DENIED_PERMISSIONS {
+            let denied = browser
+                .execute(RawCdp {
+                    method: "Browser.setPermission",
+                    params: serde_json::json!({
+                        "permission": { "name": name },
+                        "setting": "denied",
+                        "browserContextId": self.context_id,
+                    }),
+                })
+                .await;
+            if let Err(error) = denied {
+                debug!("permission {name} not denied in the login context: {error}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Proves the browser's traffic reaches nab's proxy: a page in the
+    /// context asks for the proxy's per-login challenge URL and the proxy must
+    /// see it. A Chrome whose network is elsewhere would never pass this
+    /// proxy, so a credential would not be confined; the login is refused.
+    async fn confirm_reachable(&self, page: &chromiumoxide::Page) -> Result<()> {
+        let until = tokio::time::Instant::now() + crate::render_session::CHALLENGE_TIMEOUT;
+        let challenge = self.proxy.challenge_url();
+        let _ = tokio::time::timeout_at(until, page.goto(challenge)).await;
+        while !self.proxy.challenge_seen() {
+            if tokio::time::Instant::now() >= until {
+                anyhow::bail!(
+                    "the browser's network is not reachable from nab's proxy, so credentials were not typed"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(())
+    }
+
+    /// Ends the proxy and disposes of the context, whatever happened.
+    async fn close(self, browser: &chromiumoxide::Browser) {
+        let _ = self.proxy.shutdown().await;
+        let _ = browser
+            .execute(RawCdp {
+                method: "Target.disposeBrowserContext",
+                params: serde_json::json!({ "browserContextId": self.context_id }),
+            })
+            .await;
+    }
+}
+
 /// Chrome `DevTools` Protocol client for browser automation
 #[cfg(feature = "browser")]
 pub struct BrowserLogin {
@@ -198,7 +330,49 @@ impl BrowserLogin {
         }
         info!("Starting browser login for {}", host_label(url));
 
-        let (page, guard) = self.open_guarded().await?;
+        // Credentials are only ever typed in an isolated context whose whole
+        // network is nab's confined proxy; a login without credentials keeps
+        // the browser's current session.
+        let confined = match credential {
+            Some(_) => Some(self.open_confined(url).await?),
+            None => None,
+        };
+        let result = self.login_in(url, credential, confined.as_ref()).await;
+        if let Some(confined) = confined {
+            confined.close(&self.browser).await;
+        }
+        result
+    }
+
+    /// The isolated login context, with the proxy's reachability proven by a
+    /// throwaway page in it.
+    async fn open_confined(&self, url: &str) -> Result<ConfinedContext> {
+        let confined = ConfinedContext::open(&self.browser, url).await?;
+        let proven = async {
+            let probe = self.new_page_in(Some(&confined.context_id)).await?;
+            let reached = confined.confirm_reachable(&probe).await;
+            let _ = probe.close().await;
+            reached
+        }
+        .await;
+        match proven {
+            Ok(()) => Ok(confined),
+            Err(error) => {
+                confined.close(&self.browser).await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn login_in(
+        &self,
+        url: &str,
+        credential: Option<&Credential>,
+        confined: Option<&ConfinedContext>,
+    ) -> Result<Vec<Cookie>> {
+        let (page, guard) = self
+            .open_guarded(confined.map(|c| c.context_id.as_str()))
+            .await?;
         if let Err(err) = goto_guarded(&page, &guard, url).await {
             let _ = page.close().await;
             return Err(err);
@@ -217,7 +391,10 @@ impl BrowserLogin {
 
         // From here the tab is closed on any error, which also ends the Fetch
         // guard's listener.
-        match self.finish_login(&page, &guard, url, credential).await {
+        match self
+            .finish_login(&page, &guard, url, credential, confined)
+            .await
+        {
             Ok(cookies) => Ok(cookies),
             Err(err) => {
                 let _ = page.close().await;
@@ -235,13 +412,14 @@ impl BrowserLogin {
         guard: &SsrfFetchGuard,
         url: &str,
         credential: Option<&Credential>,
+        confined: Option<&ConfinedContext>,
     ) -> Result<Vec<Cookie>> {
         let watcher = match credential {
             Some(_) => Some(self.watch_popups(page, guard).await?),
             None => None,
         };
         let result = self
-            .finish_login_watched(page, guard, url, credential)
+            .finish_login_watched(page, guard, url, credential, confined)
             .await;
         if let Some(watcher) = watcher {
             watcher.abort();
@@ -289,9 +467,17 @@ impl BrowserLogin {
         guard: &SsrfFetchGuard,
         url: &str,
         credential: Option<&Credential>,
+        confined: Option<&ConfinedContext>,
     ) -> Result<Vec<Cookie>> {
         // If credentials provided, try to fill the form
         if let Some(cred) = credential {
+            // The barrier first: the proxy serves only the login origin and
+            // every connection admitted before is gone. Nothing is typed
+            // before it returns.
+            let Some(confined) = confined else {
+                anyhow::bail!("credentials were not typed: no confined login context");
+            };
+            confined.proxy.arm(url).await?;
             // From here a request to any other origin is refused.
             guard.arm_credentials(url);
             self.fill_login_form(page, url, cred).await?;
@@ -450,14 +636,14 @@ impl BrowserLogin {
         Self::dom_to_markdown(&rendered.html, url)
     }
 
-    /// Open `about:blank` with the SSRF Fetch guard armed, so no later
-    /// navigation or redirect hop on the page reaches a denied address.
-    async fn open_guarded(&self) -> Result<(chromiumoxide::Page, SsrfFetchGuard)> {
-        let page = self
-            .browser
-            .new_page("about:blank")
-            .await
-            .context("failed to open browser page")?;
+    /// Open `about:blank` (in `context`, the isolated login context, when
+    /// given) with the SSRF Fetch guard armed, so no later navigation or
+    /// redirect hop on the page reaches a denied address.
+    async fn open_guarded(
+        &self,
+        context: Option<&str>,
+    ) -> Result<(chromiumoxide::Page, SsrfFetchGuard)> {
+        let page = self.new_page_in(context).await?;
         match SsrfFetchGuard::arm(&page).await {
             Ok(guard) => Ok((page, guard)),
             Err(err) => {
@@ -465,6 +651,17 @@ impl BrowserLogin {
                 Err(err)
             }
         }
+    }
+
+    /// A blank page in `context` (the user's default context when `None`).
+    async fn new_page_in(&self, context: Option<&str>) -> Result<chromiumoxide::Page> {
+        use chromiumoxide::cdp::browser_protocol::target::CreateTargetParams;
+        let mut params = CreateTargetParams::new("about:blank");
+        params.browser_context_id = context.map(Into::into);
+        self.browser
+            .new_page(params)
+            .await
+            .context("failed to open browser page")
     }
 
     /// Convert rendered DOM `html` to screened markdown.
