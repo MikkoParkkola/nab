@@ -894,6 +894,13 @@ fn proxy_env_var() -> Option<&'static str> {
         .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
 }
 
+/// The proxy URL from the environment, by the same selection as
+/// [`proxy_env_var`]: what makes the browser render and the llms.txt lookup
+/// unsafe to offer.
+fn env_proxy() -> Option<String> {
+    proxy_env_var().and_then(|name| std::env::var(name).ok())
+}
+
 /// The first option on this fetch that the render path would not honour. The
 /// render is a plain GET through the browser: it ignores a proxy or Tor, from
 /// a flag or the environment (and would expose the caller's address), sends
