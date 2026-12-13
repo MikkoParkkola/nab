@@ -4274,6 +4274,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conditional_request_headers_do_not_follow_a_cross_origin_redirect() {
+        // Watch registration and polling send these two per request; a
+        // validator names a resource at the first origin and means nothing at,
+        // and can fingerprint the caller to, the second.
+        if environment_proxies_loopback() {
+            return;
+        }
+        let seen = Arc::new(Mutex::new(String::new()));
+        let seen_by_target = Arc::clone(&seen);
+        let (target_base, target_server) = spawn_test_server(1, move |request| {
+            *seen_by_target.lock().unwrap() = request.to_ascii_lowercase();
+            TestResponse::ok("fresh", "text/plain")
+        })
+        .await;
+        let target_addr = addr_of(&target_base);
+        let target_url = format!("http://target.test:{}/final", target_addr.port());
+        let (origin_base, origin_server) = spawn_test_server(1, move |request| {
+            let request = request.to_ascii_lowercase();
+            assert!(request.contains("if-none-match: \"etag-1\""), "{request}");
+            assert!(request.contains("if-modified-since:"), "{request}");
+            TestResponse::redirect(&target_url)
+        })
+        .await;
+        let origin_addr = addr_of(&origin_base);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::IF_NONE_MATCH,
+            "\"etag-1\"".parse().unwrap(),
+        );
+        headers.insert(
+            reqwest::header::IF_MODIFIED_SINCE,
+            "Sat, 01 Jan 2028 00:00:00 GMT".parse().unwrap(),
+        );
+        let resolver = two_host_resolver(origin_addr, target_addr);
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let mut notice = Vec::new();
+        client
+            .request_safe_to(
+                &format!("http://origin.test:{}/start", origin_addr.port()),
+                SafeRequestOptions {
+                    headers,
+                    ..SafeRequestOptions::default()
+                },
+                resolver.clone(),
+                resolver,
+                &mut notice,
+            )
+            .await
+            .unwrap();
+
+        let request = seen.lock().unwrap().clone();
+        assert!(!request.contains("if-none-match"), "{request}");
+        assert!(!request.contains("if-modified-since"), "{request}");
+        assert!(!request.contains("etag-1"), "{request}");
+        let line = String::from_utf8(notice).unwrap();
+        assert!(line.contains("if-modified-since, if-none-match"), "{line}");
+        origin_server.await.unwrap();
+        target_server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn socks_proxy_safe_path_uses_no_redirect_proxy_client() {
         let proxy_seen = Arc::new(Mutex::new(Vec::<u8>::new()));
         let proxy_seen_for_server = Arc::clone(&proxy_seen);
