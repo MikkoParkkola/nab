@@ -40,6 +40,8 @@ pub mod google;
 pub mod hackernews;
 pub mod lesswrong;
 pub mod linkedin;
+#[doc(hidden)]
+pub mod llms_txt;
 mod nordic;
 pub mod rules;
 pub mod substack;
