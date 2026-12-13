@@ -839,6 +839,18 @@ fn extraction_exit_error(
     None
 }
 
+/// The server's own text the output will show, decided up front.
+fn decide_output_text(
+    content_type: &str,
+    headers: &[(String, String)],
+    show_headers: bool,
+    url: &str,
+) -> Result<String> {
+    // Stub (MIK-8749 RED): nothing is screened.
+    let _ = (headers, show_headers, url);
+    Ok(content_type.to_owned())
+}
+
 /// The `name=value` of each Set-Cookie header, as it may be printed.
 fn set_cookie_lines(set_cookies: &[String]) -> Result<Vec<String>> {
     // Stub (MIK-8749 RED): the server's text as it came.
