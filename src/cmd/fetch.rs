@@ -624,16 +624,22 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // fails with the next step. It is decided before anything is printed,
     // saved or sent to hebb (cookie output, `-o` files, raw HTML and link
     // lists included), so a rejected response leaks none of them.
-    let waf = decide_waf(
-        cfg,
-        challenge.as_ref(),
-        &content_type,
-        &body_bytes,
-        &raw_text,
-        session_cookies,
-        markdown && !cfg.links,
-    )
-    .await?;
+    // A rate limit is a final answer, so neither automatic render takes it, even
+    // when its page also carries a challenge widget.
+    let waf = if is_rate_limited(status.as_u16(), &raw_text) {
+        WafOutcome::Continue
+    } else {
+        decide_waf(
+            cfg,
+            challenge.as_ref(),
+            &content_type,
+            &body_bytes,
+            &raw_text,
+            session_cookies,
+            markdown && !cfg.links,
+        )
+        .await?
+    };
     let vendor = challenge.as_ref().map_or("WAF", challenge_vendor);
     let render = || async {
         diag!("   {vendor} challenge: rendering through the configured CDP browser…");
@@ -1278,6 +1284,18 @@ struct RouteResult {
     notice: Option<String>,
     /// The screened render, when it ran and recovered the page.
     page: Option<super::browser::RenderedPage>,
+}
+
+/// Whether the response is a rate limit by its own evidence (status and
+/// wording), whatever else its page carries.
+fn is_rate_limited(status: u16, body: &str) -> bool {
+    status == 429
+        && nab::content::response_classifier::classify_http_response(status, body).is_some_and(
+            |diagnostic| {
+                diagnostic.kind
+                    == nab::content::response_classifier::ResponseDiagnosticKind::RateLimited
+            },
+        )
 }
 
 /// Whether this fetch's output is a candidate for a class-driven render: an
@@ -2617,9 +2635,10 @@ mod tests {
         PROXY_ENV_VARS, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, browser_config,
         build_client, build_fetch_diagnostics, challenge_page_is_empty, class_route,
         class_route_applies, cookie_load_notice, cookie_report, emptied_sections_diagnostic,
-        enrich_with_ocr_using, gate_page_is_whole, json_output, llms_substitute, llms_txt_applies,
-        media_fallback_notice, render_availability, render_blocker, rendered_challenge_message,
-        resolve_waf, route_class_render, session_cookies_sent, still_a_challenge, waf_outcome,
+        enrich_with_ocr_using, gate_page_is_whole, is_rate_limited, json_output, llms_substitute,
+        llms_txt_applies, media_fallback_notice, render_availability, render_blocker,
+        rendered_challenge_message, resolve_waf, route_class_render, session_cookies_sent,
+        still_a_challenge, waf_outcome,
     };
 
     /// A plain `GET` of one URL with every option at its default.
@@ -4209,5 +4228,14 @@ mod tests {
         ] {
             assert!(gate_page_is_whole(gate), "{gate}");
         }
+    }
+
+    #[test]
+    fn a_rate_limit_is_final_for_both_automatic_renders() {
+        let widget = "<html><body><h1>Too many requests</h1><p>You are being rate limited.</p><div class='cf-turnstile'></div><script src='turnstile.js'></script></body></html>";
+        assert!(is_rate_limited(429, widget));
+        assert!(!is_rate_limited(200, widget));
+        let vercel = "<html><title>Vercel Security Checkpoint</title><body>We're verifying your browser</body></html>";
+        assert!(!is_rate_limited(429, vercel), "a checkpoint is a challenge");
     }
 }
