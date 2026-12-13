@@ -85,8 +85,12 @@ struct Section {
 /// 1. Split on heading boundaries (`#`…`######`).
 /// 2. Score each section with BM25-lite against query terms.
 /// 3. Always keep the first section and any section containing a diff marker.
-/// 4. Keep the top 20 % of remaining sections by score (min 3, max 10 total).
-/// 5. Replace consecutive dropped sections with a single omitted-section marker.
+/// 4. Keep the best-scoring sections that match a query term, up to 20 % of the
+///    sections (at least 3, at most 10 in total, counting the always-kept ones).
+///    The quota is a ceiling: sections that match nothing are never added to
+///    reach it.
+/// 5. When no section matches at all, say so after the kept sections.
+/// 6. Replace consecutive dropped sections with a single omitted-section marker.
 #[must_use]
 pub fn extract_focused(markdown: &str, query: &str) -> FocusResult {
     let query = truncate_query(query);
@@ -105,9 +109,18 @@ pub fn extract_focused(markdown: &str, query: &str) -> FocusResult {
         };
     }
 
-    let keep_mask = build_keep_mask(&sections, query);
-    assemble_output(sections, &keep_mask, total)
+    let (keep_mask, matched) = build_keep_mask(&sections, query);
+    let mut result = assemble_output(sections, &keep_mask, total);
+    if !matched {
+        // Nothing scored: say so, instead of leaving unrelated text to be read
+        // as an answer to the query.
+        result.markdown.push_str(NO_MATCH_NOTE);
+    }
+    result
 }
+
+/// Appended when no section contains a query term.
+const NO_MATCH_NOTE: &str = "\n[No passage matches the query.]\n";
 
 // ── Section splitting ─────────────────────────────────────────────────────────
 
@@ -292,13 +305,15 @@ fn bm25_score(tokens: &[String], query_terms: &[String], idf: &[f64], avg_len: f
 
 // ── Keep mask ─────────────────────────────────────────────────────────────────
 
-/// Build a boolean mask of which sections to keep.
+/// Build a boolean mask of which sections to keep, and whether any section
+/// matched a query term at all.
 ///
 /// Always keeps index 0 (intro / page title) and any section with a diff marker.
-/// Remaining quota is filled by top BM25-scored sections.
-fn build_keep_mask(sections: &[Section], query: &str) -> Vec<bool> {
+/// Remaining quota is filled by the top BM25-scored sections that match.
+fn build_keep_mask(sections: &[Section], query: &str) -> (Vec<bool>, bool) {
     let query_terms = tokenise(query);
     let scores = score_sections(sections, &query_terms);
+    let matched = scores.iter().any(|&score| score > 0.0);
 
     let n = sections.len();
     let quota = compute_quota(n);
@@ -319,15 +334,17 @@ fn build_keep_mask(sections: &[Section], query: &str) -> Vec<bool> {
     let from_ranked = quota.saturating_sub(auto_kept);
 
     if from_ranked == 0 {
-        return keep;
+        return (keep, matched);
     }
 
-    // Rank non-auto-kept sections by score descending.
+    // Rank the non-auto-kept sections by score, best first. Only a section that
+    // actually matches a query term can be ranked in: filling the quota with
+    // zero-score sections would return unrelated text as if it were an answer.
     let mut ranked: Vec<(f64, usize)> = scores
         .iter()
         .enumerate()
         .skip(1)
-        .filter(|&(idx, _)| !keep[idx])
+        .filter(|&(idx, &score)| !keep[idx] && score > 0.0)
         .map(|(idx, &score)| (score, idx))
         .collect();
 
@@ -337,7 +354,7 @@ fn build_keep_mask(sections: &[Section], query: &str) -> Vec<bool> {
         keep[*idx] = true;
     }
 
-    keep
+    (keep, matched)
 }
 
 /// Compute how many sections to keep from the corpus of `n`.
@@ -848,10 +865,9 @@ mod tests {
         ]);
         let result = extract_focused(&md, "authentication bearer");
         let kept = result.total_sections - result.omitted_sections;
-        assert!(
-            kept >= MIN_KEEP,
-            "kept={kept} must be >= MIN_KEEP={MIN_KEEP}"
-        );
+        // MIK-9960: the quota is a ceiling, not a floor. The first section and
+        // the one section that mentions "bearer" are all that remain.
+        assert_eq!(kept, 2, "kept={kept}:\n{}", result.markdown);
         assert!(
             kept <= MAX_KEEP,
             "kept={kept} must be <= MAX_KEEP={MAX_KEEP}"
