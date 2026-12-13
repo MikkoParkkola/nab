@@ -46,7 +46,11 @@ fn post_2025(child: &mut HttpChild, session: &str, message: &Value) -> Observed 
 }
 
 fn init_stdio() -> Result<StdioChild, String> {
-    let mut child = StdioChild::start();
+    init_stdio_allow(None)
+}
+
+fn init_stdio_allow(allow: Option<&str>) -> Result<StdioChild, String> {
+    let mut child = StdioChild::start_allow(allow);
     let exchange = child.exchange(
         &wire::initialize(wire::V2025, Field::Absent, json!({})),
         wire::TWO,
@@ -317,12 +321,20 @@ fn tp_r4() {
 }
 
 fn r4() -> Check {
-    let listener = DualListener::bind_loopback(wire::BATCH_BODY)?;
-    check::both(r4_http(&listener), r4_stdio(&listener))
+    // The watch's first fetch is guarded: loopback is refused, so the fixture
+    // is on the routed address, allowed through the environment (MIK-11358).
+    if !crate::net_cases::enabled() {
+        return crate::net_cases::idle();
+    }
+    let (listener, allow) = crate::net_cases::routed_listener(wire::BATCH_BODY)?;
+    check::both(
+        r4_http(&listener, allow.as_deref()),
+        r4_stdio(&listener, allow.as_deref()),
+    )
 }
 
-fn r4_http(listener: &DualListener) -> Check {
-    let mut child = HttpChild::start();
+fn r4_http(listener: &DualListener, allow: Option<&str>) -> Check {
+    let mut child = HttpChild::start_allow(allow);
     let session = crate::http_cases::open_2025(&mut child)?;
     let id = create_http(&mut child, &session, &listener.url())?;
     let list = child.post(
@@ -341,8 +353,8 @@ fn r4_http(listener: &DualListener) -> Check {
     ])
 }
 
-fn r4_stdio(listener: &DualListener) -> Check {
-    let mut child = init_stdio()?;
+fn r4_stdio(listener: &DualListener, allow: Option<&str>) -> Check {
+    let mut child = init_stdio_allow(allow)?;
     let id = create_stdio(&mut child, &listener.url())?;
     let list = child.exchange(
         &wire::resources_list(wire::id_num(), Field::Value(wire::V2026), Caps::Empty),

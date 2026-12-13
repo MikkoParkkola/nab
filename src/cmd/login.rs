@@ -106,7 +106,13 @@ fn needs_parent_login(error: &anyhow::Error) -> bool {
 
 /// Create HTTP client with cookie support and return cookie header.
 fn create_login_client(cookies: &str, url: &str) -> Result<(AcceleratedClient, Option<String>)> {
-    let client = AcceleratedClient::new()?;
+    // Guarded (MIK-11358): connections and redirect hops, the credential POST
+    // included, are vetted under the environment's SSRF policy.
+    let client = AcceleratedClient::new_guarded(
+        nab::SsrfPolicy::from_env(),
+        nab::Redirects::Follow,
+        &nab::Route::Environment,
+    )?;
 
     let domain = super::extract_domain(url);
 

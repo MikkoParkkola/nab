@@ -314,9 +314,15 @@ async fn initial_fetch(
     selector: Option<&str>,
     options: &WatchOptions,
 ) -> Result<(Option<String>, Option<String>, Option<WatchSnapshot>)> {
-    let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-        .user_agent(poller::WATCH_USER_AGENT)
-        .timeout(Duration::from_secs(30))
+    let guard = poller::watch_guard();
+    guard.check_url_str(url)?;
+    let client = guard
+        .guarded(
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                .user_agent(poller::WATCH_USER_AGENT)
+                .timeout(Duration::from_secs(30)),
+            10,
+        )
         .build()?;
 
     let resp = client
@@ -362,9 +368,15 @@ async fn load_initial_content(
     selector: Option<&str>,
     options: &WatchOptions,
 ) -> Result<String> {
-    let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-        .user_agent(poller::WATCH_USER_AGENT)
-        .timeout(Duration::from_secs(30))
+    let guard = poller::watch_guard();
+    guard.check_url_str(url)?;
+    let client = guard
+        .guarded(
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                .user_agent(poller::WATCH_USER_AGENT)
+                .timeout(Duration::from_secs(30)),
+            10,
+        )
         .build()?;
 
     let body = client.get(url).send().await?.bytes().await?;
