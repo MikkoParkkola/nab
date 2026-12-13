@@ -99,10 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--headers`. A page with `gokuProps` is replayed as before. The header
   counts however much text the response holds, and `--waf-mode replay`, `js`
   and `browser` end with the same named error instead of a solver error or the
-  challenge as output. When `nab fetch`
-  judges a detected challenge, a body that cannot be converted to text now
-  counts as having no text (it used to stop the fetch with the conversion
-  error); a page that is let through still reports that error.
+  challenge as output.
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
   content" or a "vendor not implemented" line. With a CDP endpoint configured
