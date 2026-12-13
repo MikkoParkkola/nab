@@ -57,8 +57,10 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
     )));
     let mut handles = Vec::new();
 
-    // One robots.txt answer per origin for the whole run, an unreachable one
-    // included: the run does not ask a server that failed once again.
+    // A robots.txt answer is kept for the whole run, an unreachable one
+    // included, so the run does not ask a server that failed once again. The
+    // cache holds at most 4096 origins: past that, an origin it dropped is
+    // asked again.
     let run = Duration::from_hours(24);
     let gate = Arc::new(Gate {
         semaphore,
@@ -313,10 +315,7 @@ fn response_entry(
 /// A batch entry for a URL robots.txt kept from being requested. `target` is
 /// the URL that was refused: the entry's own, or a redirect's.
 fn skipped_entry(url: &str, target: &str, reason: Reason) -> serde_json::Value {
-    let skipped = match reason {
-        Reason::Disallowed => "robots.txt",
-        Reason::Unreachable => "robots.txt unreachable",
-    };
+    let skipped = reason.label();
     let mut entry = serde_json::json!({"url": url, "status": null, "skipped": skipped});
     if target != url {
         entry["target"] = target.into();

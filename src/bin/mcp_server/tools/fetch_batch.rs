@@ -3,7 +3,7 @@
 use std::fmt::Write as FmtWrite;
 use std::time::{Duration, Instant};
 
-use nab::robots::{Checked, Reason, RobotsCache, fetch_checked, no_pace};
+use nab::robots::{Checked, RobotsCache, fetch_checked, no_pace};
 use nab::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent, schema_utils::CallToolError};
@@ -18,10 +18,9 @@ const MAX_REDIRECTS: u32 = 10;
 
 #[mcp_tool(
     name = "fetch_batch",
-    description = "Fetch multiple URLs in parallel with HTTP/2 multiplexing.
+    description = "Fetch multiple URLs concurrently.
 
-Uses connection pooling and multiplexing for maximum efficiency.
-All URLs are fetched concurrently.
+Each URL's robots.txt is read first; a URL it disallows for nab is not requested and comes back with status null and a `skipped` field. Redirects are followed hop by hop, each under the SSRF policy.
 
 Returns: Results for each URL with timing.",
     read_only_hint = true,
@@ -109,10 +108,7 @@ impl FetchBatchTool {
                         format!("skipped: {why} ({target})")
                     };
                     let _ = writeln!(output, "{note}\n");
-                    let skipped = match reason {
-                        Reason::Disallowed => "robots.txt",
-                        Reason::Unreachable => "robots.txt unreachable",
-                    };
+                    let skipped = reason.label();
                     structured_items.push(serde_json::json!({
                         "url": url,
                         "status": null,

@@ -322,10 +322,12 @@ pub enum Reason {
 
 impl Reason {
     /// The value of a skipped entry's `skipped` field in a report.
-    // RED stub.
     #[must_use]
     pub fn label(self) -> &'static str {
-        ""
+        match self {
+            Self::Disallowed => "robots.txt",
+            Self::Unreachable => "robots.txt unreachable",
+        }
     }
 
     /// The words reports use.
@@ -618,6 +620,10 @@ fn make_room(slots: &mut HashMap<String, Slot>, capacity: usize) -> bool {
 }
 
 fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {
+    // The robots.txt itself is always fetchable, whatever the policy.
+    if path == "/robots.txt" || path.starts_with("/robots.txt?") {
+        return Verdict::Allowed;
+    }
     match robots {
         None => Verdict::Skipped(Reason::Unreachable),
         Some(robots) if robots.allows(agent, path) => Verdict::Allowed,
@@ -626,10 +632,10 @@ fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {
 }
 
 /// Whether the status of a robots.txt response alone decides its answer, so
-/// its body is not read.
-// RED stub: only a 4xx.
+/// its body is not read: a 4xx (no file) and a 3xx that ended the redirect
+/// chain (no usable `Location`, or a 304).
 fn status_decides(status: reqwest::StatusCode) -> bool {
-    status.is_client_error()
+    status.is_client_error() || status.is_redirection()
 }
 
 /// What a caller does before each request it sends (the per-domain rate
