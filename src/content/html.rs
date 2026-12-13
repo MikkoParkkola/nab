@@ -575,7 +575,7 @@ const MAX_SHELL_MARKDOWN_CHARS: usize = 200;
 /// exit check share. A mount element that already holds text is a page served
 /// readable, whatever framework marker it also carries.
 #[must_use]
-pub fn is_empty_client_spa_shell(html: &str, markdown: &str) -> bool {
+pub(crate) fn is_empty_client_spa_shell(html: &str, markdown: &str) -> bool {
     looks_like_client_spa_shell(html)
         && markdown.trim().chars().count() < MAX_SHELL_MARKDOWN_CHARS
         && !mount_is_populated(html)

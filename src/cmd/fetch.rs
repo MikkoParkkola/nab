@@ -1316,26 +1316,9 @@ fn session_cookies_sent(initial_cookie_header: &str, fallback_supplied: bool) ->
 /// size standard the WAF route uses for an empty challenge page, and what
 /// text it has reads like a gate. A short pricing page is not one.
 fn gate_page_is_whole(markdown: &str) -> bool {
-    const GATE_WORDS: [&str; 12] = [
-        "verify you are human",
-        "are you a robot",
-        "checking your browser",
-        "captcha",
-        "just a moment",
-        "sign in",
-        "log in",
-        "login",
-        "authentication required",
-        "please authenticate",
-        "enter your password",
-        "forgot your password",
-    ];
     let text = markdown.trim();
-    if text.chars().count() >= MIN_CHALLENGE_PAGE_TEXT_CHARS {
-        return false;
-    }
-    let lower = text.to_lowercase();
-    GATE_WORDS.iter().any(|word| lower.contains(word))
+    text.chars().count() < MIN_CHALLENGE_PAGE_TEXT_CHARS
+        && nab::content::response_classifier::reads_like_gate(text)
 }
 
 /// Whether the classification asks for a render: a thin, obfuscated or shell
