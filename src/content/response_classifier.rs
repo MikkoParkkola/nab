@@ -308,11 +308,9 @@ pub fn classify_response(analysis: ResponseAnalysis<'_>) -> ResponseClassificati
         });
     }
 
-    if super::html::looks_like_client_spa_shell(analysis.body)
-        && !super::html::mount_is_populated(analysis.body)
-        && analysis
-            .markdown
-            .is_some_and(|markdown| markdown.trim().chars().count() < 200)
+    if analysis
+        .markdown
+        .is_some_and(|markdown| super::html::is_empty_client_spa_shell(analysis.body, markdown))
     {
         classification.push(ResponseSignal {
             class: ResponseClass::ThinContent,

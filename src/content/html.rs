@@ -570,6 +570,17 @@ pub fn looks_like_client_spa_shell(html: &str) -> bool {
 /// Extracted text under this many characters is a shell's title and nothing more.
 const MAX_SHELL_MARKDOWN_CHARS: usize = 200;
 
+/// Whether `html` is an Angular/Vue-style client-rendered shell with next to no
+/// extracted text: the one predicate the routing, the recovery check and the
+/// exit check share. A mount element that already holds text is a page served
+/// readable, whatever framework marker it also carries.
+#[must_use]
+pub fn is_empty_client_spa_shell(html: &str, markdown: &str) -> bool {
+    looks_like_client_spa_shell(html)
+        && markdown.trim().chars().count() < MAX_SHELL_MARKDOWN_CHARS
+        && !mount_is_populated(html)
+}
+
 /// Detect an Angular/Vue-style empty app shell whose extracted markdown is
 /// just the document title.
 ///
@@ -577,10 +588,7 @@ const MAX_SHELL_MARKDOWN_CHARS: usize = 200;
 /// index.html never reaches the 5 KB thin-content floor).
 #[must_use]
 pub fn detect_empty_spa_shell(html: &str, markdown: &str) -> Option<String> {
-    if !looks_like_client_spa_shell(html) {
-        return None;
-    }
-    if markdown.trim().chars().count() >= MAX_SHELL_MARKDOWN_CHARS {
+    if !is_empty_client_spa_shell(html, markdown) {
         return None;
     }
     Some(format!(
@@ -659,9 +667,9 @@ fn mount_element_state(document: &scraper::Html) -> MountState {
         .expect("static mount selector");
     let mut state = MountState::Absent;
     for element in document.select(&mounts) {
-        let has_text = element.text().any(|text| !text.trim().is_empty());
-        let has_children = element.children().any(|child| child.value().is_element());
-        if has_text || has_children {
+        // Readable text is the evidence: a spinner or a skeleton is a child
+        // element too, and the page behind it is still empty.
+        if element.text().any(|text| !text.trim().is_empty()) {
             return MountState::Populated;
         }
         state = MountState::Empty;
