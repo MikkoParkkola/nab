@@ -1899,7 +1899,10 @@ mod tests {
     use super::{
         FetchOcrEnricher, FetchResponse, FileOutput, TOR_PROXY_URL, build_client,
         build_fetch_diagnostics, emptied_sections_diagnostic, enrich_with_ocr_using, json_output,
+        ocr_then_screen, screen_header_value, screen_title, screened_headings, screened_snapshot,
     };
+    use nab::content::diff::ContentSnapshot;
+    use std::time::SystemTime;
 
     /// Runs `enrich_with_ocr_using` and returns the output with the number of
     /// times the OCR enricher was constructed (the engine is built with it).
