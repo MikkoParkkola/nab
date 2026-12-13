@@ -7,11 +7,12 @@ The bump-fingerprint workflow downloads the vendors' version JSON and calls:
 
 The Chrome and Firefox lists of the `Default` block are rewritten and the
 "Last refreshed" stamp moves to today. Nothing is written when no version
-changed.
+changed. `BUMP_FINGERPRINT_TODAY` (YYYY-MM-DD) overrides the stamp, for tests.
 """
 
 import datetime
 import json
+import os
 import re
 import sys
 
@@ -40,15 +41,30 @@ def firefox_lines(payload):
     return newest, [f'{INDENT}"{newest - i}.0".into(),' for i in range(FIREFOX_KEEP)]
 
 
+LIST_CLOSER = "            ],\n"
+
+
+def replace_list(source, field, lines):
+    """Replace one list body: the lines between its `vec![` and the next `],`.
+
+    The list must appear exactly once and have its own closer, or the run
+    stops: a bump that cannot find a field must fail, not edit around it.
+    """
+    opener = f"            {field}: vec![\n"
+    found = source.count(opener)
+    if found != 1:
+        raise SystemExit(f"{field}: expected exactly one list, found {found}")
+    start = source.index(opener) + len(opener)
+    end = source.find(LIST_CLOSER, start)
+    if end < 0:
+        raise SystemExit(f"{field}: the list has no closing line")
+    return source[:start] + "\n".join(lines) + "\n" + source[end:]
+
+
 def rewrite(source, chrome, firefox):
-    """Replace each list body: from its `vec![` line to the closing `],`."""
-    for field, lines in (("chrome", chrome), ("firefox", firefox)):
-        pattern = (
-            rf"(            {field}: vec!\[)\n(?:[ \t]+[^\n]+\n)+(            \],)"
-        )
-        body = "\n".join(lines)
-        source = re.sub(pattern, lambda m: f"{m.group(1)}\n{body}\n{m.group(2)}", source)
-    return source
+    """The source with the Chrome and Firefox lists replaced, Safari untouched."""
+    source = replace_list(source, "chrome", chrome)
+    return replace_list(source, "firefox", firefox)
 
 
 def main(argv):
@@ -66,7 +82,9 @@ def main(argv):
     if after == before:
         print("versions unchanged")
         return 0
-    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    today = os.environ.get("BUMP_FINGERPRINT_TODAY") or datetime.datetime.now(
+        datetime.timezone.utc
+    ).strftime("%Y-%m-%d")
     after = re.sub(r"(Last refreshed: )\d{4}-\d{2}-\d{2}", rf"\g<1>{today}", after)
     with open(source_path, "w") as handle:
         handle.write(after)

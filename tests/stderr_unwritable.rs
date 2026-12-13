@@ -88,34 +88,9 @@ fn fingerprint_survives_a_full_disk_stderr() {
     fingerprint_survives(Sink::DevFull);
 }
 
-/// A one-shot HTTP proxy answering the first request with `body`.
-fn serve_once(body: &'static str) -> String {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy");
-    let address = listener.local_addr().expect("proxy address");
-    std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept request");
-        let mut request = Vec::new();
-        let mut chunk = [0_u8; 1024];
-        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-            let read = stream.read(&mut chunk).expect("read request");
-            assert!(read > 0, "request ended early");
-            request.extend_from_slice(&chunk[..read]);
-        }
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write response");
-    });
-    format!("http://{address}")
-}
-
 /// A proxied `nab fetch --format json` of `body`, in `profile`.
 fn fetch_json(profile: &Path, body: &'static str, extra: &[&str], sink: Sink) -> Output {
-    let proxy = serve_once(body);
+    let proxy = serve_forever(body);
     let mut args = vec![
         "fetch",
         "--cookies",
@@ -184,7 +159,7 @@ fn a_diff_that_cannot_be_written_fails_and_keeps_the_baseline() {
 #[test]
 fn a_closed_stdout_is_still_a_quiet_success() {
     let profile = tempfile::tempdir().expect("profile dir");
-    let proxy = serve_once("hello");
+    let proxy = serve_forever("hello");
     let (reader, writer) = std::io::pipe().expect("create pipe");
     drop(reader);
     let output = command(

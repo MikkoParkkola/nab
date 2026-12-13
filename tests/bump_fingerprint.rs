@@ -2,14 +2,25 @@
 //! (MIK-11367). The workflow runs scripts/bump_fingerprint.py; this runs the
 //! same script on a copy of the real source file with fixture versions, so a
 //! rewrite that deletes a field, or leaves the list unchanged, fails here
-//! before it reaches a weekly bump.
+//! before it reaches a weekly bump. The fixture versions are newer than any
+//! real ones, and the assertions compare against the file as it is, so a bump
+//! that lands in the repository does not break the test.
 
 #![cfg(unix)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn rewritten(dir: &Path) -> String {
+const TODAY: &str = "2099-01-02";
+const CLOSER: &str = "            ],\n";
+
+struct Run {
+    original: String,
+    rewritten: String,
+    target: PathBuf,
+}
+
+fn run(dir: &Path) -> Run {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fingerprint/autoupdate.rs");
     let target = dir.join("autoupdate.rs");
     std::fs::copy(&source, &target).expect("copy the real source file");
@@ -17,69 +28,110 @@ fn rewritten(dir: &Path) -> String {
     std::fs::write(
         &chrome,
         r#"{"versions":[
-            {"version":"210.0.1.2"},{"version":"210.0.1.1"},{"version":"209.0.5.5"},
-            {"version":"208.0.4.4"},{"version":"207.0.3.3"},{"version":"206.0.2.2"},
-            {"version":"205.0.1.1"},{"version":"204.0.1.1"}]}"#,
+            {"version":"910.0.1.2"},{"version":"910.0.1.1"},{"version":"909.0.5.5"},
+            {"version":"908.0.4.4"},{"version":"907.0.3.3"},{"version":"906.0.2.2"},
+            {"version":"905.0.1.1"},{"version":"904.0.1.1"}]}"#,
     )
     .expect("write chrome fixture");
     let firefox = dir.join("firefox.json");
-    std::fs::write(&firefox, r#"{"LATEST_FIREFOX_VERSION":"230.0.1"}"#)
+    std::fs::write(&firefox, r#"{"LATEST_FIREFOX_VERSION":"930.0.1"}"#)
         .expect("write firefox fixture");
     let output = Command::new("python3")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/bump_fingerprint.py"))
         .args([&target, &chrome, &firefox])
+        .env("BUMP_FINGERPRINT_TODAY", TODAY)
         .output()
         .expect("run python3");
     assert!(output.status.success(), "{output:?}");
-    std::fs::read_to_string(&target).expect("read the rewritten file")
+    Run {
+        original: std::fs::read_to_string(&source).expect("read the original"),
+        rewritten: std::fs::read_to_string(&target).expect("read the rewritten file"),
+        target,
+    }
 }
 
-fn count(text: &str, needle: &str) -> usize {
-    text.matches(needle).count()
+/// The lines of `field`'s list in `text`: between its `vec![` and its closer.
+fn list<'a>(text: &'a str, field: &str) -> &'a str {
+    let opener = format!("            {field}: vec![\n");
+    assert_eq!(text.matches(&opener).count(), 1, "{field} must appear once");
+    let start = text.find(&opener).expect("the list") + opener.len();
+    let end = start + text[start..].find(CLOSER).expect("the list's closer");
+    &text[start..end]
 }
 
 #[test]
-fn a_bump_updates_chrome_and_firefox_and_keeps_every_field() {
+fn a_bump_updates_chrome_and_firefox_and_keeps_safari() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let text = rewritten(dir.path());
+    let run = run(dir.path());
 
-    // Each list appears once, and Chrome and Firefox carry the fixture versions.
-    for field in ["chrome: vec![", "firefox: vec![", "safari: vec!["] {
-        assert_eq!(count(&text, field), 1, "{field} must appear exactly once");
-    }
-    assert!(text.contains(r#"("210".into(), "210.0.1.2".into()),"#));
-    assert!(text.contains(r#"("206".into(), "206.0.2.2".into()),"#));
-    assert!(!text.contains(r#"("205".into()"#), "only the newest five Chrome majors");
-    assert!(!text.contains(r#"("159".into()"#), "the old Chrome list is gone");
-    for version in ["230.0", "229.0", "228.0", "227.0"] {
-        assert!(text.contains(&format!("\"{version}\".into(),")), "{version}");
-    }
-    assert!(!text.contains(r#""162.0".into(),"#), "the old Firefox list is gone");
+    let chrome: Vec<&str> = list(&run.rewritten, "chrome").lines().collect();
+    assert_eq!(
+        chrome,
+        [
+            r#"                ("910".into(), "910.0.1.2".into()),"#,
+            r#"                ("909".into(), "909.0.5.5".into()),"#,
+            r#"                ("908".into(), "908.0.4.4".into()),"#,
+            r#"                ("907".into(), "907.0.3.3".into()),"#,
+            r#"                ("906".into(), "906.0.2.2".into()),"#,
+        ]
+    );
+    let firefox: Vec<&str> = list(&run.rewritten, "firefox").lines().collect();
+    assert_eq!(
+        firefox,
+        [
+            r#"                "930.0".into(),"#,
+            r#"                "929.0".into(),"#,
+            r#"                "928.0".into(),"#,
+            r#"                "927.0".into(),"#,
+        ]
+    );
+    // Safari is not a bumped field: its list is exactly what it was.
+    assert_eq!(
+        list(&run.rewritten, "safari"),
+        list(&run.original, "safari")
+    );
+    assert!(!list(&run.rewritten, "safari").is_empty());
 
-    // Safari is not a bumped field: its list is kept as it was.
-    assert!(text.contains(r#"("18.5".into(), "620.1.16".into()),"#));
-    assert!(text.contains(r#"("18.2".into(), "619.1.15".into()),"#));
-
-    // The default block still has its three closers, and the date moved.
-    assert_eq!(count(&text, "\n            ],\n"), 3, "list closers");
-    assert!(!text.contains("Last refreshed: 2026-12-09"), "date not stamped");
+    // The three lists still close, and the stamp moved.
+    assert_eq!(run.rewritten.matches(&format!("\n{CLOSER}")).count(), 3);
+    assert!(run.rewritten.contains(&format!("Last refreshed: {TODAY}")));
 }
 
 #[test]
 fn the_rewritten_source_still_parses() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let text = rewritten(dir.path());
-    let target = dir.path().join("autoupdate.rs");
-    std::fs::write(&target, text).expect("write the rewritten file");
+    let run = run(dir.path());
     // rustfmt parses the file and fails on invalid Rust; a toolchain without it
     // cannot run this check.
     match Command::new("rustfmt")
         .args(["--edition", "2024", "--check"])
-        .arg(&target)
+        .arg(&run.target)
         .output()
     {
         Ok(output) => assert!(output.status.success(), "{output:?}"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => panic!("run rustfmt: {error}"),
     }
+}
+
+#[test]
+fn a_missing_list_stops_the_run_instead_of_editing_around_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let source = dir.path().join("autoupdate.rs");
+    std::fs::write(&source, "fn main() {}\n").expect("write a file with no lists");
+    let chrome = dir.path().join("chrome.json");
+    std::fs::write(&chrome, r#"{"versions":[{"version":"910.0.1.2"}]}"#).expect("fixture");
+    let firefox = dir.path().join("firefox.json");
+    std::fs::write(&firefox, r#"{"LATEST_FIREFOX_VERSION":"930.0.1"}"#).expect("fixture");
+    let output = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/bump_fingerprint.py"))
+        .args([&source, &chrome, &firefox])
+        .output()
+        .expect("run python3");
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(&source).unwrap(),
+        "fn main() {}\n",
+        "the file must be left alone"
+    );
 }

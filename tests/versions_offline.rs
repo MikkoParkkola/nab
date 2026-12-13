@@ -124,13 +124,42 @@ fn an_old_version_cache_is_ignored() {
             "Chrome {major} is not in the bundled list {chrome_majors:?}"
         );
     }
+    assert!(
+        !seen_firefox.is_empty(),
+        "no Firefox profile among 80: {stdout}"
+    );
     for major in &seen_firefox {
         assert!(
             firefox_majors.contains(&major.as_str()),
             "Firefox {major} is not in the bundled list {firefox_majors:?}"
         );
     }
+    // Safari too: its profiles carry the bundled `Version/<n>`, never the seeded one.
+    let seen_safari = versions_after(&stdout, "Version/");
+    assert!(
+        !seen_safari.is_empty(),
+        "no Safari profile among 80: {stdout}"
+    );
+    for version in &seen_safari {
+        assert!(
+            bundled.safari.iter().any(|(bundled, _)| bundled == version),
+            "Safari {version} is not in the bundled list {:?}",
+            bundled.safari
+        );
+    }
     assert_eq!(connections(&listener), 0);
+}
+
+/// Each version (digits and dots) after `prefix` in `text`.
+fn versions_after(text: &str, prefix: &str) -> Vec<String> {
+    text.split(prefix)
+        .skip(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect()
+        })
+        .collect()
 }
 
 /// The major version after each `prefix` (`Chrome/`, `Firefox/`) in `text`.

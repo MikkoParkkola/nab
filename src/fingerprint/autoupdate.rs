@@ -158,30 +158,4 @@ mod tests {
             "Chrome majors must be strictly descending and unique: {majors:?}"
         );
     }
-
-    /// The `bump-fingerprint` workflow rewrites the `Default` block with these
-    /// three regexes (copied from the workflow). Each must match exactly once in
-    /// this file, or the workflow silently stops updating that field: a blank
-    /// line inside the Firefox list, for one, breaks its pattern.
-    #[test]
-    fn the_default_block_keeps_the_shape_the_bump_workflow_patches() {
-        let source = include_str!("autoupdate.rs");
-        for (name, pattern) in [
-            (
-                "chrome",
-                r"(            chrome: vec!\[)\n(?:[ \t]+[^\n]+\n)+(            \],)",
-            ),
-            (
-                "firefox",
-                r"(            firefox: vec!\[)\n(?:[ \t]+[^\n]+\n)+(            \],)",
-            ),
-            ("date", r"(Last refreshed: )\d{4}-\d{2}-\d{2}"),
-        ] {
-            let found = regex::Regex::new(pattern)
-                .expect(name)
-                .find_iter(source)
-                .count();
-            assert_eq!(found, 1, "the workflow's {name} pattern must match once");
-        }
-    }
 }
