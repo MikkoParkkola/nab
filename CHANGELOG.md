@@ -258,6 +258,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Every HTTP client nab builds for a URL it was given now refuses a connection
+  or redirect hop to a loopback, link-local (169.254.169.254), private or
+  otherwise denied address, under the same policy and message as `nab fetch`
+  (MIK-11358). Before, `nab fetch --batch`, `nab context` (and the site
+  providers it uses), `nab submit` (the form page and the POST to the form's
+  `action`, which the page chooses), `nab spa`, `nab bench`, `nab login`,
+  `nab provider install`, the watch poller, prefetch, media downloads, the
+  native HLS client, the HTTP/3 probe and fetch, the Google export client, and
+  the MCP shared and `analyze` clients followed redirects and connected to
+  whatever a name resolved to. Every connection now resolves its name through
+  the policy, so the address that was checked is the one connected to. The
+  opt-out is the one `nab fetch` has: `NAB_SSRF_ALLOW_PRIVATE` /
+  `NAB_SSRF_ALLOWLIST` work the same on all of them (`--allow-private-ip*`
+  stays on `nab fetch`, including `--batch`); loopback and link-local are
+  never relaxed. A configured proxy resolves names itself, so there the name
+  is checked by resolving it locally (failing closed); under `--tor` names
+  resolve remotely, so only the scheme and an IP-literal host are checked.
+  `NO_PROXY` is honoured per URL. The MCP shared client uses the environment's
+  policy; a tool's per-call relaxation still applies through `request_safe`.
+  A test fails when a production call builds an unguarded client outside a
+  short, justified allow-list.
+- API: new `AcceleratedClient::new_guarded`, `new_guarded_http1_only` and
+  `check_url`, and the `Redirects` and `Route` types. `AcceleratedClient::new()`
+  and its siblings are unchanged and unguarded: use `new_guarded` for any URL
+  that user, page or redirect input can influence.
 - Browser renders (`nab browser`, including through `--cdp-url` /
   `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
   separate browser context whose TCP traffic all goes through a proxy nab
