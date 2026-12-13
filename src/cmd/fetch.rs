@@ -965,12 +965,8 @@ fn render_blocker(
         flag("--data")
     } else if !cfg.custom_headers.is_empty() {
         flag("--add-header")
-    } else if cfg.proxy.is_some() {
-        flag("--proxy")
-    } else if cfg.tor {
-        flag("--tor")
-    } else if let Some(name) = proxy_env {
-        Some(name.to_string())
+    } else if let Some(name) = proxy_option(cfg, proxy_env) {
+        Some(name)
     } else if !cfg.cookies.eq_ignore_ascii_case("auto") {
         Some(format!("--cookies {}", cfg.cookies))
     } else if session_cookies {
@@ -1295,20 +1291,44 @@ async fn cmd_fetch_render_dom(_cfg: &FetchConfig) -> Result<()> {
     ))
 }
 
-/// What stops an X Article being read with this fetch, if anything: the render
-/// is your own browser, connecting directly, so Tor or a proxy cannot be
-/// honoured and must never be dropped silently.
-fn article_blocker(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String> {
-    let option = if cfg.proxy.is_some() {
-        "--proxy"
+/// The proxy setting a render would drop, as the user would name it: the
+/// `--proxy` flag, `--tor`, or the proxy variable found in the environment.
+fn proxy_option(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String> {
+    if cfg.proxy.is_some() {
+        Some("--proxy".to_owned())
     } else if cfg.tor {
-        "--tor"
+        Some("--tor".to_owned())
     } else {
-        proxy_env?
-    };
+        proxy_env.map(str::to_owned)
+    }
+}
+
+/// What stops an X Article being read with this fetch, if anything: the render
+/// is your own browser, connecting directly, so every option that shapes the
+/// request cannot be honoured and must never be dropped silently. The message
+/// names all of the options given, not just the first.
+fn article_blocker(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String> {
+    let mut given: Vec<String> = Vec::new();
+    if !cfg.method.eq_ignore_ascii_case("GET") {
+        given.push("--method".to_owned());
+    }
+    if cfg.data.is_some() {
+        given.push("--data".to_owned());
+    }
+    if !cfg.custom_headers.is_empty() {
+        given.push("--add-header".to_owned());
+    }
+    given.extend(proxy_option(cfg, proxy_env));
+    if cfg.no_redirect {
+        given.push("--no-redirect".to_owned());
+    }
+    if given.is_empty() {
+        return None;
+    }
+    let names = given.join(", ");
     Some(format!(
         "An X Article is read with your own browser, which connects directly and cannot \
-         honour {option}; fetch it without {option}."
+         honour {names}; fetch it without."
     ))
 }
 

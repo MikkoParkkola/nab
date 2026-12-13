@@ -198,10 +198,21 @@ fn check_article_dom(html: &str) -> anyhow::Result<()> {
              nab reads cookies from, then retry"
         );
     }
+    // Readable text only: what a script, style or noscript element holds is
+    // code or markup noise, not the article.
     let body_chars: usize = with_testid(ARTICLE_BODY_TESTID)
         .iter()
-        .flat_map(scraper::ElementRef::text)
-        .map(|text| text.trim().chars().count())
+        .flat_map(|element| element.descendants())
+        .filter_map(|node| {
+            let text = node.value().as_text()?;
+            let hidden = node.ancestors().any(|ancestor| {
+                ancestor
+                    .value()
+                    .as_element()
+                    .is_some_and(|e| matches!(e.name(), "script" | "style" | "noscript"))
+            });
+            (!hidden).then(|| text.trim().chars().count())
+        })
         .sum();
     if body_chars < MIN_ARTICLE_TEXT_CHARS {
         anyhow::bail!(
