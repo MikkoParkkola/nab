@@ -213,7 +213,8 @@ pub fn truncate_to_budget(markdown: &str, max_tokens: Option<usize>) -> BudgetRe
 ///
 /// Each blank-line-separated chunk is classified into its [`BlockKind`].
 /// Fenced code blocks are accumulated until the closing fence regardless of
-/// blank lines, so they always arrive as a single [`Block`].
+/// blank lines, so they always arrive as a single [`Block`]. An ATX heading
+/// line is always a block of its own, with or without blank lines around it.
 fn parse_blocks(markdown: &str) -> Vec<Block> {
     let mut blocks = Vec::new();
     let mut doc_order = 0usize;
@@ -237,6 +238,18 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
             blocks.push(Block {
                 text,
                 kind: BlockKind::CodeBlock,
+                doc_order,
+            });
+            doc_order += 1;
+        } else if is_atx_heading_line(line) {
+            // A heading line ends the paragraph before it and stands alone, as
+            // in CommonMark. The HTML converter writes blocks with single
+            // newlines, so without this a whole page is one block.
+            flush_pending(&mut pending, &mut blocks, &mut doc_order);
+            let level = heading_level(line).unwrap_or(1);
+            blocks.push(Block {
+                text: line.to_string(),
+                kind: BlockKind::Heading(level),
                 doc_order,
             });
             doc_order += 1;
@@ -307,6 +320,15 @@ fn heading_level(line: &str) -> Option<u8> {
     } else {
         None
     }
+}
+
+/// An ATX heading line that may interrupt a paragraph: at most three spaces of
+/// indent, and no tab. Four spaces or a tab make an indented code line, where a
+/// leading `#` is just text.
+fn is_atx_heading_line(line: &str) -> bool {
+    let after = line.trim_start_matches(' ');
+    let indent = line.len() - after.len();
+    indent < 4 && !after.starts_with('\t') && heading_level(after).is_some()
 }
 
 fn is_fence_start(line: &str) -> bool {
@@ -392,6 +414,8 @@ fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
     let mut remaining = budget;
     let mut heading_used = 0usize;
     let mut included = vec![false; blocks.len()];
+    // A first paragraph that alone overruns the budget, cut to a prefix.
+    let mut p0_cut: Option<(usize, String)> = None;
 
     for &idx in &order {
         let block = &blocks[idx];
@@ -399,7 +423,25 @@ fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
         let tokens = block.estimated_tokens();
 
         if prio == Priority::P0 {
-            // P0 blocks are always included.
+            // The first paragraph is kept, but not past the budget: a page with
+            // no headings is one paragraph, and keeping it whole would leave the
+            // cap with nothing to cut (MIK-11376). Only a Paragraph is cut; a
+            // prefix too short to be worth showing keeps the paragraph whole.
+            // The separators between the blocks already kept and this one come
+            // out of the same budget.
+            let joins = included.iter().filter(|&&inc| inc).count() + 1;
+            let room =
+                remaining.saturating_sub((joins * SEPARATOR_CHARS).div_ceil(CHARS_PER_TOKEN));
+            if tokens > remaining
+                && matches!(block.kind, BlockKind::Paragraph)
+                && let Some(text) = split_prefix(&block.text, room)
+            {
+                p0_cut = Some((idx, text));
+                included[idx] = true;
+                remaining = 0;
+                continue;
+            }
+            // Other P0 blocks (the title) are always included.
             included[idx] = true;
             remaining = remaining.saturating_sub(tokens);
             if matches!(block.kind, BlockKind::Heading(_)) {
@@ -457,7 +499,7 @@ fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
     let joins = included.iter().filter(|&&inc| inc).count();
     let fill_room = remaining.saturating_sub((joins * SEPARATOR_CHARS).div_ceil(CHARS_PER_TOKEN));
 
-    let mut partial: Option<(usize, String)> = None;
+    let mut partial: Option<(usize, String)> = p0_cut;
     if fill_room > MIN_FILL_TOKENS {
         for &idx in &order {
             if included[idx]
@@ -856,7 +898,11 @@ mod tests {
         let kinds: Vec<_> = blocks.iter().map(|b| b.kind.clone()).collect();
         assert_eq!(
             kinds,
-            vec![BlockKind::Paragraph, BlockKind::CodeBlock, BlockKind::Paragraph]
+            vec![
+                BlockKind::Paragraph,
+                BlockKind::CodeBlock,
+                BlockKind::Paragraph
+            ]
         );
         assert!(blocks[1].text.contains("# not a heading"));
     }
@@ -864,7 +910,10 @@ mod tests {
     #[test]
     fn parse_blocks_does_not_split_on_a_hash_line_in_an_indented_code_block() {
         // Four spaces or a tab make it code, not a heading.
-        for md in ["intro\n    # not a heading\nmore", "intro\n\t# not a heading\nmore"] {
+        for md in [
+            "intro\n    # not a heading\nmore",
+            "intro\n\t# not a heading\nmore",
+        ] {
             let blocks = parse_blocks(md);
             assert_eq!(blocks.len(), 1, "{md:?} must stay one block");
             assert_eq!(blocks[0].kind, BlockKind::Paragraph);

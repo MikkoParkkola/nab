@@ -33,19 +33,31 @@ fn single_newline_page(sections: usize, lines: usize) -> String {
 fn single_newline_sections_are_cut_to_the_budget() {
     let page = single_newline_page(8, 6);
     let budget = 100;
-    assert!(estimate_tokens(&page) > budget * 4, "the fixture must be well over budget");
+    assert!(
+        estimate_tokens(&page) > budget * 4,
+        "the fixture must be well over budget"
+    );
 
     let result = truncate_to_budget(&page, Some(budget));
 
-    assert!(result.truncated, "an over-budget page must be reported truncated");
-    assert!(result.markdown.contains(NOTE.trim_start()), "the truncation note is missing");
+    assert!(
+        result.truncated,
+        "an over-budget page must be reported truncated"
+    );
+    assert!(
+        result.markdown.contains(NOTE.trim_start()),
+        "the truncation note is missing"
+    );
     assert!(
         estimate_tokens(content(&result.markdown)) <= budget,
         "content is {} tokens, budget {budget}",
         estimate_tokens(content(&result.markdown))
     );
     assert!(result.shown_tokens <= budget);
-    assert!(result.markdown.starts_with("# Page title"), "the title is kept");
+    assert!(
+        result.markdown.starts_with("# Page title"),
+        "the title is kept"
+    );
 }
 
 #[test]
@@ -99,7 +111,10 @@ fn a_converted_html_page_is_cut_to_the_budget() {
     html.push_str("</body></html>");
     let markdown = html_to_markdown(&html);
     let budget = 80;
-    assert!(estimate_tokens(&markdown) > budget * 3, "the converted page must be well over budget");
+    assert!(
+        estimate_tokens(&markdown) > budget * 3,
+        "the converted page must be well over budget"
+    );
 
     let result = truncate_to_budget(&markdown, Some(budget));
 
