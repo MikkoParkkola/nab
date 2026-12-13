@@ -977,6 +977,27 @@ mod tests {
     }
 
     #[test]
+    fn a_form_served_from_another_port_is_refused_even_when_its_action_points_back() {
+        // MIK-11224 round 2: the page that supplies the credential form must be on
+        // the login origin too, not only the action.
+        use std::collections::HashMap;
+        let form = Form {
+            action: "https://github.com/session".to_string(),
+            method: "POST".to_string(),
+            enctype: "application/x-www-form-urlencoded".to_string(),
+            fields: HashMap::new(),
+            hidden_fields: HashMap::new(),
+            is_login_form: true,
+        };
+        let https = SecretTransport::HttpsOnly;
+        let login = "https://github.com/login";
+        assert!(SecretTarget::for_form(login, "https://github.com/login", &form, https).is_ok());
+        assert!(
+            SecretTarget::for_form(login, "https://github.com:8443/login", &form, https).is_err()
+        );
+    }
+
+    #[test]
     fn a_form_action_on_another_origin_is_refused_naming_both_ports() {
         // MIK-11224: the same scheme means the same port; plain http to https
         // is the default 80 to 443 pair only.

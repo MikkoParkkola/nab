@@ -454,20 +454,116 @@ const SUBMIT_SELECTORS: [&str; 5] = [
     "button:has-text('Login')",
 ];
 
+/// How a form would submit itself natively, as the browser would read it from
+/// the selected control: the effective action, method and target.
+#[cfg(any(feature = "browser", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Submission {
+    action: String,
+    method: String,
+    target: String,
+}
+
+/// What the page reports for the selected control's native submission.
+#[cfg(feature = "browser")]
+#[derive(serde::Deserialize)]
+struct SubmissionJs {
+    action: String,
+    method: String,
+    target: String,
+}
+
+/// Reads the selected control's effective submission as JSON text (`null` when
+/// it has no form).
+#[cfg(feature = "browser")]
+const SUBMISSION_JS: &str = r"function() {
+  const form = this.form;
+  if (!form) { return JSON.stringify(null); }
+  const submit = (this.tagName === 'BUTTON' || this.tagName === 'INPUT')
+    && (this.type === 'submit' || this.type === 'image');
+  const has = (name) => submit && this.hasAttribute(name) && this.getAttribute(name) !== '';
+  return JSON.stringify({
+    action: has('formaction') ? this.formAction : form.action,
+    method: has('formmethod') ? this.formMethod : form.method,
+    target: has('formtarget') ? this.getAttribute('formtarget') : form.target,
+  });
+}";
+
+/// The function that writes `text` into the selected field, in one step:
+/// it must be the top frame on `origin` and the field must hold focus.
+#[cfg(feature = "browser")]
+fn write_js(origin: &str, text: &str) -> Result<String> {
+    let origin = serde_json::to_string(origin)?;
+    let text = serde_json::to_string(text)?;
+    Ok(format!(
+        r"function() {{
+  const win = this.ownerDocument.defaultView;
+  if (!win || win.top !== win) {{ return 'the document is not the top frame'; }}
+  if (win.location.origin !== {origin}) {{ return 'the document is not on the login origin'; }}
+  this.focus();
+  if (this.ownerDocument.activeElement !== this) {{ return 'the field does not have focus'; }}
+  const proto = this instanceof win.HTMLTextAreaElement
+    ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, {text});
+  this.dispatchEvent(new win.Event('input', {{ bubbles: true }}));
+  this.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
+  return 'ok';
+}}"
+    ))
+}
+
+/// The function that clicks the selected control, in one step: it must be the
+/// top frame on `origin`.
+#[cfg(feature = "browser")]
+fn click_js(origin: &str) -> Result<String> {
+    let origin = serde_json::to_string(origin)?;
+    Ok(format!(
+        r"function() {{
+  const win = this.ownerDocument.defaultView;
+  if (!win || win.top !== win) {{ return 'the document is not the top frame'; }}
+  if (win.location.origin !== {origin}) {{ return 'the document is not on the login origin'; }}
+  this.click();
+  return 'ok';
+}}"
+    ))
+}
+
+/// `Ok` when the page's function answered `ok`; else the page's own reason.
+#[cfg(feature = "browser")]
+fn expect_ok(
+    outcome: &chromiumoxide::cdp::js_protocol::runtime::CallFunctionOnReturns,
+    consequence: &str,
+) -> Result<()> {
+    match outcome
+        .result
+        .value
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("ok") => Ok(()),
+        Some(reason) => anyhow::bail!("{reason}, so {consequence}"),
+        None => anyhow::bail!("the page gave no answer, so {consequence}"),
+    }
+}
+
 /// What the login form filler needs from a browser page, so a test can stand
 /// in for the page and change its document between two writes.
 #[cfg(feature = "browser")]
 trait LoginPage {
     /// The top frame's current URL.
     async fn current_url(&self) -> Option<String>;
-    /// Find and focus the first of `selectors` that exists; `false` when none
-    /// does. The field stays selected for the next call.
-    async fn select_first(&self, selectors: &[&str]) -> Result<bool>;
-    /// Type `text` into the selected field, after confirming that it still has
-    /// focus in the current document.
-    async fn type_selected(&self, text: &str) -> Result<()>;
-    /// Click the selected element, then give the page time to settle.
-    async fn click_selected(&self) -> Result<()>;
+    /// Look up the first of `selectors` that exists and select it, without
+    /// clicking, focusing or changing anything; `false` when none exists.
+    async fn find_first(&self, selectors: &[&str]) -> Result<bool>;
+    /// The native submission of the selected control's form; `None` when it has
+    /// no form (a script-driven login).
+    async fn submission(&self) -> Result<Option<Submission>>;
+    /// Put `text` into the selected field in one step that also checks the
+    /// document is the top frame on `origin` and that the field has focus.
+    async fn write_selected(&self, text: &str, origin: &str) -> Result<()>;
+    /// Click the selected control in one step that also checks the document is
+    /// the top frame on `origin`, then give the page time to settle.
+    async fn click_selected(&self, origin: &str) -> Result<()>;
 }
 
 /// A live Chrome tab, with the element `select_first` found.
@@ -501,11 +597,10 @@ impl LoginPage for LivePage<'_> {
         self.page.url().await.ok().flatten()
     }
 
-    async fn select_first(&self, selectors: &[&str]) -> Result<bool> {
+    async fn find_first(&self, selectors: &[&str]) -> Result<bool> {
         for selector in selectors {
             if let Ok(element) = self.page.find_element(*selector).await {
                 debug!("Found form element: {}", selector);
-                element.click().await?;
                 if let Ok(mut slot) = self.selected.lock() {
                     *slot = Some(element);
                 }
@@ -515,36 +610,51 @@ impl LoginPage for LivePage<'_> {
         Ok(false)
     }
 
-    async fn type_selected(&self, text: &str) -> Result<()> {
+    async fn submission(&self) -> Result<Option<Submission>> {
         let element = self.take_selected()?;
-        // The keys go to whatever has focus: it must still be the selected
-        // field of this document.
-        let focus = element
-            .call_js_fn(
-                "function() { return document.activeElement === this; }",
-                false,
-            )
+        // The effective action, method and target: a submit button's own
+        // `formaction`, `formmethod` and `formtarget` win over the form's.
+        let read = element
+            .call_js_fn(SUBMISSION_JS, false)
             .await
-            .context("Could not confirm the form field's focus")?;
-        if focus
+            .context("Could not read the form's submission");
+        if let Ok(mut slot) = self.selected.lock() {
+            *slot = Some(element);
+        }
+        let text = read?
             .result
             .value
             .as_ref()
-            .and_then(serde_json::Value::as_bool)
-            != Some(true)
-        {
-            anyhow::bail!("the selected field no longer has focus, so nothing was typed");
-        }
-        element
-            .type_str(text)
-            .await
-            .context("Failed to type into the form field")?;
-        Ok(())
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .context("the form's submission was unreadable")?;
+        serde_json::from_str::<Option<SubmissionJs>>(&text)
+            .context("the form's submission was malformed")
+            .map(|read| {
+                read.map(|s| Submission {
+                    action: s.action,
+                    method: s.method,
+                    target: s.target,
+                })
+            })
     }
 
-    async fn click_selected(&self) -> Result<()> {
+    async fn write_selected(&self, text: &str, origin: &str) -> Result<()> {
         let element = self.take_selected()?;
-        element.click().await?;
+        let outcome = element
+            .call_js_fn(write_js(origin, text)?, false)
+            .await
+            .context("Could not write into the form field")?;
+        expect_ok(&outcome, "nothing was typed")
+    }
+
+    async fn click_selected(&self, origin: &str) -> Result<()> {
+        let element = self.take_selected()?;
+        let outcome = element
+            .call_js_fn(click_js(origin)?, false)
+            .await
+            .context("Could not click the form control")?;
+        expect_ok(&outcome, "nothing was clicked")?;
         // Wait for navigation after submit
         tokio::time::sleep(Duration::from_secs(2)).await;
         Ok(())
@@ -565,9 +675,8 @@ async fn ensure_page_on_login_origin(page: &impl LoginPage, login_url: &str) -> 
 }
 
 /// Fill the login form with `credential` and submit it, only while the page
-/// is on the login origin. Each step finds and focuses its element first, then
-/// checks the page's URL, then acts, so the check is the last thing before
-/// the keys or the click.
+/// is on the login origin, and only for a form that submits natively to that
+/// origin: a POST, to the login origin, into this tab.
 #[cfg(feature = "browser")]
 async fn fill_login_form_on(
     page: &impl LoginPage,
@@ -575,22 +684,45 @@ async fn fill_login_form_on(
     credential: &Credential,
 ) -> Result<()> {
     debug!("Attempting to fill login form");
-    if let Some(ref username) = credential.username
-        && page.select_first(&USERNAME_SELECTORS).await?
-    {
+    // Stub (MIK-11224 RED): the origin is checked before the control is found,
+    // the form's submission is never read, and a page with no control passes.
+    let origin = origin_of(login_url)?;
+    if let Some(ref username) = credential.username {
         ensure_page_on_login_origin(page, login_url).await?;
-        page.type_selected(username).await?;
+        if page.find_first(&USERNAME_SELECTORS).await? {
+            page.write_selected(username, &origin).await?;
+        }
     }
-    if let Some(ref password) = credential.password
-        && page.select_first(&PASSWORD_SELECTORS).await?
-    {
+    if let Some(ref password) = credential.password {
         ensure_page_on_login_origin(page, login_url).await?;
-        page.type_selected(password).await?;
+        if page.find_first(&PASSWORD_SELECTORS).await? {
+            page.write_selected(password, &origin).await?;
+        }
     }
-    if page.select_first(&SUBMIT_SELECTORS).await? {
-        ensure_page_on_login_origin(page, login_url).await?;
-        page.click_selected().await?;
+    ensure_page_on_login_origin(page, login_url).await?;
+    if page.find_first(&SUBMIT_SELECTORS).await? {
+        page.click_selected(&origin).await?;
     }
+    Ok(())
+}
+
+/// The login URL's origin as the browser writes it (`https://host`, with the
+/// port only when it is not the default).
+#[cfg(any(feature = "browser", test))]
+fn origin_of(login_url: &str) -> Result<String> {
+    Ok(url::Url::parse(login_url)
+        .context("the login URL is not a valid URL")?
+        .origin()
+        .ascii_serialization())
+}
+
+/// Refuse a native form submission that would send the credentials anywhere
+/// but the login origin, or in a way the Fetch guard cannot see: only a POST,
+/// to the login origin, into this tab.
+#[cfg(any(feature = "browser", test))]
+fn ensure_native_submission_safe(login_url: &str, submission: &Submission) -> Result<()> {
+    // Stub (MIK-11224 RED): every submission is accepted.
+    let _ = (login_url, submission);
     Ok(())
 }
 
@@ -1447,9 +1579,13 @@ mod tests {
     struct FakePage {
         urls: std::sync::Mutex<Vec<String>>,
         typed: std::sync::Mutex<Vec<String>>,
-        clicked: std::sync::Mutex<bool>,
+        clicked: std::sync::Mutex<usize>,
         /// What the filler asked of the page, in order.
         events: std::sync::Mutex<Vec<&'static str>>,
+        /// What the selected control's form would submit; `None` for no form.
+        submission: Option<Submission>,
+        /// Whether any control is found at all.
+        finds: bool,
     }
 
     #[cfg(feature = "browser")]
@@ -1458,9 +1594,29 @@ mod tests {
             Self {
                 urls: std::sync::Mutex::new(urls.iter().map(|u| (*u).to_owned()).collect()),
                 typed: std::sync::Mutex::default(),
-                clicked: std::sync::Mutex::new(false),
+                clicked: std::sync::Mutex::new(0),
                 events: std::sync::Mutex::default(),
+                submission: Some(Submission {
+                    action: "https://login.example.com/session".to_owned(),
+                    method: "post".to_owned(),
+                    target: String::new(),
+                }),
+                finds: true,
             }
+        }
+
+        fn submitting(mut self, action: &str, method: &str, target: &str) -> Self {
+            self.submission = Some(Submission {
+                action: action.to_owned(),
+                method: method.to_owned(),
+                target: target.to_owned(),
+            });
+            self
+        }
+
+        fn without_controls(mut self) -> Self {
+            self.finds = false;
+            self
         }
     }
 
@@ -1479,23 +1635,32 @@ mod tests {
             std::future::ready(next)
         }
 
-        fn select_first(
+        fn find_first(
             &self,
             _selectors: &[&str],
         ) -> impl std::future::Future<Output = Result<bool>> {
-            self.events.lock().unwrap().push("select");
-            std::future::ready(Ok(true))
+            self.events.lock().unwrap().push("find");
+            std::future::ready(Ok(self.finds))
         }
 
-        fn type_selected(&self, text: &str) -> impl std::future::Future<Output = Result<()>> {
-            self.events.lock().unwrap().push("type");
+        fn submission(&self) -> impl std::future::Future<Output = Result<Option<Submission>>> {
+            self.events.lock().unwrap().push("submission");
+            std::future::ready(Ok(self.submission.clone()))
+        }
+
+        fn write_selected(
+            &self,
+            text: &str,
+            _origin: &str,
+        ) -> impl std::future::Future<Output = Result<()>> {
+            self.events.lock().unwrap().push("write");
             self.typed.lock().unwrap().push(text.to_owned());
             std::future::ready(Ok(()))
         }
 
-        fn click_selected(&self) -> impl std::future::Future<Output = Result<()>> {
+        fn click_selected(&self, _origin: &str) -> impl std::future::Future<Output = Result<()>> {
             self.events.lock().unwrap().push("click");
-            *self.clicked.lock().unwrap() = true;
+            *self.clicked.lock().unwrap() += 1;
             std::future::ready(Ok(()))
         }
     }
@@ -1524,7 +1689,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*page.typed.lock().unwrap(), ["user", "pw"]);
-        assert!(*page.clicked.lock().unwrap());
+        assert_eq!(*page.clicked.lock().unwrap(), 1);
     }
 
     #[cfg(feature = "browser")]
@@ -1535,31 +1700,33 @@ mod tests {
             let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
             assert!(result.is_err(), "{urls:?}");
             assert!(page.typed.lock().unwrap().is_empty(), "{urls:?}");
-            assert!(!*page.clicked.lock().unwrap(), "{urls:?}");
+            assert_eq!(*page.clicked.lock().unwrap(), 0, "{urls:?}");
         }
     }
 
     #[cfg(feature = "browser")]
     #[tokio::test]
     async fn a_document_swapped_between_writes_gets_no_more_input() {
-        // Swapped after the username check: the password is never typed.
-        let page = FakePage::at(&[LOGIN, "https://evil.example/"]);
-        let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
-        assert!(result.is_err());
-        assert_eq!(*page.typed.lock().unwrap(), ["user"]);
-        assert!(!*page.clicked.lock().unwrap());
-
-        // Swapped after the password check: the submit is never clicked.
+        // The first read opens the fill. Swapped after the username step's read:
+        // the password is never written.
         let page = FakePage::at(&[LOGIN, LOGIN, "https://evil.example/"]);
         let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
         assert!(result.is_err());
+        assert_eq!(*page.typed.lock().unwrap(), ["user"]);
+        assert_eq!(*page.clicked.lock().unwrap(), 0);
+
+        // Swapped after the password step's read: the submit is never clicked.
+        let page = FakePage::at(&[LOGIN, LOGIN, LOGIN, "https://evil.example/"]);
+        let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
+        assert!(result.is_err());
         assert_eq!(*page.typed.lock().unwrap(), ["user", "pw"]);
-        assert!(!*page.clicked.lock().unwrap());
+        assert_eq!(*page.clicked.lock().unwrap(), 0);
     }
 
     #[cfg(feature = "browser")]
     #[tokio::test]
-    async fn the_origin_is_checked_after_the_field_is_found_and_just_before_it_is_typed() {
+    async fn the_origin_and_submission_are_checked_after_the_control_is_found_and_before_the_write()
+    {
         let page = FakePage::at(&[LOGIN]);
         fill_login_form_on(&page, LOGIN, &user_and_password())
             .await
@@ -1567,7 +1734,19 @@ mod tests {
         assert_eq!(
             *page.events.lock().unwrap(),
             [
-                "select", "url", "type", "select", "url", "type", "select", "url", "click"
+                "url",
+                "find",
+                "url",
+                "submission",
+                "write",
+                "find",
+                "url",
+                "submission",
+                "write",
+                "find",
+                "url",
+                "submission",
+                "click",
             ]
         );
     }
@@ -1582,6 +1761,87 @@ mod tests {
             .to_string();
         assert!(error.contains("could not be verified"), "{error}");
         assert!(!error.contains("no credentials were typed"), "{error}");
+    }
+
+    fn native(action: &str, method: &str, target: &str) -> Submission {
+        Submission {
+            action: action.to_owned(),
+            method: method.to_owned(),
+            target: target.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_native_submission_must_be_a_post_to_the_login_origin_in_the_same_frame() {
+        let ok = "https://login.example.com/session";
+        for target in ["", "_self", "_top", "_parent", "_SELF"] {
+            assert!(
+                ensure_native_submission_safe(LOGIN, &native(ok, "post", target)).is_ok(),
+                "{target}"
+            );
+        }
+        assert!(ensure_native_submission_safe(LOGIN, &native(ok, "POST", "")).is_ok());
+        // A GET puts the credentials in the URL, which the Fetch guard cannot see.
+        for method in ["get", "GET", "dialog", ""] {
+            assert!(
+                ensure_native_submission_safe(LOGIN, &native(ok, method, "")).is_err(),
+                "{method}"
+            );
+        }
+        // Another origin, another port, or a new or named browsing context.
+        for (action, target) in [
+            ("https://evil.example/collect", ""),
+            ("https://login.example.com:8443/session", ""),
+            (ok, "_blank"),
+            (ok, "elsewhere"),
+        ] {
+            assert!(
+                ensure_native_submission_safe(LOGIN, &native(action, "post", target)).is_err(),
+                "{action} {target}"
+            );
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_form_that_would_submit_unsafely_gets_nothing_typed_and_no_click() {
+        for (action, method, target) in [
+            ("https://login.example.com/session", "get", ""),
+            ("https://evil.example/collect", "post", ""),
+            ("https://login.example.com/session", "post", "_blank"),
+        ] {
+            let page = FakePage::at(&[LOGIN]).submitting(action, method, target);
+            let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
+            assert!(result.is_err(), "{action} {method} {target}");
+            assert!(page.typed.lock().unwrap().is_empty(), "{action} {method}");
+            assert_eq!(*page.clicked.lock().unwrap(), 0, "{action} {method}");
+        }
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_page_without_controls_still_has_its_origin_verified() {
+        // Off the login origin from the start.
+        let page = FakePage::at(&["https://evil.example/"]).without_controls();
+        assert!(
+            fill_login_form_on(&page, LOGIN, &user_and_password())
+                .await
+                .is_err()
+        );
+        // Swapped away while nothing was found: the final check catches it.
+        let page = FakePage::at(&[LOGIN, "https://evil.example/"]).without_controls();
+        assert!(
+            fill_login_form_on(&page, LOGIN, &user_and_password())
+                .await
+                .is_err()
+        );
+        // On the login origin throughout: nothing to do is not an error.
+        let page = FakePage::at(&[LOGIN]).without_controls();
+        assert!(
+            fill_login_form_on(&page, LOGIN, &user_and_password())
+                .await
+                .is_ok()
+        );
     }
 
     #[test]
