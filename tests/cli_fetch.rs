@@ -2090,6 +2090,11 @@ fn fetch_prints_server_header_and_cookie_text_only_after_the_screen() {
         .expect("nab runs");
     wait_for_test_proxy(&proxy_result);
 
+    assert!(
+        output.status.success(),
+        "the fetch fails: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
     let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
     for (name, text) in [("stdout", &stdout), ("stderr", &stderr)] {
@@ -2098,8 +2103,14 @@ fn fetch_prints_server_header_and_cookie_text_only_after_the_screen() {
             "{name} shows the server's text: {text}"
         );
     }
-    assert!(
-        stdout.contains("withheld by the content screen"),
-        "the screen's placeholder is missing: {stdout}"
-    );
+    // Each server-chosen field is shown as the screen's placeholder, on its
+    // own line: the Content-Type header, X-Note, and the cookie.
+    for prefix in ["content-type:", "x-note:", "note="] {
+        assert!(
+            stdout.lines().any(
+                |line| line.contains(prefix) && line.contains("withheld by the content screen")
+            ),
+            "no screened {prefix} line: {stdout}"
+        );
+    }
 }
