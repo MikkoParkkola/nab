@@ -577,6 +577,32 @@ mod tests {
 
     // ── split_sections ────────────────────────────────────────────────────────
 
+    /// A one-letter query word is a word: `C` finds the section about C.
+    #[test]
+    fn a_single_letter_query_matches_the_section_that_has_it() {
+        let names = ["Rust", "Go", "Java", "Zig", "Nim", "Lua", "Perl", "Ruby"];
+        let mut parts: Vec<(String, String)> = names
+            .iter()
+            .map(|n| {
+                (
+                    format!("## {n}"),
+                    "Memory safety and ownership notes.".to_owned(),
+                )
+            })
+            .collect();
+        parts.insert(
+            3,
+            ("## C".to_owned(), "C is a systems language.".to_owned()),
+        );
+        let refs: Vec<(&str, &str)> = parts
+            .iter()
+            .map(|(h, b)| (h.as_str(), b.as_str()))
+            .collect();
+        let out = extract_focused(&make_doc(&refs), "C").markdown;
+        assert!(out.contains("C is a systems language"), "{out}");
+        assert!(!out.contains("No passage matches"), "{out}");
+    }
+
     /// A line that only looks like a heading inside a fenced block is code.
     #[test]
     fn split_sections_ignores_heading_lookalikes_inside_a_fence() {

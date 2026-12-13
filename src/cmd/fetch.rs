@@ -2414,6 +2414,7 @@ mod tests {
             links: false,
             max_body: 0,
             max_output_tokens: None,
+            focus: None,
             custom_headers: Vec::new(),
             auto_referer: false,
             warmup_url: None,

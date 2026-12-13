@@ -177,6 +177,63 @@ fn focus_page() -> String {
     body
 }
 
+/// An eight-section page with the answer in the last section.
+fn late_answer_page() -> String {
+    let mut body =
+        String::from("<html><head><title>Guide</title></head><body><h1>Guide</h1><p>Intro.</p>");
+    for i in 1..=8 {
+        let text = if i == 8 {
+            "The refund window is thirty days from delivery."
+        } else {
+            "Shipping and unrelated notes about warehouses."
+        };
+        let _ = write!(
+            body,
+            "<h2>Part {i}</h2><p>{text} {}</p>",
+            "filler words ".repeat(25)
+        );
+    }
+    body.push_str("</body></html>");
+    body
+}
+
+/// MIK-9960: with a small token budget the answer in the last section is cut
+/// from the page; `--focus` keeps it, because the budget is spent on the
+/// matching sections only.
+#[test]
+fn fetch_focus_recovers_an_answer_the_token_budget_would_cut() {
+    let page = late_answer_page();
+    for (focus, expected) in [(None, false), (Some("refund window"), true)] {
+        let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&page), |_| {});
+        let mut args: Vec<String> = ["fetch", "--cookies", "none", "--no-save", "--proxy"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        args.extend([
+            proxy_url,
+            "--max-output-tokens".to_owned(),
+            "400".to_owned(),
+        ]);
+        if let Some(query) = focus {
+            args.extend(["--focus".to_owned(), query.to_owned()]);
+        }
+        args.push(format!("{PROXY_TEST_ORIGIN}/guide"));
+
+        let assert = nab()
+            .args(&args)
+            .timeout(PROXY_COMMAND_TIMEOUT)
+            .assert()
+            .success();
+        let stdout = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
+        assert_eq!(
+            stdout.contains("refund window is thirty days"),
+            expected,
+            "focus {focus:?}: {stdout}"
+        );
+        wait_for_test_proxy(&proxy_result);
+    }
+}
+
 /// MIK-9960: `--focus` prints the matching passage and leaves the rest out.
 #[test]
 fn fetch_focus_prints_only_the_matching_sections() {
