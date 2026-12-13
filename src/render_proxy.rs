@@ -87,7 +87,11 @@ struct Shared {
     /// Path of the namespace challenge URL, `/` plus 32 hex digits.
     token_path: String,
     challenge_seen: AtomicBool,
-    /// Every denied URL, in order.
+    /// Set once credentials may be typed: the only origin (host, port) the
+    /// proxy serves from then on, over https.
+    armed: Mutex<Option<(String, u16)>>,
+    /// Every denied URL, in order. Once armed, a fixed reason code instead:
+    /// the destination is page-controlled and can hold a credential.
     denials: Mutex<Vec<String>>,
     /// Bytes still allowed through; see [`RENDER_BYTE_BUDGET`].
     budget_left: AtomicUsize,
@@ -97,12 +101,33 @@ struct Shared {
     stop: Notify,
 }
 
+/// What a denial records once the proxy is armed.
+pub(crate) const ARMED_DENIAL: &str = "refused: not the login origin";
+
 impl Shared {
     fn deny(&self, url: &str) {
-        tracing::debug!("render proxy denied {url}");
+        let armed = self.armed.lock().is_ok_and(|armed| armed.is_some());
+        let recorded = if armed {
+            tracing::debug!("render proxy denied a request outside the login origin");
+            ARMED_DENIAL
+        } else {
+            tracing::debug!("render proxy denied {url}");
+            url
+        };
         if let Ok(mut denials) = self.denials.lock() {
-            denials.push(url.to_string());
+            denials.push(recorded.to_string());
         }
+    }
+
+    /// Whether `url` may be served: always when not armed, else only the armed
+    /// origin over https.
+    fn admits(&self, url: &url::Url) -> bool {
+        let Ok(armed) = self.armed.lock() else {
+            return false;
+        };
+        armed
+            .as_ref()
+            .is_none_or(|origin| url.scheme() == "https" && authority(url).as_ref() == Some(origin))
     }
 
     /// Takes `n` bytes from the budget; `false` (and every relay stopped)
@@ -142,6 +167,15 @@ pub struct RenderProxy {
     port: u16,
     shared: Arc<Shared>,
     task: tokio::task::JoinHandle<()>,
+    /// Asks the accept loop to confine the proxy; answered once the barrier
+    /// has drained every older connection.
+    arm_tx: tokio::sync::mpsc::Sender<ArmRequest>,
+}
+
+/// An arm request: the origin to confine to, and where to say it is done.
+struct ArmRequest {
+    origin: (String, u16),
+    done: tokio::sync::oneshot::Sender<()>,
 }
 
 impl RenderProxy {
@@ -196,14 +230,21 @@ impl RenderProxy {
             lookups: seams.lookups,
             token_path: format!("/{token:032x}"),
             challenge_seen: AtomicBool::new(false),
+            armed: Mutex::new(None),
             denials: Mutex::new(Vec::new()),
             budget_left: AtomicUsize::new(seams.budget),
             exhausted: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             stop: Notify::new(),
         });
-        let task = tokio::spawn(accept_loop(listener, shared.clone()));
-        Ok(Self { port, shared, task })
+        let (arm_tx, arm_rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(accept_loop(listener, shared.clone(), arm_rx));
+        Ok(Self {
+            port,
+            shared,
+            task,
+            arm_tx,
+        })
     }
 
     /// The `proxyServer` value for the browser context.
@@ -249,9 +290,20 @@ impl RenderProxy {
     /// [`NabError::SsrfBlocked`] when `origin_url` is not an https URL, or the
     /// proxy has already stopped.
     pub async fn arm(&self, origin_url: &str) -> Result<(), NabError> {
-        // Stub (MIK-11224 RED): nothing is confined.
-        let _ = origin_url;
-        Ok(())
+        let url = url::Url::parse(origin_url)
+            .ok()
+            .filter(|url| url.scheme() == "https")
+            .ok_or_else(|| NabError::SsrfBlocked("the login origin is not an https URL".into()))?;
+        let origin = authority(&url)
+            .ok_or_else(|| NabError::SsrfBlocked("the login origin has no host".into()))?;
+        let (done, drained) = tokio::sync::oneshot::channel();
+        self.arm_tx
+            .send(ArmRequest { origin, done })
+            .await
+            .map_err(|_| NabError::SsrfBlocked("the render proxy has stopped".into()))?;
+        drained
+            .await
+            .map_err(|_| NabError::SsrfBlocked("the render proxy stopped while arming".into()))
     }
 
     /// The SSRF error for a render whose page itself was denied: `page_urls`
@@ -318,7 +370,14 @@ impl Drop for RenderProxy {
 }
 
 /// Accepts client connections until the proxy is halted, then ends them all.
-async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+/// An arm request installs the strict origin, ends every relay admitted before
+/// it, and only then answers; connections that arrive meanwhile wait in the
+/// listener's queue and are served under the strict rule.
+async fn accept_loop(
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    mut arm_rx: tokio::sync::mpsc::Receiver<ArmRequest>,
+) {
     let mut relays = JoinSet::new();
     loop {
         let stop = shared.stop.notified();
@@ -329,6 +388,15 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         }
         tokio::select! {
             () = &mut stop => break,
+            Some(request) = arm_rx.recv() => {
+                if let Ok(mut armed) = shared.armed.lock() {
+                    *armed = Some(request.origin);
+                }
+                // Aborts every relay, including one still resolving or
+                // dialling, and waits until none is left.
+                relays.shutdown().await;
+                let _ = request.done.send(());
+            }
             accepted = listener.accept() => {
                 let Ok((client, _)) = accepted else {
                     continue;
@@ -791,6 +859,9 @@ where
 /// Checks `url` and returns the address to dial, or `None` when it is
 /// denied, the lookup does not finish in time, or the render has ended.
 async fn pinned(shared: &Arc<Shared>, url: url::Url) -> Option<SocketAddr> {
+    if !shared.admits(&url) {
+        return None;
+    }
     let check = shared.check.clone();
     let policy = shared.policy.clone();
     let addr = bounded_lookup(shared.lookups, move || check(&url, &policy))
@@ -1230,6 +1301,7 @@ mod tests {
             lookups: leaked_lookup_cap(),
             token_path: String::new(),
             challenge_seen: AtomicBool::new(false),
+            armed: Mutex::new(None),
             denials: Mutex::new(Vec::new()),
             budget_left: AtomicUsize::new(usize::MAX),
             exhausted: AtomicBool::new(false),
