@@ -5,9 +5,6 @@
 //! only ever consulted when a caller passes a maximum age, and only an
 //! anonymous GET may be read from or written to it.
 
-// Unused until the surface is approved and wired.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::path::PathBuf;
 
 /// Largest page body kept in one entry (bytes of markdown).
