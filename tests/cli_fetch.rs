@@ -725,9 +725,14 @@ fn the_documented_batch_command_line_needs_no_url() {
         !stderr.contains("required arguments were not provided"),
         "the documented command was refused: {stderr}"
     );
-    // It ran to the end: exit 0 and a summary for the one entry given.
+    // It ran to the end: exit 0 and a summary line for the one entry given.
     assert!(output.status.success(), "{output:?}");
-    assert!(stderr.contains("Batch complete: 0/1 succeeded"), "{stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "📦 Batch complete: 0/1 succeeded"),
+        "no batch summary line: {stderr}"
+    );
 }
 
 /// A URL together with `--batch` still works, as it always did, with one
@@ -737,26 +742,50 @@ fn a_url_with_batch_is_ignored_with_a_notice() {
     let dir = tempfile::tempdir().expect("temp dir");
     let batch = dir.path().join("urls.txt");
     fs::write(&batch, "https://twitter.com/i/article/1\n").expect("write batch file");
-    nab()
+    // A counting proxy: the batch entry (an article URL) sends nothing, and the
+    // positional URL must be ignored, so no request may reach it at all.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+    listener
+        .set_nonblocking(true)
+        .expect("make local listener nonblocking");
+    let proxy = format!(
+        "http://{}",
+        listener.local_addr().expect("listener address")
+    );
+    let output = nab()
         .args([
             "fetch",
             "--cookies",
             "none",
+            "--proxy",
+            &proxy,
             "--batch",
             batch.to_str().expect("utf-8 path"),
-            "https://example.invalid/unused",
+            "http://93.184.216.34/unused",
         ])
         .timeout(Duration::from_secs(90))
-        .assert()
-        .success()
-        // Exactly once, and as a whole line of its own.
-        .stderr(predicate::function(|stderr: &str| {
-            stderr
-                .lines()
-                .filter(|line| *line == "a URL with --batch is ignored; drop it")
-                .count()
-                == 1
-        }));
+        .output()
+        .expect("run nab");
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The batch ran: its summary is a whole line of its own.
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line == "📦 Batch complete: 0/1 succeeded"),
+        "the batch did not run: {stderr}"
+    );
+    // The notice appears exactly once, as a whole line.
+    let notices = stderr
+        .lines()
+        .filter(|line| *line == "a URL with --batch is ignored; drop it")
+        .count();
+    assert_eq!(notices, 1, "notice lines seen: {notices}; stderr: {stderr}");
+    // The positional URL was never fetched.
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "a request went out for the positional URL"
+    );
 }
 
 /// `-o *.md` is text extraction too, so it fails fast like stdout, before
