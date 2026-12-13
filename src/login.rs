@@ -53,14 +53,14 @@ impl LoginFlow {
         self
     }
 
-    /// The preset login, else the best 1Password match for `url`.
+    /// The preset login, else the best exact-host 1Password match for `url`.
     fn resolve_login(&self, url: &str) -> Result<Option<SavedLogin>> {
         if let Some(ref login) = self.login {
             login.ensure_matched_for(url)?;
             return Ok(Some(login.clone()));
         }
         match self.one_password {
-            Some(ref op) => Ok(op.get_all_logins_for_url(url)?.into_iter().next()),
+            Some(ref op) => Ok(pick_login(op.get_all_logins_for_url(url)?)),
             None => Ok(None),
         }
     }
@@ -249,9 +249,7 @@ impl LoginFlow {
         if self.login.is_none() && self.one_password.is_none() {
             anyhow::bail!("1Password authentication required but not enabled");
         }
-        let login = self
-            .resolve_login(url)?
-            .context("No credentials found in 1Password for this URL")?;
+        let login = self.resolve_login(url)?.ok_or_else(no_saved_login)?;
         let credential = login.credential();
 
         info!("Found credential: {}", credential.title);
@@ -723,6 +721,31 @@ impl SecretTransport {
     }
 }
 
+/// The login flow found a form that needs a credential and 1Password has none
+/// saved for exactly this host.
+#[derive(Debug)]
+pub(crate) struct NoSavedLogin;
+
+impl std::fmt::Display for NoSavedLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No credentials found in 1Password for this URL")
+    }
+}
+
+impl std::error::Error for NoSavedLogin {}
+
+fn no_saved_login() -> anyhow::Error {
+    anyhow::Error::new(NoSavedLogin)
+}
+
+/// Whether `error` (or a cause) is the login flow's "no saved login for this host".
+#[must_use]
+pub fn login_needs_saved_login(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(<dyn std::error::Error>::is::<NoSavedLogin>)
+}
+
 fn is_https(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
 }
@@ -816,6 +839,13 @@ pub async fn login_with_password(
 
 mod secret_post;
 use secret_post::{fetch_login_page, post_secret};
+
+/// The login a lookup with no user confirmation may use: the first one saved
+/// for exactly the visited host. A parent-domain login reaches the flow only
+/// through [`LoginFlow::with_login`], after the caller asked the user.
+fn pick_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
+    crate::auth::first_exact_login(logins)
+}
 
 /// Refuse to submit a password or OTP anywhere but the host the login started
 /// on, or over plain HTTP once the flow has used HTTPS: the credential was
@@ -926,6 +956,36 @@ mod tests {
     }
 
     #[test]
+    fn lookup_without_confirmation_never_picks_a_parent_domain_login() {
+        let login = |title: &str, check: HostCheck| {
+            let credential = Credential {
+                title: title.to_owned(),
+                username: None,
+                password: Some("secret".to_owned()),
+                url: None,
+                totp: None,
+                has_totp: false,
+                passkey_credential_id: None,
+            };
+            let host = host_of("https://gist.github.com").unwrap();
+            SavedLogin::new(credential, check, host, title.to_owned())
+        };
+        let parent = || HostCheck::Confirm {
+            saved_host: "github.com".to_owned(),
+            visited_host: "gist.github.com".to_owned(),
+        };
+        // Parent-only: nothing is used.
+        assert!(pick_login(vec![login("parent", parent())]).is_none());
+        // An exact row is used even when a parent row ranks ahead of it.
+        let chosen = pick_login(vec![
+            login("parent", parent()),
+            login("exact", HostCheck::Exact),
+        ])
+        .expect("exact login");
+        assert_eq!(chosen.credential().title, "exact");
+    }
+
+    #[test]
     fn credentials_are_only_submitted_to_the_login_host() {
         let login = "https://github.com/login";
         let check = |action| ensure_same_host(login, action, SecretTransport::of(login));
@@ -933,6 +993,30 @@ mod tests {
         assert!(check("https://evil.example/collect").is_err());
         assert!(check("https://api.github.com/session").is_err());
         assert!(check("http://github.com/session").is_err());
+    }
+
+    #[test]
+    fn the_flows_own_missing_login_error_is_recognised_through_context() {
+        // MIK-11345: the CLI asks about a parent-domain login only for this error.
+        let missing = no_saved_login();
+        assert!(login_needs_saved_login(&missing));
+        assert!(login_needs_saved_login(&missing.context("login failed")));
+        assert_eq!(
+            no_saved_login().to_string(),
+            "No credentials found in 1Password for this URL"
+        );
+        for other in [
+            "Failed to fetch the login page",
+            "1Password authentication required but not enabled",
+            "No credentials found in 1Password for this URL, said a page",
+        ] {
+            assert!(!login_needs_saved_login(&anyhow::anyhow!(other)), "{other}");
+        }
+        // An unrelated error whose text is exactly the missing-login message
+        // is not the flow's own error.
+        let lookalike = anyhow::anyhow!("No credentials found in 1Password for this URL");
+        assert!(!login_needs_saved_login(&lookalike));
+        assert!(!login_needs_saved_login(&lookalike.context("login failed")));
     }
 
     #[test]
