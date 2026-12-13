@@ -222,6 +222,17 @@ fn watch_options(max_redirects: u32) -> SafeRequestOptions {
     }
 }
 
+/// Runs `work` under one deadline: a watch request with all its hops,
+/// robots.txt requests included, ends at `limit`.
+// RED stub: no deadline yet.
+async fn within<T>(
+    limit: Duration,
+    work: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let _ = limit;
+    work.await
+}
+
 /// A response header's value, by name.
 pub(super) fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
     headers
@@ -496,6 +507,32 @@ mod tests {
             options: WatchOptions::default(),
         };
         (watch, storage, snaps)
+    }
+
+    #[tokio::test]
+    async fn one_deadline_covers_the_whole_request() {
+        let started = std::time::Instant::now();
+        let error = within(Duration::from_millis(50), async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            Ok(1)
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_non_text_validator_is_not_stored() {
+        let headers = vec![
+            ("etag".to_owned(), "<binary>".to_owned()),
+            ("last-modified".to_owned(), "Tue".to_owned()),
+        ];
+        assert_eq!(header_value(&headers, "etag"), None);
+        assert_eq!(
+            header_value(&headers, "last-modified"),
+            Some("Tue".to_owned())
+        );
     }
 
     #[test]

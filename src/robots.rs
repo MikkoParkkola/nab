@@ -314,6 +314,13 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// The value of a skipped entry's `skipped` field in a report.
+    // RED stub.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        ""
+    }
+
     /// The words reports use.
     #[must_use]
     pub fn describe(self) -> &'static str {
@@ -603,6 +610,13 @@ fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {
     }
 }
 
+/// Whether the status of a robots.txt response alone decides its answer, so
+/// its body is not read.
+// RED stub: only a 4xx.
+fn status_decides(status: reqwest::StatusCode) -> bool {
+    status.is_client_error()
+}
+
 /// What a caller does before each request it sends (the per-domain rate
 /// limit): `fn(&Url) -> BoxFuture<'static, ()>`. The future owns what it
 /// needs (clone an `Arc`); [`no_pace`] does nothing.
@@ -680,7 +694,7 @@ impl RobotsGate<'_> {
                 options,
                 &PaceGate(self.pace),
                 // A 4xx decides the answer; a stalled error body must not.
-                ReadBody::UnlessStatus(|status| status.is_client_error()),
+                ReadBody::UnlessStatus(status_decides),
             )
             .await;
         match sent {
@@ -945,6 +959,55 @@ mod tests {
         let cut = robots_text(body.as_bytes(), true);
         assert_eq!(cut.len(), 21 * whole, "{} bytes kept", cut.len());
         assert_eq!(robots_text(body.as_bytes(), false).len(), MAX_ROBOTS_BYTES);
+    }
+
+    #[test]
+    fn only_a_trailing_dollar_is_an_anchor() {
+        let text = "User-agent: nab\nDisallow: /a$b\nDisallow: /p$\n";
+        assert!(
+            !allowed(text, "nab", "/a$b"),
+            "an interior $ is the character"
+        );
+        assert!(allowed(text, "nab", "/ab"));
+        assert!(!allowed(text, "nab", "/p"), "a trailing $ anchors");
+        assert!(allowed(text, "nab", "/p/more"));
+    }
+
+    #[test]
+    fn a_status_that_alone_decides_a_robots_txt_skips_its_body() {
+        use reqwest::StatusCode;
+        for code in [301, 302, 304, 307, 400, 403, 404, 410, 429] {
+            assert!(
+                status_decides(StatusCode::from_u16(code).unwrap()),
+                "{code}"
+            );
+        }
+        for code in [200, 204, 500, 503] {
+            assert!(
+                !status_decides(StatusCode::from_u16(code).unwrap()),
+                "{code}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_robots_txt_url_itself_is_fetchable_even_when_the_policy_is_unreachable() {
+        let cache = RobotsCache::new(DAY, DAY);
+        let (calls, seen) = probe();
+        let verdict = cache
+            .check(
+                "https://h.test/robots.txt",
+                "nab",
+                counting(Fetched::Unreachable, &calls, &seen),
+            )
+            .await;
+        assert_eq!(verdict, Verdict::Allowed);
+    }
+
+    #[test]
+    fn the_two_reasons_have_their_report_labels() {
+        assert_eq!(Reason::Disallowed.label(), "robots.txt");
+        assert_eq!(Reason::Unreachable.label(), "robots.txt unreachable");
     }
 
     #[test]
