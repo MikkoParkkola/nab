@@ -106,7 +106,7 @@ pub async fn poll_one(
             handle_robots_skip(watch, &url, reason, storage_dir)
         }
         Ok(FetchOutcome::NotModified) => handle_not_modified(watch, storage_dir),
-        Ok(FetchOutcome::Truncated) => handle_fetch_error(watch, truncation_message(), storage_dir),
+        Ok(FetchOutcome::Incomplete(reason)) => handle_fetch_error(watch, reason, storage_dir),
         Ok(FetchOutcome::Backoff { status }) => handle_backoff(watch, status, storage_dir),
         Ok(FetchOutcome::Body {
             body,
@@ -181,8 +181,8 @@ enum FetchOutcome {
         url: String,
         reason: Reason,
     },
-    /// The response was cut at the body size cap.
-    Truncated,
+    /// The response is not the whole page (cut at the size cap, or a 206).
+    Incomplete(String),
     Body {
         body: bytes::Bytes,
         etag: Option<String>,
@@ -225,13 +225,19 @@ fn watch_options(max_redirects: u32) -> SafeRequestOptions {
     }
 }
 
-/// Why a response cut at the body size cap is not taken: it would be a
-/// partial page, and its validators would not match the whole one.
-pub(super) fn truncation_message() -> String {
-    format!(
-        "response larger than the {} MiB size cap: not taken as a snapshot",
-        crate::ssrf::DEFAULT_MAX_BODY_SIZE / (1024 * 1024)
-    )
+/// Why a response is not the whole page, if it is not: cut at the body size
+/// cap, or a 206 Partial Content. Such a body is never a snapshot, and its
+/// validators would not match the whole page.
+pub(super) fn incomplete_reason(response: &SafeFetchResponse) -> Option<String> {
+    if response.truncated {
+        return Some(format!(
+            "response larger than the {} MiB size cap: not taken as a snapshot",
+            crate::ssrf::DEFAULT_MAX_BODY_SIZE / (1024 * 1024)
+        ));
+    }
+    response
+        .cap_note()
+        .map(|note| format!("the response is not the whole page ({note}): not taken as a snapshot"))
 }
 
 /// Runs `work` under one deadline: a watch request with all its hops,
@@ -292,9 +298,11 @@ async fn fetch_with_conditional_get(
             })
         }
         status if !status.is_success() => anyhow::bail!("HTTP {status}"),
-        // A body cut at the size cap is not the page: never a snapshot, never
-        // a source of validators.
-        _ if response.truncated => Ok(FetchOutcome::Truncated),
+        // A body that is not the whole page is never a snapshot, never a
+        // source of validators.
+        _ if incomplete_reason(&response).is_some() => Ok(FetchOutcome::Incomplete(
+            incomplete_reason(&response).unwrap_or_default(),
+        )),
         _ => Ok(FetchOutcome::Body {
             etag: header_value(&response.headers, "etag"),
             last_modified: header_value(&response.headers, "last-modified"),
@@ -535,6 +543,27 @@ mod tests {
             options: WatchOptions::default(),
         };
         (watch, storage, snaps)
+    }
+
+    #[test]
+    fn a_response_that_is_not_the_whole_page_is_not_taken() {
+        let response =
+            |status: u16, truncated: bool, headers: Vec<(String, String)>| SafeFetchResponse {
+                status: StatusCode::from_u16(status).unwrap(),
+                version: reqwest::Version::HTTP_11,
+                url: url::Url::parse("https://x.test/").unwrap(),
+                content_type: "text/html".into(),
+                headers,
+                body: bytes::Bytes::from_static(b"x"),
+                truncated,
+                redirect_count: 0,
+            };
+        assert!(incomplete_reason(&response(200, false, vec![])).is_none());
+        let cut = incomplete_reason(&response(200, true, vec![])).unwrap();
+        assert!(cut.contains("larger than"), "{cut}");
+        let range = vec![("content-range".to_owned(), "bytes 0-0/10".to_owned())];
+        assert!(incomplete_reason(&response(206, false, range)).is_some());
+        assert!(incomplete_reason(&response(206, false, vec![])).is_some());
     }
 
     #[tokio::test]

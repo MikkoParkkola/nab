@@ -332,8 +332,8 @@ async fn initial_fetch(
     if !resp.status.is_success() {
         bail!("initial fetch returned HTTP {}", resp.status);
     }
-    if resp.truncated {
-        bail!("initial fetch: {}", poller::truncation_message());
+    if let Some(reason) = poller::incomplete_reason(&resp) {
+        bail!("initial fetch: {reason}");
     }
 
     let etag = poller::header_value(&resp.headers, "etag");
@@ -360,8 +360,8 @@ async fn load_initial_content(
     options: &WatchOptions,
 ) -> Result<String> {
     let response = poller::registration_get(url).await?;
-    if response.truncated {
-        bail!("initial fetch: {}", poller::truncation_message());
+    if let Some(reason) = poller::incomplete_reason(&response) {
+        bail!("initial fetch: {reason}");
     }
     let body = response.body;
 
