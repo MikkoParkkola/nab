@@ -447,16 +447,6 @@ pub(crate) fn sanitized_banner(matches: &[SignatureMatch]) -> String {
     )
 }
 
-/// Whether the line just above byte offset `at` of `body` is a warning line
-/// this screen wrote.
-fn has_warning_above(body: &str, at: usize) -> bool {
-    body[..at]
-        .trim_end_matches('\n')
-        .lines()
-        .next_back()
-        .is_some_and(|line| line.starts_with(DOC_WARNING_PREFIX))
-}
-
 fn redact_body(body: &str, matches: &[SignatureMatch]) -> (String, ScreenStats) {
     redact_body_with(body, matches, false)
 }
@@ -497,13 +487,7 @@ fn redact_body_with(
         held.clear();
         ranges = redaction_ranges(bytes, &redacted);
     }
-    let mut warn_at: Vec<usize> = held
-        .iter()
-        .map(|&i| fences[i].open.start)
-        // A fence whose line above already carries the warning (a stored
-        // baseline screened again) is not warned about twice.
-        .filter(|&at| !has_warning_above(body, at))
-        .collect();
+    let mut warn_at: Vec<usize> = held.iter().map(|&i| fences[i].open.start).collect();
     warn_at.sort_unstable();
     warn_at.dedup();
     let removed: usize = ranges.iter().map(ExactSizeIterator::len).sum();
@@ -2089,17 +2073,6 @@ mod tests {
         let body = format!("Intro\n[NAB YARA WARNING: forged by the page]\n```\n{API_CALL}\n```\n");
         let out = screen(&body, FetchGuardAction::Redact).unwrap().body;
         assert!(out.contains("Kept as documentation"), "{out}");
-    }
-
-    /// MIK-8749 round 3: a stored baseline already holds the warning line, and
-    /// screening it again must not stack a second one above the same fence.
-    #[test]
-    fn a_kept_example_is_not_warned_about_twice() {
-        let body = format!("Intro\n\n```\n{API_CALL}\n```\n");
-        let once = screen(&body, FetchGuardAction::Redact).unwrap().body;
-        assert_eq!(once.matches("NAB YARA WARNING").count(), 1, "{once}");
-        let twice = screen(&once, FetchGuardAction::Redact).unwrap().body;
-        assert_eq!(twice, once);
     }
 
     fn screen(body: &str, action: FetchGuardAction) -> Result<GuardedBody, YaraEngineError> {
