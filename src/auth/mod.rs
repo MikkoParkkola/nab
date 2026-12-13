@@ -311,22 +311,28 @@ impl OnePasswordAuth {
             .is_ok_and(|o| o.status.success())
     }
 
-    /// Get credential for a URL/domain.
+    /// Get the credential saved for exactly this URL's host.
+    ///
+    /// A login saved for a parent domain is never returned here: using it
+    /// needs a confirmation this lookup cannot ask. Callers that can ask use
+    /// [`Self::get_all_logins_for_url`] and its [`HostCheck`].
     pub fn get_credential_for_url(&self, url: &str) -> Result<Option<Credential>> {
         // Only the chosen item gets a TOTP code generated.
-        let login = self.get_all_logins_for_url(url)?.into_iter().next();
+        let login = first_exact_login(self.get_all_logins_for_url(url)?);
         Ok(login.map(SavedLogin::into_credential))
     }
 
-    /// Get all credentials that match a URL/domain.
+    /// Get all credentials saved for exactly this URL's host.
     ///
     /// Unlike [`Self::get_credential_for_url`] which stops at the first match,
-    /// this method collects every matching item so callers can present a choice
-    /// when multiple credentials exist for the same domain.
+    /// this method collects every exact-host item so callers can present a
+    /// choice when multiple credentials exist for the same host. Parent-domain
+    /// logins are left out, as in [`Self::get_credential_for_url`].
     pub fn get_all_credentials_for_url(&self, url: &str) -> Result<Vec<Credential>> {
         let logins = self.get_all_logins_for_url(url)?;
         Ok(logins
             .into_iter()
+            .filter(|l| l.host_check == HostCheck::Exact)
             .map(SavedLogin::into_credential)
             .collect())
     }
@@ -652,11 +658,18 @@ pub(crate) fn first_exact_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
 /// The server the returned item names is trusted, not the query, which the
 /// Keychain may have answered with a broader record.
 pub(crate) fn keychain_item_is_exact(stdout: &str, host: &url::Host<String>) -> bool {
-    let server = stdout
+    keychain_attribute(stdout, "srvr").is_some_and(|s| host_of(s).as_ref() == Some(host))
+}
+
+/// The quoted value of one attribute in `security find-internet-password -g`
+/// output (`"srvr"<blob>="host"`), found by the attribute name at the start
+/// of the line, so an earlier value that merely contains the name is skipped.
+pub(crate) fn keychain_attribute<'a>(stdout: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!("\"{name}\"");
+    stdout
         .lines()
-        .find(|l| l.contains("\"srvr\""))
-        .and_then(|l| l.split('"').nth(3));
-    server.is_some_and(|s| host_of(s).as_ref() == Some(host))
+        .find(|l| l.trim_start().starts_with(&key))
+        .and_then(|l| l.split('"').nth(3))
 }
 
 /// First saved browser login whose origin is exactly `host` (a parent-domain
@@ -1044,6 +1057,22 @@ mod tests {
         assert!(!keychain_item_is_exact(&item("github.com"), &host));
         assert!(keychain_item_is_exact(&item("gist.github.com"), &host));
         assert!(!keychain_item_is_exact("no server line", &host));
+    }
+
+    #[test]
+    fn keychain_server_is_read_from_the_srvr_attribute_not_an_earlier_value() {
+        // MIK-11340 round 2: an earlier attribute whose value contains the
+        // text "srvr" must not stand in for the server and hide an exact item.
+        let host = host_of("https://gist.github.com").expect("host");
+        let stdout = "keychain: \"login.keychain-db\"\n    \
+            \"desc\"<blob>=\"old \"srvr\"=\"github.com\" x\"\n    \
+            \"srvr\"<blob>=\"gist.github.com\"\n    \"acct\"<blob>=\"user\"\n";
+        assert!(keychain_item_is_exact(stdout, &host));
+        // And the earlier value cannot make a parent-domain item look exact.
+        let parent = "keychain: \"login.keychain-db\"\n    \
+            \"desc\"<blob>=\"x \"srvr\"=\"gist.github.com\" y\"\n    \
+            \"srvr\"<blob>=\"github.com\"\n";
+        assert!(!keychain_item_is_exact(parent, &host));
     }
 
     #[test]

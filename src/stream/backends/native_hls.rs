@@ -32,11 +32,21 @@ pub struct NativeHlsBackend {
 
 impl NativeHlsBackend {
     pub fn new() -> Result<Self> {
-        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-            .timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(16) // Keep more connections alive for speed
-            .pool_idle_timeout(Duration::from_mins(1))
-            .tcp_nodelay(true) // Reduce latency
+        // Guarded (MIK-11358): playlists name segment URLs, so a remote
+        // playlist chooses where this client connects.
+        let guard = crate::http_client::SsrfGuard::new(
+            crate::ssrf::SsrfPolicy::from_env(),
+            &crate::http_client::Route::Environment,
+        );
+        let client = guard
+            .guarded(
+                crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                    .timeout(Duration::from_secs(30))
+                    .pool_max_idle_per_host(16) // Keep more connections alive for speed
+                    .pool_idle_timeout(Duration::from_mins(1))
+                    .tcp_nodelay(true), // Reduce latency
+                10,
+            )
             .build()?;
 
         Ok(Self {

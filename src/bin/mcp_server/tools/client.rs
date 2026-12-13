@@ -19,9 +19,21 @@ use nab::{AcceleratedClient, SessionStore};
 static CLIENT: OnceCell<AcceleratedClient> = OnceCell::const_new();
 
 /// Return (or lazily create) the global `AcceleratedClient`.
+///
+/// It is guarded under the environment's SSRF policy (MIK-11358): any send
+/// that does not go through `request_safe` still cannot reach a disallowed
+/// address. A tool's per-call relaxation is carried by `request_safe`, whose
+/// hops are pinned to the address that call's policy approved.
 pub async fn get_client() -> &'static AcceleratedClient {
     CLIENT
-        .get_or_init(|| async { AcceleratedClient::new().expect("Failed to create HTTP client") })
+        .get_or_init(|| async {
+            AcceleratedClient::new_guarded(
+                nab::SsrfPolicy::from_env(),
+                nab::Redirects::Follow,
+                &nab::Route::Environment,
+            )
+            .expect("Failed to create HTTP client")
+        })
         .await
 }
 

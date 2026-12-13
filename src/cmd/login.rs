@@ -18,8 +18,6 @@ pub struct LoginConfig {
 }
 
 pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
-    use nab::LoginFlow;
-
     if !cfg.use_1password {
         anyhow::bail!("Login requires 1Password integration. Use --1password flag.");
     }
@@ -33,22 +31,20 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
 
     outln!("🔐 Starting auto-login for: {}", cfg.url);
 
-    let (client, cookie_header) = create_login_client(&cfg.cookies, &cfg.url)?;
-
-    #[cfg(feature = "browser")]
-    let login_flow = {
-        let mut flow = LoginFlow::new(client, cfg.use_1password, cookie_header);
-        if cfg.use_browser {
-            flow = flow.with_browser(true);
+    // The login flow uses a login saved for exactly this host on its own. A
+    // parent-domain login is asked about only when the flow found nothing else
+    // and needs a credential: a page that cookies already open, or one with no
+    // login form, never asks.
+    let (login_flow, result) = match attempt(cfg, None).await {
+        Err(error) if needs_parent_login(&error) => {
+            let logins = nab::OnePasswordAuth::new(None).get_all_logins_for_url(&cfg.url)?;
+            match super::parent_login::choose(logins)? {
+                Some(login) => attempt(cfg, Some(login)).await?,
+                None => return Err(error),
+            }
         }
-        flow
+        other => other?,
     };
-
-    #[cfg(not(feature = "browser"))]
-    let login_flow = LoginFlow::new(client, cfg.use_1password, cookie_header);
-
-    let result = login_flow.login(&cfg.url).await?;
-
     if cfg.save_session {
         login_flow.save_session(&cfg.url, cfg.save_session)?;
         outln!("✅ Session saved");
@@ -74,9 +70,49 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
     Ok(())
 }
 
+/// One login attempt: a fresh client and flow, using `login` when the caller
+/// has already got the user's agreement for it, else what the flow finds.
+async fn attempt(
+    cfg: &LoginConfig,
+    login: Option<nab::auth::SavedLogin>,
+) -> Result<(nab::LoginFlow, nab::LoginResult)> {
+    let (client, cookie_header) = create_login_client(&cfg.cookies, &cfg.url)?;
+
+    #[cfg(feature = "browser")]
+    let flow = {
+        let mut flow = nab::LoginFlow::new(client, cfg.use_1password, cookie_header);
+        if cfg.use_browser {
+            flow = flow.with_browser(true);
+        }
+        flow
+    };
+
+    #[cfg(not(feature = "browser"))]
+    let flow = nab::LoginFlow::new(client, cfg.use_1password, cookie_header);
+
+    let flow = match login {
+        Some(login) => flow.with_login(login),
+        None => flow,
+    };
+    let result = flow.login(&cfg.url).await?;
+    Ok((flow, result))
+}
+
+/// Whether the login flow stopped because 1Password has no login saved for
+/// exactly this host, so a login for a parent domain is worth asking about.
+fn needs_parent_login(error: &anyhow::Error) -> bool {
+    nab::login_needs_saved_login(error)
+}
+
 /// Create HTTP client with cookie support and return cookie header.
 fn create_login_client(cookies: &str, url: &str) -> Result<(AcceleratedClient, Option<String>)> {
-    let client = AcceleratedClient::new()?;
+    // Guarded (MIK-11358): connections and redirect hops, the credential POST
+    // included, are vetted under the environment's SSRF policy.
+    let client = AcceleratedClient::new_guarded(
+        nab::SsrfPolicy::from_env(),
+        nab::Redirects::Follow,
+        &nab::Route::Environment,
+    )?;
 
     let domain = super::extract_domain(url);
 
