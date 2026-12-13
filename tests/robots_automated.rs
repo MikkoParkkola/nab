@@ -445,7 +445,7 @@ mod single {
 
     /// The machine's routed private IPv4 address, if it has one: a fixture on
     /// it passes the SSRF guard once the test allows that one address.
-    fn routed_private_ip() -> Option<IpAddr> {
+    pub(super) fn routed_private_ip() -> Option<IpAddr> {
         let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
         socket.connect("192.0.2.1:9").ok()?; // no packet is sent
         match socket.local_addr().ok()?.ip() {
@@ -503,6 +503,132 @@ mod single {
             site.count("/robots.txt"),
             0,
             "a single fetch reads no robots.txt"
+        );
+    }
+}
+
+// ─── MCP fetch_batch ──────────────────────────────────────────────────────────
+
+mod mcp {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    /// Runs `nab-mcp` over stdio, calls `fetch_batch` on `urls` with `allow`
+    /// (one private address) on the SSRF allowlist, and returns the tool result.
+    fn fetch_batch(urls: &[String], allow: &str) -> Value {
+        let home = tempfile::tempdir().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nab-mcp"))
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env_remove("NAB_SSRF_ALLOW_PRIVATE")
+            .env("NAB_SSRF_ALLOWLIST", allow)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn nab-mcp");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut send = |message: Value| {
+            writeln!(stdin, "{message}").unwrap();
+            stdin.flush().unwrap();
+        };
+        let mut reply = |id: i64| -> Value {
+            for line in lines.by_ref() {
+                let value: Value = serde_json::from_str(&line.unwrap()).unwrap_or(Value::Null);
+                if value["id"] == json!(id) {
+                    return value;
+                }
+            }
+            panic!("nab-mcp closed before answering {id}");
+        };
+        send(
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},
+            "clientInfo":{"name":"robots-test","version":"0"}}}),
+        );
+        let _ = reply(1);
+        send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        send(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"fetch_batch","arguments":{"urls":urls}}}),
+        );
+        let answer = reply(2);
+        let _ = child.kill();
+        answer["result"].clone()
+    }
+
+    /// The structured `results` entry for `url`.
+    fn entry<'a>(result: &'a Value, url: &str) -> &'a Value {
+        result["structuredContent"]["results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no structured results in {result}"))
+            .iter()
+            .find(|item| item["url"] == json!(url))
+            .unwrap_or_else(|| panic!("no entry for {url} in {result}"))
+    }
+
+    fn private_site(routes: Vec<(&str, Route)>) -> Option<(Site, String)> {
+        let Some(ip) = single::routed_private_ip() else {
+            eprintln!("skipped: no routed private address on this machine");
+            return None;
+        };
+        Some((Site::start_on(&ip.to_string(), routes), ip.to_string()))
+    }
+
+    #[test]
+    fn the_tool_skips_a_disallowed_url_in_both_result_formats() {
+        let Some((site, ip)) = private_site(vec![
+            (
+                "/robots.txt",
+                robots("User-agent: nab\nDisallow: /private\n"),
+            ),
+            ("/ok", page("fine")),
+            ("/private", page("secret")),
+        ]) else {
+            return;
+        };
+        let (ok, private) = (site.url("/ok"), site.url("/private"));
+        let result = fetch_batch(&[ok.clone(), private.clone()], &ip);
+        assert_eq!(site.count("/ok"), 1);
+        assert_eq!(
+            site.count("/private"),
+            0,
+            "the disallowed page was requested"
+        );
+        assert_eq!(site.count("/robots.txt"), 1);
+        assert_eq!(entry(&result, &ok)["status"], json!(200));
+        let skipped = entry(&result, &private);
+        assert_eq!(skipped["skipped"], json!("robots.txt"), "{skipped}");
+        assert!(skipped["status"].is_null(), "{skipped}");
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("disallowed by robots.txt"),
+            "text format: {text}"
+        );
+    }
+
+    #[test]
+    fn an_unreachable_robots_txt_is_named_in_both_result_formats() {
+        let Some((site, ip)) = private_site(vec![
+            ("/robots.txt", Route::Text(503, "text/plain", String::new())),
+            ("/ok", page("fine")),
+        ]) else {
+            return;
+        };
+        let url = site.url("/ok");
+        let result = fetch_batch(std::slice::from_ref(&url), &ip);
+        assert_eq!(site.count("/ok"), 0);
+        assert_eq!(
+            entry(&result, &url)["skipped"],
+            json!("robots.txt unreachable")
+        );
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("robots.txt unreachable"),
+            "text format: {text}"
         );
     }
 }
