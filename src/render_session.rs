@@ -293,6 +293,17 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
     })
 }
 
+/// The parameters of the proxied browser context every render and every
+/// credentialed login creates: all of its traffic, loopback too, goes via
+/// nab's proxy (`<-loopback>` drops Chrome's built-in loopback bypass), and
+/// the context goes away with the connection that made it.
+#[must_use]
+pub(crate) fn proxied_context_params(proxy_server: &str) -> Value {
+    // Stub (MIK-11224 RED).
+    let _ = proxy_server;
+    Value::Null
+}
+
 /// Creates the proxied browser context and a target inside it, keeping the
 /// context id in `context_id` once known so cleanup can dispose of it.
 async fn render_target(
@@ -3467,6 +3478,16 @@ pub(crate) mod tests {
             });
             assert!(at.is_some() && at < first_nav, "{name} not denied in time");
         }
+    }
+
+    #[test]
+    fn the_proxied_context_sends_all_traffic_through_the_proxy_loopback_included() {
+        // MIK-11224: the render and the credentialed login build the context
+        // from this one function.
+        let params = proxied_context_params("http://127.0.0.1:4242");
+        assert_eq!(params["proxyServer"], "http://127.0.0.1:4242");
+        assert_eq!(params["proxyBypassList"], "<-loopback>");
+        assert_eq!(params["disposeOnDetach"], true);
     }
 
     #[test]
