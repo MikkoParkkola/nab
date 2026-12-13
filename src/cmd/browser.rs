@@ -146,7 +146,7 @@ pub async fn cmd_browser_markdown(cfg: &BrowserConfig) -> Result<String> {
             conversion_elapsed_ms: converted.elapsed_ms,
         },
     )?;
-    Ok(markdown.to_string())
+    Ok(markdown)
 }
 
 struct ConvertedBrowserBody {
