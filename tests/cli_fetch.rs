@@ -162,6 +162,12 @@ fn cloudflare_shell() -> String {
 #[test]
 fn fetch_x_article_without_the_browser_feature_names_the_remedy() {
     nab()
+        .env_remove("HTTPS_PROXY")
+        .env_remove("HTTP_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("http_proxy")
+        .env_remove("all_proxy")
         .args([
             "fetch",
             "--cookies",

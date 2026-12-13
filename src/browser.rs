@@ -344,28 +344,27 @@ impl BrowserLogin {
         url: &str,
         cookies: &[Cookie],
     ) -> Result<String> {
-        let options = render_options(
-            self.browser.websocket_address(),
-            url,
-            cookies,
-            COOKIE_RENDER_SETTLE,
-        );
-        Ok(crate::render_session::render(options).await?.html)
+        self.render_html(url, cookies, COOKIE_RENDER_SETTLE).await
     }
 
     /// Renders `url` through [`crate::render_session`], the routine `nab
     /// browser` uses: its own CDP connection to this browser, a fresh
     /// proxied context that goes away with that connection, and the caller's
-    /// `cookies` set in that context only. Then converts the DOM.
+    /// `cookies` set in that context only. Returns the rendered DOM.
+    async fn render_html(&self, url: &str, cookies: &[Cookie], settle: Duration) -> Result<String> {
+        let options = render_options(self.browser.websocket_address(), url, cookies, settle);
+        Ok(crate::render_session::render(options).await?.html)
+    }
+
+    /// The same render, with the DOM converted and screened.
     async fn render_proxied(
         &self,
         url: &str,
         cookies: &[Cookie],
         settle: Duration,
     ) -> Result<String> {
-        let options = render_options(self.browser.websocket_address(), url, cookies, settle);
-        let rendered = crate::render_session::render(options).await?;
-        Self::dom_to_markdown(&rendered.html, url)
+        let html = self.render_html(url, cookies, settle).await?;
+        crate::render_session::dom_to_markdown(&html, url, "task_browser")
     }
 
     /// Open `about:blank` with the SSRF Fetch guard armed, so no later
@@ -383,19 +382,6 @@ impl BrowserLogin {
                 Err(err)
             }
         }
-    }
-
-    /// Convert rendered DOM `html` to screened markdown.
-    ///
-    /// Shared tail for [`Self::render_markdown`] and
-    /// [`Self::render_with_cookies`]: reuses nab's existing HTML→markdown
-    /// converter under `src/content/` and the fetch-time YARA screen, so neither
-    /// render path duplicates the conversion / screening logic.
-    fn dom_to_markdown(html: &str, url: &str) -> Result<String> {
-        let markdown = crate::content::html::html_to_markdown_with_url(html, Some(url));
-        let screened = crate::security::guard_fetch_output(&markdown, "task_browser", url)
-            .context("YARA screen rejected the rendered page")?;
-        Ok(screened)
     }
 }
 

@@ -210,6 +210,15 @@ const DENIED_PERMISSIONS: [&str; 7] = [
     "microphone",
 ];
 
+/// Convert rendered DOM `html` to screened markdown: the one conversion and
+/// output screen for every render path. `source` labels the screen, so a
+/// rejection names which caller met it.
+pub(crate) fn dom_to_markdown(html: &str, url: &str, source: &str) -> Result<String> {
+    let markdown = crate::content::html::html_to_markdown_with_url(html, Some(url));
+    crate::security::guard_fetch_output(&markdown, source, url)
+        .context("YARA screen rejected the rendered page")
+}
+
 /// The rendered page.
 pub struct BrowserRenderResult {
     pub final_url: String,

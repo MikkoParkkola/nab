@@ -1166,15 +1166,28 @@ async fn cmd_fetch_render_dom(_cfg: &FetchConfig) -> Result<()> {
 
 /// What stops an X Article being read with this fetch, if anything: the render
 /// is your own browser, connecting directly, so Tor or a proxy cannot be
-/// honoured and must never be dropped silently. RED stub: nothing stops it.
-fn article_blocker(_cfg: &FetchConfig, _proxy_env: Option<&str>) -> Option<String> {
-    None
+/// honoured and must never be dropped silently.
+fn article_blocker(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String> {
+    let option = if cfg.proxy.is_some() {
+        "--proxy"
+    } else if cfg.tor {
+        "--tor"
+    } else {
+        proxy_env?
+    };
+    Some(format!(
+        "An X Article is read with your own browser, which connects directly and cannot \
+         honour {option}; fetch it without {option}."
+    ))
 }
 
 /// An X Article: the one shared library route reads it through the user's
 /// logged-in browser session (or fails with the remedy in a build without the
 /// `browser` feature), then the text is printed like any fetch.
 async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
+    if let Some(reason) = article_blocker(cfg, proxy_env_var()) {
+        return Err(anyhow::anyhow!(reason));
+    }
     let browser = super::resolve_browser_name(&cfg.cookies);
     let (markdown, cookie_count) =
         nab::url_class::x_article_markdown(&cfg.url, browser.as_deref()).await?;
@@ -1220,6 +1233,11 @@ pub struct FetchedContent {
 /// (tracked in docs/design/2026-05-31-nab-task-engine.md §11).
 #[cfg(feature = "task")]
 pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
+    // An X Article is filled in by the logged-in page: the remedy, before any
+    // request or provider lookup (and again below for a redirect that lands on one).
+    if !cfg.raw_html {
+        super::refuse_article_landing(&cfg.url)?;
+    }
     let client = build_client(cfg.no_redirect, cfg.proxy.as_deref(), cfg.tor)?;
     let profile = client.profile().await;
     let domain = super::extract_domain(&cfg.url);
@@ -1257,8 +1275,11 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
-    let (_status, _version, _set_cookies, content_type, _headers, body_bytes, cap_note, _final_url) =
+    let (_status, _version, _set_cookies, content_type, _headers, body_bytes, cap_note, final_url) =
         maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
+    if !cfg.raw_html {
+        super::refuse_article_landing(&final_url)?;
+    }
 
     let raw = String::from_utf8_lossy(&body_bytes).to_string();
     let markdown = if cfg.raw_html {

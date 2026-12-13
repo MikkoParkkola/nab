@@ -24,6 +24,7 @@ use nab::watch::WatchManager;
 
 use crate::ask::{self, Ask};
 use crate::completion;
+use crate::tools::fetch::ArticleAccess;
 
 const PROTO: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -106,7 +107,7 @@ impl NabHook {
         }
         if field.as_deref() == Some(V2026) && header == Some(V2026) {
             return if request_id(&message).is_some() {
-                Answer::JsonRpc(self.dispatch(&message).await)
+                Answer::JsonRpc(self.dispatch(&message, ArticleAccess::Remote).await)
             } else {
                 Answer::Http {
                     status: 202,
@@ -132,7 +133,7 @@ impl NabHook {
         match selecting_field(message).as_deref() {
             Some(V2026) => {
                 if request_id(message).is_some() {
-                    Answer::JsonRpc(self.dispatch(message).await)
+                    Answer::JsonRpc(self.dispatch(message, ArticleAccess::LocalStdio).await)
                 } else {
                     Answer::Silent
                 }
@@ -145,7 +146,8 @@ impl NabHook {
         }
     }
 
-    async fn dispatch(&self, message: &Value) -> Vec<u8> {
+    /// `access` says who is asking: the local stdio client, or an HTTP caller.
+    async fn dispatch(&self, message: &Value, access: ArticleAccess) -> Vec<u8> {
         let id = request_id(message).unwrap_or(Value::Null);
         let Some(name) = method_name(message) else {
             return error_bytes(&id);
@@ -156,7 +158,7 @@ impl NabHook {
             "tools/list" => ok_bytes(&id, &stamp(Self::tools(), Some("public"))),
             "prompts/list" => ok_bytes(&id, &stamp(Self::prompts(), Some("public"))),
             "resources/list" => ok_bytes(&id, &stamp(self.resources().await, Some("private"))),
-            "tools/call" => self.call(&id, &params, message).await,
+            "tools/call" => self.call(&id, &params, message, access).await,
             "prompts/get" => Self::prompt(&id, &params),
             "resources/read" => self.read(&id, &params).await,
             "completion/complete" => Self::complete(&id, &params),
@@ -193,14 +195,20 @@ impl NabHook {
         json_value(&listed)
     }
 
-    async fn call(&self, id: &Value, params: &Value, message: &Value) -> Vec<u8> {
+    async fn call(
+        &self,
+        id: &Value,
+        params: &Value,
+        message: &Value,
+        access: ArticleAccess,
+    ) -> Vec<u8> {
         let Ok(parsed) = serde_json::from_value::<CallToolRequestParams>(params.clone()) else {
             return error_bytes(id);
         };
         let sampling = sampling_advertised(message);
         let outcome = ask::scope(
             Ask::Refuse { sampling },
-            crate::run_named_tool(parsed, None, crate::tools::fetch::ArticleAccess::Remote),
+            crate::run_named_tool(parsed, None, access),
         )
         .await;
         match outcome {

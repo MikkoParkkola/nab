@@ -92,6 +92,19 @@ async fn focus_applies_to_a_rendered_article() {
 }
 
 #[tokio::test]
+async fn body_true_puts_the_article_in_the_text_like_a_normal_fetch() {
+    let result = tool(&serde_json::json!({ "body": true }))
+        .run_x_article(ArticleAccess::LocalStdio, |_url, _browser| async {
+            Ok((article_markdown(), 3))
+        })
+        .await
+        .unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    let text = value["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("refund window is thirty days"), "{text}");
+}
+
+#[tokio::test]
 async fn tor_and_a_named_session_are_refused_before_any_render() {
     for (extra, word) in [
         (serde_json::json!({ "tor": true }), "tor"),

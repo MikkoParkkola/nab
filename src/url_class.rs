@@ -139,8 +139,7 @@ where
         canonical_x_article_url(url).ok_or_else(|| anyhow::anyhow!("not an X Article URL"))?;
     let (html, cookie_count) = render(canonical.clone()).await?;
     check_article_dom(&html)?;
-    let markdown = crate::content::html::html_to_markdown_with_url(&html, Some(&canonical));
-    let markdown = crate::security::guard_fetch_output(&markdown, "x_article", &canonical)?;
+    let markdown = crate::render_session::dom_to_markdown(&html, &canonical, "x_article")?;
     Ok((markdown, cookie_count))
 }
 
@@ -179,19 +178,32 @@ async fn render_x_article(
 /// The element X puts around an Article's body text, and the control it shows
 /// a logged-out visitor. Observed names, not a contract: the render stays
 /// labelled experimental until it has been proven against a live session.
-const ARTICLE_BODY_MARKER: &str = r#"data-testid="twitterArticleRichTextView""#;
-const LOGIN_WALL_MARKER: &str = r#"data-testid="loginButton""#;
+const ARTICLE_BODY_TESTID: &str = "twitterArticleRichTextView";
+const LOGIN_WALL_TESTID: &str = "loginButton";
+/// Fewest characters of text the article element must hold to count as a body.
+const MIN_ARTICLE_TEXT_CHARS: usize = 20;
 
 /// Ok when the rendered DOM holds the article body and no login wall; the
 /// error says what to do about it.
 fn check_article_dom(html: &str) -> anyhow::Result<()> {
-    if html.contains(LOGIN_WALL_MARKER) {
+    let doc = scraper::Html::parse_document(html);
+    let with_testid = |id: &str| {
+        let selector = scraper::Selector::parse(&format!(r#"[data-testid="{id}"]"#))
+            .expect("a data-testid selector is valid");
+        doc.select(&selector).collect::<Vec<_>>()
+    };
+    if !with_testid(LOGIN_WALL_TESTID).is_empty() {
         anyhow::bail!(
             "X showed its login wall instead of the article; log in to x.com in the browser \
              nab reads cookies from, then retry"
         );
     }
-    if !html.contains(ARTICLE_BODY_MARKER) {
+    let body_chars: usize = with_testid(ARTICLE_BODY_TESTID)
+        .iter()
+        .flat_map(scraper::ElementRef::text)
+        .map(|text| text.trim().chars().count())
+        .sum();
+    if body_chars < MIN_ARTICLE_TEXT_CHARS {
         anyhow::bail!(
             "the rendered page has no article body; log in to x.com in the browser nab reads \
              cookies from and check the link, then retry"
@@ -219,8 +231,7 @@ mod tests {
 
     #[test]
     fn the_dom_check_accepts_a_page_with_the_article_element() {
-        let html =
-            r#"<main><div data-testid="twitterArticleRichTextView"><p>Body.</p></div></main>"#;
+        let html = r#"<main><div data-testid="twitterArticleRichTextView"><p>The body of the article, long enough.</p></div></main>"#;
         check_article_dom(html).unwrap();
     }
 
