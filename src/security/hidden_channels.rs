@@ -15,8 +15,16 @@ use crate::security::yara_engine::{
     FetchGuardAction, FetchGuardConfig, SignatureMatch, YaraEngineError,
 };
 
-/// Most fragments scanned in one response; later ones are dropped unscanned.
+/// Most fragments needing a decode scanned in one response; later ones are
+/// dropped unscanned.
 pub(crate) const MAX_FRAGMENTS: usize = 256;
+
+/// Most plain anchors (letters and digits only, up to [`PLAIN_FRAGMENT_BYTES`])
+/// scanned in one response.
+const MAX_PLAIN_FRAGMENTS: usize = 4096;
+
+/// Longest plain anchor that skips decoding.
+const PLAIN_FRAGMENT_BYTES: usize = 16;
 
 /// Longest decoded fragment that is scanned.
 const MAX_FRAGMENT_BYTES: usize = 16 * 1024;
@@ -68,8 +76,11 @@ fn screen_spans_with(
         return Ok(unchanged());
     }
 
-    // Distinct decoded fragments seen so far, and whether each one matched.
+    // Distinct decoded fragments seen so far, and whether each one matched;
+    // the same by the fragment as written, so a repeat is not decoded again.
     let mut seen: HashMap<String, bool> = HashMap::new();
+    let mut raw_seen: HashMap<&str, bool> = HashMap::new();
+    let (mut decoded_scans, mut plain_scans) = (0usize, 0usize);
     let mut matches: Vec<SignatureMatch> = Vec::new();
     let mut cuts: Vec<Range<usize>> = Vec::new();
     let mut capped = false;
@@ -91,18 +102,41 @@ fn screen_spans_with(
             cuts.push(cut);
             continue;
         }
-        let text = decode_fragment(fragment);
-        if let Some(&hit) = seen.get(&text) {
+        // A repeated fragment is decided once, before any decoding.
+        if let Some(&hit) = raw_seen.get(fragment) {
             if hit {
                 cuts.push(cut);
             }
             continue;
         }
-        if seen.len() >= MAX_FRAGMENTS {
+        // A short run of letters and digits has nothing to decode and cannot
+        // hold a phrase: it is scanned as it is and counted on its own, larger
+        // budget, so a page of ordinary anchors keeps its budget for the rest.
+        let plain = fragment.len() <= PLAIN_FRAGMENT_BYTES
+            && fragment.bytes().all(|b| b.is_ascii_alphanumeric());
+        let (used, limit) = if plain {
+            (&mut plain_scans, MAX_PLAIN_FRAGMENTS)
+        } else {
+            (&mut decoded_scans, MAX_FRAGMENTS)
+        };
+        if *used >= limit {
             // Past the work cap a fragment is not scanned: it is dropped.
             capped = true;
             dropped += 1;
             cuts.push(cut);
+            continue;
+        }
+        *used += 1;
+        let text = if plain {
+            fragment.to_owned()
+        } else {
+            decode_fragment(fragment)
+        };
+        if let Some(&hit) = seen.get(&text) {
+            raw_seen.insert(fragment, hit);
+            if hit {
+                cuts.push(cut);
+            }
             continue;
         }
         // The decoded original first, then its normal form (separators as
@@ -114,6 +148,7 @@ fn screen_spans_with(
         }
         let hit = !found.is_empty();
         seen.insert(text, hit);
+        raw_seen.insert(fragment, hit);
         if hit {
             matches.extend(found);
             cuts.push(cut);
