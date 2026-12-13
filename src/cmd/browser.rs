@@ -146,9 +146,15 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
 }
 
 /// The rendered page's final URL and title after the content screen. A final
-/// URL equal to the caller's `request_url` is the caller's own and is kept.
+/// URL that is the caller's `request_url` (compared as parsed URLs, so the
+/// browser's own spelling of it still counts) is the caller's own and is kept.
 fn screened_identity(request_url: &str, final_url: &str, title: &str) -> Result<(String, String)> {
-    let url = if final_url == request_url {
+    let same = final_url == request_url
+        || matches!(
+            (url::Url::parse(request_url), url::Url::parse(final_url)),
+            (Ok(requested), Ok(reported)) if requested == reported
+        );
+    let url = if same {
         final_url.to_owned()
     } else {
         nab::security::guard_server_url(final_url, "cli_browser")?
