@@ -747,18 +747,19 @@ const EFFECTIVE_JS: &str = r"const effective = (el) => {
   const doc = el.ownerDocument;
   const submit = (el.tagName === 'BUTTON' || el.tagName === 'INPUT')
     && (el.type === 'submit' || el.type === 'image');
-  const own = (name) => submit && el.hasAttribute(name) && el.getAttribute(name) !== '';
+  const own = (name) => submit && el.hasAttribute(name);
   const attr = (name) => form.getAttribute(name) || '';
   const base = doc.querySelector('base[target]');
-  const target = [
-    own('formtarget') ? el.getAttribute('formtarget') : '',
-    attr('target'),
-    base ? base.getAttribute('target') : '',
-  ].find((t) => t !== '') || '';
+  // Presence decides an override, as in HTML: an empty one still overrides
+  // (formmethod="" is GET, formaction="" is the document URL, formtarget=""
+  // is no target), so the form's own and the base's values do not show through.
+  const target = own('formtarget') ? el.getAttribute('formtarget')
+    : form.hasAttribute('target') ? form.getAttribute('target')
+    : base ? base.getAttribute('target') : '';
   const method = (own('formmethod') ? el.getAttribute('formmethod') : attr('method')).toLowerCase();
   const action = own('formaction') ? el.getAttribute('formaction') : attr('action');
   return {
-    action: new URL(action, doc.baseURI).href,
+    action: new URL(action === '' ? doc.URL : action, doc.baseURI).href,
     method: method === 'post' || method === 'dialog' ? method : 'get',
     target,
   };
@@ -2251,7 +2252,9 @@ mod tests {
     #[test]
     fn the_effective_target_falls_back_from_the_submitter_to_the_form_to_the_base_tag() {
         let formtarget = EFFECTIVE_JS.find("'formtarget'").expect("submitter target");
-        let form = EFFECTIVE_JS.find("attr('target')").expect("form target");
+        let form = EFFECTIVE_JS
+            .find("form.hasAttribute('target')")
+            .expect("form target");
         let base = EFFECTIVE_JS.find("base[target]").expect("base target");
         assert!(formtarget < form && form < base);
         // Properties like `form.action` can be shadowed by a field of that name.
