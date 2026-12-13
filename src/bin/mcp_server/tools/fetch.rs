@@ -28,7 +28,7 @@ use crate::tools::client::{get_client, persist_session, resolve_session};
 /// Whether this server may read an X Article with the operator's logged-in
 /// browser session: only the local stdio client may.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum ArticleAccess {
+pub enum ArticleAccess {
     /// Any client that is not the local operator (HTTP): refused.
     #[default]
     Remote,

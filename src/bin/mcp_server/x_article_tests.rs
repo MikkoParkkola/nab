@@ -3,6 +3,7 @@
 //! every refusal are tested without Chrome or the network, in both feature
 //! sets. Only the tests that use the real renderer depend on the feature.
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use crate::tools::{FetchBatchTool, FetchTool};
 const REMEDY: &str = "X Articles are filled in by the logged-in page";
 const ARTICLE: &str = "https://x.com/i/article/1234567890";
 
-fn tool(extra: serde_json::Value) -> FetchTool {
+fn tool(extra: &serde_json::Value) -> FetchTool {
     let mut args = serde_json::json!({ "url": ARTICLE });
     if let (Some(base), Some(more)) = (args.as_object_mut(), extra.as_object()) {
         base.extend(more.clone());
@@ -40,17 +41,14 @@ fn article_markdown() -> String {
         } else {
             "Shipping, packaging and unrelated notes about warehouses."
         };
-        md.push_str(&format!(
-            "## Part {i}\n\n{body} {}\n\n",
-            "filler ".repeat(40)
-        ));
+        let _ = write!(md, "## Part {i}\n\n{body} {}\n\n", "filler ".repeat(40));
     }
     md
 }
 
 /// Run the article route with a fake render that counts its calls.
 async fn run_article(
-    extra: serde_json::Value,
+    extra: &serde_json::Value,
     access: ArticleAccess,
     calls: &AtomicUsize,
 ) -> String {
@@ -66,7 +64,7 @@ async fn run_article(
 #[tokio::test]
 async fn a_server_that_was_not_given_access_refuses_and_never_renders() {
     let calls = AtomicUsize::new(0);
-    let out = run_article(serde_json::json!({}), ArticleAccess::default(), &calls).await;
+    let out = run_article(&serde_json::json!({}), ArticleAccess::default(), &calls).await;
     assert!(out.contains(REMEDY) && out.contains("local-only"), "{out}");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
@@ -74,7 +72,7 @@ async fn a_server_that_was_not_given_access_refuses_and_never_renders() {
 #[tokio::test]
 async fn the_stdio_client_gets_the_standard_structured_result() {
     let calls = AtomicUsize::new(0);
-    let out = run_article(serde_json::json!({}), ArticleAccess::LocalStdio, &calls).await;
+    let out = run_article(&serde_json::json!({}), ArticleAccess::LocalStdio, &calls).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(out.contains("Authed DOM render: 3 session cookie"), "{out}");
     assert!(out.contains("structuredContent"), "{out}");
@@ -84,7 +82,7 @@ async fn the_stdio_client_gets_the_standard_structured_result() {
 async fn focus_applies_to_a_rendered_article() {
     let calls = AtomicUsize::new(0);
     let out = run_article(
-        serde_json::json!({ "focus": "refund window" }),
+        &serde_json::json!({ "focus": "refund window" }),
         ArticleAccess::LocalStdio,
         &calls,
     )
@@ -100,7 +98,7 @@ async fn tor_and_a_named_session_are_refused_before_any_render() {
         (serde_json::json!({ "session": "work" }), "session"),
     ] {
         let calls = AtomicUsize::new(0);
-        let out = run_article(extra, ArticleAccess::LocalStdio, &calls).await;
+        let out = run_article(&extra, ArticleAccess::LocalStdio, &calls).await;
         assert!(out.contains(word), "{out}");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "{word} reached the render");
     }
@@ -108,7 +106,11 @@ async fn tor_and_a_named_session_are_refused_before_any_render() {
 
 #[tokio::test]
 async fn http_refuses_through_the_real_dispatch_in_every_build() {
-    let out = outcome_text(tool(serde_json::json!({})).run(ArticleAccess::Remote).await);
+    let out = outcome_text(
+        tool(&serde_json::json!({}))
+            .run(ArticleAccess::Remote)
+            .await,
+    );
     assert!(out.contains(REMEDY) && out.contains("local-only"), "{out}");
 }
 
