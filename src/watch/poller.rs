@@ -113,6 +113,10 @@ pub async fn poll_one(
     }
 }
 
+/// Forget the disallowed marker of a watch that no longer exists.
+// RED stub: nothing is forgotten yet.
+pub(super) fn forget_watch(_id: &WatchId) {}
+
 /// A poll robots.txt kept from requesting `url`. Not an error: no error
 /// count, no back-off. The first disallowed poll is reported as an event;
 /// the polls after it, while still disallowed, are quiet checks. An
@@ -555,6 +559,65 @@ mod tests {
             }
         }
         assert_eq!(second.updated_watch.consecutive_errors, 0);
+    }
+
+    #[test]
+    fn a_failed_poll_clears_the_disallowed_marker() {
+        let url = "https://x.test/private";
+        let (watch, storage, _snaps) = tmp_watch("robots03", url);
+        let first = handle_robots_skip(watch, url, Reason::Disallowed, storage.path());
+        assert!(matches!(first.event, WatchEvent::Error { .. }));
+        let failed = handle_fetch_error(first.updated_watch, "boom".into(), storage.path());
+        let again = handle_robots_skip(
+            failed.updated_watch,
+            url,
+            Reason::Disallowed,
+            storage.path(),
+        );
+        assert!(
+            matches!(again.event, WatchEvent::Error { .. }),
+            "reported anew after an outcome that was not a disallowed skip: {:?}",
+            again.event
+        );
+    }
+
+    #[test]
+    fn an_unreachable_skip_clears_the_disallowed_marker() {
+        let url = "https://x.test/private";
+        let (watch, storage, _snaps) = tmp_watch("robots04", url);
+        let first = handle_robots_skip(watch, url, Reason::Disallowed, storage.path());
+        let outage = handle_robots_skip(
+            first.updated_watch,
+            url,
+            Reason::Unreachable,
+            storage.path(),
+        );
+        let again = handle_robots_skip(
+            outage.updated_watch,
+            url,
+            Reason::Disallowed,
+            storage.path(),
+        );
+        assert!(
+            matches!(again.event, WatchEvent::Error { .. }),
+            "{:?}",
+            again.event
+        );
+    }
+
+    #[test]
+    fn a_deleted_watch_leaves_no_marker_behind() {
+        let url = "https://x.test/private";
+        let (watch, storage, _snaps) = tmp_watch("robots05", url);
+        let first = handle_robots_skip(watch, url, Reason::Disallowed, storage.path());
+        forget_watch(&first.updated_watch.id);
+        let again =
+            handle_robots_skip(first.updated_watch, url, Reason::Disallowed, storage.path());
+        assert!(
+            matches!(again.event, WatchEvent::Error { .. }),
+            "{:?}",
+            again.event
+        );
     }
 
     #[test]

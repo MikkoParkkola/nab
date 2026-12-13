@@ -1226,6 +1226,27 @@ impl AcceleratedClient {
         }
     }
 
+    /// [`Self::request_safe_with_validators`] with a per-hop gate and a say in
+    /// whether the final body is read.
+    // RED stub: the gate and the body rule are not applied yet.
+    async fn request_safe_gated<V, R>(
+        &self,
+        url: &str,
+        options: SafeRequestOptions,
+        validate_url: V,
+        validate_redirect_target: R,
+        gate: &dyn HopGate,
+        read_body: ReadBody,
+    ) -> Result<SafeFetchResponse>
+    where
+        V: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
+        R: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
+    {
+        let _ = (gate, read_body);
+        self.request_safe_with_validators(url, options, validate_url, validate_redirect_target)
+            .await
+    }
+
     /// Get the underlying reqwest client
     #[must_use]
     pub fn inner(&self) -> &Client {
@@ -1411,6 +1432,37 @@ pub(crate) fn strip_cross_origin_redirect_headers(headers: &mut HeaderMap, from:
     headers.remove(PROXY_AUTHORIZATION);
     headers.remove(ORIGIN);
     headers.remove(REFERER);
+}
+
+/// A check run on each hop's URL, after that hop's SSRF validation and before
+/// the hop is sent (MIK-9896: robots.txt and pacing on the automated paths).
+/// An `Err` ends the request and reaches the caller as it is, so a typed
+/// error can be told apart from a transport or SSRF failure.
+pub(crate) trait HopGate: Send + Sync {
+    fn admit<'a>(&'a self, url: &'a Url) -> futures::future::BoxFuture<'a, Result<()>>;
+}
+
+/// Whether the body of the final response is read.
+#[derive(Clone, Copy)]
+pub(crate) enum ReadBody {
+    Always,
+    /// Not when the status alone decides the caller's result: a stalled
+    /// body behind such a status must not change it.
+    UnlessStatus(fn(StatusCode) -> bool),
+}
+
+/// More redirects than the request allowed.
+#[derive(Debug, thiserror::Error)]
+#[error("Too many redirects (more than {limit})")]
+pub(crate) struct TooManyRedirects {
+    pub limit: u32,
+}
+
+/// A redirect whose `Location` cannot be resolved against the current URL.
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid redirect URL '{location}'")]
+pub(crate) struct BadLocation {
+    pub location: String,
 }
 
 /// Configuration for [`AcceleratedClient::fetch_safe`].
@@ -3067,6 +3119,228 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("SSRF"), "Error should mention SSRF: {err}");
+    }
+
+    // ─── MIK-9896: the per-hop gate, typed errors, the body rule ─────────
+
+    /// A gate that records each hop URL it is asked about and refuses every
+    /// hop after the first `allow` ones.
+    struct RecordingGate {
+        seen: Mutex<Vec<String>>,
+        allow: usize,
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("gate refused {0}")]
+    struct Refused(String);
+
+    impl RecordingGate {
+        fn new(allow: usize) -> Self {
+            Self {
+                seen: Mutex::new(Vec::new()),
+                allow,
+            }
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl HopGate for RecordingGate {
+        fn admit<'a>(&'a self, url: &'a Url) -> futures::future::BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(url.to_string());
+                if seen.len() > self.allow {
+                    Err(anyhow::Error::new(Refused(url.to_string())))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    async fn gated(
+        url: &str,
+        options: SafeRequestOptions,
+        gate: &dyn HopGate,
+        read_body: ReadBody,
+    ) -> Result<SafeFetchResponse> {
+        let client = AcceleratedClient::new().unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            client.request_safe_gated(
+                url,
+                options,
+                loopback_url_allowed_for_tests,
+                loopback_redirect_allowed_for_tests,
+                gate,
+                read_body,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after 3 s")))
+    }
+
+    #[tokio::test]
+    async fn a_hop_gate_is_asked_about_each_hop_before_it_is_sent() {
+        let (base, server) = spawn_test_server(2, |request| {
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect("/final")
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let gate = RecordingGate::new(usize::MAX);
+        let response = gated(
+            &format!("{base}/start"),
+            SafeRequestOptions::default(),
+            &gate,
+            ReadBody::Always,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.text_lossy(), "done");
+        assert_eq!(
+            gate.urls(),
+            vec![format!("{base}/start"), format!("{base}/final")]
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hop_the_gate_refuses_is_never_requested_and_its_error_arrives_typed() {
+        // One request expected: the refused hop must not be sent.
+        let (base, server) = spawn_test_server(1, |_| TestResponse::redirect("/final")).await;
+        let gate = RecordingGate::new(1);
+        let error = gated(
+            &format!("{base}/start"),
+            SafeRequestOptions::default(),
+            &gate,
+            ReadBody::Always,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error:#}");
+        assert_eq!(gate.urls().len(), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hop_that_ssrf_validation_refuses_never_reaches_the_gate() {
+        let (base, server) = spawn_test_server(1, |_| TestResponse::redirect("/final")).await;
+        let gate = RecordingGate::new(usize::MAX);
+        let client = AcceleratedClient::new().unwrap();
+        let result = client
+            .request_safe_gated(
+                &format!("{base}/start"),
+                SafeRequestOptions::default(),
+                loopback_url_allowed_for_tests,
+                |_: &Url| Err(NabError::SsrfBlocked("no".into())),
+                &gate,
+                ReadBody::Always,
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(gate.urls(), vec![format!("{base}/start")]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn too_many_redirects_is_a_typed_error() {
+        let (base, server) = spawn_test_server(2, |request| {
+            if request.starts_with("GET /a ") {
+                TestResponse::redirect("/b")
+            } else {
+                TestResponse::redirect("/c")
+            }
+        })
+        .await;
+        let options = SafeRequestOptions {
+            config: SafeFetchConfig {
+                max_redirects: 1,
+                ..SafeFetchConfig::default()
+            },
+            ..SafeRequestOptions::default()
+        };
+        let error = gated(
+            &format!("{base}/a"),
+            options,
+            &RecordingGate::new(usize::MAX),
+            ReadBody::Always,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.downcast_ref::<TooManyRedirects>().is_some(),
+            "{error:#}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_location_is_a_typed_error() {
+        let (base, server) = spawn_test_server(1, |_| TestResponse::redirect("http://")).await;
+        let error = gated(
+            &format!("{base}/a"),
+            SafeRequestOptions::default(),
+            &RecordingGate::new(usize::MAX),
+            ReadBody::Always,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<BadLocation>().is_some(), "{error:#}");
+        server.await.unwrap();
+    }
+
+    /// A server that sends a status line and headers, five body bytes of a
+    /// hundred, and then goes quiet.
+    async fn stalled_body_server(status_line: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 1024];
+            let _ = stream.read(&mut buffer).await;
+            let head = format!("{status_line}\r\nContent-Length: 100\r\n\r\nhello");
+            let _ = stream.write_all(head.as_bytes()).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn the_body_is_not_read_when_the_status_alone_decides() {
+        let base = stalled_body_server("HTTP/1.1 404 Not Found").await;
+        let response = gated(
+            &format!("{base}/robots.txt"),
+            SafeRequestOptions::default(),
+            &RecordingGate::new(usize::MAX),
+            ReadBody::UnlessStatus(|status| status.is_client_error()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status.as_u16(), 404);
+        assert!(response.body.is_empty());
+        assert!(!response.truncated);
+    }
+
+    #[tokio::test]
+    async fn the_body_is_read_when_the_rule_does_not_apply_to_the_status() {
+        let (base, server) =
+            spawn_test_server(1, |_| TestResponse::ok("hello", "text/plain")).await;
+        let response = gated(
+            &format!("{base}/robots.txt"),
+            SafeRequestOptions::default(),
+            &RecordingGate::new(usize::MAX),
+            ReadBody::UnlessStatus(|status| status.is_client_error()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.text_lossy(), "hello");
+        server.await.unwrap();
     }
 
     #[tokio::test]

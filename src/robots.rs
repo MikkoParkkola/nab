@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
+/// The most origins a cache holds.
+const MAX_ORIGINS: usize = 4096;
+
 /// The most of a robots.txt that is read (RFC 9309 2.5: at least 500 KiB).
 pub const MAX_ROBOTS_BYTES: usize = 500 * 1024;
 
@@ -205,9 +208,10 @@ pub fn normalise_path(path: &str) -> String {
 }
 
 /// The text of a robots.txt body read up to [`MAX_ROBOTS_BYTES`]: when the cap
-/// cut the body, the partial final line is dropped.
+/// cut the body (`truncated`), the partial final line is dropped.
+// RED stub: `truncated` is not read yet.
 #[must_use]
-pub fn robots_text(body: &[u8]) -> String {
+pub fn robots_text(body: &[u8], _truncated: bool) -> String {
     let kept = if body.len() > MAX_ROBOTS_BYTES {
         let head = &body[..MAX_ROBOTS_BYTES];
         head.iter()
@@ -354,11 +358,28 @@ impl RobotsCache {
     /// answer (zero: ask again next time).
     #[must_use]
     pub fn new(ttl: Duration, unreachable_ttl: Duration) -> Self {
+        Self::with_capacity(ttl, unreachable_ttl, MAX_ORIGINS)
+    }
+
+    /// [`Self::new`] holding at most `capacity` origins.
+    // RED stub: the bound is not applied yet.
+    #[must_use]
+    pub(crate) fn with_capacity(
+        ttl: Duration,
+        unreachable_ttl: Duration,
+        _capacity: usize,
+    ) -> Self {
         Self {
             ttl,
             unreachable_ttl,
             slots: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// How many origins the cache holds (loading ones included).
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
@@ -459,7 +480,7 @@ pub async fn fetch_robots(
                         Err(_) => return Fetched::Unreachable,
                     }
                 }
-                return Fetched::Body(robots_text(&body));
+                return Fetched::Body(robots_text(&body, false));
             }
             StatusClass::Redirect => {
                 let next = response
@@ -742,12 +763,96 @@ mod tests {
         let line = "Disallow: /abcdefgh1\n"; // 21 bytes; the cap falls inside a line
         assert_eq!(line.len(), 21);
         let body = line.repeat(30_000);
-        let text = robots_text(body.as_bytes());
+        let text = robots_text(&body.as_bytes()[..MAX_ROBOTS_BYTES], true);
         assert!(text.len() <= MAX_ROBOTS_BYTES);
         assert!(text.ends_with('\n'));
         assert_eq!(text.len(), 21 * (MAX_ROBOTS_BYTES / 21));
         let small = "User-agent: nab\nDisallow: /x";
-        assert_eq!(robots_text(small.as_bytes()), small, "under the cap: as is");
+        assert_eq!(
+            robots_text(small.as_bytes(), false),
+            small,
+            "not truncated: as is"
+        );
+    }
+
+    #[test]
+    fn a_truncated_body_of_exactly_the_cap_drops_its_partial_last_line() {
+        // `request_safe` hands over at most the cap, flagged truncated: the
+        // body is not longer than the cap, so its length alone says nothing.
+        let whole = MAX_ROBOTS_BYTES / 21;
+        let mut body = "Disallow: /abcdefgh1\n".repeat(whole);
+        let rest = MAX_ROBOTS_BYTES - body.len();
+        body.push_str(&"Disallow: /partial-line-x"[..rest]);
+        assert_eq!(body.len(), MAX_ROBOTS_BYTES);
+        let cut = robots_text(body.as_bytes(), true);
+        assert_eq!(cut.len(), 21 * whole, "{} bytes kept", cut.len());
+        assert_eq!(robots_text(body.as_bytes(), false).len(), MAX_ROBOTS_BYTES);
+    }
+
+    #[test]
+    fn a_lone_carriage_return_ends_a_line() {
+        let text = "User-agent: nab\rDisallow: /x\r";
+        assert!(!allowed(text, "nab", "/x"));
+        assert!(allowed(text, "nab", "/y"));
+    }
+
+    #[test]
+    fn a_rule_value_follows_google_s_leading_slash_and_star_handling() {
+        // `*` alone blocks everything; a value that starts with neither `/`
+        // nor `*` is ignored.
+        assert!(!allowed("User-agent: nab\nDisallow: *\n", "nab", "/x"));
+        assert!(allowed(
+            "User-agent: nab\nDisallow: private\n",
+            "nab",
+            "/private"
+        ));
+        assert!(!allowed(
+            "User-agent: nab\nDisallow: /\nAllow: foo\n",
+            "nab",
+            "/foo"
+        ));
+        // A bare star keeps its own length for precedence: it ties `/`, and
+        // an Allow wins the tie, whichever order the lines come in.
+        assert!(allowed(
+            "User-agent: nab\nDisallow: *\nAllow: /\n",
+            "nab",
+            "/x"
+        ));
+        assert!(allowed(
+            "User-agent: nab\nAllow: /\nDisallow: *\n",
+            "nab",
+            "/x"
+        ));
+        assert!(allowed(
+            "User-agent: nab\nAllow: *\nDisallow: /\n",
+            "nab",
+            "/x"
+        ));
+        // A longer Allow still wins over the bare star.
+        let text = "User-agent: nab\nDisallow: *\nAllow: /ok\n";
+        assert!(allowed(text, "nab", "/ok/page"));
+        assert!(!allowed(text, "nab", "/other"));
+    }
+
+    #[test]
+    fn an_escaped_star_or_dollar_in_a_rule_is_the_literal_character() {
+        let text = "User-agent: nab\nDisallow: /a%2Ab\nDisallow: /p%24\n";
+        assert!(!allowed(text, "nab", "/a*b"), "literal star");
+        assert!(!allowed(text, "nab", "/a%2Ab"));
+        assert!(allowed(text, "nab", "/aXb"), "not a wildcard");
+        assert!(!allowed(text, "nab", "/p$"), "literal dollar");
+        assert!(allowed(text, "nab", "/p"), "not an end anchor");
+        // The unescaped characters keep their meaning.
+        let wild = "User-agent: nab\nDisallow: /a*b\nDisallow: /q$\n";
+        assert!(!allowed(wild, "nab", "/aXb"));
+        assert!(!allowed(wild, "nab", "/q"));
+        assert!(allowed(wild, "nab", "/q/more"));
+    }
+
+    #[test]
+    fn a_percent_sign_needs_exactly_two_hex_digits() {
+        assert_eq!(normalise_path("/a%+Ab"), "/a%+Ab", "a sign is not a digit");
+        assert_eq!(normalise_path("/a%-1b"), "/a%-1b");
     }
 
     #[test]
@@ -969,6 +1074,132 @@ mod tests {
                 )
                 .await;
         }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn the_cache_holds_a_bounded_number_of_origins() {
+        let cache = RobotsCache::with_capacity(DAY, DAY, 4);
+        let (calls, seen) = probe();
+        for n in 0..12 {
+            let url = format!("https://o{n}.test/x");
+            let _ = cache
+                .check(&url, "nab", counting(Fetched::Unavailable, &calls, &seen))
+                .await;
+            assert!(cache.len() <= 4, "{} origins held", cache.len());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 12);
+    }
+
+    #[tokio::test]
+    async fn a_zero_ttl_answer_still_reaches_every_waiter_of_its_load() {
+        let cache = Arc::new(RobotsCache::new(Duration::ZERO, Duration::ZERO));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tasks: Vec<_> = (0..8)
+            .map(|_| {
+                let (cache, calls) = (Arc::clone(&cache), Arc::clone(&calls));
+                tokio::spawn(async move {
+                    cache
+                        .check("https://h.test/p", "nab", move |_| async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            Fetched::Unreachable
+                        })
+                        .await
+                })
+            })
+            .collect();
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), Verdict::Skipped(Reason::Unreachable));
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the waiters asked the server again one after another"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_origin_waits_for_a_slot_when_every_slot_is_loading() {
+        let cache = Arc::new(RobotsCache::with_capacity(DAY, DAY, 2));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let slow = |origin: &'static str| {
+            let (cache, finished) = (Arc::clone(&cache), Arc::clone(&finished));
+            tokio::spawn(async move {
+                cache
+                    .check(origin, "nab", move |_| async move {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        finished.fetch_add(1, Ordering::SeqCst);
+                        Fetched::Unavailable
+                    })
+                    .await
+            })
+        };
+        let (a, b) = (slow("https://a.test/x"), slow("https://b.test/x"));
+        tokio::time::sleep(Duration::from_millis(30)).await; // both are loading
+        let done_when_c_started = Arc::new(AtomicUsize::new(usize::MAX));
+        let c = {
+            let (cache, finished, mark) = (
+                Arc::clone(&cache),
+                Arc::clone(&finished),
+                Arc::clone(&done_when_c_started),
+            );
+            tokio::spawn(async move {
+                cache
+                    .check("https://c.test/x", "nab", move |_| async move {
+                        mark.store(finished.load(Ordering::SeqCst), Ordering::SeqCst);
+                        Fetched::Unavailable
+                    })
+                    .await
+            })
+        };
+        for task in [a, b, c] {
+            assert_eq!(task.await.unwrap(), Verdict::Allowed);
+        }
+        assert!(
+            done_when_c_started.load(Ordering::SeqCst) >= 1,
+            "the third origin started loading while both slots were still loading"
+        );
+        assert!(cache.len() <= 2);
+    }
+
+    #[tokio::test]
+    async fn a_load_that_is_cancelled_hands_over_to_a_waiter() {
+        let cache = Arc::new(RobotsCache::new(DAY, DAY));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first = {
+            let (cache, calls) = (Arc::clone(&cache), Arc::clone(&calls));
+            tokio::spawn(async move {
+                cache
+                    .check("https://h.test/p", "nab", move |_| async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        Fetched::Unavailable
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let waiter = {
+            let (cache, calls) = (Arc::clone(&cache), Arc::clone(&calls));
+            tokio::spawn(async move {
+                cache
+                    .check("https://h.test/p", "nab", move |_| async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Fetched::Body("User-agent: nab\nDisallow: /p\n".into())
+                    })
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        first.abort();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .expect("the waiter was left waiting")
+                .unwrap(),
+            Verdict::Skipped(Reason::Disallowed)
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 

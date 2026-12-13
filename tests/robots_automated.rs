@@ -23,13 +23,45 @@ enum Route {
     Text(u16, &'static str, String),
     /// A redirect to `Location`.
     Redirect(String),
+    /// A redirect with its own status (301, 303, 307, 308).
+    RedirectWith(u16, String),
+}
+
+/// Requests in flight now and at most, across every site that shares it, and
+/// how long each request is held before it is answered.
+struct Gauge {
+    now: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    delay: std::time::Duration,
+}
+
+impl Gauge {
+    fn new(delay: std::time::Duration) -> Arc<Self> {
+        Arc::new(Self {
+            now: std::sync::atomic::AtomicUsize::new(0),
+            peak: std::sync::atomic::AtomicUsize::new(0),
+            delay,
+        })
+    }
+
+    fn peak(&self) -> usize {
+        self.peak.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// What a site's handler threads share.
+struct Shared {
+    routes: Mutex<HashMap<String, Route>>,
+    hits: Mutex<Vec<String>>,
+    /// The raw request text of each request, in arrival order.
+    requests: Mutex<Vec<String>>,
+    gauge: Option<Arc<Gauge>>,
 }
 
 /// A site on a local listener.
 struct Site {
     addr: SocketAddr,
-    routes: Arc<Mutex<HashMap<String, Route>>>,
-    hits: Arc<Mutex<Vec<String>>>,
+    shared: Arc<Shared>,
 }
 
 impl Site {
@@ -38,23 +70,37 @@ impl Site {
         Self::start_on(&ip.to_string(), routes)
     }
 
+    /// A site whose requests are counted and held by `gauge`.
+    fn start_gauged(routes: Vec<(&str, Route)>, gauge: &Arc<Gauge>) -> Self {
+        let ip = routed_private_ip().expect("NAB_NET_TESTS needs a routed private IPv4 address");
+        Self::start_with(&ip.to_string(), routes, Some(Arc::clone(gauge)))
+    }
+
     fn start_on(ip: &str, routes: Vec<(&str, Route)>) -> Self {
+        Self::start_with(ip, routes, None)
+    }
+
+    fn start_with(ip: &str, routes: Vec<(&str, Route)>, gauge: Option<Arc<Gauge>>) -> Self {
         let listener = TcpListener::bind((ip, 0)).expect("bind fixture site");
         let addr = listener.local_addr().expect("fixture address");
         let table: HashMap<String, Route> = routes
             .into_iter()
             .map(|(path, route)| (path.to_string(), route))
             .collect();
-        let routes = Arc::new(Mutex::new(table));
-        let hits = Arc::new(Mutex::new(Vec::new()));
-        let (served_routes, served_hits) = (Arc::clone(&routes), Arc::clone(&hits));
+        let shared = Arc::new(Shared {
+            routes: Mutex::new(table),
+            hits: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
+            gauge,
+        });
+        let served = Arc::clone(&shared);
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let (routes, hits) = (Arc::clone(&served_routes), Arc::clone(&served_hits));
-                thread::spawn(move || answer(stream, &routes, &hits));
+                let shared = Arc::clone(&served);
+                thread::spawn(move || answer(stream, &shared));
             }
         });
-        Self { addr, routes, hits }
+        Self { addr, shared }
     }
 
     fn url(&self, path: &str) -> String {
@@ -63,7 +109,8 @@ impl Site {
 
     /// How many requests asked for exactly `path`.
     fn count(&self, path: &str) -> usize {
-        self.hits
+        self.shared
+            .hits
             .lock()
             .unwrap()
             .iter()
@@ -71,18 +118,45 @@ impl Site {
             .count()
     }
 
+    /// The request line (`GET /x HTTP/1.1`) of every request for `path`.
+    fn request_lines(&self, path: &str) -> Vec<String> {
+        self.shared
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|text| text.split_whitespace().nth(1) == Some(path))
+            .map(|text| text.lines().next().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    /// The headers of the last request for `path`, lower-cased.
+    fn last_headers(&self, path: &str) -> String {
+        self.shared
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|text| text.split_whitespace().nth(1) == Some(path))
+            .map(|text| text.to_ascii_lowercase())
+            .unwrap_or_default()
+    }
+
     fn set(&self, path: &str, route: Route) {
-        self.routes.lock().unwrap().insert(path.to_string(), route);
+        self.shared
+            .routes
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), route);
     }
 }
 
-fn answer(
-    mut stream: std::net::TcpStream,
-    routes: &Mutex<HashMap<String, Route>>,
-    hits: &Mutex<Vec<String>>,
-) {
+fn answer(mut stream: std::net::TcpStream, shared: &Shared) {
     let mut buffer = [0_u8; 4096];
     let mut request = Vec::new();
+    // A client that goes quiet must not hold a handler thread forever.
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
         match stream.read(&mut buffer) {
             Ok(0) | Err(_) => return,
@@ -91,8 +165,16 @@ fn answer(
     }
     let text = String::from_utf8_lossy(&request).into_owned();
     let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
-    hits.lock().unwrap().push(path.clone());
-    let route = routes.lock().unwrap().get(&path).cloned();
+    shared.hits.lock().unwrap().push(path.clone());
+    shared.requests.lock().unwrap().push(text);
+    if let Some(gauge) = &shared.gauge {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = gauge.now.fetch_add(1, SeqCst) + 1;
+        gauge.peak.fetch_max(now, SeqCst);
+        thread::sleep(gauge.delay);
+        gauge.now.fetch_sub(1, SeqCst);
+    }
+    let route = shared.routes.lock().unwrap().get(&path).cloned();
     let response = match route {
         Some(Route::Text(status, content_type, body)) => format!(
             "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
@@ -101,6 +183,10 @@ fn answer(
         ),
         Some(Route::Redirect(location)) => format!(
             "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+        ),
+        Some(Route::RedirectWith(status, location)) => format!(
+            "HTTP/1.1 {status} X\r\nLocation: {location}\r\nContent-Length: 0\r\n\
              Connection: close\r\n\r\n"
         ),
         None => {
@@ -543,6 +629,96 @@ mod batch {
         assert!(ok, "{text}");
         assert_eq!(site.count("/ok"), 1);
         assert_eq!(site.count("/robots.txt"), 1);
+    }
+
+    #[test]
+    fn a_post_turned_into_a_get_by_a_redirect_stays_a_get_after_a_307() {
+        net_only!();
+        let site = Site::start(vec![
+            ("/robots.txt", robots("")),
+            ("/start", Route::Redirect("/mid".into())),
+            ("/mid", Route::RedirectWith(307, "/end".into())),
+            ("/end", page("done")),
+        ]);
+        let (ok, text) = run_batch(&[site.url("/start")], &["-X", "POST", "-d", "body=1"]);
+        assert!(ok, "{text}");
+        let lines = site.request_lines("/end");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("GET "),
+            "the body was sent again: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_head_stays_a_head_across_a_redirect() {
+        net_only!();
+        let site = Site::start(vec![
+            ("/robots.txt", robots("")),
+            ("/start", Route::RedirectWith(301, "/end".into())),
+            ("/end", page("done")),
+        ]);
+        let (ok, text) = run_batch(&[site.url("/start")], &["-X", "HEAD"]);
+        assert!(ok, "{text}");
+        let lines = site.request_lines("/end");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("HEAD "), "{lines:?}");
+    }
+
+    #[test]
+    fn cookie_and_authorization_do_not_follow_a_redirect_to_another_origin() {
+        net_only!();
+        let other = Site::start(vec![("/robots.txt", robots("")), ("/end", page("done"))]);
+        let site = Site::start(vec![
+            ("/robots.txt", robots("")),
+            ("/start", Route::Redirect(other.url("/end"))),
+        ]);
+        let (ok, text) = run_batch(
+            &[site.url("/start")],
+            &["-H", "Authorization: Bearer abc", "-H", "Cookie: s=1"],
+        );
+        assert!(ok, "{text}");
+        let first = site.last_headers("/start");
+        assert!(
+            first.contains("authorization:") && first.contains("cookie:"),
+            "{first}"
+        );
+        let second = other.last_headers("/end");
+        assert!(!second.contains("authorization:"), "{second}");
+        assert!(!second.contains("cookie:"), "{second}");
+    }
+
+    #[test]
+    fn a_robots_txt_redirect_into_a_refused_address_is_unreachable() {
+        net_only!();
+        let site = Site::start(vec![
+            (
+                "/robots.txt",
+                Route::Redirect("http://169.254.169.254/robots.txt".into()),
+            ),
+            ("/ok", page("fine")),
+        ]);
+        let (ok, text) = run_batch(&[site.url("/ok")], &[]);
+        assert!(ok, "{text}");
+        assert_eq!(site.count("/ok"), 0);
+        assert!(text.contains("robots.txt unreachable"), "{text}");
+    }
+
+    #[test]
+    fn the_parallel_limit_covers_the_robots_lookups() {
+        net_only!();
+        let gauge = Gauge::new(std::time::Duration::from_millis(400));
+        let first = Site::start_gauged(
+            vec![("/robots.txt", robots("")), ("/p", page("one"))],
+            &gauge,
+        );
+        let second = Site::start_gauged(
+            vec![("/robots.txt", robots("")), ("/p", page("two"))],
+            &gauge,
+        );
+        let (ok, text) = run_batch(&[first.url("/p"), second.url("/p")], &["--parallel", "1"]);
+        assert!(ok, "{text}");
+        assert_eq!(gauge.peak(), 1, "two requests were in flight at once");
     }
 }
 
