@@ -151,9 +151,13 @@ impl FetchConfig {
 /// Turnstile, `DataDome`, …).
 ///
 /// * `Off`  — never attempt to solve; surface the challenge as-is.
-/// * `Auto` — detect a challenge page that extracted to almost nothing:
-///   render it when a CDP endpoint is configured, otherwise fail with the
-///   next command to run. Default.
+/// * `Auto` — two automatic renders when a CDP endpoint is configured.
+///   A challenge page that extracted to almost nothing is rendered, or fails
+///   with the next command to run when there is no endpoint. A page whose
+///   class says a browser could recover it (a JavaScript shell, a login wall,
+///   thin or obfuscated content) is rendered too; with no endpoint the result
+///   stays as fetched plus one hint line, and a failed render shows the plain
+///   fetch. Final answers (401, 403, 429) are never rendered. Default.
 /// * `Replay` — replay-mode only; fail fast if replay cannot solve it.
 /// * `Js`   — force the JS interpreter path (requires `js-dom-full`).
 /// * `Browser` — open the default browser and wait for user solve.
@@ -495,8 +499,13 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // domain, the response may be a Cloudflare/bot challenge. Retry with the
     // remaining available browser profiles and adopt the first clean response.
     // No-op for explicit `--cookies <browser>` and for non-challenge responses.
-    let (status, version, set_cookies, content_type, response_headers, body_bytes, cap_note) =
-        maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
+    let (
+        (status, version, set_cookies, content_type, response_headers, body_bytes, cap_note),
+        fallback_cookies,
+    ) = maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
+    // Whether a session this fetch used lives outside the render browser: the
+    // request's own cookies, or the ones a fallback profile supplied.
+    let session_cookies = session_cookies_sent(&cookie_header, fallback_cookies);
 
     let elapsed = start.elapsed();
     let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
@@ -621,7 +630,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         &content_type,
         &body_bytes,
         &raw_text,
-        !cookie_header.is_empty(),
+        session_cookies,
         markdown && !cfg.links,
     )
     .await?;
@@ -738,27 +747,31 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // login wall or a thin page goes to the configured CDP browser; with no
     // endpoint the result stays as it is, plus one hint line. A render that
     // fails falls back to this page with one line saying so.
-    let interstitial = challenge
+    let gate_is_whole_page = challenge
         .as_ref()
-        .is_some_and(|kind| is_full_page_interstitial(kind, &raw_text));
+        .is_some_and(|kind| is_full_page_interstitial(kind, &raw_text))
+        || gate_page_is_whole(page_as_extracted.markdown);
     let route = class_route(
         &classification,
-        interstitial,
+        gate_is_whole_page,
         cfg.waf_mode,
         markdown && !cfg.links,
-        &render_availability(cfg, !cookie_header.is_empty()),
+        &render_availability(cfg, session_cookies),
     );
-    let routed = route_class_render(route, || async {
-        diag!("   this page needs a real browser: rendering through the configured CDP browser…");
-        super::browser::cmd_browser(&browser_config(cfg, true))
-            .await
-            .map(|()| String::new())
+    let routed = route_class_render(route, || {
+        super::browser::cmd_browser_markdown(&browser_config(cfg, true))
     })
     .await?;
     if let Some(notice) = &routed.notice {
         diag!("{notice}");
     }
     if routed.rendered {
+        // The render printed the page; the normal save policy runs once on it.
+        if let Some(rendered) = &routed.content
+            && !cfg.no_save
+        {
+            save_to_hebb(&cfg.url, rendered, &raw_text).await;
+        }
         return Ok(());
     }
 
@@ -1269,50 +1282,45 @@ struct RouteResult {
 /// Whether the cookies of this fetch came from a profile the render browser
 /// would not have. The initial request's cookies count, and so do the ones a
 /// fallback browser profile supplied for the response that was accepted.
-///
-/// RED stub (MIK-6331): ignores the fallback.
-#[allow(dead_code)] // RED stub: wired in by the fix
 fn session_cookies_sent(initial_cookie_header: &str, fallback_supplied: bool) -> bool {
-    let _ = fallback_supplied;
-    !initial_cookie_header.is_empty()
+    fallback_supplied || !initial_cookie_header.is_empty()
 }
 
 /// Whether the page is small enough to be the whole gate (a challenge or a
-/// login wall) instead of content that merely carries a widget or a form.
-///
-/// RED stub (MIK-6331): never.
-#[allow(dead_code)] // RED stub: wired in by the fix
+/// login wall) instead of content that merely carries a widget or a form: the
+/// same size standard the WAF route uses for an empty challenge page.
 fn gate_page_is_whole(markdown: &str) -> bool {
-    let _ = markdown;
-    false
+    markdown.trim().chars().count() < MIN_CHALLENGE_PAGE_TEXT_CHARS
 }
 
-/// Decide the class-driven route for one fetch. `interstitial` is whether the
-/// body is a whole-page challenge (only then may a classifier-only
-/// `BotChallenge` render); `markdown_output` is false for raw HTML and links.
+/// Decide the class-driven route for one fetch. `gate_is_whole_page` is whether
+/// a challenge or a login wall is the whole page (a WAF-detected whole-page
+/// interstitial, or a page this short: [`gate_page_is_whole`]); only then may a
+/// classifier-found `BotChallenge` or `LoginRequired` render. `markdown_output`
+/// is false for raw HTML and links.
 ///
 /// Only `--waf-mode auto` escalates, only for markdown output, and never past a
 /// final verdict (401, 403, 429 shaped). A challenge widget on a content page
 /// keeps the WAF route's decision.
 fn class_route(
     classification: &ResponseClassification,
-    interstitial: bool,
-    mode: WafMode,
+    gate_is_whole_page: bool,
     markdown_output: bool,
     render: &RenderAvailability,
 ) -> ClassRoute {
     if mode != WafMode::Auto || !markdown_output || !classification.wants_render() {
         return ClassRoute::Continue;
     }
-    let beyond_challenge = [
-        ResponseClass::LoginRequired,
+    let beyond_gate = [
         ResponseClass::ThinContent,
         ResponseClass::ObfuscatedContent,
         ResponseClass::JsShell,
     ]
     .into_iter()
     .any(|class| classification.has_class(class));
-    if !beyond_challenge && !interstitial {
+    // A challenge or a login wall renders only when it is the whole page: a
+    // content page that carries a widget or a sign-in form keeps its result.
+    if !beyond_gate && !gate_is_whole_page {
         return ClassRoute::Continue;
     }
     match render {
@@ -1327,10 +1335,10 @@ fn class_route(
 /// about the command changes.
 const CDP_SETUP_STEP: &str = "set NAB_BROWSER_CDP_WS to a local Chrome DevTools endpoint (or pass --browser-cdp-url) and run the same command again, keeping every option; nab then renders the page itself";
 
-/// Why a page that came back fine still needs a browser; the hint puts
-/// [`CDP_SETUP_STEP`] after it.
-const CLASS_RENDER_LEAD: &str =
-    "This page shows its content only after JavaScript runs or a sign-in;";
+/// Why a page that came back fine may still need a browser; the hint puts
+/// [`CDP_SETUP_STEP`] after it, as a way to recover the content, not as a
+/// confirmed cause.
+const CLASS_RENDER_LEAD: &str = "If this page needs JavaScript or a sign-in to show its content,";
 
 /// Run a class-driven route. A failed render falls back to the plain fetch
 /// with one notice instead of an error. The render returns the screened
@@ -1355,8 +1363,7 @@ where
             None,
         ),
         ClassRoute::Render => match render().await {
-            // RED stub (MIK-6331): the rendered text is dropped.
-            Ok(_) => result(true, None, None),
+            Ok(text) => result(true, None, Some(text)),
             Err(err) => {
                 let reason = format!("{err:#}").replace('\n', " ");
                 result(
@@ -1504,7 +1511,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
-    let (_status, _version, _set_cookies, content_type, _headers, body_bytes, cap_note) =
+    let ((_status, _version, _set_cookies, content_type, _headers, body_bytes, cap_note), _) =
         maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
 
     let raw = String::from_utf8_lossy(&body_bytes).to_string();
@@ -1728,26 +1735,29 @@ type FetchResponseTuple = (
 /// initial response, nor for explicit `--cookies <browser>`. On exhaustion the
 /// original response is returned unchanged with a warning naming the profiles
 /// tried (AC NAB.COOKIE.3).
+///
+/// The `bool` is true when the returned response came from a fallback profile's
+/// cookies: the browser a render would use does not hold those cookies.
 async fn maybe_fallback_cookie_profiles(
     client: &AcceleratedClient,
     cfg: &FetchConfig,
     profile: &nab::fingerprint::BrowserProfile,
     domain: &str,
     initial: FetchResponseTuple,
-) -> Result<FetchResponseTuple> {
+) -> Result<(FetchResponseTuple, bool)> {
     use nab::auth::cookies::fallback::{
         AttemptOutcome, FallbackResult, fallback_candidates, fallback_over_profiles, is_challenge,
     };
 
     // Gate 1: only the `auto` default escalates. Explicit profiles are honoured.
     if !cfg.cookies.eq_ignore_ascii_case("auto") {
-        return Ok(initial);
+        return Ok((initial, false));
     }
     // Gate 2: only escalate on a detected challenge.
     let initial_is_challenge =
         is_challenge(initial.0.as_u16(), &String::from_utf8_lossy(&initial.5));
     if !initial_is_challenge {
-        return Ok(initial);
+        return Ok((initial, false));
     }
 
     // The profile `auto` already used — exclude it from the candidate set so it
@@ -1800,7 +1810,10 @@ async fn maybe_fallback_cookie_profiles(
             tracing::info!(?source, "fallback browser profile cleared the challenge");
             // The winning response was captured during the attempt; reuse it
             // rather than issuing a redundant request.
-            last_response.into_inner().map_or_else(|| Ok(initial), Ok)
+            match last_response.into_inner() {
+                Some(response) => Ok((response, true)),
+                None => Ok((initial, false)),
+            }
         }
         FallbackResult::Exhausted { tried } => {
             let names: Vec<&str> = tried.iter().copied().map(cookie_source_name).collect();
@@ -1816,7 +1829,7 @@ async fn maybe_fallback_cookie_profiles(
                      returning the original response"
                 );
             }
-            Ok(initial)
+            Ok((initial, false))
         }
     }
 }

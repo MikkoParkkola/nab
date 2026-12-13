@@ -289,6 +289,25 @@ pub fn classify_response(analysis: ResponseAnalysis<'_>) -> ResponseClassificati
         });
     }
 
+    // A bare 403 or 429 is a final answer whatever its body looks like: an
+    // error page that happens to resemble a shell is not worth a render. A
+    // positively identified browser challenge keeps its own class.
+    if matches!(analysis.status, 403 | 429)
+        && !classification.has_class(ResponseClass::BotChallenge)
+        && !classification.has_terminal()
+    {
+        let (class, reason) = if analysis.status == 403 {
+            (ResponseClass::Forbidden, "bare 403 status")
+        } else {
+            (ResponseClass::RateLimited, "bare 429 status")
+        };
+        classification.push(ResponseSignal {
+            class,
+            confidence: 0.7,
+            reason,
+        });
+    }
+
     if super::html::looks_like_client_spa_shell(analysis.body)
         && analysis
             .markdown

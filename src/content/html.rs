@@ -604,37 +604,35 @@ pub fn detect_empty_spa_shell(html: &str, markdown: &str) -> Option<String> {
 #[must_use]
 pub fn looks_like_js_shell(html: &str, markdown: &str) -> bool {
     const MAX_SHELL_HTML_BYTES: usize = 20_000;
+    /// Visible body text above this is a page a reader can read as served.
+    const MAX_SHELL_BODY_CHARS: usize = 40;
     if html.len() >= MAX_SHELL_HTML_BYTES
         || markdown.trim().chars().count() >= MAX_SHELL_MARKDOWN_CHARS
     {
         return false;
     }
-    let lower = html.to_ascii_lowercase();
+    let document = scraper::Html::parse_document(html);
+    let script = scraper::Selector::parse("script").expect("static script selector");
     let (mut has_src, mut has_module) = (false, false);
-    for tag in script_open_tags(&lower) {
-        if tag.contains("src=") {
+    for element in document.select(&script) {
+        let attrs = element.value();
+        if attrs.attr("src").is_some_and(|src| !src.trim().is_empty()) {
             has_src = true;
-            has_module |= ["type=\"module\"", "type='module'", "type=module"]
-                .iter()
-                .any(|marker| tag.contains(marker));
+            has_module |= attrs
+                .attr("type")
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("module"));
         }
     }
     if !has_src {
         return false;
     }
-    match mount_element_state(&lower) {
+    match mount_element_state(&document) {
         MountState::Populated => false,
         MountState::Empty => true,
-        MountState::Absent => has_module,
+        // No mount element named: a module script alone counts only when the
+        // body holds no readable text of its own.
+        MountState::Absent => has_module && body_text_chars(&document) < MAX_SHELL_BODY_CHARS,
     }
-}
-
-/// The text of each `<script ...>` opening tag in `lower` (lowercased HTML).
-fn script_open_tags(lower: &str) -> impl Iterator<Item = &str> {
-    lower.match_indices("<script").filter_map(|(start, _)| {
-        let rest = &lower[start..];
-        rest.find('>').map(|end| &rest[..end])
-    })
 }
 
 /// Whether a framework mount element (`root`, `app`, `__next`, `__nuxt`,
@@ -645,24 +643,39 @@ enum MountState {
     Populated,
 }
 
-fn mount_element_state(lower: &str) -> MountState {
+fn mount_element_state(document: &scraper::Html) -> MountState {
+    let mounts = scraper::Selector::parse("#root, #app, #__next, #__nuxt, #svelte")
+        .expect("static mount selector");
     let mut state = MountState::Absent;
-    for id in ["root", "app", "__next", "__nuxt", "svelte"] {
-        for quote in ['"', '\''] {
-            let marker = format!("id={quote}{id}{quote}");
-            let Some(at) = lower.find(&marker) else {
-                continue;
-            };
-            let after = &lower[at..];
-            let body = after.find('>').map_or("", |end| &after[end + 1..]);
-            if body.trim_start().starts_with("</div>") {
-                state = MountState::Empty;
-            } else {
-                return MountState::Populated;
-            }
+    for element in document.select(&mounts) {
+        let has_text = element.text().any(|text| !text.trim().is_empty());
+        let has_children = element.children().any(|child| child.value().is_element());
+        if has_text || has_children {
+            return MountState::Populated;
         }
+        state = MountState::Empty;
     }
     state
+}
+
+/// Characters of text the page body shows: script, style, template and
+/// noscript content is not text a reader sees.
+fn body_text_chars(document: &scraper::Html) -> usize {
+    let body = scraper::Selector::parse("body").expect("static body selector");
+    let Some(body) = document.select(&body).next() else {
+        return 0;
+    };
+    body.descendants()
+        .filter_map(|node| node.value().as_text().map(|text| (node, text)))
+        .filter(|(node, _)| {
+            !node.ancestors().any(|ancestor| {
+                ancestor.value().as_element().is_some_and(|element| {
+                    matches!(element.name(), "script" | "style" | "template" | "noscript")
+                })
+            })
+        })
+        .map(|(_, text)| text.trim().chars().count())
+        .sum()
 }
 
 /// Fetch content from Jina reader as an opt-in fallback for JS-rendered pages.

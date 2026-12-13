@@ -68,6 +68,12 @@ fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
 }
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
+    cmd_browser_markdown(cfg).await.map(|_| ())
+}
+
+/// [`cmd_browser`], handing back the screened markdown it printed so a caller
+/// can save it.
+pub async fn cmd_browser_markdown(cfg: &BrowserConfig) -> Result<String> {
     let started = Instant::now();
     let cdp_url = resolve_cdp_url(cfg.cdp_url.as_deref())?;
     let headers = load_header_overrides(&cfg.headers_env)?;
@@ -139,7 +145,8 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
             elapsed,
             conversion_elapsed_ms: converted.elapsed_ms,
         },
-    )
+    )?;
+    Ok(markdown.to_string())
 }
 
 struct ConvertedBrowserBody {
