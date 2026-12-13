@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! The order `nab fetch` documents for its content sources.
 //!
 //! What these tests prove, and no more: the `// FETCH-STEP: <name>` comment
