@@ -6,10 +6,25 @@
 //! real ones, and the assertions compare against the file as it is, so a bump
 //! that lands in the repository does not break the test.
 
+// Unix only: the workflow runs on Linux, and the Windows jobs run only the CLI
+// suites (cli_fetch, cli_auth), never this file.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// Whether python3 can run here. Without it the script cannot run, so a test
+/// stands down with a visible note instead of failing for a missing tool.
+fn python3_available() -> bool {
+    let found = Command::new("python3").arg("--version").output().is_ok();
+    if !found {
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"SKIPPED: python3 is not installed; the bump script was not run\n",
+        );
+    }
+    found
+}
 
 const TODAY: &str = "2099-01-02";
 const CLOSER: &str = "            ],\n";
@@ -61,6 +76,9 @@ fn list<'a>(text: &'a str, field: &str) -> &'a str {
 
 #[test]
 fn a_bump_updates_chrome_and_firefox_and_keeps_safari() {
+    if !python3_available() {
+        return;
+    }
     let dir = tempfile::tempdir().expect("temp dir");
     let run = run(dir.path());
 
@@ -99,6 +117,9 @@ fn a_bump_updates_chrome_and_firefox_and_keeps_safari() {
 
 #[test]
 fn the_rewritten_source_still_parses() {
+    if !python3_available() {
+        return;
+    }
     let dir = tempfile::tempdir().expect("temp dir");
     let run = run(dir.path());
     // rustfmt parses the file and fails on invalid Rust; a toolchain without it
@@ -116,6 +137,9 @@ fn the_rewritten_source_still_parses() {
 
 #[test]
 fn a_missing_list_stops_the_run_instead_of_editing_around_it() {
+    if !python3_available() {
+        return;
+    }
     let dir = tempfile::tempdir().expect("temp dir");
     let source = dir.path().join("autoupdate.rs");
     std::fs::write(&source, "fn main() {}\n").expect("write a file with no lists");
