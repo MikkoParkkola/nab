@@ -712,6 +712,28 @@ const PASSWORD_SELECTORS: [&str; 3] = [
     "input[id='password']",
 ];
 
+/// Page APIs that can open a channel outside the context's HTTP proxy
+/// (WebRTC over UDP, QUIC through WebTransport) or run code in a scope the
+/// page-side guards do not reach (workers). Removed in every document of a
+/// credentialed login, and checked absent before a credential is typed.
+#[cfg(feature = "browser")]
+const NON_PROXIED_APIS: [&str; 6] = [
+    "RTCPeerConnection",
+    "webkitRTCPeerConnection",
+    "RTCDataChannel",
+    "WebTransport",
+    "Worker",
+    "SharedWorker",
+];
+
+/// The init script that removes [`NON_PROXIED_APIS`] (and service workers)
+/// from every document and frame of the login context before page code runs.
+#[cfg(feature = "browser")]
+fn confine_js() -> String {
+    // Stub (MIK-11224 RED).
+    String::new()
+}
+
 #[cfg(feature = "browser")]
 const SUBMIT_SELECTORS: [&str; 5] = [
     "button[type='submit']",
@@ -2320,6 +2342,19 @@ mod tests {
         // Properties like `form.action` can be shadowed by a field of that name.
         assert!(!EFFECTIVE_JS.contains("form.action") && !EFFECTIVE_JS.contains("form.target"));
         assert!(submission_js().contains("JSON.stringify(effective(this))"));
+    }
+
+    /// MIK-11224 rev4: channels outside the HTTP proxy are removed from every
+    /// document of a credentialed login, and the same list is what is checked.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_init_script_removes_every_non_proxied_api_and_service_workers() {
+        let script = confine_js();
+        for api in NON_PROXIED_APIS {
+            assert!(script.contains(api), "{api} is not removed");
+        }
+        assert!(script.contains("serviceWorker"));
+        assert!(!script.contains('"'), "the script sits in a raw string");
     }
 
     /// MIK-11224 rev4: a submitter override that is present but empty is still
