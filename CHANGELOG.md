@@ -94,6 +94,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A browser cookie load that fails for lack of a Keychain key is no longer
+  silent in `nab fetch`. When encrypted cookies are skipped because the
+  browser's Keychain item is unavailable or was not approved, nab logs one
+  warning with the count (no cookie names or values; the older per-cookie log
+  lines no longer name cookies either). The warning shows at the default log
+  level, so it does not appear under plain `nab context`, which logs errors
+  only, and the MCP server writes it to its stderr log. `nab fetch` also prints
+  `No cookies loaded for DOMAIN from BROWSER` on stderr, in every output
+  format, when the browser you selected gave it none. The refusal text after an
+  HTTP 401/403 no longer reads as new advice to someone who already passed
+  `--cookies`.
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
   content" or a "vendor not implemented" line. With a CDP endpoint configured
