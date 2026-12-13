@@ -1284,24 +1284,38 @@ impl AcceleratedClient {
         }
     }
 
+    /// The guard of a client that goes through Tor, which resolves names
+    /// remotely: nothing here may look a name up for it.
+    fn tor_guard(&self) -> Option<&SsrfGuard> {
+        self.safe_client_config
+            .as_ref()
+            .and_then(|spec| spec.guard.as_ref())
+            .filter(|guard| matches!(guard.names, NameCheck::LiteralsOnly))
+    }
+
     /// Vet the first URL of a request: the address it will connect to (the
-    /// one the connection is pinned to).
-    // RED stub: resolves the name here whatever the route.
+    /// one the connection is pinned to). Through Tor only the scheme and an
+    /// IP-literal host are checked, and no name is resolved here.
     pub(crate) fn validate_first_url(
         &self,
         url: &Url,
         policy: &SsrfPolicy,
     ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+        if self.tor_guard().is_some() {
+            return literals_only(url, policy);
+        }
         ssrf::validate_url_with_policy(url, policy)
     }
 
     /// Vet a redirect target the same way.
-    // RED stub: resolves the name here whatever the route.
     pub(crate) fn validate_redirect_hop(
         &self,
         url: &Url,
         policy: &SsrfPolicy,
     ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+        if self.tor_guard().is_some() {
+            return literals_only(url, policy);
+        }
         validate_redirect_target_and_pin_with_policy(url, policy)
     }
 
@@ -1447,6 +1461,20 @@ pub(crate) fn connect_context(
         Some(note) => anyhow::Error::new(error).context(note),
         None => anyhow::Error::new(error),
     }
+}
+
+/// The check of a URL a Tor client sends: its scheme and, for an IP-literal
+/// host, its address. The name of any other host is Tor's to resolve, and the
+/// connection is not pinned, so the address returned is a placeholder.
+fn literals_only(
+    url: &Url,
+    policy: &SsrfPolicy,
+) -> std::result::Result<SocketAddr, crate::error::NabError> {
+    check_redirect_hop(url, policy, false)?;
+    Ok(SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        url.port_or_known_default().unwrap_or(80),
+    ))
 }
 
 pub(crate) fn validate_redirect_target_and_pin_with_policy(
