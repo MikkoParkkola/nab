@@ -741,9 +741,7 @@ fn no_saved_login() -> anyhow::Error {
 /// Whether `error` (or a cause) is the login flow's "no saved login for this host".
 #[must_use]
 pub fn login_needs_saved_login(error: &anyhow::Error) -> bool {
-    // Stub (MIK-11345 RED): never.
-    let _ = error;
-    false
+    error.chain().any(|cause| cause.is::<NoSavedLogin>())
 }
 
 fn is_https(url: &str) -> bool {
