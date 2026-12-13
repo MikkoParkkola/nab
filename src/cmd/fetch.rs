@@ -398,7 +398,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && !cfg.no_redirect;
 
     let fetched = if is_simple_get {
-        execute_safe_get(&client, &cfg.url, cfg.show_headers, &cfg.ssrf_policy).await?
+        execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
@@ -427,11 +427,14 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // any content conversion so no WAF interstitial leaks into the output of
     // the explicit modes.
     let mut challenge = None;
-    if !matches!(cfg.waf_mode, WafMode::Off) && content_type.contains("html") {
-        let header_slice: Vec<(&str, &str)> = response_headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
+    let header_slice: Vec<(&str, &str)> = response_headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    // An AWS WAF response declares its challenge in a header: that holds for a
+    // script or XHR client too, whose response is not HTML.
+    let declared_aws = nab::waf::aws_challenge_declared(header_slice.iter().copied());
+    if !matches!(cfg.waf_mode, WafMode::Off) && (content_type.contains("html") || declared_aws) {
         if let Some(kind) = nab::waf::detect_challenge(&raw_text, header_slice.iter().copied()) {
             diag!(
                 "⚠️  WAF challenge detected ({}), mode={}…",
@@ -1216,7 +1219,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
         && !cfg.no_redirect;
 
     let fetched = if is_simple_get {
-        execute_safe_get(&client, &cfg.url, cfg.show_headers, &cfg.ssrf_policy).await?
+        execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
@@ -1253,7 +1256,6 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
 async fn execute_safe_get(
     client: &AcceleratedClient,
     url: &str,
-    show_headers: bool,
     ssrf_policy: &nab::SsrfPolicy,
 ) -> Result<FetchResponseTuple> {
     let config = SafeFetchConfig::default();
@@ -1275,11 +1277,9 @@ async fn execute_safe_get(
         .map(|(_, v)| v.clone())
         .collect();
 
-    let resp_headers = if show_headers {
-        safe_resp.headers.clone()
-    } else {
-        Vec::new()
-    };
+    // Always kept: WAF detection reads them (an AWS challenge is declared in a
+    // header). They are printed only under `--headers`.
+    let resp_headers = safe_resp.headers.clone();
 
     let cap_note = safe_resp.cap_note();
     Ok((
@@ -1406,11 +1406,7 @@ async fn execute_manual_request(
         .map(|(_, v)| v.clone())
         .collect();
 
-    let resp_headers: Vec<(String, String)> = if cfg.show_headers {
-        safe_resp.headers.clone()
-    } else {
-        Vec::new()
-    };
+    let resp_headers: Vec<(String, String)> = safe_resp.headers.clone();
 
     let cap_note = safe_resp.cap_note();
     Ok((

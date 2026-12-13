@@ -69,8 +69,10 @@ pub fn aws_challenge_declared<'a, I>(headers: I) -> bool
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    let _ = headers;
-    false
+    headers.into_iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("x-amzn-waf-action")
+            && (value.eq_ignore_ascii_case("challenge") || value.eq_ignore_ascii_case("captcha"))
+    })
 }
 
 /// Detect which WAF challenge (if any) the response is emitting.
@@ -87,20 +89,18 @@ pub fn detect_challenge<'a, I>(html: &str, headers: I) -> Option<ChallengeKind>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    // 1. AWS WAF — header-first path.
-    let mut aws_by_header = false;
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("x-amzn-waf-action")
-            && (value.eq_ignore_ascii_case("challenge") || value.eq_ignore_ascii_case("captcha"))
-        {
-            aws_by_header = true;
-            break;
-        }
-    }
-    if (aws_by_header || html.contains("awswaf.com"))
+    // 1. AWS WAF. The response header is the declaration; the page's
+    // `gokuProps` are what a replay needs. A declared challenge whose page has
+    // none (a script or XHR client gets the status and header only) is still a
+    // challenge, just not one nab can replay.
+    let declared = aws_challenge_declared(headers);
+    if (declared || html.contains("awswaf.com"))
         && let Some(ctx) = aws::extract_goku_props(html)
     {
         return Some(ChallengeKind::AwsWaf(Box::new(ctx)));
+    }
+    if declared {
+        return Some(ChallengeKind::AwsWafDeclared);
     }
 
     // 2. Cloudflare / Turnstile.
@@ -202,8 +202,7 @@ fn url_host(url: &str) -> Option<String> {
 #[must_use]
 pub fn is_whole_page_interstitial(kind: &ChallengeKind, html: &str) -> bool {
     match kind {
-        ChallengeKind::AwsWaf(_) => true,
-        ChallengeKind::AwsWafDeclared => false,
+        ChallengeKind::AwsWaf(_) | ChallengeKind::AwsWafDeclared => true,
         ChallengeKind::Cloudflare => has_cloudflare_challenge_markup(html),
         ChallengeKind::DataDome => has_resource_url(html, "captcha-delivery.com"),
     }
@@ -236,7 +235,9 @@ pub struct Cookie {
 pub fn solve_replay(kind: &ChallengeKind) -> Result<SolvedChallenge, WafError> {
     match kind {
         ChallengeKind::AwsWaf(ctx) => Ok(aws::solve_replay(ctx)?),
-        ChallengeKind::AwsWafDeclared => Err(WafError::NotImplemented("aws waf")),
+        ChallengeKind::AwsWafDeclared => Err(WafError::NotImplemented(
+            "aws waf (the page has no replay properties)",
+        )),
         ChallengeKind::Cloudflare => Err(WafError::NotImplemented("cloudflare")),
         ChallengeKind::DataDome => Err(WafError::NotImplemented("datadome")),
     }

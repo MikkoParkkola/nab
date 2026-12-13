@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
+  for an AWS WAF challenge declared in the response header
+  (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
+  properties; a `match` on `ChallengeKind` needs an arm for it. New function
+  `nab::waf::aws_challenge_declared(headers)`. `detect_challenge` returns
+  `AwsWaf(..)` as before when the page has `gokuProps`, and
+  `solve_replay(AwsWafDeclared)` reports that there is nothing to replay.
 - The optional `pdf` feature now needs `pdfium-render` 0.9.7 or later within
   0.9, which makes the unmaintained `chrono` (RUSTSEC-2026-0543) opt-in through
   its own `dates` feature; nab does not enable it. With all of nab's own
@@ -82,6 +89,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An AWS WAF Challenge or CAPTCHA that the response declares in its
+  `x-amzn-waf-action` header is now treated as a challenge even when the page
+  has no `gokuProps` to replay, and whatever the content type: a script or XHR
+  client gets a 202 or 405 with that header and no interstitial, and `nab fetch`
+  used to return it as content. It gets the same named error, or browser
+  render, as a Cloudflare or DataDome challenge. The header is read without
+  `--headers`. A page with `gokuProps` is replayed as before.
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
   content" or a "vendor not implemented" line. With a CDP endpoint configured
