@@ -316,6 +316,92 @@ fn fetch_render_refuses_a_private_address_without_the_opt_out() {
         .stderr(predicate::str::contains("SSRF blocked").not());
 }
 
+/// An HTTP/1.1 response text: the status line, the given header lines, a
+/// `Content-Length` for `body`, then the body.
+fn raw_response(status: &str, header_lines: &[&str], body: &str) -> String {
+    let mut text = format!("HTTP/1.1 {status}\r\n");
+    for line in header_lines {
+        text.push_str(line);
+        text.push_str("\r\n");
+    }
+    text.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    text.push_str("Connection: close\r\n\r\n");
+    text.push_str(body);
+    text
+}
+
+/// Serves `raw` (a complete HTTP response) as the page `/aws` through the test
+/// proxy and runs `nab fetch` on it with no browser endpoint configured.
+fn run_against_aws_response(raw: String) -> assert_cmd::assert::Assert {
+    let (proxy_url, proxy_result) = spawn_test_proxy(raw, |_| {});
+    let mut command = nab();
+    command.env_remove("NAB_BROWSER_CDP_WS");
+    command.timeout(PROXY_COMMAND_TIMEOUT);
+    command.args(["fetch", "--cookies", "none", "--no-save", "--proxy"]);
+    command.arg(&proxy_url);
+    command.arg(format!("{PROXY_TEST_ORIGIN}/aws"));
+    let outcome = command.assert();
+    wait_for_test_proxy(&proxy_result);
+    outcome
+}
+
+/// MIK-11343: AWS WAF says in a response header that this response is its
+/// Challenge. A page with no `gokuProps` and no awswaf script is still that
+/// challenge, and the header counts without `--headers`.
+#[test]
+fn fetch_aws_challenge_header_is_seen_without_the_headers_flag() {
+    let raw = raw_response(
+        "202 Accepted",
+        &["Content-Type: text/html", "x-amzn-waf-action: challenge"],
+        "<html><body><p>One moment while the browser is checked.</p></body></html>",
+    );
+    run_against_aws_response(raw)
+        .failure()
+        .stderr(predicate::str::contains("AWS WAF challenge"))
+        .stderr(predicate::str::contains("near-zero").not());
+}
+
+/// MIK-11343: a script or XHR client gets the status and the header and no body
+/// at all. That is still the challenge, whatever the content type.
+#[test]
+fn fetch_aws_challenge_with_an_empty_202_is_named() {
+    let raw = raw_response("202 Accepted", &["x-amzn-waf-action: challenge"], "");
+    run_against_aws_response(raw)
+        .failure()
+        .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: the CAPTCHA action (405, `captcha`) is the same case.
+#[test]
+fn fetch_aws_captcha_header_is_named() {
+    let raw = raw_response(
+        "405 Method Not Allowed",
+        &["Content-Type: text/html", "x-amzn-waf-action: captcha"],
+        "<html><body><p>Prove you are not a robot.</p></body></html>",
+    );
+    run_against_aws_response(raw)
+        .failure()
+        .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: an `allow` action on a normal page is not a challenge.
+#[test]
+fn fetch_aws_allow_header_is_not_a_challenge() {
+    let line = "Each entry says what changed, who changed it and how to confirm it.";
+    let body = format!(
+        "<html><head><title>Changes</title></head><body><article>{}</article></body></html>",
+        format!("<p>{line}</p>").repeat(12)
+    );
+    let raw = raw_response(
+        "200 OK",
+        &["Content-Type: text/html", "x-amzn-waf-action: allow"],
+        &body,
+    );
+    run_against_aws_response(raw)
+        .success()
+        .stdout(predicate::str::contains("what changed"));
+}
+
 /// MIK-11312: a small login page that carries a Turnstile widget is not a
 /// challenge interstitial: exit 0, with the detection still reported.
 #[test]

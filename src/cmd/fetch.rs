@@ -1023,7 +1023,7 @@ pub(super) fn rendered_challenge_message(kind: &nab::waf::ChallengeKind) -> Stri
 
 fn challenge_vendor(kind: &nab::waf::ChallengeKind) -> &'static str {
     match kind {
-        nab::waf::ChallengeKind::AwsWaf(_) => "AWS WAF",
+        nab::waf::ChallengeKind::AwsWaf(_) | nab::waf::ChallengeKind::AwsWafDeclared => "AWS WAF",
         nab::waf::ChallengeKind::Cloudflare => "Cloudflare",
         nab::waf::ChallengeKind::DataDome => "DataDome",
     }
@@ -2543,6 +2543,43 @@ mod tests {
             for internal in ["replay solver", "vendor not implemented", "near-zero"] {
                 assert!(!message.contains(internal), "{message}");
             }
+        }
+    }
+
+    #[test]
+    fn a_declared_aws_challenge_renders_or_names_the_challenge() {
+        let kind = nab::waf::ChallengeKind::AwsWafDeclared;
+        assert_eq!(
+            waf_outcome(Some(&kind), WafMode::Auto, true, RenderAvailability::Ready),
+            WafOutcome::Render
+        );
+        let WafOutcome::Fail(message) =
+            waf_outcome(Some(&kind), WafMode::Auto, true, RenderAvailability::NoCdp)
+        else {
+            panic!("expected Fail");
+        };
+        assert!(message.contains("AWS WAF challenge"), "{message}");
+        assert!(message.contains("NAB_BROWSER_CDP_WS"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_declared_aws_challenge_is_decided_whatever_the_body() {
+        // A script or XHR client gets the status and header: an empty body, or
+        // a JSON one. Both are the challenge, not content.
+        let kind = nab::waf::ChallengeKind::AwsWafDeclared;
+        for (content_type, body) in [("", ""), ("application/json", "{}"), ("text/html", "")] {
+            let outcome = super::decide_waf(
+                &base_cfg(),
+                Some(&kind),
+                content_type,
+                &bytes::Bytes::from(body.to_string()),
+                body,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_ne!(outcome, WafOutcome::Continue, "{content_type:?}");
         }
     }
 
