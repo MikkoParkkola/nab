@@ -567,6 +567,9 @@ pub fn looks_like_client_spa_shell(html: &str) -> bool {
     has_vue_app && (lower.contains("chunk-vendors") || lower.contains("polyfills"))
 }
 
+/// Extracted text under this many characters is a shell's title and nothing more.
+const MAX_SHELL_MARKDOWN_CHARS: usize = 200;
+
 /// Detect an Angular/Vue-style empty app shell whose extracted markdown is
 /// just the document title.
 ///
@@ -574,7 +577,6 @@ pub fn looks_like_client_spa_shell(html: &str) -> bool {
 /// index.html never reaches the 5 KB thin-content floor).
 #[must_use]
 pub fn detect_empty_spa_shell(html: &str, markdown: &str) -> Option<String> {
-    const MAX_SHELL_MARKDOWN_CHARS: usize = 200;
     if !looks_like_client_spa_shell(html) {
         return None;
     }
@@ -597,11 +599,70 @@ pub fn detect_empty_spa_shell(html: &str, markdown: &str) -> Option<String> {
 /// [`detect_empty_spa_shell`] it names no framework and has no size floor, so
 /// it covers a 2 KB Vite or React `index.html`.
 ///
-/// RED stub (MIK-6331): the real test lands with the fix.
+/// A mount element that already holds content (server-rendered, hydrated by
+/// JavaScript) or enough extracted text means the page is readable as served.
 #[must_use]
 pub fn looks_like_js_shell(html: &str, markdown: &str) -> bool {
-    let _ = (html, markdown);
-    false
+    const MAX_SHELL_HTML_BYTES: usize = 20_000;
+    if html.len() >= MAX_SHELL_HTML_BYTES
+        || markdown.trim().chars().count() >= MAX_SHELL_MARKDOWN_CHARS
+    {
+        return false;
+    }
+    let lower = html.to_ascii_lowercase();
+    let (mut has_src, mut has_module) = (false, false);
+    for tag in script_open_tags(&lower) {
+        if tag.contains("src=") {
+            has_src = true;
+            has_module |= ["type=\"module\"", "type='module'", "type=module"]
+                .iter()
+                .any(|marker| tag.contains(marker));
+        }
+    }
+    if !has_src {
+        return false;
+    }
+    match mount_element_state(&lower) {
+        MountState::Populated => false,
+        MountState::Empty => true,
+        MountState::Absent => has_module,
+    }
+}
+
+/// The text of each `<script ...>` opening tag in `lower` (lowercased HTML).
+fn script_open_tags(lower: &str) -> impl Iterator<Item = &str> {
+    lower.match_indices("<script").filter_map(|(start, _)| {
+        let rest = &lower[start..];
+        rest.find('>').map(|end| &rest[..end])
+    })
+}
+
+/// Whether a framework mount element (`root`, `app`, `__next`, `__nuxt`,
+/// `svelte`) is in the page, and if so whether it has any content.
+enum MountState {
+    Absent,
+    Empty,
+    Populated,
+}
+
+fn mount_element_state(lower: &str) -> MountState {
+    let mut state = MountState::Absent;
+    for id in ["root", "app", "__next", "__nuxt", "svelte"] {
+        for quote in ['"', '\''] {
+            let marker = format!("id={quote}{id}{quote}");
+            let Some(at) = lower.find(&marker) else {
+                continue;
+            };
+            let after = &lower[at..];
+            let body = after.find('>').map_or("", |end| &after[end + 1..]);
+            if body.trim_start().starts_with("</div>") {
+                state = MountState::Empty;
+            } else {
+                return MountState::Populated;
+            }
+        }
+    }
+    state
 }
 
 /// Fetch content from Jina reader as an opt-in fallback for JS-rendered pages.

@@ -154,12 +154,16 @@ pub enum ResponseClass {
 
 impl ResponseClass {
     /// Whether a live browser render can recover the page from this verdict.
-    ///
-    /// RED stub (MIK-6331): the real predicate lands with the fix.
     #[must_use]
     pub fn is_render_recoverable(self) -> bool {
-        let _ = self;
-        false
+        matches!(
+            self,
+            Self::BotChallenge
+                | Self::LoginRequired
+                | Self::ThinContent
+                | Self::ObfuscatedContent
+                | Self::JsShell
+        )
     }
 
     /// Whether the verdict is final: a render does not change an
@@ -228,13 +232,15 @@ impl ResponseClassification {
         self.signals.iter().any(|signal| signal.class.is_terminal())
     }
 
-    /// Whether this classification asks for an automatic browser render.
-    ///
-    /// RED stub (MIK-6331): the real rule lands with the fix.
+    /// Whether this classification asks for an automatic browser render: some
+    /// signal is render-recoverable and no final verdict is present.
     #[must_use]
     pub fn wants_render(&self) -> bool {
-        let _ = self;
-        false
+        !self.has_terminal()
+            && self
+                .signals
+                .iter()
+                .any(|signal| signal.class.is_render_recoverable())
     }
 }
 
@@ -325,6 +331,19 @@ pub fn classify_response(analysis: ResponseAnalysis<'_>) -> ResponseClassificati
             class: ResponseClass::ObfuscatedContent,
             confidence: 0.95,
             reason: "extracted content is dominated by a long encoded or obfuscated blob",
+        });
+    }
+
+    if analysis
+        .content_type
+        .is_some_and(|value| value.contains("html"))
+        && let Some(markdown) = analysis.markdown
+        && super::html::looks_like_js_shell(analysis.body, markdown)
+    {
+        classification.push(ResponseSignal {
+            class: ResponseClass::JsShell,
+            confidence: 0.85,
+            reason: "client-rendered shell: a mount point and scripts, no readable text",
         });
     }
 

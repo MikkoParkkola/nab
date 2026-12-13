@@ -714,6 +714,17 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     } else {
         body_text
     };
+    // The page is classified as extracted, before the screen can redact it:
+    // a redacted page is not a thin one. One classification serves the render
+    // decision and the warnings below.
+    let classification = classify_fetch(
+        status.as_u16(),
+        &raw_text,
+        Some(&content_type),
+        body_len,
+        &body_text,
+        quality.as_ref(),
+    );
     let (body_text, screen_notice) =
         nab::security::guard_fetch_output_with_notice(&body_text, "cli_fetch", &cfg.url)?;
     // Default verbosity: say when the screen removed part of the page (MIK-8684 RAW.1).
@@ -721,7 +732,35 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         diag!("{notice}");
     }
 
-    for warning in build_fetch_diagnostics(
+    // ── Class-driven render (MIK-6331) ─────────────────────────────────────
+    // Decided only after the screen accepted the page. A JavaScript shell, a
+    // login wall or a thin page goes to the configured CDP browser; with no
+    // endpoint the result stays as it is, plus one hint line. A render that
+    // fails falls back to this page with one line saying so.
+    let interstitial = challenge
+        .as_ref()
+        .is_some_and(|kind| is_full_page_interstitial(kind, &raw_text));
+    let route = class_route(
+        &classification,
+        interstitial,
+        cfg.waf_mode,
+        markdown && !cfg.links,
+        &render_availability(cfg, !cookie_header.is_empty()),
+    );
+    let routed = route_class_render(route, || async {
+        diag!("   this page needs a real browser: rendering through the configured CDP browser…");
+        super::browser::cmd_browser(&browser_config(cfg, true)).await
+    })
+    .await?;
+    if let Some(notice) = &routed.notice {
+        diag!("{notice}");
+    }
+    if routed.rendered {
+        return Ok(());
+    }
+
+    for warning in build_fetch_diagnostics_for(
+        &classification,
         status.as_u16(),
         &raw_text,
         Some(&content_type),
@@ -1210,7 +1249,6 @@ where
 
 /// What the response class asks of the render path (MIK-6331).
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code)] // RED stub: wired in by the fix
 enum ClassRoute {
     /// Hand the URL to the configured CDP browser.
     Render,
@@ -1223,7 +1261,6 @@ enum ClassRoute {
 /// What a class-driven route did: whether the render produced the output, and
 /// the one plain line to print, if any.
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code)] // RED stub: wired in by the fix
 struct RouteResult {
     rendered: bool,
     notice: Option<String>,
@@ -1233,8 +1270,9 @@ struct RouteResult {
 /// body is a whole-page challenge (only then may a classifier-only
 /// `BotChallenge` render); `markdown_output` is false for raw HTML and links.
 ///
-/// RED stub: always `Continue`.
-#[allow(dead_code)] // RED stub: wired in by the fix
+/// Only `--waf-mode auto` escalates, only for markdown output, and never past a
+/// final verdict (401, 403, 429 shaped). A challenge widget on a content page
+/// keeps the WAF route's decision.
 fn class_route(
     classification: &ResponseClassification,
     interstitial: bool,
@@ -1242,25 +1280,55 @@ fn class_route(
     markdown_output: bool,
     render: &RenderAvailability,
 ) -> ClassRoute {
-    let _ = (classification, interstitial, mode, markdown_output, render);
-    ClassRoute::Continue
+    if mode != WafMode::Auto || !markdown_output || !classification.wants_render() {
+        return ClassRoute::Continue;
+    }
+    let beyond_challenge = [
+        ResponseClass::LoginRequired,
+        ResponseClass::ThinContent,
+        ResponseClass::ObfuscatedContent,
+        ResponseClass::JsShell,
+    ]
+    .into_iter()
+    .any(|class| classification.has_class(class));
+    if !beyond_challenge && !interstitial {
+        return ClassRoute::Continue;
+    }
+    match render {
+        RenderAvailability::Ready => ClassRoute::Render,
+        RenderAvailability::NoCdp => ClassRoute::Hint,
+        RenderAvailability::Blocked(_) => ClassRoute::Continue,
+    }
 }
+
+/// The hint line for a page that needs a real browser when no CDP endpoint is
+/// configured: today's result, plus one line on how to get the render.
+const CLASS_RENDER_HINT: &str = "This page shows its content only after JavaScript runs or a sign-in. Point NAB_BROWSER_CDP_WS at a local Chrome DevTools endpoint (or pass --browser-cdp-url) and run the command again; nab then renders it itself.";
 
 /// Run a class-driven route. A failed render falls back to the plain fetch
 /// with one notice instead of an error.
-///
-/// RED stub: never renders.
-#[allow(dead_code)] // RED stub: wired in by the fix
 async fn route_class_render<R, Fut>(route: ClassRoute, render: R) -> Result<RouteResult>
 where
     R: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let _ = (route, render);
-    Ok(RouteResult {
-        rendered: false,
-        notice: None,
-    })
+    let result = |rendered, notice| Ok(RouteResult { rendered, notice });
+    match route {
+        ClassRoute::Continue => result(false, None),
+        ClassRoute::Hint => result(false, Some(CLASS_RENDER_HINT.to_string())),
+        ClassRoute::Render => match render().await {
+            Ok(()) => result(true, None),
+            Err(err) => {
+                let reason = format!("{err:#}").replace('\n', " ");
+                result(
+                    false,
+                    Some(format!(
+                        "The browser render failed ({reason}); showing the plain fetch."
+                    )),
+                )
+            }
+        },
+    }
 }
 
 /// Authed DOM-render path: inject the user's existing browser session cookies
@@ -2036,7 +2104,54 @@ fn emptied_sections_diagnostic(headings: &[String]) -> Option<String> {
         .map(|warning| format!("{warning}\nThe full page is in --raw-html."))
 }
 
+/// Classify one fetched response once; the routing and the warnings share it.
+fn classify_fetch(
+    status: u16,
+    raw_text: &str,
+    content_type: Option<&str>,
+    html_len: usize,
+    markdown: &str,
+    quality: Option<&nab::content::quality::QualityScore>,
+) -> ResponseClassification {
+    let is_html = content_type.is_some_and(|value| value.contains("html"));
+    classify_response(ResponseAnalysis {
+        status,
+        body: raw_text,
+        content_type,
+        html_bytes: is_html.then_some(html_len),
+        markdown: is_html.then_some(markdown),
+        markdown_chars: is_html.then_some(markdown.len()),
+        quality,
+    })
+}
+
+/// [`build_fetch_diagnostics_for`] with its own classification (tests).
+#[cfg(test)]
 fn build_fetch_diagnostics(
+    status: u16,
+    raw_text: &str,
+    content_type: Option<&str>,
+    html_len: usize,
+    body_text: &str,
+    quality: Option<&nab::content::quality::QualityScore>,
+    allow_jina_fallback: bool,
+) -> Vec<String> {
+    let classification =
+        classify_fetch(status, raw_text, content_type, html_len, body_text, quality);
+    build_fetch_diagnostics_for(
+        &classification,
+        status,
+        raw_text,
+        content_type,
+        html_len,
+        body_text,
+        quality,
+        allow_jina_fallback,
+    )
+}
+
+fn build_fetch_diagnostics_for(
+    classification: &ResponseClassification,
     status: u16,
     raw_text: &str,
     content_type: Option<&str>,
@@ -2047,22 +2162,6 @@ fn build_fetch_diagnostics(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let markdown_len = body_text.len();
-
-    let classification = classify_response(ResponseAnalysis {
-        status,
-        body: raw_text,
-        content_type,
-        html_bytes: content_type
-            .is_some_and(|value| value.contains("html"))
-            .then_some(html_len),
-        markdown: content_type
-            .is_some_and(|value| value.contains("html"))
-            .then_some(body_text),
-        markdown_chars: content_type
-            .is_some_and(|value| value.contains("html"))
-            .then_some(markdown_len),
-        quality,
-    });
 
     if let Some(primary) = classification.primary() {
         let warning = match primary.class {
