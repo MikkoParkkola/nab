@@ -862,7 +862,7 @@ enum Step {
 
 /// The login URL's origin as the browser writes it (`https://host`, with the
 /// port only when it is not the default).
-#[cfg(any(feature = "browser", test))]
+#[cfg(feature = "browser")]
 fn origin_of(login_url: &str) -> Result<String> {
     Ok(url::Url::parse(login_url)
         .context("the login URL is not a valid URL")?
