@@ -95,16 +95,32 @@ fn carries_body(has_post_data: Option<bool>, post_data_entries: usize) -> bool {
 }
 
 /// Whether a browser request may be sent while the page holds credentials:
-/// one without a body always, one with a body only to the login origin.
+/// only one to the login origin, whatever its method (a bodyless GET can carry
+/// the credentials in its URL).
 #[cfg(any(feature = "browser", test))]
-fn credential_request_allowed(
-    login_url: &str,
-    request_url: &str,
-    method: &str,
-    has_body: bool,
-) -> bool {
-    let bodyless = matches!(method, "GET" | "HEAD") && !has_body;
-    bodyless || ensure_credential_origin(login_url, request_url).is_ok()
+fn credential_request_allowed(login_url: &str, request_url: &str) -> bool {
+    // Stub (MIK-11224 RED): nothing is refused.
+    let _ = (login_url, request_url);
+    true
+}
+
+/// Whether a refused request fails the login. A document navigation, a request
+/// with a body and any non-GET/HEAD request do; a bodyless subresource GET
+/// (an image, a script) is only blocked, so a stray beacon does not end it.
+#[cfg(any(feature = "browser", test))]
+fn refusal_is_fatal(method: &str, has_body: bool, document: bool) -> bool {
+    // Stub (MIK-11224 RED).
+    let _ = (method, has_body, document);
+    false
+}
+
+/// Whether a newly created target is a page the login tab opened (a popup,
+/// `target=_blank`, `window.open`).
+#[cfg(any(feature = "browser", test))]
+fn is_popup_of(own_target: &str, target_type: &str, opener: Option<&str>) -> bool {
+    // Stub (MIK-11224 RED).
+    let _ = (own_target, target_type, opener);
+    false
 }
 
 /// Chrome's cookies for the login URL itself, so host-only, path and Secure
@@ -860,17 +876,18 @@ impl SsrfFetchGuard {
                 };
                 let policy = task_guard.policy.clone();
                 if matches!(stage, RequestStage::Request)
-                    && let Some(reason) = task_guard.credential_refusal(
+                    && let Some(reason) = task_guard.credential_refusal(&event.request.method, &url)
+                {
+                    let fatal = refusal_is_fatal(
                         &event.request.method,
                         carries_body(
                             event.request.has_post_data,
                             event.request.post_data_entries.as_ref().map_or(0, Vec::len),
                         ),
-                        &url,
-                    )
-                {
+                        document,
+                    );
                     task_guard
-                        .block_credential_request(&page, request_id, reason)
+                        .block_credential_request(&page, request_id, reason, fatal)
                         .await;
                     continue;
                 }
@@ -927,27 +944,38 @@ impl SsrfFetchGuard {
         Ok(())
     }
 
-    /// From now on, refuse any request that carries a body unless it goes to
-    /// the login URL's origin over https. Called once credentials may be
-    /// typed. A replayed 307/308 carries a body, so it is covered too.
+    /// From now on, refuse any request to another origin than the login URL's
+    /// (https, same host and port), whatever its method: a bodyless GET can
+    /// carry credentials in its URL, and a replayed 307/308 carries a body.
+    /// Called once credentials may be typed; this is the protection, the
+    /// preflight checks on the form only give an early, clear refusal.
     fn arm_credentials(&self, login_url: &str) {
         if let Ok(mut slot) = self.credential_login_url.lock() {
             *slot = Some(login_url.to_owned());
         }
     }
 
-    /// Record `reason` for [`Self::ensure_clean`] and fail the paused request.
+    /// Keep the first refusal that fails the login.
+    fn record_refusal(&self, reason: String) {
+        if let Ok(mut slot) = self.credential_refused.lock() {
+            slot.get_or_insert(reason);
+        }
+    }
+
+    /// Fail the paused request; a fatal refusal is also recorded for
+    /// [`Self::ensure_clean`].
     async fn block_credential_request(
         &self,
         page: &chromiumoxide::Page,
         request_id: chromiumoxide::cdp::browser_protocol::fetch::RequestId,
         reason: String,
+        fatal: bool,
     ) {
         use chromiumoxide::cdp::browser_protocol::fetch::FailRequestParams;
         use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
         debug!("{reason}");
-        if let Ok(mut slot) = self.credential_refused.lock() {
-            slot.get_or_insert(reason);
+        if fatal {
+            self.record_refusal(reason);
         }
         let settled = page
             .execute(FailRequestParams::new(
@@ -961,9 +989,9 @@ impl SsrfFetchGuard {
 
     /// Why a paused request must not be sent while credentials are armed:
     /// the host and the reason only.
-    fn credential_refusal(&self, method: &str, has_body: bool, url: &str) -> Option<String> {
+    fn credential_refusal(&self, method: &str, url: &str) -> Option<String> {
         let login_url = self.credential_login_url.lock().ok()?.clone()?;
-        if credential_request_allowed(&login_url, url, method, has_body) {
+        if credential_request_allowed(&login_url, url) {
             return None;
         }
         let host = crate::auth::host_of(url)
@@ -1570,26 +1598,37 @@ mod tests {
     }
 
     #[test]
-    fn a_body_carrying_request_goes_only_to_the_login_origin() {
+    fn an_armed_request_goes_only_to_the_login_origin_whatever_its_method() {
         let login = "https://login.example.com/signin";
-        let allowed = |url, method, body| credential_request_allowed(login, url, method, body);
-        assert!(allowed("https://cdn.example.net/app.js", "GET", false));
-        assert!(allowed("https://cdn.example.net/x", "HEAD", false));
-        assert!(allowed("https://login.example.com/session", "POST", true));
-        assert!(!allowed("https://evil.example/collect", "POST", true));
-        assert!(!allowed("https://evil.example/collect", "PUT", false));
-        assert!(!allowed("https://evil.example/collect", "GET", true));
-        assert!(!allowed("http://login.example.com/session", "POST", true));
-        assert!(!allowed(
-            "https://login.example.com:8443/session",
-            "POST",
-            true
-        ));
-        assert!(!allowed(
-            "https://accounts.example.com/session",
-            "POST",
-            true
-        ));
+        let allowed = |url| credential_request_allowed(login, url);
+        assert!(allowed("https://login.example.com/session"));
+        // A bodyless GET can carry the credentials in its URL.
+        assert!(!allowed("https://cdn.example.net/app.js?q=secret"));
+        assert!(!allowed("https://evil.example/collect"));
+        assert!(!allowed("http://login.example.com/session"));
+        assert!(!allowed("https://login.example.com:8443/session"));
+        assert!(!allowed("https://accounts.example.com/session"));
+    }
+
+    #[test]
+    fn a_refusal_fails_the_login_only_for_a_navigation_a_body_or_a_write_method() {
+        // A document navigation, even a bodyless GET (a native GET form).
+        assert!(refusal_is_fatal("GET", false, true));
+        assert!(refusal_is_fatal("POST", true, false));
+        assert!(refusal_is_fatal("PUT", false, false));
+        assert!(refusal_is_fatal("GET", true, false));
+        // A stray bodyless subresource is blocked, not fatal.
+        assert!(!refusal_is_fatal("GET", false, false));
+        assert!(!refusal_is_fatal("HEAD", false, false));
+    }
+
+    #[test]
+    fn a_page_opened_by_the_login_tab_is_a_popup() {
+        assert!(is_popup_of("tab-1", "page", Some("tab-1")));
+        assert!(!is_popup_of("tab-1", "page", Some("tab-2")));
+        assert!(!is_popup_of("tab-1", "page", None));
+        assert!(!is_popup_of("tab-1", "service_worker", Some("tab-1")));
+        assert!(!is_popup_of("tab-1", "iframe", Some("tab-1")));
     }
 
     #[cfg(feature = "browser")]
@@ -1935,7 +1974,7 @@ mod tests {
         // A refused body is the cause, and comes first.
         guard.arm_credentials(LOGIN);
         let reason = guard
-            .credential_refusal("POST", true, "https://login.example.com:8443/collect")
+            .credential_refusal("POST", "https://login.example.com:8443/collect")
             .expect("another port is refused");
         *guard.credential_refused.lock().unwrap() = Some(reason);
         let explained = explain_failure(&guard, browser()).to_string();
@@ -1946,11 +1985,12 @@ mod tests {
         assert!(explained.contains("No node found"), "{explained}");
     }
 
-    /// The Fetch guard's decision for a request while credentials are armed,
-    /// including the replay of a 307 (a POST with a body to another host).
+    /// The Fetch guard's decision for a request while credentials are armed:
+    /// a page handler that changes the form's action after the preflight, a
+    /// bodyless GET navigation, and the replay of a 307 all meet it.
     #[cfg(feature = "browser")]
     #[test]
-    fn the_armed_guard_refuses_a_body_to_another_origin_and_a_replayed_307() {
+    fn the_armed_guard_refuses_any_request_to_another_origin() {
         let guard = SsrfFetchGuard {
             blocked: std::sync::Arc::default(),
             rejected: std::sync::Arc::default(),
@@ -1961,11 +2001,11 @@ mod tests {
         // Not armed yet: nothing is refused.
         assert!(
             guard
-                .credential_refusal("POST", true, "https://evil.example/c")
+                .credential_refusal("POST", "https://evil.example/c")
                 .is_none()
         );
         guard.arm_credentials(LOGIN);
-        let refused = guard.credential_refusal("POST", true, "https://evil.example/c?x=1");
+        let refused = guard.credential_refusal("POST", "https://evil.example/c?x=1");
         let reason = refused.expect("a body to another host is refused");
         assert!(
             reason.contains("evil.example") && !reason.contains("x=1"),
@@ -1974,18 +2014,18 @@ mod tests {
         // A 307 replays the POST with its body to the redirect target.
         assert!(
             guard
-                .credential_refusal("POST", true, "https://evil.example/")
+                .credential_refusal("POST", "https://evil.example/")
                 .is_some()
         );
-        // The login origin, and body-less requests anywhere, are fine.
+        // A native GET form, or a script's bodyless GET, carries the
+        // credentials in its URL.
+        for url in ["https://evil.example/?p=pw", "https://cdn.example.net/a.js"] {
+            assert!(guard.credential_refusal("GET", url).is_some(), "{url}");
+        }
+        // Only the login origin is fine.
         assert!(
             guard
-                .credential_refusal("POST", true, "https://login.example.com/s")
-                .is_none()
-        );
-        assert!(
-            guard
-                .credential_refusal("GET", false, "https://cdn.example.net/a.js")
+                .credential_refusal("POST", "https://login.example.com/s")
                 .is_none()
         );
     }
