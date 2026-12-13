@@ -1185,7 +1185,11 @@ fn article_blocker(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String>
 /// logged-in browser session (or fails with the remedy in a build without the
 /// `browser` feature), then the text is printed like any fetch.
 async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
-    if let Some(reason) = article_blocker(cfg, proxy_env_var()) {
+    // Without the `browser` feature no setting helps: the remedy comes first.
+    // With it, Tor or a proxy cannot be honoured by your own browser.
+    if cfg!(feature = "browser")
+        && let Some(reason) = article_blocker(cfg, proxy_env_var())
+    {
         return Err(anyhow::anyhow!(reason));
     }
     let browser = super::resolve_browser_name(&cfg.cookies);
