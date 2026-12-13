@@ -1,14 +1,18 @@
 //! `fetch_batch` tool — parallel multi-URL fetch with task-augmented support.
 
 use std::fmt::Write as FmtWrite;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use nab::AcceleratedClient;
+use nab::robots::{Reason, RobotsCache, Sent, send_checked};
 use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent, schema_utils::CallToolError};
 use serde::{Deserialize, Serialize};
 
 use crate::structured::{BATCH_PREVIEW_LIMIT, build_structured, truncate_markdown};
-use crate::tools::client::get_client;
+
+/// The most redirects one URL follows (reqwest's default).
+const MAX_REDIRECTS: usize = 10;
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
 
@@ -31,16 +35,32 @@ pub struct FetchBatchTool {
 impl FetchBatchTool {
     pub async fn run(&self) -> Result<CallToolResult, CallToolError> {
         let start = Instant::now();
-        let client = get_client().await;
+        // The batch asks robots.txt, so redirects are followed here, one hop at
+        // a time, with the check on each target. One answer per origin per call.
+        let client = AcceleratedClient::new_no_redirect()
+            .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let http = client.inner();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let robots = RobotsCache::new(day, day);
 
         let tasks: Vec<_> = self
             .urls
             .iter()
             .map(|url| {
                 let url = url.clone();
+                let robots = &robots;
                 async move {
                     let fetch_start = Instant::now();
-                    let result = client.fetch(&url).await;
+                    let result = send_checked(
+                        robots,
+                        "nab",
+                        http,
+                        &url,
+                        MAX_REDIRECTS,
+                        |target, _hop| http.get(target),
+                        |_| async {},
+                    )
+                    .await;
                     (url, result, fetch_start.elapsed())
                 }
             })
@@ -55,7 +75,7 @@ impl FetchBatchTool {
             let _ = writeln!(output, "=== {url} ===");
             let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
             match result {
-                Ok(response) => {
+                Sent::Response(response) => {
                     let status = response.status().as_u16();
                     let body = response.text().await.unwrap_or_default(); // Body read errors → empty string (non-fatal)
                     let preview = truncate_markdown(&body, BATCH_PREVIEW_LIMIT);
@@ -71,7 +91,30 @@ impl FetchBatchTool {
                         "timing_ms": elapsed_ms,
                     }));
                 }
-                Err(e) => {
+                Sent::Skipped {
+                    url: target,
+                    reason,
+                } => {
+                    let why = reason.describe();
+                    let note = if target == url {
+                        format!("skipped: {why}")
+                    } else {
+                        format!("skipped: {why} ({target})")
+                    };
+                    let _ = writeln!(output, "{note}\n");
+                    let skipped = match reason {
+                        Reason::Disallowed => "robots.txt",
+                        Reason::Unreachable => "robots.txt unreachable",
+                    };
+                    structured_items.push(serde_json::json!({
+                        "url": url,
+                        "status": null,
+                        "skipped": skipped,
+                        "content": note,
+                        "timing_ms": elapsed_ms,
+                    }));
+                }
+                Sent::Failed(e) => {
                     let msg = e.to_string();
                     let _ = writeln!(output, "Error: {msg}\n");
                     structured_items.push(serde_json::json!({

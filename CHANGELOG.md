@@ -82,6 +82,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
+  site's `robots.txt` before they request a page, and skip a URL it disallows
+  for them instead of fetching it. The batch and the MCP tool go by the `nab`
+  token (falling back to `*`), the watcher by `nab-watch` (falling back to
+  `*`). A skip is reported per URL: a `skipped (robots.txt)` line in the batch,
+  a `skipped` field in its JSON and in the MCP result, and, for a watch, one
+  error event when the URL first turns disallowed, then quiet checks that do
+  not back the interval off. `nab watch add` refuses a disallowed URL. A
+  redirect is checked at every hop. A `robots.txt` that answers 4xx counts as
+  none; one that cannot be fetched (5xx, network error) skips that run or poll
+  and is asked again next time. A single `nab fetch <url>` is unchanged and
+  does not read `robots.txt`.
 - A browser cookie load that fails for lack of a Keychain key is no longer
   silent in `nab fetch`. When encrypted cookies are skipped because the
   browser's Keychain item is unavailable or was not approved, nab logs one
