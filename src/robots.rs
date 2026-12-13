@@ -517,8 +517,9 @@ where
         same_origin: true,
         keep_method: true,
     };
+    let pace = &pace;
     for followed in 0..=max_redirects {
-        let robots_fetch = |robots_url: String| async {
+        let robots_fetch = |robots_url: String| async move {
             pace(robots_url.clone()).await;
             fetch_robots(client, &robots_url).await
         };

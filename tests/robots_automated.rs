@@ -313,8 +313,8 @@ mod batch {
         ] {
             command.env_remove(name);
         }
-        // `fetch` still demands a URL next to `--batch` (cli_fetch.rs does the
-        // same); batch mode ignores it.
+        // `fetch` still demands a URL next to `--batch` (MIK-11366; cli_fetch.rs
+        // does the same); batch mode ignores it.
         command
             .args(["fetch", "--batch"])
             .arg(&file)
