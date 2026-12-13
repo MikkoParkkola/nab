@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! `robots.txt` for nab's automated paths (batch fetch, watch): RFC 9309.
 //!
 //! A one-off fetch the user asks for is not governed by this module. The paths

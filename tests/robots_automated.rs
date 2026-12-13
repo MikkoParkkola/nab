@@ -514,7 +514,8 @@ mod watch {
         let out = home.add(&site.url("/big"));
         assert!(!registered(&out), "{}", text(&out));
         assert!(text(&out).contains("larger than"), "{}", text(&out));
-        assert!(home.watches().is_empty());
+        let watches = home.watches();
+        assert!(watches.is_empty(), "{watches:?}");
     }
 
     #[test]
@@ -543,7 +544,8 @@ mod watch {
         assert!(!registered(&refused), "{}", text(&refused));
         assert!(text(&refused).contains("robots.txt"), "{}", text(&refused));
         assert_eq!(site.count("/private"), 0);
-        assert!(home.watches().is_empty());
+        let watches = home.watches();
+        assert!(watches.is_empty(), "{watches:?}");
 
         assert!(registered(&home.add(&site.url("/ok"))));
         assert_eq!(home.watches().len(), 1);
