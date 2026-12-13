@@ -421,6 +421,21 @@ mod tests {
         assert!(kept.content_unchanged(&clean));
     }
 
+    /// MIK-8749 round 3: the timestamp comes from a file on disk; any value
+    /// there must neither panic nor change.
+    #[test]
+    fn a_stored_timestamp_of_any_size_is_carried_over_unchanged() {
+        use crate::security::yara_engine::{FetchGuardAction, FetchGuardConfig};
+        let redact = FetchGuardConfig {
+            action: FetchGuardAction::Redact,
+            bypass: false,
+        };
+        let mut stored = snap("https://example.com/", "Plain text.");
+        stored.timestamp = u64::MAX;
+        let screened = stored.screened_with("test", redact).unwrap();
+        assert_eq!(screened.timestamp, u64::MAX);
+    }
+
     #[test]
     fn a_baseline_the_refuse_policy_refuses_is_none() {
         use crate::security::yara_engine::{FetchGuardAction, FetchGuardConfig};
