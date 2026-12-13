@@ -1395,17 +1395,20 @@ const CDP_SETUP_STEP: &str = "set NAB_BROWSER_CDP_WS to a local Chrome DevTools 
 /// confirmed cause.
 const CLASS_RENDER_LEAD: &str = "If this page needs JavaScript or a sign-in to show its content,";
 
-/// Whether the render gave the page back: it holds more text than the plain
-/// fetch did, no final verdict shows on it, and by the same rule that sent it
-/// to the browser it no longer needs a render (a rendered login wall or shell
-/// still does; a readable article with an incidental widget does not).
+/// Whether the render gave the page back: the browser's main document was not
+/// an HTTP error, its text differs from the plain fetch's, no final verdict
+/// shows on it, and by the same rule that sent it to the browser it no longer
+/// needs a render (a rendered login wall or shell still does; a readable
+/// article with an incidental widget does not). Length is not the test: a good
+/// short page replaces a long "loading" message.
 fn render_recovered(page: &super::browser::RenderedPage, plain: &str) -> bool {
-    let chars = page.markdown.trim().chars().count();
-    if chars == 0 || chars <= plain.trim().chars().count() {
+    let text = page.markdown.trim();
+    // Status 0 is a browser that did not report one.
+    if text.is_empty() || text == plain.trim() || page.status >= 400 {
         return false;
     }
     let rendered = PageFacts {
-        status: 200,
+        status: if page.status == 0 { 200 } else { page.status },
         raw_text: &page.html,
         content_type: Some("text/html"),
         html_len: page.html.len(),
