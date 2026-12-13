@@ -531,13 +531,6 @@ fn classify_http_response_lower(status: u16, body_lower: &str) -> Option<Respons
         });
     }
 
-    if status == 429 && looks_like_rate_limit(body_lower) {
-        return Some(ResponseDiagnostic {
-            kind: ResponseDiagnosticKind::RateLimited,
-            status,
-        });
-    }
-
     if (status == 403
         && (looks_like_login_wall(body_lower) || looks_like_password_gate(body_lower)))
         || looks_like_login_page(body_lower)
