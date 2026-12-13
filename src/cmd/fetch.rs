@@ -3320,6 +3320,12 @@ mod tests {
         cfg.raw_html = true;
         assert!(focus_refusal(&cfg).is_some());
         cfg.raw_html = false;
+        cfg.links = true;
+        assert!(
+            focus_refusal(&cfg).is_some(),
+            "--links lists the page's links"
+        );
+        cfg.links = false;
         cfg.output_file = Some(std::path::PathBuf::from("logo.png"));
         assert!(focus_refusal(&cfg).is_some());
         cfg.output_file = Some(std::path::PathBuf::from("page.md"));

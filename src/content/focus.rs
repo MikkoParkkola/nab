@@ -526,6 +526,38 @@ mod tests {
 
     // ── split_sections ────────────────────────────────────────────────────────
 
+    /// A line that only looks like a heading inside a fenced block is code.
+    #[test]
+    fn split_sections_ignores_heading_lookalikes_inside_a_fence() {
+        let md = "Intro.\n```\n# not a heading\ntext\n----------\n```\n## Real\nBody.";
+        let sections = split_sections(md);
+        assert_eq!(sections.len(), 2, "{sections:?}");
+        assert!(sections[0].raw.contains("# not a heading"));
+        let tilde = "Intro.\n~~~\n# nope\n~~~\n## Real\nBody.";
+        assert_eq!(split_sections(tilde).len(), 2);
+    }
+
+    /// CommonMark: three or more `=` or `-` directly under a text line.
+    #[test]
+    fn setext_underlines_follow_the_commonmark_rule() {
+        let short = split_sections("Intro.\nPart\n---\nBody.");
+        assert_eq!(short.len(), 2);
+        assert_eq!(short[1].level, 2);
+        let equals = split_sections("Title\n=====  \nBody.");
+        assert_eq!(equals.len(), 1);
+        assert_eq!(equals[0].level, 1);
+        // Fewer than three characters is not an underline.
+        assert_eq!(split_sections("Part\n--\nBody.").len(), 1);
+        // Mixed characters are not an underline.
+        assert_eq!(split_sections("Part\n-=-\nBody.").len(), 1);
+    }
+
+    #[test]
+    fn a_thematic_break_after_a_blank_line_stays_a_break() {
+        let sections = split_sections("Intro.\n\n---\n\nMore text.");
+        assert_eq!(sections.len(), 1, "{sections:?}");
+    }
+
     /// html2md writes h1 and h2 as a line plus ten `=` or `-`; real pages are
     /// full of them, so a section split that reads only `#` finds none.
     #[test]
