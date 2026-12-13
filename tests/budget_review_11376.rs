@@ -70,7 +70,7 @@ fn a_kept_section_body_keeps_its_heading() {
 #[test]
 fn a_first_block_of_raw_html_or_indented_code_is_not_cut_mid_structure() {
     let html = format!(
-        "<div>\n{}\n</div>",
+        "<div>\n{}</div>",
         "inner line of the html block\n".repeat(60)
     );
     let code = "    let x = 1; // indented code line\n".repeat(60);

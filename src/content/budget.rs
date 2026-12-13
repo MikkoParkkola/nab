@@ -101,12 +101,6 @@ struct Block {
     doc_order: usize,
 }
 
-impl Block {
-    fn estimated_tokens(&self) -> usize {
-        estimate_tokens(&self.text)
-    }
-}
-
 /// Result of [`truncate_to_budget`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetResult {
@@ -203,8 +197,8 @@ pub fn truncate_to_budget(markdown: &str, max_tokens: Option<usize>) -> BudgetRe
     }
 
     let blocks = parse_blocks(markdown);
-    let selected = select_blocks(&blocks, budget);
-    build_output(&selected, total_tokens, budget)
+    let (selected, omitted) = select_blocks(&blocks, budget);
+    build_output(&selected, omitted, total_tokens)
 }
 
 // ── Block parser ──────────────────────────────────────────────────────────────
@@ -418,15 +412,23 @@ fn assign_priorities(blocks: &[Block]) -> Vec<Priority> {
 /// and the 30% heading budget cap.
 ///
 /// Returns blocks in their original document order.
-fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
+fn select_blocks(blocks: &[Block], budget: usize) -> (Vec<Cow<'_, str>>, bool) {
     let priorities = assign_priorities(blocks);
-    let heading_cap = budget * HEADING_BUDGET_PERCENT / 100;
+    let heading_cap = budget * CHARS_PER_TOKEN * HEADING_BUDGET_PERCENT / 100;
 
-    // Build an index sorted by (priority, doc_order) for fill ordering.
+    // Fill order: priority, then the title ahead of the first paragraph (so a
+    // long paragraph before the title cannot use up the title's room), then
+    // document order.
     let mut order: Vec<usize> = (0..blocks.len()).collect();
-    order.sort_by_key(|&i| (priorities[i], blocks[i].doc_order));
+    order.sort_by_key(|&i| {
+        let not_heading = !matches!(blocks[i].kind, BlockKind::Heading(_));
+        (priorities[i], not_heading, blocks[i].doc_order)
+    });
 
-    let mut remaining = budget;
+    // All room is counted in characters of the assembled output: block text plus
+    // the `\n\n` between neighbours. `estimate_tokens` rounds that string once.
+    let mut remaining = budget * CHARS_PER_TOKEN;
+    let mut kept = 0usize;
     let mut heading_used = 0usize;
     let mut included = vec![false; blocks.len()];
     // A first paragraph that alone overruns the budget, cut to a prefix.
@@ -435,49 +437,64 @@ fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
     for &idx in &order {
         let block = &blocks[idx];
         let prio = priorities[idx];
-        let tokens = block.estimated_tokens();
 
         if prio == Priority::P0 {
-            // The first paragraph is kept, but not past the budget: a page with
-            // no headings is one paragraph, and keeping it whole would leave the
-            // cap with nothing to cut (MIK-11376). Only a Paragraph is cut; a
-            // prefix too short to be worth showing keeps the paragraph whole.
-            // The separators between the blocks already kept and this one come
-            // out of the same budget.
-            let joins = included.iter().filter(|&&inc| inc).count() + 1;
-            let room =
-                remaining.saturating_sub((joins * SEPARATOR_CHARS).div_ceil(CHARS_PER_TOKEN));
-            if tokens > remaining
-                && matches!(block.kind, BlockKind::Paragraph)
-                && let Some(text) = split_prefix(&block.text, room)
+            let sep = if kept > 0 { SEPARATOR_CHARS } else { 0 };
+            let cost = block.text.len() + sep;
+            // The title is always kept. The first paragraph is kept whole when
+            // it fits, and otherwise cut to a prefix, so a page with no headings
+            // obeys the cap (MIK-11376). Raw HTML and indented code stay whole:
+            // a prefix of them is not valid markup.
+            if cost > remaining
+                && is_prose_paragraph(block)
+                && let Some(text) =
+                    prefix_within(&block.text, remaining.saturating_sub(sep), 1, true)
             {
                 p0_cut = Some((idx, text));
                 included[idx] = true;
+                kept += 1;
                 remaining = 0;
                 continue;
             }
-            // Other P0 blocks (the title) are always included.
             included[idx] = true;
-            remaining = remaining.saturating_sub(tokens);
+            kept += 1;
+            remaining = remaining.saturating_sub(cost);
             if matches!(block.kind, BlockKind::Heading(_)) {
-                heading_used += tokens;
+                heading_used += block.text.len();
             }
             continue;
         }
 
-        if tokens > remaining {
+        let len = block.text.len();
+        let is_heading = matches!(block.kind, BlockKind::Heading(_));
+        let sep = if kept > 0 { SEPARATOR_CHARS } else { 0 };
+
+        // A section's prose never appears without its heading: when the heading
+        // is not kept yet, it is kept with the prose and both are charged.
+        let heading_idx = if is_heading {
+            None
+        } else {
+            governing_heading(blocks, idx).filter(|&h| !included[h])
+        };
+        let extra = heading_idx.map_or(0, |h| blocks[h].text.len() + SEPARATOR_CHARS);
+
+        if len + sep + extra > remaining {
             continue;
         }
-
-        if matches!(block.kind, BlockKind::Heading(_)) {
-            if heading_used + tokens > heading_cap {
+        if is_heading {
+            if heading_used + len > heading_cap {
                 continue;
             }
-            heading_used += tokens;
+            heading_used += len;
         }
 
+        if let Some(h) = heading_idx {
+            included[h] = true;
+            kept += 1;
+        }
         included[idx] = true;
-        remaining = remaining.saturating_sub(tokens);
+        kept += 1;
+        remaining -= len + sep + extra;
     }
 
     // Spend the leftover budget on a prefix of the best dropped block: without
@@ -511,29 +528,43 @@ fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
     // Counted in characters, not tokens: `estimate_tokens` rounds the whole
     // assembled string up once, so charging a whole token per join reserves
     // about twice what the joins cost.
-    let joins = included.iter().filter(|&&inc| inc).count();
-    let fill_room = remaining.saturating_sub((joins * SEPARATOR_CHARS).div_ceil(CHARS_PER_TOKEN));
-
     let mut partial: Option<(usize, String)> = p0_cut;
-    if fill_room > MIN_FILL_TOKENS {
+    let mut partial_heading: Option<usize> = None;
+    if partial.is_none() {
         for &idx in &order {
-            if included[idx]
-                || !matches!(
-                    blocks[idx].kind,
-                    BlockKind::Paragraph | BlockKind::ListItem | BlockKind::Blockquote
-                )
-            {
+            let block = &blocks[idx];
+            let eligible = match block.kind {
+                BlockKind::Paragraph => is_prose_paragraph(block),
+                BlockKind::ListItem | BlockKind::Blockquote => true,
+                _ => false,
+            };
+            if included[idx] || !eligible {
                 continue;
             }
-            if let Some(text) = split_prefix(&blocks[idx].text, fill_room) {
+            // The prose brings its heading, and both are charged.
+            let heading_idx = governing_heading(blocks, idx).filter(|&h| !included[h]);
+            let extra = heading_idx.map_or(0, |h| blocks[h].text.len() + SEPARATOR_CHARS);
+            let sep = if kept > 0 { SEPARATOR_CHARS } else { 0 };
+            let room = remaining.saturating_sub(sep + extra);
+            if room <= MIN_FILL_TOKENS * CHARS_PER_TOKEN {
+                continue;
+            }
+            if let Some(text) =
+                prefix_within(&block.text, room, MIN_FILL_TOKENS * CHARS_PER_TOKEN, false)
+            {
                 partial = Some((idx, text));
+                partial_heading = heading_idx;
                 break;
             }
         }
     }
+    if let Some(h) = partial_heading {
+        included[h] = true;
+    }
+    let omitted = partial.is_some() || included.iter().any(|&inc| !inc);
 
     // Return in document order.
-    blocks
+    let selected = blocks
         .iter()
         .enumerate()
         .filter_map(|(i, b)| match &partial {
@@ -541,7 +572,25 @@ fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
             _ if included[i] => Some(Cow::Borrowed(b.text.as_str())),
             _ => None,
         })
-        .collect()
+        .collect();
+    (selected, omitted)
+}
+
+/// A paragraph of ordinary prose. Raw HTML and indented code also classify as
+/// paragraphs, but a prefix of them is not valid markup, so they are never cut.
+fn is_prose_paragraph(block: &Block) -> bool {
+    let first = block.text.lines().next().unwrap_or("");
+    matches!(block.kind, BlockKind::Paragraph)
+        && !first.trim_start().starts_with('<')
+        && !first.starts_with("    ")
+        && !first.starts_with('\t')
+}
+
+/// The nearest heading block before `idx`, if any.
+fn governing_heading(blocks: &[Block], idx: usize) -> Option<usize> {
+    blocks[..idx]
+        .iter()
+        .rposition(|b| matches!(b.kind, BlockKind::Heading(_)))
 }
 
 /// True when `text` leaves a fenced code block open.
@@ -577,14 +626,15 @@ fn has_unterminated_fence(text: &str) -> bool {
     open.is_some()
 }
 
-/// Take as many whole lines of `text` as fit in `limit` tokens, falling back to
+/// Take as many whole lines of `text` as fit in `max_chars`, falling back to
 /// whole words when even the first line is too long.
 ///
 /// Returns `None` when the prefix would be too short to be worth showing.
 /// Segments are always split on boundaries of `text`, so the slice is never
-/// taken mid-character.
-fn split_prefix(text: &str, limit: usize) -> Option<String> {
-    let max_chars = limit * CHARS_PER_TOKEN;
+/// taken mid-character. `min_chars` is the shortest prefix worth showing, and
+/// `char_cut` lets a first word that does not fit be cut at a character
+/// boundary, for a first paragraph that must obey the budget whatever it holds.
+fn prefix_within(text: &str, max_chars: usize, min_chars: usize, char_cut: bool) -> Option<String> {
     let take = |sep: char| {
         let mut end = 0usize;
         for segment in text.split_inclusive(sep) {
@@ -611,7 +661,15 @@ fn split_prefix(text: &str, limit: usize) -> Option<String> {
             end += segment.len();
         }
     }
-    if end < MIN_FILL_TOKENS * CHARS_PER_TOKEN {
+    if end == 0 && char_cut {
+        end = text
+            .char_indices()
+            .map(|(i, c)| i + c.len_utf8())
+            .take_while(|&e| e <= max_chars)
+            .last()
+            .unwrap_or(0);
+    }
+    if end < min_chars.max(1) {
         return None;
     }
     let prefix = text[..end].trim_end();
@@ -640,15 +698,20 @@ fn split_prefix(text: &str, limit: usize) -> Option<String> {
 // ── Output assembly ───────────────────────────────────────────────────────────
 
 /// Assemble the selected blocks back into a markdown string.
-fn build_output(selected: &[Cow<'_, str>], total_tokens: usize, budget: usize) -> BudgetResult {
+fn build_output(selected: &[Cow<'_, str>], omitted: bool, total_tokens: usize) -> BudgetResult {
     let content = selected
         .iter()
         .map(std::convert::AsRef::as_ref)
         .collect::<Vec<_>>()
         .join("\n\n");
 
+    // The size of the content itself: the budget applies to it, and the footer
+    // below sits outside it. It can exceed the budget only when the title or a
+    // block that is never cut (code, raw HTML) is bigger than the budget alone.
     let shown_tokens = estimate_tokens(&content);
-    let truncated = shown_tokens < total_tokens;
+    // Whether selection left out or shortened any source block, not a comparison
+    // of two rounded estimates.
+    let truncated = omitted;
 
     let markdown = if truncated {
         format!(
@@ -657,15 +720,6 @@ fn build_output(selected: &[Cow<'_, str>], total_tokens: usize, budget: usize) -
         )
     } else {
         content
-    };
-
-    // Re-estimate shown_tokens to include the marker itself.
-    let shown_tokens = if truncated {
-        // Keep the pre-marker count as it reflects content, not the footer.
-        // This matches what the caller needs: "how much real content was shown?"
-        shown_tokens.min(budget)
-    } else {
-        shown_tokens
     };
 
     BudgetResult {
