@@ -854,9 +854,14 @@ fn decide_output_text(
     show_headers: bool,
     url: &str,
 ) -> Result<String> {
-    // Stub (MIK-8749 RED): nothing is screened.
-    let _ = (headers, show_headers, url);
-    Ok(content_type.to_owned())
+    // Every header value the output will show passes now (an error ends the
+    // fetch before anything is written), and so does the Content-Type.
+    if show_headers {
+        for (name, value) in headers {
+            screen_header_value(name, value, url)?;
+        }
+    }
+    screen_header_value("Content-Type", content_type, url)
 }
 
 /// The `name=value` of each Set-Cookie header, as it may be printed: the
