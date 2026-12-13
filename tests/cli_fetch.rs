@@ -179,22 +179,26 @@ fn focus_page() -> String {
 
 /// An eight-section page with the answer in the last section.
 fn late_answer_page() -> String {
-    let mut body =
-        String::from("<html><head><title>Guide</title></head><body><h1>Guide</h1><p>Intro.</p>");
+    let mut body = String::from("# Guide\n\nIntro.\n\n");
     for i in 1..=8 {
         let text = if i == 8 {
             "The refund window is thirty days from delivery."
         } else {
             "Shipping and unrelated notes about warehouses."
         };
-        let _ = write!(
-            body,
-            "<h2>Part {i}</h2><p>{text} {}</p>",
-            "filler words ".repeat(25)
-        );
+        let filler = "filler words ".repeat(25);
+        let _ = write!(body, "## Part {i}\n\n{text}\n\n{filler}\n\n{filler}\n\n");
     }
-    body.push_str("</body></html>");
     body
+}
+
+/// A plain markdown response. The token budget works block by block on
+/// markdown, so a page served as markdown shows it cutting the last section.
+fn markdown_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 /// MIK-9960: with a small token budget the answer in the last section is cut
@@ -204,7 +208,7 @@ fn late_answer_page() -> String {
 fn fetch_focus_recovers_an_answer_the_token_budget_would_cut() {
     let page = late_answer_page();
     for (focus, expected) in [(None, false), (Some("refund window"), true)] {
-        let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&page), |_| {});
+        let (proxy_url, proxy_result) = spawn_test_proxy(markdown_response(&page), |_| {});
         let mut args: Vec<String> = ["fetch", "--cookies", "none", "--no-save", "--proxy"]
             .iter()
             .map(|s| (*s).to_owned())
