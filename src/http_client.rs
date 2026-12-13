@@ -1106,6 +1106,33 @@ impl AcceleratedClient {
         V: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
         R: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
     {
+        self.request_safe_gated(
+            url,
+            options,
+            validate_url,
+            validate_redirect_target,
+            &NoGate,
+            ReadBody::Always,
+        )
+        .await
+    }
+
+    /// The redirect loop of [`Self::request_safe`]: every hop is validated,
+    /// then admitted by `gate`, then sent. `read_body` says whether the final
+    /// body is read.
+    pub(crate) async fn request_safe_gated<V, R>(
+        &self,
+        url: &str,
+        options: SafeRequestOptions,
+        validate_url: V,
+        validate_redirect_target: R,
+        gate: &dyn HopGate,
+        read_body: ReadBody,
+    ) -> Result<SafeFetchResponse>
+    where
+        V: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
+        R: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
+    {
         let config = &options.config;
         let mut current_url: Url = url
             .parse()
@@ -1114,6 +1141,7 @@ impl AcceleratedClient {
         // Validate initial URL against SSRF deny list
         let mut pinned_addr = validate_url(&current_url)?;
         debug!(pinned = %pinned_addr, "SSRF validation passed for {current_url}");
+        gate.admit(&current_url).await?;
 
         let mut redirect_count = 0u32;
         let mut method = options.method.clone();
@@ -1170,19 +1198,26 @@ impl AcceleratedClient {
             if let Some(location) = location {
                 redirect_count += 1;
                 if redirect_count > config.max_redirects {
-                    bail!(
+                    return Err(anyhow::Error::new(TooManyRedirects {
+                        limit: config.max_redirects,
+                    })
+                    .context(format!(
                         "Too many redirects ({redirect_count} > {}): started at {url}",
                         config.max_redirects
-                    );
+                    )));
                 }
 
                 // Resolve relative redirect against current URL
-                let next_url = current_url
-                    .join(location)
-                    .map_err(|e| anyhow::anyhow!("Invalid redirect URL '{location}': {e}"))?;
+                let next_url = current_url.join(location).map_err(|e| {
+                    anyhow::Error::new(BadLocation {
+                        location: location.to_string(),
+                    })
+                    .context(format!("Invalid redirect URL '{location}': {e}"))
+                })?;
 
                 // Validate redirect target against SSRF deny list
                 pinned_addr = validate_redirect_target(&next_url)?;
+                gate.admit(&next_url).await?;
                 debug!("Redirect hop {redirect_count}: {current_url} -> {next_url}");
                 strip_cross_origin_redirect_headers(&mut request_headers, &current_url, &next_url);
 
@@ -1211,7 +1246,12 @@ impl AcceleratedClient {
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
                 .collect();
 
-            let (body, truncated) = read_body_capped(response, config.max_body_size).await?;
+            // Read body with size cap, unless the status alone decides what
+            // the caller does and a stalled body must not change it.
+            let (body, truncated) = match read_body {
+                ReadBody::UnlessStatus(skip) if skip(status) => (Bytes::new(), false),
+                _ => read_body_capped(response, config.max_body_size).await?,
+            };
 
             return Ok(SafeFetchResponse {
                 status,
@@ -1224,27 +1264,6 @@ impl AcceleratedClient {
                 redirect_count,
             });
         }
-    }
-
-    /// [`Self::request_safe_with_validators`] with a per-hop gate and a say in
-    /// whether the final body is read.
-    // RED stub: the gate and the body rule are not applied yet.
-    async fn request_safe_gated<V, R>(
-        &self,
-        url: &str,
-        options: SafeRequestOptions,
-        validate_url: V,
-        validate_redirect_target: R,
-        gate: &dyn HopGate,
-        read_body: ReadBody,
-    ) -> Result<SafeFetchResponse>
-    where
-        V: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
-        R: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
-    {
-        let _ = (gate, read_body);
-        self.request_safe_with_validators(url, options, validate_url, validate_redirect_target)
-            .await
     }
 
     /// Get the underlying reqwest client
@@ -1440,6 +1459,15 @@ pub(crate) fn strip_cross_origin_redirect_headers(headers: &mut HeaderMap, from:
 /// error can be told apart from a transport or SSRF failure.
 pub(crate) trait HopGate: Send + Sync {
     fn admit<'a>(&'a self, url: &'a Url) -> futures::future::BoxFuture<'a, Result<()>>;
+}
+
+/// The gate that admits every hop.
+pub(crate) struct NoGate;
+
+impl HopGate for NoGate {
+    fn admit<'a>(&'a self, _url: &'a Url) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 /// Whether the body of the final response is read.
