@@ -64,10 +64,12 @@ impl FetchBatchTool {
                     ..SafeRequestOptions::default()
                 };
                 async move {
+                    // The item is built here, so the body of a finished URL is
+                    // dropped while the slower ones are still running.
                     let fetch_start = Instant::now();
                     let result =
                         fetch_checked(client, robots, "nab", &url, options, &no_pace).await;
-                    (url, result, fetch_start.elapsed())
+                    render(&url, result, fetch_start.elapsed())
                 }
             })
             .collect();
@@ -77,57 +79,9 @@ impl FetchBatchTool {
         let mut output = format!("🚀 Batch fetch: {} URLs\n\n", self.urls.len());
         let mut structured_items: Vec<serde_json::Value> = Vec::new();
 
-        for (url, result, elapsed) in results {
-            let _ = writeln!(output, "=== {url} ===");
-            let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
-            match result {
-                Ok(Checked::Fetched(response)) => {
-                    let status = response.status.as_u16();
-                    let body = response.text_lossy();
-                    let preview = truncate_markdown(&body, BATCH_PREVIEW_LIMIT);
-                    let _ = writeln!(
-                        output,
-                        "Status: {status} | {elapsed_ms:.0}ms | {} bytes\n{preview}\n",
-                        body.len()
-                    );
-                    structured_items.push(serde_json::json!({
-                        "url": url,
-                        "status": status,
-                        "content": preview,
-                        "timing_ms": elapsed_ms,
-                    }));
-                }
-                Ok(Checked::Skipped {
-                    url: target,
-                    reason,
-                }) => {
-                    let why = reason.describe();
-                    let note = if target == url {
-                        format!("skipped: {why}")
-                    } else {
-                        format!("skipped: {why} ({target})")
-                    };
-                    let _ = writeln!(output, "{note}\n");
-                    let skipped = reason.label();
-                    structured_items.push(serde_json::json!({
-                        "url": url,
-                        "status": null,
-                        "skipped": skipped,
-                        "content": note,
-                        "timing_ms": elapsed_ms,
-                    }));
-                }
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    let _ = writeln!(output, "Error: {msg}\n");
-                    structured_items.push(serde_json::json!({
-                        "url": url,
-                        "status": null,
-                        "content": msg,
-                        "timing_ms": elapsed_ms,
-                    }));
-                }
-            }
+        for (text, item) in results {
+            output.push_str(&text);
+            structured_items.push(item);
         }
 
         let _ = write!(
@@ -143,4 +97,63 @@ impl FetchBatchTool {
         result.structured_content = Some(structured);
         Ok(result)
     }
+}
+
+/// The text block and the structured item of one URL's outcome. The response
+/// body is dropped here, so only its preview is kept.
+fn render(
+    url: &str,
+    result: anyhow::Result<Checked>,
+    elapsed: Duration,
+) -> (String, serde_json::Value) {
+    let mut text = format!("=== {url} ===\n");
+    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+    let item = match result {
+        Ok(Checked::Fetched(response)) => {
+            let status = response.status.as_u16();
+            let body = response.text_lossy();
+            let preview = truncate_markdown(&body, BATCH_PREVIEW_LIMIT);
+            let _ = writeln!(
+                text,
+                "Status: {status} | {elapsed_ms:.0}ms | {} bytes\n{preview}\n",
+                body.len()
+            );
+            serde_json::json!({
+                "url": url,
+                "status": status,
+                "content": preview,
+                "timing_ms": elapsed_ms,
+            })
+        }
+        Ok(Checked::Skipped {
+            url: target,
+            reason,
+        }) => {
+            let why = reason.describe();
+            let note = if target == url {
+                format!("skipped: {why}")
+            } else {
+                format!("skipped: {why} ({target})")
+            };
+            let _ = writeln!(text, "{note}\n");
+            serde_json::json!({
+                "url": url,
+                "status": null,
+                "skipped": reason.label(),
+                "content": note,
+                "timing_ms": elapsed_ms,
+            })
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = writeln!(text, "Error: {msg}\n");
+            serde_json::json!({
+                "url": url,
+                "status": null,
+                "content": msg,
+                "timing_ms": elapsed_ms,
+            })
+        }
+    };
+    (text, item)
 }
