@@ -16,8 +16,8 @@ name: bump-fingerprint
 #
 # No cloud dependency is added to the runtime or build path — the fetch runs
 # only inside this CI job and writes static string literals into source code.
-# The runtime auto-updater (load_or_update) remains the primary mechanism;
-# these defaults are the offline / first-boot fallback only.
+# These defaults are the only source of browser versions: nab does not fetch
+# them at run time (MIK-11367), so this workflow is what keeps them current.
 
 on:
   schedule:
@@ -169,7 +169,7 @@ jobs:
           ${SUMMARY}
           Compare: ${COMPARE}
 
-          A maintainer opens the PR from that branch. Note: pushes made with the workflow token do not trigger CI, so if a PR is already open and a later refresh force-pushes the branch, close and reopen the PR to get checks on the new head. The runtime auto-updater handles live refresh; this keeps the static offline fallback current so \`bundled_chrome_default_is_not_stale\` and \`bundled_firefox_default_is_not_stale\` stay green.
+          A maintainer opens the PR from that branch. Note: pushes made with the workflow token do not trigger CI, so if a PR is already open and a later refresh force-pushes the branch, close and reopen the PR to get checks on the new head. These defaults are the only source of browser versions (nab does not fetch them at run time), so keeping them current keeps \`bundled_chrome_default_is_not_stale\` and \`bundled_firefox_default_is_not_stale\` green and the fingerprints realistic.
 
           Sources:
           - Chrome: \`versionhistory.googleapis.com\` (official Google API, no key required)

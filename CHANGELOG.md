@@ -317,8 +317,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused before nab connects, because the render proxy below cannot stand in
   front of a browser on another host.
 
+### Deprecated
+
+- `BrowserVersions::load_or_update`, and the `last_updated` and
+  `safari_last_checked` fields of `nab::fingerprint::autoupdate::BrowserVersions`.
+  The versions are bundled and nothing is refreshed at run time any more, so
+  `load_or_update` returns the bundled list and the fields hold the time the
+  list was built into the process. They are removed in the next major release
+  (MIK-11367).
+
 ### Removed
 
+- `nab` no longer reads or writes `versions.json` in its config directory. An
+  existing file is ignored (it is safe to delete): a list cached by an older nab
+  must not override the newer bundled one (MIK-11367).
+- `src/bin/test_autoupdate.rs` now prints the bundled versions instead of
+  testing a refresh.
 - `nab::site::reddit::RedditProvider`, a library-only Reddit reader that the
   router never used: Reddit threads are read by the built-in `reddit` rule,
   which already sends browser cookies. Library users should call the rule
@@ -327,6 +341,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- nab no longer contacts Google or Mozilla to refresh the browser versions it
+  presents. On a profile with no recent version cache, the first fetch of any
+  command used to send two direct HTTPS requests (to
+  `versionhistory.googleapis.com` and `product-details.mozilla.org`) that
+  ignored `--proxy` and `--tor`, revealing the user's address and that they run
+  nab. The versions are bundled with the release (a weekly workflow keeps the
+  bundled list current), a run makes no version request at all, and a first
+  fetch offline no longer waits on two outside services. A stale Chrome version
+  in a binary that is never upgraded is the cost (MIK-11367).
 - The library 1Password lookups (`OnePasswordAuth::get_credential_for_url`,
   `get_all_credentials_for_url`, `get_totp`, and the login flow's own lookup)
   now ignore a login saved only for a parent domain, such as `github.com` on

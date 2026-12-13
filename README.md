@@ -459,7 +459,6 @@ Persistent state lives in `~/.nab/`:
 | `~/.nab/snapshots/` | Content snapshots for `--diff` change detection |
 | `~/.nab/sessions/` | AES-256-GCM encrypted named-session jars (non-Windows) |
 | `~/.nab/session-key` | Locally generated master key for session encryption (non-Windows) |
-| `~/.nab/fingerprint_versions.json` | Cached browser versions (auto-updates every 14 days) |
 | `~/.local/share/nab/watches/` | URL watch state |
 | `~/.local/share/nab/models/` | Installed inference model binaries |
 | `~/.nab/telemetry/` | Daily heartbeat stamp and this product's install id |

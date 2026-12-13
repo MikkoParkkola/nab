@@ -14,9 +14,10 @@ use reqwest::header::{
 };
 use serde::{Deserialize, Serialize};
 
-// Load versions once on first use (auto-updates if stale)
+// The bundled versions, built once on first use. Nothing is read from disk or
+// fetched: a request to a version service would bypass --proxy and --tor.
 static BROWSER_VERSIONS: std::sync::LazyLock<autoupdate::BrowserVersions> =
-    std::sync::LazyLock::new(autoupdate::BrowserVersions::load_or_update);
+    std::sync::LazyLock::new(autoupdate::BrowserVersions::default);
 
 /// Browser profile with realistic fingerprint
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -5,10 +5,8 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
-
-use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 const NAB: &str = env!("CARGO_BIN_EXE_nab");
 
@@ -23,30 +21,6 @@ enum Sink {
     DevFull,
     /// Captured, so a test can see what the child wrote.
     Writable,
-}
-
-fn versions_path(profile: &Path) -> PathBuf {
-    #[cfg(target_os = "macos")]
-    let base = profile.join("Library/Application Support");
-    #[cfg(not(target_os = "macos"))]
-    let base = profile.join(".config");
-    base.join("nab/versions.json")
-}
-
-/// Seed the browser-version cache: fresh except Safari, checked `safari_age_days` ago.
-/// A Safari cache over 180 days old makes nab write a notice while it builds
-/// its first profile, which is inside the lazily initialised version table.
-fn seed_versions(profile: &Path, safari_age_days: i64) {
-    let now = OffsetDateTime::now_utc();
-    let stamp = |time: OffsetDateTime| time.format(&Rfc3339).expect("format time");
-    let json = format!(
-        r#"{{"last_updated":"{}","safari_last_checked":"{}","chrome":[["149","149.0.7827.48"]],"firefox":["151.0"],"safari":[["18.5","620.1.16"]]}}"#,
-        stamp(now),
-        stamp(now - Duration::days(safari_age_days)),
-    );
-    let path = versions_path(profile);
-    std::fs::create_dir_all(path.parent().expect("versions dir")).expect("create versions dir");
-    std::fs::write(path, json).expect("seed versions");
 }
 
 fn command(program: &str, profile: &Path, args: &[&str], sink: Sink) -> Command {
@@ -78,32 +52,22 @@ fn command(program: &str, profile: &Path, args: &[&str], sink: Sink) -> Command 
     command
 }
 
-fn run(args: &[&str], safari_age_days: i64, sink: Sink) -> Output {
+fn run(args: &[&str], sink: Sink) -> Output {
     let profile = tempfile::tempdir().expect("profile dir");
-    seed_versions(profile.path(), safari_age_days);
     command(NAB, profile.path(), args, sink)
         .output()
         .expect("run nab")
 }
 
-/// `nab fingerprint` prints its profiles on stdout after the first profile is built.
+/// `nab fingerprint` prints its profiles on stdout after the first profile is
+/// built. It writes nothing to stderr itself now (the version-table notices are
+/// gone with the runtime refresh, MIK-11367), so this is a smoke test that
+/// each unwritable sink leaves the command's output alone.
 fn fingerprint_survives(sink: Sink) {
-    let output = run(&["fingerprint", "--count", "1"], 200, sink);
+    let output = run(&["fingerprint", "--count", "1"], sink);
     assert!(output.status.success(), "{output:?}");
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("Profile 1:"),
-        "{output:?}"
-    );
-}
-
-/// Control: with a writable stderr the seeded cache does produce the notice,
-/// so the tests below reach the diagnostic they are meant to reach.
-#[test]
-fn the_seeded_cache_makes_nab_write_a_safari_notice() {
-    let output = run(&["fingerprint", "--count", "1"], 200, Sink::Writable);
-    assert!(output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Safari versions are"),
         "{output:?}"
     );
 }
@@ -169,9 +133,8 @@ fn fetch_json(profile: &Path, body: &'static str, extra: &[&str], sink: Sink) ->
         .expect("run nab")
 }
 
-fn fetch_survives(safari_age_days: i64) {
+fn fetch_survives() {
     let profile = tempfile::tempdir().expect("profile dir");
-    seed_versions(profile.path(), safari_age_days);
     let output = fetch_json(profile.path(), "hello", &[], Sink::BrokenPipe);
     assert!(output.status.success(), "{output:?}");
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json on stdout");
@@ -184,24 +147,17 @@ fn fetch_survives(safari_age_days: i64) {
 #[test]
 fn a_plain_fetch_writes_a_tracing_event_to_stderr() {
     let profile = tempfile::tempdir().expect("profile dir");
-    seed_versions(profile.path(), 0);
     let output = fetch_json(profile.path(), "hello", &[], Sink::Writable);
     assert!(output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Response received"), "{stderr}");
 }
 
-/// AC1: the notice from the version table does not stop the request.
+/// Whatever the fetch writes to stderr (progress, tracing events) must not
+/// stop it when stderr is broken.
 #[test]
-fn fetch_json_survives_a_broken_pipe_stderr_with_a_stale_cache() {
-    fetch_survives(200);
-}
-
-/// Nothing seeded to warn about: whatever else the fetch writes to stderr
-/// (progress, tracing events) must not stop it either.
-#[test]
-fn fetch_json_survives_a_broken_pipe_stderr_with_a_fresh_cache() {
-    fetch_survives(0);
+fn fetch_json_survives_a_broken_pipe_stderr() {
+    fetch_survives();
 }
 
 /// `--diff` with `--format json` sends the diff to stderr. When that write
@@ -209,7 +165,6 @@ fn fetch_json_survives_a_broken_pipe_stderr_with_a_fresh_cache() {
 #[test]
 fn a_diff_that_cannot_be_written_fails_and_keeps_the_baseline() {
     let profile = tempfile::tempdir().expect("profile dir");
-    seed_versions(profile.path(), 0);
     let diff = ["--diff"];
     let first = fetch_json(profile.path(), "hello", &diff, Sink::Writable);
     assert!(first.status.success(), "{first:?}");
@@ -229,7 +184,6 @@ fn a_diff_that_cannot_be_written_fails_and_keeps_the_baseline() {
 #[test]
 fn a_closed_stdout_is_still_a_quiet_success() {
     let profile = tempfile::tempdir().expect("profile dir");
-    seed_versions(profile.path(), 0);
     let proxy = serve_once("hello");
     let (reader, writer) = std::io::pipe().expect("create pipe");
     drop(reader);
@@ -263,7 +217,6 @@ fn nab_mcp_answers_tool_calls_with_a_broken_pipe_stderr() {
     use std::time::Duration as Wait;
 
     let profile = tempfile::tempdir().expect("profile dir");
-    seed_versions(profile.path(), 200);
     let mut child = KillOnDrop(
         command(
             env!("CARGO_BIN_EXE_nab-mcp"),
