@@ -2361,6 +2361,7 @@ mod tests {
             no_save: true,
             no_ocr: true,
             no_transcribe: true,
+            no_diarize: false,
             language: None,
             detect_labyrinth: false,
             waf_mode: WafMode::Auto,
