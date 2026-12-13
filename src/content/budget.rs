@@ -1025,6 +1025,32 @@ mod tests {
         assert!(tilde[0].text.contains("more"));
     }
 
+    #[test]
+    fn parse_blocks_follows_a_raw_html_block_to_its_terminator() {
+        // A blank line inside <pre> does not end it, and a heading after
+        // </pre> is a heading.
+        let blocks = parse_blocks("<pre>\nline\n\n# inside the pre\n</pre>\n# Real heading\nbody");
+        let kinds: Vec<_> = blocks.iter().map(|b| b.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                BlockKind::Paragraph,
+                BlockKind::Heading(1),
+                BlockKind::Paragraph
+            ]
+        );
+        assert!(blocks[0].text.contains("# inside the pre"));
+        assert_eq!(blocks[1].text, "# Real heading");
+    }
+
+    #[test]
+    fn parse_blocks_does_not_close_a_fence_with_an_indented_closer() {
+        // Four spaces of indent make it content, as they do for an opener.
+        let blocks = parse_blocks("```\ncode\n    ```\nstill code\n```\nafter");
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].text.contains("still code"));
+    }
+
     // ── truncate_to_budget ────────────────────────────────────────────────────
 
     #[test]

@@ -68,6 +68,51 @@ fn a_kept_section_body_keeps_its_heading() {
 }
 
 #[test]
+fn a_first_paragraph_with_no_safe_prefix_is_left_out_not_emitted_whole() {
+    // Every prefix cuts inside the comment, so none is safe to show.
+    let page = format!("lead text <!-- {} -->", "x ".repeat(2000));
+    let budget = 30;
+
+    let result = truncate_to_budget(&page, Some(budget));
+
+    assert!(result.truncated, "omitting the paragraph must be reported");
+    assert!(result.markdown.contains(NOTE.trim_start()));
+    assert!(estimate_tokens(content(&result.markdown)) <= budget);
+}
+
+#[test]
+fn the_title_stays_when_an_atomic_first_paragraph_does_not_fit_beside_it() {
+    // The code line fits alone (78 of 80 characters) but not with the title.
+    let page = format!("# T\n\n    {}", "x".repeat(74));
+    let budget = 20;
+
+    let result = truncate_to_budget(&page, Some(budget));
+
+    assert!(result.markdown.starts_with("# T"), "the title was dropped");
+    assert!(result.truncated);
+    assert!(estimate_tokens(content(&result.markdown)) <= budget);
+}
+
+#[test]
+fn prose_that_starts_with_an_autolink_is_still_cut() {
+    let page = format!("<https://example.com/a> {}", "word ".repeat(300));
+    let budget = 40;
+
+    let result = truncate_to_budget(&page, Some(budget));
+
+    assert!(result.truncated);
+    assert!(estimate_tokens(content(&result.markdown)) <= budget);
+}
+
+#[test]
+fn a_page_within_the_budget_is_left_alone_by_the_review_changes() {
+    let page = "# T\n\nA paragraph.\n\n## S\n\nMore text.";
+    let result = truncate_to_budget(page, Some(10_000));
+    assert!(!result.truncated);
+    assert_eq!(result.markdown, page);
+}
+
+#[test]
 fn a_first_block_of_raw_html_or_indented_code_is_not_cut_mid_structure() {
     let html = format!(
         "<div>\n{}</div>",
