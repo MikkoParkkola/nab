@@ -21,25 +21,30 @@ pub(crate) struct RequestContext<'a> {
     pub cookie_header: &'a str,
     /// A named session, when the caller uses one.
     pub session: Option<&'a str>,
-    /// Credentials of any kind (userinfo in the URL, an Authorization header).
-    pub has_credentials: bool,
-    /// Any request header the caller added.
-    pub custom_headers: bool,
-    /// A request body, so not a plain GET.
-    pub has_body: bool,
+    /// Anything else that makes the request more than a plain GET.
+    pub extra: Extra,
+}
+
+/// Extra reasons a request is not a plain GET. One is enough to rule out the
+/// cache; a request with several names any of them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Extra {
+    #[default]
+    Nothing,
+    /// Userinfo in the URL, or an Authorization header.
+    Credentials,
+    /// A header the caller added.
+    CustomHeaders,
+    /// A request body.
+    Body,
     /// A proxy or Tor.
-    pub proxied: bool,
+    Proxied,
 }
 
 /// Whether the request is an anonymous plain GET, the only kind the cache may
 /// serve or store.
 pub(crate) fn is_anonymous_get(ctx: &RequestContext<'_>) -> bool {
-    ctx.cookie_header.is_empty()
-        && ctx.session.is_none()
-        && !ctx.has_credentials
-        && !ctx.custom_headers
-        && !ctx.has_body
-        && !ctx.proxied
+    ctx.cookie_header.is_empty() && ctx.session.is_none() && ctx.extra == Extra::Nothing
 }
 
 /// The response facts the cache decides on.
@@ -295,19 +300,19 @@ mod tests {
                 ..Default::default()
             },
             RequestContext {
-                has_credentials: true,
+                extra: Extra::Credentials,
                 ..Default::default()
             },
             RequestContext {
-                custom_headers: true,
+                extra: Extra::CustomHeaders,
                 ..Default::default()
             },
             RequestContext {
-                has_body: true,
+                extra: Extra::Body,
                 ..Default::default()
             },
             RequestContext {
-                proxied: true,
+                extra: Extra::Proxied,
                 ..Default::default()
             },
         ];
@@ -585,11 +590,11 @@ mod tests {
         let big = entry(&"x".repeat(MAX_ENTRY_BYTES + 1), NOW);
         assert!(cache.store(&key, &big).is_err() || cache.lookup(&key, 600, NOW).is_none());
         // The cache directory path is a file: creating it fails, and says so.
-        let blocker = dir.path().join("blocked");
-        std::fs::write(&blocker, b"a file").unwrap();
-        let blocked = DiskCache::new(blocker.join("cache"));
+        let a_file = dir.path().join("blocked");
+        std::fs::write(&a_file, b"a file").unwrap();
+        let unwritable = DiskCache::new(a_file.join("cache"));
         assert!(
-            blocked
+            unwritable
                 .store(&cache_key("https://x.test/p", false), &entry("t", NOW))
                 .is_err()
         );
