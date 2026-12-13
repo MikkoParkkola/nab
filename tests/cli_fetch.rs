@@ -10,6 +10,7 @@ mod common;
 
 use assert_cmd::Command;
 use predicates::prelude::*;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -166,10 +167,11 @@ fn focus_page() -> String {
         } else {
             "Shipping, packaging and unrelated notes about warehouses."
         };
-        body.push_str(&format!(
+        let _ = write!(
+            body,
             "<h2>Part {i}</h2><p>{text} {}</p>",
             "filler words ".repeat(40)
-        ));
+        );
     }
     body.push_str("</body></html>");
     body
