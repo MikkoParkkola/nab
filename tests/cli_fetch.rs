@@ -332,17 +332,23 @@ fn raw_response(status: &str, header_lines: &[&str], body: &str) -> String {
 
 /// Serves `raw` (a complete HTTP response) as the page `/aws` through the test
 /// proxy and runs `nab fetch` on it with no browser endpoint configured.
-fn run_against_aws_response(raw: String) -> assert_cmd::assert::Assert {
+/// `extra` goes between the fixed options and the URL.
+fn run_against_aws_response_with(raw: String, extra: &[&str]) -> assert_cmd::assert::Assert {
     let (proxy_url, proxy_result) = spawn_test_proxy(raw, |_| {});
     let mut command = nab();
     command.env_remove("NAB_BROWSER_CDP_WS");
     command.timeout(PROXY_COMMAND_TIMEOUT);
     command.args(["fetch", "--cookies", "none", "--no-save", "--proxy"]);
     command.arg(&proxy_url);
+    command.args(extra);
     command.arg(format!("{PROXY_TEST_ORIGIN}/aws"));
     let outcome = command.assert();
     wait_for_test_proxy(&proxy_result);
     outcome
+}
+
+fn run_against_aws_response(raw: String) -> assert_cmd::assert::Assert {
+    run_against_aws_response_with(raw, &[])
 }
 
 /// MIK-11343: AWS WAF says in a response header that this response is its
@@ -357,6 +363,7 @@ fn fetch_aws_challenge_header_is_seen_without_the_headers_flag() {
     );
     run_against_aws_response(raw)
         .failure()
+        .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("AWS WAF challenge"))
         .stderr(predicate::str::contains("near-zero").not());
 }
@@ -368,6 +375,7 @@ fn fetch_aws_challenge_with_an_empty_202_is_named() {
     let raw = raw_response("202 Accepted", &["x-amzn-waf-action: challenge"], "");
     run_against_aws_response(raw)
         .failure()
+        .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("AWS WAF challenge"));
 }
 
@@ -381,7 +389,64 @@ fn fetch_aws_captcha_header_is_named() {
     );
     run_against_aws_response(raw)
         .failure()
+        .stdout(predicate::str::is_empty())
         .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: a request with its own header takes the manual request path, which
+/// kept the response headers only under `--headers` too. An empty proxied 405
+/// CAPTCHA is still named.
+#[test]
+fn fetch_aws_captcha_through_the_manual_request_path_is_named() {
+    let raw = raw_response(
+        "405 Method Not Allowed",
+        &["x-amzn-waf-action: captcha"],
+        "",
+    );
+    run_against_aws_response_with(raw, &["--add-header", "Accept: application/json"])
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: the header is AWS's word that this response is the challenge, so a
+/// long body does not make it content.
+#[test]
+fn fetch_aws_declared_challenge_with_a_long_body_is_still_the_challenge() {
+    let line = "Plenty of readable words sit on this page, more than any interstitial has.";
+    let body = format!(
+        "<html><body>{}</body></html>",
+        format!("<p>{line}</p>").repeat(30)
+    );
+    let raw = raw_response(
+        "200 OK",
+        &["Content-Type: text/html", "x-amzn-waf-action: challenge"],
+        &body,
+    );
+    run_against_aws_response(raw)
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("AWS WAF challenge"));
+}
+
+/// MIK-11343: the explicit modes have only the original declared response and
+/// end with the same named error, not the solver wording and not the challenge
+/// as output. (`--waf-mode browser` would open a real browser, so a unit test
+/// covers it.)
+#[test]
+fn fetch_aws_declared_challenge_in_replay_and_js_modes_is_named() {
+    for mode in ["replay", "js"] {
+        let raw = raw_response(
+            "202 Accepted",
+            &["Content-Type: text/html", "x-amzn-waf-action: challenge"],
+            "<html><body><p>One moment.</p></body></html>",
+        );
+        run_against_aws_response_with(raw, &["--waf-mode", mode])
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("AWS WAF challenge"))
+            .stderr(predicate::str::contains("vendor not implemented").not());
+    }
 }
 
 /// MIK-11343: an `allow` action on a normal page is not a challenge.

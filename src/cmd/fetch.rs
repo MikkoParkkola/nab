@@ -1023,6 +1023,17 @@ pub(super) fn rendered_challenge_message(kind: &nab::waf::ChallengeKind) -> Stri
     )
 }
 
+/// The named challenge error for a header-declared AWS WAF challenge in an
+/// explicit `--waf-mode` (`replay`, `js`, `browser`), where nab has only the
+/// original response and cannot do anything with it.
+fn declared_challenge_error(
+    kind: &nab::waf::ChallengeKind,
+    mode: WafMode,
+) -> Option<anyhow::Error> {
+    let _ = (kind, mode);
+    None
+}
+
 fn challenge_vendor(kind: &nab::waf::ChallengeKind) -> &'static str {
     match kind {
         nab::waf::ChallengeKind::AwsWaf(_) | nab::waf::ChallengeKind::AwsWafDeclared => "AWS WAF",
@@ -1420,9 +1431,10 @@ async fn execute_manual_request(
 }
 
 /// The seven-field response payload threaded through the fetch pipeline: status,
-/// HTTP version, `Set-Cookie` values, content type, headers (with `--headers`),
-/// body, and the warning for a body that is not the whole representation (cut
-/// at the download cap, or a partial 206), from `SafeFetchResponse::cap_note`.
+/// HTTP version, `Set-Cookie` values, content type, headers (always kept; the
+/// `--headers` flag only controls whether they are printed), body, and the
+/// warning for a body that is not the whole representation (cut at the download
+/// cap, or a partial 206), from `SafeFetchResponse::cap_note`.
 type FetchResponseTuple = (
     reqwest::StatusCode,
     String,
@@ -2576,6 +2588,75 @@ mod tests {
             .unwrap();
             assert_ne!(outcome, WafOutcome::Continue, "{content_type:?}");
         }
+    }
+
+    #[test]
+    fn explicit_modes_end_a_declared_challenge_with_the_named_error() {
+        // replay, js and browser have only the original declared response.
+        let kind = nab::waf::ChallengeKind::AwsWafDeclared;
+        for mode in [WafMode::Replay, WafMode::Js, WafMode::Browser] {
+            let err = super::declared_challenge_error(&kind, mode)
+                .unwrap_or_else(|| panic!("{mode:?}: expected an error"));
+            let message = format!("{err:#}");
+            assert!(message.contains("AWS WAF challenge"), "{mode:?}: {message}");
+            assert!(
+                !message.contains("vendor not implemented"),
+                "{mode:?}: {message}"
+            );
+        }
+        // Auto and Off decide elsewhere; other kinds keep their own handling.
+        for mode in [WafMode::Auto, WafMode::Off] {
+            assert!(super::declared_challenge_error(&kind, mode).is_none());
+        }
+        let cloudflare = nab::waf::ChallengeKind::Cloudflare;
+        for mode in [WafMode::Replay, WafMode::Js, WafMode::Browser] {
+            assert!(super::declared_challenge_error(&cloudflare, mode).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_content_rich_response_with_the_declared_header_is_still_the_challenge() {
+        // The header is AWS's word that this response is the challenge, so a
+        // long body does not make it content (the 500-character rule is for
+        // pages that only look like interstitials).
+        let kind = nab::waf::ChallengeKind::AwsWafDeclared;
+        let body = format!(
+            "<html><body>{}</body></html>",
+            "<p>words words</p>".repeat(200)
+        );
+        let outcome = super::decide_waf(
+            &base_cfg(),
+            Some(&kind),
+            "text/html",
+            &bytes::Bytes::from(body.clone()),
+            &body,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_ne!(outcome, WafOutcome::Continue);
+    }
+
+    #[tokio::test]
+    async fn a_body_that_cannot_be_converted_does_not_stop_the_decision() {
+        // A broken PDF behind a challenge page's markup: the conversion fails,
+        // the decision still comes out (no text, so an empty interstitial).
+        let cloudflare = detected(SAME_ORIGIN_CLOUDFLARE_PAGE);
+        let outcome = super::decide_waf(
+            &base_cfg(),
+            Some(&cloudflare),
+            "application/pdf",
+            &bytes::Bytes::from_static(b"%PDF-1.4\nnot a real pdf"),
+            SAME_ORIGIN_CLOUDFLARE_PAGE,
+            false,
+            true,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Ok(WafOutcome::Fail(_) | WafOutcome::Render)
+        ));
     }
 
     #[test]

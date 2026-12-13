@@ -245,7 +245,10 @@ pub fn solve_replay(kind: &ChallengeKind) -> Result<SolvedChallenge, WafError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChallengeKind, detect_challenge, is_whole_page_interstitial, solve_replay};
+    use super::{
+        ChallengeKind, WafError, aws_challenge_declared, detect_challenge,
+        is_whole_page_interstitial, solve_replay,
+    };
 
     const AWS_FIXTURE: &str = r#"
         <html><head>
@@ -439,6 +442,43 @@ mod tests {
         assert!(is_whole_page_interstitial(
             &ChallengeKind::AwsWafDeclared,
             ""
+        ));
+    }
+
+    #[test]
+    fn the_header_set_aws_documents_for_a_challenge_response_is_detected() {
+        // The response contents AWS's developer guide lists for the Challenge
+        // action (the status is the 202 of the guide): the action header and the
+        // CORS headers that expose it. Taken from the guide, not a live capture.
+        let documented = [
+            ("x-amzn-waf-action", "challenge"),
+            ("access-control-expose-headers", "x-amzn-waf-action"),
+            ("access-control-allow-origin", "https://example.test"),
+        ];
+        assert!(aws_challenge_declared(documented));
+        assert_eq!(
+            detect_challenge("", documented),
+            Some(ChallengeKind::AwsWafDeclared)
+        );
+        // A header that only exposes the action's name is not the declaration.
+        assert!(!aws_challenge_declared([(
+            "access-control-expose-headers",
+            "x-amzn-waf-action"
+        )]));
+    }
+
+    #[test]
+    fn the_aws_declaration_wins_over_another_vendors_markers() {
+        // The header is AWS's own word that this response is its challenge.
+        let page = "<body><script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\">\
+            </script></body>";
+        assert_eq!(
+            detect_challenge(page, [("x-amzn-waf-action", "captcha")]),
+            Some(ChallengeKind::AwsWafDeclared)
+        );
+        assert!(matches!(
+            detect_challenge(page, std::iter::empty::<(&str, &str)>()),
+            Some(ChallengeKind::Cloudflare)
         ));
     }
 
