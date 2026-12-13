@@ -554,6 +554,18 @@ fn fetch_help_includes_explicit_browser_render_flags() {
 }
 
 #[test]
+fn fetch_help_states_the_diarization_default_and_the_cost() {
+    let out = nab().args(["fetch", "--help"]).output().expect("run nab");
+    let help = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(help.contains("--no-diarize"), "{help}");
+    // The help text wraps lines; compare on words.
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(flat.contains("on by default"), "{flat}");
+    assert!(flat.contains("150x realtime"), "{flat}");
+    assert!(flat.contains("120x realtime"), "{flat}");
+}
+
+#[test]
 fn fetch_render_requires_configured_cdp_endpoint() {
     let mut cmd = nab();
     cmd.env_remove("NAB_BROWSER_CDP_WS")

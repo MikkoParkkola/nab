@@ -79,6 +79,8 @@ pub struct FetchConfig {
     pub no_ocr: bool,
     /// When `true`, do not auto-transcribe media URLs; fall back to normal HTML fetch.
     pub no_transcribe: bool,
+    /// When `true`, transcribe media without speaker separation.
+    pub no_diarize: bool,
     /// Optional BCP-47 language hint for transcription (e.g. `"fi"`, `"en-US"`).
     pub language: Option<String>,
     /// When `true`, run the Cloudflare AI Labyrinth detector on the
@@ -136,6 +138,7 @@ impl FetchConfig {
             no_save: true,
             no_ocr: true,
             no_transcribe: true,
+            no_diarize: false,
             language: None,
             detect_labyrinth: false,
             waf_mode: WafMode::Auto,
@@ -347,10 +350,17 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && nab::content::media::is_media_url(&cfg.url)
     {
         tracing::info!(url = %cfg.url, "detected media URL — transcribing");
-        match nab::content::media::fetch_media_as_markdown(&cfg.url, cfg.language.as_deref(), false)
-            .await
+        match nab::content::media::fetch_media_as_markdown(
+            &cfg.url,
+            cfg.language.as_deref(),
+            !cfg.no_diarize,
+        )
+        .await
         {
             Ok(result) => {
+                if let Some(note) = &result.diarization_note {
+                    diag!("note: {note}");
+                }
                 let (markdown, screen_notice) = nab::security::guard_fetch_output_with_notice(
                     &result.markdown,
                     "cli_fetch_media",
@@ -373,6 +383,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             }
             Err(e) => {
                 tracing::warn!("media transcription failed ({e:#}), falling back to normal fetch");
+                diag!("{}", media_fallback_notice(&e));
             }
         }
     }
@@ -2330,6 +2341,12 @@ fn build_client_with_proxy(proxy_url: &str, no_redirect: bool) -> Result<Acceler
 // Re-export from mod.rs for internal use.
 pub(super) use super::non_empty;
 
+/// What `nab fetch` tells the caller when a media URL could not be transcribed
+/// and the page itself is read instead.
+fn media_fallback_notice(error: &anyhow::Error) -> String {
+    format!("note: could not transcribe this media ({error:#}); showing the page text instead")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2337,8 +2354,8 @@ mod tests {
         RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, cookie_load_notice, cookie_report,
         emptied_sections_diagnostic, enrich_with_ocr_using, json_output, llms_substitute,
-        llms_txt_applies, render_blocker, rendered_challenge_message, resolve_waf,
-        still_a_challenge, waf_outcome,
+        llms_txt_applies, media_fallback_notice, render_blocker, rendered_challenge_message,
+        resolve_waf, still_a_challenge, waf_outcome,
     };
 
     /// A plain `GET` of one URL with every option at its default.
@@ -2377,6 +2394,7 @@ mod tests {
             no_save: true,
             no_ocr: true,
             no_transcribe: true,
+            no_diarize: false,
             language: None,
             detect_labyrinth: false,
             waf_mode: WafMode::Auto,
@@ -2463,6 +2481,17 @@ mod tests {
         for (reason, cfg) in &skipped {
             assert!(!llms_txt_applies(cfg, "", false), "{reason}");
         }
+    }
+
+    #[test]
+    fn a_failed_transcription_says_the_page_text_follows() {
+        let notice = media_fallback_notice(&anyhow::anyhow!("yt-dlp could not extract audio"));
+        assert!(notice.contains("could not transcribe"), "{notice}");
+        assert!(
+            notice.contains("yt-dlp could not extract audio"),
+            "{notice}"
+        );
+        assert!(notice.contains("page text"), "{notice}");
     }
 
     #[test]

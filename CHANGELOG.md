@@ -26,6 +26,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   posts, or the post and its top replies, read from Bluesky's public API.
   Before, `bsky.app` returned a thin page because the site renders in the
   browser.
+- `nab fetch` now treats episodes on podcast hosting platforms (Buzzsprout,
+  Libsyn, Simplecast, Transistor, Captivate, Podbean, Megaphone, Art19,
+  RedCircle, Fireside, Pinecast) as media and transcribes them, where it used
+  to return the player page. yt-dlp's audio extraction was checked on
+  Buzzsprout only; the other hosts rely on yt-dlp's generic extractor. Media
+  detection now reads the
+  URL's host, so a page that only
+  mentions `youtube.com` in its path or query is no longer taken for a video.
+  A media transcript separates speakers by default (SPEAKER_00, SPEAKER_01,
+  ...); `--no-diarize` turns that off, and if the speaker model is missing
+  nab says so and gives the plain transcript. When a media URL cannot be
+  transcribed, `nab fetch` now says so on stderr before it shows the page
+  text (MIK-7508). Library callers: `nab::content::media::MediaFetchResult`
+  has a new public field, `diarization_note`, which is set when speaker
+  separation was asked for but could not run.
 
 ### Changed
 
