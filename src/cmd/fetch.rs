@@ -1305,6 +1305,7 @@ fn gate_page_is_whole(markdown: &str) -> bool {
 fn class_route(
     classification: &ResponseClassification,
     gate_is_whole_page: bool,
+    mode: WafMode,
     markdown_output: bool,
     render: &RenderAvailability,
 ) -> ClassRoute {
