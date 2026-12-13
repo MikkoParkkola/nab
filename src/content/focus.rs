@@ -447,6 +447,28 @@ mod tests {
 
     // ── heading_level ─────────────────────────────────────────────────────────
 
+    /// MIK-9960: a query word that every section contains is still a match;
+    /// the section that uses it most is kept and the page is not called a miss.
+    #[test]
+    fn a_query_term_present_in_every_section_still_matches() {
+        let mut parts: Vec<(String, String)> = (1..=10)
+            .map(|i| {
+                (
+                    format!("## Part {i}"),
+                    format!("A line about refund policy number {i}."),
+                )
+            })
+            .collect();
+        parts[6].1 = "refund refund refund: the strongest passage on the page.".to_owned();
+        let refs: Vec<(&str, &str)> = parts
+            .iter()
+            .map(|(h, b)| (h.as_str(), b.as_str()))
+            .collect();
+        let out = extract_focused(&make_doc(&refs), "refund").markdown;
+        assert!(!out.contains("No passage matches"), "{out}");
+        assert!(out.contains("strongest passage"), "{out}");
+    }
+
     #[test]
     fn heading_level_returns_none_for_plain_text() {
         assert_eq!(heading_level("hello world"), None);
