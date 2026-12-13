@@ -212,29 +212,52 @@ fn a_closed_stdout_is_still_a_quiet_success() {
 /// Runs the MCP server through `initialize` and two `fetch` calls with `sink`
 /// as its stderr, and returns what it wrote there (captured for a writable
 /// stderr only). A malformed allowlist entry makes every `fetch` call log a
-/// warning, so the server really writes to stderr on each call (the control
-/// below proves it). The fetched URL is loopback, which is refused: the tool
-/// answers with an error result, not a JSON-RPC error.
+/// warning once it builds its SSRF policy, so the server really writes to
+/// stderr on each call (the control below proves it, call by call). The page
+/// is fetched through a local proxy named by the environment, so nothing
+/// leaves the machine, and each answer must carry the proxy's page.
 fn mcp_fetch_calls(sink: Sink) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::sync::mpsc;
     use std::time::Duration as Wait;
 
     let profile = tempfile::tempdir().expect("profile dir");
+    let proxy = serve_forever("hello");
     let mut server = command(env!("CARGO_BIN_EXE_nab-mcp"), profile.path(), &[], sink);
     server
         .env("NAB_SSRF_ALLOWLIST", "not-a-network")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
+    for var in [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ] {
+        server.env(var, &proxy);
+    }
     if matches!(sink, Sink::Writable) {
         server.stderr(Stdio::piped());
     }
     let mut child = KillOnDrop(server.spawn().expect("start nab-mcp"));
-    let stderr_text = child.0.stderr.take().map(|mut stderr| {
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let stderr_reader = child.0.stderr.take().map(|mut stderr| {
+        let captured = std::sync::Arc::clone(&captured);
         std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr.read_to_string(&mut text);
-            text
+            let mut chunk = [0_u8; 1024];
+            while let Ok(read) = stderr.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                captured
+                    .lock()
+                    .expect("stderr buffer")
+                    .push_str(&String::from_utf8_lossy(&chunk[..read]));
+            }
         })
     });
     let mut stdin = child.0.stdin.take().expect("child stdin");
@@ -259,7 +282,7 @@ fn mcp_fetch_calls(sink: Sink) -> String {
     };
     let call = |id: u32| {
         format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"fetch","arguments":{{"url":"http://127.0.0.1:9/"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"fetch","arguments":{{"url":"http://93.184.216.34/doc.txt"}}}}}}"#
         )
     };
     send(
@@ -268,24 +291,76 @@ fn mcp_fetch_calls(sink: Sink) -> String {
     let init_reply = wait(1);
     assert!(init_reply.get("error").is_none(), "{init_reply}");
     send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
-    for id in [2, 3] {
+    let warnings = || {
+        captured
+            .lock()
+            .expect("stderr buffer")
+            .matches("malformed allowlist entry")
+            .count()
+    };
+    for (index, id) in [2_u32, 3].into_iter().enumerate() {
         send(&call(id));
         let reply = wait(id);
         assert!(reply.get("error").is_none(), "{reply}");
-        assert!(reply.get("result").is_some(), "{reply}");
+        // The fetch went through the local proxy: its page is in the answer.
+        assert!(reply["result"].to_string().contains("hello"), "{reply}");
+        if matches!(sink, Sink::Writable) {
+            // Each call writes its own warning, not just one somewhere in the session.
+            let wanted = index + 1;
+            let deadline = std::time::Instant::now() + Wait::from_secs(10);
+            while warnings() < wanted && std::time::Instant::now() < deadline {
+                std::thread::sleep(Wait::from_millis(50));
+            }
+            assert!(
+                warnings() >= wanted,
+                "call {id} wrote no new warning: {}",
+                captured.lock().expect("stderr buffer")
+            );
+        }
     }
     drop(child);
-    stderr_text
-        .map(|reader| reader.join().expect("stderr reader"))
-        .unwrap_or_default()
+    if let Some(reader) = stderr_reader {
+        reader.join().expect("stderr reader");
+    }
+    let mut buffer = captured.lock().expect("stderr buffer");
+    std::mem::take(&mut *buffer)
 }
 
-/// Control: with a writable stderr the server does write the warning, so the
-/// broken-pipe run below reaches a stderr write it is meant to survive.
+/// A local HTTP proxy that answers every request with `body`, until the test ends.
+fn serve_forever(body: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+    let address = listener.local_addr().expect("proxy address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&chunk[..read]),
+                    _ => break,
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://{address}")
+}
+
+/// Control: with a writable stderr the server writes a warning on each fetch
+/// call, so the broken-pipe run below reaches a stderr write it must survive.
 #[test]
-fn nab_mcp_writes_a_warning_to_stderr_on_a_fetch_call() {
+fn nab_mcp_writes_a_warning_to_stderr_on_each_fetch_call() {
     let stderr = mcp_fetch_calls(Sink::Writable);
-    assert!(stderr.contains("malformed allowlist entry"), "{stderr}");
+    assert!(
+        stderr.matches("malformed allowlist entry").count() >= 2,
+        "{stderr}"
+    );
 }
 
 /// The MCP server answers a tool call, and the next one, when its stderr is broken.

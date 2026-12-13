@@ -54,8 +54,11 @@ fn connections(listener: &TcpListener) -> usize {
     seen
 }
 
-/// A fresh profile (no version cache) builds its first browser profile with no
-/// request to anyone: not to the proxy the user chose, and so not around it.
+/// A proxy-traffic check: a fresh profile (no version cache) builds its first
+/// browser profile and sends nothing to the proxy every proxy variable names.
+/// It would catch the old refresh, which went through the environment proxy.
+/// It proves nothing about a direct connection that ignores the proxy
+/// variables; the source scan below covers the known implementation.
 #[test]
 fn a_fresh_profile_makes_no_version_request() {
     let profile = tempfile::tempdir().expect("profile dir");
@@ -98,20 +101,51 @@ fn an_old_version_cache_is_ignored() {
     let output = fingerprint(profile.path(), &proxy, "80");
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let bundled = nab::fingerprint::autoupdate::BrowserVersions::default();
+    let chrome_majors: Vec<&str> = bundled
+        .chrome
+        .iter()
+        .map(|(major, _)| major.as_str())
+        .collect();
+    let firefox_majors: Vec<&str> = bundled
+        .firefox
+        .iter()
+        .filter_map(|version| version.split('.').next())
+        .collect();
+    let seen_chrome = majors_after(&stdout, "Chrome/");
+    let seen_firefox = majors_after(&stdout, "Firefox/");
     assert!(
-        stdout.contains("Chrome/159.") || stdout.contains("Chrome/158."),
-        "no bundled Chrome profile among 80: {stdout}"
+        !seen_chrome.is_empty(),
+        "no Chrome profile among 80: {stdout}"
     );
-    assert!(!stdout.contains("Chrome/1.0.0.0"), "{stdout}");
-    assert!(!stdout.contains("Firefox/1.0"), "{stdout}");
+    for major in &seen_chrome {
+        assert!(
+            chrome_majors.contains(&major.as_str()),
+            "Chrome {major} is not in the bundled list {chrome_majors:?}"
+        );
+    }
+    for major in &seen_firefox {
+        assert!(
+            firefox_majors.contains(&major.as_str()),
+            "Firefox {major} is not in the bundled list {firefox_majors:?}"
+        );
+    }
     assert_eq!(connections(&listener), 0);
 }
 
-/// The limit of the listener test above: it only sees traffic that goes through
-/// the proxy variables, so a direct connection would not show up there. This
-/// pin is the proof that no egress path remains in the fingerprint module: it
-/// fails if the module names a version service or builds an HTTP client. It
-/// reads source, so it proves the code is absent, not what the binary does.
+/// The major version after each `prefix` (`Chrome/`, `Firefox/`) in `text`.
+fn majors_after(text: &str, prefix: &str) -> Vec<String> {
+    text.split(prefix)
+        .skip(1)
+        .map(|rest| rest.chars().take_while(char::is_ascii_digit).collect())
+        .collect()
+}
+
+/// A source scan, not a network proof. The listener test only sees traffic that
+/// uses the proxy variables, so this scan covers the known implementation: it
+/// fails if the fingerprint module names a version host or builds an HTTP
+/// client, the way the removed refresh did. It does not rule out some other
+/// egress path written differently, and it says nothing about the built binary.
 #[test]
 fn the_fingerprint_module_has_no_network_code() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fingerprint");

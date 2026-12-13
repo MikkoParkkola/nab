@@ -2,10 +2,12 @@
 
 // Browser versions nab presents in its fingerprints.
 //
-// The list is bundled with the binary and refreshed by the `bump-fingerprint`
-// workflow at each release (MIK-11367): nab never contacts a browser vendor's
-// version service on a user's behalf, because such a request would not follow
-// the user's `--proxy` / `--tor` and would reveal their address.
+// The list is bundled with the binary. The `bump-fingerprint` workflow opens a
+// weekly change for the Chrome and Firefox lists, which a maintainer reviews
+// and merges (nothing is merged automatically); Safari is maintained by hand.
+// nab never contacts a browser vendor's version service on a user's behalf
+// (MIK-11367): that request would ignore --proxy and --tor and expose the
+// user's address.
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -157,27 +159,29 @@ mod tests {
         );
     }
 
-    /// The `bump-fingerprint` workflow rewrites the `Default` block by regex:
-    /// its shape must stay what the workflow expects.
+    /// The `bump-fingerprint` workflow rewrites the `Default` block with these
+    /// three regexes (copied from the workflow). Each must match exactly once in
+    /// this file, or the workflow silently stops updating that field: a blank
+    /// line inside the Firefox list, for one, breaks its pattern.
     #[test]
     fn the_default_block_keeps_the_shape_the_bump_workflow_patches() {
         let source = include_str!("autoupdate.rs");
-        assert!(source.contains("\n            chrome: vec![\n"));
-        assert!(source.contains("\n            firefox: vec![\n"));
-        assert!(source.contains("\n            ],\n"));
-        let marker = source
-            .find("Last refreshed: ")
-            .expect("the Last refreshed marker");
-        let date = &source[marker + "Last refreshed: ".len()..][..10];
-        let bytes = date.as_bytes();
-        assert!(
-            bytes[4] == b'-'
-                && bytes[7] == b'-'
-                && date
-                    .chars()
-                    .enumerate()
-                    .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()),
-            "not a date: {date}"
-        );
+        for (name, pattern) in [
+            (
+                "chrome",
+                r"(            chrome: vec!\[)\n(?:[ \t]+[^\n]+\n)+(            \],)",
+            ),
+            (
+                "firefox",
+                r"(            firefox: vec!\[)\n(?:[ \t]+[^\n]+\n)+(            \],)",
+            ),
+            ("date", r"(Last refreshed: )\d{4}-\d{2}-\d{2}"),
+        ] {
+            let found = regex::Regex::new(pattern)
+                .expect(name)
+                .find_iter(source)
+                .count();
+            assert_eq!(found, 1, "the workflow's {name} pattern must match once");
+        }
     }
 }
