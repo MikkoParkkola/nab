@@ -309,6 +309,7 @@ pub fn classify_response(analysis: ResponseAnalysis<'_>) -> ResponseClassificati
     }
 
     if super::html::looks_like_client_spa_shell(analysis.body)
+        && !super::html::mount_is_populated(analysis.body)
         && analysis
             .markdown
             .is_some_and(|markdown| markdown.trim().chars().count() < 200)
@@ -362,7 +363,7 @@ pub fn classify_response(analysis: ResponseAnalysis<'_>) -> ResponseClassificati
         classification.push(ResponseSignal {
             class: ResponseClass::JsShell,
             confidence: 0.85,
-            reason: "client-rendered shell: a mount point and scripts, no readable text",
+            reason: "client-rendered page: external scripts with little readable content",
         });
     }
 
@@ -485,7 +486,9 @@ fn classify_http_response_lower(status: u16, body_lower: &str) -> Option<Respons
 
     // A 429 that says it is a rate limit is one, whatever widget markup its
     // page also carries; a Vercel checkpoint is a challenge and is judged below.
-    if status == 429 && looks_like_rate_limit(body_lower) && !looks_like_vercel_checkpoint(body_lower)
+    if status == 429
+        && looks_like_rate_limit(body_lower)
+        && !looks_like_vercel_checkpoint(body_lower)
     {
         return Some(ResponseDiagnostic {
             kind: ResponseDiagnosticKind::RateLimited,
@@ -1299,5 +1302,14 @@ mod tests {
         assert!(found.has_class(ResponseClass::RateLimited), "{found:?}");
         assert!(found.has_terminal());
         assert!(!found.wants_render(), "a rate limit is not rendered");
+    }
+
+    #[test]
+    fn a_populated_framework_mount_is_not_a_thin_shell() {
+        let html = "<html><head><script src=\"/js/chunk-vendors.js\"></script></head><body><div id=\"app\"><h1>Release notes</h1><p>Version 3 ships on Friday.</p></div></body></html>";
+        let found = classify_page(200, html, "# Release notes\n\nVersion 3 ships on Friday.");
+        assert!(!found.has_class(ResponseClass::ThinContent), "{found:?}");
+        assert!(!found.has_class(ResponseClass::JsShell), "{found:?}");
+        assert!(!found.wants_render());
     }
 }

@@ -628,11 +628,22 @@ pub fn looks_like_js_shell(html: &str, markdown: &str) -> bool {
     }
     match mount_element_state(&document) {
         MountState::Populated => false,
-        MountState::Empty => true,
+        // An empty mount element is a shell only when the body beside it
+        // holds no readable text either: it may just be a widget slot.
+        MountState::Empty => body_text_chars(&document) < MAX_SHELL_BODY_CHARS,
         // No mount element named: a module script alone counts only when the
         // body holds no readable text of its own.
         MountState::Absent => has_module && body_text_chars(&document) < MAX_SHELL_BODY_CHARS,
     }
+}
+
+/// Whether the page names a framework mount element that already holds content
+/// (server-rendered, hydrated by JavaScript): such a page is readable as served,
+/// whatever framework marker it also carries.
+#[must_use]
+pub fn mount_is_populated(html: &str) -> bool {
+    let document = scraper::Html::parse_document(html);
+    matches!(mount_element_state(&document), MountState::Populated)
 }
 
 /// Whether a framework mount element (`root`, `app`, `__next`, `__nuxt`,
@@ -644,7 +655,7 @@ enum MountState {
 }
 
 fn mount_element_state(document: &scraper::Html) -> MountState {
-    let mounts = scraper::Selector::parse("#root, #app, #__next, #__nuxt, #svelte")
+    let mounts = scraper::Selector::parse("#root, #app, #__next, #__nuxt, #svelte, app-root")
         .expect("static mount selector");
     let mut state = MountState::Absent;
     for element in document.select(&mounts) {
