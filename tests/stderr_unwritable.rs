@@ -209,26 +209,34 @@ fn a_closed_stdout_is_still_a_quiet_success() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
-/// The MCP server answers a tool call, and the next one, when its stderr is broken.
-#[test]
-fn nab_mcp_answers_tool_calls_with_a_broken_pipe_stderr() {
-    use std::io::{BufRead, BufReader, Write};
+/// Runs the MCP server through `initialize` and two `fetch` calls with `sink`
+/// as its stderr, and returns what it wrote there (captured for a writable
+/// stderr only). A malformed allowlist entry makes every `fetch` call log a
+/// warning, so the server really writes to stderr on each call (the control
+/// below proves it). The fetched URL is loopback, which is refused: the tool
+/// answers with an error result, not a JSON-RPC error.
+fn mcp_fetch_calls(sink: Sink) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::sync::mpsc;
     use std::time::Duration as Wait;
 
     let profile = tempfile::tempdir().expect("profile dir");
-    let mut child = KillOnDrop(
-        command(
-            env!("CARGO_BIN_EXE_nab-mcp"),
-            profile.path(),
-            &[],
-            Sink::BrokenPipe,
-        )
+    let mut server = command(env!("CARGO_BIN_EXE_nab-mcp"), profile.path(), &[], sink);
+    server
+        .env("NAB_SSRF_ALLOWLIST", "not-a-network")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("start nab-mcp"),
-    );
+        .stdout(Stdio::piped());
+    if matches!(sink, Sink::Writable) {
+        server.stderr(Stdio::piped());
+    }
+    let mut child = KillOnDrop(server.spawn().expect("start nab-mcp"));
+    let stderr_text = child.0.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        })
+    });
     let mut stdin = child.0.stdin.take().expect("child stdin");
     let (lines, answers) = mpsc::channel();
     let stdout = child.0.stdout.take().expect("child stdout");
@@ -251,7 +259,7 @@ fn nab_mcp_answers_tool_calls_with_a_broken_pipe_stderr() {
     };
     let call = |id: u32| {
         format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"fingerprint","arguments":{{"count":1,"browser":"chrome"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"fetch","arguments":{{"url":"http://127.0.0.1:9/"}}}}}}"#
         )
     };
     send(
@@ -264,11 +272,26 @@ fn nab_mcp_answers_tool_calls_with_a_broken_pipe_stderr() {
         send(&call(id));
         let reply = wait(id);
         assert!(reply.get("error").is_none(), "{reply}");
-        assert!(
-            reply["result"].to_string().contains("Profile 1:"),
-            "{reply}"
-        );
+        assert!(reply.get("result").is_some(), "{reply}");
     }
+    drop(child);
+    stderr_text
+        .map(|reader| reader.join().expect("stderr reader"))
+        .unwrap_or_default()
+}
+
+/// Control: with a writable stderr the server does write the warning, so the
+/// broken-pipe run below reaches a stderr write it is meant to survive.
+#[test]
+fn nab_mcp_writes_a_warning_to_stderr_on_a_fetch_call() {
+    let stderr = mcp_fetch_calls(Sink::Writable);
+    assert!(stderr.contains("malformed allowlist entry"), "{stderr}");
+}
+
+/// The MCP server answers a tool call, and the next one, when its stderr is broken.
+#[test]
+fn nab_mcp_answers_tool_calls_with_a_broken_pipe_stderr() {
+    mcp_fetch_calls(Sink::BrokenPipe);
 }
 
 /// Stops and reaps the child on every exit path, including a failed assertion.

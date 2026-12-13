@@ -35,8 +35,9 @@ pub struct BrowserProfile {
     pub sec_fetch_user: String,
 }
 
-// Browser versions now loaded dynamically via BROWSER_VERSIONS lazy static
-// Auto-updates from official APIs when >30 days old
+// Browser versions come from the bundled list in `autoupdate.rs`, which the
+// release carries and the bump-fingerprint workflow keeps current. Nothing is
+// fetched at run time.
 
 /// Platform configurations
 #[derive(Debug, Clone, Copy)]

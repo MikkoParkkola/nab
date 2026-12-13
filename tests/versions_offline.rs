@@ -69,11 +69,15 @@ fn a_fresh_profile_makes_no_version_request() {
     );
 }
 
-/// The cache file an older nab wrote is not read: an older list must not
-/// override the bundled one.
+/// An older nab's cache file is not read: a list cached there (or edited by
+/// hand) must not override the bundled one. The cache is valid and fresh, at
+/// the path that nab's config directory resolves to in this profile, and the
+/// run generates many profiles so a Chrome one is certain to appear.
 #[test]
 fn an_old_version_cache_is_ignored() {
     let profile = tempfile::tempdir().expect("profile dir");
+    // Linux resolves the config directory from XDG_CONFIG_HOME (set to
+    // `.config` here by `common::use_profile`); macOS ignores it.
     let dir = if cfg!(target_os = "macos") {
         profile.path().join("Library/Application Support/nab")
     } else {
@@ -91,10 +95,56 @@ fn an_old_version_cache_is_ignored() {
     )
     .expect("write cache");
     let (listener, proxy) = counting_listener();
-    let output = fingerprint(profile.path(), &proxy, "12");
+    let output = fingerprint(profile.path(), &proxy, "80");
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Chrome/159.") || stdout.contains("Chrome/158."),
+        "no bundled Chrome profile among 80: {stdout}"
+    );
     assert!(!stdout.contains("Chrome/1.0.0.0"), "{stdout}");
     assert!(!stdout.contains("Firefox/1.0"), "{stdout}");
     assert_eq!(connections(&listener), 0);
+}
+
+/// The limit of the listener test above: it only sees traffic that goes through
+/// the proxy variables, so a direct connection would not show up there. This
+/// pin is the proof that no egress path remains in the fingerprint module: it
+/// fails if the module names a version service or builds an HTTP client. It
+/// reads source, so it proves the code is absent, not what the binary does.
+#[test]
+fn the_fingerprint_module_has_no_network_code() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fingerprint");
+    let forbidden = [
+        "versionhistory.googleapis",
+        "product-details.mozilla",
+        "blocking_builder",
+        "reqwest_builder",
+        "reqwest::Client",
+        "reqwest::blocking",
+        "ClientBuilder",
+        "TcpStream",
+        "std::net",
+        "tokio::net",
+        ".send()",
+    ];
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&dir).expect("read src/fingerprint") {
+        let path = entry.expect("directory entry").path();
+        if path.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("read source file");
+        for needle in forbidden {
+            // The pin itself lives outside src/fingerprint, so nothing here
+            // may carry a forbidden token, comments included.
+            assert!(
+                !text.contains(needle),
+                "{} mentions {needle}",
+                path.display()
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked >= 3, "found only {checked} source files");
 }
