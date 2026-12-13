@@ -79,6 +79,8 @@ pub struct FetchConfig {
     pub no_ocr: bool,
     /// When `true`, do not auto-transcribe media URLs; fall back to normal HTML fetch.
     pub no_transcribe: bool,
+    /// When `true`, transcribe media without speaker separation.
+    pub no_diarize: bool,
     /// Optional BCP-47 language hint for transcription (e.g. `"fi"`, `"en-US"`).
     pub language: Option<String>,
     /// When `true`, run the Cloudflare AI Labyrinth detector on the
@@ -136,6 +138,7 @@ impl FetchConfig {
             no_save: true,
             no_ocr: true,
             no_transcribe: true,
+            no_diarize: false,
             language: None,
             detect_labyrinth: false,
             waf_mode: WafMode::Auto,
@@ -198,6 +201,55 @@ impl std::str::FromStr for WafMode {
     }
 }
 
+/// Whether the request is a plain `GET` of the page: no cookies, custom
+/// headers, body, automatic referer or `--no-redirect`.
+fn plain_get_request(cfg: &FetchConfig, cookie_header: &str) -> bool {
+    cfg.method.eq_ignore_ascii_case("GET")
+        && cookie_header.is_empty()
+        && cfg.custom_headers.is_empty()
+        && cfg.data.is_none()
+        && !cfg.auto_referer
+        && !cfg.no_redirect
+}
+
+/// Whether the llms.txt step may run for this fetch: a plain `GET` shown as
+/// plain markdown, that asks for nothing else. An explicit choice means the
+/// user wants exactly the request they described, so nab sends no extra one:
+/// a proxy (named, in the environment, or Tor), a warm-up, and any output that
+/// needs the real response (`--headers`, cookie capture, `--diff`, `--links`,
+/// JSON or compact output) all rule it out.
+fn llms_txt_applies(cfg: &FetchConfig, cookie_header: &str, env_proxy: bool) -> bool {
+    plain_get_request(cfg, cookie_header)
+        && matches!(cfg.format, OutputFormat::Full)
+        && !cfg.show_headers
+        && !cfg.capture_cookies
+        && !cfg.show_diff
+        && !cfg.links
+        && cfg.proxy.is_none()
+        && !cfg.tor
+        && !env_proxy
+        && cfg.warmup_url.is_none()
+}
+
+/// The response the normal pipeline takes for a llms.txt copy, or `None` when
+/// the copy fails `screen` (the same security screen the pipeline applies):
+/// then the page is fetched the usual way, with no error and no notice.
+fn llms_substitute(
+    markdown: &str,
+    screen: impl FnOnce(&str) -> Result<()>,
+) -> Option<FetchResponseTuple> {
+    screen(markdown).ok()?;
+    Some((
+        reqwest::StatusCode::OK,
+        "llms.txt".to_string(),
+        Vec::new(),
+        "text/markdown; charset=utf-8".to_string(),
+        Vec::new(),
+        bytes::Bytes::from(markdown.to_owned()),
+        None,
+    ))
+}
+
 #[allow(clippy::too_many_lines)] // Orchestration function; splitting would hurt readability
 pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // `-o logo.png` asks for the file itself, not its text: skip every path
@@ -251,6 +303,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && file_destination.is_none()
         && cfg.batch_file.is_none()
         && nab::url_class::is_x_article_url(&cfg.url);
+    // FETCH-STEP: render-dom
     if cfg.render_dom || auto_article {
         if cfg.batch_file.is_some() {
             return Err(anyhow::anyhow!(
@@ -263,6 +316,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         return cmd_fetch_render_dom(cfg).await;
     }
 
+    // FETCH-STEP: render
     if cfg.render || cfg.interactive {
         if cfg.batch_file.is_some() {
             return Err(anyhow::anyhow!(
@@ -272,12 +326,18 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         return super::browser::cmd_browser(&browser_config(cfg, false)).await;
     }
 
+    // FETCH-STEP: batch
     // Handle batch mode
     if cfg.batch_file.is_some() {
         return super::fetch_batch::cmd_fetch_batch(cfg).await;
     }
 
-    let client = build_client(cfg.no_redirect, cfg.proxy.as_deref(), cfg.tor)?;
+    let client = build_client(
+        cfg.no_redirect,
+        cfg.proxy.as_deref(),
+        cfg.tor,
+        &cfg.ssrf_policy,
+    )?;
     let profile = client.profile().await;
 
     let domain = super::extract_domain(&cfg.url);
@@ -291,6 +351,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         diag!("{line}");
     }
 
+    // FETCH-STEP: media
     // ── Media URL auto-transcription ──────────────────────────────────────
     if file_destination.is_none()
         && !cfg.no_transcribe
@@ -298,10 +359,17 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         && nab::content::media::is_media_url(&cfg.url)
     {
         tracing::info!(url = %cfg.url, "detected media URL — transcribing");
-        match nab::content::media::fetch_media_as_markdown(&cfg.url, cfg.language.as_deref(), false)
-            .await
+        match nab::content::media::fetch_media_as_markdown(
+            &cfg.url,
+            cfg.language.as_deref(),
+            !cfg.no_diarize,
+        )
+        .await
         {
             Ok(result) => {
+                if let Some(note) = &result.diarization_note {
+                    diag!("note: {note}");
+                }
                 let (markdown, screen_notice) = nab::security::guard_fetch_output_with_notice(
                     &result.markdown,
                     "cli_fetch_media",
@@ -324,6 +392,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             }
             Err(e) => {
                 tracing::warn!("media transcription failed ({e:#}), falling back to normal fetch");
+                diag!("{}", media_fallback_notice(&e));
             }
         }
     }
@@ -336,12 +405,15 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         )?;
     }
 
+    // FETCH-STEP: site-provider
     // Site providers produce structured markdown, which is incompatible with
     // --raw-html (the user is asking for the wire HTML). Browser-engine site
     // rules are routing directives, so they also skip API providers and fall
     // through to the lower-level fetch path. Cookies + impersonation still
     // apply via fetch_safe/manual request below.
-    if !cfg.raw_html && !is_head && !force_browser_engine && file_destination.is_none() {
+    let plain_markdown_get =
+        !cfg.raw_html && !is_head && !force_browser_engine && file_destination.is_none();
+    if plain_markdown_get {
         let site_router = nab::site::SiteRouter::new();
         let cookie_opt = non_empty(&cookie_header);
         if let Some(site_content) = site_router
@@ -367,6 +439,25 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
     }
 
+    // No reader produced the page: the site's own llms.txt may supply it. It
+    // only supplies a substitute body: the fetch below is skipped, and the
+    // normal pipeline (conversion, screen, save, output) handles the text as
+    // it would any response. A refused, failed or slow lookup is silent.
+    let llms_copy =
+        if plain_markdown_get && llms_txt_applies(cfg, &cookie_header, env_proxy().is_some()) {
+            let found =
+                nab::site::llms_txt::from_site(&cfg.url, &client, non_empty(&cookie_header)).await;
+            found.and_then(|found| {
+                llms_substitute(&found.markdown, |text| {
+                    nab::security::guard_fetch_output_with_notice(text, "cli_fetch", &cfg.url)
+                        .map(|_| ())
+                })
+            })
+        } else {
+            None
+        };
+
+    // FETCH-STEP: generic-fetch
     let markdown = !cfg.raw_html;
 
     if cfg.use_1password && OnePasswordAuth::is_available() {
@@ -398,15 +489,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let start = Instant::now();
 
-    let is_simple_get = cfg.method.eq_ignore_ascii_case("GET")
-        && cookie_header.is_empty()
-        && cfg.custom_headers.is_empty()
-        && cfg.data.is_none()
-        && !cfg.auto_referer
-        && !cfg.no_redirect;
+    let is_simple_get = plain_get_request(cfg, &cookie_header);
 
-    let fetched = if is_simple_get {
-        execute_safe_get(&client, &cfg.url, cfg.show_headers, &cfg.ssrf_policy).await?
+    let fetched = if let Some(copy) = llms_copy {
+        copy
+    } else if is_simple_get {
+        execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
@@ -448,48 +536,56 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // any content conversion so no WAF interstitial leaks into the output of
     // the explicit modes.
     let mut challenge = None;
-    if !matches!(cfg.waf_mode, WafMode::Off) && content_type.contains("html") {
-        let header_slice: Vec<(&str, &str)> = response_headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        if let Some(kind) = nab::waf::detect_challenge(&raw_text, header_slice.iter().copied()) {
-            diag!(
-                "⚠️  WAF challenge detected ({}), mode={}…",
-                challenge_vendor(&kind),
-                cfg.waf_mode.as_str()
-            );
-            // Replay tier (explicit `--waf-mode replay` only).
-            if matches!(cfg.waf_mode, WafMode::Replay)
-                && let Err(e) = nab::waf::solve_replay(&kind)
-            {
-                diag!("   replay solver failed: {e}");
-                return Err(anyhow::anyhow!("waf replay failed: {e}"));
-            }
-            // JS tier (placeholder — full Promise-driven executor lives in
-            // the js-engine module; the CLI defers running it until the
-            // replay tier cannot proceed).
-            if matches!(cfg.waf_mode, WafMode::Js) {
-                diag!("   js solver not yet wired in CLI — falling through");
-            }
-            // Browser escape hatch.
-            if matches!(cfg.waf_mode, WafMode::Browser) {
-                diag!("   opening default browser for manual solve (60s)…");
-                #[cfg(any(feature = "browser", feature = "browser-launcher"))]
-                {
-                    let _ = nab::browser::open_and_wait(
-                        &cfg.url,
-                        std::time::Duration::from_mins(1),
-                        None,
-                    );
-                }
-                #[cfg(not(any(feature = "browser", feature = "browser-launcher")))]
-                {
-                    diag!("   (build lacks browser-launcher feature — cannot open browser)");
-                }
-            }
-            challenge = Some(kind);
+    let header_slice: Vec<(&str, &str)> = response_headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    // An AWS WAF response declares its challenge in a header: that holds for a
+    // script or XHR client too, whose response is not HTML.
+    let declared_aws = nab::waf::aws_challenge_declared(header_slice.iter().copied());
+    if !matches!(cfg.waf_mode, WafMode::Off)
+        && (content_type.contains("html") || declared_aws)
+        && let Some(kind) = nab::waf::detect_challenge(&raw_text, header_slice.iter().copied())
+    {
+        diag!(
+            "⚠️  WAF challenge detected ({}), mode={}…",
+            challenge_vendor(&kind),
+            cfg.waf_mode.as_str()
+        );
+        // A header-declared AWS challenge has nothing to replay, no js to
+        // run and nothing a manual solve could hand back: the explicit modes
+        // end with the named error instead of the generic solver one or
+        // the challenge as output.
+        if let Some(error) = declared_challenge_error(&kind, cfg.waf_mode) {
+            return Err(error);
         }
+        // Replay tier (explicit `--waf-mode replay` only).
+        if matches!(cfg.waf_mode, WafMode::Replay)
+            && let Err(e) = nab::waf::solve_replay(&kind)
+        {
+            diag!("   replay solver failed: {e}");
+            return Err(anyhow::anyhow!("waf replay failed: {e}"));
+        }
+        // JS tier (placeholder — full Promise-driven executor lives in
+        // the js-engine module; the CLI defers running it until the
+        // replay tier cannot proceed).
+        if matches!(cfg.waf_mode, WafMode::Js) {
+            diag!("   js solver not yet wired in CLI — falling through");
+        }
+        // Browser escape hatch.
+        if matches!(cfg.waf_mode, WafMode::Browser) {
+            diag!("   opening default browser for manual solve (60s)…");
+            #[cfg(any(feature = "browser", feature = "browser-launcher"))]
+            {
+                let _ =
+                    nab::browser::open_and_wait(&cfg.url, std::time::Duration::from_mins(1), None);
+            }
+            #[cfg(not(any(feature = "browser", feature = "browser-launcher")))]
+            {
+                diag!("   (build lacks browser-launcher feature — cannot open browser)");
+            }
+        }
+        challenge = Some(kind);
     }
 
     // ── Cloudflare AI Labyrinth (and similar) bot-trap detection ──────────
@@ -835,8 +931,8 @@ fn proxy_env_var() -> Option<&'static str> {
 }
 
 /// The proxy URL from the environment, by the same selection as
-/// [`proxy_env_var`]: what `build_client` connects through, and what makes the
-/// browser render unsafe to offer.
+/// [`proxy_env_var`]: what makes the browser render and the llms.txt lookup
+/// unsafe to offer.
 fn env_proxy() -> Option<String> {
     proxy_env_var().and_then(|name| std::env::var(name).ok())
 }
@@ -934,6 +1030,16 @@ async fn decide_waf(
     if cfg.waf_mode != WafMode::Auto {
         return Ok(WafOutcome::Continue);
     }
+    // The header is AWS's own word that this response is the challenge: it
+    // goes straight to the render-or-error decision, whatever its body holds.
+    if matches!(kind, nab::waf::ChallengeKind::AwsWafDeclared) {
+        return Ok(waf_outcome(
+            Some(kind),
+            cfg.waf_mode,
+            true,
+            render_availability(cfg, session_cookies),
+        ));
+    }
     // A metadata-only Next.js shell is repaired by chunk recovery in the normal
     // path below, so a widget marker on it must not reject it first. A
     // confirmed whole-page interstitial is never exempted: it may carry an empty
@@ -945,6 +1051,8 @@ async fn decide_waf(
     {
         return Ok(WafOutcome::Continue);
     }
+    // A body that cannot be converted has no text; the normal path reports the
+    // error itself if the page is let through.
     let converted = convert_body_to_markdown(
         body_bytes,
         content_type,
@@ -952,25 +1060,22 @@ async fn decide_waf(
         cfg.format,
         cfg.html_options,
     )
-    .await?;
+    .await
+    .ok();
+    let markdown = converted.as_ref().map_or("", |c| c.markdown.as_str());
     let guard_thin = can_recover
         && extraction_exit_error(
             Some(content_type),
             raw_text,
             body_bytes.len(),
-            &converted.markdown,
-            converted.quality.as_ref(),
+            markdown,
+            converted.as_ref().and_then(|c| c.quality.as_ref()),
         )
         .is_some();
     Ok(waf_outcome(
         Some(kind),
         cfg.waf_mode,
-        challenge_page_is_empty(
-            kind,
-            raw_text,
-            converted.markdown.chars().count(),
-            guard_thin,
-        ),
+        challenge_page_is_empty(kind, raw_text, markdown.chars().count(), guard_thin),
         render_availability(cfg, session_cookies),
     ))
 }
@@ -1042,9 +1147,31 @@ pub(super) fn rendered_challenge_message(kind: &nab::waf::ChallengeKind) -> Stri
     )
 }
 
+/// The named challenge error for a header-declared AWS WAF challenge in an
+/// explicit `--waf-mode` (`replay`, `js`, `browser`), where nab has only the
+/// original response and cannot do anything with it.
+fn declared_challenge_error(
+    kind: &nab::waf::ChallengeKind,
+    mode: WafMode,
+) -> Option<anyhow::Error> {
+    if !matches!(kind, nab::waf::ChallengeKind::AwsWafDeclared)
+        || !matches!(mode, WafMode::Replay | WafMode::Js | WafMode::Browser)
+    {
+        return None;
+    }
+    Some(anyhow::anyhow!(challenge_message(
+        kind,
+        &format!(
+            "the response is the challenge itself, and --waf-mode {} cannot get past it. Without --waf-mode (auto), nab renders it in a browser when a CDP endpoint is configured.",
+            mode.as_str()
+        ),
+        false,
+    )))
+}
+
 fn challenge_vendor(kind: &nab::waf::ChallengeKind) -> &'static str {
     match kind {
-        nab::waf::ChallengeKind::AwsWaf(_) => "AWS WAF",
+        nab::waf::ChallengeKind::AwsWaf(_) | nab::waf::ChallengeKind::AwsWafDeclared => "AWS WAF",
         nab::waf::ChallengeKind::Cloudflare => "Cloudflare",
         nab::waf::ChallengeKind::DataDome => "DataDome",
     }
@@ -1242,7 +1369,12 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     if !cfg.raw_html {
         super::refuse_article_landing(&cfg.url)?;
     }
-    let client = build_client(cfg.no_redirect, cfg.proxy.as_deref(), cfg.tor)?;
+    let client = build_client(
+        cfg.no_redirect,
+        cfg.proxy.as_deref(),
+        cfg.tor,
+        &cfg.ssrf_policy,
+    )?;
     let profile = client.profile().await;
     let domain = super::extract_domain(&cfg.url);
     let cookie_header = super::resolve_cookie_header(&cfg.cookies, &domain);
@@ -1267,15 +1399,10 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
         }
     }
 
-    let is_simple_get = cfg.method.eq_ignore_ascii_case("GET")
-        && cookie_header.is_empty()
-        && cfg.custom_headers.is_empty()
-        && cfg.data.is_none()
-        && !cfg.auto_referer
-        && !cfg.no_redirect;
+    let is_simple_get = plain_get_request(cfg, &cookie_header);
 
     let fetched = if is_simple_get {
-        execute_safe_get(&client, &cfg.url, cfg.show_headers, &cfg.ssrf_policy).await?
+        execute_safe_get(&client, &cfg.url, &cfg.ssrf_policy).await?
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
@@ -1315,7 +1442,6 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
 async fn execute_safe_get(
     client: &AcceleratedClient,
     url: &str,
-    show_headers: bool,
     ssrf_policy: &nab::SsrfPolicy,
 ) -> Result<FetchResponseTuple> {
     let config = SafeFetchConfig::default();
@@ -1337,11 +1463,9 @@ async fn execute_safe_get(
         .map(|(_, v)| v.clone())
         .collect();
 
-    let resp_headers = if show_headers {
-        safe_resp.headers.clone()
-    } else {
-        Vec::new()
-    };
+    // Always kept: WAF detection reads them (an AWS challenge is declared in a
+    // header). They are printed only under `--headers`.
+    let resp_headers = safe_resp.headers.clone();
 
     let cap_note = safe_resp.cap_note();
     let final_url = safe_resp.url.to_string();
@@ -1470,11 +1594,7 @@ async fn execute_manual_request(
         .map(|(_, v)| v.clone())
         .collect();
 
-    let resp_headers: Vec<(String, String)> = if cfg.show_headers {
-        safe_resp.headers.clone()
-    } else {
-        Vec::new()
-    };
+    let resp_headers: Vec<(String, String)> = safe_resp.headers.clone();
 
     let cap_note = safe_resp.cap_note();
     let final_url = safe_resp.url.to_string();
@@ -1491,10 +1611,11 @@ async fn execute_manual_request(
 }
 
 /// The eight-field response payload threaded through the fetch pipeline: status,
-/// HTTP version, `Set-Cookie` values, content type, headers (with `--headers`),
-/// body, the warning for a body that is not the whole representation (cut
-/// at the download cap, or a partial 206), from `SafeFetchResponse::cap_note`,
-/// and the final URL after redirects.
+/// HTTP version, `Set-Cookie` values, content type, headers (always kept; the
+/// `--headers` flag only controls whether they are printed), body, the warning
+/// for a body that is not the whole representation (cut at the download cap, or
+/// a partial 206), from `SafeFetchResponse::cap_note`, and the final URL after
+/// redirects.
 type FetchResponseTuple = (
     reqwest::StatusCode,
     String,
@@ -2229,9 +2350,14 @@ fn url_key(url: &str) -> String {
 ///
 /// The `socks5h` scheme routes DNS through the proxy, preventing leaks to the
 /// local resolver that would reveal the destination to the ISP.
+#[cfg(test)]
 const TOR_PROXY_URL: &str = nab::TOR_PROXY_URL;
 
 /// Build HTTP client with optional proxy and redirect settings.
+///
+/// The client is guarded ([`AcceleratedClient::new_guarded`]): under
+/// `ssrf_policy` it refuses any connection or redirect hop to a disallowed
+/// address (MIK-11358).
 ///
 /// When `tor` is `true` the client is configured to route all traffic through
 /// the Tor SOCKS5 proxy at `127.0.0.1:9050`.  An explicit `proxy` value takes
@@ -2241,58 +2367,38 @@ pub(super) fn build_client(
     no_redirect: bool,
     proxy: Option<&str>,
     tor: bool,
+    ssrf_policy: &nab::SsrfPolicy,
 ) -> Result<AcceleratedClient> {
-    let proxy_url = proxy
-        .map(String::from)
-        .or_else(|| tor.then(|| TOR_PROXY_URL.to_owned()))
-        .or_else(env_proxy);
-
-    if let Some(ref purl) = proxy_url {
-        match build_client_with_proxy(purl, no_redirect) {
-            Ok(client) => return Ok(client),
-            Err(e) if tor && proxy.is_none() => {
-                // Tor was requested but the daemon is not running; warn and fall
-                // back to a direct connection so the caller still gets a result.
-                diag!("⚠️  Tor proxy unavailable ({e:#}); falling back to direct connection");
-            }
-            Err(e) => return Err(e),
-        }
-    }
-
-    if no_redirect {
-        AcceleratedClient::new_no_redirect()
+    let redirects = if no_redirect {
+        nab::Redirects::NoFollow
     } else {
-        AcceleratedClient::new()
+        nab::Redirects::Follow
+    };
+    let route = match proxy {
+        Some(url) => nab::Route::Proxy(url.to_owned()),
+        None if tor => nab::Route::Tor,
+        None => nab::Route::Environment,
+    };
+
+    match AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, &route) {
+        Err(e) if tor && proxy.is_none() => {
+            // Tor was requested but the client could not be built; warn and
+            // fall back to a direct connection so the caller still gets a result.
+            diag!("⚠️  Tor proxy unavailable ({e:#}); falling back to direct connection");
+            AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, &nab::Route::Direct)
+        }
+        built => built,
     }
-}
-
-/// Build a `reqwest` client that routes all traffic through the given proxy URL.
-fn build_client_with_proxy(proxy_url: &str, no_redirect: bool) -> Result<AcceleratedClient> {
-    let proxy = reqwest::Proxy::all(proxy_url)
-        .map_err(|e| anyhow::anyhow!("Invalid proxy URL '{proxy_url}': {e}"))?;
-    let no_redirect_proxy = reqwest::Proxy::all(proxy_url)
-        .map_err(|e| anyhow::anyhow!("Invalid proxy URL '{proxy_url}': {e}"))?;
-    let profile = nab::random_profile();
-    let headers = profile.to_headers();
-
-    let mut builder = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-        .proxy(proxy)
-        .default_headers(headers.clone());
-    if no_redirect {
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-    }
-
-    let inner_client = builder.build()?;
-    let no_redirect_client = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-        .proxy(no_redirect_proxy)
-        .default_headers(headers)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    AcceleratedClient::from_clients_with_profile(inner_client, no_redirect_client, profile)
 }
 
 // Re-export from mod.rs for internal use.
 pub(super) use super::non_empty;
+
+/// What `nab fetch` tells the caller when a media URL could not be transcribed
+/// and the page itself is read instead.
+fn media_fallback_notice(error: &anyhow::Error) -> String {
+    format!("note: could not transcribe this media ({error:#}); showing the page text instead")
+}
 
 #[cfg(test)]
 mod tests {
@@ -2300,9 +2406,146 @@ mod tests {
         FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat, PROXY_ENV_VARS,
         RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, article_blocker, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, cookie_load_notice, cookie_report,
-        emptied_sections_diagnostic, enrich_with_ocr_using, json_output, render_blocker,
-        rendered_challenge_message, resolve_waf, still_a_challenge, waf_outcome,
+        emptied_sections_diagnostic, enrich_with_ocr_using, json_output, llms_substitute,
+        llms_txt_applies, media_fallback_notice, render_blocker, rendered_challenge_message,
+        resolve_waf, still_a_challenge, waf_outcome,
     };
+
+    /// A plain `GET` of one URL with every option at its default.
+    fn plain_fetch() -> FetchConfig {
+        FetchConfig {
+            url: "https://s.example/".to_string(),
+            show_headers: false,
+            show_body: false,
+            format: OutputFormat::Full,
+            output_file: None,
+            cookies: "none".to_string(),
+            use_1password: false,
+            raw_html: false,
+            links: false,
+            max_body: 0,
+            max_output_tokens: None,
+            custom_headers: Vec::new(),
+            auto_referer: false,
+            warmup_url: None,
+            method: "GET".to_string(),
+            data: None,
+            capture_cookies: false,
+            no_redirect: false,
+            render: false,
+            render_dom: false,
+            interactive: false,
+            browser_cdp_url: None,
+            browser_headers_env: String::new(),
+            browser_wait_ms: 0,
+            batch_file: None,
+            parallel: 1,
+            proxy: None,
+            tor: false,
+            show_diff: false,
+            html_options: nab::content::html::HtmlConversionOptions::default(),
+            no_save: true,
+            no_ocr: true,
+            no_transcribe: true,
+            no_diarize: false,
+            language: None,
+            detect_labyrinth: false,
+            waf_mode: WafMode::Auto,
+            ssrf_policy: nab::SsrfPolicy::deny_all(),
+        }
+    }
+
+    /// A plain fetch with one change.
+    fn with(change: impl FnOnce(&mut FetchConfig)) -> FetchConfig {
+        let mut cfg = plain_fetch();
+        change(&mut cfg);
+        cfg
+    }
+
+    /// The llms.txt probe is an extra request, so it runs for the plain `GET`
+    /// and for nothing else.
+    #[test]
+    fn llms_txt_applies_to_a_plain_get() {
+        assert!(llms_txt_applies(&plain_fetch(), "", false));
+        let lower = with(|c| c.method = "get".to_string());
+        assert!(
+            llms_txt_applies(&lower, "", false),
+            "the method is case-blind"
+        );
+    }
+
+    /// One row per way the request itself is not a plain `GET`: the user asked
+    /// for a specific request, so nab sends no extra one.
+    #[test]
+    fn llms_txt_is_skipped_when_the_request_is_not_plain() {
+        let skipped = [
+            ("cookies", plain_fetch(), "sid=1"),
+            ("automatic referer", with(|c| c.auto_referer = true), ""),
+            (
+                "custom header",
+                with(|c| c.custom_headers = vec!["X-Test: 1".to_string()]),
+                "",
+            ),
+            (
+                "request body",
+                with(|c| c.data = Some("a=b".to_string())),
+                "",
+            ),
+            (
+                "another method",
+                with(|c| c.method = "POST".to_string()),
+                "",
+            ),
+            ("--no-redirect", with(|c| c.no_redirect = true), ""),
+            (
+                "--proxy",
+                with(|c| c.proxy = Some("http://127.0.0.1:3128".to_string())),
+                "",
+            ),
+            ("--tor", with(|c| c.tor = true), ""),
+            (
+                "warm-up URL",
+                with(|c| c.warmup_url = Some("https://s.example/warm".to_string())),
+                "",
+            ),
+        ];
+        for (reason, cfg, cookies) in &skipped {
+            assert!(!llms_txt_applies(cfg, cookies, false), "{reason}");
+        }
+        // A proxy set in the environment applies to the client too.
+        assert!(!llms_txt_applies(&plain_fetch(), "", true));
+    }
+
+    /// One row per output that needs the page's real response, which a llms.txt
+    /// copy would replace.
+    #[test]
+    fn llms_txt_is_skipped_when_the_output_needs_the_real_response() {
+        let skipped = [
+            ("--format json", with(|c| c.format = OutputFormat::Json)),
+            (
+                "--format compact",
+                with(|c| c.format = OutputFormat::Compact),
+            ),
+            ("--headers", with(|c| c.show_headers = true)),
+            ("cookie capture", with(|c| c.capture_cookies = true)),
+            ("--diff", with(|c| c.show_diff = true)),
+            ("--links", with(|c| c.links = true)),
+        ];
+        for (reason, cfg) in &skipped {
+            assert!(!llms_txt_applies(cfg, "", false), "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_failed_transcription_says_the_page_text_follows() {
+        let notice = media_fallback_notice(&anyhow::anyhow!("yt-dlp could not extract audio"));
+        assert!(notice.contains("could not transcribe"), "{notice}");
+        assert!(
+            notice.contains("yt-dlp could not extract audio"),
+            "{notice}"
+        );
+        assert!(notice.contains("page text"), "{notice}");
+    }
 
     #[test]
     fn a_selected_browser_with_no_cookies_names_the_domain_and_the_browser() {
@@ -2350,6 +2593,26 @@ mod tests {
             let report = cookie_report("brave", "reddit.com", "a=1", format);
             assert_eq!((report.loading, report.notice), (None, None));
         }
+    }
+
+    #[test]
+    fn a_llms_txt_copy_becomes_an_ordinary_ok_response_for_the_pipeline() {
+        let copy = "> Source: llms.txt (https://s.example/llms.txt)\n\n# S\n";
+        let (status, version, set_cookies, content_type, headers, body, cap_note) =
+            llms_substitute(copy, |_| Ok(())).expect("a clean copy is used");
+        assert_eq!(status.as_u16(), 200);
+        assert_eq!(version, "llms.txt");
+        assert_eq!(set_cookies, Vec::<String>::new());
+        assert_eq!(headers, Vec::<(String, String)>::new());
+        assert_eq!(content_type, "text/markdown; charset=utf-8");
+        assert_eq!(cap_note, None);
+        assert_eq!(std::str::from_utf8(&body).unwrap(), copy);
+    }
+
+    #[test]
+    fn a_copy_the_screen_refuses_falls_through_without_an_error() {
+        let refused = llms_substitute("# S\n", |_| Err(anyhow::anyhow!("refused by policy")));
+        assert!(refused.is_none());
     }
 
     #[test]
@@ -2703,6 +2966,91 @@ mod tests {
                 assert!(!message.contains(internal), "{message}");
             }
         }
+    }
+
+    #[test]
+    fn a_declared_aws_challenge_renders_or_names_the_challenge() {
+        let kind = nab::waf::ChallengeKind::AwsWafDeclared;
+        assert_eq!(
+            waf_outcome(Some(&kind), WafMode::Auto, true, RenderAvailability::Ready),
+            WafOutcome::Render
+        );
+        let WafOutcome::Fail(message) =
+            waf_outcome(Some(&kind), WafMode::Auto, true, RenderAvailability::NoCdp)
+        else {
+            panic!("expected Fail");
+        };
+        assert!(message.contains("AWS WAF challenge"), "{message}");
+        assert!(message.contains("NAB_BROWSER_CDP_WS"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_declared_aws_challenge_is_decided_whatever_the_body() {
+        // A script or XHR client gets the status and header: an empty body, or
+        // a JSON one. Both are the challenge, not content.
+        let kind = nab::waf::ChallengeKind::AwsWafDeclared;
+        for (content_type, body) in [("", ""), ("application/json", "{}"), ("text/html", "")] {
+            let outcome = super::decide_waf(
+                &base_cfg(),
+                Some(&kind),
+                content_type,
+                &bytes::Bytes::from(body.to_string()),
+                body,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_ne!(outcome, WafOutcome::Continue, "{content_type:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_modes_end_a_declared_challenge_with_the_named_error() {
+        // replay, js and browser have only the original declared response.
+        let kind = nab::waf::ChallengeKind::AwsWafDeclared;
+        for mode in [WafMode::Replay, WafMode::Js, WafMode::Browser] {
+            let err = super::declared_challenge_error(&kind, mode)
+                .unwrap_or_else(|| panic!("{mode:?}: expected an error"));
+            let message = format!("{err:#}");
+            assert!(message.contains("AWS WAF challenge"), "{mode:?}: {message}");
+            assert!(
+                !message.contains("vendor not implemented"),
+                "{mode:?}: {message}"
+            );
+        }
+        // Auto and Off decide elsewhere; other kinds keep their own handling.
+        for mode in [WafMode::Auto, WafMode::Off] {
+            assert!(super::declared_challenge_error(&kind, mode).is_none());
+        }
+        let cloudflare = nab::waf::ChallengeKind::Cloudflare;
+        for mode in [WafMode::Replay, WafMode::Js, WafMode::Browser] {
+            assert!(super::declared_challenge_error(&cloudflare, mode).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_content_rich_response_with_the_declared_header_is_still_the_challenge() {
+        // The header is AWS's word that this response is the challenge, so a
+        // long body does not make it content (the 500-character rule is for
+        // pages that only look like interstitials).
+        let kind = nab::waf::ChallengeKind::AwsWafDeclared;
+        let body = format!(
+            "<html><body>{}</body></html>",
+            "<p>words words</p>".repeat(200)
+        );
+        let outcome = super::decide_waf(
+            &base_cfg(),
+            Some(&kind),
+            "text/html",
+            &bytes::Bytes::from(body.clone()),
+            &body,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_ne!(outcome, WafOutcome::Continue);
     }
 
     #[test]
@@ -3292,7 +3640,7 @@ mod tests {
         // GIVEN: no proxy, no Tor flag
         // WHEN: we build a client
         // THEN: it succeeds and uses the default configuration
-        let result = build_client(false, None, false);
+        let result = build_client(false, None, false, &nab::SsrfPolicy::deny_all());
         assert!(
             result.is_ok(),
             "build_client(no_redirect=false, proxy=None, tor=false) must succeed"
@@ -3306,7 +3654,12 @@ mod tests {
         // THEN: the explicit proxy is used (no error from bad SOCKS5h address)
         //       The proxy parse step validates URL syntax only; a real TCP
         //       connection is not made, so this succeeds even without a proxy daemon.
-        let result = build_client(false, Some("http://127.0.0.1:8080"), true);
+        let result = build_client(
+            false,
+            Some("http://127.0.0.1:8080"),
+            true,
+            &nab::SsrfPolicy::deny_all(),
+        );
         assert!(
             result.is_ok(),
             "explicit proxy must override tor flag without error"
@@ -3318,7 +3671,12 @@ mod tests {
         // GIVEN: a syntactically invalid proxy URL
         // WHEN: we build the client
         // THEN: an error is returned (not a panic)
-        let result = build_client(false, Some("not-a-valid-url:::"), false);
+        let result = build_client(
+            false,
+            Some("not-a-valid-url:::"),
+            false,
+            &nab::SsrfPolicy::deny_all(),
+        );
         assert!(
             result.is_err(),
             "invalid proxy URL must return an error, not panic"

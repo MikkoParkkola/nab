@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod models;
 pub mod otp;
 pub mod output;
+pub mod parent_login;
 pub mod provider;
 pub mod spa;
 pub mod stream;

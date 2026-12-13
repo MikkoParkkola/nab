@@ -28,6 +28,9 @@ const DRAIN: Duration = Duration::from_secs(2);
 pub(crate) struct PasswordPage {
     url: String,
     stop: Arc<watch::Sender<bool>>,
+    /// The task that owns the listener; kept so tests can wait for it to end.
+    #[cfg(test)]
+    serve_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for PasswordPage {
@@ -79,7 +82,7 @@ impl PasswordPage {
             .with_state(page);
 
         let mut done = stopped.clone();
-        tokio::spawn(async move {
+        let serve_task = tokio::spawn(async move {
             let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
                 let _ = stopped.wait_for(|v| *v).await;
             });
@@ -93,12 +96,32 @@ impl PasswordPage {
             }
         });
         let url = format!("http://127.0.0.1:{port}/login/{token}");
-        Ok((Self { url, stop }, rx))
+        // Outside tests nothing waits for the task; dropping the handle only
+        // detaches it.
+        #[cfg(not(test))]
+        drop(serve_task);
+        Ok((
+            Self {
+                url,
+                stop,
+                #[cfg(test)]
+                serve_task: Some(serve_task),
+            },
+            rx,
+        ))
     }
 
     /// The URL the user opens, token included.
     pub(crate) fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The serve task, which owns the listener: when it ends, the listener is
+    /// closed. For tests, so they can wait for that without connecting to a
+    /// port another test may have taken.
+    #[cfg(test)]
+    pub(crate) fn take_serve_task(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.serve_task.take()
     }
 }
 
@@ -596,16 +619,41 @@ mod tests {
         );
     }
 
+    /// Whether something accepts a TCP connection at `addr` right now.
+    async fn accepts(addr: &str) -> bool {
+        tokio::net::TcpStream::connect(addr).await.is_ok()
+    }
+
     #[tokio::test]
     async fn dropping_the_page_closes_the_listener() {
-        let (page, _rx) = page().await;
+        let (mut page, _rx) = page().await;
         let addr = host_of(page.url());
-        assert!(tokio::net::TcpStream::connect(&addr).await.is_ok());
+        assert!(accepts(&addr).await, "the page listens before the drop");
+        let serve = page.take_serve_task().expect("serve task handle");
         drop(page);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The serve task owns the listener, so the task ending is the
+        // listener closing. Nothing here sleeps for a fixed time or dials a
+        // port that another test could have been given; the timeout only
+        // bounds a hang.
+        let ended = tokio::time::timeout(Duration::from_secs(10), serve).await;
+        assert!(ended.is_ok(), "the serve task ends after the drop");
+        assert!(ended.unwrap().is_ok(), "the serve task did not panic");
+    }
+
+    /// The wait in the test above has to tell a page that stops from one that
+    /// does not: while the page is alive its serve task keeps running, and it
+    /// ends only once the page is dropped.
+    #[tokio::test]
+    async fn a_live_page_keeps_its_listener_until_it_is_dropped() {
+        let (mut page, _rx) = page().await;
+        let mut serve = page.take_serve_task().expect("serve task handle");
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut serve).await;
+        assert!(early.is_err(), "a live page keeps its serve task running");
+        drop(page);
+        let ended = tokio::time::timeout(Duration::from_secs(10), serve).await;
         assert!(
-            tokio::net::TcpStream::connect(&addr).await.is_err(),
-            "the listener is gone after the drop"
+            ended.is_ok(),
+            "the serve task ends once the page is dropped"
         );
     }
 }

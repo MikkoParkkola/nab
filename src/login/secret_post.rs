@@ -18,7 +18,7 @@ use url::Url;
 
 use super::{MAX_SECRET_REDIRECTS, SecretTarget, SecretTransport, ensure_same_host};
 use crate::http_client::{
-    AcceleratedClient, SecretPost, same_origin, should_redirect_with_get,
+    AcceleratedClient, SecretPost, connect_context, same_origin, should_redirect_with_get,
     strip_cross_origin_redirect_headers,
 };
 
@@ -57,7 +57,7 @@ pub(super) async fn post_secret(
             strip_cross_origin_redirect_headers(&mut extra, from, &url);
         }
 
-        let twin = hops.for_url(&url)?;
+        let (twin, resolved) = hops.for_url(&url)?;
         let mut request = match body {
             Some(body) => {
                 let chunk = futures::future::ready(Ok::<_, std::io::Error>(body.to_owned()));
@@ -71,7 +71,9 @@ pub(super) async fn post_secret(
         };
         request = request.headers(extra.clone());
 
-        let response = request.send().await?;
+        let response = request.send().await.map_err(|error| {
+            connect_context(error, resolved, url.host_str().unwrap_or_default())
+        })?;
         let Some(next) = next_hop(&url, &response) else {
             return Ok(response);
         };
@@ -104,7 +106,10 @@ pub(super) async fn fetch_login_page(
     let mut transport = SecretTransport::AnyScheme;
     for _ in 0..MAX_SECRET_REDIRECTS {
         transport = transport.after(url.as_str());
-        let response = hops.for_url(&url)?.get(url.as_str()).send().await?;
+        let (client, resolved) = hops.for_url(&url)?;
+        let response = client.get(url.as_str()).send().await.map_err(|error| {
+            connect_context(error, resolved, url.host_str().unwrap_or_default())
+        })?;
         let Some(next) = next_hop(&url, &response) else {
             return Ok((response, transport));
         };
@@ -133,9 +138,12 @@ impl<'a> HopClients<'a> {
     /// The client for a request to `url`, once the SSRF policy (if any)
     /// approved it; pinned to the approved address unless a proxy carries the
     /// request. Keyed by host and address, so a client pinned for one host is
-    /// never used for another host on the same address.
-    fn for_url(&mut self, url: &Url) -> Result<Client> {
-        let client = match self.post.approve(url)? {
+    /// never used for another host on the same address. Also returns that
+    /// address when the request is pinned to it (`None` for a request a proxy
+    /// carries), so a connection failure can say where nab went.
+    fn for_url(&mut self, url: &Url) -> Result<(Client, Option<SocketAddr>)> {
+        let approved = self.post.approve(url)?;
+        let client = match approved {
             Some(addr) => {
                 let host = url.host_str().context("No host in URL")?.to_owned();
                 match self.pinned.entry((host, addr)) {
@@ -154,7 +162,7 @@ impl<'a> HopClients<'a> {
                 }
             }
         };
-        Ok(client)
+        Ok((client, approved))
     }
 }
 

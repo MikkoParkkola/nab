@@ -134,12 +134,13 @@ pub use fingerprint::{
 };
 pub use form::{Form, parse_field_args};
 pub use http_client::{
-    AcceleratedClient, SafeFetchConfig, SafeFetchResponse, SafeRequestOptions, TOR_PROXY_URL,
+    AcceleratedClient, Redirects, Route, SafeFetchConfig, SafeFetchResponse, SafeRequestOptions,
+    TOR_PROXY_URL,
 };
 pub use http3_client::Http3Client;
 #[cfg(feature = "http3")]
 pub use http3_client::Http3Response;
-pub use login::{LoginFlow, LoginResult};
+pub use login::{LoginFlow, LoginResult, login_needs_saved_login};
 pub use mfa::{MfaHandler, MfaResult, MfaType, NotificationConfig, detect_mfa_type};
 pub use prefetch::{EarlyHintLink, EarlyHints, PrefetchManager, extract_link_hints};
 pub use session::{MAX_SESSIONS, SessionStore, get_session_dir};
