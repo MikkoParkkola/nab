@@ -637,6 +637,64 @@ mod tests {
         assert_eq!(result.total_sections, 6);
     }
 
+    // ── MIK-9960: matching sections only ──────────────────────────────────────
+
+    #[test]
+    fn extract_focused_returns_only_matching_sections_not_padding() {
+        let md = make_doc(&[
+            ("# Guide", "Welcome to the guide."),
+            (
+                "## Authentication",
+                "Bearer tokens are required for every call.",
+            ),
+            ("## Installation", "Run npm install to set up the package."),
+            ("## Contributing", "Fork the repo and open a pull request."),
+            ("## License", "MIT license applies."),
+            ("## Changelog", "Version history lives here."),
+            ("## Credits", "Thanks to the maintainers."),
+        ]);
+        let result = extract_focused(&md, "bearer tokens");
+        // Only the title section and the one match remain: no unrelated text.
+        assert!(result.markdown.contains("## Authentication"));
+        for unrelated in [
+            "Installation",
+            "Contributing",
+            "License",
+            "Changelog",
+            "Credits",
+        ] {
+            assert!(
+                !result.markdown.contains(&format!("## {unrelated}")),
+                "{unrelated} is padding, not a match:\n{}",
+                result.markdown
+            );
+        }
+        assert_eq!(result.omitted_sections, 5);
+    }
+
+    #[test]
+    fn extract_focused_says_so_when_no_section_matches() {
+        let md = make_doc(&[
+            ("# Guide", "Welcome to the guide."),
+            ("## Installation", "Run npm install to set up the package."),
+            ("## Contributing", "Fork the repo and open a pull request."),
+            ("## License", "MIT license applies."),
+            ("## Changelog", "Version history lives here."),
+        ]);
+        let result = extract_focused(&md, "kubernetes helm chart");
+        assert!(
+            result.markdown.contains("No passage matches the query"),
+            "an empty match must be explicit:\n{}",
+            result.markdown
+        );
+        assert!(
+            !result.markdown.contains("## Contributing"),
+            "{}",
+            result.markdown
+        );
+        assert_eq!(result.omitted_sections, 4);
+    }
+
     #[test]
     fn extract_focused_always_keeps_first_section() {
         let md = make_doc(&[
