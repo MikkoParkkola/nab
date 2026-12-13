@@ -927,6 +927,8 @@ async fn decide_waf(
     {
         return Ok(WafOutcome::Continue);
     }
+    // A body that cannot be converted has no text; the normal path reports the
+    // error itself if the page is let through.
     let converted = convert_body_to_markdown(
         body_bytes,
         content_type,
@@ -934,25 +936,22 @@ async fn decide_waf(
         cfg.format,
         cfg.html_options,
     )
-    .await?;
+    .await
+    .ok();
+    let markdown = converted.as_ref().map_or("", |c| c.markdown.as_str());
     let guard_thin = can_recover
         && extraction_exit_error(
             Some(content_type),
             raw_text,
             body_bytes.len(),
-            &converted.markdown,
-            converted.quality.as_ref(),
+            markdown,
+            converted.as_ref().and_then(|c| c.quality.as_ref()),
         )
         .is_some();
     Ok(waf_outcome(
         Some(kind),
         cfg.waf_mode,
-        challenge_page_is_empty(
-            kind,
-            raw_text,
-            converted.markdown.chars().count(),
-            guard_thin,
-        ),
+        challenge_page_is_empty(kind, raw_text, markdown.chars().count(), guard_thin),
         render_availability(cfg, session_cookies),
     ))
 }
