@@ -288,7 +288,9 @@ enum Commands {
         detect_labyrinth: bool,
 
         /// WAF challenge handling strategy: off, auto, replay, js, browser.
-        /// `auto` (default) detects WAF challenges and picks the best solver.
+        /// `auto` (default) detects a WAF challenge page that extracted to
+        /// almost nothing and renders it when a CDP endpoint is configured,
+        /// otherwise stops with the command to run next.
         #[arg(long, default_value = "auto")]
         waf_mode: String,
 
@@ -449,11 +451,11 @@ enum Commands {
 
     /// Stream media from various providers
     Stream {
-        /// Provider or URL (yle, youtube, or direct URL)
+        /// Provider or URL: yle, svt, nrk, dr (experimental), generic, or a direct stream URL
         source: String,
 
-        /// Program/video ID or URL
-        id: String,
+        /// Program/video ID or URL (optional when the first argument is a URL)
+        id: Option<String>,
 
         /// Output destination (- for stdout, path for file)
         #[arg(short, long, default_value = "-")]
@@ -1162,6 +1164,9 @@ async fn run_cli() -> Result<()> {
                         force_readability: readability,
                         max_output_tokens,
                     },
+                    ssrf_policy: nab::SsrfPolicy::from_env(),
+                    reject_challenge: false,
+                    detect_labyrinth: false,
                 };
                 cmd::cmd_browser(&cfg).await?;
             }
@@ -1250,6 +1255,7 @@ async fn run_cli() -> Result<()> {
                 ffmpeg_opts,
                 player,
             } => {
+                let id = cmd::resolve_stream_id(&source, id)?;
                 let cfg = cmd::StreamCmdConfig {
                     source,
                     id,
