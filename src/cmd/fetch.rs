@@ -1282,11 +1282,8 @@ struct RouteResult {
 
 /// Whether this fetch's output is a candidate for a class-driven render: an
 /// HTML document printed as markdown, not a link list or another content type.
-///
-/// RED stub (MIK-6331): ignores the content type.
 fn class_route_applies(markdown_output: bool, links: bool, content_type: &str) -> bool {
-    let _ = content_type;
-    markdown_output && !links
+    markdown_output && !links && content_type.to_ascii_lowercase().contains("html")
 }
 
 /// Whether the cookies of this fetch came from a profile the render browser
