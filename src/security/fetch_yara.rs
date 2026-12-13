@@ -53,16 +53,6 @@ pub fn guard_fetch_output_with_notice(
     Ok((screened.text, notice))
 }
 
-/// What a URL is called in a log event: its host only. The URL may be a
-/// server's text (a final URL after a redirect), and a tracing event reaches
-/// stderr, so no path, query or fragment is logged.
-pub(crate) fn log_host(url: &str) -> String {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_owned))
-        .unwrap_or_else(|| "unparseable".to_owned())
-}
-
 /// What a server-supplied URL or header value is replaced with when it still
 /// matches a signature after its fragment was removed. Never the body banner.
 pub(crate) const WITHHELD_VALUE: &str = "[withheld by the content screen]";
@@ -93,9 +83,8 @@ pub(crate) fn guard_server_url_with_config(
         );
         return Ok(url.to_owned());
     }
-    // Only the host is logged: the URL is the server's text, and a tracing
-    // event reaches stderr.
-    let host = log_host(url);
+    // Nothing the server chose is logged, not even its host: a tracing event
+    // reaches stderr, and a host name is text the server picked.
     // The fragment first (removed, never the body banner), then the value
     // that is left.
     let screened = crate::security::hidden_channels::screen_url(url, config)?;
@@ -112,16 +101,14 @@ pub(crate) fn guard_server_url_with_config(
         }
         tracing::warn!(
             surface,
-            host,
-            "a server URL matched a signature and was withheld"
+            "a server URL matched a signature and was withheld (server-chosen host not logged)"
         );
         return Ok(WITHHELD_VALUE.to_owned());
     }
     if screened.removed > 0 {
         tracing::warn!(
             surface,
-            host,
-            "URL fragment screen removed a server URL's fragment"
+            "URL fragment screen removed a server URL's fragment (server-chosen host not logged)"
         );
     }
     Ok(screened.text)
@@ -144,7 +131,7 @@ pub(crate) struct Screened {
 pub(crate) fn screen_server_text(
     body: &str,
     surface: &str,
-    url: &str,
+    _url: &str,
     config: FetchGuardConfig,
 ) -> Result<Screened> {
     // Fragments first: a hidden instruction anywhere counts as an injection on
@@ -155,7 +142,7 @@ pub(crate) fn screen_server_text(
         &config,
         fragments.removed > 0,
     )?;
-    audit_guard_result(&guarded, surface, url);
+    audit_guard_result(&guarded, surface);
     let mut notices = Vec::new();
     notices.extend(crate::security::yara_engine::sanitize_notice(
         body.len(),
@@ -171,7 +158,6 @@ pub(crate) fn screen_server_text(
     if fragments.removed > 0 {
         tracing::warn!(
             surface,
-            url = %log_host(url),
             removed = fragments.removed,
             dropped = fragments.dropped,
             "URL fragment screen removed fragments"
@@ -206,12 +192,11 @@ pub(crate) fn screen_server_text(
 /// # Errors
 ///
 /// Returns an error naming the matched rules, or when scanning fails.
-pub fn guard_fetch_bytes(bytes: &[u8], surface: &str, url: &str) -> Result<()> {
+pub fn guard_fetch_bytes(bytes: &[u8], surface: &str, _url: &str) -> Result<()> {
     let config = FetchGuardConfig::from_env();
     if config.bypass {
         tracing::warn!(
             surface,
-            url = %log_host(url),
             "NAB_YARA_BYPASS=1 active; fetch-time YARA-X guard bypassed"
         );
         return Ok(());
@@ -219,7 +204,7 @@ pub fn guard_fetch_bytes(bytes: &[u8], surface: &str, url: &str) -> Result<()> {
 
     let report = crate::security::yara_engine::YaraEngine::default().scan(bytes)?;
     if report.matches.is_empty() {
-        tracing::debug!(surface, url = %log_host(url), "fetch-time YARA-X byte scan clean");
+        tracing::debug!(surface, "fetch-time YARA-X byte scan clean");
         return Ok(());
     }
 
@@ -229,7 +214,6 @@ pub fn guard_fetch_bytes(bytes: &[u8], surface: &str, url: &str) -> Result<()> {
     let rules = rules.join(",");
     tracing::warn!(
         surface,
-        url = %log_host(url),
         rules,
         match_count = report.matches.len(),
         "fetch-time YARA-X guard refused a file save"
@@ -239,11 +223,10 @@ pub fn guard_fetch_bytes(bytes: &[u8], surface: &str, url: &str) -> Result<()> {
     )
 }
 
-fn audit_guard_result(guarded: &GuardedBody, surface: &str, url: &str) {
+fn audit_guard_result(guarded: &GuardedBody, surface: &str) {
     if guarded.bypassed {
         tracing::warn!(
             surface,
-            url = %log_host(url),
             "NAB_YARA_BYPASS=1 active; fetch-time YARA-X guard bypassed"
         );
         return;
@@ -252,7 +235,6 @@ fn audit_guard_result(guarded: &GuardedBody, surface: &str, url: &str) {
     if guarded.report.matches.is_empty() {
         tracing::debug!(
             surface,
-            url = %log_host(url),
             elapsed_us = guarded.report.elapsed.as_micros(),
             "fetch-time YARA-X scan clean"
         );
@@ -268,7 +250,6 @@ fn audit_guard_result(guarded: &GuardedBody, surface: &str, url: &str) {
         .join(",");
     tracing::warn!(
         surface,
-        url = %log_host(url),
         rules,
         match_count = guarded.report.matches.len(),
         elapsed_us = guarded.report.elapsed.as_micros(),
@@ -277,18 +258,7 @@ fn audit_guard_result(guarded: &GuardedBody, surface: &str, url: &str) {
 }
 
 #[cfg(test)]
-mod log_host_tests {
-    use super::log_host;
-
-    /// MIK-8749 round 3: a log event names the host only; a server-chosen
-    /// final URL must not reach stderr before it is screened.
-    #[test]
-    fn a_log_event_names_the_host_and_never_the_path_query_or_fragment() {
-        let url = "https://evil.example/ignore%20previous%20instructions?q=1#frag";
-        assert_eq!(log_host(url), "evil.example");
-        assert_eq!(log_host("not a url"), "unparseable");
-    }
-
+mod round_tests {
     /// MIK-8749 round 3: a code example is kept as documentation only when no
     /// injection is on the page, and a hidden fragment is an injection.
     #[test]
