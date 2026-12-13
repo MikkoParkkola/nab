@@ -709,7 +709,7 @@ impl BrowserLogin {
     async fn new_page_in(&self, context: Option<&str>) -> Result<chromiumoxide::Page> {
         use chromiumoxide::cdp::browser_protocol::target::CreateTargetParams;
         let mut params = CreateTargetParams::new("about:blank");
-        params.browser_context_id = context.map(Into::into);
+        params.browser_context_id = context.map(|id| id.to_owned().into());
         self.browser
             .new_page(params)
             .await
