@@ -3296,6 +3296,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_safe_through_tor_is_not_refused_for_a_name_it_cannot_resolve_here() {
+        // The path of `nab fetch --tor`: the name is Tor's to resolve, so the
+        // request gets as far as the proxy (nothing listens there in the
+        // test) and does not fail on a lookup made here.
+        let policy = SsrfPolicy::deny_all();
+        let client =
+            AcceleratedClient::new_guarded(policy.clone(), Redirects::NoFollow, &Route::Tor)
+                .unwrap();
+        let sent = tokio::time::timeout(
+            Duration::from_secs(20),
+            client.request_safe(
+                "http://never-resolves-here.invalid/",
+                SafeRequestOptions {
+                    ssrf_policy: policy,
+                    ..SafeRequestOptions::default()
+                },
+            ),
+        )
+        .await
+        .expect("the request timed out");
+        if let Err(error) = sent {
+            let text = format!("{error:#}");
+            assert!(!text.contains("DNS resolution"), "{text}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_hop_gate_is_asked_about_each_hop_before_it_is_sent() {
         let (base, server) = spawn_test_server(2, |request| {
             if request.starts_with("GET /start ") {
