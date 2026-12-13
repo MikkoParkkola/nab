@@ -34,6 +34,8 @@ mod tests;
 pub mod tools;
 #[cfg(test)]
 mod typed_login_tests;
+#[cfg(test)]
+mod x_article_tests;
 
 mod ask;
 #[cfg(nab_sdk_patch)]
