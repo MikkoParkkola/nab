@@ -159,7 +159,7 @@ enum Commands {
         #[arg(long)]
         max_output_tokens: Option<usize>,
 
-        /// Keep only the sections that match this query (short pages are returned whole)
+        /// Keep only the sections that match this query; the first section always stays, and pages of three sections or fewer are shown whole
         #[arg(long)]
         focus: Option<String>,
 

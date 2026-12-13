@@ -255,9 +255,6 @@ fn llms_substitute(
 
 #[allow(clippy::too_many_lines)] // Orchestration function; splitting would hurt readability
 pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
-    if let Some(reason) = focus_refusal(cfg) {
-        return Err(anyhow::anyhow!(reason));
-    }
     // `-o logo.png` asks for the file itself, not its text: skip every path
     // that produces markdown (browser rendering, transcription, site
     // providers) so the real response can be saved byte for byte.
@@ -265,6 +262,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         .output_file
         .as_deref()
         .filter(|path| destination_for(path) == Destination::File);
+    if let Some(reason) = focus_refusal(cfg, file_destination.is_some()) {
+        return Err(anyhow::anyhow!(reason));
+    }
     if let Some(path) = file_destination
         && (cfg.render_dom || cfg.render || cfg.interactive)
     {
@@ -1955,12 +1955,10 @@ fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
 
 /// Why `--focus` cannot be combined with this fetch, if it cannot: the
 /// output is the wire bytes, so there are no sections to choose from.
-fn focus_refusal(cfg: &FetchConfig) -> Option<&'static str> {
+/// `byte_file` is whether `-o` names a byte-for-byte file, already worked out
+/// by the caller.
+fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
     cfg.focus.as_ref()?;
-    let byte_file = cfg
-        .output_file
-        .as_deref()
-        .is_some_and(|path| destination_for(path) == Destination::File);
     (cfg.raw_html || cfg.links || byte_file).then_some(
         "--focus works on text sections, so it cannot be used with --raw-html, --links or a non-text -o file",
     )
@@ -3315,22 +3313,21 @@ mod tests {
     #[test]
     fn focus_is_refused_with_raw_html_or_a_byte_for_byte_file() {
         let mut cfg = base_cfg();
-        assert!(focus_refusal(&cfg).is_none());
+        assert!(focus_refusal(&cfg, false).is_none());
         cfg.focus = Some("q".to_owned());
-        assert!(focus_refusal(&cfg).is_none());
+        assert!(focus_refusal(&cfg, false).is_none());
         cfg.raw_html = true;
-        assert!(focus_refusal(&cfg).is_some());
+        assert!(focus_refusal(&cfg, false).is_some());
         cfg.raw_html = false;
         cfg.links = true;
         assert!(
-            focus_refusal(&cfg).is_some(),
+            focus_refusal(&cfg, false).is_some(),
             "--links lists the page's links"
         );
         cfg.links = false;
-        cfg.output_file = Some(std::path::PathBuf::from("logo.png"));
-        assert!(focus_refusal(&cfg).is_some());
-        cfg.output_file = Some(std::path::PathBuf::from("page.md"));
-        assert!(focus_refusal(&cfg).is_none());
+        // A byte-for-byte file (`-o logo.png`) is worked out once by the caller.
+        assert!(focus_refusal(&cfg, true).is_some());
+        assert!(focus_refusal(&cfg, false).is_none());
     }
 
     #[test]

@@ -340,7 +340,7 @@ fn find_inline_link(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)>
 /// Tokenise text into lowercase ASCII words (≥2 chars).
 fn tokenise(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 2)
+        .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect()
 }
@@ -738,9 +738,9 @@ mod tests {
     }
 
     #[test]
-    fn tokenise_filters_single_char_words() {
+    fn tokenise_keeps_single_char_words() {
         let tokens = tokenise("a b c de");
-        assert!(!tokens.contains(&"a".to_string()));
+        assert!(tokens.contains(&"c".to_string()));
         assert!(tokens.contains(&"de".to_string()));
     }
 
