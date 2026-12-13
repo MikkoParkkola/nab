@@ -261,8 +261,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The browser login (`nab login --browser`, `BrowserLogin::login`) types the
   saved username and password only while the page is on the login URL's origin
   (https, same host and port), checked right before each field and the submit
-  click. While it holds credentials, a request that carries a body goes only to
-  that origin over https, and the cookies it returns are Chrome's cookies for
+  click. While it holds credentials, every request goes only to that origin
+  over https (a request to another origin is refused, and a navigation or a
+  request with a body fails the login), a page the tab opens is closed and
+  fails the login, and the cookies it returns are Chrome's cookies for
   the login URL. Behaviour change: a login that goes through a single sign-on
   hop (an accounts subdomain, or an identity provider on another domain) now
   stops with an error naming the refused host and saying only the login URL's

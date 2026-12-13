@@ -99,9 +99,7 @@ fn carries_body(has_post_data: Option<bool>, post_data_entries: usize) -> bool {
 /// the credentials in its URL).
 #[cfg(any(feature = "browser", test))]
 fn credential_request_allowed(login_url: &str, request_url: &str) -> bool {
-    // Stub (MIK-11224 RED): nothing is refused.
-    let _ = (login_url, request_url);
-    true
+    ensure_credential_origin(login_url, request_url).is_ok()
 }
 
 /// Whether a refused request fails the login. A document navigation, a request
@@ -109,18 +107,14 @@ fn credential_request_allowed(login_url: &str, request_url: &str) -> bool {
 /// (an image, a script) is only blocked, so a stray beacon does not end it.
 #[cfg(any(feature = "browser", test))]
 fn refusal_is_fatal(method: &str, has_body: bool, document: bool) -> bool {
-    // Stub (MIK-11224 RED).
-    let _ = (method, has_body, document);
-    false
+    document || has_body || !matches!(method, "GET" | "HEAD")
 }
 
 /// Whether a newly created target is a page the login tab opened (a popup,
 /// `target=_blank`, `window.open`).
 #[cfg(any(feature = "browser", test))]
 fn is_popup_of(own_target: &str, target_type: &str, opener: Option<&str>) -> bool {
-    // Stub (MIK-11224 RED).
-    let _ = (own_target, target_type, opener);
-    false
+    target_type == "page" && opener == Some(own_target)
 }
 
 /// Chrome's cookies for the login URL itself, so host-only, path and Secure
@@ -233,8 +227,63 @@ impl BrowserLogin {
     }
 
     /// Fill the form (if credentials are supplied), wait out a CAPTCHA, and
-    /// read the cookies, for a page that has loaded.
+    /// read the cookies, for a page that has loaded. While credentials are in
+    /// play, any new page the tab opens is closed and fails the login.
     async fn finish_login(
+        &self,
+        page: &chromiumoxide::Page,
+        guard: &SsrfFetchGuard,
+        url: &str,
+        credential: Option<&Credential>,
+    ) -> Result<Vec<Cookie>> {
+        let watcher = match credential {
+            Some(_) => Some(self.watch_popups(page, guard).await?),
+            None => None,
+        };
+        let result = self
+            .finish_login_watched(page, guard, url, credential)
+            .await;
+        if let Some(watcher) = watcher {
+            watcher.abort();
+        }
+        result
+    }
+
+    /// Close, and record as a failure, every page the login tab opens (a
+    /// popup, `target=_blank`, `window.open`), from Chrome's target events. A
+    /// child page cannot be given the Fetch guard, so none may exist.
+    async fn watch_popups(
+        &self,
+        page: &chromiumoxide::Page,
+        guard: &SsrfFetchGuard,
+    ) -> Result<tokio::task::JoinHandle<()>> {
+        use chromiumoxide::cdp::browser_protocol::target::{CloseTargetParams, EventTargetCreated};
+        let mut events = self
+            .browser
+            .event_listener::<EventTargetCreated>()
+            .await
+            .context("failed to listen for new browser pages")?;
+        let own = page.target_id().inner().clone();
+        let page = page.clone();
+        let guard = guard.clone();
+        Ok(tokio::spawn(async move {
+            while let Some(event) = events.next().await {
+                let info = &event.target_info;
+                let opener = info.opener_id.as_ref().map(|id| id.inner().as_str());
+                if is_popup_of(&own, &info.r#type, opener) {
+                    guard.record_refusal(
+                        "a new page opened from the login tab; credentials stay in the login tab"
+                            .to_owned(),
+                    );
+                    let _ = page
+                        .execute(CloseTargetParams::new(info.target_id.clone()))
+                        .await;
+                }
+            }
+        }))
+    }
+
+    async fn finish_login_watched(
         &self,
         page: &chromiumoxide::Page,
         guard: &SsrfFetchGuard,
@@ -243,9 +292,11 @@ impl BrowserLogin {
     ) -> Result<Vec<Cookie>> {
         // If credentials provided, try to fill the form
         if let Some(cred) = credential {
-            // From here a request with a body may go only to the login origin.
+            // From here a request to any other origin is refused.
             guard.arm_credentials(url);
             self.fill_login_form(page, url, cred).await?;
+            // A refusal during the fill ends the login before any CAPTCHA wait.
+            guard.ensure_clean()?;
         }
 
         // Check for CAPTCHA indicators
@@ -487,59 +538,93 @@ struct SubmissionJs {
     target: String,
 }
 
-/// Reads the selected control's effective submission as JSON text (`null` when
-/// it has no form).
+/// Page-side `effective(el)`: how the control's form would submit natively, in
+/// the browser's own order. The target is the submitter's `formtarget`, then
+/// the form's `target`, then the document's `<base target>`; the action
+/// resolves against the document's base URL. Attributes are read by name so a
+/// field called `action` or `target` cannot shadow the form's own properties.
 #[cfg(feature = "browser")]
-const SUBMISSION_JS: &str = r"function() {
-  const form = this.form;
-  if (!form) { return JSON.stringify(null); }
-  const submit = (this.tagName === 'BUTTON' || this.tagName === 'INPUT')
-    && (this.type === 'submit' || this.type === 'image');
-  const has = (name) => submit && this.hasAttribute(name) && this.getAttribute(name) !== '';
-  return JSON.stringify({
-    action: has('formaction') ? this.formAction : form.action,
-    method: has('formmethod') ? this.formMethod : form.method,
-    target: has('formtarget') ? this.getAttribute('formtarget') : form.target,
-  });
-}";
+const EFFECTIVE_JS: &str = r"const effective = (el) => {
+  const form = el.form;
+  if (!form) { return null; }
+  const doc = el.ownerDocument;
+  const submit = (el.tagName === 'BUTTON' || el.tagName === 'INPUT')
+    && (el.type === 'submit' || el.type === 'image');
+  const own = (name) => submit && el.hasAttribute(name) && el.getAttribute(name) !== '';
+  const attr = (name) => form.getAttribute(name) || '';
+  const base = doc.querySelector('base[target]');
+  const target = [
+    own('formtarget') ? el.getAttribute('formtarget') : '',
+    attr('target'),
+    base ? base.getAttribute('target') : '',
+  ].find((t) => t !== '') || '';
+  const method = (own('formmethod') ? el.getAttribute('formmethod') : attr('method')).toLowerCase();
+  const action = own('formaction') ? el.getAttribute('formaction') : attr('action');
+  return {
+    action: new URL(action, doc.baseURI).href,
+    method: method === 'post' || method === 'dialog' ? method : 'get',
+    target,
+  };
+};";
 
-/// The function that writes `text` into the selected field, in one step:
-/// it must be the top frame on `origin` and the field must hold focus.
+/// The function (no arguments) that reads the selected control's effective
+/// submission as JSON text (`null` when it has no form).
 #[cfg(feature = "browser")]
-fn write_js(origin: &str, text: &str) -> Result<String> {
-    let origin = serde_json::to_string(origin)?;
-    let text = serde_json::to_string(text)?;
-    Ok(format!(
-        r"function() {{
-  const win = this.ownerDocument.defaultView;
-  if (!win || win.top !== win) {{ return 'the document is not the top frame'; }}
-  if (win.location.origin !== {origin}) {{ return 'the document is not on the login origin'; }}
-  this.focus();
-  if (this.ownerDocument.activeElement !== this) {{ return 'the field does not have focus'; }}
-  const proto = this instanceof win.HTMLTextAreaElement
-    ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
-  Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, {text});
-  this.dispatchEvent(new win.Event('input', {{ bubbles: true }}));
-  this.dispatchEvent(new win.Event('change', {{ bubbles: true }}));
-  return 'ok';
-}}"
-    ))
+fn submission_js() -> String {
+    format!("function() {{ {EFFECTIVE_JS} return JSON.stringify(effective(this)); }}")
 }
 
-/// The function that clicks the selected control, in one step: it must be the
-/// top frame on `origin`.
+/// The function that writes `text` into the selected field, in one step. Its
+/// arguments are `(origin, text)`, passed as CDP call arguments so the text
+/// is never part of the function source: it must be the top frame, on `origin`
+/// both by URL and by security origin (an opaque origin reads `null`), and the
+/// field must hold focus.
 #[cfg(feature = "browser")]
-fn click_js(origin: &str) -> Result<String> {
-    let origin = serde_json::to_string(origin)?;
-    Ok(format!(
-        r"function() {{
+const WRITE_JS: &str = r"function(origin, text) {
+  const win = this.ownerDocument.defaultView;
+  if (!win || win.top !== win) { return 'the document is not the top frame'; }
+  if (win.location.origin !== origin || win.origin !== origin) {
+    return 'the document is not on the login origin';
+  }
+  this.focus();
+  if (this.ownerDocument.activeElement !== this) { return 'the field does not have focus'; }
+  const proto = this instanceof win.HTMLTextAreaElement
+    ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, text);
+  this.dispatchEvent(new win.Event('input', { bubbles: true }));
+  this.dispatchEvent(new win.Event('change', { bubbles: true }));
+  return 'ok';
+}";
+
+/// The function that clicks the selected control, in one step, with `origin`
+/// as its argument: the top frame, on `origin` by URL and security origin, and
+/// the form's effective submission read again just before the click (a page
+/// script may have changed it since the preflight) must be a POST to `origin`
+/// into this tab.
+#[cfg(feature = "browser")]
+fn click_js() -> String {
+    format!(
+        r"function(origin) {{
   const win = this.ownerDocument.defaultView;
   if (!win || win.top !== win) {{ return 'the document is not the top frame'; }}
-  if (win.location.origin !== {origin}) {{ return 'the document is not on the login origin'; }}
+  if (win.location.origin !== origin || win.origin !== origin) {{
+    return 'the document is not on the login origin';
+  }}
+  {EFFECTIVE_JS}
+  const e = effective(this);
+  if (e) {{
+    if (e.method !== 'post') {{ return 'the form would not submit as a POST'; }}
+    let to = null;
+    try {{ to = new URL(e.action).origin; }} catch (_) {{ to = null; }}
+    if (to !== origin) {{ return 'the form would submit to another origin'; }}
+    if (!['', '_self', '_top', '_parent'].includes(e.target.toLowerCase())) {{
+      return 'the form would submit into a new or named tab';
+    }}
+  }}
   this.click();
   return 'ok';
 }}"
-    ))
+    )
 }
 
 /// `Ok` when the page's function answered `ok`; else the page's own reason.
@@ -629,7 +714,7 @@ impl LoginPage for LivePage<'_> {
         // The effective action, method and target: a submit button's own
         // `formaction`, `formmethod` and `formtarget` win over the form's.
         let read = element
-            .call_js_fn(SUBMISSION_JS, false)
+            .call_js_fn(submission_js(), false)
             .await
             .context("Could not read the form's submission");
         if let Ok(mut slot) = self.selected.lock() {
@@ -655,24 +740,58 @@ impl LoginPage for LivePage<'_> {
 
     async fn write_selected(&self, text: &str, origin: &str) -> Result<()> {
         let element = self.take_selected()?;
-        let outcome = element
-            .call_js_fn(write_js(origin, text)?, false)
-            .await
-            .context("Could not write into the form field")?;
+        // The text travels as a call argument, never inside the function
+        // source, so it stays out of function declarations in CDP traces.
+        let outcome = call_with_arguments(
+            self.page,
+            &element,
+            WRITE_JS,
+            [serde_json::json!(origin), serde_json::json!(text)],
+        )
+        .await
+        .context("Could not write into the form field")?;
         expect_ok(&outcome, "nothing was typed")
     }
 
     async fn click_selected(&self, origin: &str) -> Result<()> {
         let element = self.take_selected()?;
-        let outcome = element
-            .call_js_fn(click_js(origin)?, false)
-            .await
-            .context("Could not click the form control")?;
+        let outcome = call_with_arguments(
+            self.page,
+            &element,
+            &click_js(),
+            [serde_json::json!(origin)],
+        )
+        .await
+        .context("Could not click the form control")?;
         expect_ok(&outcome, "nothing was clicked")?;
         // Wait for navigation after submit
         tokio::time::sleep(Duration::from_secs(2)).await;
         Ok(())
     }
+}
+
+/// `Runtime.callFunctionOn` on `element` with `arguments` as CDP call
+/// arguments (values, not source text). No preview is generated, so an answer
+/// never echoes what was written.
+#[cfg(feature = "browser")]
+async fn call_with_arguments<const N: usize>(
+    page: &chromiumoxide::Page,
+    element: &chromiumoxide::Element,
+    function: &str,
+    arguments: [serde_json::Value; N],
+) -> Result<chromiumoxide::cdp::js_protocol::runtime::CallFunctionOnReturns> {
+    use chromiumoxide::cdp::js_protocol::runtime::{CallArgument, CallFunctionOnParams};
+    let mut params = CallFunctionOnParams::builder()
+        .object_id(element.remote_object_id.clone())
+        .function_declaration(function)
+        .await_promise(false);
+    for value in arguments {
+        params = params.argument(CallArgument::builder().value(value).build());
+    }
+    let params = params
+        .build()
+        .map_err(|error| anyhow::anyhow!("could not build the page call: {error}"))?;
+    Ok(page.execute(params).await?.result)
 }
 
 /// Refuse unless the top frame is on the login origin. Called after the field
@@ -1910,6 +2029,38 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// The page-side functions are pinned by their source because they run in
+    /// Chrome; the live proof exercises them. A password must be a call
+    /// argument, never part of the function text.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_page_functions_take_the_text_as_an_argument_and_check_the_security_origin() {
+        assert!(WRITE_JS.starts_with("function(origin, text)"));
+        assert!(WRITE_JS.contains("win.origin !== origin"));
+        assert!(WRITE_JS.contains("set.call(this, text)"));
+        let click = click_js();
+        assert!(click.starts_with("function(origin)"));
+        assert!(click.contains("win.origin !== origin"));
+        // The click re-reads the effective submission just before clicking.
+        assert!(click.contains(EFFECTIVE_JS));
+        assert!(click.find("effective(this)") < click.find("this.click()"));
+        assert!(click.contains("would not submit as a POST"));
+        assert!(click.contains("would submit to another origin"));
+        assert!(click.contains("new or named tab"));
+    }
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_effective_target_falls_back_from_the_submitter_to_the_form_to_the_base_tag() {
+        let formtarget = EFFECTIVE_JS.find("'formtarget'").expect("submitter target");
+        let form = EFFECTIVE_JS.find("attr('target')").expect("form target");
+        let base = EFFECTIVE_JS.find("base[target]").expect("base target");
+        assert!(formtarget < form && form < base);
+        // Properties like `form.action` can be shadowed by a field of that name.
+        assert!(!EFFECTIVE_JS.contains("form.action") && !EFFECTIVE_JS.contains("form.target"));
+        assert!(submission_js().contains("JSON.stringify(effective(this))"));
     }
 
     #[test]
