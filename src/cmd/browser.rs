@@ -27,6 +27,44 @@ pub struct BrowserConfig {
     pub headers_env: String,
     pub wait_ms: u64,
     pub html_options: nab::content::html::HtmlConversionOptions,
+    /// Address policy for the page load; `nab fetch` passes its own, `nab browser`
+    /// uses the environment's.
+    pub ssrf_policy: nab::SsrfPolicy,
+    /// Set by the automatic escalation of `nab fetch`: a rendered page that is
+    /// still a WAF challenge is an error, never output.
+    pub reject_challenge: bool,
+    /// Run the AI Labyrinth bot-trap detector on the rendered page.
+    pub detect_labyrinth: bool,
+}
+
+/// Basic-auth credentials from 1Password for the page URL. Only called when
+/// the page's own https origin sends a Basic challenge, so a render that meets
+/// none never starts `op`. Says why on stderr when it has none to give.
+fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
+    if !nab::OnePasswordAuth::is_available() {
+        diag!("note: the site asked for a login; 1Password is not available, so it was declined");
+        return None;
+    }
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    let credential = match nab::OnePasswordAuth::new(None).get_credential_for_url(url) {
+        Ok(Some(credential)) => credential,
+        Ok(None) => {
+            diag!("note: the site asked for a login; 1Password has none for {host}");
+            return None;
+        }
+        Err(error) => {
+            diag!("note: the site asked for a login; the 1Password lookup failed: {error:#}");
+            return None;
+        }
+    };
+    let (Some(user), Some(pass)) = (credential.username, credential.password) else {
+        diag!("note: the 1Password item for {host} has no username or password");
+        return None;
+    };
+    Some((user, pass))
 }
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
@@ -41,12 +79,30 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
         cdp_url,
         headers,
         wait_ms: cfg.wait_ms,
-        policy: nab::ssrf::SsrfPolicy::from_env(),
+        policy: cfg.ssrf_policy.clone(),
         page_load_timeout: PAGE_LOAD_TIMEOUT,
         render_timeout: RENDER_TIMEOUT,
         cookies: Vec::new(),
+        basic_auth: Some(std::sync::Arc::new(one_password_basic_auth)),
     })
     .await?;
+    for note in &rendered.notes {
+        diag!("note: {note}");
+    }
+
+    // Checked before anything is converted or printed.
+    if cfg.detect_labyrinth
+        && let Ok(parsed_url) = url::Url::parse(&rendered.final_url)
+    {
+        let score = nab::detect::detect_labyrinth(&rendered.html, &parsed_url);
+        if score.is_trap() {
+            return Err(nab::NabError::LabyrinthDetected {
+                score: score.total,
+                verdict: format!("{:?}", score.verdict),
+            }
+            .into());
+        }
+    }
 
     let converted = html_to_markdown(
         rendered.html.clone(),
@@ -55,6 +111,19 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
         cfg.html_options,
     )
     .await?;
+    // Checked before anything is printed. The rendered page is judged by the
+    // same rule as the fetched one: only a whole-page interstitial or a result
+    // with next to no content is still a challenge; a real page that merely
+    // carries a widget is output as usual.
+    if cfg.reject_challenge
+        && let Some(kind) = super::fetch::still_a_challenge(
+            &rendered.html,
+            &converted.markdown,
+            converted.quality.as_ref(),
+        )
+    {
+        bail!(super::fetch::rendered_challenge_message(&kind));
+    }
     let guarded =
         nab::security::guard_fetch_output(&converted.markdown, "cli_browser", &rendered.final_url)?;
     let markdown = apply_browser_output_token_budget(&guarded, cfg.max_output_tokens);
@@ -75,6 +144,7 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
 
 struct ConvertedBrowserBody {
     markdown: String,
+    quality: Option<nab::content::quality::QualityScore>,
     elapsed_ms: f64,
 }
 
@@ -105,6 +175,7 @@ async fn html_to_markdown(
 
     Ok(ConvertedBrowserBody {
         markdown: result.markdown,
+        quality: result.quality,
         elapsed_ms: result.elapsed_ms,
     })
 }
@@ -171,6 +242,12 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
         }
     }
     Ok(())
+}
+
+/// Whether a CDP endpoint is configured (flag or `NAB_BROWSER_CDP_WS`), i.e.
+/// whether the render path can run without further setup.
+pub(super) fn cdp_configured(explicit: Option<&str>) -> bool {
+    resolve_cdp_url(explicit).is_ok()
 }
 
 fn resolve_cdp_url(explicit: Option<&str>) -> Result<String> {

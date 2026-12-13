@@ -32,11 +32,43 @@ Tier 5.  chromiumoxide CDP — full Chrome; gated --features browser; opt-in via
 
 Two checks run on the ordinary `nab fetch` path, independent of the tiers above.
 
-**WAF challenge handling, on by default.** Every HTML response is inspected for an AWS WAF, Cloudflare Turnstile, or DataDome challenge page (`src/waf/mod.rs:70-93`). On a hit, nab prints the vendor and tries the tier named by `--waf-mode`, which defaults to `auto` (`src/main.rs:248-251`). Only AWS WAF has a replay solver today; Cloudflare and DataDome are detected and reported, and their replay path returns `NotImplemented` (`src/waf/mod.rs:127-133`). `--waf-mode browser` opens the system browser for a manual solve; `--waf-mode off` skips the check.
+**WAF challenge handling, on by default.** Every HTML response is inspected for an AWS WAF, Cloudflare Turnstile, or DataDome challenge page (`src/waf/mod.rs:70-93`). On a hit, nab prints the vendor. In the default `auto` mode, a challenge page that extracts to almost nothing is rendered through the external CDP browser when `NAB_BROWSER_CDP_WS` (or `--browser-cdp-url`) is set and the request is one the render honours (not a proxy from a flag or `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, `--tor`, any `--cookies` value but `auto`, browser cookies the fetch itself sent, `--headers`, custom headers or body, raw HTML, a binary `-o` file); otherwise nab stops with an error naming the challenge, the blocking option and the next step (set up a CDP endpoint and run the same command again, or run it again with `--cookies` from a browser). The markers are read from the page's markup (a script or iframe from `captcha-delivery.com`, Cloudflare's `_cf_chl_opt` / `orchestrate/chl_page` / `cf-chl-`), not from text that quotes them. A challenge marker on a page with real content keeps the normal result. Only AWS WAF has a replay solver, used by `--waf-mode replay`; Cloudflare and DataDome are detected only, and their replay path returns `NotImplemented` (`src/waf/mod.rs:127-133`). `--waf-mode browser` opens the system browser for a manual solve; `--waf-mode off` skips the check.
 
 **Bot-trap scoring, opt-in.** `--detect-labyrinth` scores the body for Cloudflare AI Labyrinth-style traps: hidden-link density, topic drift between title and body, `noindex` on a heavy page, sentence-length variance, and link-graph fanout to auto-generated-looking targets (`src/detect/labyrinth.rs`). A page classified as a trap is not returned or saved; the fetch exits with `NabError::LabyrinthDetected`. Off by default because it costs a few milliseconds per fetch.
 
+## Where nab runs JavaScript, and the fingerprint rule (MIK-6957)
+
+nab's own HTTP transport runs no page JavaScript: the ordinary client (`src/cmd/fetch.rs:286`) fetches and parses, and TLS impersonation (`src/impersonate_client.rs`) applies only to the few HTTPS domains in `IMPERSONATION_DOMAINS` (`:102`). nab as a whole does run page JavaScript, so "nab renders no JS" is not true and is not claimed. The live routes:
+
+| Route | Trigger | What runs the JS | Identity it presents |
+|-------|---------|------------------|----------------------|
+| `nab browser` (`src/cmd/browser.rs`); `nab fetch --render` and its alias `--interactive` (`src/cmd/fetch.rs:261`) | the command or flag | A Chrome you point nab at over CDP (`src/render_session.rs`, loopback only) | That Chrome's own user agent and OS: nab sends no override (no `Network.setUserAgentOverride` or `Emulation.*` call in `src/`). The render guard does change what the page can see: it blocks WebSockets, bypasses service workers, and disables `window.open`, WebRTC and workers (`src/render_session.rs:205-221`, `RENDER_PAGE_LOCKDOWN` in `src/ssrf.rs`). |
+| `nab fetch --render-dom`, and automatically an X Article URL (`src/cmd/fetch.rs:245-252`) | the flag, or the URL | The same render session, through `BrowserLogin`, in a build with `--features browser`; without it the call stops with a message before any request | Same as above |
+| `nab spa` (`src/cmd/spa.rs:257`) and login form extraction (`src/js_engine.rs:304`) | the command, or a login | The embedded QuickJS engine, with `inject_minimal_dom` (`src/js_engine.rs:131`) | `window.navigator.userAgent` is `MicroFetch/1.0` (`src/js_engine.rs:202`): no OS or browser claimed |
+
+Not a live route: `inject_full_dom` (`src/js_engine.rs:121`, feature `js-dom-full`, on by default) is meant for vendor WAF challenge scripts and claims macOS Chrome/131, but nothing in production calls it. `--waf-mode js` prints "js solver not yet wired in CLI" (`src/cmd/fetch.rs:475`); only tests call it.
+
+### Why a claimed OS must match the machine that runs the JS
+
+A page's JavaScript can read how the host's C maths library rounds, and the OSes differ. Scrapfly Engineering measured this in July 2026 on Chrome 150 over Linux (glibc), macOS 26 on Apple Silicon and Windows 11: "Your Browser Does Math Differently on Every OS, and Anti-Bot Systems Read the Bits", 12 July 2026, read from the Internet Archive copy [web.archive.org/web/20261114211029/https://scrapfly.dev/posts/browser-math-os-fingerprint/](https://web.archive.org/web/20261114211029/https://scrapfly.dev/posts/browser-math-os-fingerprint/). They report that `Math.tanh`, the CSS trigonometric functions and parts of Web Audio take their last bits from the host library; that Linux and macOS differ on about a quarter of `Math.tanh` inputs and Windows differs from both on a few percent; and so a single call can contradict a user agent that claims another OS. They date the `Math.tanh` change to Chrome 148 and say earlier versions do not leak it.
+
+Which calls leak changes between Chrome versions, so this document keeps no per-function list: re-read the source and check the Chrome version before relying on one. nab has not verified these findings itself and has not measured QuickJS's own `Math.*`.
+
+### Rule NAB-FP.2
+
+No route may present a user agent or OS other than the one its engine really runs on. Banned outright:
+
+1. Setting a user agent, platform or `userAgentData` on a CDP render: no `Network.setUserAgentOverride` and no `Emulation.*` identity call.
+2. Giving QuickJS (`inject_minimal_dom`, `inject_full_dom`) a user agent that claims an OS or browser version it is not. `inject_minimal_dom` stays `MicroFetch/1.0`.
+
+One exception, and only one: a change that claims another OS may ship if it carries evidence that the claimed OS's outputs are reproduced. The evidence is a measurement on the engine in question, compared with a genuine machine of the claimed OS, covering JavaScript maths, CSS trigonometry, Web Audio, canvas and WebGL, for each Chrome version the change targets. A change without that evidence in its description is rejected.
+
+`inject_full_dom` is the code most likely to need the exception: its hard-coded macOS Chrome/131 identity would also have to follow the active `BrowserProfile`. Wiring it into a production path is a design decision this rule does not make.
+
+A review of any change to a render session, `src/js_engine.rs` or `src/fingerprint/` checks the rule.
+
 ## Three-track innovation roadmap
+
 
 ### Track F — official data export (ships first; ~1 day)
 

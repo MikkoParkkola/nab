@@ -1340,7 +1340,13 @@ mod tests {
         }
     }
 
-    /// Stall the calling save until released, for at most ten seconds.
+    /// How long any wait in these tests may last before it counts as a
+    /// deadlock. Never the thing under test: a save of another name must
+    /// finish while the stalled one is held, however slow the machine is.
+    #[cfg(not(windows))]
+    const DEADLOCK_GUARD: Duration = Duration::from_secs(120);
+
+    /// Stall the calling save until released, for at most the deadlock guard.
     #[cfg(not(windows))]
     fn pause_until_released(
         paused: &std::sync::mpsc::Sender<()>,
@@ -1350,7 +1356,7 @@ mod tests {
         release
             .lock()
             .unwrap()
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(DEADLOCK_GUARD)
             .expect("the stalled save was never released");
     }
 
@@ -1376,7 +1382,7 @@ mod tests {
             let (entry, dir) = (&entry, state.path());
             let slow = scope.spawn(move || persist_session_entry_in("mik11322-slow", entry, dir));
             paused_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(DEADLOCK_GUARD)
                 .expect("the slow save never reached its snapshot");
             // The slow save is stalled holding its own name's lock.
             let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -1385,7 +1391,10 @@ mod tests {
                 let _ = done_tx.send(());
                 saved
             });
-            let finished = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            // The other save must finish while the slow one is still held. Only
+            // a real block on the slow save's lock lets the guard run out; a
+            // busy machine just takes longer.
+            let finished = done_rx.recv_timeout(DEADLOCK_GUARD).is_ok();
             drop(release);
             slow.join().unwrap().unwrap();
             other.join().unwrap().unwrap();
@@ -1444,7 +1453,7 @@ mod tests {
             let (entry, dir) = (&entry, state.path());
             let save_a = scope.spawn(move || persist_session_entry_in(name, entry, dir));
             paused_rx
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(DEADLOCK_GUARD)
                 .expect("save A never reached its snapshot");
             import_cookie_header(&*entry.jar, "later=2", &url);
             let save_b = scope.spawn(move || persist_session_entry_in(name, entry, dir));

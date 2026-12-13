@@ -858,6 +858,10 @@ impl CredentialRetriever {
     /// Get credentials for a URL from all available sources.
     ///
     /// Priority: 1Password > Keychain > Browser passwords.
+    ///
+    /// Only a login saved for exactly this host is returned. A login saved for
+    /// a parent domain needs the confirmation the `login` tool asks for, which
+    /// this lookup cannot, so it is skipped.
     pub fn get_credential_for_url(url: &str) -> Result<Option<Credential>> {
         let Some(host) = super::host_of(url) else {
             return Ok(None);
@@ -865,9 +869,20 @@ impl CredentialRetriever {
 
         if OnePasswordAuth::is_available() {
             let auth = OnePasswordAuth::new(None);
-            if let Ok(Some(cred)) = auth.get_credential_for_url(url) {
-                info!("Found credential in 1Password: {}", cred.title);
-                return Ok(Some(cred));
+            if let Ok(logins) = auth.get_all_logins_for_url(url) {
+                // Only a count: enough to explain "not found", no title or user.
+                let skipped = logins
+                    .iter()
+                    .filter(|l| *l.host_check() != super::HostCheck::Exact)
+                    .count();
+                if skipped > 0 {
+                    info!("Skipped {skipped} 1Password login(s) saved for a parent domain");
+                }
+                if let Some(login) = super::first_exact_login(logins) {
+                    let cred = login.into_credential();
+                    info!("Found credential in 1Password: {}", cred.title);
+                    return Ok(Some(cred));
+                }
             }
         }
 
@@ -899,11 +914,7 @@ impl CredentialRetriever {
             let stdout = String::from_utf8_lossy(&output.stdout);
 
             // Trust the server the returned item is saved for, not the query.
-            let server = stdout
-                .lines()
-                .find(|l| l.contains("\"srvr\""))
-                .and_then(|l| l.split('"').nth(3));
-            if !server.is_some_and(|s| super::saved_url_matches_host(s, host)) {
+            if !super::keychain_item_is_exact(&stdout, host) {
                 return Ok(None);
             }
 
