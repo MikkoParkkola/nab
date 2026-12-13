@@ -138,6 +138,249 @@ fn http_response(status: &str, body: &str) -> String {
     )
 }
 
+fn html_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A Cloudflare interstitial shell: a challenge script plus enough inline
+/// script to read as a large page that extracts to almost nothing.
+fn cloudflare_shell() -> String {
+    format!(
+        "<html><head><title>Just a moment...</title></head><body>\
+         <script src=\"https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1?ray=1\"></script>\
+         <script>/* {} */</script></body></html>",
+        "x".repeat(8_000)
+    )
+}
+
+/// MIK-11312: a detected challenge whose page extracts to almost nothing ends
+/// in an error that names the challenge and the next step, not in the generic
+/// "near-zero content" error or the internal solver wording.
+#[test]
+fn fetch_thin_cloudflare_challenge_names_the_next_step() {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&cloudflare_shell()), |_| {});
+
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/challenge"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Cloudflare challenge"))
+        .stderr(predicate::str::contains("cannot honour --proxy"))
+        .stderr(predicate::str::contains(
+            "run the same command again with --cookies chrome",
+        ))
+        .stderr(predicate::str::contains("nab fetch --render").not())
+        .stderr(predicate::str::contains("near-zero").not())
+        .stderr(predicate::str::contains("vendor not implemented").not())
+        .stderr(predicate::str::contains("replay solver").not());
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: a small challenge interstitial (a typical `DataDome` page is about
+/// 2 KB, under the thin-content size floor) with almost no text is still a
+/// challenge, not content.
+#[test]
+fn fetch_small_datadome_interstitial_names_the_next_step() {
+    let body = format!(
+        "<html><head><script src=\"https://ct.captcha-delivery.com/c.js\"></script></head>\
+         <body><p>Please enable JavaScript to continue.</p><!-- {} --></body></html>",
+        "x".repeat(1_800)
+    );
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&body), |_| {});
+
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/interstitial"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("DataDome challenge"))
+        .stderr(predicate::str::contains("cannot honour --proxy"));
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: with a CDP endpoint configured, a request the render would not
+/// honour (here a proxy) is not sent to the browser: the run fails and names
+/// the option, and nothing connects to the endpoint (port 9 is closed).
+#[test]
+fn fetch_challenge_is_not_rendered_when_a_proxy_is_set() {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&cloudflare_shell()), |_| {});
+
+    nab()
+        .env(
+            "NAB_BROWSER_CDP_WS",
+            "ws://127.0.0.1:9/devtools/browser/none",
+        )
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/challenge"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Cloudflare challenge"))
+        .stderr(predicate::str::contains("cannot honour --proxy"))
+        .stderr(predicate::str::contains("browser render failed").not());
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: a proxy set through the environment blocks the automatic render
+/// as well: the render would ignore it and expose the caller's address.
+#[test]
+fn fetch_challenge_is_not_rendered_when_the_environment_sets_a_proxy() {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&cloudflare_shell()), |_| {});
+
+    let mut command = nab();
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "http_proxy",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .env(
+            "NAB_BROWSER_CDP_WS",
+            "ws://127.0.0.1:9/devtools/browser/none",
+        )
+        .env("HTTP_PROXY", &proxy_url)
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            &format!("{PROXY_TEST_ORIGIN}/challenge"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Cloudflare challenge"))
+        .stderr(predicate::str::contains("cannot honour HTTP_PROXY"))
+        .stderr(predicate::str::contains("browser render failed").not());
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: `--render` takes nab fetch's own SSRF policy, so a private
+/// address is refused before any browser is involved unless the caller opts
+/// out for it; with the scoped opt-out the render gets as far as the (closed)
+/// CDP endpoint. Loopback stays blocked under every opt-out.
+#[test]
+fn fetch_render_refuses_a_private_address_without_the_opt_out() {
+    let cdp = "ws://127.0.0.1:9/devtools/browser/none";
+    let render = |extra: &[&str]| {
+        let mut command = nab();
+        command
+            .env("NAB_BROWSER_CDP_WS", cdp)
+            .env_remove("NAB_SSRF_ALLOW_PRIVATE")
+            .env_remove("NAB_SSRF_ALLOWLIST")
+            .args(["fetch", "--render"])
+            .args(extra)
+            .arg("http://10.1.2.3/page")
+            .timeout(PROXY_COMMAND_TIMEOUT);
+        command.assert().failure()
+    };
+
+    render(&[])
+        .stderr(predicate::str::contains("SSRF blocked"))
+        .stderr(predicate::str::contains("failed to connect to CDP").not());
+    render(&["--allow-private-ip", "10.1.2.3/32"])
+        .stderr(predicate::str::contains("failed to connect to CDP"))
+        .stderr(predicate::str::contains("SSRF blocked").not());
+}
+
+/// MIK-11312: a small login page that carries a Turnstile widget is not a
+/// challenge interstitial: exit 0, with the detection still reported.
+#[test]
+fn fetch_small_login_page_with_a_turnstile_widget_succeeds() {
+    let body = "<html><head><title>Sign in</title></head><body><form>\
+        <script src=\"https://challenges.cloudflare.com/turnstile/v0/api.js\"></script>\
+        <label>Email <input name=\"email\"></label><div class=\"cf-turnstile\"></div>\
+        <button>Sign in</button></form></body></html>";
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(body), |_| {});
+
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/login"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "WAF challenge detected (Cloudflare)",
+        ))
+        .stderr(predicate::str::contains("Cloudflare challenge:").not());
+    wait_for_test_proxy(&proxy_result);
+}
+
+/// MIK-11312: challenge detection can misfire on a real page (a login form
+/// with a Turnstile widget). Real content keeps today's result: exit 0.
+#[test]
+fn fetch_real_page_with_a_challenge_marker_still_succeeds() {
+    let paragraph = "This guide explains how the release pipeline publishes each artefact, \
+        who approves it, and what to check afterwards before announcing it to users.";
+    let body = format!(
+        "<html><head><title>Release guide</title></head><body><article><h1>Release guide</h1>{}\
+         <div class=\"cf-turnstile\" data-sitekey=\"x\"></div></article></body></html>",
+        format!("<p>{paragraph}</p>").repeat(12)
+    );
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&body), |_| {});
+
+    nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/guide"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "WAF challenge detected (Cloudflare)",
+        ))
+        .stdout(predicate::str::contains("release pipeline publishes"));
+    wait_for_test_proxy(&proxy_result);
+}
+
 #[test]
 fn external_network_tests_are_explicitly_opt_in() {
     assert!(!net_tests_enabled_for(None));

@@ -299,7 +299,9 @@ enum Commands {
         detect_labyrinth: bool,
 
         /// WAF challenge handling strategy: off, auto, replay, js, browser.
-        /// `auto` (default) detects WAF challenges and picks the best solver.
+        /// `auto` (default) detects a WAF challenge page that extracted to
+        /// almost nothing and renders it when a CDP endpoint is configured,
+        /// otherwise stops with the command to run next.
         #[arg(long, default_value = "auto")]
         waf_mode: String,
 
@@ -1175,6 +1177,9 @@ async fn run_cli() -> Result<()> {
                         force_readability: readability,
                         max_output_tokens,
                     },
+                    ssrf_policy: nab::SsrfPolicy::from_env(),
+                    reject_challenge: false,
+                    detect_labyrinth: false,
                 };
                 cmd::cmd_browser(&cfg).await?;
             }

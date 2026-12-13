@@ -97,6 +97,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A browser cookie load that fails for lack of a Keychain key is no longer
+  silent in `nab fetch`. When encrypted cookies are skipped because the
+  browser's Keychain item is unavailable or was not approved, nab logs one
+  warning with the count (no cookie names or values; the older per-cookie log
+  lines no longer name cookies either). The warning shows at the default log
+  level, so it does not appear under plain `nab context`, which logs errors
+  only, and the MCP server writes it to its stderr log. `nab fetch` also prints
+  `No cookies loaded for DOMAIN from BROWSER` on stderr, in every output
+  format, when the browser you selected gave it none. The refusal text after an
+  HTTP 401/403 no longer reads as new advice to someone who already passed
+  `--cookies`.
+- In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
+  challenge page that holds next to no content no longer ends in "near-zero
+  content" or a "vendor not implemented" line. With a CDP endpoint configured
+  (`NAB_BROWSER_CDP_WS` or `--browser-cdp-url`) `nab fetch` renders the page in
+  that browser, unless the request uses an option the render would not honour
+  (a proxy from a flag or from `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`,
+  `--tor`, any `--cookies` value other than the default `auto`, browser
+  cookies the fetch itself sent, `--headers`, custom headers or body, raw HTML,
+  a binary `-o` file and similar); then, and without an endpoint, it stops with
+  an error that names the challenge, the option that blocked the render, and
+  the next step: set up a CDP endpoint and run the same command again, or run
+  it again with `--cookies` from a browser. A page that is still a challenge
+  after the render is an error, never output; a rendered page with real content
+  is printed as usual. A page with real content that merely carries a challenge
+  marker, such as a login form with a Turnstile widget, is returned as before.
+  `--waf-mode replay` still reports its solver error. DataDome challenge pages
+  (a script or iframe from `captcha-delivery.com`) and Cloudflare challenges
+  served from the page's own origin are now detected, from the page's markup,
+  not from text that merely quotes their names. The unused "replay solver
+  returned algo=..." line is gone.
+- `nab fetch --render` now applies the address flags given to `nab fetch`
+  (`--allow-private-ips`, `--allow-private-ip`), as a plain fetch does, instead
+  of the environment's policy alone. A private address is still refused
+  without them.
 - `nab stream svt`, `nab stream nrk` and `nab stream dr` now run instead of
   failing with "Unknown source", and an svtplay.se, tv.nrk.no or dr.dk URL
   picks its service. The URL alone is enough (`nab stream <url>`), and the
