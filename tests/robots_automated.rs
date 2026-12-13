@@ -181,6 +181,9 @@ mod watch {
     struct Home {
         profile: tempfile::TempDir,
         ip: String,
+        /// The last time this test saw the watch's check on record move
+        /// (the add, then each poll), taken after the fact.
+        since: std::cell::Cell<Instant>,
     }
 
     impl Home {
@@ -188,6 +191,7 @@ mod watch {
             Self {
                 profile: tempfile::tempdir().unwrap(),
                 ip: site.addr.ip().to_string(),
+                since: std::cell::Cell::new(Instant::now()),
             }
         }
 
@@ -216,7 +220,9 @@ mod watch {
         }
 
         fn add(&self, url: &str) -> Output {
-            self.nab(&["watch", "add", url, "--interval", "1s"])
+            let out = self.nab(&["watch", "add", url, "--interval", "1s"]);
+            self.since.set(Instant::now());
+            out
         }
 
         fn watches(&self) -> Vec<Value> {
@@ -225,10 +231,21 @@ mod watch {
         }
 
         /// Starts `nab-mcp` once the watch is due and returns the watch after
-        /// the poll it makes at start.
+        /// the poll it makes at start. The server polls only on its first
+        /// tick, so the watch must already be due: the 1 s interval has to
+        /// have passed since the check on record, which is older than `since`.
+        /// Waiting out what is left of it is measured from `since`, so a
+        /// loaded machine only waits less, and the wait for the poll itself
+        /// is polled against a deadline.
         fn poll(&self) -> Value {
-            let before = self.watches()[0]["last_check_at"].clone();
-            thread::sleep(Duration::from_millis(1300)); // the 1 s interval elapses
+            let before = self
+                .watches()
+                .first()
+                .expect("no watch is registered: the add did not succeed")["last_check_at"]
+                .clone();
+            if let Some(left) = Duration::from_millis(1300).checked_sub(self.since.elapsed()) {
+                thread::sleep(left);
+            }
             let _server = Reaped(
                 self.command(env!("CARGO_BIN_EXE_nab-mcp"))
                     .stdin(Stdio::piped())
@@ -242,11 +259,12 @@ mod watch {
                 if let Some(now) = self.watches().first()
                     && now["last_check_at"] != before
                 {
+                    self.since.set(Instant::now());
                     return now.clone();
                 }
                 thread::sleep(Duration::from_millis(300));
             }
-            panic!("the watch was not polled within 40 s");
+            panic!("nab-mcp did not poll the watch within 40 s: last_check_at stayed {before}");
         }
     }
 
