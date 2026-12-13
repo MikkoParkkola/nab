@@ -159,6 +159,11 @@ impl Bench {
         self.log.lock().unwrap().clone()
     }
 
+    /// The request line of every request no route answered.
+    pub fn unmapped(&self) -> Vec<String> {
+        self.unmapped.lock().unwrap().clone()
+    }
+
     /// Wait until `count` requests were answered. `Err` names what went wrong:
     /// a timeout, or the panic of the handler.
     pub fn wait_for_requests(&self, count: usize, timeout: Duration) -> Result<(), String> {
