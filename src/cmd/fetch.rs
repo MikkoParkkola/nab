@@ -1352,12 +1352,22 @@ const CDP_SETUP_STEP: &str = "set NAB_BROWSER_CDP_WS to a local Chrome DevTools 
 const CLASS_RENDER_LEAD: &str = "If this page needs JavaScript or a sign-in to show its content,";
 
 /// Whether the render gave the page back: it holds more text than the plain
-/// fetch did, and it no longer classifies as a page that needs a render.
-///
-/// RED stub (MIK-6331): any render counts.
+/// fetch did, and as rendered it no longer classifies as a page that needs a
+/// render (a login wall, a shell and a challenge all still do).
 fn render_recovered(page: &super::browser::RenderedPage, plain_chars: usize) -> bool {
-    let _ = (page, plain_chars);
-    true
+    let chars = page.markdown.trim().chars().count();
+    if chars == 0 || chars <= plain_chars {
+        return false;
+    }
+    let rendered = PageFacts {
+        status: 200,
+        raw_text: &page.html,
+        content_type: Some("text/html"),
+        html_len: page.html.len(),
+        markdown: &page.markdown,
+        quality: None,
+    };
+    !classify_fetch(rendered).wants_render()
 }
 
 /// Run a class-driven route. The render prints nothing; its page goes back to
