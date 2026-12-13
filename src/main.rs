@@ -1089,11 +1089,13 @@ async fn run_cli() -> Result<()> {
                 allow_private_ip,
                 ..
             } => {
-                // Clap requires a URL unless --batch is given; both together
-                // are refused rather than the URL silently ignored.
+                // Clap requires a URL unless --batch is given. A URL together
+                // with --batch is ignored, as it always was, with a notice:
+                // scripts had to pass one before this release.
                 let url = match (url, &batch) {
                     (Some(_), Some(_)) => {
-                        anyhow::bail!("Give a URL or --batch <file>, not both.")
+                        diag!("a URL with --batch is ignored; drop it");
+                        String::new()
                     }
                     (Some(url), None) => url,
                     (None, _) => String::new(),

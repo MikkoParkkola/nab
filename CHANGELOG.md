@@ -92,13 +92,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports a login the site rejects (the login form shown again, an error
   status) as an error.
 
+### Deprecated
+
+- Giving a URL together with `nab fetch --batch FILE`. The URL has always been
+  ignored in batch mode (it was only there because the command line required
+  one); it still works and now prints `a URL with --batch is ignored; drop it`
+  on stderr. The next major release refuses the combination (MIK-11366).
+
 ### Fixed
 
 - `nab fetch --batch urls.txt` now works as the README documents it, with no
   URL on the command line. Before, clap refused it unless a placeholder URL was
-  also given, which batch mode ignored. Giving both a URL and `--batch` is now
-  refused (`Give a URL or --batch <file>, not both.`) instead of the URL being
-  ignored; a script that passed a placeholder URL must drop it (MIK-11366).
+  also given, which batch mode ignored (MIK-11366).
 - A failed connection now says which address the name resolved to
   (`the name resolved to 104.21.2.51; connecting to 104.21.2.51:443 failed`),
   and names AdGuard's block address (94.140.14.33) as a DNS filter that

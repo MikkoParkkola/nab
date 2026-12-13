@@ -564,10 +564,10 @@ fn the_documented_batch_command_line_needs_no_url() {
     );
 }
 
-/// A URL and `--batch` together are refused in one plain sentence, not
-/// silently ignored (MIK-11366.BATCH.2).
+/// A URL together with `--batch` still works, as it always did, with one
+/// stderr notice: scripts had to pass a placeholder before (MIK-11366.BATCH.2).
 #[test]
-fn a_url_and_batch_together_are_refused() {
+fn a_url_with_batch_is_ignored_with_a_notice() {
     let dir = tempfile::tempdir().expect("temp dir");
     let batch = dir.path().join("urls.txt");
     fs::write(&batch, "https://twitter.com/i/article/1\n").expect("write batch file");
@@ -582,9 +582,9 @@ fn a_url_and_batch_together_are_refused() {
         ])
         .timeout(Duration::from_secs(90))
         .assert()
-        .failure()
+        .success()
         .stderr(predicate::str::contains(
-            "Give a URL or --batch <file>, not both.",
+            "a URL with --batch is ignored; drop it",
         ));
 }
 
