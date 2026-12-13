@@ -508,9 +508,13 @@ fn a_request_outside_the_routes_is_recorded_and_refused() {
         .timeout(Duration::from_secs(30))
         .output()
         .expect("run nab fetch");
+    // `nab fetch` reports an HTTP error status and exits 0 (only a file
+    // destination refuses it), so the guard is the bench's own record, not
+    // the exit code: the proxy answered 599 and logged the request.
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        !output.status.success(),
-        "an unmapped page must not succeed"
+        !stdout.contains("BENCH-HTML-DIRECT-MARKER"),
+        "an unmapped page must not return a mapped page: {stdout}"
     );
     let seen = bench.unmapped();
     assert_eq!(seen.len(), 1, "unmapped log: {seen:?}");

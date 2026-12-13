@@ -132,17 +132,15 @@ impl Bench {
             let rest = target.strip_prefix("http://").unwrap_or("");
             let (host, path) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
             let path = format!("/{}", path.split('?').next().unwrap_or(""));
-            match routes
+            let mapped = routes
                 .iter()
-                .find(|r| host == ORIGIN_HOST && r.path == path)
-            {
-                Some(route) => http_bytes_response(route.status, route.content_type, &route.body),
-                None => {
-                    seen.lock().unwrap().push(line.to_string());
-                    let body = format!("{{\"unmapped\":\"{method} {target}\"}}");
-                    http_bytes_response("599 Unmapped", Some("application/json"), body.as_bytes())
-                }
+                .find(|r| host == ORIGIN_HOST && r.path == path);
+            if let Some(route) = mapped {
+                return http_bytes_response(route.status, route.content_type, &route.body);
             }
+            seen.lock().unwrap().push(line.to_string());
+            let body = format!("{{\"unmapped\":\"{method} {target}\"}}");
+            http_bytes_response("599 Unmapped", Some("application/json"), body.as_bytes())
         });
         let mut bench = Self::with_handler(handler);
         bench.unmapped = unmapped;
