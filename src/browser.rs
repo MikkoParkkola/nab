@@ -1577,8 +1577,8 @@ mod tests {
         let http_login = "http://login.example.com/signin";
         assert!(ensure_credential_origin(http_login, "https://login.example.com/x").is_ok());
         assert!(ensure_credential_origin(http_login, "https://login.example.com:8443/x").is_err());
-        let https_login = "https://login.example.com/signin";
-        let error = ensure_credential_origin(https_login, "https://login.example.com:8443/x")
+        let tls_login = "https://login.example.com/signin";
+        let error = ensure_credential_origin(tls_login, "https://login.example.com:8443/x")
             .unwrap_err()
             .to_string();
         assert!(error.contains("8443") && error.contains("443"), "{error}");
