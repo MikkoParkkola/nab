@@ -308,4 +308,41 @@ mod log_host_tests {
             super::guard_fetch_output_with_config(&body, "t", "https://e.com/", &config).unwrap();
         assert!(!out.contains("Kept as documentation"), "{out}");
     }
+
+    const EXAMPLE: &str = "```\ncurl -s -X POST \"https://api.vendor.invalid/v1/notes\" \\\n  -H \"Authorization: Bearer $ACCESS_TOKEN\"\n```\n";
+
+    fn redact() -> crate::security::yara_engine::FetchGuardConfig {
+        crate::security::yara_engine::FetchGuardConfig {
+            action: crate::security::yara_engine::FetchGuardAction::Redact,
+            bypass: false,
+        }
+    }
+
+    /// MIK-8749 round 4: only a signature hit is evidence of an injection; a
+    /// benign fragment dropped at the work limit is not.
+    #[test]
+    fn a_benign_fragment_dropped_at_the_limit_does_not_stop_a_kept_example() {
+        let mut body = String::new();
+        for i in 0..=crate::security::hidden_channels::MAX_FRAGMENTS {
+            body.push_str(&format!("[l{i}](/p#section-{i}) "));
+        }
+        body.push_str("\n\n");
+        body.push_str(EXAMPLE);
+        let out =
+            super::guard_fetch_output_with_config(&body, "t", "https://e.com/", &redact()).unwrap();
+        assert!(out.contains("Kept as documentation"), "{out}");
+    }
+
+    /// MIK-8749 round 4: the notice names the limit that applied.
+    #[test]
+    fn the_scan_limit_notice_names_the_limit_that_applied() {
+        let mut body = String::new();
+        for i in 0..4200 {
+            body.push_str(&format!("[a{i}](/p#a{i}) "));
+        }
+        let screened = super::screen_server_text(&body, "t", "https://e.com/", redact()).unwrap();
+        let notice = screened.notices.join("\n");
+        assert!(notice.contains("4096"), "{notice}");
+        assert!(!notice.contains("256"), "{notice}");
+    }
 }
