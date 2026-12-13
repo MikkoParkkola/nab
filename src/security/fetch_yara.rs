@@ -137,11 +137,11 @@ pub(crate) fn screen_server_text(
     // Fragments first: a hidden instruction anywhere counts as an injection on
     // the page, so the body guard keeps no code example as documentation.
     let fragments = crate::security::hidden_channels::screen_fragments(body, config)?;
-    let guarded = crate::security::yara_engine::guard_fetch_body_with(
-        &fragments.text,
-        &config,
-        fragments.removed > 0,
-    )?;
+    // Only a signature hit is evidence of an injection; a benign fragment
+    // dropped at the work limit is not.
+    let flagged = fragments.removed - fragments.dropped;
+    let guarded =
+        crate::security::yara_engine::guard_fetch_body_with(&fragments.text, &config, flagged > 0)?;
     audit_guard_result(&guarded, surface);
     let mut notices = Vec::new();
     notices.extend(crate::security::yara_engine::sanitize_notice(
@@ -166,17 +166,23 @@ pub(crate) fn screen_server_text(
             "{}{text}",
             crate::security::yara_engine::sanitized_banner(&fragments.matches)
         );
-        let flagged = fragments.removed - fragments.dropped;
         if flagged > 0 {
             notices.push(format!(
                 "⚠️  URL fragment screen removed {flagged} fragment(s) that looked like instructions"
             ));
         }
-        if fragments.dropped > 0 {
+        let dropped_plain = fragments.dropped_plain;
+        let dropped_other = fragments.dropped - dropped_plain;
+        if dropped_other > 0 {
             notices.push(format!(
-                "⚠️  URL fragment screen dropped {} fragment(s) past its scan limit of {}",
-                fragments.dropped,
+                "⚠️  URL fragment screen dropped {dropped_other} fragment(s) past its scan limit of {}",
                 crate::security::hidden_channels::MAX_FRAGMENTS
+            ));
+        }
+        if dropped_plain > 0 {
+            notices.push(format!(
+                "⚠️  URL fragment screen dropped {dropped_plain} plain anchor(s) past its scan limit of {}",
+                crate::security::hidden_channels::MAX_PLAIN_FRAGMENTS
             ));
         }
     }

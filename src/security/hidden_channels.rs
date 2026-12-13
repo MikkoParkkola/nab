@@ -21,7 +21,7 @@ pub(crate) const MAX_FRAGMENTS: usize = 256;
 
 /// Most plain anchors (letters and digits only, up to [`PLAIN_FRAGMENT_BYTES`])
 /// scanned in one response.
-const MAX_PLAIN_FRAGMENTS: usize = 4096;
+pub(crate) const MAX_PLAIN_FRAGMENTS: usize = 4096;
 
 /// Longest plain anchor that skips decoding.
 const PLAIN_FRAGMENT_BYTES: usize = 16;
@@ -40,6 +40,8 @@ pub(crate) struct FragmentScreen {
     pub removed: usize,
     /// Of those removed, how many were dropped unscanned past the work cap.
     pub dropped: usize,
+    /// Of those dropped, how many were plain anchors past their own cap.
+    pub dropped_plain: usize,
 }
 
 /// Screen the fragments of every link destination in `body`.
@@ -71,6 +73,7 @@ fn screen_spans_with(
         matches: Vec::new(),
         removed: 0,
         dropped: 0,
+        dropped_plain: 0,
     };
     if config.bypass {
         return Ok(unchanged());
@@ -85,6 +88,7 @@ fn screen_spans_with(
     let mut cuts: Vec<Range<usize>> = Vec::new();
     let mut capped = false;
     let mut dropped = 0;
+    let mut dropped_plain = 0;
     for token in spans {
         let destination = &body[token.clone()];
         let Some((hash, hash_len)) = find_hash(destination) else {
@@ -123,6 +127,7 @@ fn screen_spans_with(
             // Past the work cap a fragment is not scanned: it is dropped.
             capped = true;
             dropped += 1;
+            dropped_plain += usize::from(plain);
             cuts.push(cut);
             continue;
         }
@@ -168,6 +173,7 @@ fn screen_spans_with(
         matches,
         removed: cuts.len(),
         dropped,
+        dropped_plain,
     })
 }
 
