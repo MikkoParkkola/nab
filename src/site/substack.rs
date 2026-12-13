@@ -15,6 +15,7 @@ use url::Url;
 use super::{SiteContent, SiteMetadata, SiteProvider};
 use crate::content::readability;
 use crate::http_client::AcceleratedClient;
+use crate::waf::{ChallengeKind, is_whole_page_interstitial};
 use crate::{SafeFetchConfig, SafeRequestOptions};
 
 /// Provider for Substack post URLs.
@@ -97,31 +98,11 @@ async fn fetch_html(
 
 /// A browser-challenge interstitial is a sentence or two; a post is hundreds
 /// of words. Below this many extracted characters, a page that also carries an
-/// active challenge marker is the challenge, not the post.
+/// active Cloudflare challenge marker is the challenge, not the post. The
+/// markers come from the shared [`is_whole_page_interstitial`]: script and
+/// attribute markup only, never page text, and not Cloudflare's passive `jsd`
+/// script, which Substack posts, login pages and paywall teasers all load.
 const INTERSTITIAL_MAX_CHARS: usize = 500;
-
-/// Whether `html` loads an ACTIVE Cloudflare interstitial: a `<script>` whose
-/// `src` or body holds the `_cf_chl_opt` settings object, the
-/// `/orchestrate/chl_page/` path or a `cf-chl-` name. Only script elements
-/// count, never text: a post about Cloudflare may quote all three. The passive
-/// `cdn-cgi/challenge-platform/scripts/jsd` script is not a marker either:
-/// Substack sits behind Cloudflare, so ordinary posts, login pages and paywall
-/// teasers all reference it.
-fn has_active_challenge_marker(html: &str) -> bool {
-    let Ok(script) = scraper::Selector::parse("script") else {
-        return false;
-    };
-    scraper::Html::parse_document(html)
-        .select(&script)
-        .any(|element| {
-            let src = element.value().attr("src").unwrap_or_default();
-            let code = element.text().collect::<String>();
-            let loaded = format!("{src}\n{code}").to_ascii_lowercase();
-            ["_cf_chl_opt", "/orchestrate/chl_page/", "cf-chl-"]
-                .iter()
-                .any(|marker| loaded.contains(marker))
-        })
-}
 
 /// `value` as one single-quoted shell word.
 fn shell_quote(value: &str) -> String {
@@ -134,7 +115,9 @@ fn site_content_from_html(html: &str, url: &str) -> Result<SiteContent> {
         .as_ref()
         .map(readability::article_to_markdown)
         .unwrap_or_default();
-    if markdown.chars().count() < INTERSTITIAL_MAX_CHARS && has_active_challenge_marker(html) {
+    if markdown.chars().count() < INTERSTITIAL_MAX_CHARS
+        && is_whole_page_interstitial(&ChallengeKind::Cloudflare, html)
+    {
         // The weekly live probe matches this wording (tests/site_readers_live.rs).
         bail!(
             "Substack served a Cloudflare browser challenge instead of the post: \
@@ -413,7 +396,10 @@ mod tests {
             "</body>",
             "<script>window._cf_chl_opt={cvId:'3'};</script></body>",
         );
-        assert!(has_active_challenge_marker(&html));
+        assert!(is_whole_page_interstitial(
+            &ChallengeKind::Cloudflare,
+            &html
+        ));
         let content = site_content_from_html(&html, url).expect("a real post is not a challenge");
         let text = unescaped(&content.markdown);
         for paragraph in &body {
