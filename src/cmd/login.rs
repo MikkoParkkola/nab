@@ -101,9 +101,9 @@ async fn attempt(
 /// Whether the login flow stopped because 1Password has no login saved for
 /// exactly this host, so a login for a parent domain is worth asking about.
 fn needs_parent_login(error: &anyhow::Error) -> bool {
-    // Stub (MIK-11345 RED): never.
-    let _ = error;
-    false
+    error
+        .chain()
+        .any(|cause| cause.to_string() == "No credentials found in 1Password for this URL")
 }
 
 /// Create HTTP client with cookie support and return cookie header.

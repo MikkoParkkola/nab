@@ -24,8 +24,10 @@ pub fn choose(logins: Vec<SavedLogin>) -> Result<Option<SavedLogin>> {
 /// Which login to use: the first exact-host one wherever it sits in the list,
 /// else the first of the rest (which then needs the user's agreement).
 fn pick_login(checks: &[HostCheck]) -> Option<usize> {
-    // Stub (MIK-11345 RED): the first login, whatever its host check.
-    (!checks.is_empty()).then_some(0)
+    checks
+        .iter()
+        .position(|check| *check == HostCheck::Exact)
+        .or_else(|| (!checks.is_empty()).then_some(0))
 }
 
 /// `Ok` when the login's host check lets it be used, else the refusal.
