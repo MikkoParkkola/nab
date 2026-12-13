@@ -504,9 +504,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
     // Decided before anything is printed, diffed or saved: the server's own
     // text the output will show passes the content screen first, so a refusal
-    // leaves no half-written output or updated baseline behind.
-    let content_type =
-        decide_output_text(&content_type, &response_headers, cfg.show_headers, &cfg.url)?;
+    // leaves no half-written output or updated baseline behind. Only the copy
+    // that is shown is screened (at the point it is shown); the WAF, OCR and
+    // conversion decisions keep using the value the server sent.
+    decide_output_text(&content_type, &response_headers, cfg.show_headers, &cfg.url)?;
 
     let elapsed = start.elapsed();
     let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
@@ -845,21 +846,18 @@ fn extraction_exit_error(
 }
 
 /// The server's own text the output will show, decided up front: the screened
-/// Content-Type (the value every later step uses) and, with `--headers`, every
-/// header value passes the screen now, so a refusing policy ends the fetch
-/// before any output, diff baseline or file is written.
+/// Content-Type and, with `--headers`, every header name and value pass the
+/// screen now, so a refusing policy ends the fetch before any output, diff
+/// baseline or file is written. The returned Content-Type is the copy to
+/// show; decisions keep using the value the server sent.
 fn decide_output_text(
     content_type: &str,
     headers: &[(String, String)],
     show_headers: bool,
     url: &str,
 ) -> Result<String> {
-    // Every header value the output will show passes now (an error ends the
-    // fetch before anything is written), and so does the Content-Type.
     if show_headers {
-        for (name, value) in headers {
-            screen_header_value(name, value, url)?;
-        }
+        header_lines(headers, url)?;
     }
     screen_header_value("Content-Type", content_type, url)
 }
@@ -1466,15 +1464,17 @@ fn json_output(
     saved: Option<(&std::path::Path, usize)>,
 ) -> Result<serde_json::Value> {
     let is_text = matches!(resp.file_output, FileOutput::Text);
+    // The Content-Type is the server's text: screened where it is shown.
+    let content_type = screen_header_value("Content-Type", resp.content_type, url)?;
     let metadata = serde_json::json!({
         "title": if is_text { screen_title(extract_title(resp.raw_text), url) } else { None },
         "content_length": resp.body_len,
-        "content_type": resp.content_type,
+        "content_type": content_type,
     });
     let mut output = serde_json::json!({
         "url": url,
         "status": resp.status.as_u16(),
-        "content_type": resp.content_type,
+        "content_type": content_type,
         "markdown": if is_text { Some(resp.body_text) } else { None },
         "metadata": metadata,
         "elapsed_ms": (resp.elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
@@ -1933,16 +1933,15 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
             ))?;
             if cfg.show_headers {
                 write_stdout_line("\n📋 Headers:")?;
-                for (name, value) in resp.response_headers {
-                    let value = screen_header_value(name, value, &cfg.url)?;
-                    write_stdout_line(&format!("   {name}: {value}"))?;
+                for line in header_lines(resp.response_headers, &cfg.url)? {
+                    write_stdout_line(&format!("   {line}"))?;
                 }
             }
             write_stdout_line(&format!("\n📄 Body: {} bytes", resp.body_len))?;
             if let Some((path, bytes)) = saved {
+                let shown = screen_header_value("Content-Type", resp.content_type, &cfg.url)?;
                 write_stdout_line(&format!(
-                    "💾 Saved {bytes} bytes (unchanged, {}) to {}",
-                    resp.content_type,
+                    "💾 Saved {bytes} bytes (unchanged, {shown}) to {}",
                     path.display()
                 ))?;
             } else if prints_body {
@@ -2011,12 +2010,12 @@ fn screen_header_value(name: &str, value: &str, url: &str) -> Result<String> {
 /// The `name: value` lines `--headers` prints, with both the name and the
 /// value as the server chose them screened.
 fn header_lines(headers: &[(String, String)], url: &str) -> Result<Vec<String>> {
-    // Stub (MIK-8749 RED): names are printed as sent.
     headers
         .iter()
         .map(|(name, value)| {
+            let shown_name = nab::security::guard_server_url(name, "cli_header_name")?;
             Ok(format!(
-                "{name}: {}",
+                "{shown_name}: {}",
                 screen_header_value(name, value, url)?
             ))
         })
