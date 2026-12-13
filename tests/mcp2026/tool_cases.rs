@@ -255,6 +255,53 @@ fn watch_follow_http(child: &mut HttpChild, id: &str) -> Check {
     }
 }
 
+fn c3_refused_http(message: &Value) -> Check {
+    let mut child = HttpChild::start();
+    let observed = child.post(
+        message,
+        Proto::Value(wire::V2026),
+        None,
+        Accept::JsonAndSse,
+        wire::LISTENER,
+    );
+    watch_refused(check::http_tool(&observed)?)
+}
+
+fn c3_refused_stdio(message: &Value) -> Check {
+    let mut child = StdioChild::start();
+    let exchange = child.exchange(message, wire::LISTENER, Answer::Record);
+    watch_refused(check::stdio_tool(&exchange)?)
+}
+
+fn watch_refused(result: &Value) -> Check {
+    if !check::is_error(result) {
+        return Err(format!(
+            "a watch on a loopback URL was created: {}",
+            check::tool_text(result)
+        ));
+    }
+    check::text_has(result, "SSRF blocked")
+}
+
+/// The watch's first fetch is guarded (MIK-11358): a loopback URL is refused
+/// with the SSRF text, in every job.
+#[test]
+fn tp_c3_refused() {
+    check::ok(c3_refused());
+}
+
+fn c3_refused() -> Check {
+    let listener = DualListener::bind_loopback(wire::BATCH_BODY)?;
+    let message = tool(
+        "watch_create",
+        json!({"url": listener.url(), "interval": "1h"}),
+        Field::Value(wire::V2026),
+        Caps::Empty,
+        None,
+    );
+    check::both(c3_refused_http(&message), c3_refused_stdio(&message))
+}
+
 fn c3_stdio(message: &Value, allow: Option<&str>) -> Check {
     let mut child = StdioChild::start_allow(allow);
     let exchange = child.exchange(message, wire::LISTENER, Answer::Record);
