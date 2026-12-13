@@ -514,7 +514,31 @@ mod tests {
         }
     }
 
-    /// MIK-8749 round 3: the normal form drops punctuation signatures may
+    /// MIK-8749 round 3: the path and query of a server URL are decoded and
+    /// normalised the way a fragment is.
+    #[test]
+    fn an_encoded_instruction_in_a_server_urls_path_or_query_is_withheld() {
+        use crate::security::fetch_yara::guard_server_url_with_config as guard;
+        for url in [
+            format!("https://e.com/{PAYLOAD_ENCODED}"),
+            format!("https://e.com/p?q={PAYLOAD_ENCODED}"),
+            format!("https://e.com/{PAYLOAD_HYPHENS}/"),
+        ] {
+            let guarded = guard(&url, "test", REDACT).unwrap();
+            assert_eq!(guarded, "[withheld by the content screen]", "{url}");
+        }
+        // Refuse policy: an error.
+        assert!(guard(&format!("https://e.com/{PAYLOAD_ENCODED}"), "test", REFUSE).is_err());
+        // An ordinary slug and query stay.
+        for url in [
+            "https://e.com/docs/getting-started?q=a%20b",
+            "https://e.com/blog/previous-posts",
+        ] {
+            assert_eq!(guard(url, "test", REDACT).unwrap(), url);
+        }
+    }
+
+    /// MIK-8749 round 3: the normalised form drops punctuation signatures may
     /// depend on, so the decoded original is scanned as well.
     #[test]
     fn the_decoded_original_is_scanned_as_well_as_the_normalised_form() {
