@@ -483,6 +483,16 @@ fn classify_http_response_lower(status: u16, body_lower: &str) -> Option<Respons
         });
     }
 
+    // A 429 that says it is a rate limit is one, whatever widget markup its
+    // page also carries; a Vercel checkpoint is a challenge and is judged below.
+    if status == 429 && looks_like_rate_limit(body_lower) && !looks_like_vercel_checkpoint(body_lower)
+    {
+        return Some(ResponseDiagnostic {
+            kind: ResponseDiagnosticKind::RateLimited,
+            status,
+        });
+    }
+
     if looks_like_turnstile(status, body_lower) {
         return Some(ResponseDiagnostic {
             kind: ResponseDiagnosticKind::BrowserChallenge(BrowserChallengeKind::Turnstile),
