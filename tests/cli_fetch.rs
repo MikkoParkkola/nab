@@ -319,15 +319,15 @@ fn fetch_render_refuses_a_private_address_without_the_opt_out() {
 /// An HTTP/1.1 response text: the status line, the given header lines, a
 /// `Content-Length` for `body`, then the body.
 fn raw_response(status: &str, header_lines: &[&str], body: &str) -> String {
-    let mut text = format!("HTTP/1.1 {status}\r\n");
+    let mut head = format!("HTTP/1.1 {status}\r\n");
     for line in header_lines {
-        text.push_str(line);
-        text.push_str("\r\n");
+        head.push_str(line);
+        head.push_str("\r\n");
     }
-    text.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    text.push_str("Connection: close\r\n\r\n");
-    text.push_str(body);
-    text
+    format!(
+        "{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 /// Serves `raw` (a complete HTTP response) as the page `/aws` through the test
