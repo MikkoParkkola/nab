@@ -596,12 +596,13 @@ fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {
 }
 
 /// What a caller does before each request it sends (the per-domain rate
-/// limit): `fn(&Url) -> BoxFuture<()>`. [`no_pace`] does nothing.
-pub type Pace<'a> = &'a (dyn for<'u> Fn(&'u Url) -> BoxFuture<'u, ()> + Send + Sync);
+/// limit): `fn(&Url) -> BoxFuture<'static, ()>`. The future owns what it
+/// needs (clone an `Arc`); [`no_pace`] does nothing.
+pub type Pace<'a> = &'a (dyn Fn(&Url) -> BoxFuture<'static, ()> + Send + Sync);
 
 /// A [`Pace`] that does not wait.
 #[must_use]
-pub fn no_pace(_url: &Url) -> BoxFuture<'_, ()> {
+pub fn no_pace(_url: &Url) -> BoxFuture<'static, ()> {
     Box::pin(std::future::ready(()))
 }
 

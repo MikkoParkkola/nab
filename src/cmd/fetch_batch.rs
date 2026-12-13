@@ -5,13 +5,16 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
+use bytes::Bytes;
+use reqwest::Method;
 
 use nab::content::ContentRouter;
 use nab::content::budget::{max_tokens_with_output_headroom, truncate_to_budget};
 use nab::content::html::HtmlConversionOptions;
 use nab::rate_limit::DomainRateLimiter;
-use nab::robots::{Hooks, Reason, RobotsCache, Sent, fetch_robots, send_checked};
+use nab::robots::{Checked, Reason, RobotsCache, fetch_checked};
+use nab::{SafeFetchConfig, SafeFetchResponse, SafeRequestOptions};
 
 use super::fetch::{FetchConfig, build_client};
 use crate::OutputFormat;
@@ -126,7 +129,7 @@ struct Gate {
 const ROBOTS_AGENT: &str = "nab";
 
 /// The most redirects a batch entry follows (reqwest's default).
-const MAX_REDIRECTS: usize = 10;
+const MAX_REDIRECTS: u32 = 10;
 
 /// Shared request parameters cloned once and shared across batch tasks via `Arc`.
 #[allow(clippy::struct_excessive_bools)] // Subset of CLI flags for batch requests
@@ -163,161 +166,113 @@ async fn fetch_one_batch_url(
         return serde_json::json!({"url": url, "error": x_article_batch_error()});
     }
 
-    // Redirects are followed here, one hop at a time, so robots.txt is read
-    // for each target (`--no-redirect` returns the 3xx as is). The client is
-    // guarded all the same (MIK-11358): a first URL it refuses ends the entry
-    // before any request, and every redirect target is vetted the same way.
-    let client = match build_client(
+    // The permit comes first: `--parallel` bounds every request of the run,
+    // robots.txt lookups included.
+    let Ok(_permit) = gate.semaphore.acquire().await else {
+        return serde_json::json!({"url": url, "error": "batch stopped"});
+    };
+    let start = Instant::now();
+    let (client, options) = match prepare(&url, params).await {
+        Ok(prepared) => prepared,
+        Err(e) => return serde_json::json!({"url": url, "error": format!("{e:#}")}),
+    };
+    let limiter = std::sync::Arc::clone(&gate.limiter);
+    let pace = move |hop: &url::Url| -> futures::future::BoxFuture<'static, ()> {
+        let domain = super::extract_domain(hop.as_str());
+        let limiter = std::sync::Arc::clone(&limiter);
+        Box::pin(async move { limiter.wait(&domain).await })
+    };
+
+    match fetch_checked(&client, &gate.robots, ROBOTS_AGENT, &url, options, &pace).await {
+        Ok(Checked::Fetched(response)) => response_entry(response, &url, params, start),
+        Ok(Checked::Skipped {
+            url: target,
+            reason,
+        }) => skipped_entry(&url, &target, reason),
+        // `{:#}` keeps the cause chain: an SSRF refusal is the cause of the
+        // send error, and the bare error would hide it.
+        Err(e) => serde_json::json!({"url": url, "error": format!("{e:#}")}),
+    }
+}
+
+/// The guarded client of one entry and the request it sends: the method, the
+/// body, browser headers, cookies, referer and the caller's own headers.
+/// Which of them travel across origins on a redirect is `request_safe`'s call.
+async fn prepare(
+    url: &str,
+    params: &BatchRequestParams,
+) -> Result<(nab::AcceleratedClient, SafeRequestOptions)> {
+    use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderName, HeaderValue, REFERER};
+
+    let client = build_client(
         true,
         params.proxy.as_deref(),
         params.tor,
         &params.ssrf_policy,
-    ) {
-        Ok(c) => c,
-        Err(e) => return serde_json::json!({"url": url, "error": e.to_string()}),
-    };
-    if let Err(e) = client.check_url(&url) {
-        return serde_json::json!({"url": url, "error": e.to_string()});
+    )?;
+    let mut headers = client.profile().await.to_headers();
+    let cookie = super::resolve_cookie_header(&params.cookies, &super::extract_domain(url));
+    if !cookie.is_empty() {
+        headers.insert(COOKIE, HeaderValue::from_str(&cookie)?);
     }
-    let vet = |next: &str| client.check_url(next);
-    let pace = |target: String| async move {
-        gate.limiter.wait(&super::extract_domain(&target)).await;
-    };
-
-    // robots.txt is asked before the entry takes a page slot.
-    let http = client.inner();
-    let verdict = gate
-        .robots
-        .check(&url, ROBOTS_AGENT, |robots_url| async move {
-            pace(robots_url.clone()).await;
-            fetch_robots(http, &robots_url, &vet).await
-        })
-        .await;
-    if let nab::robots::Verdict::Skipped(reason) = verdict {
-        return skipped_entry(&url, &url, reason);
-    }
-    let Ok(_permit) = gate.semaphore.acquire().await else {
-        return serde_json::json!({"url": url, "error": "batch stopped"});
-    };
-
-    let start = Instant::now();
-    let profile = client.profile().await;
-    let domain = super::extract_domain(&url);
-    let cookie_header = super::resolve_cookie_header(&params.cookies, &domain);
-    let max_redirects = if params.no_redirect { 0 } else { MAX_REDIRECTS };
-
-    let build = |target: &str, hop: nab::robots::Hop| {
-        hop_request(
-            client.inner(),
-            params,
-            &profile,
-            &cookie_header,
-            target,
-            hop,
-        )
-    };
-
-    let sent = send_checked(
-        &gate.robots,
-        ROBOTS_AGENT,
-        client.inner(),
-        &url,
-        max_redirects,
-        build,
-        Hooks { pace, vet },
-    )
-    .await;
-
-    match sent {
-        Sent::Skipped {
-            url: target,
-            reason,
-        } => skipped_entry(&url, &target, reason),
-        Sent::Response(response) => response_entry(response, &url, params, start).await,
-        // `{:#}` keeps the cause chain: an SSRF refusal is the cause of the
-        // send error, and the bare error would hide it.
-        Sent::Failed(e) => serde_json::json!({"url": url, "error": format!("{e:#}")}),
-    }
-}
-
-/// The request for one hop of a batch entry. A redirect that is not 307/308
-/// is a plain GET; credentials travel only to the origin they were meant for.
-fn hop_request(
-    client: &reqwest::Client,
-    params: &BatchRequestParams,
-    profile: &nab::BrowserProfile,
-    cookie_header: &str,
-    target: &str,
-    hop: nab::robots::Hop,
-) -> reqwest::RequestBuilder {
-    let method = if hop.keep_method {
-        params.method.to_uppercase()
-    } else {
-        "GET".to_string()
-    };
-    let mut request = match method.as_str() {
-        "POST" => client.post(target),
-        "PUT" => client.put(target),
-        "PATCH" => client.patch(target),
-        "DELETE" => client.delete(target),
-        "HEAD" => client.head(target),
-        _ => client.get(target),
-    };
-
-    if let Some(body_data) = params.data.as_ref().filter(|_| hop.keep_method) {
-        request = request.body(body_data.clone());
-        if !params
-            .custom_headers
-            .iter()
-            .any(|h| h.to_lowercase().starts_with("content-type"))
-        {
-            request = request.header("Content-Type", "application/json");
-        }
-    }
-
-    request = request.headers(profile.to_headers());
-    if !cookie_header.is_empty() && hop.same_origin {
-        request = request.header("Cookie", cookie_header);
-    }
-
     if params.auto_referer
-        && let Some(referer) = super::build_referer(target)
+        && let Some(referer) = super::build_referer(url)
     {
-        request = request.header("Referer", referer);
+        headers.insert(REFERER, HeaderValue::from_str(&referer)?);
     }
-
-    for header_str in &params.custom_headers {
-        let parts: Vec<&str> = header_str.splitn(2, ':').collect();
-        if parts.len() == 2 {
-            let name = parts[0].trim();
-            let private = ["cookie", "authorization", "proxy-authorization"]
-                .iter()
-                .any(|p| name.eq_ignore_ascii_case(p));
-            if hop.same_origin || !private {
-                request = request.header(name, parts[1].trim());
-            }
+    for header in &params.custom_headers {
+        if let Some((name, value)) = header.split_once(':') {
+            let invalid = || format!("Invalid header '{header}'");
+            headers.insert(
+                HeaderName::from_bytes(name.trim().as_bytes()).with_context(invalid)?,
+                HeaderValue::from_str(value.trim()).with_context(invalid)?,
+            );
         }
     }
-    request
+    let body = params.data.as_ref().map(|data| Bytes::from(data.clone()));
+    if body.is_some() && !headers.contains_key(CONTENT_TYPE) {
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    }
+    let method = match params.method.to_uppercase().as_str() {
+        "POST" => Method::POST,
+        "PUT" => Method::PUT,
+        "PATCH" => Method::PATCH,
+        "DELETE" => Method::DELETE,
+        "HEAD" => Method::HEAD,
+        _ => Method::GET,
+    };
+    let options = SafeRequestOptions {
+        method,
+        headers,
+        body,
+        config: SafeFetchConfig {
+            // `--no-redirect` returns the 3xx as it is.
+            max_redirects: if params.no_redirect { 0 } else { MAX_REDIRECTS },
+            prefer_markdown: false,
+            ..SafeFetchConfig::default()
+        },
+        ssrf_policy: params.ssrf_policy.clone(),
+    };
+    Ok((client, options))
 }
 
 /// The JSON entry for a response that came back.
-async fn response_entry(
-    response: reqwest::Response,
+fn response_entry(
+    response: SafeFetchResponse,
     url: &str,
     params: &BatchRequestParams,
     start: Instant,
 ) -> serde_json::Value {
     let elapsed = start.elapsed();
-    let status = response.status().as_u16();
+    let status = response.status.as_u16();
     let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("text/html")
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map_or("text/html", |(_, value)| value.as_str())
         .to_string();
 
-    let body_bytes = response.bytes().await.unwrap_or_default();
+    let body_bytes = response.body;
     let body_len = body_bytes.len();
     let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
 
