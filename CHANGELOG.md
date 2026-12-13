@@ -91,11 +91,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An AWS WAF Challenge or CAPTCHA that the response declares in its
   `x-amzn-waf-action` header is now treated as a challenge even when the page
-  has no `gokuProps` to replay, and whatever the content type: a script or XHR
-  client gets a 202 or 405 with that header and no interstitial, and `nab fetch`
-  used to return it as content. It gets the same named error, or browser
+  has no `gokuProps` to replay, and whatever the content type. AWS sends its
+  interstitial script only when the request accepts `text/html`; otherwise the
+  response is the status (202 or 405) and the header, and `nab fetch` used to
+  return that as content. It gets the same named error, or browser
   render, as a Cloudflare or DataDome challenge. The header is read without
-  `--headers`. A page with `gokuProps` is replayed as before.
+  `--headers`. A page with `gokuProps` is replayed as before. When `nab fetch`
+  judges a detected challenge, a body that cannot be converted to text now
+  counts as having no text (it used to stop the fetch with the conversion
+  error); a page that is let through still reports that error.
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
   content" or a "vendor not implemented" line. With a CDP endpoint configured
