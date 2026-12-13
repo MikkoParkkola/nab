@@ -1338,6 +1338,24 @@ fn gate_page_is_whole(markdown: &str) -> bool {
     GATE_WORDS.iter().any(|word| lower.contains(word))
 }
 
+/// Whether the classification asks for a render: a thin, obfuscated or shell
+/// page always does; a challenge or a login wall only when it is the whole page
+/// (`gate_is_whole_page`), so a content page that carries a widget or a sign-in
+/// form keeps its result. A final verdict (401, 403, 429) never does.
+fn class_wants_render(classification: &ResponseClassification, gate_is_whole_page: bool) -> bool {
+    if !classification.wants_render() {
+        return false;
+    }
+    let beyond_gate = [
+        ResponseClass::ThinContent,
+        ResponseClass::ObfuscatedContent,
+        ResponseClass::JsShell,
+    ]
+    .into_iter()
+    .any(|class| classification.has_class(class));
+    beyond_gate || gate_is_whole_page
+}
+
 /// Decide the class-driven route for one fetch. `gate_is_whole_page` is whether
 /// a challenge or a login wall is the whole page (a WAF-detected whole-page
 /// interstitial, or a page this short: [`gate_page_is_whole`]); only then may a
@@ -1354,19 +1372,10 @@ fn class_route(
     markdown_output: bool,
     render: &RenderAvailability,
 ) -> ClassRoute {
-    if mode != WafMode::Auto || !markdown_output || !classification.wants_render() {
-        return ClassRoute::Continue;
-    }
-    let beyond_gate = [
-        ResponseClass::ThinContent,
-        ResponseClass::ObfuscatedContent,
-        ResponseClass::JsShell,
-    ]
-    .into_iter()
-    .any(|class| classification.has_class(class));
-    // A challenge or a login wall renders only when it is the whole page: a
-    // content page that carries a widget or a sign-in form keeps its result.
-    if !beyond_gate && !gate_is_whole_page {
+    if mode != WafMode::Auto
+        || !markdown_output
+        || !class_wants_render(classification, gate_is_whole_page)
+    {
         return ClassRoute::Continue;
     }
     match render {
@@ -1387,8 +1396,9 @@ const CDP_SETUP_STEP: &str = "set NAB_BROWSER_CDP_WS to a local Chrome DevTools 
 const CLASS_RENDER_LEAD: &str = "If this page needs JavaScript or a sign-in to show its content,";
 
 /// Whether the render gave the page back: it holds more text than the plain
-/// fetch did, and as rendered it no longer classifies as a page that needs a
-/// render (a login wall, a shell and a challenge all still do).
+/// fetch did, no final verdict shows on it, and by the same rule that sent it
+/// to the browser it no longer needs a render (a rendered login wall or shell
+/// still does; a readable article with an incidental widget does not).
 fn render_recovered(page: &super::browser::RenderedPage, plain_chars: usize) -> bool {
     let chars = page.markdown.trim().chars().count();
     if chars == 0 || chars <= plain_chars {
@@ -1400,9 +1410,11 @@ fn render_recovered(page: &super::browser::RenderedPage, plain_chars: usize) -> 
         content_type: Some("text/html"),
         html_len: page.html.len(),
         markdown: &page.markdown,
-        quality: None,
+        quality: page.quality.as_ref(),
     };
-    !classify_fetch(rendered).wants_render()
+    let classification = classify_fetch(rendered);
+    !classification.has_terminal()
+        && !class_wants_render(&classification, gate_page_is_whole(&page.markdown))
 }
 
 /// Run a class-driven route. The render prints nothing; its page goes back to
