@@ -110,7 +110,7 @@ fn stream_help() {
         .success()
         .stdout(predicate::str::contains("Stream media"))
         .stdout(predicate::str::contains("<SOURCE>"))
-        .stdout(predicate::str::contains("<ID>"))
+        .stdout(predicate::str::contains("[ID]"))
         .stdout(predicate::str::contains("--quality"));
 }
 
