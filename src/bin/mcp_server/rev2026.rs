@@ -366,7 +366,10 @@ fn sampling_advertised(message: &Value) -> bool {
 mod ingress_tests {
     use super::*;
 
-    /// The 2026 `tools/call` for a fetch of an X Article.
+    /// The 2026 `tools/call` for a fetch of an X Article with `tor: true`.
+    /// The tor refusal comes right after the access check and before any
+    /// render, so the call never starts a browser: access decides which
+    /// refusal comes back.
     fn article_call() -> Value {
         json!({
             "jsonrpc": "2.0",
@@ -374,7 +377,7 @@ mod ingress_tests {
             "method": "tools/call",
             "params": {
                 "name": "fetch",
-                "arguments": { "url": "https://x.com/i/article/1234567890" },
+                "arguments": { "url": "https://x.com/i/article/1234567890", "tor": true },
                 "_meta": { PROTO: V2026 },
             },
         })
@@ -398,7 +401,8 @@ mod ingress_tests {
     async fn the_stdio_ingress_is_the_local_operator() {
         let dir = tempfile::tempdir().unwrap();
         let out = text_of(hook(&dir).stdio(&article_call(), true).await);
-        assert!(!out.is_empty() && !out.contains("local-only"), "{out}");
+        assert!(out.contains("cannot go through tor"), "{out}");
+        assert!(!out.contains("local-only"), "{out}");
     }
 
     #[tokio::test]
@@ -410,5 +414,6 @@ mod ingress_tests {
         let answer = hook(&dir).http(&http::Method::POST, &headers, &body).await;
         let out = text_of(answer);
         assert!(out.contains("local-only"), "{out}");
+        assert!(!out.contains("cannot go through tor"), "{out}");
     }
 }

@@ -217,6 +217,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn script_and_style_text_is_not_an_article_body() {
+        for hidden in [
+            "<script>var payload = 'long enough to pass a length check';</script>",
+            "<style>.article { color: red; margin: 0 auto; padding: 12px }</style>",
+        ] {
+            let html = format!(r#"<div data-testid="twitterArticleRichTextView">{hidden}</div>"#);
+            let err = check_article_dom(&html).unwrap_err().to_string();
+            assert!(err.contains("no article body"), "{err}");
+        }
+    }
+
+    #[test]
+    fn readable_text_next_to_a_script_still_counts() {
+        let html = r#"<div data-testid="twitterArticleRichTextView"><script>x()</script><p>The body of the article, long enough.</p></div>"#;
+        check_article_dom(html).unwrap();
+    }
+
+    #[test]
     fn an_empty_article_element_is_not_an_article() {
         let html = r#"<main><div data-testid="twitterArticleRichTextView"></div></main>"#;
         let err = check_article_dom(html).unwrap_err().to_string();

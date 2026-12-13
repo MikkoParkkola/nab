@@ -3291,10 +3291,30 @@ mod tests {
         )
         .await
         .expect("must fail fast, not touch the network");
-        assert_eq!(
-            outcome.unwrap_err().to_string(),
-            nab::url_class::X_ARTICLE_REMEDY
-        );
+        let Err(refusal) = outcome else {
+            panic!("an article must be refused, not fetched");
+        };
+        assert_eq!(refusal.to_string(), nab::url_class::X_ARTICLE_REMEDY);
+    }
+
+    #[test]
+    fn an_article_read_names_every_option_it_cannot_honour() {
+        let mut cfg = base_cfg();
+        cfg.method = "POST".into();
+        cfg.data = Some("x=1".into());
+        cfg.custom_headers = vec!["A: b".into()];
+        cfg.no_redirect = true;
+        cfg.tor = true;
+        let message = article_blocker(&cfg, None).expect("these are all refused");
+        for option in [
+            "--method",
+            "--data",
+            "--add-header",
+            "--no-redirect",
+            "--tor",
+        ] {
+            assert!(message.contains(option), "{option} missing from: {message}");
+        }
     }
 
     #[test]
