@@ -831,6 +831,53 @@ mod tests {
         assert_eq!(prios[2], Priority::P3);
     }
 
+    // ── heading lines without blank lines around them (MIK-11376) ─────────────
+
+    #[test]
+    fn parse_blocks_splits_a_heading_line_out_of_a_paragraph() {
+        // html2md writes blocks with single newlines.
+        let blocks = parse_blocks("# Title\nintro line\n## Section\nbody line one\nbody line two");
+        let kinds: Vec<_> = blocks.iter().map(|b| b.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                BlockKind::Heading(1),
+                BlockKind::Paragraph,
+                BlockKind::Heading(2),
+                BlockKind::Paragraph,
+            ]
+        );
+        assert_eq!(blocks[3].text, "body line one\nbody line two");
+    }
+
+    #[test]
+    fn parse_blocks_keeps_hash_lines_inside_a_fence_in_the_code_block() {
+        let blocks = parse_blocks("intro\n```\n# not a heading\ncode\n```\nafter");
+        let kinds: Vec<_> = blocks.iter().map(|b| b.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![BlockKind::Paragraph, BlockKind::CodeBlock, BlockKind::Paragraph]
+        );
+        assert!(blocks[1].text.contains("# not a heading"));
+    }
+
+    #[test]
+    fn parse_blocks_does_not_split_on_a_hash_line_in_an_indented_code_block() {
+        // Four spaces or a tab make it code, not a heading.
+        for md in ["intro\n    # not a heading\nmore", "intro\n\t# not a heading\nmore"] {
+            let blocks = parse_blocks(md);
+            assert_eq!(blocks.len(), 1, "{md:?} must stay one block");
+            assert_eq!(blocks[0].kind, BlockKind::Paragraph);
+        }
+    }
+
+    #[test]
+    fn parse_blocks_does_not_split_on_hashes_that_are_not_a_heading() {
+        for md in ["intro\n#hashtag text\nmore", "intro\n####### seven\nmore"] {
+            assert_eq!(parse_blocks(md).len(), 1, "{md:?} must stay one block");
+        }
+    }
+
     // ── truncate_to_budget ────────────────────────────────────────────────────
 
     #[test]
