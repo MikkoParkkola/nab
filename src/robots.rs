@@ -589,7 +589,7 @@ impl RobotsCache {
 fn expiry(ttl: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(ttl)
-        .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 3600))
+        .unwrap_or_else(|| now + Duration::from_hours(100 * 365 * 24))
 }
 
 /// Make room for one more origin: drop the expired ones, then the one that
