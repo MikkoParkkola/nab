@@ -324,6 +324,16 @@ pub fn guard_fetch_body(
     body: &str,
     config: &FetchGuardConfig,
 ) -> Result<GuardedBody, YaraEngineError> {
+    guard_fetch_body_with(body, config, false)
+}
+
+/// [`guard_fetch_body`], with `injection_elsewhere` set when another screen
+/// already found an injection on the page (see [`redact_body_with`]).
+pub(crate) fn guard_fetch_body_with(
+    body: &str,
+    config: &FetchGuardConfig,
+    injection_elsewhere: bool,
+) -> Result<GuardedBody, YaraEngineError> {
     if config.bypass {
         tracing::warn!("NAB_YARA_BYPASS=1 active; fetch-time YARA-X guard bypassed");
         return Ok(GuardedBody {
@@ -354,7 +364,7 @@ pub fn guard_fetch_body(
 
     match config.action {
         FetchGuardAction::Redact => {
-            let (body, screen) = redact_body(body, &report.matches);
+            let (body, screen) = redact_body_with(body, &report.matches, injection_elsewhere);
             Ok(GuardedBody {
                 body,
                 report,
@@ -438,9 +448,20 @@ pub(crate) fn sanitized_banner(matches: &[SignatureMatch]) -> String {
 }
 
 fn redact_body(body: &str, matches: &[SignatureMatch]) -> (String, ScreenStats) {
+    redact_body_with(body, matches, false)
+}
+
+/// [`redact_body`], with `injection_elsewhere` set when something outside this
+/// scan (a hidden URL fragment) already counts as an injection on the page, so
+/// no code example is kept as documentation.
+fn redact_body_with(
+    body: &str,
+    matches: &[SignatureMatch],
+    injection_elsewhere: bool,
+) -> (String, ScreenStats) {
     let bytes = body.as_bytes();
     let fences = closed_fences(bytes);
-    let injection = matches.iter().any(|m| m.category == "prompt_injection");
+    let injection = injection_elsewhere || matches.iter().any(|m| m.category == "prompt_injection");
     let mut held = Vec::new();
     let (mut warned, mut redacted) = (Vec::new(), Vec::new());
     for signature in matches {

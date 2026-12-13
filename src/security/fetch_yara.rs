@@ -145,7 +145,14 @@ pub(crate) fn screen_server_text(
     url: &str,
     config: FetchGuardConfig,
 ) -> Result<Screened> {
-    let guarded = crate::security::yara_engine::guard_fetch_body(body, &config)?;
+    // Fragments first: a hidden instruction anywhere counts as an injection on
+    // the page, so the body guard keeps no code example as documentation.
+    let fragments = crate::security::hidden_channels::screen_fragments(body, config)?;
+    let guarded = crate::security::yara_engine::guard_fetch_body_with(
+        &fragments.text,
+        &config,
+        fragments.removed > 0,
+    )?;
     audit_guard_result(&guarded, surface, url);
     let mut notices = Vec::new();
     notices.extend(crate::security::yara_engine::sanitize_notice(
@@ -158,8 +165,7 @@ pub(crate) fn screen_server_text(
             notices,
         });
     }
-    let fragments = crate::security::hidden_channels::screen_fragments(&guarded.body, config)?;
-    let mut text = fragments.text;
+    let mut text = guarded.body;
     if fragments.removed > 0 {
         tracing::warn!(
             surface,
