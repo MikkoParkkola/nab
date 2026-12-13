@@ -91,6 +91,41 @@ pub fn resolve_cookie_source(browser: &str) -> nab::CookieSource {
     nab::CookieSource::from_browser_name(browser)
 }
 
+/// An X Article is filled in by the logged-in page, so a response that came
+/// from one (a link that only redirects there) is the empty shell: refuse it
+/// with the remedy. RED stub: refuses nothing.
+pub(crate) fn refuse_article_landing(_final_url: &str) -> anyhow::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod article_landing_tests {
+    use super::refuse_article_landing;
+
+    #[test]
+    fn a_response_that_landed_on_an_article_is_refused_with_the_remedy() {
+        for url in [
+            "https://x.com/i/article/123",
+            "https://twitter.com/i/article/1?s=2",
+            "https://mobile.twitter.com/i/article/3/",
+        ] {
+            let err = refuse_article_landing(url).unwrap_err().to_string();
+            assert_eq!(err, nab::url_class::X_ARTICLE_REMEDY, "{url}");
+        }
+    }
+
+    #[test]
+    fn any_other_landing_is_fine() {
+        for url in [
+            "https://x.com/home",
+            "https://x.com/u/status/1",
+            "https://example.com/i/article/1",
+        ] {
+            refuse_article_landing(url).unwrap();
+        }
+    }
+}
+
 /// Return `Some(s)` if non-empty, `None` otherwise.
 ///
 /// Useful when passing optional cookie/header strings to APIs that take `Option<&str>`.
