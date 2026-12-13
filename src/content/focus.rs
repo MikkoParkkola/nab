@@ -203,7 +203,7 @@ fn is_bare_fence(line: &str) -> bool {
         .is_some_and(|c| trimmed.trim_start_matches(c).is_empty())
 }
 
-/// The level of a setext heading, by the CommonMark rule: a run of three or
+/// The level of a setext heading, by the `CommonMark` rule: a run of three or
 /// more `=` (level 1) or `-` (level 2), with only spaces around it, directly
 /// under a text line. A blank line above it, or a line that is itself a rule,
 /// makes it a thematic break instead.
@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(split_sections(tilde).len(), 2);
     }
 
-    /// CommonMark: three or more `=` or `-` directly under a text line.
+    /// `CommonMark`: three or more `=` or `-` directly under a text line.
     #[test]
     fn setext_underlines_follow_the_commonmark_rule() {
         let short = split_sections("Intro.\nPart\n---\nBody.");
