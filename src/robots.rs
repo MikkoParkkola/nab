@@ -254,9 +254,10 @@ pub fn normalise_url_path(path: &str) -> String {
 /// dropped.
 #[must_use]
 pub fn robots_text(body: &[u8], truncated: bool) -> String {
-    let kept = if truncated && body.last() != Some(&b'\n') {
+    let line_end = |b: &u8| matches!(b, b'\n' | b'\r');
+    let kept = if truncated && !body.last().is_some_and(line_end) {
         body.iter()
-            .rposition(|&b| b == b'\n')
+            .rposition(line_end)
             .map_or(&body[..0], |end| &body[..=end])
     } else {
         body
