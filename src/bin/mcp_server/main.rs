@@ -225,6 +225,12 @@ fn fetch_batch_output_schema() -> ToolOutputSchema {
         "timing_ms".into(),
         number_prop("Per-URL round-trip time in milliseconds"),
     );
+    item_props.insert(
+        "skipped".into(),
+        string_prop(
+            "Why the URL was not requested: `robots.txt` (disallowed) or `robots.txt unreachable`; present only then",
+        ),
+    );
 
     let mut results_items = serde_json::Map::new();
     results_items.insert("type".into(), "object".into());
