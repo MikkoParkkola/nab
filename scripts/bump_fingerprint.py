@@ -41,30 +41,34 @@ def firefox_lines(payload):
     return newest, [f'{INDENT}"{newest - i}.0".into(),' for i in range(FIREFOX_KEEP)]
 
 
-LIST_CLOSER = "            ],\n"
+CLOSING_LINE = re.compile(r"^ {12}\],[ \t]*(?://[^\n]*)?\n", re.MULTILINE)
 
 
-def replace_list(source, field, lines):
-    """Replace one list body: the lines between its `vec![` and the next `],`.
+def replace_list(source, field, lines, next_field):
+    """Replace one list body: the lines between its `vec![` and its closing line.
 
-    The list must appear exactly once and have its own closer, or the run
-    stops: a bump that cannot find a field must fail, not edit around it.
+    The closing line is `],` alone, or followed by a comment. The list must
+    appear exactly once, have a closing line, and be followed by the list named
+    `next_field`, or the run stops: a bump that cannot find a field where it
+    expects one must fail, not edit around it.
     """
     opener = f"            {field}: vec![\n"
     found = source.count(opener)
     if found != 1:
         raise SystemExit(f"{field}: expected exactly one list, found {found}")
     start = source.index(opener) + len(opener)
-    end = source.find(LIST_CLOSER, start)
-    if end < 0:
+    closing = CLOSING_LINE.search(source, start)
+    if closing is None:
         raise SystemExit(f"{field}: the list has no closing line")
-    return source[:start] + "\n".join(lines) + "\n" + source[end:]
+    if not source.startswith(f"            {next_field}: vec![\n", closing.end()):
+        raise SystemExit(f"{field}: the list is not followed by {next_field}")
+    return source[:start] + "\n".join(lines) + "\n" + source[closing.start() :]
 
 
 def rewrite(source, chrome, firefox):
     """The source with the Chrome and Firefox lists replaced, Safari untouched."""
-    source = replace_list(source, "chrome", chrome)
-    return replace_list(source, "firefox", firefox)
+    source = replace_list(source, "chrome", chrome, "firefox")
+    return replace_list(source, "firefox", firefox, "safari")
 
 
 def main(argv):
