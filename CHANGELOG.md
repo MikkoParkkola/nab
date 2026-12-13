@@ -114,8 +114,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports a login the site rejects (the login form shown again, an error
   status) as an error.
 
+### Deprecated
+
+- Giving a URL together with `nab fetch --batch FILE`. The URL has always been
+  ignored in batch mode (it was only there because the command line required
+  one); it still works and now prints `a URL with --batch is ignored; drop it`
+  on stderr. The next major release refuses the combination (MIK-11366).
+
 ### Fixed
 
+- `nab fetch --batch urls.txt` now works as the README documents it, with no
+  URL on the command line. Before, clap refused it unless a placeholder URL was
+  also given, which batch mode ignored (MIK-11366).
 - An AWS WAF Challenge or CAPTCHA that the response declares in its
   `x-amzn-waf-action` header is now treated as a challenge even when the page
   has no `gokuProps` to replay, and whatever the content type. AWS sends its

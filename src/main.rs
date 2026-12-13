@@ -111,8 +111,9 @@ enum OverlayStyleArg {
 enum Commands {
     /// Fetch a URL (token-optimized output available)
     Fetch {
-        /// URL to fetch
-        url: String,
+        /// URL to fetch (not used with --batch)
+        #[arg(required_unless_present = "batch")]
+        url: Option<String>,
 
         /// Show response headers
         #[arg(short = 'H', long)]
@@ -1100,6 +1101,17 @@ async fn run_cli() -> Result<()> {
                 allow_private_ip,
                 ..
             } => {
+                // Clap requires a URL unless --batch is given. A URL together
+                // with --batch is ignored, as it always was, with a notice:
+                // scripts had to pass one before this release.
+                let url = match (url, &batch) {
+                    (Some(_), Some(_)) => {
+                        diag!("a URL with --batch is ignored; drop it");
+                        String::new()
+                    }
+                    (Some(url), None) => url,
+                    (None, _) => String::new(),
+                };
                 let ssrf_policy = nab::SsrfPolicy::from_env()
                     .with_allow_private(allow_private_ips)
                     .with_allowlist_entries(allow_private_ip.iter());

@@ -80,7 +80,7 @@ fn fetch_help() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Fetch a URL"))
-        .stdout(predicate::str::contains("<URL>"))
+        .stdout(predicate::str::contains("[URL]"))
         .stdout(predicate::str::contains("--cookies"))
         .stdout(predicate::str::contains("--no-spa"))
         .stdout(predicate::str::contains("--remote-fallback"))
