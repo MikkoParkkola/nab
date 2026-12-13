@@ -313,11 +313,14 @@ mod batch {
         ] {
             command.env_remove(name);
         }
+        // `fetch` still demands a URL next to `--batch` (cli_fetch.rs does the
+        // same); batch mode ignores it.
         command
             .args(["fetch", "--batch"])
             .arg(&file)
             .args(["--cookies", "none", "--no-save"])
             .args(extra)
+            .arg("https://example.invalid/unused")
             .timeout(Duration::from_secs(60));
         let output = command.output().expect("run nab");
         let text = format!(

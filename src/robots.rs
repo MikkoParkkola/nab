@@ -434,6 +434,127 @@ fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {
     }
 }
 
+/// Fetch a robots.txt with a client that does not follow redirects: follow up
+/// to [`MAX_ROBOTS_REDIRECTS`] hops here, read at most [`MAX_ROBOTS_BYTES`].
+pub async fn fetch_robots(client: &reqwest::Client, url: &str) -> Fetched {
+    let mut target = url.to_string();
+    for _ in 0..=MAX_ROBOTS_REDIRECTS {
+        let Ok(mut response) = client.get(&target).send().await else {
+            return Fetched::Unreachable;
+        };
+        match classify_status(response.status().as_u16()) {
+            StatusClass::Body => {
+                let mut body = Vec::new();
+                while body.len() <= MAX_ROBOTS_BYTES {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                        Ok(None) => break,
+                        Err(_) => return Fetched::Unreachable,
+                    }
+                }
+                return Fetched::Body(robots_text(&body));
+            }
+            StatusClass::Redirect => {
+                let next = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| response.url().join(v).ok());
+                match next {
+                    Some(next) => target = next.to_string(),
+                    None => return Fetched::Unavailable,
+                }
+            }
+            StatusClass::Unavailable => return Fetched::Unavailable,
+            StatusClass::Unreachable => return Fetched::Unreachable,
+        }
+    }
+    Fetched::Unavailable // more than five redirects: as if there were none
+}
+
+/// Where a redirect hop stands, for the caller that builds its request.
+#[derive(Debug, Clone, Copy)]
+pub struct Hop {
+    /// Same origin as the first request: credentials may travel.
+    pub same_origin: bool,
+    /// 307/308: the method and body stay; otherwise the hop is a plain GET.
+    pub keep_method: bool,
+}
+
+/// What [`send_checked`] came to.
+pub enum Sent {
+    Response(reqwest::Response),
+    /// Skipped before requesting `url` (the first URL or a redirect target).
+    Skipped {
+        url: String,
+        reason: Reason,
+    },
+    Failed(reqwest::Error),
+}
+
+/// Send a request on an automated path: robots.txt is checked for the first
+/// URL and again for every redirect target, on the target's own origin, and a
+/// disallowed target is not requested. `client` must not follow redirects;
+/// `max_redirects` 0 returns a 3xx as is. `pace` runs before each request
+/// (the per-domain rate limit), robots.txt requests included.
+pub async fn send_checked<B, P, PF>(
+    cache: &RobotsCache,
+    agent: &str,
+    client: &reqwest::Client,
+    url: &str,
+    max_redirects: usize,
+    build: B,
+    pace: P,
+) -> Sent
+where
+    B: Fn(&str, Hop) -> reqwest::RequestBuilder,
+    P: Fn(String) -> PF,
+    PF: Future<Output = ()>,
+{
+    let first = url.to_string();
+    let mut target = first.clone();
+    let mut hop = Hop {
+        same_origin: true,
+        keep_method: true,
+    };
+    for followed in 0..=max_redirects {
+        let robots_fetch = |robots_url: String| async {
+            pace(robots_url.clone()).await;
+            fetch_robots(client, &robots_url).await
+        };
+        if let Verdict::Skipped(reason) = cache.check(&target, agent, robots_fetch).await {
+            return Sent::Skipped {
+                url: target,
+                reason,
+            };
+        }
+        pace(target.clone()).await;
+        let response = match build(&target, hop).send().await {
+            Ok(response) => response,
+            Err(e) => return Sent::Failed(e),
+        };
+        let status = response.status();
+        if followed == max_redirects || !status.is_redirection() {
+            return Sent::Response(response);
+        }
+        let Some(next) = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| response.url().join(v).ok())
+        else {
+            return Sent::Response(response);
+        };
+        hop = Hop {
+            same_origin: origin_and_path(first.as_str()).map(|o| o.0)
+                == origin_and_path(next.as_str()).map(|o| o.0),
+            keep_method: matches!(status.as_u16(), 307 | 308),
+        };
+        target = next.to_string();
+    }
+    unreachable!("the loop returns on its last pass")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

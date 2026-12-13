@@ -11,6 +11,7 @@ use nab::content::ContentRouter;
 use nab::content::budget::{max_tokens_with_output_headroom, truncate_to_budget};
 use nab::content::html::HtmlConversionOptions;
 use nab::rate_limit::DomainRateLimiter;
+use nab::robots::{Reason, RobotsCache, Sent, fetch_robots, send_checked};
 
 use super::fetch::{FetchConfig, build_client};
 use crate::OutputFormat;
@@ -53,6 +54,15 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
     )));
     let mut handles = Vec::new();
 
+    // One robots.txt answer per origin for the whole run, an unreachable one
+    // included: the run does not ask a server that failed once again.
+    let run = Duration::from_secs(24 * 60 * 60);
+    let gate = Arc::new(Gate {
+        semaphore,
+        limiter,
+        robots: RobotsCache::new(run, run),
+    });
+
     let shared = std::sync::Arc::new(BatchRequestParams {
         cookies: cfg.cookies.clone(),
         method: cfg.method.clone(),
@@ -68,21 +78,11 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
     });
 
     for url in urls {
-        let sem = semaphore.clone();
-        let lim = limiter.clone();
+        let gate = gate.clone();
         let params = shared.clone();
-
-        let handle = tokio::spawn(async move {
-            let _permit = sem.acquire().await.unwrap();
-
-            // Per-domain rate limiting: avoid hammering the same host.
-            let domain = super::extract_domain(&url);
-            lim.wait(&domain).await;
-
-            fetch_one_batch_url(url, &params).await
-        });
-
-        handles.push(handle);
+        handles.push(tokio::spawn(async move {
+            fetch_one_batch_url(url, &params, &gate).await
+        }));
     }
 
     let mut results = Vec::new();
@@ -95,15 +95,37 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
 
     print_batch_results(&results, cfg.format, cfg.show_body, cfg.max_body);
 
-    let success_count = results.iter().filter(|r| r.get("error").is_none()).count();
+    let skipped_count = results
+        .iter()
+        .filter(|r| r.get("skipped").is_some())
+        .count();
+    let success_count = results
+        .iter()
+        .filter(|r| r.get("error").is_none() && r.get("skipped").is_none())
+        .count();
     diag!(
-        "\n📦 Batch complete: {}/{} succeeded",
+        "\n📦 Batch complete: {}/{} succeeded, {} skipped",
         success_count,
-        results.len()
+        results.len(),
+        skipped_count
     );
 
     Ok(())
 }
+
+/// What the batch tasks share: the concurrency limit, the per-domain pacing
+/// and the robots.txt answers.
+struct Gate {
+    semaphore: std::sync::Arc<tokio::sync::Semaphore>,
+    limiter: std::sync::Arc<DomainRateLimiter>,
+    robots: RobotsCache,
+}
+
+/// The robots.txt token batch fetches go by (`nab-watch` is the watcher's).
+const ROBOTS_AGENT: &str = "nab";
+
+/// The most redirects a batch entry follows (reqwest's default).
+const MAX_REDIRECTS: usize = 10;
 
 /// Shared request parameters cloned once and shared across batch tasks via `Arc`.
 #[allow(clippy::struct_excessive_bools)] // Subset of CLI flags for batch requests
@@ -122,7 +144,11 @@ struct BatchRequestParams {
 }
 
 /// Fetch a single URL in a batch context and return a JSON result.
-async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_json::Value {
+async fn fetch_one_batch_url(
+    url: String,
+    params: &BatchRequestParams,
+    gate: &Gate,
+) -> serde_json::Value {
     // A batch never renders, and an X Article's text only exists after the
     // authed render: fail the entry with the remedy, before any request to
     // the site. `--raw-html` asks for the wire response and `-X HEAD` for
@@ -134,58 +160,108 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
         return serde_json::json!({"url": url, "error": x_article_batch_error()});
     }
 
-    let start = Instant::now();
-
-    let client = match build_client(params.no_redirect, params.proxy.as_deref(), params.tor) {
+    // Redirects are followed here, one hop at a time, so robots.txt is read
+    // for each target (`--no-redirect` returns the 3xx as is).
+    let client = match build_client(true, params.proxy.as_deref(), params.tor) {
         Ok(c) => c,
         Err(e) => return serde_json::json!({"url": url, "error": e.to_string()}),
     };
-    let profile = client.profile().await;
-
-    let domain = super::extract_domain(&url);
-
-    let cookie_header = super::resolve_cookie_header(&params.cookies, &domain);
-
-    let mut request = match params.method.to_uppercase().as_str() {
-        "POST" => client.inner().post(&url),
-        "PUT" => client.inner().put(&url),
-        "PATCH" => client.inner().patch(&url),
-        "DELETE" => client.inner().delete(&url),
-        "HEAD" => client.inner().head(&url),
-        _ => client.inner().get(&url),
+    let pace = |target: String| async move {
+        gate.limiter.wait(&super::extract_domain(&target)).await;
     };
 
-    if let Some(body_data) = &params.data {
-        request = request.body(body_data.clone());
-        if !params
-            .custom_headers
-            .iter()
-            .any(|h| h.to_lowercase().starts_with("content-type"))
+    // robots.txt is asked before the entry takes a page slot.
+    let http = client.inner();
+    let verdict = gate
+        .robots
+        .check(&url, ROBOTS_AGENT, |robots_url| async move {
+            pace(robots_url.clone()).await;
+            fetch_robots(http, &robots_url).await
+        })
+        .await;
+    if let nab::robots::Verdict::Skipped(reason) = verdict {
+        return skipped_entry(&url, &url, reason);
+    }
+    let Ok(_permit) = gate.semaphore.acquire().await else {
+        return serde_json::json!({"url": url, "error": "batch stopped"});
+    };
+
+    let start = Instant::now();
+    let profile = client.profile().await;
+    let domain = super::extract_domain(&url);
+    let cookie_header = super::resolve_cookie_header(&params.cookies, &domain);
+    let max_redirects = if params.no_redirect { 0 } else { MAX_REDIRECTS };
+
+    let build = |target: &str, hop: nab::robots::Hop| {
+        let method = if hop.keep_method {
+            params.method.to_uppercase()
+        } else {
+            "GET".to_string()
+        };
+        let mut request = match method.as_str() {
+            "POST" => client.inner().post(target),
+            "PUT" => client.inner().put(target),
+            "PATCH" => client.inner().patch(target),
+            "DELETE" => client.inner().delete(target),
+            "HEAD" => client.inner().head(target),
+            _ => client.inner().get(target),
+        };
+
+        if let Some(body_data) = params.data.as_ref().filter(|_| hop.keep_method) {
+            request = request.body(body_data.clone());
+            if !params
+                .custom_headers
+                .iter()
+                .any(|h| h.to_lowercase().starts_with("content-type"))
+            {
+                request = request.header("Content-Type", "application/json");
+            }
+        }
+
+        request = request.headers(profile.to_headers());
+        // Credentials stay with the origin they were meant for.
+        if !cookie_header.is_empty() && hop.same_origin {
+            request = request.header("Cookie", &cookie_header);
+        }
+
+        if params.auto_referer
+            && let Some(referer) = super::build_referer(target)
         {
-            request = request.header("Content-Type", "application/json");
+            request = request.header("Referer", referer);
         }
-    }
 
-    request = request.headers(profile.to_headers());
-    if !cookie_header.is_empty() {
-        request = request.header("Cookie", &cookie_header);
-    }
-
-    if params.auto_referer
-        && let Some(referer) = super::build_referer(&url)
-    {
-        request = request.header("Referer", referer);
-    }
-
-    for header_str in &params.custom_headers {
-        let parts: Vec<&str> = header_str.splitn(2, ':').collect();
-        if parts.len() == 2 {
-            request = request.header(parts[0].trim(), parts[1].trim());
+        for header_str in &params.custom_headers {
+            let parts: Vec<&str> = header_str.splitn(2, ':').collect();
+            if parts.len() == 2 {
+                let name = parts[0].trim();
+                let private = ["cookie", "authorization", "proxy-authorization"]
+                    .iter()
+                    .any(|p| name.eq_ignore_ascii_case(p));
+                if hop.same_origin || !private {
+                    request = request.header(name, parts[1].trim());
+                }
+            }
         }
-    }
+        request
+    };
 
-    match request.send().await {
-        Ok(response) => {
+    let sent = send_checked(
+        &gate.robots,
+        ROBOTS_AGENT,
+        client.inner(),
+        &url,
+        max_redirects,
+        build,
+        pace,
+    )
+    .await;
+
+    match sent {
+        Sent::Skipped {
+            url: target,
+            reason,
+        } => skipped_entry(&url, &target, reason),
+        Sent::Response(response) => {
             let elapsed = start.elapsed();
             let status = response.status().as_u16();
             let content_type = response
@@ -233,8 +309,22 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
                 "elapsed_ms": (elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
             })
         }
-        Err(e) => serde_json::json!({"url": url, "error": e.to_string()}),
+        Sent::Failed(e) => serde_json::json!({"url": url, "error": e.to_string()}),
     }
+}
+
+/// A batch entry for a URL robots.txt kept from being requested. `target` is
+/// the URL that was refused: the entry's own, or a redirect's.
+fn skipped_entry(url: &str, target: &str, reason: Reason) -> serde_json::Value {
+    let skipped = match reason {
+        Reason::Disallowed => "robots.txt",
+        Reason::Unreachable => "robots.txt unreachable",
+    };
+    let mut entry = serde_json::json!({"url": url, "status": null, "skipped": skipped});
+    if target != url {
+        entry["target"] = target.into();
+    }
+    entry
 }
 
 /// Why a batch cannot read an X Article: without the `browser` feature the
@@ -282,9 +372,22 @@ fn print_batch_results(
     }
 }
 
+/// `skipped (robots.txt): <url>` for a skipped entry, with the redirect target
+/// when that is what robots.txt refused.
+fn skipped_line(entry: &serde_json::Value) -> Option<String> {
+    let why = entry.get("skipped")?.as_str()?;
+    let url = entry.get("url").and_then(|u| u.as_str()).unwrap_or("?");
+    Some(match entry.get("target").and_then(|t| t.as_str()) {
+        Some(target) => format!("skipped ({why}): {url} -> {target}"),
+        None => format!("skipped ({why}): {url}"),
+    })
+}
+
 fn print_batch_compact(results: &[serde_json::Value]) {
     for r in results {
-        if let Some(err) = r.get("error") {
+        if let Some(line) = skipped_line(r) {
+            outln!("{line}");
+        } else if let Some(err) = r.get("error") {
             outln!(
                 "ERR {} {}",
                 r.get("url").and_then(|u| u.as_str()).unwrap_or("?"),
@@ -311,7 +414,9 @@ fn print_batch_compact(results: &[serde_json::Value]) {
 
 fn print_batch_full(results: &[serde_json::Value], show_body: bool, max_body: usize) {
     for r in results {
-        if let Some(err) = r.get("error") {
+        if let Some(line) = skipped_line(r) {
+            outln!("\n⏭️  {line}");
+        } else if let Some(err) = r.get("error") {
             outln!(
                 "\n❌ {} - {}",
                 r.get("url").and_then(|u| u.as_str()).unwrap_or("?"),
