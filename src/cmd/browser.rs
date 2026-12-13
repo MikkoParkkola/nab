@@ -96,11 +96,9 @@ pub struct RenderedPage {
 /// Whether this render may answer a Basic-auth challenge with 1Password
 /// credentials. An explicit `nab browser` may; an automatic render started by
 /// `nab fetch` may not, since the fetch caller never asked for 1Password.
-///
-/// RED stub (MIK-6331): always.
+/// `reject_challenge` is the mark of the automatic render.
 pub(super) fn allows_one_password(cfg: &BrowserConfig) -> bool {
-    let _ = cfg;
-    true
+    !cfg.reject_challenge
 }
 
 /// Render `cfg.url`, convert and screen the page, and hand it back without
