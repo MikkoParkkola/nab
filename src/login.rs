@@ -553,7 +553,7 @@ impl LoginFlow {
     async fn browser_login(&self, url: &str) -> Result<LoginResult> {
         use crate::browser::BrowserLogin;
 
-        info!("Starting browser-based login for {}", url);
+        info!("Starting browser-based login");
 
         // Connect to running Chrome instance
         let browser = BrowserLogin::connect(None).await
@@ -748,6 +748,8 @@ impl<'a> SecretTarget<'a> {
         transport: SecretTransport,
     ) -> Result<Self> {
         ensure_same_host(login_url, page_url, transport)?;
+        // The form's page is on the login origin too, not just its action.
+        ensure_action_origin(login_url, page_url)?;
         let transport = transport.after(page_url);
         let action_url = form.resolve_action(page_url)?;
         ensure_same_host(login_url, &action_url, transport)?;

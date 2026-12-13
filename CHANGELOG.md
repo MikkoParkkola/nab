@@ -270,6 +270,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whenever credentials are supplied. The HTTP login path now refuses a form
   action on another origin of the same host: the same scheme must use the same
   port, and only plain HTTP on port 80 to HTTPS on port 443 may change scheme.
+  The browser login also refuses a form that would submit natively as a GET,
+  to another origin, or into a new or named tab; a form page served from
+  another port of the login host is refused as well.
 - Browser renders (`nab browser`, including through `--cdp-url` /
   `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
   separate browser context whose TCP traffic all goes through a proxy nab

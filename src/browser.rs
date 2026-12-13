@@ -84,10 +84,8 @@ fn ensure_credential_login_url(login_url: &str) -> Result<()> {
 /// A URL as a trace may name it: the host only, never a path or query.
 #[cfg(any(feature = "browser", test))]
 fn host_label(url: &str) -> String {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_owned))
-        .unwrap_or_else(|| "an unparseable URL".to_owned())
+    crate::auth::host_of(url)
+        .map_or_else(|| "an unparseable URL".to_owned(), |host| host.to_string())
 }
 
 /// Whether a paused request carries a body: the flag, or any post-data entry.
@@ -684,26 +682,47 @@ async fn fill_login_form_on(
     credential: &Credential,
 ) -> Result<()> {
     debug!("Attempting to fill login form");
-    // Stub (MIK-11224 RED): the origin is checked before the control is found,
-    // the form's submission is never read, and a page with no control passes.
     let origin = origin_of(login_url)?;
-    if let Some(ref username) = credential.username {
-        ensure_page_on_login_origin(page, login_url).await?;
-        if page.find_first(&USERNAME_SELECTORS).await? {
-            page.write_selected(username, &origin).await?;
-        }
-    }
-    if let Some(ref password) = credential.password {
-        ensure_page_on_login_origin(page, login_url).await?;
-        if page.find_first(&PASSWORD_SELECTORS).await? {
-            page.write_selected(password, &origin).await?;
-        }
-    }
+    // A page that is off the login origin gets nothing, even with no control.
     ensure_page_on_login_origin(page, login_url).await?;
-    if page.find_first(&SUBMIT_SELECTORS).await? {
-        page.click_selected(&origin).await?;
+    let mut acted = false;
+    for step in [Step::Username, Step::Password, Step::Submit] {
+        let (text, selectors) = match step {
+            Step::Username => (credential.username.as_deref(), &USERNAME_SELECTORS[..]),
+            Step::Password => (credential.password.as_deref(), &PASSWORD_SELECTORS[..]),
+            Step::Submit => (None, &SUBMIT_SELECTORS[..]),
+        };
+        if matches!(step, Step::Username | Step::Password) && text.is_none() {
+            continue;
+        }
+        if !page.find_first(selectors).await? {
+            continue;
+        }
+        // Checked after the control is found, right before it is acted on.
+        ensure_page_on_login_origin(page, login_url).await?;
+        let submission = page.submission().await?;
+        if let Some(submission) = submission {
+            ensure_native_submission_safe(login_url, &submission)?;
+        }
+        match text {
+            Some(text) => page.write_selected(text, &origin).await?,
+            None => page.click_selected(&origin).await?,
+        }
+        acted = true;
+    }
+    if !acted {
+        ensure_page_on_login_origin(page, login_url).await?;
     }
     Ok(())
+}
+
+/// The three steps of a login fill.
+#[cfg(feature = "browser")]
+#[derive(Clone, Copy)]
+enum Step {
+    Username,
+    Password,
+    Submit,
 }
 
 /// The login URL's origin as the browser writes it (`https://host`, with the
@@ -721,8 +740,18 @@ fn origin_of(login_url: &str) -> Result<String> {
 /// to the login origin, into this tab.
 #[cfg(any(feature = "browser", test))]
 fn ensure_native_submission_safe(login_url: &str, submission: &Submission) -> Result<()> {
-    // Stub (MIK-11224 RED): every submission is accepted.
-    let _ = (login_url, submission);
+    if !submission.method.eq_ignore_ascii_case("post") {
+        anyhow::bail!(
+            "the login form would not submit as a POST (a GET puts the credentials in the URL), so credentials were not typed"
+        );
+    }
+    ensure_credential_origin(login_url, &submission.action)?;
+    let target = submission.target.to_ascii_lowercase();
+    if !matches!(target.as_str(), "" | "_self" | "_top" | "_parent") {
+        anyhow::bail!(
+            "the login form would submit into a new or named browsing context, so credentials were not typed"
+        );
+    }
     Ok(())
 }
 
