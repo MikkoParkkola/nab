@@ -121,6 +121,11 @@ fn robots(text: &str) -> Route {
     Route::Text(200, "text/plain", text.to_string())
 }
 
+/// A skip notice on stderr; a failed write is not a test failure.
+fn note(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
 // ─── Watch ────────────────────────────────────────────────────────────────────
 
 mod watch {
@@ -460,7 +465,7 @@ mod single {
     #[test]
     fn a_plain_fetch_of_a_disallowed_url_still_fetches_it_and_never_reads_robots_txt() {
         let Some(ip) = routed_private_ip() else {
-            eprintln!("skipped: no routed private address on this machine");
+            note("skipped: no routed private address on this machine");
             return;
         };
         let site = Site::start_on(
@@ -518,22 +523,34 @@ mod mcp {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
 
+    /// Kills and waits for the server on every path, a panic included.
+    struct Reaped(std::process::Child);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     /// Runs `nab-mcp` over stdio, calls `fetch_batch` on `urls` with `allow`
     /// (one private address) on the SSRF allowlist, and returns the tool result.
     fn fetch_batch(urls: &[String], allow: &str) -> Value {
         let home = tempfile::tempdir().unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_nab-mcp"))
-            .env("HOME", home.path())
-            .env("XDG_DATA_HOME", home.path())
-            .env_remove("NAB_SSRF_ALLOW_PRIVATE")
-            .env("NAB_SSRF_ALLOWLIST", allow)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn nab-mcp");
-        let mut stdin = child.stdin.take().unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut child = Reaped(
+            Command::new(env!("CARGO_BIN_EXE_nab-mcp"))
+                .env("HOME", home.path())
+                .env("XDG_DATA_HOME", home.path())
+                .env_remove("NAB_SSRF_ALLOW_PRIVATE")
+                .env("NAB_SSRF_ALLOWLIST", allow)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn nab-mcp"),
+        );
+        let mut stdin = child.0.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
         let mut send = |message: Value| {
             writeln!(stdin, "{message}").unwrap();
             stdin.flush().unwrap();
@@ -559,7 +576,6 @@ mod mcp {
             "name":"fetch_batch","arguments":{"urls":urls}}}),
         );
         let answer = reply(2);
-        let _ = child.kill();
         answer["result"].clone()
     }
 
@@ -575,7 +591,7 @@ mod mcp {
 
     fn private_site(routes: Vec<(&str, Route)>) -> Option<(Site, String)> {
         let Some(ip) = single::routed_private_ip() else {
-            eprintln!("skipped: no routed private address on this machine");
+            note("skipped: no routed private address on this machine");
             return None;
         };
         Some((Site::start_on(&ip.to_string(), routes), ip.to_string()))

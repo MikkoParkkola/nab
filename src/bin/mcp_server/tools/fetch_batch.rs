@@ -40,7 +40,7 @@ impl FetchBatchTool {
         let client = AcceleratedClient::new_no_redirect()
             .map_err(|e| CallToolError::from_message(e.to_string()))?;
         let http = client.inner();
-        let day = Duration::from_secs(24 * 60 * 60);
+        let day = Duration::from_hours(24);
         let robots = RobotsCache::new(day, day);
 
         let tasks: Vec<_> = self

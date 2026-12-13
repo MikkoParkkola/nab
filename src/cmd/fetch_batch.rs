@@ -56,7 +56,7 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
 
     // One robots.txt answer per origin for the whole run, an unreachable one
     // included: the run does not ask a server that failed once again.
-    let run = Duration::from_secs(24 * 60 * 60);
+    let run = Duration::from_hours(24);
     let gate = Arc::new(Gate {
         semaphore,
         limiter,
@@ -193,56 +193,14 @@ async fn fetch_one_batch_url(
     let max_redirects = if params.no_redirect { 0 } else { MAX_REDIRECTS };
 
     let build = |target: &str, hop: nab::robots::Hop| {
-        let method = if hop.keep_method {
-            params.method.to_uppercase()
-        } else {
-            "GET".to_string()
-        };
-        let mut request = match method.as_str() {
-            "POST" => client.inner().post(target),
-            "PUT" => client.inner().put(target),
-            "PATCH" => client.inner().patch(target),
-            "DELETE" => client.inner().delete(target),
-            "HEAD" => client.inner().head(target),
-            _ => client.inner().get(target),
-        };
-
-        if let Some(body_data) = params.data.as_ref().filter(|_| hop.keep_method) {
-            request = request.body(body_data.clone());
-            if !params
-                .custom_headers
-                .iter()
-                .any(|h| h.to_lowercase().starts_with("content-type"))
-            {
-                request = request.header("Content-Type", "application/json");
-            }
-        }
-
-        request = request.headers(profile.to_headers());
-        // Credentials stay with the origin they were meant for.
-        if !cookie_header.is_empty() && hop.same_origin {
-            request = request.header("Cookie", &cookie_header);
-        }
-
-        if params.auto_referer
-            && let Some(referer) = super::build_referer(target)
-        {
-            request = request.header("Referer", referer);
-        }
-
-        for header_str in &params.custom_headers {
-            let parts: Vec<&str> = header_str.splitn(2, ':').collect();
-            if parts.len() == 2 {
-                let name = parts[0].trim();
-                let private = ["cookie", "authorization", "proxy-authorization"]
-                    .iter()
-                    .any(|p| name.eq_ignore_ascii_case(p));
-                if hop.same_origin || !private {
-                    request = request.header(name, parts[1].trim());
-                }
-            }
-        }
-        request
+        hop_request(
+            client.inner(),
+            params,
+            &profile,
+            &cookie_header,
+            target,
+            hop,
+        )
     };
 
     let sent = send_checked(
@@ -261,56 +219,124 @@ async fn fetch_one_batch_url(
             url: target,
             reason,
         } => skipped_entry(&url, &target, reason),
-        Sent::Response(response) => {
-            let elapsed = start.elapsed();
-            let status = response.status().as_u16();
-            let content_type = response
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("text/html")
-                .to_string();
-
-            let body_bytes = response.bytes().await.unwrap_or_default();
-            let body_len = body_bytes.len();
-            let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
-
-            let markdown = if params.raw_html {
-                raw_text
-            } else {
-                let router = ContentRouter::with_html_options(params.html_options);
-                router
-                    .convert_with_url(&body_bytes, &content_type, Some(&url))
-                    .map_or_else(
-                        |_| String::from_utf8_lossy(&body_bytes).to_string(),
-                        |r| r.markdown,
-                    )
-            };
-            let markdown =
-                match nab::security::guard_fetch_output(&markdown, "cli_fetch_batch", &url) {
-                    Ok(markdown) => markdown,
-                    Err(e) => return serde_json::json!({"url": url, "error": e.to_string()}),
-                };
-            let markdown = apply_output_token_budget(&markdown, params.max_output_tokens);
-
-            let title = extract_title_from_bytes(&body_bytes);
-            let metadata = serde_json::json!({
-                "title": title,
-                "content_length": body_len,
-                "content_type": content_type,
-            });
-
-            serde_json::json!({
-                "url": url,
-                "status": status,
-                "content_type": content_type,
-                "markdown": markdown,
-                "metadata": metadata,
-                "elapsed_ms": (elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
-            })
-        }
+        Sent::Response(response) => response_entry(response, &url, params, start).await,
         Sent::Failed(e) => serde_json::json!({"url": url, "error": e.to_string()}),
     }
+}
+
+/// The request for one hop of a batch entry. A redirect that is not 307/308
+/// is a plain GET; credentials travel only to the origin they were meant for.
+fn hop_request(
+    client: &reqwest::Client,
+    params: &BatchRequestParams,
+    profile: &nab::BrowserProfile,
+    cookie_header: &str,
+    target: &str,
+    hop: nab::robots::Hop,
+) -> reqwest::RequestBuilder {
+    let method = if hop.keep_method {
+        params.method.to_uppercase()
+    } else {
+        "GET".to_string()
+    };
+    let mut request = match method.as_str() {
+        "POST" => client.post(target),
+        "PUT" => client.put(target),
+        "PATCH" => client.patch(target),
+        "DELETE" => client.delete(target),
+        "HEAD" => client.head(target),
+        _ => client.get(target),
+    };
+
+    if let Some(body_data) = params.data.as_ref().filter(|_| hop.keep_method) {
+        request = request.body(body_data.clone());
+        if !params
+            .custom_headers
+            .iter()
+            .any(|h| h.to_lowercase().starts_with("content-type"))
+        {
+            request = request.header("Content-Type", "application/json");
+        }
+    }
+
+    request = request.headers(profile.to_headers());
+    if !cookie_header.is_empty() && hop.same_origin {
+        request = request.header("Cookie", cookie_header);
+    }
+
+    if params.auto_referer
+        && let Some(referer) = super::build_referer(target)
+    {
+        request = request.header("Referer", referer);
+    }
+
+    for header_str in &params.custom_headers {
+        let parts: Vec<&str> = header_str.splitn(2, ':').collect();
+        if parts.len() == 2 {
+            let name = parts[0].trim();
+            let private = ["cookie", "authorization", "proxy-authorization"]
+                .iter()
+                .any(|p| name.eq_ignore_ascii_case(p));
+            if hop.same_origin || !private {
+                request = request.header(name, parts[1].trim());
+            }
+        }
+    }
+    request
+}
+
+/// The JSON entry for a response that came back.
+async fn response_entry(
+    response: reqwest::Response,
+    url: &str,
+    params: &BatchRequestParams,
+    start: Instant,
+) -> serde_json::Value {
+    let elapsed = start.elapsed();
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("text/html")
+        .to_string();
+
+    let body_bytes = response.bytes().await.unwrap_or_default();
+    let body_len = body_bytes.len();
+    let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
+
+    let markdown = if params.raw_html {
+        raw_text
+    } else {
+        let router = ContentRouter::with_html_options(params.html_options);
+        router
+            .convert_with_url(&body_bytes, &content_type, Some(url))
+            .map_or_else(
+                |_| String::from_utf8_lossy(&body_bytes).to_string(),
+                |r| r.markdown,
+            )
+    };
+    let markdown = match nab::security::guard_fetch_output(&markdown, "cli_fetch_batch", url) {
+        Ok(markdown) => markdown,
+        Err(e) => return serde_json::json!({"url": url, "error": e.to_string()}),
+    };
+    let markdown = apply_output_token_budget(&markdown, params.max_output_tokens);
+
+    let title = extract_title_from_bytes(&body_bytes);
+    let metadata = serde_json::json!({
+        "title": title,
+        "content_length": body_len,
+        "content_type": content_type,
+    });
+
+    serde_json::json!({
+        "url": url,
+        "status": status,
+        "content_type": content_type,
+        "markdown": markdown,
+        "metadata": metadata,
+        "elapsed_ms": (elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+    })
 }
 
 /// A batch entry for a URL robots.txt kept from being requested. `target` is
