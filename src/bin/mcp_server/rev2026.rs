@@ -353,3 +353,54 @@ fn sampling_advertised(message: &Value) -> bool {
         .and_then(|caps| caps.get("sampling"))
         .is_some()
 }
+
+#[cfg(test)]
+mod ingress_tests {
+    use super::*;
+
+    /// The 2026 `tools/call` for a fetch of an X Article.
+    fn article_call() -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": { "url": "https://x.com/i/article/1234567890" },
+                "_meta": { PROTO: V2026 },
+            },
+        })
+    }
+
+    fn text_of(answer: Answer) -> String {
+        match answer {
+            Answer::JsonRpc(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            _ => String::new(),
+        }
+    }
+
+    fn hook(dir: &tempfile::TempDir) -> NabHook {
+        let watch = WatchManager::with_storage_dir(dir.path().to_path_buf()).unwrap();
+        NabHook {
+            watch: Arc::new(watch),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_stdio_ingress_is_the_local_operator() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = text_of(hook(&dir).stdio(&article_call(), true).await);
+        assert!(!out.is_empty() && !out.contains("local-only"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn the_http_ingress_is_refused_as_local_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(HEADER, http::HeaderValue::from_static(V2026));
+        let body = article_call().to_string();
+        let answer = hook(&dir).http(&http::Method::POST, &headers, &body).await;
+        let out = text_of(answer);
+        assert!(out.contains("local-only"), "{out}");
+    }
+}

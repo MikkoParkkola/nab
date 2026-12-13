@@ -1164,6 +1164,13 @@ async fn cmd_fetch_render_dom(_cfg: &FetchConfig) -> Result<()> {
     ))
 }
 
+/// What stops an X Article being read with this fetch, if anything: the render
+/// is your own browser, connecting directly, so Tor or a proxy cannot be
+/// honoured and must never be dropped silently. RED stub: nothing stops it.
+fn article_blocker(_cfg: &FetchConfig, _proxy_env: Option<&str>) -> Option<String> {
+    None
+}
+
 /// An X Article: the one shared library route reads it through the user's
 /// logged-in browser session (or fails with the remedy in a build without the
 /// `browser` feature), then the text is printed like any fetch.
@@ -2266,7 +2273,7 @@ pub(super) use super::non_empty;
 mod tests {
     use super::{
         FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat, PROXY_ENV_VARS,
-        RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, build_client,
+        RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, article_blocker, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, cookie_load_notice, cookie_report,
         emptied_sections_diagnostic, enrich_with_ocr_using, json_output, render_blocker,
         rendered_challenge_message, resolve_waf, still_a_challenge, waf_outcome,
@@ -2888,6 +2895,38 @@ mod tests {
 
     fn base_cfg() -> FetchConfig {
         FetchConfig::for_url(URL.to_string(), crate::OutputFormat::Full)
+    }
+
+    #[cfg(feature = "task")]
+    #[tokio::test]
+    async fn the_task_fetch_refuses_an_article_before_any_request() {
+        let cfg = FetchConfig::for_url(
+            "https://x.com/i/article/1234567890".to_owned(),
+            OutputFormat::Full,
+        );
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            super::fetch_screened(&cfg),
+        )
+        .await
+        .expect("must fail fast, not touch the network");
+        assert_eq!(
+            outcome.unwrap_err().to_string(),
+            nab::url_class::X_ARTICLE_REMEDY
+        );
+    }
+
+    #[test]
+    fn an_article_read_refuses_tor_and_any_proxy() {
+        assert_eq!(article_blocker(&base_cfg(), None), None);
+        let mut cfg = base_cfg();
+        cfg.tor = true;
+        assert!(article_blocker(&cfg, None).unwrap().contains("--tor"));
+        let mut cfg = base_cfg();
+        cfg.proxy = Some("http://127.0.0.1:1".into());
+        assert!(article_blocker(&cfg, None).unwrap().contains("--proxy"));
+        let named = article_blocker(&base_cfg(), Some("HTTPS_PROXY")).unwrap();
+        assert!(named.contains("HTTPS_PROXY"), "{named}");
     }
 
     /// One option and the edit that sets it on a config.

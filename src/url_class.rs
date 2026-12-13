@@ -205,6 +205,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_empty_article_element_is_not_an_article() {
+        let html = r#"<main><div data-testid="twitterArticleRichTextView"></div></main>"#;
+        let err = check_article_dom(html).unwrap_err().to_string();
+        assert!(err.contains("no article body"), "{err}");
+    }
+
+    #[test]
+    fn an_article_element_with_only_whitespace_is_not_an_article() {
+        let html = "<div data-testid=\"twitterArticleRichTextView\">  \n <span> </span></div>";
+        assert!(check_article_dom(html).is_err());
+    }
+
+    #[test]
     fn the_dom_check_accepts_a_page_with_the_article_element() {
         let html =
             r#"<main><div data-testid="twitterArticleRichTextView"><p>Body.</p></div></main>"#;
