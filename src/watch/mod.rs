@@ -276,13 +276,18 @@ impl WatchManager {
     }
 
     /// Write the results of a poll back to the table. A watch removed while
-    /// it was being polled is not brought back.
-    // RED stub: every result is written back.
+    /// it was being polled is not brought back: the file its poll saved and
+    /// its disallowed marker go too.
     async fn apply_results(&self, results: Vec<poller::PollResult>) {
         let mut table = self.watches.write().await;
         for result in results {
-            table.insert(result.id.clone(), result.updated_watch);
-            let _ = self.event_tx.send(result.event);
+            if table.contains_key(&result.id) {
+                table.insert(result.id.clone(), result.updated_watch);
+                let _ = self.event_tx.send(result.event);
+            } else {
+                let _ = storage::delete_watch(&self.storage_dir, &result.id);
+                poller::forget_watch(&result.id);
+            }
         }
     }
 

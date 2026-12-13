@@ -236,21 +236,28 @@ pub(super) fn truncation_message() -> String {
 
 /// Runs `work` under one deadline: a watch request with all its hops,
 /// robots.txt requests included, ends at `limit`.
-// RED stub: no deadline yet.
 async fn within<T>(
     limit: Duration,
     work: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> anyhow::Result<T> {
-    let _ = limit;
-    work.await
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {limit:?}")))
 }
 
-/// A response header's value, by name.
+/// The time one watch request may take in all, redirects and robots.txt
+/// requests included.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+
+/// A response header's value, by name. A value that was not text (the
+/// `<binary>` placeholder of the response type) is no value: it is never
+/// stored as a validator.
 pub(super) fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
     headers
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.clone())
+        .filter(|value| value != "<binary>")
 }
 
 async fn fetch_with_conditional_get(
@@ -266,9 +273,12 @@ async fn fetch_with_conditional_get(
             options.headers.insert(name, HeaderValue::from_str(value)?);
         }
     }
-    let checked = fetch_checked(client, &ROBOTS, ROBOTS_AGENT, &watch.url, options, &no_pace)
-        .await
-        .context("HTTP request failed")?;
+    let checked = within(
+        REQUEST_DEADLINE,
+        fetch_checked(client, &ROBOTS, ROBOTS_AGENT, &watch.url, options, &no_pace),
+    )
+    .await
+    .context("HTTP request failed")?;
     let response = match checked {
         Checked::Fetched(response) => response,
         Checked::Skipped { url, reason } => return Ok(FetchOutcome::Skipped { url, reason }),
@@ -474,15 +484,18 @@ pub(super) async fn registration_get(url: &str) -> anyhow::Result<SafeFetchRespo
     let options = watch_options(REGISTRATION_REDIRECTS);
     // An SSRF refusal stays the message of the error; any other failure is
     // named as the initial fetch's.
-    let checked = fetch_checked(&client, &ROBOTS, ROBOTS_AGENT, url, options, &no_pace)
-        .await
-        .map_err(|error| {
-            if error.is::<NabError>() {
-                error
-            } else {
-                error.context("initial fetch failed")
-            }
-        })?;
+    let checked = within(
+        REQUEST_DEADLINE,
+        fetch_checked(&client, &ROBOTS, ROBOTS_AGENT, url, options, &no_pace),
+    )
+    .await
+    .map_err(|error| {
+        if error.is::<NabError>() {
+            error
+        } else {
+            error.context("initial fetch failed")
+        }
+    })?;
     match checked {
         Checked::Fetched(response) => Ok(response),
         Checked::Skipped {
