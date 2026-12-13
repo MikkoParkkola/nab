@@ -501,6 +501,33 @@ mod tests {
 
     // ── split_sections ────────────────────────────────────────────────────────
 
+    /// html2md writes h1 and h2 as a line plus ten `=` or `-`; real pages are
+    /// full of them, so a section split that reads only `#` finds none.
+    #[test]
+    fn split_sections_reads_html2md_setext_headings() {
+        let md = "Intro.\nPart 1\n----------\nBody one.\nPart 2\n----------\nBody two.";
+        let sections = split_sections(md);
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[1].level, 2);
+    }
+
+    #[test]
+    fn a_setext_page_is_focused_not_returned_whole() {
+        use std::fmt::Write as _;
+        let mut md = String::from("Guide\n==========\nIntro.\n");
+        for i in 1..=8 {
+            let body = if i == 5 {
+                "The refund window is thirty days from delivery."
+            } else {
+                "Shipping and unrelated notes about warehouses."
+            };
+            let _ = writeln!(md, "Part {i}\n----------\n{body}");
+        }
+        let out = extract_focused(&md, "refund window").markdown;
+        assert!(out.contains("refund window is thirty days"), "{out}");
+        assert!(!out.contains("Part 2"), "{out}");
+    }
+
     #[test]
     fn split_sections_produces_one_section_per_heading() {
         let md = "# Title\n\nIntro.\n\n## Auth\n\nBearer tokens.\n\n## Styling\n\nCSS.";
