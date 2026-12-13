@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nab fetch` now reads a site's `/llms.txt` when no site reader produced the
+  page: for the site root, and for a page whose markdown copy the file links.
+  The output starts with `> Source: llms.txt (URL)`. One extra request per
+  site (2 s limit, kept for an hour, also when the site has none); a failed
+  request changes nothing. The copy goes through the normal pipeline (screen,
+  save, output) in place of the page's own response. Only for a plain GET shown
+  as markdown: not with cookies, custom headers, a body, `--no-redirect`,
+  `--proxy`, `--tor` or a proxy in the environment, a warm-up URL,
+  `--format json` or `compact`, `--headers`, cookie capture, `--diff` or
+  `--links`. A page the file lists without a markdown copy is fetched as
+  before. The fetch order is now written down in `docs/fetch-order.md` and
+  pinned by a test (MIK-9895).
 - Bluesky profile and post URLs (`bsky.app/profile/HANDLE`,
   `bsky.app/profile/HANDLE/post/ID`) now return the profile text and latest
   posts, or the post and its top replies, read from Bluesky's public API.
@@ -100,6 +112,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts however much text the response holds, and `--waf-mode replay`, `js`
   and `browser` end with the same named error instead of a solver error or the
   challenge as output.
+- A failed connection now says which address the name resolved to
+  (`the name resolved to 104.21.2.51; connecting to 104.21.2.51:443 failed`),
+  and names AdGuard's block address (94.140.14.33) as a DNS filter that
+  probably blocks the site. Before, a filtered site failed with
+  `received fatal alert: InternalError`, which reads as a TLS bug. A URL typed
+  as an IP address only gets `connecting to <address> failed`, and requests a
+  proxy carries (`NO_PROXY` decides, per URL) or Tor name no address, because
+  the proxy resolves the host (MIK-9873).
+- A browser cookie load that fails for lack of a Keychain key is no longer
+  silent in `nab fetch`. When encrypted cookies are skipped because the
+  browser's Keychain item is unavailable or was not approved, nab logs one
+  warning with the count (no cookie names or values; the older per-cookie log
+  lines no longer name cookies either). The warning shows at the default log
+  level, so it does not appear under plain `nab context`, which logs errors
+  only, and the MCP server writes it to its stderr log. `nab fetch` also prints
+  `No cookies loaded for DOMAIN from BROWSER` on stderr, in every output
+  format, when the browser you selected gave it none. The refusal text after an
+  HTTP 401/403 no longer reads as new advice to someone who already passed
+  `--cookies`.
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
   content" or a "vendor not implemented" line. With a CDP endpoint configured
