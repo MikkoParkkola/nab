@@ -130,21 +130,32 @@ const NO_MATCH_NOTE: &str = "\n[No passage matches the query.]\n";
 /// heading of any level.  Content that appears before the first heading forms an
 /// implicit section with `level = 0`.
 fn split_sections(markdown: &str) -> Vec<Section> {
+    let lines: Vec<&str> = markdown.lines().collect();
     let mut sections: Vec<Section> = Vec::new();
     let mut current = String::new();
     let mut current_level: u8 = 0;
+    let mut i = 0;
 
-    for line in markdown.lines() {
-        if let Some(level) = heading_level(line) {
+    while i < lines.len() {
+        let line = lines[i];
+        let setext = lines.get(i + 1).and_then(|next| setext_level(line, next));
+        if let Some(level) = heading_level(line).or(setext) {
             if !current.is_empty() {
                 sections.push(build_section(current, current_level));
             }
             current = format!("{line}\n");
             current_level = level;
+            if heading_level(line).is_none() {
+                // The underline belongs to the heading it sits under.
+                current.push_str(lines[i + 1]);
+                current.push('\n');
+                i += 1;
+            }
         } else {
             current.push_str(line);
             current.push('\n');
         }
+        i += 1;
     }
 
     if !current.is_empty() {
@@ -152,6 +163,19 @@ fn split_sections(markdown: &str) -> Vec<Section> {
     }
 
     sections
+}
+
+/// The level of a setext heading: `text` on one line and exactly ten `=` (1)
+/// or `-` (2) under it, the form `html2md` writes for `h1` and `h2`.
+fn setext_level(text: &str, underline: &str) -> Option<u8> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    match underline.trim() {
+        "==========" => Some(1),
+        "----------" => Some(2),
+        _ => None,
+    }
 }
 
 /// Parse a heading prefix and return its level (1–6), or `None`.
@@ -501,6 +525,33 @@ mod tests {
     }
 
     // ── split_sections ────────────────────────────────────────────────────────
+
+    /// html2md writes h1 and h2 as a line plus ten `=` or `-`; real pages are
+    /// full of them, so a section split that reads only `#` finds none.
+    #[test]
+    fn split_sections_reads_html2md_setext_headings() {
+        let md = "Intro.\nPart 1\n----------\nBody one.\nPart 2\n----------\nBody two.";
+        let sections = split_sections(md);
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[1].level, 2);
+    }
+
+    #[test]
+    fn a_setext_page_is_focused_not_returned_whole() {
+        use std::fmt::Write as _;
+        let mut md = String::from("Guide\n==========\nIntro.\n");
+        for i in 1..=8 {
+            let body = if i == 5 {
+                "The refund window is thirty days from delivery."
+            } else {
+                "Shipping and unrelated notes about warehouses."
+            };
+            let _ = writeln!(md, "Part {i}\n----------\n{body}");
+        }
+        let out = extract_focused(&md, "refund window").markdown;
+        assert!(out.contains("refund window is thirty days"), "{out}");
+        assert!(!out.contains("Part 2"), "{out}");
+    }
 
     #[test]
     fn split_sections_produces_one_section_per_heading() {
