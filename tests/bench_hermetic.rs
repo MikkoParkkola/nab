@@ -251,7 +251,7 @@ fn a_page_with_an_injection_payload_is_redacted_and_the_rest_survives() {
 
 /// The MCP `fetch` tool over stdio, through the same proxy: the server reads
 /// `HTTP_PROXY` from its environment (nab's default client honours it, as
-/// tests/reader_env_proxy.rs shows). Returns the JSON-RPC response line.
+/// `tests/reader_env_proxy.rs` shows). Returns the JSON-RPC response line.
 fn mcp_fetch(bench: &Bench, path: &str) -> String {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
