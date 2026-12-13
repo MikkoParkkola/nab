@@ -1825,10 +1825,9 @@ enum FileOutput<'a> {
 /// Why a text response is not written to a binary `-o` destination, with the
 /// server's Content-Type as it may be shown.
 fn text_response_refusal(content_type: &str, path: &std::path::Path, url: &str) -> Result<String> {
-    // Stub (MIK-8749 RED): the Content-Type as the server sent it.
-    let _ = url;
+    let shown = screen_header_value("Content-Type", content_type, url)?;
     Ok(format!(
-        "the response is {content_type}, not a file, so {} was not written; use a .md name to save its text",
+        "the response is {shown}, not a file, so {} was not written; use a .md name to save its text",
         path.display()
     ))
 }

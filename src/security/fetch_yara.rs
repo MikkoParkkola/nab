@@ -172,7 +172,8 @@ pub(crate) fn screen_server_text(
             ));
         }
         let dropped_plain = fragments.dropped_plain;
-        let dropped_other = fragments.dropped - dropped_plain;
+        let dropped_links = fragments.dropped_links;
+        let dropped_other = fragments.dropped - dropped_plain - dropped_links;
         if dropped_other > 0 {
             notices.push(format!(
                 "⚠️  URL fragment screen dropped {dropped_other} fragment(s) past its scan limit of {}",
@@ -183,6 +184,12 @@ pub(crate) fn screen_server_text(
             notices.push(format!(
                 "⚠️  URL fragment screen dropped {dropped_plain} plain anchor(s) past its scan limit of {}",
                 crate::security::hidden_channels::MAX_PLAIN_FRAGMENTS
+            ));
+        }
+        if dropped_links > 0 {
+            notices.push(format!(
+                "⚠️  URL screen dropped {dropped_links} link(s) past its scan limit of {}",
+                crate::security::hidden_channels::MAX_LINK_SCANS
             ));
         }
     }

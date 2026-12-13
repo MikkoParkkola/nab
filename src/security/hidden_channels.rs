@@ -42,6 +42,8 @@ pub(crate) struct FragmentScreen {
     pub dropped: usize,
     /// Of those dropped, how many were plain anchors past their own cap.
     pub dropped_plain: usize,
+    /// Of those dropped, how many were links past the link scan cap.
+    pub dropped_links: usize,
 }
 
 /// Screen the fragments of every link destination in `body`.
@@ -75,6 +77,7 @@ fn screen_spans_with(
         removed: 0,
         dropped: 0,
         dropped_plain: 0,
+        dropped_links: 0,
     };
     if config.bypass {
         return Ok(unchanged());
@@ -92,34 +95,39 @@ fn screen_spans_with(
     let mut capped = false;
     let mut dropped = 0;
     let mut dropped_plain = 0;
+    let mut dropped_links = 0;
     for token in spans {
         let destination = &body[token.clone()];
         // The path and query of a link, decoded the way a server URL's are
-        // (the same function), before its fragment is looked at.
+        // (the same function), before its fragment is looked at. For an
+        // unquoted attribute (`href=/p/x`) the destination starts after `=`.
+        let start = link_start(destination);
         let before_fragment =
             find_hash(destination).map_or(destination, |(hash, _)| &destination[..hash]);
-        if links && link_needs_decoding(before_fragment) {
-            let hit = if let Some(&hit) = link_seen.get(before_fragment) {
+        let link = before_fragment.get(start..).unwrap_or("");
+        if links && link_needs_decoding(link) {
+            let hit = if let Some(&hit) = link_seen.get(link) {
                 hit
             } else if link_scans >= MAX_LINK_SCANS {
                 // Past the work cap a link is not scanned: it is dropped.
                 capped = true;
                 dropped += 1;
-                cuts.push(token.clone());
+                dropped_links += 1;
+                cuts.push(token.start + start..token.end);
                 continue;
             } else {
                 link_scans += 1;
                 let mut found = Vec::new();
-                for form in decoded_forms(before_fragment) {
+                for form in decoded_forms(link) {
                     found.extend(scan(&form)?);
                 }
                 let hit = !found.is_empty();
                 matches.extend(found);
-                link_seen.insert(before_fragment, hit);
+                link_seen.insert(link, hit);
                 hit
             };
             if hit {
-                cuts.push(token.clone());
+                cuts.push(token.start + start..token.end);
                 continue;
             }
         }
@@ -206,6 +214,7 @@ fn screen_spans_with(
         removed: cuts.len(),
         dropped,
         dropped_plain,
+        dropped_links,
     })
 }
 
@@ -255,20 +264,35 @@ pub(crate) fn decoded_forms(text: &str) -> Vec<String> {
 /// response; later ones are dropped unscanned, as fragments are.
 pub(crate) const MAX_LINK_SCANS: usize = 4096;
 
-/// Whether a link destination (before its fragment) is worth decoding: an
-/// absolute or root-relative URL holding anything encoded or a separator that
-/// stands for a space.
+/// Where the destination proper starts in a token: after `name=` when the
+/// token is an unquoted attribute assignment (`href=/p/x`), else 0.
+fn link_start(token: &str) -> usize {
+    let bytes = token.as_bytes();
+    let name = bytes
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
+        .count();
+    if name > 0 && bytes[0].is_ascii_alphabetic() && bytes.get(name) == Some(&b'=') {
+        name + 1
+    } else {
+        0
+    }
+}
+
+/// Whether a link destination (before its fragment) is worth decoding: any
+/// relative, root-relative, query-only or absolute form that holds something
+/// encoded or a separator that stands for a space. Plain words (`e-mail`) are
+/// not links.
 fn link_needs_decoding(destination: &str) -> bool {
-    (destination.contains("://") || destination.starts_with('/'))
-        && destination
-            .bytes()
-            .any(|b| matches!(b, b'%' | b'&' | b'-' | b'_' | b'+'))
+    let bytes = destination.as_bytes();
+    let has = |set: &[u8]| bytes.iter().any(|b| set.contains(b));
+    has(b"%") || (has(b"/?") && has(b"&-_+"))
 }
 
 /// A token is kept when it holds a fragment or a link whose path or query may
 /// hide an instruction.
 fn is_wanted(token: &str, links: bool) -> bool {
-    find_hash(token).is_some() || (links && link_needs_decoding(token))
+    find_hash(token).is_some() || (links && link_needs_decoding(&token[link_start(token)..]))
 }
 
 /// Where a fragment starts in a link destination: the byte offset of the `#`
@@ -276,26 +300,35 @@ fn is_wanted(token: &str, links: bool) -> bool {
 /// reference to 35 in either base, with any leading zeros) and its length.
 fn find_hash(destination: &str) -> Option<(usize, usize)> {
     let bytes = destination.as_bytes();
-    for (at, byte) in bytes.iter().enumerate() {
-        match byte {
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
             b'#' => return Some((at, 1)),
             b'&' => {
-                if let Some(len) = hash_reference(&bytes[at..]) {
-                    return Some((at, len));
+                if let Some((is_hash, len)) = character_reference(&bytes[at..]) {
+                    if is_hash {
+                        return Some((at, len));
+                    }
+                    // A reference to another character (`&#65;`) is not a
+                    // fragment start, and its own `#` is not one either.
+                    at += len;
+                    continue;
                 }
             }
             _ => {}
         }
+        at += 1;
     }
     None
 }
 
-/// The length of a character reference to `#` at the start of `rest`: `&num;`,
-/// or `&#` / `&#x` with digits whose value is 35. A numeric reference needs no
-/// semicolon, as in a browser.
-fn hash_reference(rest: &[u8]) -> Option<usize> {
+/// The character reference at the start of `rest` (`&num;`, or `&#` / `&#x`
+/// with digits): whether it stands for `#` (value 35), and its length. A
+/// numeric reference needs no semicolon, as in a browser. `None` when `rest`
+/// does not start with a reference.
+fn character_reference(rest: &[u8]) -> Option<(bool, usize)> {
     if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"&num;") {
-        return Some(5);
+        return Some((true, 5));
     }
     let tail = rest.strip_prefix(b"&#")?;
     let (digits, radix) = match tail.first() {
@@ -314,12 +347,9 @@ fn hash_reference(rest: &[u8]) -> Option<usize> {
             .saturating_mul(radix)
             .saturating_add(char::from(*byte).to_digit(radix).unwrap_or(0))
     });
-    if value != 35 {
-        return None;
-    }
     let prefix = if radix == 16 { 3 } else { 2 };
     let semicolon = usize::from(digits.get(count) == Some(&b';'));
-    Some(prefix + count + semicolon)
+    Some((value == 35, prefix + count + semicolon))
 }
 
 /// `text` with HTML character references decoded, as a browser would read it.
@@ -417,22 +447,37 @@ fn token_spans(body: &str, links: bool) -> Vec<Range<usize>> {
     spans
 }
 
-/// The interiors of every quoted attribute value (`= "..."` or `= '...'`) and
-/// every angle-bracketed markdown destination (`](<...>)`), in order. Each
-/// is one destination: it may hold spaces, and quotes of the other kind.
+/// Attributes whose value is a URL. Only these open a quoted destination, and
+/// only inside an HTML tag: `x = "..."` in prose or code is just text.
+const URL_ATTRIBUTES: [&str; 8] = [
+    "href",
+    "src",
+    "action",
+    "formaction",
+    "poster",
+    "cite",
+    "data",
+    "srcset",
+];
+
+/// Longest quoted or angle-bracketed destination looked for; a longer one is
+/// read as ordinary tokens.
+const MAX_ENCLOSED_BYTES: usize = 16 * 1024;
+
+/// The interiors of every quoted URL-attribute value (`href = "..."`, inside a
+/// tag) and every angle-bracketed markdown destination (`](<...>)`), in order.
+/// Each is one destination: it may hold spaces, and quotes of the other kind.
+/// One forward pass: a closer found missing is not searched for again over the
+/// same bytes, and no search reaches further than [`MAX_ENCLOSED_BYTES`].
 fn enclosed_spans(body: &str) -> Vec<Range<usize>> {
     let bytes = body.as_bytes();
     let mut spans = Vec::new();
+    // Per closer (`"`, `'`, `>`): the offset up to which none was found.
+    let mut clear_until = [0usize; 3];
     let mut at = 0;
     while at < bytes.len() {
         let open = match bytes[at] {
-            b'=' => {
-                let mut quote = at + 1;
-                while bytes.get(quote).is_some_and(u8::is_ascii_whitespace) {
-                    quote += 1;
-                }
-                matches!(bytes.get(quote), Some(b'"' | b'\'')).then_some((quote, bytes[quote]))
-            }
+            b'=' => attribute_value_start(bytes, at),
             b'<' if at > 0 && bytes[at - 1] == b'(' => Some((at, b'>')),
             _ => None,
         };
@@ -440,16 +485,65 @@ fn enclosed_spans(body: &str) -> Vec<Range<usize>> {
             at += 1;
             continue;
         };
-        match bytes[open_at + 1..].iter().position(|b| *b == closer) {
-            Some(offset) => {
-                let end = open_at + 1 + offset;
-                spans.push(open_at + 1..end);
-                at = end + 1;
-            }
-            None => at += 1,
+        let slot = match closer {
+            b'"' => 0,
+            b'\'' => 1,
+            _ => 2,
+        };
+        let from = (open_at + 1).max(clear_until[slot]);
+        let limit = (open_at + 1 + MAX_ENCLOSED_BYTES).min(bytes.len());
+        let found = (from < limit)
+            .then(|| bytes[from..limit].iter().position(|b| *b == closer))
+            .flatten();
+        if let Some(offset) = found {
+            let end = from + offset;
+            spans.push(open_at + 1..end);
+            at = end + 1;
+        } else {
+            clear_until[slot] = clear_until[slot].max(limit);
+            at += 1;
         }
     }
     spans
+}
+
+/// For the `=` at `equals`: the offset and kind of the opening quote of an
+/// attribute value, when the attribute is a URL attribute inside a tag.
+fn attribute_value_start(bytes: &[u8], equals: usize) -> Option<(usize, u8)> {
+    let mut quote = equals + 1;
+    while bytes.get(quote).is_some_and(u8::is_ascii_whitespace) {
+        quote += 1;
+    }
+    let kind = bytes
+        .get(quote)
+        .copied()
+        .filter(|b| matches!(b, b'"' | b'\''))?;
+    let mut end = equals;
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'-') {
+        start -= 1;
+    }
+    let name = std::str::from_utf8(&bytes[start..end])
+        .ok()?
+        .to_ascii_lowercase();
+    (URL_ATTRIBUTES.contains(&name.as_str()) && inside_tag(bytes, start)).then_some((quote, kind))
+}
+
+/// Whether offset `at` sits inside an HTML tag: the nearest `<` before it (no
+/// further back than [`MAX_ENCLOSED_BYTES`]) comes after any `>`.
+fn inside_tag(bytes: &[u8], at: usize) -> bool {
+    let from = at.saturating_sub(MAX_ENCLOSED_BYTES);
+    for byte in bytes[from..at].iter().rev() {
+        match byte {
+            b'<' => return true,
+            b'>' => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// [`screen_fragments_with`] using the built-in YARA engine.
