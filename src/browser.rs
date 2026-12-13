@@ -517,7 +517,12 @@ impl BrowserLogin {
         login_url: &str,
         credential: &Credential,
     ) -> Result<()> {
-        fill_login_form_on(&LivePage::new(page), login_url, credential).await
+        fill_login_form_on(
+            &LivePage::new(page, origin_of(login_url)?),
+            login_url,
+            credential,
+        )
+        .await
     }
 
     /// Detect CAPTCHA presence on the page
@@ -828,16 +833,8 @@ fn click_js() -> String {
 
 /// `Ok` when the page's function answered `ok`; else the page's own reason.
 #[cfg(feature = "browser")]
-fn expect_ok(
-    outcome: &chromiumoxide::cdp::js_protocol::runtime::CallFunctionOnReturns,
-    consequence: &str,
-) -> Result<()> {
-    match outcome
-        .result
-        .value
-        .as_ref()
-        .and_then(serde_json::Value::as_str)
-    {
+fn expect_ok(answer: Option<&serde_json::Value>, consequence: &str) -> Result<()> {
+    match answer.and_then(serde_json::Value::as_str) {
         Some("ok") => Ok(()),
         Some(reason) => anyhow::bail!("{reason}, so {consequence}"),
         None => anyhow::bail!("the page gave no answer, so {consequence}"),
@@ -864,28 +861,105 @@ trait LoginPage {
     async fn click_selected(&self, origin: &str) -> Result<()>;
 }
 
-/// A live Chrome tab, with the element `select_first` found.
+/// A live Chrome tab. The form is read and written in an isolated world of
+/// the main frame, created fresh for each step, so a page script cannot
+/// replace the setters, events or `focus` the write relies on.
 #[cfg(feature = "browser")]
 struct LivePage<'a> {
     page: &'a chromiumoxide::Page,
-    selected: std::sync::Mutex<Option<chromiumoxide::Element>>,
+    /// The login origin Chrome itself must report for the main frame.
+    origin: String,
+    /// The object id (in the isolated world) of the control `find_first` found.
+    selected: std::sync::Mutex<Option<String>>,
 }
 
 #[cfg(feature = "browser")]
 impl<'a> LivePage<'a> {
-    fn new(page: &'a chromiumoxide::Page) -> Self {
+    fn new(page: &'a chromiumoxide::Page, origin: String) -> Self {
         Self {
             page,
+            origin,
             selected: std::sync::Mutex::new(None),
         }
     }
 
-    fn take_selected(&self) -> Result<chromiumoxide::Element> {
+    fn selected_object(&self) -> Result<String> {
         self.selected
             .lock()
             .ok()
-            .and_then(|mut slot| slot.take())
+            .and_then(|slot| slot.clone())
             .context("no form element is selected")
+    }
+
+    /// A new isolated world in the main frame, after Chrome's own frame tree
+    /// confirms this is the main frame and that its security origin is the
+    /// login origin. Returns the world's execution context id.
+    async fn isolated_world(&self) -> Result<i64> {
+        let tree = self
+            .page
+            .execute(RawCdp {
+                method: "Page.getFrameTree",
+                params: serde_json::json!({}),
+            })
+            .await
+            .context("could not read the frame tree")?
+            .result;
+        let frame = &tree["frameTree"]["frame"];
+        if frame.get("parentId").is_some() {
+            anyhow::bail!("the document is not the main frame, so nothing was typed");
+        }
+        if frame["securityOrigin"].as_str() != Some(self.origin.as_str()) {
+            anyhow::bail!(
+                "the document's security origin is not the login origin, so nothing was typed"
+            );
+        }
+        let frame_id = frame["id"].as_str().context("the main frame has no id")?;
+        let world = self
+            .page
+            .execute(RawCdp {
+                method: "Page.createIsolatedWorld",
+                params: serde_json::json!({ "frameId": frame_id, "worldName": "nab-login" }),
+            })
+            .await
+            .context("could not create an isolated world")?
+            .result;
+        world["executionContextId"]
+            .as_i64()
+            .context("the isolated world has no context id")
+    }
+
+    /// `Runtime.callFunctionOn` on the selected control with `arguments` as
+    /// CDP call arguments (values, never function source). No preview is
+    /// generated, so an answer never echoes what was written.
+    async fn call_selected(
+        &self,
+        function: &str,
+        arguments: Vec<serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>> {
+        let object_id = self.selected_object()?;
+        let arguments: Vec<_> = arguments
+            .into_iter()
+            .map(|value| serde_json::json!({ "value": value }))
+            .collect();
+        let reply = self
+            .page
+            .execute(RawCdp {
+                method: "Runtime.callFunctionOn",
+                params: serde_json::json!({
+                    "objectId": object_id,
+                    "functionDeclaration": function,
+                    "arguments": arguments,
+                    "returnByValue": true,
+                    "awaitPromise": false,
+                    "generatePreview": false,
+                }),
+            })
+            .await?
+            .result;
+        if reply.get("exceptionDetails").is_some() {
+            anyhow::bail!("the page function raised an error");
+        }
+        Ok(reply["result"].get("value").cloned())
     }
 }
 
@@ -896,11 +970,34 @@ impl LoginPage for LivePage<'_> {
     }
 
     async fn find_first(&self, selectors: &[&str]) -> Result<bool> {
+        let context = self.isolated_world().await?;
         for selector in selectors {
-            if let Ok(element) = self.page.find_element(*selector).await {
+            let expression = format!(
+                "document.querySelector({})",
+                serde_json::to_string(selector)?
+            );
+            let Ok(reply) = self
+                .page
+                .execute(RawCdp {
+                    method: "Runtime.evaluate",
+                    params: serde_json::json!({
+                        "expression": expression,
+                        "contextId": context,
+                        "returnByValue": false,
+                    }),
+                })
+                .await
+            else {
+                continue;
+            };
+            let found = &reply.result;
+            if found.get("exceptionDetails").is_some() {
+                continue;
+            }
+            if let Some(id) = found["result"]["objectId"].as_str() {
                 debug!("Found form element: {}", selector);
                 if let Ok(mut slot) = self.selected.lock() {
-                    *slot = Some(element);
+                    *slot = Some(id.to_owned());
                 }
                 return Ok(true);
             }
@@ -909,24 +1006,17 @@ impl LoginPage for LivePage<'_> {
     }
 
     async fn submission(&self) -> Result<Option<Submission>> {
-        let element = self.take_selected()?;
         // The effective action, method and target: a submit button's own
         // `formaction`, `formmethod` and `formtarget` win over the form's.
-        let read = element
-            .call_js_fn(submission_js(), false)
+        let answer = self
+            .call_selected(&submission_js(), Vec::new())
             .await
-            .context("Could not read the form's submission");
-        if let Ok(mut slot) = self.selected.lock() {
-            *slot = Some(element);
-        }
-        let text = read?
-            .result
-            .value
+            .context("Could not read the form's submission")?;
+        let text = answer
             .as_ref()
             .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
             .context("the form's submission was unreadable")?;
-        serde_json::from_str::<Option<SubmissionJs>>(&text)
+        serde_json::from_str::<Option<SubmissionJs>>(text)
             .context("the form's submission was malformed")
             .map(|read| {
                 read.map(|s| Submission {
@@ -938,59 +1028,28 @@ impl LoginPage for LivePage<'_> {
     }
 
     async fn write_selected(&self, text: &str, origin: &str) -> Result<()> {
-        let element = self.take_selected()?;
         // The text travels as a call argument, never inside the function
         // source, so it stays out of function declarations in CDP traces.
-        let outcome = call_with_arguments(
-            self.page,
-            &element,
-            WRITE_JS,
-            [serde_json::json!(origin), serde_json::json!(text)],
-        )
-        .await
-        .context("Could not write into the form field")?;
-        expect_ok(&outcome, "nothing was typed")
+        let answer = self
+            .call_selected(
+                WRITE_JS,
+                vec![serde_json::json!(origin), serde_json::json!(text)],
+            )
+            .await
+            .context("Could not write into the form field")?;
+        expect_ok(answer.as_ref(), "nothing was typed")
     }
 
     async fn click_selected(&self, origin: &str) -> Result<()> {
-        let element = self.take_selected()?;
-        let outcome = call_with_arguments(
-            self.page,
-            &element,
-            &click_js(),
-            [serde_json::json!(origin)],
-        )
-        .await
-        .context("Could not click the form control")?;
-        expect_ok(&outcome, "nothing was clicked")?;
+        let answer = self
+            .call_selected(&click_js(), vec![serde_json::json!(origin)])
+            .await
+            .context("Could not click the form control")?;
+        expect_ok(answer.as_ref(), "nothing was clicked")?;
         // Wait for navigation after submit
         tokio::time::sleep(Duration::from_secs(2)).await;
         Ok(())
     }
-}
-
-/// `Runtime.callFunctionOn` on `element` with `arguments` as CDP call
-/// arguments (values, not source text). No preview is generated, so an answer
-/// never echoes what was written.
-#[cfg(feature = "browser")]
-async fn call_with_arguments<const N: usize>(
-    page: &chromiumoxide::Page,
-    element: &chromiumoxide::Element,
-    function: &str,
-    arguments: [serde_json::Value; N],
-) -> Result<chromiumoxide::cdp::js_protocol::runtime::CallFunctionOnReturns> {
-    use chromiumoxide::cdp::js_protocol::runtime::{CallArgument, CallFunctionOnParams};
-    let mut params = CallFunctionOnParams::builder()
-        .object_id(element.remote_object_id.clone())
-        .function_declaration(function)
-        .await_promise(false);
-    for value in arguments {
-        params = params.argument(CallArgument::builder().value(value).build());
-    }
-    let params = params
-        .build()
-        .map_err(|error| anyhow::anyhow!("could not build the page call: {error}"))?;
-    Ok(page.execute(params).await?.result)
 }
 
 /// Refuse unless the top frame is on the login origin. Called after the field
