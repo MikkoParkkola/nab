@@ -38,11 +38,6 @@ impl Site {
         Self::start_on(&ip.to_string(), routes)
     }
 
-    /// The policy that admits this site's address and nothing else private.
-    fn policy(&self) -> nab::SsrfPolicy {
-        nab::SsrfPolicy::deny_all().with_allowlist_entries([self.addr.ip().to_string()])
-    }
-
     fn start_on(ip: &str, routes: Vec<(&str, Route)>) -> Self {
         let listener = TcpListener::bind((ip, 0)).expect("bind fixture site");
         let addr = listener.local_addr().expect("fixture address");
@@ -145,6 +140,16 @@ fn note(text: &str) {
     let _ = writeln!(std::io::stderr(), "{text}");
 }
 
+/// Kills and waits for a spawned server on every path, a panic included.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The machine's routed private IPv4 address, if it has one. Loopback is never
 /// admitted by nab's SSRF guard (MIK-11358), so a fixture lives on this
 /// address and the test allows that one address.
@@ -161,174 +166,207 @@ fn routed_private_ip() -> Option<std::net::IpAddr> {
 
 mod watch {
     use super::*;
-    use nab::watch::WatchManager;
-    use nab::watch::poller::poll_one_with_policy;
-    use nab::watch::types::{AddOptions, Watch, WatchEvent, WatchOptions};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use time::OffsetDateTime;
+    use serde_json::Value;
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
 
     const BLOCK_PRIVATE: &str = "User-agent: nab-watch\nDisallow: /private\n";
 
-    fn watch_for(url: &str) -> Watch {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        Watch {
-            id: format!("rt{:06}", NEXT.fetch_add(1, Ordering::SeqCst)),
-            url: url.to_string(),
-            selector: None,
-            interval_secs: 3600,
-            created_at: OffsetDateTime::now_utc(),
-            last_check_at: None,
-            last_change_at: None,
-            last_etag: None,
-            last_last_modified: None,
-            snapshots: vec![],
-            consecutive_errors: 0,
-            options: WatchOptions::default(),
+    /// A private profile for `nab` and `nab-mcp`, allowing the fixture's address.
+    /// A watch is added with `nab watch add`; `nab-mcp` polls the watches that
+    /// are due as soon as it starts, so one start is one poll. The report of
+    /// a poll (the event) is not stored, so what a test can see is the
+    /// watch the poll saved and the requests the site received; the
+    /// once-only report is a unit test in src/watch/poller.rs.
+    struct Home {
+        profile: tempfile::TempDir,
+        ip: String,
+    }
+
+    impl Home {
+        fn new(site: &Site) -> Self {
+            Self {
+                profile: tempfile::tempdir().unwrap(),
+                ip: site.addr.ip().to_string(),
+            }
+        }
+
+        fn command(&self, bin: &str) -> Command {
+            let mut command = Command::new(bin);
+            common::use_profile(&mut command, self.profile.path());
+            for name in [
+                "HTTPS_PROXY",
+                "https_proxy",
+                "HTTP_PROXY",
+                "http_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
+                command.env_remove(name);
+            }
+            command.env("NAB_SSRF_ALLOWLIST", &self.ip);
+            command
+        }
+
+        fn nab(&self, args: &[&str]) -> Output {
+            self.command(env!("CARGO_BIN_EXE_nab"))
+                .args(args)
+                .output()
+                .expect("run nab")
+        }
+
+        fn add(&self, url: &str) -> Output {
+            self.nab(&["watch", "add", url, "--interval", "1s"])
+        }
+
+        fn watches(&self) -> Vec<Value> {
+            let out = self.nab(&["watch", "list", "--format", "json"]);
+            serde_json::from_slice(&out.stdout).unwrap_or_default()
+        }
+
+        /// Starts `nab-mcp` once the watch is due and returns the watch after
+        /// the poll it makes at start.
+        fn poll(&self) -> Value {
+            let before = self.watches()[0]["last_check_at"].clone();
+            thread::sleep(Duration::from_millis(1300)); // the 1 s interval elapses
+            let _server = Reaped(
+                self.command(env!("CARGO_BIN_EXE_nab-mcp"))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn nab-mcp"),
+            );
+            let deadline = Instant::now() + Duration::from_secs(40);
+            while Instant::now() < deadline {
+                if let Some(now) = self.watches().first()
+                    && now["last_check_at"] != before
+                {
+                    return now.clone();
+                }
+                thread::sleep(Duration::from_millis(300));
+            }
+            panic!("the watch was not polled within 40 s");
         }
     }
 
-    async fn poll(site: &Site, watch: Watch) -> nab::watch::poller::PollResult {
-        let dir = tempfile::tempdir().unwrap();
-        poll_one_with_policy(watch, dir.path(), dir.path(), &site.policy()).await
+    fn registered(out: &Output) -> bool {
+        out.status.success()
     }
 
-    fn skip_text(event: &WatchEvent) -> Option<&str> {
-        match event {
-            WatchEvent::Error { error, .. } => Some(error),
-            _ => None,
-        }
+    fn text(out: &Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
     }
 
-    #[tokio::test]
-    async fn a_poll_of_a_disallowed_url_makes_no_page_request_and_is_not_an_error() {
+    #[test]
+    fn a_poll_of_a_disallowed_url_makes_no_page_request_and_is_not_an_error() {
         net_only!();
+        // Registered while robots.txt allows it; the site then disallows it.
         let site = Site::start(vec![
-            ("/robots.txt", robots(BLOCK_PRIVATE)),
+            ("/robots.txt", robots("")),
             ("/private", page("secret")),
         ]);
-        let result = poll(&site, watch_for(&site.url("/private"))).await;
+        let home = Home::new(&site);
+        assert!(registered(&home.add(&site.url("/private"))));
+        let (pages, robots_asked) = (site.count("/private"), site.count("/robots.txt"));
+        site.set("/robots.txt", robots(BLOCK_PRIVATE));
+
+        let watch = home.poll();
         assert_eq!(
             site.count("/private"),
-            0,
+            pages,
             "the disallowed page was requested"
         );
-        assert_eq!(site.count("/robots.txt"), 1);
-        let text = skip_text(&result.event).expect("an error event");
-        assert!(text.contains("robots.txt"), "{text}");
-        assert_eq!(
-            result.updated_watch.consecutive_errors, 0,
-            "a skip is not an error"
-        );
-        assert_eq!(result.updated_watch.interval_secs, 3600, "no back-off");
-        assert!(result.updated_watch.last_check_at.is_some());
+        assert_eq!(site.count("/robots.txt"), robots_asked + 1);
+        assert_eq!(watch["consecutive_errors"], 0, "a skip is not an error");
+        assert_eq!(watch["interval_secs"], 1, "no back-off");
     }
 
-    #[tokio::test]
-    async fn an_allowed_url_is_still_polled() {
+    #[test]
+    fn an_allowed_url_is_still_polled() {
         net_only!();
         let site = Site::start(vec![
             ("/robots.txt", robots(BLOCK_PRIVATE)),
             ("/ok", page("fine")),
         ]);
-        let result = poll(&site, watch_for(&site.url("/ok"))).await;
-        assert_eq!(site.count("/ok"), 1);
-        assert!(skip_text(&result.event).is_none(), "{:?}", result.event);
+        let home = Home::new(&site);
+        assert!(registered(&home.add(&site.url("/ok"))));
+        let pages = site.count("/ok");
+
+        let watch = home.poll();
+        assert_eq!(site.count("/ok"), pages + 1);
+        assert_eq!(watch["consecutive_errors"], 0);
     }
 
-    #[tokio::test]
-    async fn a_watch_that_stays_disallowed_reports_once() {
+    #[test]
+    fn an_unreachable_robots_txt_skips_the_poll_and_is_asked_again_next_time() {
         net_only!();
-        let site = Site::start(vec![
-            ("/robots.txt", robots(BLOCK_PRIVATE)),
-            ("/private", page("secret")),
-        ]);
-        let first = poll(&site, watch_for(&site.url("/private"))).await;
-        assert!(skip_text(&first.event).is_some());
-        let second = poll(&site, first.updated_watch).await;
-        assert!(
-            matches!(second.event, WatchEvent::Checked { changed: false, .. }),
-            "{:?}",
-            second.event
-        );
-        assert_eq!(site.count("/private"), 0);
-    }
+        let site = Site::start(vec![("/robots.txt", robots("")), ("/ok", page("fine"))]);
+        let home = Home::new(&site);
+        assert!(registered(&home.add(&site.url("/ok"))));
+        let pages = site.count("/ok");
+        site.set("/robots.txt", Route::Text(503, "text/plain", String::new()));
 
-    #[tokio::test]
-    async fn an_unreachable_robots_txt_skips_the_poll_and_is_asked_again_next_time() {
-        net_only!();
-        let site = Site::start(vec![
-            ("/robots.txt", Route::Text(503, "text/plain", String::new())),
-            ("/ok", page("fine")),
-        ]);
-        let first = poll(&site, watch_for(&site.url("/ok"))).await;
-        let text = skip_text(&first.event).expect("a skip event");
-        assert!(text.contains("unreachable"), "{text}");
+        let first = home.poll();
         assert_eq!(
             site.count("/ok"),
-            0,
+            pages,
             "no request while robots.txt is unreachable"
         );
-        assert_eq!(first.updated_watch.consecutive_errors, 0);
+        assert_eq!(first["consecutive_errors"], 0);
+        assert_eq!(first["interval_secs"], 1, "no back-off");
 
+        // The next poll (a new start here) asks again and goes ahead.
         site.set("/robots.txt", robots(BLOCK_PRIVATE));
-        let second = poll(&site, first.updated_watch).await;
-        assert_eq!(
-            site.count("/ok"),
-            1,
-            "the next poll asked again and went ahead"
-        );
-        assert!(skip_text(&second.event).is_none(), "{:?}", second.event);
+        let second = home.poll();
+        assert_eq!(site.count("/ok"), pages + 1, "the next poll went ahead");
+        assert_eq!(second["consecutive_errors"], 0);
     }
 
-    #[tokio::test]
-    async fn a_redirect_into_a_disallowed_path_is_not_followed() {
+    #[test]
+    fn a_redirect_into_a_disallowed_path_is_not_followed() {
         net_only!();
         let site = Site::start(vec![
-            ("/robots.txt", robots(BLOCK_PRIVATE)),
+            ("/robots.txt", robots("")),
             ("/start", Route::Redirect("/private".into())),
             ("/private", page("secret")),
         ]);
-        let result = poll(&site, watch_for(&site.url("/start"))).await;
-        assert_eq!(site.count("/start"), 1);
+        let home = Home::new(&site);
+        assert!(registered(&home.add(&site.url("/start"))));
+        let (starts, pages) = (site.count("/start"), site.count("/private"));
+        site.set("/robots.txt", robots(BLOCK_PRIVATE));
+
+        let watch = home.poll();
+        assert_eq!(site.count("/start"), starts + 1);
         assert_eq!(
             site.count("/private"),
-            0,
+            pages,
             "the redirect target was requested"
         );
-        let text = skip_text(&result.event).expect("a skip event");
-        assert!(text.contains("robots.txt"), "{text}");
-        assert!(
-            text.contains("/private"),
-            "the skip names the target: {text}"
-        );
+        assert_eq!(watch["consecutive_errors"], 0);
     }
 
-    #[tokio::test]
-    async fn registering_a_watch_on_a_disallowed_url_is_refused() {
+    #[test]
+    fn registering_a_watch_on_a_disallowed_url_is_refused() {
         net_only!();
         let site = Site::start(vec![
             ("/robots.txt", robots(BLOCK_PRIVATE)),
             ("/private", page("secret")),
             ("/ok", page("fine")),
         ]);
-        let dir = tempfile::tempdir().unwrap();
-        let manager =
-            WatchManager::with_storage_dir_and_policy(dir.path().join("watches"), site.policy())
-                .unwrap();
-        let err = manager
-            .add(&site.url("/private"), AddOptions::with_interval(3600))
-            .await
-            .expect_err("a disallowed URL must not be registered");
-        let text = format!("{err:#}");
-        assert!(text.contains("robots.txt"), "{text}");
+        let home = Home::new(&site);
+        let refused = home.add(&site.url("/private"));
+        assert!(!registered(&refused), "{}", text(&refused));
+        assert!(text(&refused).contains("robots.txt"), "{}", text(&refused));
         assert_eq!(site.count("/private"), 0);
-        assert!(manager.list().await.is_empty());
+        assert!(home.watches().is_empty());
 
-        manager
-            .add(&site.url("/ok"), AddOptions::with_interval(3600))
-            .await
-            .expect("an allowed URL registers");
-        assert_eq!(manager.list().await.len(), 1);
+        assert!(registered(&home.add(&site.url("/ok"))));
+        assert_eq!(home.watches().len(), 1);
     }
 }
 
@@ -554,16 +592,6 @@ mod mcp {
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
-
-    /// Kills and waits for the server on every path, a panic included.
-    struct Reaped(std::process::Child);
-
-    impl Drop for Reaped {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
 
     /// Runs `nab-mcp` over stdio, calls `fetch_batch` on `urls` with `allow`
     /// (one private address) on the SSRF allowlist, and returns the tool result.

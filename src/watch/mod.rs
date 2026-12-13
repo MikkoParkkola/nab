@@ -38,8 +38,6 @@ use time::OffsetDateTime;
 use tokio::sync::{RwLock, broadcast};
 use tracing::info;
 
-use crate::ssrf::SsrfPolicy;
-
 pub use types::{
     AddOptions, DiffKind, NotifyOn, Watch, WatchEvent, WatchId, WatchOptions, WatchSnapshot,
 };
@@ -69,8 +67,6 @@ pub struct WatchManager {
     watches: Arc<RwLock<HashMap<WatchId, Watch>>>,
     /// Broadcast channel for watch events.
     event_tx: broadcast::Sender<WatchEvent>,
-    /// The SSRF policy every request of this manager is made under.
-    policy: SsrfPolicy,
 }
 
 impl WatchManager {
@@ -88,12 +84,6 @@ impl WatchManager {
 
     /// Create a `WatchManager` with an explicit storage directory (useful for tests).
     pub fn with_storage_dir(storage_dir: PathBuf) -> Result<Self> {
-        Self::with_storage_dir_and_policy(storage_dir, SsrfPolicy::from_env())
-    }
-
-    /// [`Self::with_storage_dir`] with an explicit SSRF policy, for a caller
-    /// that admits an address the environment's policy would not (a fixture).
-    pub fn with_storage_dir_and_policy(storage_dir: PathBuf, policy: SsrfPolicy) -> Result<Self> {
         let snapshot_dir = storage_dir.join("snapshots");
         let (event_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
 
@@ -102,7 +92,6 @@ impl WatchManager {
             snapshot_dir,
             watches: Arc::new(RwLock::new(HashMap::new())),
             event_tx,
-            policy,
         };
 
         manager.load_from_disk();
@@ -142,7 +131,7 @@ impl WatchManager {
 
         // Initial fetch to seed the first snapshot.
         let (etag, last_modified, snapshot) =
-            initial_fetch(url, opts.selector.as_deref(), &opts.options, &self.policy).await?;
+            initial_fetch(url, opts.selector.as_deref(), &opts.options).await?;
 
         let now = OffsetDateTime::now_utc();
         let watch = Watch {
@@ -163,8 +152,7 @@ impl WatchManager {
         // Save snapshot body.
         if let Some(snap) = watch.snapshots.first() {
             let content =
-                load_initial_content(url, watch.selector.as_deref(), &watch.options, &self.policy)
-                    .await;
+                load_initial_content(url, watch.selector.as_deref(), &watch.options).await;
             if let Ok(c) = content {
                 let _ = storage::save_snapshot_body(&self.snapshot_dir, &snap.sha256, c.as_bytes());
             }
@@ -281,8 +269,7 @@ impl WatchManager {
 
         info!("Polling {} due watches", due.len());
 
-        let results =
-            poller::poll_batch_with(due, &self.storage_dir, &self.snapshot_dir, &self.policy).await;
+        let results = poller::poll_batch(due, &self.storage_dir, &self.snapshot_dir).await;
 
         let mut table = self.watches.write().await;
         for result in results {
@@ -326,9 +313,8 @@ async fn initial_fetch(
     url: &str,
     selector: Option<&str>,
     options: &WatchOptions,
-    policy: &SsrfPolicy,
 ) -> Result<(Option<String>, Option<String>, Option<WatchSnapshot>)> {
-    let resp = poller::registration_get(url, policy)
+    let resp = poller::registration_get(url)
         .await
         .context("initial fetch failed")?;
 
@@ -368,9 +354,8 @@ async fn load_initial_content(
     url: &str,
     selector: Option<&str>,
     options: &WatchOptions,
-    policy: &SsrfPolicy,
 ) -> Result<String> {
-    let body = poller::registration_get(url, policy).await?.bytes().await?;
+    let body = poller::registration_get(url).await?.bytes().await?;
 
     Ok(diff::extract_content(
         &String::from_utf8_lossy(&body),

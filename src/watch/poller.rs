@@ -15,9 +15,7 @@ use tracing::{info, warn};
 use super::diff::{diff_summary, extract_content, sha256_hex};
 use super::storage::{prune_snapshots, save_snapshot_body, save_watch};
 use super::types::{Watch, WatchEvent, WatchId, WatchSnapshot};
-use crate::http_client::SsrfGuard;
 use crate::robots::{Hooks, Hop, Reason, RobotsCache, Sent, send_checked};
-use crate::ssrf::SsrfPolicy;
 
 /// Most redirects a poll follows.
 const MAX_REDIRECTS: usize = 5;
@@ -53,16 +51,6 @@ pub async fn poll_batch(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> Vec<PollResult> {
-    poll_batch_with(due, storage_dir, snapshot_dir, &SsrfPolicy::from_env()).await
-}
-
-/// [`poll_batch`] under an explicit SSRF policy.
-pub(super) async fn poll_batch_with(
-    due: Vec<Watch>,
-    storage_dir: &std::path::Path,
-    snapshot_dir: &std::path::Path,
-    policy: &SsrfPolicy,
-) -> Vec<PollResult> {
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_POLLS));
     let storage_dir = storage_dir.to_owned();
     let snapshot_dir = snapshot_dir.to_owned();
@@ -75,7 +63,7 @@ pub(super) async fn poll_batch_with(
             let snapshot_dir = snapshot_dir.clone();
             async move {
                 let _permit = sem.acquire().await.expect("semaphore not closed");
-                poll_one_with_policy(watch, &storage_dir, &snapshot_dir, policy).await
+                poll_one(watch, &storage_dir, &snapshot_dir).await
             }
         })
         .collect();
@@ -98,20 +86,8 @@ pub async fn poll_one(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> PollResult {
-    poll_one_with_policy(watch, storage_dir, snapshot_dir, &SsrfPolicy::from_env()).await
-}
-
-/// [`poll_one`] under an explicit SSRF policy, for a caller that admits an
-/// address the environment's policy would not (a test fixture).
-pub async fn poll_one_with_policy(
-    watch: Watch,
-    storage_dir: &std::path::Path,
-    snapshot_dir: &std::path::Path,
-    policy: &SsrfPolicy,
-) -> PollResult {
-    let guard = watch_guard(policy);
-    let client = build_watch_client(&guard);
-    let result = fetch_with_conditional_get(&client, &watch, &guard).await;
+    let client = build_watch_client();
+    let result = fetch_with_conditional_get(&client, &watch).await;
 
     match result {
         Err(e) => handle_fetch_error(watch, format!("{e:#}"), storage_dir),
@@ -214,10 +190,10 @@ static DISALLOWED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSe
 async fn fetch_with_conditional_get(
     client: &reqwest::Client,
     watch: &Watch,
-    guard: &SsrfGuard,
 ) -> anyhow::Result<FetchOutcome> {
     // The URL is refused up front with the SSRF message; the client's resolver
     // covers each connection, and `vet_hop` each redirect target (MIK-11358).
+    let guard = watch_guard();
     guard.check_url_str(&watch.url)?;
     let build = |target: &str, _hop: Hop| {
         let mut req = client.get(target);
@@ -238,7 +214,7 @@ async fn fetch_with_conditional_get(
         build,
         Hooks {
             pace: |_| async {},
-            vet: |next: &str| vet_hop(guard, next),
+            vet: |next: &str| vet_hop(&guard, next),
         },
     )
     .await;
@@ -443,7 +419,7 @@ fn handle_body(
 // ─── HTTP client ──────────────────────────────────────────────────────────────
 
 /// Whether a redirect target passes the SSRF guard.
-fn vet_hop(guard: &SsrfGuard, next: &str) -> anyhow::Result<()> {
+fn vet_hop(guard: &crate::http_client::SsrfGuard, next: &str) -> anyhow::Result<()> {
     guard.check_hop(&url::Url::parse(next)?)?;
     Ok(())
 }
@@ -452,13 +428,10 @@ fn vet_hop(guard: &SsrfGuard, next: &str) -> anyhow::Result<()> {
 /// the SSRF guard, redirects one hop at a time, and robots.txt. A URL (or
 /// redirect target) robots.txt keeps the watcher from is refused with the
 /// reason.
-pub(super) async fn registration_get(
-    url: &str,
-    policy: &SsrfPolicy,
-) -> anyhow::Result<reqwest::Response> {
-    let guard = watch_guard(policy);
+pub(super) async fn registration_get(url: &str) -> anyhow::Result<reqwest::Response> {
+    let guard = watch_guard();
     guard.check_url_str(url)?;
-    let client = build_watch_client(&guard);
+    let client = build_watch_client();
     let sent = send_checked(
         &ROBOTS,
         ROBOTS_AGENT,
@@ -487,23 +460,26 @@ pub(super) async fn registration_get(
     }
 }
 
-fn build_watch_client(guard: &SsrfGuard) -> reqwest::Client {
+fn build_watch_client() -> reqwest::Client {
     let builder = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
         .user_agent(WATCH_USER_AGENT)
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10));
     // The guard vets every connection; redirects are `send_checked`'s job,
     // so each target is vetted and its robots.txt read before the request.
-    guard
+    watch_guard()
         .apply(builder)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("watch client builder should not fail with these settings")
 }
 
-/// The guard every watch fetch uses, under `policy`.
-pub(super) fn watch_guard(policy: &SsrfPolicy) -> SsrfGuard {
-    SsrfGuard::new(policy.clone(), &crate::http_client::Route::Environment)
+/// The guard every watch fetch uses.
+pub(super) fn watch_guard() -> crate::http_client::SsrfGuard {
+    crate::http_client::SsrfGuard::new(
+        crate::ssrf::SsrfPolicy::from_env(),
+        &crate::http_client::Route::Environment,
+    )
 }
 
 #[cfg(test)]
@@ -531,6 +507,54 @@ mod tests {
             options: WatchOptions::default(),
         };
         (watch, storage, snaps)
+    }
+
+    #[test]
+    fn a_disallowed_poll_is_reported_once_and_then_quiet() {
+        let url = "https://x.test/private";
+        let (watch, storage, _snaps) = tmp_watch("robots01", url);
+        let first = handle_robots_skip(watch, url, Reason::Disallowed, storage.path());
+        match &first.event {
+            WatchEvent::Error { error, .. } => {
+                assert!(error.contains("robots.txt"), "{error}");
+                assert!(error.contains(url), "the report names the URL: {error}");
+            }
+            other => panic!("expected an error event, got {other:?}"),
+        }
+        // A skip is not a failure: no error count, no back-off, a check on record.
+        assert_eq!(first.updated_watch.consecutive_errors, 0);
+        assert_eq!(first.updated_watch.interval_secs, 3600);
+        assert!(first.updated_watch.last_check_at.is_some());
+
+        let second =
+            handle_robots_skip(first.updated_watch, url, Reason::Disallowed, storage.path());
+        assert!(
+            matches!(second.event, WatchEvent::Checked { changed: false, .. }),
+            "{:?}",
+            second.event
+        );
+    }
+
+    #[test]
+    fn an_unreachable_robots_txt_is_reported_every_time() {
+        let url = "https://x.test/page";
+        let (watch, storage, _snaps) = tmp_watch("robots02", url);
+        let first = handle_robots_skip(watch, url, Reason::Unreachable, storage.path());
+        let second = handle_robots_skip(
+            first.updated_watch,
+            url,
+            Reason::Unreachable,
+            storage.path(),
+        );
+        for event in [&first.event, &second.event] {
+            match event {
+                WatchEvent::Error { error, .. } => {
+                    assert!(error.contains("unreachable"), "{error}")
+                }
+                other => panic!("expected an error event, got {other:?}"),
+            }
+        }
+        assert_eq!(second.updated_watch.consecutive_errors, 0);
     }
 
     #[test]
