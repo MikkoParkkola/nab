@@ -36,9 +36,15 @@ struct Run {
 }
 
 fn run(dir: &Path) -> Run {
+    run_on(dir, |text| text)
+}
+
+/// Run the script on a copy of the real source after `edit` has changed it.
+fn run_on(dir: &Path, edit: impl FnOnce(String) -> String) -> Run {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fingerprint/autoupdate.rs");
     let target = dir.join("autoupdate.rs");
-    std::fs::copy(&source, &target).expect("copy the real source file");
+    let edited = edit(std::fs::read_to_string(&source).expect("read the real source file"));
+    std::fs::write(&target, &edited).expect("write the copy");
     let chrome = dir.join("chrome.json");
     std::fs::write(
         &chrome,
@@ -59,18 +65,25 @@ fn run(dir: &Path) -> Run {
         .expect("run python3");
     assert!(output.status.success(), "{output:?}");
     Run {
-        original: std::fs::read_to_string(&source).expect("read the original"),
+        original: edited,
         rewritten: std::fs::read_to_string(&target).expect("read the rewritten file"),
         target,
     }
 }
 
-/// The lines of `field`'s list in `text`: between its `vec![` and its closer.
+/// The lines of `field`'s list in `text`: between its `vec![` and its closing
+/// line (`],`, possibly followed by a comment).
 fn list<'a>(text: &'a str, field: &str) -> &'a str {
     let opener = format!("            {field}: vec![\n");
     assert_eq!(text.matches(&opener).count(), 1, "{field} must appear once");
     let start = text.find(&opener).expect("the list") + opener.len();
-    let end = start + text[start..].find(CLOSER).expect("the list's closer");
+    let mut end = start;
+    for line in text[start..].split_inclusive('\n') {
+        if line.starts_with("            ],") {
+            break;
+        }
+        end += line.len();
+    }
     &text[start..end]
 }
 
@@ -113,6 +126,30 @@ fn a_bump_updates_chrome_and_firefox_and_keeps_safari() {
     // The three lists still close, and the stamp moved.
     assert_eq!(run.rewritten.matches(&format!("\n{CLOSER}")).count(), 3);
     assert!(run.rewritten.contains(&format!("Last refreshed: {TODAY}")));
+}
+
+/// A valid comment after a list's closing `],` must not make the rewrite run on
+/// into the next list.
+#[test]
+fn a_comment_after_a_closing_line_does_not_swallow_the_next_list() {
+    if !python3_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let run = run_on(dir.path(), |text| {
+        let start = text
+            .find("            firefox: vec![\n")
+            .expect("the firefox list");
+        let closer = start + text[start..].find(CLOSER).expect("its closing line");
+        let mut edited = text;
+        edited.insert_str(closer + "            ],".len(), " // newest first");
+        edited
+    });
+    let safari = list(&run.rewritten, "safari");
+    assert!(!safari.is_empty());
+    assert_eq!(safari, list(&run.original, "safari"));
+    assert_eq!(list(&run.rewritten, "firefox").lines().count(), 4);
+    assert!(run.rewritten.contains("            ], // newest first\n"));
 }
 
 #[test]
