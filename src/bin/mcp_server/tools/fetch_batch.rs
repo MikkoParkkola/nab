@@ -3,8 +3,8 @@
 use std::fmt::Write as FmtWrite;
 use std::time::{Duration, Instant};
 
-use nab::AcceleratedClient;
-use nab::robots::{Hooks, Reason, RobotsCache, Sent, send_checked};
+use nab::robots::{Checked, Reason, RobotsCache, fetch_checked, no_pace};
+use nab::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent, schema_utils::CallToolError};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::structured::{BATCH_PREVIEW_LIMIT, build_structured, truncate_markdown};
 
 /// The most redirects one URL follows (reqwest's default).
-const MAX_REDIRECTS: usize = 10;
+const MAX_REDIRECTS: u32 = 10;
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
 
@@ -35,18 +35,17 @@ pub struct FetchBatchTool {
 impl FetchBatchTool {
     pub async fn run(&self) -> Result<CallToolResult, CallToolError> {
         let start = Instant::now();
-        // The batch asks robots.txt, so redirects are followed here, one hop at
-        // a time, with the check on each target. One answer per origin per call.
-        // The client is guarded like the shared one (MIK-11358): the first URL
-        // and every redirect target go through its check before a request.
+        // Redirects are followed by `request_safe`, which vets every hop, with
+        // robots.txt asked for each target first. One answer per origin per
+        // call. The client is guarded like the shared one (MIK-11358).
+        let policy = nab::SsrfPolicy::from_env();
         let client = AcceleratedClient::new_guarded(
-            nab::SsrfPolicy::from_env(),
+            policy.clone(),
             nab::Redirects::NoFollow,
             &nab::Route::Environment,
         )
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
         let client = &client;
-        let http = client.inner();
         let day = Duration::from_hours(24);
         let robots = RobotsCache::new(day, day);
 
@@ -56,26 +55,19 @@ impl FetchBatchTool {
             .map(|url| {
                 let url = url.clone();
                 let robots = &robots;
+                let options = SafeRequestOptions {
+                    config: SafeFetchConfig {
+                        max_redirects: MAX_REDIRECTS,
+                        prefer_markdown: false,
+                        ..SafeFetchConfig::default()
+                    },
+                    ssrf_policy: policy.clone(),
+                    ..SafeRequestOptions::default()
+                };
                 async move {
                     let fetch_start = Instant::now();
-                    let result = match client.check_url(&url) {
-                        Err(e) => Sent::Failed(e),
-                        Ok(()) => {
-                            send_checked(
-                                robots,
-                                "nab",
-                                http,
-                                &url,
-                                MAX_REDIRECTS,
-                                |target, _hop| http.get(target),
-                                Hooks {
-                                    pace: |_| async {},
-                                    vet: |next: &str| client.check_url(next),
-                                },
-                            )
-                            .await
-                        }
-                    };
+                    let result =
+                        fetch_checked(client, robots, "nab", &url, options, &no_pace).await;
                     (url, result, fetch_start.elapsed())
                 }
             })
@@ -90,9 +82,9 @@ impl FetchBatchTool {
             let _ = writeln!(output, "=== {url} ===");
             let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
             match result {
-                Sent::Response(response) => {
-                    let status = response.status().as_u16();
-                    let body = response.text().await.unwrap_or_default(); // Body read errors → empty string (non-fatal)
+                Ok(Checked::Fetched(response)) => {
+                    let status = response.status.as_u16();
+                    let body = response.text_lossy();
                     let preview = truncate_markdown(&body, BATCH_PREVIEW_LIMIT);
                     let _ = writeln!(
                         output,
@@ -106,10 +98,10 @@ impl FetchBatchTool {
                         "timing_ms": elapsed_ms,
                     }));
                 }
-                Sent::Skipped {
+                Ok(Checked::Skipped {
                     url: target,
                     reason,
-                } => {
+                }) => {
                     let why = reason.describe();
                     let note = if target == url {
                         format!("skipped: {why}")
@@ -129,7 +121,7 @@ impl FetchBatchTool {
                         "timing_ms": elapsed_ms,
                     }));
                 }
-                Sent::Failed(e) => {
+                Err(e) => {
                     let msg = format!("{e:#}");
                     let _ = writeln!(output, "Error: {msg}\n");
                     structured_items.push(serde_json::json!({
