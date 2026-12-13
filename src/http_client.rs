@@ -833,6 +833,11 @@ impl AcceleratedClient {
     /// [`Self::request_safe`] validates every URL it sends on such a client but
     /// cannot pin the connection to the approved address: nab does not own the
     /// supplied clients' resolver.
+    ///
+    /// A redirect that leaves the origin is not followed on such a client: the
+    /// answer is the redirect response itself. The supplied no-redirect client
+    /// may carry default headers nab cannot see or remove (see
+    /// [`Self::from_clients_with_profile`]).
     pub fn from_clients(client: Client, no_redirect_client: Client) -> Result<Self> {
         Self::from_clients_with_profile(client, no_redirect_client, random_profile())
     }
@@ -1236,14 +1241,6 @@ impl AcceleratedClient {
             })
             .flatten();
             if let Some(location) = location {
-                redirect_count += 1;
-                if redirect_count > config.max_redirects {
-                    bail!(
-                        "Too many redirects ({redirect_count} > {}): started at {url}",
-                        config.max_redirects
-                    );
-                }
-
                 // Resolve relative redirect against current URL
                 let next_url = current_url
                     .join(location)
@@ -1252,8 +1249,9 @@ impl AcceleratedClient {
                 if self.callers_hop_client && !same_origin(&current_url, &next_url) {
                     // The caller's own hop client may carry default headers nab
                     // cannot see or remove, so the hop is not sent: the redirect
-                    // response is the answer, and the notice says so.
-                    redirect_count -= 1;
+                    // response is the answer, and the notice says so. A hop that
+                    // is never taken uses no redirect slot, so this check comes
+                    // before the limit check.
                     dropped.push(DroppedHeaders {
                         from: origin_label(&current_url),
                         to: origin_label(&next_url),
@@ -1261,6 +1259,13 @@ impl AcceleratedClient {
                         followed: false,
                     });
                 } else {
+                    redirect_count += 1;
+                    if redirect_count > config.max_redirects {
+                        bail!(
+                            "Too many redirects ({redirect_count} > {}): started at {url}",
+                            config.max_redirects
+                        );
+                    }
                     // Validate redirect target against SSRF deny list
                     pinned_addr = validate_redirect_target(&next_url)?;
                     debug!("Redirect hop {redirect_count}: {current_url} -> {next_url}");
@@ -1555,8 +1560,10 @@ pub(crate) fn drop_caller_headers_cross_origin(
     })
 }
 
-/// The one stderr line for a request's dropped headers; `None` when nothing
-/// was dropped. Names only, never values.
+/// The one stderr line for a request's redirects that cost headers or were
+/// refused: dropped caller headers on a cross-origin hop, and a cross-origin
+/// redirect not followed on a caller's own hop client. `None` when neither
+/// happened. Names and origins only, never values.
 pub(crate) fn dropped_headers_notice(dropped: &[DroppedHeaders]) -> Option<String> {
     if dropped.is_empty() {
         return None;
@@ -4188,6 +4195,58 @@ mod tests {
         assert!(line.contains("not followed"), "{line}");
         assert!(line.contains("http://target.test"), "{line}");
         assert!(!line.contains("client-default-key"), "{line}");
+        origin_server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_cross_origin_redirect_needs_no_redirect_slot() {
+        if environment_proxies_loopback() {
+            return;
+        }
+        // One slot, used by a same-origin hop; the next redirect leaves the
+        // origin on a caller's own hop client and must be refused, not counted.
+        let target_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let target_url = format!("http://target.test:{}/final", target_addr.port());
+        let hits = Arc::new(Mutex::new(0_usize));
+        let hits_in_server = Arc::clone(&hits);
+        let (origin_base, origin_server) = spawn_test_server(2, move |_request| {
+            let mut hits = hits_in_server.lock().unwrap();
+            *hits += 1;
+            if *hits == 1 {
+                TestResponse::redirect("/second")
+            } else {
+                TestResponse::redirect(&target_url)
+            }
+        })
+        .await;
+        let origin_addr = addr_of(&origin_base);
+        let hop = crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve("origin.test", origin_addr)
+            .build()
+            .unwrap();
+        let client = AcceleratedClient::from_clients(test_client(), hop).unwrap();
+        let resolver = two_host_resolver(origin_addr, target_addr);
+        let mut notice = Vec::new();
+        let resp = client
+            .request_safe_to(
+                &format!("http://origin.test:{}/start", origin_addr.port()),
+                SafeRequestOptions {
+                    config: SafeFetchConfig {
+                        max_redirects: 1,
+                        ..SafeFetchConfig::default()
+                    },
+                    ..SafeRequestOptions::default()
+                },
+                resolver.clone(),
+                resolver,
+                &mut notice,
+            )
+            .await
+            .expect("a refused hop is the answer, not a redirect-limit error");
+        assert_eq!(resp.status, StatusCode::FOUND);
+        assert_eq!(resp.redirect_count, 1);
+        assert!(String::from_utf8(notice).unwrap().contains("not followed"));
         origin_server.await.unwrap();
     }
 
