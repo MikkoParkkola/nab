@@ -80,8 +80,11 @@ impl ContentSnapshot {
             &self.text, surface, &self.url, &config,
         )
         .ok()?;
-        let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(self.timestamp);
-        Some(Self::new(&self.url, &text, at))
+        // The stored timestamp is a number read from disk: carried over as it
+        // is, never turned into a `SystemTime` (which panics on overflow).
+        let mut screened = Self::new(&self.url, &text, SystemTime::UNIX_EPOCH);
+        screened.timestamp = self.timestamp;
+        Some(screened)
     }
 }
 
