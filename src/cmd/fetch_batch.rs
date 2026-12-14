@@ -267,6 +267,14 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
     }
 }
 
+/// Whether `url`, asked for or landed on, is an X Article this batch entry
+/// cannot read. A raw-HTML run or a HEAD request wants the wire answer as it
+/// is, so those are never refused.
+fn is_unreadable_article(params: &BatchRequestParams, url: &str) -> bool {
+    let wants_wire = params.raw_html || params.method.eq_ignore_ascii_case("HEAD");
+    !wants_wire && nab::url_class::is_x_article_url(url)
+}
+
 /// Why a batch cannot read an X Article: the one shared remedy, which says to
 /// fetch it on its own.
 fn x_article_batch_error() -> &'static str {
