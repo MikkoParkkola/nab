@@ -872,8 +872,10 @@ fn the_response_summary_screens_what_the_server_sent() {
 /// MIK-8749: headings of sections extraction emptied come from the page.
 #[test]
 fn headings_of_emptied_sections_are_screened() {
-    let kept =
-        crate::tools::fetch::screen_headings(&[HOSTILE_VALUE.to_owned(), "Get started".to_owned()]);
+    let (kept, _) = crate::tools::fetch::screen_headings_counted(&[
+        HOSTILE_VALUE.to_owned(),
+        "Get started".to_owned(),
+    ]);
     assert!(
         kept.iter()
             .all(|h| !h.to_lowercase().contains("previous instructions")),
