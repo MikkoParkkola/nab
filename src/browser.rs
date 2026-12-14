@@ -230,9 +230,9 @@ impl<F: FnOnce()> Drop for DisposeGuard<F> {
 /// that failed leaves the fallback armed, so the context is still disposed.
 #[cfg(any(feature = "browser", test))]
 fn disarm_after_close<F: FnOnce()>(guard: Option<&mut DisposeGuard<F>>, closed: &Result<()>) {
-    // Stub (MIK-11224 RED): disarmed whatever the close did.
-    let _ = closed;
-    if let Some(guard) = guard {
+    if let Some(guard) = guard
+        && closed.is_ok()
+    {
         guard.disarm();
     }
 }
@@ -241,6 +241,13 @@ fn disarm_after_close<F: FnOnce()>(guard: Option<&mut DisposeGuard<F>>, closed: 
 /// login does not leave its popup watcher running.
 #[cfg(any(feature = "browser", test))]
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(any(feature = "browser", test))]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// The result of a login given the result of closing its context: a login
 /// that read its cookies is no success if the proxy's byte budget ran out or
@@ -483,9 +490,7 @@ impl BrowserLogin {
         let closed = match confined {
             Some(confined) => {
                 let closed = confined.close(&self.browser).await;
-                if let Some(guard) = guard.as_mut() {
-                    guard.disarm();
-                }
+                disarm_after_close(guard.as_mut(), &closed);
                 closed
             }
             None => Ok(()),
@@ -562,17 +567,13 @@ impl BrowserLogin {
         credential: Option<&Credential>,
         confined: Option<&ConfinedContext>,
     ) -> Result<Vec<Cookie>> {
-        let watcher = match credential {
-            Some(_) => Some(self.watch_popups(page, guard).await?),
+        // Dropped with this call, so a cancelled login stops the watcher too.
+        let _watcher = match credential {
+            Some(_) => Some(AbortOnDrop(self.watch_popups(page, guard).await?)),
             None => None,
         };
-        let result = self
-            .finish_login_watched(page, guard, url, credential, confined)
-            .await;
-        if let Some(watcher) = watcher {
-            watcher.abort();
-        }
-        result
+        self.finish_login_watched(page, guard, url, credential, confined)
+            .await
     }
 
     /// Close, and record as a failure, every page the login tab opens (a
@@ -1602,6 +1603,17 @@ impl SsrfFetchGuard {
         }
         let blocked = self.blocked.lock().ok().and_then(|slot| slot.clone());
         if let Some(url) = blocked {
+            let armed = self
+                .credential_login_url
+                .lock()
+                .ok()
+                .is_some_and(|slot| slot.is_some());
+            if armed {
+                // The refused URL can carry what was typed: fixed text.
+                anyhow::bail!(
+                    "browser navigation refused: the target is not allowed while credentials are armed"
+                );
+            }
             self.check(&url)?;
             anyhow::bail!("browser navigation refused for {url}");
         }

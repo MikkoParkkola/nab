@@ -125,9 +125,9 @@ impl Shared {
         let Ok(armed) = self.armed.lock() else {
             return false;
         };
-        armed
-            .as_ref()
-            .is_none_or(|origin| url.scheme() == "https" && authority(url).as_ref() == Some(origin))
+        armed.as_ref().is_none_or(|origin| {
+            url.scheme() == "https" && exact_authority(url).as_ref() == Some(origin)
+        })
     }
 
     /// Takes `n` bytes from the budget; `false` (and every relay stopped)
@@ -294,7 +294,7 @@ impl RenderProxy {
             .ok()
             .filter(|url| url.scheme() == "https")
             .ok_or_else(|| NabError::SsrfBlocked("the login origin is not an https URL".into()))?;
-        let origin = authority(&url)
+        let origin = exact_authority(&url)
             .ok_or_else(|| NabError::SsrfBlocked("the login origin has no host".into()))?;
         let (done, drained) = tokio::sync::oneshot::channel();
         self.arm_tx
@@ -360,6 +360,16 @@ impl RenderProxy {
 fn authority(url: &url::Url) -> Option<(String, u16)> {
     let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
     Some((host, url.port_or_known_default()?))
+}
+
+/// A URL's host exactly as written (lowercase, trailing dot kept) and port. A
+/// browser treats `login.example.` and `login.example` as two origins, so the
+/// armed proxy does too.
+fn exact_authority(url: &url::Url) -> Option<(String, u16)> {
+    Some((
+        url.host_str()?.to_ascii_lowercase(),
+        url.port_or_known_default()?,
+    ))
 }
 
 impl Drop for RenderProxy {
