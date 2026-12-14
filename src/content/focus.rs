@@ -601,6 +601,51 @@ mod tests {
 
     // ── split_sections ────────────────────────────────────────────────────────
 
+    /// MIK-11386 FOC.1: stripping link URLs reads the text once. A hostile page
+    /// of unmatched `[` used to cost a scan to the end of the page per bracket.
+    #[test]
+    fn strip_urls_is_linear_on_many_unmatched_open_brackets() {
+        let page = "[".repeat(200_000);
+        let started = std::time::Instant::now();
+        let out = strip_urls(&page);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(out.len(), page.len());
+    }
+
+    #[test]
+    fn strip_urls_is_linear_on_many_links_that_never_close() {
+        // `[x](` over and over with no `)` anywhere: each one used to scan to the end.
+        let page = "[x](".repeat(50_000);
+        let started = std::time::Instant::now();
+        let out = strip_urls(&page);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(out, page);
+    }
+
+    #[test]
+    fn strip_urls_still_strips_links_around_unmatched_brackets() {
+        assert_eq!(strip_urls("a [b [c](http://x.test) d"), "a b [c d");
+        assert_eq!(strip_urls("[one](u) [two](v) [three"), "one two [three");
+    }
+
+    /// MIK-11386 FOC.3: indentation is checked before the line is trimmed, so
+    /// an indented code line above a thematic break is not a heading.
+    #[test]
+    fn an_indented_code_line_above_a_dash_line_is_not_a_heading() {
+        assert_eq!(split_sections("Intro.\n    code line\n---\nBody.").len(), 1);
+        assert_eq!(split_sections("Intro.\n\tcode line\n---\nBody.").len(), 1);
+        // Up to three spaces of indent is still a heading.
+        assert_eq!(split_sections("Intro.\n   Title\n---\nBody.").len(), 2);
+    }
+
     /// A one-letter query word is a word: `C` finds the section about C.
     #[test]
     fn a_single_letter_query_matches_the_section_that_has_it() {

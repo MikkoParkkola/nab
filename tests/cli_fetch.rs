@@ -238,6 +238,59 @@ fn fetch_focus_recovers_an_answer_the_token_budget_would_cut() {
     }
 }
 
+/// A page whose article is a short teaser on a much larger page, with the
+/// answer outside the article. The converter keeps the whole page unless a
+/// token budget makes it prefer the article, which would drop the answer.
+fn teaser_page() -> String {
+    let mut body = String::from(
+        "<html><head><title>Guide</title></head><body><nav><a href=\"/\">Home</a></nav>\
+         <article><h1>Guide</h1><p>A short teaser paragraph about the guide, long enough to count.</p></article>",
+    );
+    for i in 1..=8 {
+        let text = if i == 8 {
+            "The refund window is thirty days from delivery."
+        } else {
+            "Nothing about returns here."
+        };
+        let filler =
+            "This paragraph is ordinary page text about shipping and warehouses. ".repeat(6);
+        let _ = write!(
+            body,
+            "<div><h2>Part {i}</h2><p>{text}</p><p>{filler}</p></div>"
+        );
+    }
+    body.push_str("</body></html>");
+    body
+}
+
+/// MIK-11386 FOC.2: with `--focus` and `--max-output-tokens` together the
+/// budget applies after focus has chosen its sections, so the converter must
+/// not use it to pick the teaser and drop the answer first.
+#[test]
+fn fetch_focus_with_a_token_budget_still_finds_the_answer() {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&teaser_page()), |_| {});
+
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            "--max-output-tokens",
+            "300",
+            "--focus",
+            "refund window",
+            &format!("{PROXY_TEST_ORIGIN}/guide"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("refund window is thirty days"));
+    wait_for_test_proxy(&proxy_result);
+}
+
 /// MIK-9960: `--focus` prints the matching passage and leaves the rest out.
 #[test]
 fn fetch_focus_prints_only_the_matching_sections() {
