@@ -397,7 +397,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checked: each distinct fragment is decoded and scanned with the same
   prompt-firewall rules as page text, and a matching fragment is removed from
   its link, with the standard sanitized banner and a notice. At most 256
-  fragments are scanned per response; the rest are dropped (or the fetch is
+  fragments needing a decode, and 4096 plain anchors (up to 16 letters and
+  digits), are scanned per response, and a fragment longer than 16 KiB is
+  never scanned; the rest are dropped (or the fetch is
   refused under `NAB_YARA_ACTION=refuse`). `NAB_YARA_BYPASS=1` skips it. The
   MCP `fetch` tool reports what the screen changed in a new optional
   `screen_notices` result field (one line each), so truncating or focusing the

@@ -663,9 +663,13 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         return Ok(());
     }
 
-    if cfg.capture_cookies {
-        print_set_cookies(&set_cookies)?;
-    }
+    // Screened now (a refusing policy ends the fetch here), printed only once
+    // the body has passed its own checks.
+    let cookie_lines = if cfg.capture_cookies {
+        set_cookie_lines(&set_cookies)?
+    } else {
+        Vec::new()
+    };
 
     if let Some(path) = file_destination {
         let response = FetchResponse {
@@ -684,7 +688,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             cap_note: cap_note.as_deref(),
             file_output: FileOutput::Withheld,
         };
-        return save_file_destination(cfg, path, &response, &body_bytes);
+        let saved = save_file_destination(cfg, path, &response, &body_bytes);
+        if saved.is_ok() {
+            print_cookie_lines(&cookie_lines)?;
+        }
+        return saved;
     }
 
     let body_len = body_bytes.len();
@@ -785,6 +793,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     };
     let noted_text = with_note(&body_text);
     let noted_stored = with_note(&stored_text);
+
+    // The body has passed its screen: the captured cookies may print now.
+    print_cookie_lines(&cookie_lines)?;
 
     // ── Auto-save to hebb kv:urls ──────────────────────────────────────────
     // The saved page and the diff use the page as fetched, never the excerpt.
@@ -914,12 +925,12 @@ fn set_cookie_lines(set_cookies: &[String]) -> Result<Vec<String>> {
         .collect()
 }
 
-/// `--capture-cookies`: print the name=value of each Set-Cookie header.
-fn print_set_cookies(set_cookies: &[String]) -> Result<()> {
-    if set_cookies.is_empty() {
+/// `--capture-cookies`: print the screened name=value lines of the Set-Cookie
+/// headers (see [`set_cookie_lines`]).
+fn print_cookie_lines(lines: &[String]) -> Result<()> {
+    if lines.is_empty() {
         return Ok(());
     }
-    let lines = set_cookie_lines(set_cookies)?;
     write_stdout_line("🍪 Set-Cookie:")?;
     for line in lines {
         write_stdout_line(&format!("   {line}"))?;

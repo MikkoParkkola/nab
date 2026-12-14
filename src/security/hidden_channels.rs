@@ -82,9 +82,9 @@ fn screen_spans_with(
         return Ok(unchanged());
     }
 
-    // Distinct decoded fragments seen so far, and whether each one matched;
-    // the same by the fragment as written, so a repeat is not decoded again.
-    let mut seen: HashMap<String, bool> = HashMap::new();
+    // Fragments seen so far as written, and whether each one matched: a repeat
+    // is decided once. (Two spellings that decode to the same final string
+    // still pass through different forms, so each spelling is scanned.)
     let mut raw_seen: HashMap<&str, bool> = HashMap::new();
     let (mut decoded_scans, mut plain_scans) = (0usize, 0usize);
     let mut matches: Vec<SignatureMatch> = Vec::new();
@@ -137,18 +137,6 @@ fn screen_spans_with(
             continue;
         }
         *used += 1;
-        let text = if plain {
-            fragment.to_owned()
-        } else {
-            decode_fragment(fragment)
-        };
-        if let Some(&hit) = seen.get(&text) {
-            raw_seen.insert(fragment, hit);
-            if hit {
-                cuts.push(cut);
-            }
-            continue;
-        }
         // Every decode round, and each with its separators as spaces: a
         // signature may depend on any of them.
         let mut found = Vec::new();
@@ -156,7 +144,6 @@ fn screen_spans_with(
             found.extend(scan(&form)?);
         }
         let hit = !found.is_empty();
-        seen.insert(text, hit);
         raw_seen.insert(fragment, hit);
         if hit {
             matches.extend(found);
@@ -180,15 +167,6 @@ fn screen_spans_with(
         dropped_plain,
         dropped_oversized,
     })
-}
-
-/// The fragment as a reader sees it: HTML entities and percent-encoding
-/// decoded (at most two rounds, so `%2520` is read too). Separators are left
-/// as written; [`normalise_separators`] gives the second form that is scanned.
-fn decode_fragment(fragment: &str) -> String {
-    decode_rounds(fragment)
-        .pop()
-        .unwrap_or_else(|| fragment.to_owned())
 }
 
 /// Every form the bounded decode loop produces, in order (at most two): HTML
@@ -306,12 +284,67 @@ fn character_reference(rest: &[u8]) -> Option<(bool, usize)> {
     Some((value == 35, prefix + count + semicolon))
 }
 
-/// `text` with HTML character references decoded, as a browser would read it.
+/// `text` with its HTML character references replaced and every other byte
+/// kept as it is: numeric references (`&#65;`, `&#x41;`, with or without the
+/// semicolon) and the named ones that stand for URL punctuation or the
+/// characters markup uses. It does not parse markup, so nothing is dropped.
 fn decode_entities(text: &str) -> String {
-    scraper::Html::parse_fragment(text)
-        .root_element()
-        .text()
-        .collect()
+    const NAMED: [(&str, char); 14] = [
+        ("amp", '&'),
+        ("lt", '<'),
+        ("gt", '>'),
+        ("quot", '"'),
+        ("apos", '\''),
+        ("nbsp", '\u{a0}'),
+        ("num", '#'),
+        ("colon", ':'),
+        ("sol", '/'),
+        ("period", '.'),
+        ("comma", ','),
+        ("lowbar", '_'),
+        ("plus", '+'),
+        ("equals", '='),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let decoded = if let Some(numeric) = rest.strip_prefix("&#") {
+            let (digits, radix) = match numeric.strip_prefix(['x', 'X']) {
+                Some(hex) => (hex, 16),
+                None => (numeric, 10),
+            };
+            let count = digits.chars().take_while(|c| c.is_digit(radix)).count();
+            u32::from_str_radix(&digits[..count], radix)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| {
+                    let prefix = 2 + usize::from(radix == 16);
+                    let semicolon = usize::from(digits[count..].starts_with(';'));
+                    (c, prefix + count + semicolon)
+                })
+        } else {
+            NAMED.iter().find_map(|(name, c)| {
+                rest.strip_prefix('&')
+                    .and_then(|r| r.strip_prefix(name))
+                    .filter(|r| r.starts_with(';'))
+                    .map(|_| (*c, name.len() + 2))
+            })
+        };
+        match decoded {
+            Some((c, len)) => {
+                out.push(c);
+                rest = &rest[len..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn work_cap_match() -> SignatureMatch {

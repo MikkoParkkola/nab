@@ -246,6 +246,10 @@ pub(crate) fn write_response_summary(
     if show_headers {
         output.push_str("\n📋 Headers:\n");
         for (name, value) in response_headers {
+            // The name is the server's text as well, screened like the value
+            // (the CLI does the same with the same function).
+            let name = nab::security::guard_server_url(name, "mcp_header_name")
+                .map_err(|e| CallToolError::from_message(e.to_string()))?;
             let value = nab::security::guard_server_url(value, "mcp_header")
                 .map_err(|e| CallToolError::from_message(e.to_string()))?;
             let _ = writeln!(output, "   {name}: {value}");
