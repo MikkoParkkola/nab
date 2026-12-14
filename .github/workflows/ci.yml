@@ -218,7 +218,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: trufflesecurity/trufflehog@3bb6ee84a8fda40a3d28fef276d91059cf6bf388 # main
+      - uses: trufflesecurity/trufflehog@a8c32a789beff846704ed9d72a1ae66a17bcac5f # main
         with:
           # On a PR, scan only the base..head diff (fast). On a push to main,
           # base/head resolve empty and TruffleHog falls back to a full-repo
