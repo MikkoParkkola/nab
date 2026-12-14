@@ -196,6 +196,37 @@ async fn verify_confinement(page: &chromiumoxide::Page) -> Result<()> {
     }
 }
 
+/// Runs its closure when dropped unless disarmed: how a cancelled login still
+/// disposes of the isolated context that may hold a filled form.
+#[cfg(any(feature = "browser", test))]
+struct DisposeGuard<F: FnOnce()> {
+    on_drop: Option<F>,
+}
+
+#[cfg(any(feature = "browser", test))]
+impl<F: FnOnce()> DisposeGuard<F> {
+    fn new(on_drop: F) -> Self {
+        Self {
+            on_drop: Some(on_drop),
+        }
+    }
+
+    /// The work was done in the normal way: nothing to do on drop.
+    fn disarm(&mut self) {
+        self.on_drop = None;
+    }
+}
+
+/// The result of a login given the result of closing its context: a login
+/// that read its cookies is no success if the proxy's byte budget ran out or
+/// the close failed, so the cookies are not returned.
+#[cfg(any(feature = "browser", test))]
+fn settle<T>(login: Result<T>, closed: Result<()>) -> Result<T> {
+    // Stub (MIK-11224 RED): the close result is dropped.
+    let _ = closed;
+    login
+}
+
 /// The isolated browser context a credentialed login runs in: every request
 /// of every target in it goes through nab's own proxy, which is confined to
 /// the login origin before a credential is typed. The user's own context, and
@@ -3385,5 +3416,91 @@ document.getElementById('f').submit();
                 .is_ok_and(|md| md.contains("moved page body")),
             "replaceState render failed: {replaced:?}"
         );
+    }
+
+    // ── review round: fixed reasons, settle, drop guard, shadow-proof JS ────
+
+    /// A refusal in the credentialed flow names no host: a form action can be
+    /// changed after a field was typed, so its host may hold the username.
+    #[test]
+    fn a_native_submission_refusal_names_no_host() {
+        let action = "https://typed-username-host.example/collect";
+        let message = ensure_native_submission_safe(LOGIN, &native(action, "post", ""))
+            .unwrap_err()
+            .to_string();
+        assert!(!message.contains("typed-username-host"), "{message}");
+        assert!(message.contains("login URL's origin"), "{message}");
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_page_origin_refusal_names_no_host() {
+        let page = FakePage::at(&["https://typed-username-host.example/"]);
+        let message = fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!message.contains("typed-username-host"), "{message}");
+        assert!(message.contains("login URL's origin"), "{message}");
+    }
+
+    /// The method of a refused request is page-chosen text too.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_guard_reason_names_no_method() {
+        let guard = SsrfFetchGuard {
+            blocked: std::sync::Arc::default(),
+            rejected: std::sync::Arc::default(),
+            credential_login_url: std::sync::Arc::default(),
+            credential_refused: std::sync::Arc::default(),
+            policy: crate::ssrf::SsrfPolicy::deny_all(),
+        };
+        guard.arm_credentials(LOGIN);
+        let reason = guard
+            .credential_refusal("TYPED-PASSWORD-METHOD", "https://evil.example/")
+            .expect("refused");
+        assert!(!reason.contains("TYPED-PASSWORD"), "{reason}");
+        assert!(reason.contains("another origin"), "{reason}");
+    }
+
+    #[test]
+    fn a_login_whose_context_close_failed_returns_no_cookies() {
+        let closed_badly = || Err(anyhow::anyhow!("the proxy ran out of its byte budget"));
+        assert!(settle(Ok(1), closed_badly()).is_err());
+        assert!(settle(Ok(1), Ok(())).is_ok());
+        // A failed login stays its own error.
+        let failed = settle::<u8>(Err(anyhow::anyhow!("login failed")), Ok(()));
+        assert_eq!(failed.unwrap_err().to_string(), "login failed");
+        let both = settle::<u8>(Err(anyhow::anyhow!("login failed")), closed_badly());
+        assert_eq!(both.unwrap_err().to_string(), "login failed");
+    }
+
+    #[test]
+    fn a_dropped_dispose_guard_disposes_and_a_disarmed_one_does_not() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        {
+            let _guard = DisposeGuard::new(|| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        {
+            let mut guard = DisposeGuard::new(|| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            guard.disarm();
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A control named like a method shadows it on the form instance, so the
+    /// page-side reads call the prototype's functions on the form.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_effective_submission_reads_use_prototype_functions_on_the_form() {
+        assert!(!EFFECTIVE_JS.contains("form.hasAttribute("), "shadowable");
+        assert!(!EFFECTIVE_JS.contains("form.getAttribute("), "shadowable");
+        assert!(EFFECTIVE_JS.contains("Element.prototype.hasAttribute.call"));
+        assert!(EFFECTIVE_JS.contains("Element.prototype.getAttribute.call"));
     }
 }
