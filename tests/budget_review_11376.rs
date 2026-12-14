@@ -1,6 +1,8 @@
 //! MIK-11376 review round: the budget holds for the assembled content, the title
 //! cannot be crowded out, and a kept section keeps its heading.
 
+use std::fmt::Write;
+
 use nab::content::budget::{estimate_tokens, truncate_to_budget};
 
 const NOTE: &str = "\n\n[Truncated:";
@@ -48,9 +50,9 @@ fn a_long_paragraph_before_the_title_does_not_crowd_the_title_out() {
 fn a_kept_section_body_keeps_its_heading() {
     let mut page = String::from("# Page\nIntro line.\n");
     for s in 1..=12 {
-        page.push_str(&format!("## Section {s}\n"));
-        page.push_str(&format!("Section {s} line 1 with some prose to fill.\n"));
-        page.push_str(&format!("Section {s} line 2 with some prose to fill.\n"));
+        let _ = writeln!(page, "## Section {s}");
+        let _ = writeln!(page, "Section {s} line 1 with some prose to fill.");
+        let _ = writeln!(page, "Section {s} line 2 with some prose to fill.");
     }
     for budget in [60, 90, 120, 160] {
         let result = truncate_to_budget(&page, Some(budget));

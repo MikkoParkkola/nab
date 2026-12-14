@@ -2,6 +2,8 @@
 //! separated by single newlines, not only one that has blank lines between
 //! blocks.
 
+use std::fmt::Write;
+
 use nab::content::budget::{estimate_tokens, truncate_to_budget};
 use nab::content::html::html_to_markdown;
 
@@ -20,7 +22,7 @@ fn line(section: usize, n: usize) -> String {
 fn single_newline_page(sections: usize, lines: usize) -> String {
     let mut page = String::from("# Page title\nA short introduction to the page.\n");
     for s in 1..=sections {
-        page.push_str(&format!("## Section {s}\n"));
+        let _ = writeln!(page, "## Section {s}");
         for n in 1..=lines {
             page.push_str(&line(s, n));
             page.push('\n');
@@ -84,7 +86,7 @@ fn a_page_with_no_headings_is_cut_to_the_budget() {
 fn a_page_with_blank_lines_is_still_cut_as_before() {
     let mut page = String::from("# Page title\n\nA short introduction to the page.\n\n");
     for s in 1..=8 {
-        page.push_str(&format!("## Section {s}\n\n"));
+        let _ = write!(page, "## Section {s}\n\n");
         for n in 1..=3 {
             page.push_str(&line(s, n));
             page.push_str("\n\n");
@@ -103,9 +105,9 @@ fn a_page_with_blank_lines_is_still_cut_as_before() {
 fn a_converted_html_page_is_cut_to_the_budget() {
     let mut html = String::from("<html><body><h1>Page title</h1><p>A short introduction.</p>");
     for s in 1..=8 {
-        html.push_str(&format!("<h2>Section {s}</h2>"));
+        let _ = write!(html, "<h2>Section {s}</h2>");
         for n in 1..=4 {
-            html.push_str(&format!("<p>{}</p>", line(s, n)));
+            let _ = write!(html, "<p>{}</p>", line(s, n));
         }
     }
     html.push_str("</body></html>");
