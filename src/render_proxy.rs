@@ -2548,6 +2548,22 @@ mod tests {
         );
     }
 
+    /// A host spelled with a trailing dot is a different origin from the one
+    /// without: while armed, only the exact login host is served.
+    #[tokio::test]
+    async fn an_armed_proxy_does_not_treat_a_trailing_dot_host_as_the_login_origin() {
+        let server = echo_server().await;
+        let calls = Arc::new(Calls::default());
+        // A check that pins every host, so only the armed rule can refuse.
+        let check: Check = Arc::new(|_: &url::Url, _: &SsrfPolicy| Ok(pin(PIN_A)));
+        let proxy = proxy_with(check, fake_dial(calls.clone(), server), RENDER_BYTE_BUDGET).await;
+        proxy.arm("https://a.test/signin").await.unwrap();
+        let (_, dotted) = connect(&proxy, "a.test.:443").await;
+        assert_ne!(dotted, ESTABLISHED, "a trailing-dot host got a tunnel");
+        let (_, exact) = connect(&proxy, "a.test:443").await;
+        assert_eq!(exact, ESTABLISHED);
+    }
+
     /// Armed denials are recorded as fixed codes, never the destination: it
     /// is page-controlled and may hold the credential itself.
     #[tokio::test]

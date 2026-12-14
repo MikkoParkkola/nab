@@ -226,6 +226,22 @@ impl<F: FnOnce()> Drop for DisposeGuard<F> {
     }
 }
 
+/// Disarms the dispose fallback only when the normal close succeeded: a close
+/// that failed leaves the fallback armed, so the context is still disposed.
+#[cfg(any(feature = "browser", test))]
+fn disarm_after_close<F: FnOnce()>(guard: Option<&mut DisposeGuard<F>>, closed: &Result<()>) {
+    // Stub (MIK-11224 RED): disarmed whatever the close did.
+    let _ = closed;
+    if let Some(guard) = guard {
+        guard.disarm();
+    }
+}
+
+/// A background task that is aborted when this is dropped, so a cancelled
+/// login does not leave its popup watcher running.
+#[cfg(any(feature = "browser", test))]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
 /// The result of a login given the result of closing its context: a login
 /// that read its cookies is no success if the proxy's byte budget ran out or
 /// the close failed, so the cookies are not returned.
@@ -3487,6 +3503,60 @@ document.getElementById('f').submit();
                 .is_ok_and(|md| md.contains("moved page body")),
             "replaceState render failed: {replaced:?}"
         );
+    }
+
+    /// A dispose fallback stays armed when the normal close failed.
+    #[test]
+    fn a_failed_close_leaves_the_dispose_fallback_armed() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let count = || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        };
+        {
+            let mut guard = DisposeGuard::new(count);
+            disarm_after_close(Some(&mut guard), &Err(anyhow::anyhow!("rejected")));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        {
+            let mut guard = DisposeGuard::new(count);
+            disarm_after_close(Some(&mut guard), &Ok(()));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The popup watcher stops when its owner is dropped, not only when the
+    /// login completes.
+    #[tokio::test]
+    async fn a_dropped_abort_guard_stops_its_task() {
+        let task = tokio::spawn(async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        let probe = task.abort_handle();
+        drop(AbortOnDrop(task));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(probe.is_finished(), "the task is still running");
+    }
+
+    /// A refused navigation is reported with fixed text while credentials are
+    /// armed: its URL can carry what was typed.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_refused_navigation_names_no_url_while_credentials_are_armed() {
+        let guard = SsrfFetchGuard {
+            blocked: std::sync::Arc::default(),
+            rejected: std::sync::Arc::default(),
+            credential_login_url: std::sync::Arc::default(),
+            credential_refused: std::sync::Arc::default(),
+            policy: crate::ssrf::SsrfPolicy::deny_all(),
+        };
+        guard.arm_credentials(LOGIN);
+        *guard.blocked.lock().unwrap() =
+            Some("http://127.0.0.1/?typed=hunter2-password".to_owned());
+        let message = guard.ensure_clean().unwrap_err().to_string();
+        assert!(!message.contains("hunter2"), "{message}");
+        assert!(!message.contains("127.0.0.1"), "{message}");
     }
 
     // ── review round: fixed reasons, settle, drop guard, shadow-proof JS ────
