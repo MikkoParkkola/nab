@@ -322,4 +322,31 @@ mod round_tests {
         assert!(notice.contains("4096"), "{notice}");
         assert!(!notice.contains("256"), "{notice}");
     }
+
+    /// MIK-8749 round 7: a fragment cut at the work limit must not erase the
+    /// evidence in it: the whole body is scanned as received first.
+    #[test]
+    fn evidence_in_a_fragment_dropped_at_the_limit_is_still_reported() {
+        let mut body = String::new();
+        for i in 0..crate::security::hidden_channels::MAX_FRAGMENTS {
+            let _ = write!(body, "[l{i}](/p#section-{i}) ");
+        }
+        let key = format!("sk-proj-{}", "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z".repeat(2));
+        let _ = write!(body, "[bad](/p#{key})");
+        let screened = super::screen_server_text(&body, "t", "https://e.com/", redact()).unwrap();
+        let notices = screened.notices.join("\n");
+        assert!(notices.contains("secret_openai_key"), "{notices}");
+        assert!(!screened.text.contains(&key));
+    }
+
+    /// MIK-8749 round 7: a fragment too long to scan is reported against the
+    /// length limit, not the fragment-count one.
+    #[test]
+    fn an_oversized_fragment_is_reported_against_its_own_limit() {
+        let body = format!("[x](/p#{})", "a-".repeat(10_000));
+        let screened = super::screen_server_text(&body, "t", "https://e.com/", redact()).unwrap();
+        let notice = screened.notices.join("\n");
+        assert!(notice.contains("16384"), "{notice}");
+        assert!(!notice.contains("256"), "{notice}");
+    }
 }

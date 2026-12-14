@@ -673,6 +673,30 @@ mod tests {
         assert!(!screen.text.contains("previous"), "the instruction stayed");
     }
 
+    /// MIK-8749 round 7: every form the bounded decode loop produces is
+    /// scanned, not just the last one.
+    #[test]
+    fn every_decode_round_is_scanned() {
+        let mut seen: Vec<String> = Vec::new();
+        screen_fragments_with("[x](/p#a%252Bb)", REDACT, |text| {
+            seen.push(text.to_owned());
+            Ok(Vec::new())
+        })
+        .unwrap();
+        // Written as `a%252Bb`: one round gives `a%2Bb`, two give `a+b`.
+        for form in ["a%2Bb", "a+b"] {
+            assert!(
+                seen.iter().any(|t| t == form),
+                "{form} not scanned: {seen:?}"
+            );
+        }
+        // The server-URL screen scans the same forms.
+        let forms = decoded_forms("a%252Bb");
+        for form in ["a%2Bb", "a+b"] {
+            assert!(forms.iter().any(|t| t == form), "{form} missing: {forms:?}");
+        }
+    }
+
     /// MIK-8749 round 3: a repeated fragment is decoded and scanned once,
     /// decided before any decoding: once per distinct form (the decoded
     /// original, and its separator-normalised form when that differs).
