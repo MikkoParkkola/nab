@@ -1912,7 +1912,18 @@ fn fetch_json_with(response: Vec<u8>, extra: &[&str]) -> (serde_json::Value, Str
 
 /// Run `cmd` as a proxied `--format json` fetch of `response`.
 fn run_json_fetch(cmd: &mut Command, response: Vec<u8>, extra: &[&str]) -> std::process::Output {
-    let (proxy_url, proxy_result) = spawn_test_proxy(response, |_| {});
+    run_json_fetch_held(cmd, response, extra, Duration::ZERO)
+}
+
+/// [`run_json_fetch`] where the proxy holds the response for `hold` after it
+/// has read the request, as a loaded host does.
+fn run_json_fetch_held(
+    cmd: &mut Command,
+    response: Vec<u8>,
+    extra: &[&str],
+    hold: Duration,
+) -> std::process::Output {
+    let (proxy_url, proxy_result) = spawn_test_proxy(response, move |_| thread::sleep(hold));
     let output = cmd
         .args([
             "fetch",
@@ -2112,6 +2123,20 @@ fn an_explicit_upgrade_on_a_fresh_install_whose_report_cannot_be_written_creates
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!stamp.exists(), "no stamp after a failed report");
+}
+
+#[test]
+fn a_loaded_host_slowing_the_proxy_does_not_get_the_fetch_killed() {
+    // The proxy holds its reply for longer than the old 25 s command timeout,
+    // as a gate host at several times its usual load does. The child must be
+    // left to finish, not killed (exit status 9).
+    let output = run_json_fetch_held(
+        &mut nab(),
+        text_response(b"hello", false),
+        &[],
+        Duration::from_secs(27),
+    );
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]
