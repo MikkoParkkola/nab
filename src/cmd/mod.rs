@@ -158,6 +158,18 @@ mod article_landing_tests {
     }
 
     #[test]
+    fn the_landing_message_carries_the_origin_and_id_only() {
+        let landed = "https://twitter.com/i/article/55?s=20&t=secret-token#frag";
+        let message = refuse_article_landing("https://t.co/abc", landed)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("https://x.com/i/article/55"), "{message}");
+        for leaked in ["secret-token", "s=20", "#frag", "twitter.com"] {
+            assert!(!message.contains(leaked), "{leaked} leaked: {message}");
+        }
+    }
+
+    #[test]
     fn landing_anywhere_else_is_allowed() {
         for landed in [
             "https://x.com/home",

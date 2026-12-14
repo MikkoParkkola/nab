@@ -145,6 +145,18 @@ fn a_redirect_that_lands_on_an_article_names_where_it_landed() {
 }
 
 #[test]
+fn the_landing_message_carries_the_origin_and_id_only() {
+    let landed = "https://twitter.com/i/article/55?s=20&t=secret-token#frag";
+    let message = crate::helpers::refuse_article_landing("https://t.co/abc", landed)
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("https://x.com/i/article/55"), "{message}");
+    for leaked in ["secret-token", "s=20", "#frag", "twitter.com"] {
+        assert!(!message.contains(leaked), "{leaked} leaked: {message}");
+    }
+}
+
+#[test]
 fn remedy_text_is_the_lib_constant_and_leads_with_the_action() {
     assert!(nab::url_class::X_ARTICLE_REMEDY.contains(REMEDY));
     assert!(

@@ -3334,6 +3334,20 @@ mod tests {
     }
 
     #[test]
+    fn an_article_read_also_names_the_waf_options_and_compact_output() {
+        let mut cfg = base_cfg();
+        cfg.detect_labyrinth = true;
+        cfg.waf_mode = WafMode::Replay;
+        cfg.format = OutputFormat::Compact;
+        let message = article_blocker(&cfg, None).expect("all three are refused");
+        for option in ["--detect-labyrinth", "--waf-mode", "--format compact"] {
+            assert!(message.contains(option), "{option} missing from: {message}");
+        }
+        // The defaults are fine.
+        assert_eq!(article_blocker(&base_cfg(), None), None);
+    }
+
+    #[test]
     fn an_article_read_names_every_option_it_cannot_honour() {
         let mut cfg = base_cfg();
         cfg.method = "POST".into();
