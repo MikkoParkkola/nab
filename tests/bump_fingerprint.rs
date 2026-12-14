@@ -195,6 +195,11 @@ fn a_missing_list_stops_the_run_instead_of_editing_around_it() {
     );
 }
 
+const GOOD_CHROME: &str = r#"{"versions":[{"version":"910.0.1.2"}]}"#;
+const GOOD_FIREFOX: &str = r#"{"LATEST_FIREFOX_VERSION":"930.0.1"}"#;
+const EMPTY_CHROME: &str = r#"{"versions":[]}"#;
+const EMPTY_FIREFOX: &str = r#"{"LATEST_FIREFOX_VERSION":"0.0"}"#;
+
 /// MIK-11387: a download that succeeds but holds no versions (or no JSON at
 /// all) reaches the script as empty data. The script must stop with a message
 /// naming the input, not report "nothing patched" and succeed, or the weekly
@@ -205,10 +210,6 @@ fn empty_version_data_fails_the_run_and_names_the_input() {
     if !python3_available() {
         return;
     }
-    const GOOD_CHROME: &str = r#"{"versions":[{"version":"910.0.1.2"}]}"#;
-    const GOOD_FIREFOX: &str = r#"{"LATEST_FIREFOX_VERSION":"930.0.1"}"#;
-    const EMPTY_CHROME: &str = r#"{"versions":[]}"#;
-    const EMPTY_FIREFOX: &str = r#"{"LATEST_FIREFOX_VERSION":"0.0"}"#;
     let cases = [
         (EMPTY_CHROME, GOOD_FIREFOX, vec!["Chrome"]),
         (GOOD_CHROME, EMPTY_FIREFOX, vec!["Firefox"]),
@@ -233,7 +234,10 @@ fn empty_version_data_fails_the_run_and_names_the_input() {
             .env("BUMP_FINGERPRINT_TODAY", TODAY)
             .output()
             .expect("run python3");
-        assert!(!output.status.success(), "{chrome_json} {firefox_json}: {output:?}");
+        assert!(
+            !output.status.success(),
+            "{chrome_json} {firefox_json}: {output:?}"
+        );
         let stderr = String::from_utf8_lossy(&output.stderr);
         for name in named {
             assert!(stderr.contains(name), "stderr must name {name}: {stderr}");
