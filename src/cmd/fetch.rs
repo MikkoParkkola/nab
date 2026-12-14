@@ -2420,7 +2420,7 @@ mod tests {
         cookie_load_notice, cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using,
         focus_refusal, json_output, llms_substitute, llms_txt_applies, media_fallback_notice,
         render_blocker, rendered_challenge_message, resolve_waf, shown_markdown, still_a_challenge,
-        stored_markdown, waf_outcome,
+        stored_markdown, unbudgeted_options, waf_outcome,
     };
 
     /// A plain `GET` of one URL with every option at its default.
