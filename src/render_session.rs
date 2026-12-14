@@ -297,9 +297,11 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
 /// render and the credentialed login deny the same permissions the same way.
 #[must_use]
 pub(crate) fn permission_denial_params(name: &str, context: &str) -> Value {
-    // Stub (MIK-11224 RED).
-    let _ = (name, context);
-    Value::Null
+    json!({
+        "permission": { "name": name },
+        "setting": "denied",
+        "browserContextId": context,
+    })
 }
 
 /// The parameters of the proxied browser context every render and every
@@ -341,11 +343,7 @@ async fn render_target(
     // The render context refuses every sensitive permission up front. A
     // Chrome that does not know a name just skips it.
     for name in DENIED_PERMISSIONS {
-        let deny = json!({
-            "permission": { "name": name },
-            "setting": "denied",
-            "browserContextId": context,
-        });
+        let deny = permission_denial_params(name, &context);
         if let Err(refused) = client.command("Browser.setPermission", deny, None).await {
             tracing::warn!("permission {name} not denied in the render context: {refused:#}");
             client.notes.push(format!(

@@ -753,7 +753,8 @@ pub fn validate_redirect_target_with_policy(
 /// Script installed on every new render document, before any page script.
 /// Both browser paths use it. It removes what would let a page act outside
 /// the render's guards: `window.open` (a popup is a target nab does not
-/// see), the WebRTC constructors (UDP that bypasses the render proxy; nab
+/// see), the WebRTC constructors and WebTransport (UDP that bypasses the render
+/// proxy; nab
 /// cannot set Chrome's launch flag that would keep it proxied), and the
 /// worker constructors and service worker registration (worker traffic is
 /// not seen by the render's document hook). Frames are refused separately,
@@ -761,7 +762,7 @@ pub fn validate_redirect_target_with_policy(
 #[doc(hidden)]
 pub const RENDER_PAGE_LOCKDOWN: &str = "window.open = () => null; \
      for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', \
-     'Worker', 'SharedWorker']) { \
+     'WebTransport', 'Worker', 'SharedWorker']) { \
      try { Object.defineProperty(window, name, { value: undefined, configurable: false }); } catch (e) {} } \
      try { Object.defineProperty(Navigator.prototype, 'serviceWorker', \
      { get: () => undefined, configurable: false }); } catch (e) {}";

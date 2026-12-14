@@ -249,20 +249,18 @@ impl ConfinedContext {
             })
             .await
             .context("failed to deny downloads in the login context")?;
+        // Every denial must succeed: a Chrome that refuses one leaves a
+        // permission open in a context that is about to hold a credential.
         for name in crate::render_session::DENIED_PERMISSIONS {
-            let denied = browser
+            browser
                 .execute(RawCdp {
                     method: "Browser.setPermission",
-                    params: serde_json::json!({
-                        "permission": { "name": name },
-                        "setting": "denied",
-                        "browserContextId": self.context_id,
-                    }),
+                    params: crate::render_session::permission_denial_params(name, &self.context_id),
                 })
-                .await;
-            if let Err(error) = denied {
-                debug!("permission {name} not denied in the login context: {error}");
-            }
+                .await
+                .with_context(|| {
+                    format!("the browser would not deny the {name} permission in the login context")
+                })?;
         }
         Ok(())
     }
@@ -773,36 +771,24 @@ const NON_PROXIED_APIS: [&str; 6] = [
     "SharedWorker",
 ];
 
-/// The init script that removes [`NON_PROXIED_APIS`] (and service workers)
-/// from every document and frame of the login context before page code runs.
+/// The init script of the login context: the lockdown both browser paths
+/// install on every document before any page script (it removes
+/// [`NON_PROXIED_APIS`] and service workers, and stubs `window.open`).
 #[cfg(feature = "browser")]
 fn confine_js() -> String {
-    let names = NON_PROXIED_APIS
-        .iter()
-        .map(|name| format!("'{name}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        r"(function() {{
-  for (const name of [{names}]) {{
-    try {{ Object.defineProperty(self, name, {{ value: undefined, configurable: false, writable: false }}); }} catch (_) {{}}
-  }}
-  try {{ Object.defineProperty(Navigator.prototype, 'serviceWorker', {{ get: () => undefined, configurable: false }}); }} catch (_) {{}}
-}})();"
-    )
+    crate::ssrf::RENDER_PAGE_LOCKDOWN.to_owned()
 }
 
-/// The page-side check that [`confine_js`] took effect: every API gone.
+/// The page-side check that [`confine_js`] took effect: every API gone. It
+/// uses only `typeof` and a comparison, nothing a page can replace.
 #[cfg(feature = "browser")]
 fn confinement_check_js() -> String {
-    let names = NON_PROXIED_APIS
+    let mut checks: Vec<String> = NON_PROXIED_APIS
         .iter()
-        .map(|name| format!("'{name}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "[{names}].every((name) => typeof self[name] === 'undefined') && navigator.serviceWorker === undefined"
-    )
+        .map(|name| format!("typeof {name} === 'undefined'"))
+        .collect();
+    checks.push("navigator.serviceWorker === undefined".to_owned());
+    checks.join(" && ")
 }
 
 #[cfg(feature = "browser")]
@@ -885,6 +871,12 @@ const WRITE_JS: &str = r"function(origin, text) {
   }
   this.focus();
   if (this.ownerDocument.activeElement !== this) { return 'the field does not have focus'; }
+  // A focus handler may have moved the field: the document, frame and origin
+  // are checked again, right before the value is set.
+  if (this.ownerDocument.defaultView !== win || win.top !== win
+      || win.location.origin !== origin || win.origin !== origin) {
+    return 'the document changed while the field took focus';
+  }
   const proto = this instanceof win.HTMLTextAreaElement
     ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
   Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, text);
@@ -1345,9 +1337,9 @@ impl SsrfFetchGuard {
                     PausedStep::CheckRedirect(url) => (url, RequestStage::Response),
                 };
                 let policy = task_guard.policy.clone();
-                if matches!(stage, RequestStage::Request)
-                    && let Some(reason) = task_guard.credential_refusal(&event.request.method, &url)
-                {
+                // Request and redirect alike: an off-origin redirect target is
+                // refused before it is ever looked up.
+                if let Some(reason) = task_guard.credential_refusal(&event.request.method, &url) {
                     let fatal = refusal_is_fatal(
                         &event.request.method,
                         carries_body(
@@ -1464,10 +1456,10 @@ impl SsrfFetchGuard {
         if credential_request_allowed(&login_url, url) {
             return None;
         }
-        let host = crate::auth::host_of(url)
-            .map_or_else(|| "an unknown host".to_owned(), |h| h.to_string());
+        // No host, no path: the request is page-chosen, and a hostname can
+        // carry the credential itself. The reason is fixed text.
         Some(format!(
-            "refused a {method} request to {host}: credentials go only to the login URL's origin"
+            "refused a {method} request to another origin: credentials go only to the login URL's origin"
         ))
     }
 
