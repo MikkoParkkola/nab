@@ -2089,12 +2089,14 @@ mod tests {
         let (https_port, builder, https_server) =
             crate::tls::tests::https_login_server_after(delay, redirect("302 Found", &back)).await;
         let hop = format!("https://localhost:{https_port}/hop");
-        let plain_server = serve_with(
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let plain_server = serve_until(
             listener,
             vec![
                 ("/login", redirect("302 Found", &hop)),
                 ("/form", page(LOGIN_FORM)),
             ],
+            stopped,
         );
         let url = format!("http://127.0.0.1:{port}/login");
         let client = AcceleratedClient::from_test_builder(builder).unwrap();
@@ -2102,6 +2104,7 @@ mod tests {
         let result = flow_using(&url, client, None).login(&url).await;
 
         https_server.await.unwrap();
+        let _ = stop.send(());
         let (seen, _) = plain_server.await.unwrap();
         assert_eq!(seen, ["GET /login", "GET /form"], "{:?}", result.err());
     }
