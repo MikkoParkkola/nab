@@ -1,0 +1,161 @@
+//! MIK-11393: the explicit browser render (`nab fetch --render`, `nab browser`)
+//! must not go around the caller's proxy choice. Chrome connects on its own, so
+//! with a proxy, Tor or a proxy variable set the run refuses before the browser
+//! endpoint sees any connection, and names the setting.
+
+mod common;
+
+use std::net::TcpListener;
+use std::time::Duration;
+
+use common::nab;
+use predicates::prelude::*;
+
+const PROXY_VARS: [&str; 6] = [
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+];
+
+/// A listener standing in for the CDP endpoint, never accepted from: a client
+/// that connects to it shows up in `connected`.
+struct FakeCdp {
+    listener: TcpListener,
+}
+
+impl FakeCdp {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        Self { listener }
+    }
+
+    fn url(&self) -> String {
+        let port = self.listener.local_addr().expect("address").port();
+        format!("ws://127.0.0.1:{port}/devtools/browser/none")
+    }
+
+    fn connected(&self) -> bool {
+        // A connection waits in the backlog until accepted.
+        self.listener.accept().is_ok()
+    }
+}
+
+fn clean_command(cdp: &str) -> assert_cmd::Command {
+    let mut command = nab();
+    for name in PROXY_VARS {
+        command.env_remove(name);
+    }
+    command
+        .env("NAB_BROWSER_CDP_WS", cdp)
+        .env_remove("NAB_SSRF_ALLOW_PRIVATE")
+        .timeout(Duration::from_secs(60));
+    command
+}
+
+#[test]
+fn render_with_a_proxy_flag_refuses_before_the_browser() {
+    let cdp = FakeCdp::start();
+    clean_command(&cdp.url())
+        .args([
+            "fetch",
+            "--render",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+            "http://93.184.216.34/",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--proxy"));
+    assert!(!cdp.connected(), "the browser endpoint was contacted");
+}
+
+#[test]
+fn render_with_tor_refuses_before_the_browser() {
+    let cdp = FakeCdp::start();
+    clean_command(&cdp.url())
+        .args([
+            "fetch",
+            "--render",
+            "--cookies",
+            "none",
+            "--tor",
+            "http://93.184.216.34/",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--tor"));
+    assert!(!cdp.connected(), "the browser endpoint was contacted");
+}
+
+#[test]
+fn render_with_a_proxy_variable_refuses_before_the_browser() {
+    let cdp = FakeCdp::start();
+    clean_command(&cdp.url())
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .args([
+            "fetch",
+            "--render",
+            "--cookies",
+            "none",
+            "http://93.184.216.34/",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("HTTPS_PROXY"));
+    assert!(!cdp.connected(), "the browser endpoint was contacted");
+}
+
+#[test]
+fn interactive_render_with_a_proxy_variable_refuses_before_the_browser() {
+    let cdp = FakeCdp::start();
+    clean_command(&cdp.url())
+        .env("ALL_PROXY", "socks5://127.0.0.1:9")
+        .args([
+            "fetch",
+            "--interactive",
+            "--cookies",
+            "none",
+            "http://93.184.216.34/",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("ALL_PROXY"));
+    assert!(!cdp.connected(), "the browser endpoint was contacted");
+}
+
+#[test]
+fn nab_browser_with_a_proxy_variable_refuses_before_the_browser() {
+    let cdp = FakeCdp::start();
+    clean_command(&cdp.url())
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .args(["browser", "http://93.184.216.34/"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("HTTP_PROXY"));
+    assert!(!cdp.connected(), "the browser endpoint was contacted");
+}
+
+#[test]
+fn render_without_a_proxy_still_reaches_the_browser() {
+    let cdp = FakeCdp::start();
+    // The listener never answers the WebSocket handshake, so the run fails;
+    // what matters is that the endpoint was contacted.
+    clean_command(&cdp.url())
+        .args([
+            "fetch",
+            "--render",
+            "--cookies",
+            "none",
+            "http://93.184.216.34/",
+        ])
+        .timeout(Duration::from_secs(8))
+        .assert()
+        .failure();
+    assert!(cdp.connected(), "no proxy is set: the render must start");
+}
