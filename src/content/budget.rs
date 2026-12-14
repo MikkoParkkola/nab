@@ -1206,6 +1206,24 @@ mod tests {
         assert!(blocks[0].text.contains("still code"));
     }
 
+    #[test]
+    fn parse_blocks_lets_html_start_conditions_one_to_six_interrupt_a_paragraph() {
+        // A comment or a <pre> starts a block even right under paragraph text.
+        let comment = parse_blocks("intro\n<!-- c\nmore\n-->\nafter");
+        assert_eq!(comment.len(), 3, "{comment:?}");
+        assert!(comment[1].text.starts_with("<!--") && comment[1].text.ends_with("-->"));
+
+        let pre = parse_blocks("intro\n<pre>\n# x\n\n</pre>\nafter");
+        assert_eq!(pre.len(), 3, "{pre:?}");
+        assert!(pre[1].text.contains("# x"));
+    }
+
+    #[test]
+    fn parse_blocks_does_not_let_a_lone_custom_tag_interrupt_a_paragraph() {
+        // Condition 7 cannot interrupt a paragraph.
+        assert_eq!(parse_blocks("intro\n<custom-tag>\nmore").len(), 1);
+    }
+
     // ── truncate_to_budget ────────────────────────────────────────────────────
 
     #[test]

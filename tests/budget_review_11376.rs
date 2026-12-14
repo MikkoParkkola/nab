@@ -102,6 +102,11 @@ fn prose_that_starts_with_an_autolink_is_still_cut() {
 
     assert!(result.truncated);
     assert!(estimate_tokens(content(&result.markdown)) <= budget);
+    assert!(
+        result.markdown.starts_with("<https://example.com/a> word"),
+        "the paragraph must be cut to a prefix, not dropped: {}",
+        result.markdown
+    );
 }
 
 #[test]
@@ -110,6 +115,45 @@ fn a_page_within_the_budget_is_left_alone_by_the_review_changes() {
     let result = truncate_to_budget(page, Some(10_000));
     assert!(!result.truncated);
     assert_eq!(result.markdown, page);
+}
+
+#[test]
+fn the_notice_is_not_swallowed_by_a_fence_left_open_at_the_end() {
+    let page = format!(
+        "# T\n\nIntro.\n\n{}\n\n```\nfn main() {{}}",
+        "word ".repeat(500)
+    );
+
+    let result = truncate_to_budget(&page, Some(40));
+
+    assert!(result.truncated);
+    assert!(result.markdown.contains(NOTE.trim_start()));
+    let fences = content(&result.markdown)
+        .lines()
+        .filter(|l| l.trim_start().starts_with("```"))
+        .count();
+    assert_eq!(
+        fences % 2,
+        0,
+        "a fence is still open where the notice starts:\n{}",
+        result.markdown
+    );
+}
+
+#[test]
+fn the_notice_is_not_swallowed_by_a_comment_left_open_at_the_end() {
+    let page = format!(
+        "# T\n\nIntro.\n\n{}\n\n<!-- open comment",
+        "word ".repeat(500)
+    );
+
+    let result = truncate_to_budget(&page, Some(40));
+
+    assert!(result.truncated);
+    let shown = content(&result.markdown);
+    if shown.contains("<!--") {
+        assert!(shown.contains("-->"), "a comment is still open: {shown}");
+    }
 }
 
 #[test]
