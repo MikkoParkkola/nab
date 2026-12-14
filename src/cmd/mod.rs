@@ -94,12 +94,18 @@ pub fn resolve_cookie_source(browser: &str) -> nab::CookieSource {
 
 /// An X Article is filled in by the logged-in page, so a response that came
 /// from one (a link that only redirects there) is the empty shell: refuse it
-/// with the remedy.
-pub(crate) fn refuse_article_landing(_requested: &str, final_url: &str) -> anyhow::Result<()> {
-    if nab::url_class::is_x_article_url(final_url) {
+/// with the remedy, naming where a redirect landed.
+pub(crate) fn refuse_article_landing(requested: &str, final_url: &str) -> anyhow::Result<()> {
+    if !nab::url_class::is_x_article_url(final_url) {
+        return Ok(());
+    }
+    if requested == final_url {
         anyhow::bail!(nab::url_class::X_ARTICLE_REMEDY);
     }
-    Ok(())
+    anyhow::bail!(
+        "{} The link went to {final_url}.",
+        nab::url_class::X_ARTICLE_REMEDY
+    )
 }
 
 /// Return `Some(s)` if non-empty, `None` otherwise.

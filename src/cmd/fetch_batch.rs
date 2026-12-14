@@ -179,10 +179,7 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
     // authed render: fail the entry with the remedy, before any request to
     // the site. `--raw-html` asks for the wire response and `-X HEAD` for
     // headers only; those are fetched as is.
-    if !params.raw_html
-        && !params.method.eq_ignore_ascii_case("HEAD")
-        && nab::url_class::is_x_article_url(&url)
-    {
+    if is_unreadable_article(params, &url) {
         return serde_json::json!({"url": url, "error": x_article_batch_error()});
     }
 
@@ -214,10 +211,7 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
         Ok(response) => {
             // A link that only redirects to an X Article is the empty shell;
             // the wire response (`--raw-html`, `-X HEAD`) stays as sent.
-            if !params.raw_html
-                && !params.method.eq_ignore_ascii_case("HEAD")
-                && nab::url_class::is_x_article_url(response.url().as_str())
-            {
+            if is_unreadable_article(params, response.url().as_str()) {
                 return serde_json::json!({"url": url, "error": x_article_batch_error()});
             }
             let elapsed = start.elapsed();

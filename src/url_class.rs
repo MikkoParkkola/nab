@@ -155,6 +155,8 @@ async fn render_x_article(
     cookie_browser: Option<&str>,
 ) -> anyhow::Result<(String, usize)> {
     let _one_tab = X_ARTICLE_RENDER.lock().await;
+    // Before any cookie is read or Chrome is reached.
+    refuse_proxy(crate::http_client::proxy_env_var())?;
     let domain = Url::parse(canonical)?
         .host_str()
         .unwrap_or("x.com")
@@ -177,9 +179,16 @@ async fn render_x_article(
 
 /// Refuse the render when the environment names a proxy: the render is the
 /// user's own browser, connecting directly, so a proxy would be dropped
-/// silently and the real address exposed. RED stub: refuses nothing.
-fn refuse_proxy(_name: Option<&str>) -> anyhow::Result<()> {
-    Ok(())
+/// silently and the real address exposed.
+#[cfg(any(feature = "browser", test))]
+fn refuse_proxy(name: Option<&str>) -> anyhow::Result<()> {
+    match name {
+        Some(name) => anyhow::bail!(
+            "An X Article is read with your own browser, which connects directly and cannot \
+             honour {name}; fetch it without."
+        ),
+        None => Ok(()),
+    }
 }
 
 /// The element X puts around an Article's body text, and the control it shows

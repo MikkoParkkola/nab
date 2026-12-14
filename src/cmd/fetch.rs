@@ -1322,6 +1322,22 @@ fn article_blocker(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String>
     if cfg.no_redirect {
         given.push("--no-redirect".to_owned());
     }
+    // Everything else that shapes or reports the request the article route
+    // never sends, and the one output form it cannot print.
+    let more = [
+        (cfg.auto_referer, "--auto-referer"),
+        (cfg.warmup_url.is_some(), "--warmup-url"),
+        (cfg.use_1password, "--1password"),
+        (cfg.capture_cookies, "--capture-cookies"),
+        (cfg.show_diff, "--diff"),
+        (cfg.show_headers, "--headers"),
+        (matches!(cfg.format, OutputFormat::Json), "--format json"),
+    ];
+    given.extend(
+        more.iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, name)| (*name).to_owned()),
+    );
     if given.is_empty() {
         return None;
     }

@@ -483,7 +483,9 @@ async fn drive_render(
         )
         .await?;
     confirm_proxy_reachable(client, session_id, proxy).await?;
-    copy_cookies(client, &options.url, context_id).await?;
+    if options.default_cookies == DefaultCookies::Copy {
+        copy_cookies(client, &options.url, context_id).await?;
+    }
     if !options.cookies.is_empty() {
         // Only this render's context gets them; the count only is logged.
         tracing::debug!("setting {} caller cookie(s)", options.cookies.len());
