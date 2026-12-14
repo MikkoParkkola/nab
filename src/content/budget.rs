@@ -27,6 +27,7 @@
 
 use std::borrow::Cow;
 
+use super::fence::{closes_fence, fence_closes, fence_indent, fence_line, opens_fence};
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 /// Characters per token for the standard 4-char/token English prose heuristic.
@@ -223,14 +224,14 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
     let mut pending: Vec<&str> = Vec::new();
 
     while let Some(line) = lines.next() {
-        if let Some(open) = fence_opener(line) {
+        if let Some(open) = opens_fence(line) {
             // Flush any pending paragraph first.
             flush_pending(&mut pending, &mut blocks, &mut doc_order);
 
             let mut code_lines = vec![line];
             for l in lines.by_ref() {
                 code_lines.push(l);
-                if closes_fence(open, l) {
+                if closes_fence(l, open) {
                     break;
                 }
             }
@@ -446,7 +447,7 @@ const HTML_BLOCK_TAGS: &[&str] = &[
 /// Whether `line` starts a raw HTML block, and how that block ends. An autolink
 /// such as `<https://example.com>` is not a tag, so it does not.
 fn html_block_start(line: &str) -> Option<HtmlEnd> {
-    let lower = top_level(line)?.to_ascii_lowercase();
+    let lower = fence_indent(line)?.to_ascii_lowercase();
     if lower.starts_with("<!--") {
         return Some(HtmlEnd::Terminator("-->"));
     }
@@ -481,40 +482,6 @@ fn html_block_start(line: &str) -> Option<HtmlEnd> {
     // A single complete tag alone on its line.
     let whole = lower.trim_end();
     (whole.ends_with('>') && whole.matches('<').count() == 1).then_some(HtmlEnd::BlankLine)
-}
-
-/// `line` without its indent, when that indent is at most three spaces. Four
-/// spaces or a tab make indented code, which no block syntax starts in.
-fn top_level(line: &str) -> Option<&str> {
-    let rest = line.trim_start_matches(' ');
-    (line.len() - rest.len() <= 3 && !rest.starts_with('\t')).then_some(rest)
-}
-
-/// A fence line: its marker, the run length (three or more) and what follows.
-fn fence_line(content: &str) -> Option<(char, usize, &str)> {
-    let marker = content.chars().next().filter(|c| matches!(c, '`' | '~'))?;
-    let run = content.chars().take_while(|&c| c == marker).count();
-    (run >= 3).then(|| (marker, run, &content[run..]))
-}
-
-/// The marker and run length when `line` opens a fenced code block. A backtick
-/// fence cannot carry a backtick in its info string; that is inline code.
-fn fence_opener(line: &str) -> Option<(char, usize)> {
-    let (marker, run, rest) = fence_line(top_level(line)?)?;
-    (marker == '~' || !rest.contains('`')).then_some((marker, run))
-}
-
-/// Whether `line` closes the fence `open`: same marker, at least as long a run,
-/// nothing but whitespace after it.
-fn closes_fence(open: (char, usize), line: &str) -> bool {
-    top_level(line)
-        .and_then(fence_line)
-        .is_some_and(|(marker, run, rest)| fence_closes(open, marker, run, rest))
-}
-
-/// The one closing rule, shared with `has_unterminated_fence`.
-fn fence_closes(open: (char, usize), marker: char, run: usize, rest: &str) -> bool {
-    marker == open.0 && run >= open.1 && rest.trim().is_empty()
 }
 
 fn is_horizontal_rule(line: &str) -> bool {

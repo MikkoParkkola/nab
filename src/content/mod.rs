@@ -26,6 +26,7 @@
 pub mod budget;
 pub mod diff;
 pub mod diff_format;
+mod fence;
 pub mod focus;
 pub mod html;
 pub mod image;
