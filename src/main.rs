@@ -159,6 +159,10 @@ enum Commands {
         #[arg(long)]
         max_output_tokens: Option<usize>,
 
+        /// Keep only the sections that match this query; the first section and any section that carries a diff marker always stay, and pages of three sections or fewer are shown whole
+        #[arg(long)]
+        focus: Option<String>,
+
         /// Add custom request headers (can be repeated: --add-header "Accept: application/json")
         #[arg(long = "add-header", action = clap::ArgAction::Append)]
         add_headers: Vec<String>,
@@ -1069,6 +1073,7 @@ async fn run_cli() -> Result<()> {
                 max_body,
                 readability,
                 max_output_tokens,
+                focus,
                 add_headers,
                 auto_referer,
                 warmup_url,
@@ -1127,6 +1132,7 @@ async fn run_cli() -> Result<()> {
                     links,
                     max_body,
                     max_output_tokens,
+                    focus,
                     custom_headers: add_headers,
                     auto_referer,
                     warmup_url,
@@ -1180,6 +1186,7 @@ async fn run_cli() -> Result<()> {
                     output_file: output,
                     max_body,
                     max_output_tokens,
+                    focus: None,
                     cdp_url,
                     headers_env,
                     wait_ms,

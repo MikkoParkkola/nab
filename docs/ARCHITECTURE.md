@@ -303,13 +303,13 @@ Login URL → Fetch page → Detect form
 ```
 fingerprint/
 ├── mod.rs           # Profile generation: chrome, firefox, safari, random
-├── autoupdate.rs    # Fetch latest browser versions weekly
+├── autoupdate.rs    # Bundled browser versions (refreshed with each release)
 └── tests.rs         # Fingerprint validation tests
 ```
 
 **Key Features**:
 - Chrome, Firefox, Safari profile generation
-- Auto-update from real browser version APIs (stored in `~/.nab/fingerprint_versions.json`)
+- Browser versions are bundled and bumped with each release; nab never fetches them at run time
 - Realistic TLS client hello fingerprints
 - Consistent User-Agent, sec-ch-ua, Accept headers
 
@@ -580,7 +580,6 @@ MCP `fetch` layers query-focused extraction (`content/focus.rs`) and token budge
 - `ANTHROPIC_API_KEY`: For vision analysis in `analyze` command
 
 **Persistent state** (in `~/.nab/`):
-- `fingerprint_versions.json`: Cached browser version data for auto-updates
 - `sessions/`: Login session data
 
 ## Performance Characteristics
