@@ -80,11 +80,16 @@ pub(crate) fn refuse_article_landing(
         return Ok(());
     }
     let remedy = nab::url_class::X_ARTICLE_REMEDY;
-    Err(CallToolError::from_message(if requested == final_url {
-        remedy.to_owned()
-    } else {
-        format!("{remedy} The link went to {final_url}.")
-    }))
+    if requested == final_url {
+        return Err(CallToolError::from_message(remedy.to_owned()));
+    }
+    // Where it landed, as origin and article id only: the rest of a
+    // server-chosen address (query, fragment) is not for the user's logs.
+    let landed = nab::url_class::canonical_x_article_url(final_url).unwrap_or_default();
+    let landed = landed.split(['?', '#']).next().unwrap_or_default();
+    Err(CallToolError::from_message(format!(
+        "{remedy} The link went to {landed}."
+    )))
 }
 
 /// Fetch via `request_safe` and return the response components.

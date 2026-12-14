@@ -269,11 +269,16 @@ async fn fetch_one_batch_url(url: String, params: &BatchRequestParams) -> serde_
 
 /// The refusal for a batch entry that asked for, or landed on, an X Article it
 /// cannot read, or `None`. A raw-HTML run or a HEAD request wants the wire
-/// answer as it is, so those are never refused. RED stub: the remedy alone.
-fn article_refusal(params: &BatchRequestParams, _requested: &str, landed: &str) -> Option<String> {
+/// answer as it is, so those are never refused. The words are the shared
+/// landing refusal's, so a redirect names where it went.
+fn article_refusal(params: &BatchRequestParams, requested: &str, landed: &str) -> Option<String> {
     let wants_wire = params.raw_html || params.method.eq_ignore_ascii_case("HEAD");
-    (!wants_wire && nab::url_class::is_x_article_url(landed))
-        .then(|| nab::url_class::X_ARTICLE_REMEDY.to_owned())
+    if wants_wire {
+        return None;
+    }
+    super::refuse_article_landing(requested, landed)
+        .err()
+        .map(|refusal| refusal.to_string())
 }
 
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {

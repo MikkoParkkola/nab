@@ -1331,7 +1331,13 @@ fn article_blocker(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String>
         (cfg.capture_cookies, "--capture-cookies"),
         (cfg.show_diff, "--diff"),
         (cfg.show_headers, "--headers"),
+        (cfg.detect_labyrinth, "--detect-labyrinth"),
+        (!matches!(cfg.waf_mode, WafMode::Auto), "--waf-mode"),
         (matches!(cfg.format, OutputFormat::Json), "--format json"),
+        (
+            matches!(cfg.format, OutputFormat::Compact),
+            "--format compact",
+        ),
     ];
     given.extend(
         more.iter()

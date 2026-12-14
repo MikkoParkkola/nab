@@ -102,8 +102,12 @@ pub(crate) fn refuse_article_landing(requested: &str, final_url: &str) -> anyhow
     if requested == final_url {
         anyhow::bail!(nab::url_class::X_ARTICLE_REMEDY);
     }
+    // Where it landed, as origin and article id only: the rest of a
+    // server-chosen address (query, fragment) is not for the user's logs.
+    let landed = nab::url_class::canonical_x_article_url(final_url).unwrap_or_default();
+    let landed = landed.split(['?', '#']).next().unwrap_or_default();
     anyhow::bail!(
-        "{} The link went to {final_url}.",
+        "{} The link went to {landed}.",
         nab::url_class::X_ARTICLE_REMEDY
     )
 }
