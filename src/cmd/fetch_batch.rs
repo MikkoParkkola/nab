@@ -109,11 +109,17 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
         .iter()
         .filter(|r| r.get("error").is_none() && r.get("skipped").is_none())
         .count();
+    // The skipped count shows only when something was skipped, so a run with
+    // no robots.txt refusals keeps the line it always had.
+    let skipped_note = if skipped_count == 0 {
+        String::new()
+    } else {
+        format!(", {skipped_count} skipped")
+    };
     diag!(
-        "\n📦 Batch complete: {}/{} succeeded, {} skipped",
+        "\n📦 Batch complete: {}/{} succeeded{skipped_note}",
         success_count,
         results.len(),
-        skipped_count
     );
 
     Ok(())
