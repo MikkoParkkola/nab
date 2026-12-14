@@ -242,7 +242,12 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
                 doc_order,
             });
             doc_order += 1;
-        } else if let Some(end) = html_block_start(line).filter(|_| pending.is_empty()) {
+        } else if let Some(end) =
+            html_block_start(line).filter(|e| pending.is_empty() || !matches!(e, HtmlEnd::LoneTag))
+        {
+            // Start conditions 1 to 6 interrupt a paragraph; a lone tag (7) does
+            // not. Whatever was gathered before it is its own block.
+            flush_pending(&mut pending, &mut blocks, &mut doc_order);
             // A raw HTML block runs to its own terminator, so a blank line or a
             // hash line inside it is content, not structure.
             let mut html = vec![line];
@@ -257,7 +262,7 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
                         }
                     }
                 }
-                HtmlEnd::BlankLine => {
+                HtmlEnd::BlankLine | HtmlEnd::LoneTag => {
                     while let Some(&l) = lines.peek() {
                         if l.trim().is_empty() {
                             break;
@@ -377,6 +382,9 @@ fn heading_interrupts(pending: &[&str], line: &str) -> bool {
 enum HtmlEnd {
     Terminator(&'static str),
     BlankLine,
+    /// A lone complete tag (condition 7): it ends at a blank line like the
+    /// block tags, but unlike them it cannot interrupt a paragraph.
+    LoneTag,
 }
 
 /// Block-level tag names that start an HTML block ending at a blank line.
@@ -481,7 +489,7 @@ fn html_block_start(line: &str) -> Option<HtmlEnd> {
     }
     // A single complete tag alone on its line.
     let whole = lower.trim_end();
-    (whole.ends_with('>') && whole.matches('<').count() == 1).then_some(HtmlEnd::BlankLine)
+    (whole.ends_with('>') && whole.matches('<').count() == 1).then_some(HtmlEnd::LoneTag)
 }
 
 fn is_horizontal_rule(line: &str) -> bool {
@@ -580,32 +588,21 @@ fn select_blocks(blocks: &[Block], budget: usize) -> (Vec<Cow<'_, str>>, bool) {
                 remaining = remaining.saturating_sub(block.text.len() + sep);
                 continue;
             }
-            // The first paragraph brings the heading it sits under. It is shown
-            // whole when it fits; otherwise prose is cut to a prefix, and a
-            // paragraph with no safe prefix (or raw HTML, or code) is left out
-            // and the output is reported truncated.
-            let heading_idx = governing[idx].filter(|&h| !included[h]);
-            let extra = heading_idx.map_or(0, |h| blocks[h].text.len() + SEPARATOR_CHARS);
-            let mut used = None;
-            if block.text.len() + sep + extra <= remaining {
-                used = Some(block.text.len() + sep);
-            } else if is_prose_paragraph(block) {
-                let room = remaining.saturating_sub(sep + extra);
-                if let Some(text) = prefix_within(&block.text, room, 1, true) {
-                    used = Some(text.len() + sep);
-                    cuts.push((idx, text));
-                }
-            }
-            let Some(used) = used else {
-                continue;
+            let Some(placed) =
+                place_first_paragraph(blocks, idx, &governing, &included, remaining, kept)
+            else {
+                continue; // left out; the output is reported truncated
             };
-            if let Some(h) = heading_idx {
+            if let Some(h) = placed.heading {
                 included[h] = true;
                 kept += 1;
             }
+            if let Some(text) = placed.cut {
+                cuts.push((idx, text));
+            }
             included[idx] = true;
             kept += 1;
-            remaining = remaining.saturating_sub(used + extra);
+            remaining = remaining.saturating_sub(placed.used + placed.extra);
             continue;
         }
 
@@ -681,37 +678,13 @@ fn select_blocks(blocks: &[Block], budget: usize) -> (Vec<Cow<'_, str>>, bool) {
     // Counted in characters, not tokens: `estimate_tokens` rounds the whole
     // assembled string up once, so charging a whole token per join reserves
     // about twice what the joins cost.
-    let mut fill_heading: Option<usize> = None;
+    if let Some((idx, text, heading)) =
+        fill_leftover(blocks, &order, &governing, &included, remaining, kept)
     {
-        for &idx in &order {
-            let block = &blocks[idx];
-            let eligible = match block.kind {
-                BlockKind::Paragraph => is_prose_paragraph(block),
-                BlockKind::ListItem | BlockKind::Blockquote => true,
-                _ => false,
-            };
-            if included[idx] || !eligible {
-                continue;
-            }
-            // The prose brings its heading, and both are charged.
-            let heading_idx = governing[idx].filter(|&h| !included[h]);
-            let extra = heading_idx.map_or(0, |h| blocks[h].text.len() + SEPARATOR_CHARS);
-            let sep = if kept > 0 { SEPARATOR_CHARS } else { 0 };
-            let room = remaining.saturating_sub(sep + extra);
-            if room <= MIN_FILL_TOKENS * CHARS_PER_TOKEN {
-                continue;
-            }
-            if let Some(text) =
-                prefix_within(&block.text, room, MIN_FILL_TOKENS * CHARS_PER_TOKEN, false)
-            {
-                cuts.push((idx, text));
-                fill_heading = heading_idx;
-                break;
-            }
+        if let Some(h) = heading {
+            included[h] = true;
         }
-    }
-    if let Some(h) = fill_heading {
-        included[h] = true;
+        cuts.push((idx, text));
     }
     let omitted = !cuts.is_empty() || included.iter().any(|&inc| !inc);
 
@@ -726,6 +699,86 @@ fn select_blocks(blocks: &[Block], budget: usize) -> (Vec<Cow<'_, str>>, bool) {
         })
         .collect();
     (selected, omitted)
+}
+
+/// Where the first paragraph lands: the room it takes (`used`, plus `extra` for
+/// the heading it brings), that heading, and its prefix when it had to be cut.
+struct Placed {
+    used: usize,
+    extra: usize,
+    heading: Option<usize>,
+    cut: Option<String>,
+}
+
+/// Decide whether the first paragraph (block `idx`) is shown. It is shown whole
+/// when it fits beside what is kept, as a prefix when it is prose that does not,
+/// and otherwise left out (`None`), which makes the output truncated.
+fn place_first_paragraph(
+    blocks: &[Block],
+    idx: usize,
+    governing: &[Option<usize>],
+    included: &[bool],
+    remaining: usize,
+    kept: usize,
+) -> Option<Placed> {
+    let block = &blocks[idx];
+    let sep = if kept > 0 { SEPARATOR_CHARS } else { 0 };
+    let heading = governing[idx].filter(|&h| !included[h]);
+    let extra = heading.map_or(0, |h| blocks[h].text.len() + SEPARATOR_CHARS);
+    if block.text.len() + sep + extra <= remaining {
+        return Some(Placed {
+            used: block.text.len() + sep,
+            extra,
+            heading,
+            cut: None,
+        });
+    }
+    if !is_prose_paragraph(block) {
+        return None;
+    }
+    let room = remaining.saturating_sub(sep + extra);
+    let text = prefix_within(&block.text, room, 1, true)?;
+    Some(Placed {
+        used: text.len() + sep,
+        extra,
+        heading,
+        cut: Some(text),
+    })
+}
+
+/// With the room that is left, the best skipped paragraph, list item or
+/// blockquote as a prefix, plus the heading it needs when that is not kept yet.
+fn fill_leftover(
+    blocks: &[Block],
+    order: &[usize],
+    governing: &[Option<usize>],
+    included: &[bool],
+    remaining: usize,
+    kept: usize,
+) -> Option<(usize, String, Option<usize>)> {
+    let min_chars = MIN_FILL_TOKENS * CHARS_PER_TOKEN;
+    for &idx in order {
+        let block = &blocks[idx];
+        let eligible = match block.kind {
+            BlockKind::Paragraph => is_prose_paragraph(block),
+            BlockKind::ListItem | BlockKind::Blockquote => true,
+            _ => false,
+        };
+        if included[idx] || !eligible {
+            continue;
+        }
+        let heading = governing[idx].filter(|&h| !included[h]);
+        let extra = heading.map_or(0, |h| blocks[h].text.len() + SEPARATOR_CHARS);
+        let sep = if kept > 0 { SEPARATOR_CHARS } else { 0 };
+        let room = remaining.saturating_sub(sep + extra);
+        if room <= min_chars {
+            continue;
+        }
+        if let Some(text) = prefix_within(&block.text, room, min_chars, false) {
+            return Some((idx, text, heading));
+        }
+    }
+    None
 }
 
 /// A paragraph of ordinary prose. Raw HTML and indented code also classify as
@@ -754,13 +807,13 @@ fn governing_headings(blocks: &[Block]) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// True when `text` leaves a fenced code block open.
+/// The fence `text` leaves open at its end (marker and run length), if any.
 ///
 /// Counting three-marker substrings cannot answer this: `CommonMark` allows a
 /// fence longer than three markers so the block can hold a three-marker run of
 /// its own, and a six-backtick opener contains that substring twice — even, and
 /// therefore balanced, while the fence is still open.
-fn has_unterminated_fence(text: &str) -> bool {
+fn open_fence(text: &str) -> Option<(char, usize)> {
     let mut open: Option<(char, usize)> = None;
     for line in text.lines() {
         // Fence syntax ignores the `>` markers a blockquote puts in front of it.
@@ -778,7 +831,28 @@ fn has_unterminated_fence(text: &str) -> bool {
             _ => {}
         }
     }
-    open.is_some()
+    open
+}
+
+/// True when `text` leaves a fenced code block open.
+fn has_unterminated_fence(text: &str) -> bool {
+    open_fence(text).is_some()
+}
+
+/// Close whatever `content` leaves open (a fence, an HTML comment), so the
+/// truncation notice appended after it renders as text, not as code or as a
+/// comment. Both closers are a few characters, outside the budget like the
+/// notice itself.
+fn close_open_constructs(content: &mut String) {
+    if let Some((marker, run)) = open_fence(content) {
+        content.push('\n');
+        content.extend(std::iter::repeat_n(marker, run));
+    }
+    if let Some(open) = content.rfind("<!--")
+        && content.rfind("-->").is_none_or(|close| close < open)
+    {
+        content.push_str(" -->");
+    }
 }
 
 /// Take as many whole lines of `text` as fit in `max_chars`, falling back to
@@ -869,8 +943,10 @@ fn build_output(selected: &[Cow<'_, str>], omitted: bool, total_tokens: usize) -
     let truncated = omitted;
 
     let markdown = if truncated {
+        let mut closed = content;
+        close_open_constructs(&mut closed);
         format!(
-            "{content}\n\n[Truncated: showing {shown_tokens} of {total_tokens} tokens \
+            "{closed}\n\n[Truncated: showing {shown_tokens} of {total_tokens} tokens \
              — use max_tokens to adjust]"
         )
     } else {
