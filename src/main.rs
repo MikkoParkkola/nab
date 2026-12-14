@@ -1120,7 +1120,8 @@ async fn run_cli() -> Result<()> {
                 let ssrf_policy = nab::SsrfPolicy::from_env()
                     .with_allow_private(allow_private_ips)
                     .with_allowlist_entries(allow_private_ip.iter());
-                let conversion_budget = cmd::conversion_budget(focus.as_deref(), max_output_tokens);
+                let conversion_budget =
+                    cmd::fetch::conversion_budget(focus.as_deref(), max_output_tokens);
                 let cfg = cmd::FetchConfig {
                     url,
                     show_headers: headers,
