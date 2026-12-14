@@ -27,10 +27,15 @@ use common::{nab, net_tests_enabled, net_tests_enabled_for};
 /// Using an IP literal avoids DNS, while routing through `spawn_test_proxy`
 /// prevents any connection to the address itself.
 const PROXY_TEST_ORIGIN: &str = "http://93.184.216.34";
-const PROXY_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
-const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(15);
-const PROXY_COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
-const PROXY_COMPLETION_TIMEOUT: Duration = Duration::from_secs(35);
+// These bounds only catch a hang; they are not performance checks. A gate host
+// under load ran this suite about 7x slower than usual and the old 25 s command
+// timeout killed the child (exit status 9), so each is several times that.
+// Order is kept: the proxy gives up before the command, the command before the
+// completion wait.
+const PROXY_ACCEPT_TIMEOUT: Duration = Duration::from_secs(90);
+const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(90);
+const PROXY_COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
+const PROXY_COMPLETION_TIMEOUT: Duration = Duration::from_secs(210);
 
 fn spawn_test_proxy<F>(
     response: impl AsRef<[u8]>,
@@ -1923,6 +1928,9 @@ fn run_json_fetch_held(
     extra: &[&str],
     hold: Duration,
 ) -> std::process::Output {
+    // The budget grows with the body moved (1 s per MiB), so a cap-sized body
+    // is not held to the same bound as a one-line page.
+    let budget = PROXY_COMMAND_TIMEOUT + Duration::from_secs(response.len() as u64 >> 20);
     let (proxy_url, proxy_result) = spawn_test_proxy(response, move |_| thread::sleep(hold));
     let output = cmd
         .args([
@@ -1937,7 +1945,7 @@ fn run_json_fetch_held(
         ])
         .args(extra)
         .arg(format!("{PROXY_TEST_ORIGIN}/doc.txt"))
-        .timeout(PROXY_COMMAND_TIMEOUT)
+        .timeout(budget)
         .output()
         .expect("run nab");
     wait_for_test_proxy(&proxy_result);
