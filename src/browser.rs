@@ -217,14 +217,24 @@ impl<F: FnOnce()> DisposeGuard<F> {
     }
 }
 
+#[cfg(any(feature = "browser", test))]
+impl<F: FnOnce()> Drop for DisposeGuard<F> {
+    fn drop(&mut self) {
+        if let Some(on_drop) = self.on_drop.take() {
+            on_drop();
+        }
+    }
+}
+
 /// The result of a login given the result of closing its context: a login
 /// that read its cookies is no success if the proxy's byte budget ran out or
 /// the close failed, so the cookies are not returned.
 #[cfg(any(feature = "browser", test))]
 fn settle<T>(login: Result<T>, closed: Result<()>) -> Result<T> {
-    // Stub (MIK-11224 RED): the close result is dropped.
-    let _ = closed;
-    login
+    match (login, closed) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) | (Err(error), _) => Err(error),
+    }
 }
 
 /// The isolated browser context a credentialed login runs in: every request
@@ -235,6 +245,10 @@ fn settle<T>(login: Result<T>, closed: Result<()>) -> Result<T> {
 struct ConfinedContext {
     proxy: crate::render_proxy::RenderProxy,
     context_id: String,
+    /// A page that stays in the context for its whole life: it proves the
+    /// proxy is reached, and it is the handle a cancelled login uses to
+    /// dispose of the context (the browser handle is not cloneable).
+    anchor: Option<chromiumoxide::Page>,
 }
 
 #[cfg(feature = "browser")]
@@ -260,16 +274,21 @@ impl ConfinedContext {
         else {
             anyhow::bail!("the browser did not name the isolated login context");
         };
-        let confined = Self { proxy, context_id };
+        let mut confined = Self {
+            proxy,
+            context_id,
+            anchor: None,
+        };
         if let Err(error) = confined.prepare(browser).await {
-            confined.close(browser).await;
+            let _ = confined.close(browser).await;
             return Err(error);
         }
         Ok(confined)
     }
 
-    /// No downloads and no sensitive permission in the context.
-    async fn prepare(&self, browser: &chromiumoxide::Browser) -> Result<()> {
+    /// No downloads and no sensitive permission in the context, then the
+    /// anchor page.
+    async fn prepare(&mut self, browser: &chromiumoxide::Browser) -> Result<()> {
         browser
             .execute(RawCdp {
                 method: "Browser.setDownloadBehavior",
@@ -293,14 +312,26 @@ impl ConfinedContext {
                     format!("the browser would not deny the {name} permission in the login context")
                 })?;
         }
+        let mut params =
+            chromiumoxide::cdp::browser_protocol::target::CreateTargetParams::new("about:blank");
+        params.browser_context_id = Some(self.context_id.clone().into());
+        self.anchor = Some(
+            browser
+                .new_page(params)
+                .await
+                .context("failed to open the login context's anchor page")?,
+        );
         Ok(())
     }
 
-    /// Proves the browser's traffic reaches nab's proxy: a page in the
-    /// context asks for the proxy's per-login challenge URL and the proxy must
-    /// see it. A Chrome whose network is elsewhere would never pass this
-    /// proxy, so a credential would not be confined; the login is refused.
-    async fn confirm_reachable(&self, page: &chromiumoxide::Page) -> Result<()> {
+    /// Proves the browser's traffic reaches nab's proxy: the anchor page asks
+    /// for the proxy's per-login challenge URL and the proxy must see it. A
+    /// Chrome whose network is elsewhere would never pass this proxy, so a
+    /// credential would not be confined; the login is refused.
+    async fn confirm_reachable(&self) -> Result<()> {
+        let Some(page) = self.anchor.as_ref() else {
+            anyhow::bail!("the login context has no anchor page");
+        };
         let until = tokio::time::Instant::now() + crate::render_session::CHALLENGE_TIMEOUT;
         let challenge = self.proxy.challenge_url();
         let _ = tokio::time::timeout_at(until, page.goto(challenge)).await;
@@ -315,15 +346,40 @@ impl ConfinedContext {
         Ok(())
     }
 
-    /// Ends the proxy and disposes of the context, whatever happened.
-    async fn close(self, browser: &chromiumoxide::Browser) {
-        let _ = self.proxy.shutdown().await;
-        let _ = browser
+    /// Disposes of the context if the login is dropped before it ends, so a
+    /// cancelled login never leaves a filled tab open. Disarmed by the normal
+    /// close.
+    fn dispose_guard(&self) -> Option<DisposeGuard<impl FnOnce() + use<>>> {
+        let page = self.anchor.clone()?;
+        let context_id = self.context_id.clone();
+        Some(DisposeGuard::new(move || {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = page
+                        .execute(RawCdp {
+                            method: "Target.disposeBrowserContext",
+                            params: serde_json::json!({ "browserContextId": context_id }),
+                        })
+                        .await;
+                });
+            }
+        }))
+    }
+
+    /// Ends the proxy and disposes of the context. The proxy's own failure
+    /// (its byte budget ran out) is returned: the auth traffic was cut, so the
+    /// login's result cannot be trusted.
+    async fn close(self, browser: &chromiumoxide::Browser) -> Result<()> {
+        let stopped = self.proxy.shutdown().await;
+        let disposed = browser
             .execute(RawCdp {
                 method: "Target.disposeBrowserContext",
                 params: serde_json::json!({ "browserContextId": self.context_id }),
             })
             .await;
+        stopped?;
+        disposed.context("failed to dispose of the login context")?;
+        Ok(())
     }
 }
 
@@ -404,28 +460,31 @@ impl BrowserLogin {
             Some(_) => Some(self.open_confined(url).await?),
             None => None,
         };
+        // A login dropped half way (a cancelled call) still disposes of the
+        // context, which may hold a filled tab.
+        let mut guard = confined.as_ref().and_then(ConfinedContext::dispose_guard);
         let result = self.login_in(url, credential, confined.as_ref()).await;
-        if let Some(confined) = confined {
-            confined.close(&self.browser).await;
-        }
-        result
+        let closed = match confined {
+            Some(confined) => {
+                let closed = confined.close(&self.browser).await;
+                if let Some(guard) = guard.as_mut() {
+                    guard.disarm();
+                }
+                closed
+            }
+            None => Ok(()),
+        };
+        settle(result, closed)
     }
 
-    /// The isolated login context, with the proxy's reachability proven by a
-    /// throwaway page in it.
+    /// The isolated login context, with the proxy's reachability proven by
+    /// its anchor page.
     async fn open_confined(&self, url: &str) -> Result<ConfinedContext> {
         let confined = ConfinedContext::open(&self.browser, url).await?;
-        let proven = async {
-            let probe = self.new_page_in(Some(&confined.context_id)).await?;
-            let reached = confined.confirm_reachable(&probe).await;
-            let _ = probe.close().await;
-            reached
-        }
-        .await;
-        match proven {
+        match confined.confirm_reachable().await {
             Ok(()) => Ok(confined),
             Err(error) => {
-                confined.close(&self.browser).await;
+                let _ = confined.close(&self.browser).await;
                 Err(error)
             }
         }
@@ -853,29 +912,35 @@ struct SubmissionJs {
 /// Page-side `effective(el)`: how the control's form would submit natively, in
 /// the browser's own order. The target is the submitter's `formtarget`, then
 /// the form's `target`, then the document's `<base target>`; the action
-/// resolves against the document's base URL. Attributes are read by name so a
-/// field called `action` or `target` cannot shadow the form's own properties.
+/// resolves against the document's base URL. Attributes are read by name, and
+/// through the prototypes' own functions, because a field called `action`,
+/// `target` or `hasAttribute` shadows the form's own properties (a form's named
+/// controls override its built-ins; so do a document's named elements).
 #[cfg(feature = "browser")]
 const EFFECTIVE_JS: &str = r"const effective = (el) => {
   const form = el.form;
   if (!form) { return null; }
   const doc = el.ownerDocument;
+  const has = (node, name) => Element.prototype.hasAttribute.call(node, name);
+  const get = (node, name) => Element.prototype.getAttribute.call(node, name);
+  const read = (proto, node, name) => Object.getOwnPropertyDescriptor(proto, name).get.call(node);
   const submit = (el.tagName === 'BUTTON' || el.tagName === 'INPUT')
     && (el.type === 'submit' || el.type === 'image');
-  const own = (name) => submit && el.hasAttribute(name);
-  const attr = (name) => form.getAttribute(name) || '';
-  const base = doc.querySelector('base[target]');
+  const own = (name) => submit && has(el, name);
+  const attr = (name) => get(form, name) || '';
+  const base = Document.prototype.querySelector.call(doc, 'base[target]');
   // Presence decides an override, as in HTML: an empty one still overrides
   // (an empty formmethod is GET, an empty formaction is the document URL, an
   // empty formtarget is no target), so the form's own and the base's values
   // do not show through.
-  const target = own('formtarget') ? el.getAttribute('formtarget')
-    : form.hasAttribute('target') ? form.getAttribute('target')
-    : base ? base.getAttribute('target') : '';
-  const method = (own('formmethod') ? el.getAttribute('formmethod') : attr('method')).toLowerCase();
-  const action = own('formaction') ? el.getAttribute('formaction') : attr('action');
+  const target = own('formtarget') ? get(el, 'formtarget')
+    : has(form, 'target') ? get(form, 'target')
+    : base ? get(base, 'target') : '';
+  const method = (own('formmethod') ? get(el, 'formmethod') : attr('method')).toLowerCase();
+  const action = own('formaction') ? get(el, 'formaction') : attr('action');
   return {
-    action: new URL(action === '' ? doc.URL : action, doc.baseURI).href,
+    action: new URL(action === '' ? read(Document.prototype, doc, 'URL') : action,
+      read(Node.prototype, doc, 'baseURI')).href,
     method: method === 'post' || method === 'dialog' ? method : 'get',
     target,
   };
@@ -1178,7 +1243,14 @@ async fn ensure_page_on_login_origin(page: &impl LoginPage, login_url: &str) -> 
     let Some(current) = page.current_url().await else {
         anyhow::bail!("the page URL could not be verified, so this step was refused");
     };
-    ensure_credential_origin(login_url, &current)
+    if !credential_request_allowed(login_url, &current) {
+        // Fixed text, no host: the page is the site's, and a redirect may have
+        // put typed text in its address.
+        anyhow::bail!(
+            "the page is not on the login URL's origin: credentials go only to the login URL's origin, so this step was refused"
+        );
+    }
+    Ok(())
 }
 
 /// Fill the login form with `credential` and submit it, only while the page
@@ -1254,7 +1326,13 @@ fn ensure_native_submission_safe(login_url: &str, submission: &Submission) -> Re
             "the login form would not submit as a POST (a GET puts the credentials in the URL), so credentials were not typed"
         );
     }
-    ensure_credential_origin(login_url, &submission.action)?;
+    if !credential_request_allowed(login_url, &submission.action) {
+        // Fixed text: the action can be changed by a script after a field was
+        // typed, so its host may hold what was typed.
+        anyhow::bail!(
+            "the login form would submit to another origin: credentials go only to the login URL's origin, so credentials were not typed"
+        );
+    }
     let target = submission.target.to_ascii_lowercase();
     if !matches!(target.as_str(), "" | "_self" | "_top" | "_parent") {
         anyhow::bail!(
@@ -1370,7 +1448,7 @@ impl SsrfFetchGuard {
                 let policy = task_guard.policy.clone();
                 // Request and redirect alike: an off-origin redirect target is
                 // refused before it is ever looked up.
-                if let Some(reason) = task_guard.credential_refusal(&event.request.method, &url) {
+                if let Some(reason) = task_guard.credential_refusal(&url) {
                     let fatal = refusal_is_fatal(
                         &event.request.method,
                         carries_body(
@@ -1482,16 +1560,17 @@ impl SsrfFetchGuard {
 
     /// Why a paused request must not be sent while credentials are armed:
     /// the host and the reason only.
-    fn credential_refusal(&self, method: &str, url: &str) -> Option<String> {
+    fn credential_refusal(&self, url: &str) -> Option<String> {
         let login_url = self.credential_login_url.lock().ok()?.clone()?;
         if credential_request_allowed(&login_url, url) {
             return None;
         }
-        // No host, no path: the request is page-chosen, and a hostname can
-        // carry the credential itself. The reason is fixed text.
-        Some(format!(
-            "refused a {method} request to another origin: credentials go only to the login URL's origin"
-        ))
+        // No host, no path, no method: the request is page-chosen, and each of
+        // them can carry what was typed. The reason is fixed text.
+        Some(
+            "refused a request to another origin: credentials go only to the login URL's origin"
+                .to_owned(),
+        )
     }
 
     /// Fail if a document navigation was refused, with the HTTP path's SSRF
@@ -2429,11 +2508,11 @@ mod tests {
     fn the_effective_target_falls_back_from_the_submitter_to_the_form_to_the_base_tag() {
         let formtarget = EFFECTIVE_JS.find("'formtarget'").expect("submitter target");
         let form = EFFECTIVE_JS
-            .find("form.hasAttribute('target')")
+            .find("has(form, 'target')")
             .expect("form target");
         // The base tag is looked up first but only consulted last.
         let base = EFFECTIVE_JS
-            .find("base.getAttribute('target')")
+            .find("get(base, 'target')")
             .expect("base target");
         assert!(formtarget < form && form < base);
         // Properties like `form.action` can be shadowed by a field of that name.
@@ -2509,11 +2588,11 @@ mod tests {
     fn a_present_but_empty_submitter_override_still_overrides() {
         // Presence, not non-emptiness, decides an override.
         assert!(!EFFECTIVE_JS.contains("getAttribute(name) !== ''"));
-        assert!(EFFECTIVE_JS.contains("hasAttribute(name)"));
+        assert!(EFFECTIVE_JS.contains("has(el, name)"));
         // The form's own target counts when present, even if empty.
-        assert!(EFFECTIVE_JS.contains("form.hasAttribute('target')"));
+        assert!(EFFECTIVE_JS.contains("has(form, 'target')"));
         // An empty action is the document URL.
-        assert!(EFFECTIVE_JS.contains("doc.URL"));
+        assert!(EFFECTIVE_JS.contains("Document.prototype, doc, 'URL'"));
     }
 
     #[test]
@@ -2578,12 +2657,12 @@ mod tests {
         // A refused body is the cause, and comes first.
         guard.arm_credentials(LOGIN);
         let reason = guard
-            .credential_refusal("POST", "https://login.example.com:8443/collect")
+            .credential_refusal("https://login.example.com:8443/collect")
             .expect("another port is refused");
         *guard.credential_refused.lock().unwrap() = Some(reason);
         let explained = explain_failure(&guard, browser()).to_string();
         assert!(
-            explained.starts_with("browser login stopped: refused a POST"),
+            explained.starts_with("browser login stopped: refused a request to another origin"),
             "{explained}"
         );
         assert!(explained.contains("No node found"), "{explained}");
@@ -2603,13 +2682,9 @@ mod tests {
             policy: crate::ssrf::SsrfPolicy::deny_all(),
         };
         // Not armed yet: nothing is refused.
-        assert!(
-            guard
-                .credential_refusal("POST", "https://evil.example/c")
-                .is_none()
-        );
+        assert!(guard.credential_refusal("https://evil.example/c").is_none());
         guard.arm_credentials(LOGIN);
-        let refused = guard.credential_refusal("POST", "https://evil.example/c?x=1");
+        let refused = guard.credential_refusal("https://evil.example/c?x=1");
         let reason = refused.expect("a body to another host is refused");
         // The host is page-chosen text and can hold the credential itself: the
         // reason names no destination at all.
@@ -2619,20 +2694,16 @@ mod tests {
         );
         assert!(reason.contains("another origin"), "{reason}");
         // A 307 replays the POST with its body to the redirect target.
-        assert!(
-            guard
-                .credential_refusal("POST", "https://evil.example/")
-                .is_some()
-        );
+        assert!(guard.credential_refusal("https://evil.example/").is_some());
         // A native GET form, or a script's bodyless GET, carries the
         // credentials in its URL.
         for url in ["https://evil.example/?p=pw", "https://cdn.example.net/a.js"] {
-            assert!(guard.credential_refusal("GET", url).is_some(), "{url}");
+            assert!(guard.credential_refusal(url).is_some(), "{url}");
         }
         // Only the login origin is fine.
         assert!(
             guard
-                .credential_refusal("POST", "https://login.example.com/s")
+                .credential_refusal("https://login.example.com/s")
                 .is_none()
         );
     }
@@ -3457,7 +3528,7 @@ document.getElementById('f').submit();
         };
         guard.arm_credentials(LOGIN);
         let reason = guard
-            .credential_refusal("TYPED-PASSWORD-METHOD", "https://evil.example/")
+            .credential_refusal("https://evil.example/")
             .expect("refused");
         assert!(!reason.contains("TYPED-PASSWORD"), "{reason}");
         assert!(reason.contains("another origin"), "{reason}");
