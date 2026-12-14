@@ -220,6 +220,14 @@ impl YaraEngine {
     ///
     /// Returns an error when YARA-X scanning fails.
     pub fn scan(&self, bytes: &[u8]) -> Result<ScanReport, YaraEngineError> {
+        self.scan_within(bytes, scan_timeout(bytes.len()))
+    }
+
+    /// [`Self::scan`] with an explicit time limit, so a test can set the limit
+    /// instead of depending on how fast the host is.
+    fn scan_within(&self, bytes: &[u8], limit: Duration) -> Result<ScanReport, YaraEngineError> {
+        // RED stub: the limit is not applied yet.
+        let _ = limit;
         let start = Instant::now();
         let mut scanner = Scanner::new(&self.rules);
         scanner.max_matches_per_pattern(MAX_MATCHES_PER_PATTERN);
@@ -324,6 +332,15 @@ pub fn guard_fetch_body(
     body: &str,
     config: &FetchGuardConfig,
 ) -> Result<GuardedBody, YaraEngineError> {
+    guard_body_within(body, config, scan_timeout(body.len()))
+}
+
+/// [`guard_fetch_body`] with an explicit scan time limit (see [`YaraEngine::scan_within`]).
+fn guard_body_within(
+    body: &str,
+    config: &FetchGuardConfig,
+    limit: Duration,
+) -> Result<GuardedBody, YaraEngineError> {
     if config.bypass {
         tracing::warn!("NAB_YARA_BYPASS=1 active; fetch-time YARA-X guard bypassed");
         return Ok(GuardedBody {
@@ -335,7 +352,7 @@ pub fn guard_fetch_body(
     }
 
     let engine = YaraEngine::default();
-    let report = engine.scan(body.as_bytes())?;
+    let report = engine.scan_within(body.as_bytes(), limit)?;
     if report.is_clean() {
         return Ok(GuardedBody {
             body: body.to_owned(),
@@ -2000,6 +2017,36 @@ mod tests {
             !out.contains("benign line"),
             "a line the scanner never judged was kept"
         );
+    }
+
+    /// MIK-11399: a scan that runs out of time must release nothing. The limit
+    /// is zero here, so the outcome does not depend on how fast the host is.
+    #[test]
+    fn a_scan_that_times_out_is_an_error_not_a_clean_page() {
+        let body = format!("benign line\n{COMMAND}\n");
+        let err = YaraEngine::default()
+            .scan_within(body.as_bytes(), Duration::ZERO)
+            .expect_err("a zero limit must time out");
+        assert!(
+            matches!(&err, YaraEngineError::Scan(why) if why == "timeout"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_guard_returns_no_body_under_either_policy() {
+        let body = format!("benign line\n{COMMAND}\n");
+        for action in [FetchGuardAction::Redact, FetchGuardAction::Refuse] {
+            let config = FetchGuardConfig {
+                action,
+                bypass: false,
+            };
+            let result = guard_body_within(&body, &config, Duration::ZERO);
+            assert!(
+                matches!(&result, Err(YaraEngineError::Scan(why)) if why == "timeout"),
+                "{action:?}: {result:?}"
+            );
+        }
     }
 
     #[test]
