@@ -619,6 +619,7 @@ fn webpack_content_chunk_is_followed_to_the_text() {
 /// answered 599, recorded, and fails `assert_no_unmapped`.
 #[test]
 fn a_request_outside_the_routes_is_recorded_and_refused() {
+    use std::io::{Read, Write};
     let bench = Bench::routed(vec![page(
         "/mapped",
         include_str!("fixtures/bench/html-direct.html"),
@@ -648,7 +649,6 @@ fn a_request_outside_the_routes_is_recorded_and_refused() {
     }));
     assert!(verdict.is_err(), "assert_no_unmapped must fail");
     // The refusal on the wire: the same unmapped path asked directly gets 599.
-    use std::io::{Read, Write};
     let mut stream =
         std::net::TcpStream::connect(bench.url().trim_start_matches("http://")).expect("connect");
     stream
