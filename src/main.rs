@@ -1199,6 +1199,7 @@ async fn run_cli() -> Result<()> {
                     ssrf_policy: nab::SsrfPolicy::from_env(),
                     reject_challenge: false,
                     detect_labyrinth: false,
+                    proxy_setting: cmd::proxy_setting(None, false, cmd::proxy_env_var()),
                 };
                 cmd::cmd_browser(&cfg).await?;
             }

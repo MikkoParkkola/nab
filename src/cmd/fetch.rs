@@ -880,6 +880,7 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         ssrf_policy: cfg.ssrf_policy.clone(),
         reject_challenge: auto,
         detect_labyrinth: cfg.detect_labyrinth,
+        proxy_setting: proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env_var()),
     }
 }
 
@@ -921,10 +922,24 @@ const PROXY_ENV_VARS: [&str; 6] = [
 ];
 
 /// The first proxy environment variable that is set to something.
-fn proxy_env_var() -> Option<&'static str> {
+pub fn proxy_env_var() -> Option<&'static str> {
     PROXY_ENV_VARS
         .into_iter()
         .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+}
+
+/// The routing setting a browser render would ignore, by name: `--proxy`,
+/// `--tor`, or the proxy variable `env` found in the environment. Chrome opens
+/// its own connections, so any of them would let the caller's address reach
+/// the site. The one check the render paths share.
+pub fn proxy_setting(proxy: Option<&str>, tor: bool, env: Option<&str>) -> Option<String> {
+    if proxy.is_some() {
+        Some("--proxy".to_string())
+    } else if tor {
+        Some("--tor".to_string())
+    } else {
+        env.map(str::to_string)
+    }
 }
 
 /// The proxy URL from the environment, by the same selection as
@@ -958,12 +973,8 @@ fn render_blocker(
         flag("--data")
     } else if !cfg.custom_headers.is_empty() {
         flag("--add-header")
-    } else if cfg.proxy.is_some() {
-        flag("--proxy")
-    } else if cfg.tor {
-        flag("--tor")
-    } else if let Some(name) = proxy_env {
-        Some(name.to_string())
+    } else if let Some(setting) = proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env) {
+        Some(setting)
     } else if !cfg.cookies.eq_ignore_ascii_case("auto") {
         Some(format!("--cookies {}", cfg.cookies))
     } else if session_cookies {
