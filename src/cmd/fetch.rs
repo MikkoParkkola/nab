@@ -514,11 +514,14 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // leaves no half-written output or updated baseline behind. Only the copy
     // that is shown is screened (at the point it is shown); the WAF, OCR and
     // conversion decisions keep using the value the server sent.
+    // Only the Content-Type this format shows: JSON, or a file destination
+    // (the saved-file line); headers only with `--headers`.
+    let shows_content_type = matches!(cfg.format, OutputFormat::Json) || cfg.output_file.is_some();
     decide_output_text(
         &content_type,
         &response_headers,
         cfg.show_headers,
-        true,
+        shows_content_type,
         &cfg.url,
     )?;
 
@@ -876,22 +879,38 @@ fn decide_output_text(
     shows_content_type: bool,
     url: &str,
 ) -> Result<String> {
-    // Stub (MIK-8749 RED): the Content-Type is screened whether it is shown or not.
-    let _ = shows_content_type;
     if show_headers {
         header_lines(headers, url)?;
+    }
+    if !shows_content_type {
+        // Nothing shown, nothing to screen: it cannot fail the fetch either.
+        return Ok(content_type.to_owned());
     }
     screen_header_value("Content-Type", content_type, url)
 }
 
 /// The `name=value` of each Set-Cookie header, as it may be printed: the
-/// server chose the text, so each line goes through the content screen as a
-/// short server-supplied value (a refusing policy fails the fetch).
+/// server chose the text, so the name and the value each go through the
+/// content screen as short server-supplied values (a refusing policy fails the
+/// fetch). A cookie the screen changes in any way is printed as its screened
+/// name and a withheld marker, never as a partial value that looks usable.
 fn set_cookie_lines(set_cookies: &[String]) -> Result<Vec<String>> {
+    const WITHHELD: &str = "[withheld by the content screen]";
     set_cookies
         .iter()
         .filter_map(|cookie| cookie.split(';').next())
-        .map(|name_value| nab::security::guard_server_url(name_value, "cli_set_cookie"))
+        .map(|name_value| {
+            let Some((name, value)) = name_value.split_once('=') else {
+                return nab::security::guard_server_url(name_value, "cli_set_cookie");
+            };
+            let shown_name = nab::security::guard_server_url(name, "cli_set_cookie")?;
+            let shown_value = nab::security::guard_server_url(value, "cli_set_cookie")?;
+            if shown_name == name && shown_value == value {
+                Ok(name_value.to_owned())
+            } else {
+                Ok(format!("{shown_name}={WITHHELD}"))
+            }
+        })
         .collect()
 }
 

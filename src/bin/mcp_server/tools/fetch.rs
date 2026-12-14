@@ -462,17 +462,12 @@ impl FetchTool {
         // The server chose its Content-Type too: screened like any header value.
         let content_type = screen_content_type(content_type, &mut screen_notices)?;
         let content_type = content_type.as_str();
-        let emptied_sections = screen_headings(&diagnostics.emptied_sections);
-        // A heading is withheld when it was left out or replaced by the
-        // screen's placeholder (the default policy replaces).
-        let withheld = diagnostics
-            .emptied_sections
-            .iter()
-            .filter(|heading| !emptied_sections.contains(heading))
-            .count();
-        if withheld > 0 {
+        let (emptied_sections, changed) = screen_headings_counted(&diagnostics.emptied_sections);
+        // Compared heading by heading: a heading the screen shortened,
+        // replaced or removed counts, one it left alone does not.
+        if changed > 0 {
             screen_notices.push(format!(
-                "⚠️  {withheld} heading(s) were left out by the content screen"
+                "⚠️  {changed} heading(s) were changed or removed by the content screen"
             ));
         }
         if let Some(warning) = nab::content::html::emptied_sections_warning(&emptied_sections) {
@@ -591,10 +586,26 @@ pub(crate) fn screen_content_type(
 /// The headings extraction dropped, after the content screen; a heading the
 /// screen refuses is left out.
 pub(crate) fn screen_headings(headings: &[String]) -> Vec<String> {
-    headings
-        .iter()
-        .filter_map(|heading| nab::security::guard_server_url(heading, "mcp_heading").ok())
-        .collect()
+    screen_headings_counted(headings).0
+}
+
+/// [`screen_headings`], also counting the headings the screen changed or
+/// removed, compared one by one.
+pub(crate) fn screen_headings_counted(headings: &[String]) -> (Vec<String>, usize) {
+    let mut kept = Vec::new();
+    let mut changed = 0;
+    for heading in headings {
+        match nab::security::guard_server_url(heading, "mcp_heading") {
+            Ok(screened) => {
+                if screened != *heading {
+                    changed += 1;
+                }
+                kept.push(screened);
+            }
+            Err(_) => changed += 1,
+        }
+    }
+    (kept, changed)
 }
 
 /// Load previous snapshot, compute diff, save new snapshot.

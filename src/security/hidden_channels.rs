@@ -27,7 +27,7 @@ pub(crate) const MAX_PLAIN_FRAGMENTS: usize = 4096;
 const PLAIN_FRAGMENT_BYTES: usize = 16;
 
 /// Longest decoded fragment that is scanned.
-const MAX_FRAGMENT_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_FRAGMENT_BYTES: usize = 16 * 1024;
 
 /// The body after the fragment screen, and what it removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,8 @@ pub(crate) struct FragmentScreen {
     pub dropped: usize,
     /// Of those dropped, how many were plain anchors past their own cap.
     pub dropped_plain: usize,
+    /// Of those dropped, how many were too long to scan at all.
+    pub dropped_oversized: usize,
 }
 
 /// Screen the fragments of every link destination in `body`.
@@ -74,6 +76,7 @@ fn screen_spans_with(
         removed: 0,
         dropped: 0,
         dropped_plain: 0,
+        dropped_oversized: 0,
     };
     if config.bypass {
         return Ok(unchanged());
@@ -89,6 +92,7 @@ fn screen_spans_with(
     let mut capped = false;
     let mut dropped = 0;
     let mut dropped_plain = 0;
+    let mut dropped_oversized = 0;
     for token in spans {
         let destination = &body[token.clone()];
         let Some((hash, hash_len)) = find_hash(destination) else {
@@ -103,6 +107,7 @@ fn screen_spans_with(
             // Too long to decode and scan within the work cap: dropped.
             capped = true;
             dropped += 1;
+            dropped_oversized += 1;
             cuts.push(cut);
             continue;
         }
@@ -144,12 +149,11 @@ fn screen_spans_with(
             }
             continue;
         }
-        // The decoded original first, then its normal form (separators as
-        // spaces) when that differs: signatures may depend on either.
-        let mut found = scan(&text)?;
-        let normal = normalise_separators(&text);
-        if normal != text {
-            found.extend(scan(&normal)?);
+        // Every decode round, and each with its separators as spaces: a
+        // signature may depend on any of them.
+        let mut found = Vec::new();
+        for form in scan_forms(fragment) {
+            found.extend(scan(&form)?);
         }
         let hit = !found.is_empty();
         seen.insert(text, hit);
@@ -174,6 +178,7 @@ fn screen_spans_with(
         removed: cuts.len(),
         dropped,
         dropped_plain,
+        dropped_oversized,
     })
 }
 
@@ -181,6 +186,16 @@ fn screen_spans_with(
 /// decoded (at most two rounds, so `%2520` is read too). Separators are left
 /// as written; [`normalise_separators`] gives the second form that is scanned.
 fn decode_fragment(fragment: &str) -> String {
+    decode_rounds(fragment)
+        .pop()
+        .unwrap_or_else(|| fragment.to_owned())
+}
+
+/// Every form the bounded decode loop produces, in order (at most two): HTML
+/// entities and percent-encoding decoded once, then once more. Empty when
+/// nothing decodes. Each one is a form a reader could see, so each is scanned.
+fn decode_rounds(fragment: &str) -> Vec<String> {
+    let mut rounds = Vec::new();
     let mut text = fragment.to_owned();
     for _ in 0..2 {
         let entities = if text.contains('&') {
@@ -193,9 +208,30 @@ fn decode_fragment(fragment: &str) -> String {
         if next == text {
             break;
         }
+        rounds.push(next.clone());
         text = next;
     }
-    text
+    rounds
+}
+
+/// The strings to scan for one fragment: each decode round (or the fragment
+/// itself when nothing decodes), and each of those with its separators as
+/// spaces, without repeats.
+fn scan_forms(fragment: &str) -> Vec<String> {
+    let mut rounds = decode_rounds(fragment);
+    if rounds.is_empty() {
+        rounds.push(fragment.to_owned());
+    }
+    let mut forms: Vec<String> = Vec::new();
+    for round in rounds {
+        let normal = normalise_separators(&round);
+        for form in [round, normal] {
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    forms
 }
 
 /// `text` with the separators that stand in for spaces turned into spaces.
@@ -207,16 +243,10 @@ fn normalise_separators(text: &str) -> String {
 /// form (percent-encoding and character references) and that form with the
 /// separators as spaces, each only when it differs from `text`.
 pub(crate) fn decoded_forms(text: &str) -> Vec<String> {
-    let decoded = decode_fragment(text);
-    let normal = normalise_separators(&decoded);
-    let mut forms = Vec::new();
-    if decoded != text {
-        forms.push(decoded.clone());
-    }
-    if normal != decoded && normal != text {
-        forms.push(normal);
-    }
-    forms
+    scan_forms(text)
+        .into_iter()
+        .filter(|form| form != text)
+        .collect()
 }
 
 /// Where a fragment starts in a link destination: the byte offset of the `#`
