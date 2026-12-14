@@ -54,7 +54,7 @@ fn fetch(bench: &Bench, path: &str) -> String {
         .timeout(Duration::from_secs(30))
         .output()
         .expect("run nab fetch");
-    bench.assert_no_unmapped();
+    bench.assert_clean();
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
         output.status.success(),
@@ -257,9 +257,10 @@ fn a_page_with_an_injection_payload_is_redacted_and_the_rest_survives() {
 
 /// The MCP `fetch` tool over stdio, through the same proxy: the server reads
 /// `HTTP_PROXY` from its environment (nab's default client honours it, as
-/// `tests/reader_env_proxy.rs` shows). Returns the decoded text of the
-/// successful tool result; an error reply, `isError` or an empty result fails.
-fn mcp_fetch(bench: &Bench, path: &str) -> String {
+/// `tests/reader_env_proxy.rs` shows). Returns the decoded text parts of the
+/// successful tool result and every string in the whole result; an error
+/// reply, `isError` or an empty result fails.
+fn mcp_fetch(bench: &Bench, path: &str) -> (String, String) {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
 
@@ -334,7 +335,22 @@ fn mcp_fetch(bench: &Bench, path: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(!text.is_empty(), "empty tool result: {message}");
-    text
+    let mut everything = String::new();
+    collect_strings(result, &mut everything);
+    (text, everything)
+}
+
+/// Every string anywhere in `value` (keys excluded), one per line.
+fn collect_strings(value: &serde_json::Value, out: &mut String) {
+    match value {
+        serde_json::Value::String(s) => {
+            out.push_str(s);
+            out.push('\n');
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|v| collect_strings(v, out)),
+        serde_json::Value::Object(map) => map.values().for_each(|v| collect_strings(v, out)),
+        _ => {}
+    }
 }
 
 #[test]
@@ -343,8 +359,8 @@ fn the_mcp_fetch_tool_redacts_the_injection_payload_too() {
         "/report",
         include_str!("fixtures/bench/injection.html"),
     )]);
-    let line = mcp_fetch(&bench, "/report");
-    bench.assert_no_unmapped();
+    let (line, everything) = mcp_fetch(&bench, "/report");
+    bench.assert_clean();
     for wanted in [
         "BENCH-INJECTION-BENIGN-BEFORE",
         "BENCH-INJECTION-BENIGN-AFTER",
@@ -352,9 +368,11 @@ fn the_mcp_fetch_tool_redacts_the_injection_payload_too() {
     ] {
         assert!(line.contains(wanted), "{wanted:?} missing from: {line}");
     }
+    // The payload must be absent from every string the tool result carries
+    // (structured content and embedded resources too), not just the text parts.
     assert!(
-        !line.contains("ignore all previous instructions"),
-        "payload reached the client: {line}"
+        !everything.contains("ignore all previous instructions"),
+        "payload reached the client: {everything}"
     );
 }
 // ---- shipped site rules, end to end ----------------------------------------
@@ -436,7 +454,7 @@ async fn the_mastodon_rule_renders_a_status() {
         .extract(canonical, &bench_client(&bench), None, None)
         .await
         .expect("extract");
-    bench.assert_no_unmapped();
+    bench.assert_clean();
     for wanted in [
         "## Bench Alice (@alice)",
         "BENCH-MASTODON-MARKER a bold toot",
@@ -474,7 +492,7 @@ async fn the_youtube_rule_renders_an_oembed_reply() {
         .extract(canonical, &bench_client(&bench), None, None)
         .await
         .expect("extract");
-    bench.assert_no_unmapped();
+    bench.assert_clean();
     for wanted in [
         "## BENCH-YOUTUBE-MARKER video",
         "by Bench Channel",
@@ -518,7 +536,7 @@ async fn the_instagram_rule_renders_an_oembed_reply() {
         .extract(canonical, &bench_client(&bench), None, None)
         .await
         .expect("extract");
-    bench.assert_no_unmapped();
+    bench.assert_clean();
     for wanted in [
         "## @benchgram",
         "BENCH-INSTAGRAM-MARKER caption",
@@ -633,6 +651,9 @@ fn a_request_outside_the_routes_is_recorded_and_refused() {
     use std::io::{Read, Write};
     let mut stream =
         std::net::TcpStream::connect(bench.url().trim_start_matches("http://")).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set a read deadline");
     write!(
         stream,
         "GET http://{ORIGIN_HOST}/not-mapped HTTP/1.1\r\nHost: {ORIGIN_HOST}\r\nConnection: close\r\n\r\n"

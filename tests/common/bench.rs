@@ -6,12 +6,14 @@
 //! anything it does not map gets a 599 and is recorded, so a test that tries
 //! to leave the bench fails in [`Bench::assert_no_unmapped`].
 //!
-//! One request per connection (`Connection: close`), a read timeout, a 405
-//! (recorded as unmapped) for anything but `GET`, and the listener shuts down
-//! when the [`Bench`] is dropped. A malformed, truncated or timed-out request,
-//! a failed write and (on [`Bench::one_shot`]) a second request are failures
-//! that [`Bench::wait_for_requests`] returns. Routes match path only; a test
-//! that cares about the query reads it from [`Bench::requests`].
+//! One request per connection (`Connection: close`), a read timeout, and the
+//! listener shuts down when the [`Bench`] is dropped. [`Bench::routed`] answers
+//! 405 (recorded as unmapped) to anything but `GET`; a generic handler sees
+//! every method. A malformed, truncated or timed-out request, a failed write
+//! and (on [`Bench::one_shot`]) a second request are failures that
+//! [`Bench::wait_for_requests`], [`Bench::settle`] and [`Bench::assert_clean`]
+//! report. Routes match path only; a test that cares about the query reads it
+//! from [`Bench::requests`].
 
 #![allow(dead_code)]
 
@@ -25,6 +27,8 @@ use std::time::{Duration, Instant};
 
 /// The logical public origin: an IP literal, so no DNS is involved.
 pub const ORIGIN_HOST: &str = "93.184.216.34";
+/// [`ORIGIN_HOST`] as an `http` origin.
+pub const ORIGIN_URL: &str = "http://93.184.216.34";
 
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REQUEST: usize = 1024 * 1024;
@@ -75,6 +79,8 @@ pub struct Bench {
     log: Arc<Mutex<Vec<String>>>,
     unmapped: Arc<Mutex<Vec<String>>>,
     failures: Arc<Mutex<Vec<String>>>,
+    /// Connections accepted; `done` counts the ones answered.
+    accepted: Arc<AtomicUsize>,
     done: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
@@ -103,6 +109,7 @@ impl Bench {
             log: Arc::default(),
             unmapped: Arc::default(),
             failures: Arc::default(),
+            accepted: Arc::default(),
             done: Arc::default(),
             stop: Arc::default(),
             accept: None,
@@ -110,17 +117,17 @@ impl Bench {
         let shared = (
             Arc::clone(&bench.log),
             Arc::clone(&bench.failures),
+            Arc::clone(&bench.accepted),
             Arc::clone(&bench.done),
             Arc::clone(&bench.stop),
         );
         let accept = thread::spawn(move || {
-            let (log, failures, done, stop) = shared;
-            let mut accepted = 0_usize;
+            let (log, failures, accepted, done, stop) = shared;
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        accepted += 1;
-                        let extra = once && accepted > 1;
+                        let before = accepted.fetch_add(1, Ordering::SeqCst);
+                        let extra = once && before >= 1;
                         let (handler, log) = (Arc::clone(&handler), Arc::clone(&log));
                         let (failures, done) = (Arc::clone(&failures), Arc::clone(&done));
                         thread::spawn(move || {
@@ -182,8 +189,9 @@ impl Bench {
         self.unmapped.lock().unwrap().clone()
     }
 
-    /// Wait until `count` requests were answered. `Err` names what went wrong:
-    /// a timeout, or the panic of the handler.
+    /// Wait until `count` requests were answered. `Err` is a timeout or the
+    /// first recorded proxy failure (a handler panic, a malformed request, a
+    /// failed write, an extra request on a one-shot proxy).
     pub fn wait_for_requests(&self, count: usize, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         while self.done.load(Ordering::SeqCst) < count {
@@ -198,12 +206,61 @@ impl Bench {
         }
     }
 
+    /// Wait until every accepted connection was answered, so nothing is still
+    /// in flight. Call it after the client under test has exited.
+    fn drain(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        while self.done.load(Ordering::SeqCst) < self.accepted.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return Err("a connection was accepted and never answered".to_string());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    /// For a test that expects exactly `expected` requests: after the client
+    /// exited, drain the connections and fail on any recorded failure or any
+    /// request count other than `expected`.
+    pub fn settle(&self, expected: usize, timeout: Duration) -> Result<(), String> {
+        self.wait_for_requests(expected, timeout)?;
+        self.drain(timeout)?;
+        if let Some(failure) = self.failures.lock().unwrap().first() {
+            return Err(failure.clone());
+        }
+        let seen = self.accepted.load(Ordering::SeqCst);
+        if seen == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "expected {expected} request(s), saw {seen}: {:?}",
+                self.requests()
+            ))
+        }
+    }
+
     /// Fail, with the whole request log, if anything left the mapped routes.
     pub fn assert_no_unmapped(&self) {
         let unmapped = self.unmapped.lock().unwrap().clone();
         assert!(
             unmapped.is_empty(),
             "unmapped requests: {unmapped:?}\nrequest log: {:?}",
+            self.requests()
+        );
+    }
+
+    /// After the client exited: every connection answered, nothing unmapped,
+    /// and no read, write or handler failure, so a failed exchange followed by
+    /// a good retry does not pass.
+    pub fn assert_clean(&self) {
+        if let Err(problem) = self.drain(Duration::from_secs(5)) {
+            panic!("{problem}; request log: {:?}", self.requests());
+        }
+        self.assert_no_unmapped();
+        let failures = self.failures.lock().unwrap().clone();
+        assert!(
+            failures.is_empty(),
+            "proxy failures: {failures:?}\nrequest log: {:?}",
             self.requests()
         );
     }
@@ -224,9 +281,6 @@ fn read_request(stream: &mut TcpStream) -> Result<String, String> {
     let mut request = Vec::new();
     let mut buffer = [0_u8; 4096];
     loop {
-        if request.len() > MAX_REQUEST {
-            return Err("request over the size limit".to_string());
-        }
         let read = stream
             .read(&mut buffer)
             .map_err(|error| format!("reading the request failed: {error}"))?;
@@ -237,19 +291,31 @@ fn read_request(stream: &mut TcpStream) -> Result<String, String> {
             ));
         }
         request.extend_from_slice(&buffer[..read]);
+        if request.len() > MAX_REQUEST {
+            return Err("request over the size limit".to_string());
+        }
         let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
             continue;
         };
         let head = String::from_utf8_lossy(&request[..end]);
-        let length = head
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse::<usize>().unwrap_or(0))
-            })
-            .unwrap_or(0);
-        if request.len() >= end + 4 + length {
+        let mut length = 0_usize;
+        for line in head.lines() {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid Content-Length: {:?}", value.trim()))?;
+            }
+        }
+        let needed = end
+            .checked_add(4)
+            .and_then(|head_len| head_len.checked_add(length))
+            .filter(|total| *total <= MAX_REQUEST)
+            .ok_or_else(|| "request over the size limit".to_string())?;
+        if request.len() >= needed {
             return Ok(String::from_utf8_lossy(&request).into_owned());
         }
     }

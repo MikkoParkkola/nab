@@ -12,6 +12,7 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
 use std::io::Write;
+#[cfg(not(feature = "browser"))]
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::process::Command as StdCommand;
@@ -20,14 +21,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use common::bench::{Bench, http_bytes_response};
+use common::bench::{Bench, ORIGIN_URL as PROXY_TEST_ORIGIN, http_bytes_response};
 use common::{nab, net_tests_enabled, net_tests_enabled_for};
 
-/// Public IP literal used as the logical destination for local proxy tests.
-///
-/// Using an IP literal avoids DNS, while routing through `spawn_test_proxy`
-/// prevents any connection to the address itself.
-const PROXY_TEST_ORIGIN: &str = "http://93.184.216.34";
+/// The logical destination for local proxy tests is `common::bench::ORIGIN_URL`,
+/// a public IP literal: no DNS, and routing through `spawn_test_proxy` keeps
+/// any connection from reaching that address.
 const PROXY_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 const PROXY_COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
 const PROXY_COMPLETION_TIMEOUT: Duration = Duration::from_secs(35);
@@ -36,10 +35,7 @@ const PROXY_COMPLETION_TIMEOUT: Duration = Duration::from_secs(35);
 /// (`tests/common/bench.rs`). `inspect_request` sees the request text once.
 /// The receiver reports whether the request arrived and `inspect_request`
 /// ran without a panic.
-fn spawn_test_proxy<F>(
-    response: impl AsRef<[u8]>,
-    inspect_request: F,
-) -> (String, Receiver<Result<(), String>>)
+fn spawn_test_proxy<F>(response: impl AsRef<[u8]>, inspect_request: F) -> (String, ProxyResult)
 where
     F: FnOnce(&str) + Send + 'static,
 {
@@ -53,15 +49,34 @@ where
     }));
     let address = bench.url();
     let (result_sender, result_receiver) = mpsc::channel();
+    let (release_sender, release_receiver) = mpsc::channel::<()>();
     thread::spawn(move || {
-        let outcome = bench.wait_for_requests(1, PROXY_ACCEPT_TIMEOUT);
+        // The proxy stays up until the test has run the command and asks for
+        // the result; then it drains and checks that exactly one request came.
+        let first = bench.wait_for_requests(1, PROXY_ACCEPT_TIMEOUT);
+        let _ = release_receiver.recv_timeout(PROXY_COMPLETION_TIMEOUT);
+        let outcome = first.and_then(|()| bench.settle(1, PROXY_ACCEPT_TIMEOUT));
         let _ = result_sender.send(outcome);
     });
-    (address, result_receiver)
+    (
+        address,
+        ProxyResult {
+            result: result_receiver,
+            release: release_sender,
+        },
+    )
 }
 
-fn wait_for_test_proxy(result: &Receiver<Result<(), String>>) {
-    result
+/// What a test waits on after its command ran: [`wait_for_test_proxy`].
+struct ProxyResult {
+    result: Receiver<Result<(), String>>,
+    release: mpsc::Sender<()>,
+}
+
+fn wait_for_test_proxy(proxy: &ProxyResult) {
+    let _ = proxy.release.send(());
+    proxy
+        .result
         .recv_timeout(PROXY_COMPLETION_TIMEOUT)
         .expect("test proxy should finish before its deadline")
         .expect("test proxy should finish cleanly");
