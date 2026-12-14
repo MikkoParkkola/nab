@@ -767,30 +767,6 @@ fn looks_like_password_gate(body_lower: &str) -> bool {
     )
 }
 
-/// Whether extracted page text reads like a gate (a challenge or a login wall)
-/// by the same wording the classifier uses on raw pages, plus the plain
-/// challenge and sign-in phrases a short gate page is made of. Callers decide
-/// whether the page is short enough for this to mean the whole page.
-#[must_use]
-pub fn reads_like_gate(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    looks_like_login_wall(&lower)
-        || looks_like_password_gate(&lower)
-        || contains_any(
-            &lower,
-            &[
-                "verify you are human",
-                "are you a robot",
-                "checking your browser",
-                "captcha",
-                "just a moment",
-                "sign in",
-                "log in",
-                "login",
-            ],
-        )
-}
-
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
 }
