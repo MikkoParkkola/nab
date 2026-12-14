@@ -218,7 +218,42 @@ macro_rules! net_only {
             note("skipped: the fixture tests run under NAB_NET_TESTS=1");
             return;
         }
+        let _deadline = Deadline::start();
     };
+}
+
+/// The longest one fixture test may run. Every blocking step has its own
+/// limit; this one catches a hang none of them covers.
+const TEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Ends the whole test run, with the test's name on stderr, when its test is
+/// still going after [`TEST_DEADLINE`]. A panic would not do: the stuck thread
+/// is the one that would have to raise it. Dropping the guard (the test ended,
+/// passed or not) cancels it.
+struct Deadline {
+    _cancel: std::sync::mpsc::Sender<()>,
+}
+
+impl Deadline {
+    fn start() -> Self {
+        let name = std::thread::current()
+            .name()
+            .unwrap_or("a fixture test")
+            .to_string();
+        let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if cancelled.recv_timeout(TEST_DEADLINE)
+                == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {
+                note(&format!(
+                    "TEST DEADLINE: {name} ran past {}s and is stuck; ending the run",
+                    TEST_DEADLINE.as_secs()
+                ));
+                std::process::exit(101);
+            }
+        });
+        Self { _cancel: cancel }
+    }
 }
 
 /// A skip notice on stderr; a failed write is not a test failure.
