@@ -1123,7 +1123,8 @@ async fn run_cli() -> Result<()> {
                 // With `--focus` the converter sees no token budget: focus
                 // chooses the sections first, and the budget is applied to
                 // what it leaves.
-                let conversion_budget = cmd::conversion_budget(focus.as_deref(), max_output_tokens);
+                let conversion_budget =
+                    cmd::fetch::conversion_budget(focus.as_deref(), max_output_tokens);
                 let cfg = cmd::FetchConfig {
                     url,
                     show_headers: headers,
