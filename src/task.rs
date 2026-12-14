@@ -1060,7 +1060,7 @@ mod tests {
         let obs = execute_action(&action, &f).await.unwrap();
         assert_eq!(obs.rung, 1);
         assert_eq!(obs.status, TaskStatus::Incomplete);
-        assert!(obs.content.is_empty());
+        assert!(obs.content.is_empty(), "content: {:?}", obs.content);
         assert!(obs.error.unwrap().contains("boom"));
     }
 
@@ -1094,7 +1094,7 @@ mod tests {
             assert_eq!(obs.rung, want_rung, "rung for {action:?}");
             assert_eq!(obs.status, TaskStatus::Incomplete);
             assert!(obs.error.is_some());
-            assert!(obs.content.is_empty());
+            assert!(obs.content.is_empty(), "content: {:?}", obs.content);
         }
         // Done is terminal.
         let obs = execute_action(&TaskAction::Done { summary: None }, &f)
@@ -1208,7 +1208,7 @@ mod tests {
         let obs = execute_action(&action, &f).await.unwrap();
         assert_eq!(obs.rung, 2);
         assert_eq!(obs.status, TaskStatus::Incomplete);
-        assert!(obs.content.is_empty());
+        assert!(obs.content.is_empty(), "content: {:?}", obs.content);
         assert!(obs.error.unwrap().contains("no forms"));
     }
 
@@ -1228,14 +1228,16 @@ mod tests {
     }
 
     impl Sampler for ScriptedSampler {
-        async fn next_action(&self, _prompt: &str) -> anyhow::Result<String> {
+        // No `.await` inside: ready future instead of `async fn` (clippy::unused_async).
+        fn next_action(&self, _prompt: &str) -> impl Future<Output = anyhow::Result<String>> {
             let mut i = self.idx.lock().unwrap();
-            if *i >= self.replies.len() {
-                anyhow::bail!("script exhausted");
-            }
-            let r = self.replies[*i].clone();
-            *i += 1;
-            Ok(r)
+            std::future::ready(if *i >= self.replies.len() {
+                Err(anyhow::anyhow!("script exhausted"))
+            } else {
+                let r = self.replies[*i].clone();
+                *i += 1;
+                Ok(r)
+            })
         }
     }
 
@@ -1392,7 +1394,7 @@ mod tests {
         assert_eq!(out.stop, LoopStop::Done);
         let obs = &out.steps[0].observation;
         assert_eq!(obs.status, TaskStatus::Incomplete);
-        assert!(obs.content.is_empty());
+        assert!(obs.content.is_empty(), "content: {:?}", obs.content);
         assert!(obs.error.as_deref().unwrap().contains("no prior content"));
     }
 
@@ -1421,7 +1423,7 @@ mod tests {
         let fetcher = MockFetcher::ok("x");
         let out = run_task_loop("g", "s", &[], &sampler, &fetcher, &LoopBounds::default()).await;
         assert_eq!(out.stop, LoopStop::ParseError);
-        assert!(out.steps.is_empty());
+        assert!(out.steps.is_empty(), "steps: {:?}", out.steps);
     }
 
     #[tokio::test]
@@ -1454,12 +1456,13 @@ mod tests {
         }
     }
     impl BrowserBackend for MockBrowser {
-        async fn render(&self, url: &str) -> anyhow::Result<String> {
+        // No `.await` inside: ready future instead of `async fn` (clippy::unused_async).
+        fn render(&self, url: &str) -> impl Future<Output = anyhow::Result<String>> {
             *self.last.lock().unwrap() = Some(url.to_string());
-            match &self.reply {
+            std::future::ready(match &self.reply {
                 Ok(s) => Ok(s.clone()),
                 Err(e) => Err(anyhow::anyhow!("{e}")),
-            }
+            })
         }
     }
 
