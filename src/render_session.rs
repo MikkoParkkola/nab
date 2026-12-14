@@ -293,6 +293,15 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
     })
 }
 
+/// The `Browser.setPermission` parameters that deny `name` in `context`; the
+/// render and the credentialed login deny the same permissions the same way.
+#[must_use]
+pub(crate) fn permission_denial_params(name: &str, context: &str) -> Value {
+    // Stub (MIK-11224 RED).
+    let _ = (name, context);
+    Value::Null
+}
+
 /// The parameters of the proxied browser context every render and every
 /// credentialed login creates: all of its traffic, loopback too, goes via
 /// nab's proxy (`<-loopback>` drops Chrome's built-in loopback bypass), and

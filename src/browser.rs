@@ -2429,6 +2429,53 @@ mod tests {
         }
         assert!(script.contains("serviceWorker"));
         assert!(!script.contains('"'), "the script sits in a raw string");
+        // One lockdown for both browser paths, not a copy of it.
+        assert_eq!(script, crate::ssrf::RENDER_PAGE_LOCKDOWN);
+    }
+
+    /// MIK-11224 rev4 review: the check that the removal took effect runs in the
+    /// page, so it uses nothing the page can replace (no array methods): a
+    /// plain `typeof` per API.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_confinement_check_uses_nothing_a_page_can_override() {
+        let check = confinement_check_js();
+        assert!(
+            !check.contains(".every(") && !check.contains('['),
+            "{check}"
+        );
+        for api in NON_PROXIED_APIS {
+            assert!(
+                check.contains(&format!("typeof {api} === 'undefined'")),
+                "{api} is not checked: {check}"
+            );
+        }
+        assert!(check.contains("navigator.serviceWorker === undefined"));
+    }
+
+    /// MIK-11224 rev4 review: a focus handler may have moved the field, so the
+    /// document, frame and origin are checked again after `focus()`.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_write_checks_the_document_again_after_focus() {
+        let focus = WRITE_JS.find("this.focus()").expect("focus");
+        let top_check_after = WRITE_JS.rfind("win.top !== win").expect("top check");
+        assert!(top_check_after > focus, "no recheck after focus");
+        assert!(
+            WRITE_JS
+                .rfind("this.ownerDocument.defaultView !== win")
+                .is_some()
+        );
+    }
+
+    /// MIK-11224 rev4 review: one permission denial for the render and the login.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_login_context_denies_permissions_through_the_shared_params() {
+        let params = crate::render_session::permission_denial_params("camera", "ctx-9");
+        assert_eq!(params["permission"]["name"], "camera");
+        assert_eq!(params["setting"], "denied");
+        assert_eq!(params["browserContextId"], "ctx-9");
     }
 
     /// MIK-11224 rev4: a submitter override that is present but empty is still
@@ -2541,10 +2588,13 @@ mod tests {
         guard.arm_credentials(LOGIN);
         let refused = guard.credential_refusal("POST", "https://evil.example/c?x=1");
         let reason = refused.expect("a body to another host is refused");
+        // The host is page-chosen text and can hold the credential itself: the
+        // reason names no destination at all.
         assert!(
-            reason.contains("evil.example") && !reason.contains("x=1"),
+            !reason.contains("evil.example") && !reason.contains("x=1"),
             "{reason}"
         );
+        assert!(reason.contains("another origin"), "{reason}");
         // A 307 replays the POST with its body to the redirect target.
         assert!(
             guard
