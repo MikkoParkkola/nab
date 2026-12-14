@@ -77,9 +77,11 @@ def main(argv):
         majors, chrome = chrome_lines(json.load(handle))
     with open(firefox_path) as handle:
         newest, firefox = firefox_lines(json.load(handle))
-    if not chrome or not firefox:
-        print("no versions found, nothing patched")
-        return 0
+    empty = [name for name, lines in (("Chrome", chrome), ("Firefox", firefox)) if not lines]
+    if empty:
+        # A failed download arrives as empty data; stopping keeps the weekly job
+        # from reporting "already current" while the versions go stale.
+        raise SystemExit(f"no {' or '.join(empty)} versions in the input; nothing patched")
     with open(source_path) as handle:
         before = handle.read()
     after = rewrite(before, chrome, firefox)
