@@ -226,12 +226,10 @@ impl YaraEngine {
     /// [`Self::scan`] with an explicit time limit, so a test can set the limit
     /// instead of depending on how fast the host is.
     fn scan_within(&self, bytes: &[u8], limit: Duration) -> Result<ScanReport, YaraEngineError> {
-        // RED stub: the limit is not applied yet.
-        let _ = limit;
         let start = Instant::now();
         let mut scanner = Scanner::new(&self.rules);
         scanner.max_matches_per_pattern(MAX_MATCHES_PER_PATTERN);
-        scanner.set_timeout(scan_timeout(bytes.len()));
+        scanner.set_timeout(limit);
         let results = scanner
             .scan(bytes)
             .map_err(|err| YaraEngineError::Scan(err.to_string()))?;
@@ -1079,8 +1077,14 @@ mod tests {
         format!("sk-proj-{}", "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z".repeat(2))
     }
 
+    /// Far above any real scan time, so a loaded test host never times out
+    /// (MIK-11399); the timeout itself is tested with a zero limit.
+    const TEST_SCAN_LIMIT: Duration = Duration::from_secs(600);
+
     fn redacted(body: &str) -> String {
-        let report = YaraEngine::default().scan(body.as_bytes()).unwrap();
+        let report = YaraEngine::default()
+            .scan_within(body.as_bytes(), TEST_SCAN_LIMIT)
+            .unwrap();
         assert!(!report.matches.is_empty(), "fixture must match a rule");
         redact_body(body, &report.matches).0
     }
