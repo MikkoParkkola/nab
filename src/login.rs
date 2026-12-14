@@ -2040,6 +2040,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mik11391_a_slow_https_hop_still_reaches_the_form_page() {
+        // The HTTPS hop holds its redirect for longer than the plain fixture's
+        // 500 ms idle window, as a TLS handshake under load does.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let back = format!("http://127.0.0.1:{port}/form");
+        let delay = std::time::Duration::from_millis(700);
+        let (https_port, builder, https_server) =
+            crate::tls::tests::https_login_server_after(delay, redirect("302 Found", &back)).await;
+        let hop = format!("https://localhost:{https_port}/hop");
+        let plain_server = serve_with(
+            listener,
+            vec![
+                ("/login", redirect("302 Found", &hop)),
+                ("/form", page(LOGIN_FORM)),
+            ],
+        );
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+
+        let result = flow_using(&url, client, None).login(&url).await;
+
+        https_server.await.unwrap();
+        let (seen, _) = plain_server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "GET /form"], "{:?}", result.err());
+    }
+
+    #[tokio::test]
     async fn r2_a_named_session_login_page_is_approved_before_it_is_fetched() {
         let (port, server) = record_heads(cookie_routes()).await;
         let url = format!("http://127.0.0.1:{port}/login");
