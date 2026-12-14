@@ -195,9 +195,11 @@ fn a_missing_list_stops_the_run_instead_of_editing_around_it() {
     );
 }
 
-/// MIK-11387: a failed download reaches the script as empty data. The script
-/// must stop with a message naming the empty input, not report "nothing
-/// patched" and succeed, or the weekly job goes green while versions go stale.
+/// MIK-11387: a download that succeeds but holds no versions (or no JSON at
+/// all) reaches the script as empty data. The script must stop with a message
+/// naming the input, not report "nothing patched" and succeed, or the weekly
+/// job goes green while versions go stale. (A failed download never gets here:
+/// the workflow's fetch step fails first.)
 #[test]
 fn empty_version_data_fails_the_run_and_names_the_input() {
     if !python3_available() {
@@ -211,6 +213,9 @@ fn empty_version_data_fails_the_run_and_names_the_input() {
         (EMPTY_CHROME, GOOD_FIREFOX, vec!["Chrome"]),
         (GOOD_CHROME, EMPTY_FIREFOX, vec!["Firefox"]),
         (EMPTY_CHROME, EMPTY_FIREFOX, vec!["Chrome", "Firefox"]),
+        // A 200 response with an empty body is not JSON at all.
+        ("", GOOD_FIREFOX, vec!["Chrome"]),
+        (GOOD_CHROME, "", vec!["Firefox"]),
     ];
     for (chrome_json, firefox_json, named) in cases {
         let dir = tempfile::tempdir().expect("temp dir");

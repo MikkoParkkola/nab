@@ -71,16 +71,23 @@ def rewrite(source, chrome, firefox):
     return replace_list(source, "firefox", firefox, "safari")
 
 
+def load(name, path):
+    """The parsed JSON at `path`; unreadable JSON stops the run naming `name`."""
+    with open(path) as handle:
+        try:
+            return json.load(handle)
+        except json.JSONDecodeError as error:
+            raise SystemExit(f"{name} version data is not valid JSON ({error}); nothing patched")
+
+
 def main(argv):
     source_path, chrome_path, firefox_path = argv[1:4]
-    with open(chrome_path) as handle:
-        majors, chrome = chrome_lines(json.load(handle))
-    with open(firefox_path) as handle:
-        newest, firefox = firefox_lines(json.load(handle))
+    majors, chrome = chrome_lines(load("Chrome", chrome_path))
+    newest, firefox = firefox_lines(load("Firefox", firefox_path))
     empty = [name for name, lines in (("Chrome", chrome), ("Firefox", firefox)) if not lines]
     if empty:
-        # A failed download arrives as empty data; stopping keeps the weekly job
-        # from reporting "already current" while the versions go stale.
+        # A download that succeeded but holds no versions; stopping keeps the
+        # weekly job from reporting "already current" while versions go stale.
         raise SystemExit(f"no {' or '.join(empty)} versions in the input; nothing patched")
     with open(source_path) as handle:
         before = handle.read()
