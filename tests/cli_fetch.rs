@@ -30,8 +30,8 @@ const PROXY_TEST_ORIGIN: &str = "http://93.184.216.34";
 // These bounds only catch a hang; they are not performance checks. A gate host
 // under load ran this suite about 7x slower than usual and the old 25 s command
 // timeout killed the child (exit status 9), so each is several times that.
-// Order is kept: the proxy gives up before the command, the command before the
-// completion wait.
+// Each proxy bound is below the command bound, and the command bound is below
+// the completion wait.
 const PROXY_ACCEPT_TIMEOUT: Duration = Duration::from_secs(90);
 const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(90);
 const PROXY_COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
@@ -2145,6 +2145,8 @@ fn a_loaded_host_slowing_the_proxy_does_not_get_the_fetch_killed() {
         Duration::from_secs(27),
     );
     assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("hello"), "the proxy's payload: {stdout}");
 }
 
 #[test]
