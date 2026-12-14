@@ -751,7 +751,15 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // The thin-content check at the end judges the page, not the token budget.
     let untruncated_text = body_text.clone();
     let stored_text = stored_markdown(cfg, &body_text);
-    let body_text = shown_markdown(cfg, &body_text);
+    // With a token budget, focus reads an unbudgeted conversion of the page;
+    // what is saved and diffed stays the budgeted one.
+    let focus_text = match unbudgeted_options(cfg) {
+        Some(options) if markdown && !cfg.links => {
+            focus_source(cfg, options, &body_bytes, &content_type, &body_text).await
+        }
+        _ => None,
+    };
+    let body_text = shown_markdown(cfg, focus_text.as_deref().unwrap_or(&body_text));
 
     // The note goes in front of rendered markdown only: the checks above judge
     // the page itself, JSON carries it as a field, and raw HTML or a link list
@@ -1968,12 +1976,13 @@ fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
 /// The token budget the HTML converter may see. With `--focus` it sees none:
 /// a budget makes the converter prefer the article over the whole page, which
 /// can cut away the passage focus would have picked, so focus chooses its
-/// sections first and the budget is applied to what it leaves.
+/// sections first and the budget is applied to what it leaves. A blank focus
+/// is no focus, as it is for the section picker.
 pub(crate) fn conversion_budget(
     focus: Option<&str>,
     max_output_tokens: Option<usize>,
 ) -> Option<usize> {
-    if focus.is_some() {
+    if focus.is_some_and(|query| !query.trim().is_empty()) {
         None
     } else {
         max_output_tokens
@@ -1984,9 +1993,36 @@ pub(crate) fn conversion_budget(
 /// ones the page is saved and diffed with: with `--focus` and a token budget,
 /// focus reads a conversion made without the budget, while the saved page and
 /// the diff baseline keep the budgeted one, so toggling `--focus` never
-/// changes them. RED stub: never.
-fn unbudgeted_options(_cfg: &FetchConfig) -> Option<nab::content::html::HtmlConversionOptions> {
-    None
+/// changes them.
+fn unbudgeted_options(cfg: &FetchConfig) -> Option<nab::content::html::HtmlConversionOptions> {
+    let budget = cfg.html_options.max_output_tokens?;
+    let allowed = conversion_budget(cfg.focus.as_deref(), Some(budget));
+    (allowed != Some(budget)).then(|| nab::content::html::HtmlConversionOptions {
+        max_output_tokens: allowed,
+        ..cfg.html_options
+    })
+}
+
+/// The text focus reads when the budget would change the conversion: the page
+/// converted with `options`, screened like any output. `None` when that
+/// conversion fails or is no longer than `budgeted`, the text the page was
+/// saved with, which then serves focus too (it may hold a Next.js recovery the
+/// plain conversion lacks).
+async fn focus_source(
+    cfg: &FetchConfig,
+    options: nab::content::html::HtmlConversionOptions,
+    body_bytes: &bytes::Bytes,
+    content_type: &str,
+    budgeted: &str,
+) -> Option<String> {
+    let converted =
+        convert_body_to_markdown(body_bytes, content_type, &cfg.url, cfg.format, options)
+            .await
+            .ok()?;
+    let (text, _notice) =
+        nab::security::guard_fetch_output_with_notice(&converted.markdown, "cli_fetch", &cfg.url)
+            .ok()?;
+    (text.len() > budgeted.len()).then_some(text)
 }
 
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
