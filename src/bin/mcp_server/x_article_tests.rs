@@ -128,6 +128,23 @@ async fn http_refuses_through_the_real_dispatch_in_every_build() {
 }
 
 #[test]
+fn a_redirect_that_lands_on_an_article_names_where_it_landed() {
+    let landed = "https://x.com/i/article/55";
+    let direct = crate::helpers::refuse_article_landing(landed, landed)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(direct, nab::url_class::X_ARTICLE_REMEDY);
+    let redirected = crate::helpers::refuse_article_landing("https://t.co/abc", landed)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        redirected.starts_with(nab::url_class::X_ARTICLE_REMEDY),
+        "{redirected}"
+    );
+    assert!(redirected.contains(landed), "{redirected}");
+}
+
+#[test]
 fn remedy_text_is_the_lib_constant_and_leads_with_the_action() {
     assert!(nab::url_class::X_ARTICLE_REMEDY.contains(REMEDY));
     assert!(

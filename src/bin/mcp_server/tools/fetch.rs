@@ -328,7 +328,7 @@ impl FetchTool {
             persist_session(session_name).await?;
             // After the save: the session's cookie updates are kept even when
             // the answer is the remedy.
-            crate::helpers::refuse_article_landing(&final_url)?;
+            crate::helpers::refuse_article_landing(&self.url, &final_url)?;
             let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
 
             write_response_summary(
@@ -436,7 +436,7 @@ impl FetchTool {
                 )
                 .await?
             };
-            crate::helpers::refuse_article_landing(&final_url)?;
+            crate::helpers::refuse_article_landing(&self.url, &final_url)?;
             let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
 
             write_response_summary(

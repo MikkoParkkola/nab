@@ -521,7 +521,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // A link that only redirects to an X Article is the empty shell. The wire
     // response (`--raw-html`, `-X HEAD`, a byte-for-byte `-o`) stays as sent.
     if !cfg.raw_html && !is_head && file_destination.is_none() {
-        super::refuse_article_landing(&final_url)?;
+        super::refuse_article_landing(&cfg.url, &final_url)?;
     }
 
     let elapsed = start.elapsed();
@@ -1391,7 +1391,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     // An X Article is filled in by the logged-in page: the remedy, before any
     // request or provider lookup (and again below for a redirect that lands on one).
     if !cfg.raw_html {
-        super::refuse_article_landing(&cfg.url)?;
+        super::refuse_article_landing(&cfg.url, &cfg.url)?;
     }
     let client = build_client(
         cfg.no_redirect,
@@ -1433,7 +1433,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     let (_status, _version, _set_cookies, content_type, _headers, body_bytes, cap_note, final_url) =
         maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
     if !cfg.raw_html {
-        super::refuse_article_landing(&final_url)?;
+        super::refuse_article_landing(&cfg.url, &final_url)?;
     }
 
     let raw = String::from_utf8_lossy(&body_bytes).to_string();
@@ -3325,6 +3325,13 @@ mod tests {
         cfg.custom_headers = vec!["A: b".into()];
         cfg.no_redirect = true;
         cfg.tor = true;
+        cfg.warmup_url = Some("https://a.test".into());
+        cfg.auto_referer = true;
+        cfg.use_1password = true;
+        cfg.capture_cookies = true;
+        cfg.show_diff = true;
+        cfg.show_headers = true;
+        cfg.format = OutputFormat::Json;
         let message = article_blocker(&cfg, None).expect("these are all refused");
         for option in [
             "--method",
@@ -3332,6 +3339,13 @@ mod tests {
             "--add-header",
             "--no-redirect",
             "--tor",
+            "--warmup-url",
+            "--auto-referer",
+            "--1password",
+            "--capture-cookies",
+            "--diff",
+            "--headers",
+            "--format json",
         ] {
             assert!(message.contains(option), "{option} missing from: {message}");
         }

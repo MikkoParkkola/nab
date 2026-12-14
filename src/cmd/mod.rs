@@ -95,7 +95,7 @@ pub fn resolve_cookie_source(browser: &str) -> nab::CookieSource {
 /// An X Article is filled in by the logged-in page, so a response that came
 /// from one (a link that only redirects there) is the empty shell: refuse it
 /// with the remedy.
-pub(crate) fn refuse_article_landing(final_url: &str) -> anyhow::Result<()> {
+pub(crate) fn refuse_article_landing(_requested: &str, final_url: &str) -> anyhow::Result<()> {
     if nab::url_class::is_x_article_url(final_url) {
         anyhow::bail!(nab::url_class::X_ARTICLE_REMEDY);
     }
@@ -130,9 +130,25 @@ mod article_landing_tests {
             "https://twitter.com/i/article/1?s=2",
             "https://mobile.twitter.com/i/article/3/",
         ] {
-            let message = refuse_article_landing(landed).unwrap_err().to_string();
+            // The user asked for the article itself: the remedy, as it is.
+            let message = refuse_article_landing(landed, landed)
+                .unwrap_err()
+                .to_string();
             assert_eq!(message, nab::url_class::X_ARTICLE_REMEDY, "{landed}");
         }
+    }
+
+    #[test]
+    fn a_redirect_that_lands_on_an_article_names_where_it_landed() {
+        let landed = "https://x.com/i/article/55";
+        let message = refuse_article_landing("https://t.co/abc", landed)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.starts_with(nab::url_class::X_ARTICLE_REMEDY),
+            "{message}"
+        );
+        assert!(message.contains(landed), "{message}");
     }
 
     #[test]
@@ -142,7 +158,7 @@ mod article_landing_tests {
             "https://x.com/u/status/1",
             "https://example.com/i/article/1",
         ] {
-            assert!(refuse_article_landing(landed).is_ok(), "{landed}");
+            assert!(refuse_article_landing(landed, landed).is_ok(), "{landed}");
         }
     }
 }

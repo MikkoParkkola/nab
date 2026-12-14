@@ -33,9 +33,22 @@ pub const RENDER_TIMEOUT: Duration = Duration::from_secs(90);
 /// own in [`BrowserRenderOptions::page_load_timeout`].
 pub const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Whether a render copies the browser's own cookies for the host into the
+/// render context before it sets the caller's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DefaultCookies {
+    /// Copy them (`nab browser`: the page sees what the browser would send).
+    #[default]
+    Copy,
+    /// Copy none: the page sees only the caller's own cookies, or none.
+    Skip,
+}
+
 /// What one render needs.
 pub struct BrowserRenderOptions {
     pub url: String,
+    /// Whether the browser's own cookies for the host are copied in first.
+    pub default_cookies: DefaultCookies,
     /// The browser's CDP websocket; only a loopback endpoint is accepted.
     pub cdp_url: String,
     /// Extra headers on the CDP websocket handshake.
@@ -2003,6 +2016,7 @@ pub(crate) mod tests {
     fn test_options(url: &str, cdp_url: String, render_timeout: Duration) -> BrowserRenderOptions {
         BrowserRenderOptions {
             url: url.to_string(),
+            default_cookies: DefaultCookies::Copy,
             cdp_url,
             headers: Vec::new(),
             wait_ms: 0,
@@ -2022,6 +2036,7 @@ pub(crate) mod tests {
         let (cdp_url, log, _, _) = spawn_scripted_cdp(script).await;
         let outcome = render(BrowserRenderOptions {
             url: url.to_string(),
+            default_cookies: DefaultCookies::Copy,
             cdp_url,
             headers: Vec::new(),
             wait_ms: 0,
@@ -2469,6 +2484,31 @@ pub(crate) mod tests {
         ];
         assert_eq!(keys, expected, "PROXY-RED-8 cookie param keys: {set}");
         assert_eq!(cookie.get("value"), Some(&json!("v1")), "PROXY-RED-8 {set}");
+    }
+
+    /// MIK-5688: a render that asks for no default cookies sends the page none
+    /// of the browser's own, so `--cookies none` (or a named browser) never
+    /// lets Chrome's logged-in session through.
+    #[tokio::test]
+    async fn skipping_the_default_cookies_copies_none_into_the_render_context() {
+        let (cdp_url, log, _proxied, peer_task) = spawn_scripted_cdp(Peer::default()).await;
+        let mut options = test_options("http://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
+        options.default_cookies = DefaultCookies::Skip;
+        let outcome = render(options)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("{e:#}"));
+        let _ = tokio::time::timeout(PEER_WIND_DOWN, peer_task).await;
+        let sent = log.lock().unwrap().clone();
+        assert_eq!(outcome, Ok(()), "{sent:?}");
+        assert!(
+            index_where(&sent, "Storage.getCookies", |_| true).is_none(),
+            "the default context's cookies were read: {sent:?}"
+        );
+        assert!(
+            index_where(&sent, "Storage.setCookies", |_| true).is_none(),
+            "cookies were set with none asked for: {sent:?}"
+        );
     }
 
     #[tokio::test]

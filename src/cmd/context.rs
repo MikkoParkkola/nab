@@ -133,7 +133,7 @@ async fn fetch_one(url: &str, cookies: &str, char_budget: usize) -> FetchedSourc
 async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
     // An X Article is filled in by the logged-in page: fail with the remedy
     // rather than fold its thin logged-out shell into the context.
-    super::refuse_article_landing(url)?;
+    super::refuse_article_landing(url, url)?;
     // Every connection and redirect hop of this client is guarded; the first
     // URL is refused up front with `nab fetch`'s message (MIK-11358). The
     // opt-out is the environment's, as for `nab fetch`.
@@ -175,7 +175,7 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
 
     let response = request.send().await?;
     // A link that only redirects to an X Article is the empty shell too.
-    super::refuse_article_landing(response.url().as_str())?;
+    super::refuse_article_landing(url, response.url().as_str())?;
     let content_type = response
         .headers()
         .get("content-type")

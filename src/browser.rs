@@ -344,15 +344,33 @@ impl BrowserLogin {
         url: &str,
         cookies: &[Cookie],
     ) -> Result<String> {
-        self.render_html(url, cookies, COOKIE_RENDER_SETTLE).await
+        self.render_html(
+            url,
+            cookies,
+            COOKIE_RENDER_SETTLE,
+            crate::render_session::DefaultCookies::Skip,
+        )
+        .await
     }
 
     /// Renders `url` through [`crate::render_session`], the routine `nab
     /// browser` uses: its own CDP connection to this browser, a fresh
     /// proxied context that goes away with that connection, and the caller's
     /// `cookies` set in that context only. Returns the rendered DOM.
-    async fn render_html(&self, url: &str, cookies: &[Cookie], settle: Duration) -> Result<String> {
-        let options = render_options(self.browser.websocket_address(), url, cookies, settle);
+    async fn render_html(
+        &self,
+        url: &str,
+        cookies: &[Cookie],
+        settle: Duration,
+        default_cookies: crate::render_session::DefaultCookies,
+    ) -> Result<String> {
+        let options = render_options(
+            self.browser.websocket_address(),
+            url,
+            cookies,
+            settle,
+            default_cookies,
+        );
         Ok(crate::render_session::render(options).await?.html)
     }
 
@@ -363,7 +381,14 @@ impl BrowserLogin {
         cookies: &[Cookie],
         settle: Duration,
     ) -> Result<String> {
-        let html = self.render_html(url, cookies, settle).await?;
+        let html = self
+            .render_html(
+                url,
+                cookies,
+                settle,
+                crate::render_session::DefaultCookies::Copy,
+            )
+            .await?;
         crate::render_session::dom_to_markdown(&html, url, "task_browser")
     }
 
@@ -601,6 +626,7 @@ fn render_options(
     url: &str,
     cookies: &[Cookie],
     settle: Duration,
+    default_cookies: crate::render_session::DefaultCookies,
 ) -> crate::render_session::BrowserRenderOptions {
     let cookies = cookies
         .iter()
@@ -618,6 +644,7 @@ fn render_options(
         .collect();
     crate::render_session::BrowserRenderOptions {
         url: url.to_string(),
+        default_cookies,
         cdp_url: cdp_url.to_string(),
         headers: Vec::new(),
         wait_ms: u64::try_from(settle.as_millis()).unwrap_or(u64::MAX),
@@ -823,7 +850,13 @@ mod tests {
         };
         let settle = Duration::from_millis(2_500);
         let cdp = "ws://localhost:9222/devtools/browser/x";
-        let options = render_options(cdp, "https://a.test/p", &[cookie], settle);
+        let options = render_options(
+            cdp,
+            "https://a.test/p",
+            &[cookie],
+            settle,
+            crate::render_session::DefaultCookies::Copy,
+        );
         assert_eq!(options.cdp_url, cdp);
         assert_eq!(options.wait_ms, 2_500);
         assert_eq!(options.render_timeout, Duration::from_secs(90));
@@ -880,7 +913,13 @@ mod tests {
             http_only: true,
         };
         let url = "http://1.1.1.1/page";
-        let mut options = render_options(&cdp_url, url, &[cookie], Duration::from_millis(50));
+        let mut options = render_options(
+            &cdp_url,
+            url,
+            &[cookie],
+            Duration::from_millis(50),
+            crate::render_session::DefaultCookies::Copy,
+        );
         // Never the caller's environment: a test opt-out must not leak in.
         options.policy = crate::ssrf::SsrfPolicy::deny_all();
         let rendered = crate::render_session::render(options).await;

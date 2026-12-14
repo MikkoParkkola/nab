@@ -76,6 +76,7 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     // is never dropped half-settled and cleanup always runs).
     let rendered = render(BrowserRenderOptions {
         url: cfg.url.clone(),
+        default_cookies: nab::render_session::DefaultCookies::Copy,
         cdp_url,
         headers,
         wait_ms: cfg.wait_ms,

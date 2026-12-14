@@ -175,6 +175,13 @@ async fn render_x_article(
     Ok((html, cookies.len()))
 }
 
+/// Refuse the render when the environment names a proxy: the render is the
+/// user's own browser, connecting directly, so a proxy would be dropped
+/// silently and the real address exposed. RED stub: refuses nothing.
+fn refuse_proxy(_name: Option<&str>) -> anyhow::Result<()> {
+    Ok(())
+}
+
 /// The element X puts around an Article's body text, and the control it shows
 /// a logged-out visitor. Observed names, not a contract: the render stays
 /// labelled experimental until it has been proven against a live session.
@@ -226,6 +233,14 @@ fn check_article_dom(html: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_proxy_in_the_environment_is_refused_by_name() {
+        let err = refuse_proxy(Some("HTTPS_PROXY")).unwrap_err().to_string();
+        assert!(err.contains("HTTPS_PROXY"), "{err}");
+        assert!(err.contains("connects directly"), "{err}");
+        refuse_proxy(None).unwrap();
+    }
 
     #[test]
     fn script_and_style_text_is_not_an_article_body() {

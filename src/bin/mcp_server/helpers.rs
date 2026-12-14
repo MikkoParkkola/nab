@@ -72,7 +72,10 @@ pub(crate) struct FetchedPage {
 /// An X Article is filled in by the logged-in page, so a response that came
 /// from one (a link that only redirects there) is the empty shell, never
 /// content: the one answer is the remedy.
-pub(crate) fn refuse_article_landing(final_url: &str) -> Result<(), CallToolError> {
+pub(crate) fn refuse_article_landing(
+    _requested: &str,
+    final_url: &str,
+) -> Result<(), CallToolError> {
     if nab::url_class::is_x_article_url(final_url) {
         return Err(CallToolError::from_message(
             nab::url_class::X_ARTICLE_REMEDY,
