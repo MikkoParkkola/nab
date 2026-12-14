@@ -14,9 +14,10 @@ use reqwest::header::{
 };
 use serde::{Deserialize, Serialize};
 
-// Load versions once on first use (auto-updates if stale)
+// The bundled versions, built once on first use. Nothing is read from disk or
+// fetched: a request to a version service would bypass --proxy and --tor.
 static BROWSER_VERSIONS: std::sync::LazyLock<autoupdate::BrowserVersions> =
-    std::sync::LazyLock::new(autoupdate::BrowserVersions::load_or_update);
+    std::sync::LazyLock::new(autoupdate::BrowserVersions::default);
 
 /// Browser profile with realistic fingerprint
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,8 +35,9 @@ pub struct BrowserProfile {
     pub sec_fetch_user: String,
 }
 
-// Browser versions now loaded dynamically via BROWSER_VERSIONS lazy static
-// Auto-updates from official APIs when >30 days old
+// Browser versions come from the bundled list in `autoupdate.rs`, which the
+// release carries and the bump-fingerprint workflow keeps current. Nothing is
+// fetched at run time.
 
 /// Platform configurations
 #[derive(Debug, Clone, Copy)]

@@ -23,6 +23,8 @@ pub struct BrowserConfig {
     pub output_file: Option<PathBuf>,
     pub max_body: usize,
     pub max_output_tokens: Option<usize>,
+    /// Keep only the sections matching this query (`nab fetch --focus`).
+    pub focus: Option<String>,
     pub cdp_url: Option<String>,
     pub headers_env: String,
     pub wait_ms: u64,
@@ -126,7 +128,10 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     }
     let guarded =
         nab::security::guard_fetch_output(&converted.markdown, "cli_browser", &rendered.final_url)?;
-    let markdown = apply_browser_output_token_budget(&guarded, cfg.max_output_tokens);
+    let markdown = apply_browser_output_token_budget(
+        &super::fetch::apply_focus(&guarded, cfg.focus.as_deref()),
+        cfg.max_output_tokens,
+    );
     let elapsed = started.elapsed();
 
     print_browser_output(
