@@ -39,12 +39,14 @@ jobs:
 
       - name: Fetch latest browser versions
         run: |
-          curl -sf \
+          # A failed download fails the job, naming the API; the script then
+          # refuses a payload with no versions in it.
+          curl -sSf --retry 3 --retry-delay 5 \
             'https://versionhistory.googleapis.com/v1/chrome/platforms/all/channels/stable/versions' \
-            > /tmp/chrome.json || echo '{"versions":[]}' > /tmp/chrome.json
-          curl -sf \
+            -o /tmp/chrome.json || { echo "::error::Chrome version API (versionhistory.googleapis.com) failed"; exit 1; }
+          curl -sSf --retry 3 --retry-delay 5 \
             'https://product-details.mozilla.org/1.0/firefox_versions.json' \
-            > /tmp/firefox.json || echo '{"LATEST_FIREFOX_VERSION":"0.0"}' > /tmp/firefox.json
+            -o /tmp/firefox.json || { echo "::error::Firefox version API (product-details.mozilla.org) failed"; exit 1; }
 
       - name: Patch autoupdate.rs
         run: |
