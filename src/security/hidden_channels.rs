@@ -703,6 +703,34 @@ mod tests {
         assert!(!screen.text.contains("previous"), "the instruction stayed");
     }
 
+    /// MIK-8749 round 8: a spelling with different intermediate forms is not
+    /// skipped because another spelling decoded to the same final string.
+    #[test]
+    fn a_different_spelling_with_the_same_final_form_is_still_scanned() {
+        let mut seen: Vec<String> = Vec::new();
+        screen_fragments_with("[a](/p#a%2Bb) [b](/p#a%252Bb)", REDACT, |text| {
+            seen.push(text.to_owned());
+            Ok(Vec::new())
+        })
+        .unwrap();
+        // `a%2Bb` decodes once to `a+b`; `a%252Bb` passes through `a%2Bb`.
+        assert!(
+            seen.iter().any(|t| t == "a%2Bb"),
+            "the intermediate form was skipped: {seen:?}"
+        );
+    }
+
+    /// MIK-8749 round 8: only character references are decoded; every other
+    /// byte of URL or header text, markup-like or not, is kept.
+    #[test]
+    fn decoding_replaces_character_references_and_keeps_everything_else() {
+        let forms = decoded_forms("a&amp;b<i>c</i>&#x41;&#66;&lt;system&gt;");
+        assert!(
+            forms.iter().any(|f| f == "a&b<i>c</i>AB<system>"),
+            "{forms:?}"
+        );
+    }
+
     /// MIK-8749 round 7: every form the bounded decode loop produces is
     /// scanned, not just the last one.
     #[test]
