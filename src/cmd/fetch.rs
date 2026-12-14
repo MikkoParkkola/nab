@@ -751,15 +751,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // The thin-content check at the end judges the page, not the token budget.
     let untruncated_text = body_text.clone();
     let stored_text = stored_markdown(cfg, &body_text);
-    // With a token budget, focus reads an unbudgeted conversion of the page;
-    // what is saved and diffed stays the budgeted one.
-    let focus_text = match unbudgeted_options(cfg) {
-        Some(options) if markdown && !cfg.links => {
-            focus_source(cfg, options, &body_bytes, &content_type, &body_text).await
-        }
-        _ => None,
-    };
-    let body_text = shown_markdown(cfg, focus_text.as_deref().unwrap_or(&body_text));
+    let body_text = shown_markdown(cfg, &body_text);
 
     // The note goes in front of rendered markdown only: the checks above judge
     // the page itself, JSON carries it as a field, and raw HTML or a link list
@@ -1973,58 +1965,6 @@ fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
     )
 }
 
-/// The token budget the HTML converter may see. With `--focus` it sees none:
-/// a budget makes the converter prefer the article over the whole page, which
-/// can cut away the passage focus would have picked, so focus chooses its
-/// sections first and the budget is applied to what it leaves. A blank focus
-/// is no focus, as it is for the section picker.
-pub(crate) fn conversion_budget(
-    focus: Option<&str>,
-    max_output_tokens: Option<usize>,
-) -> Option<usize> {
-    if focus.is_some_and(|query| !query.trim().is_empty()) {
-        None
-    } else {
-        max_output_tokens
-    }
-}
-
-/// The converter options for the text focus reads, when they differ from the
-/// ones the page is saved and diffed with: with `--focus` and a token budget,
-/// focus reads a conversion made without the budget, while the saved page and
-/// the diff baseline keep the budgeted one, so toggling `--focus` never
-/// changes them.
-fn unbudgeted_options(cfg: &FetchConfig) -> Option<nab::content::html::HtmlConversionOptions> {
-    let budget = cfg.html_options.max_output_tokens?;
-    let allowed = conversion_budget(cfg.focus.as_deref(), Some(budget));
-    (allowed != Some(budget)).then(|| nab::content::html::HtmlConversionOptions {
-        max_output_tokens: allowed,
-        ..cfg.html_options
-    })
-}
-
-/// The text focus reads when the budget would change the conversion: the page
-/// converted with `options`, screened like any output. `None` when that
-/// conversion fails or is no longer than `budgeted`, the text the page was
-/// saved with, which then serves focus too (it may hold a Next.js recovery the
-/// plain conversion lacks).
-async fn focus_source(
-    cfg: &FetchConfig,
-    options: nab::content::html::HtmlConversionOptions,
-    body_bytes: &bytes::Bytes,
-    content_type: &str,
-    budgeted: &str,
-) -> Option<String> {
-    let converted =
-        convert_body_to_markdown(body_bytes, content_type, &cfg.url, cfg.format, options)
-            .await
-            .ok()?;
-    let (text, _notice) =
-        nab::security::guard_fetch_output_with_notice(&converted.markdown, "cli_fetch", &cfg.url)
-            .ok()?;
-    (text.len() > budgeted.len()).then_some(text)
-}
-
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
     let Some(max_tokens) = max_output_tokens else {
         return markdown.to_string();
@@ -2452,11 +2392,11 @@ mod tests {
     use super::{
         FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat, PROXY_ENV_VARS,
         RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, apply_focus, browser_config,
-        build_client, build_fetch_diagnostics, challenge_page_is_empty, conversion_budget,
-        cookie_load_notice, cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using,
-        focus_refusal, json_output, llms_substitute, llms_txt_applies, media_fallback_notice,
-        render_blocker, rendered_challenge_message, resolve_waf, shown_markdown, still_a_challenge,
-        stored_markdown, unbudgeted_options, waf_outcome,
+        build_client, build_fetch_diagnostics, challenge_page_is_empty, cookie_load_notice,
+        cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal,
+        json_output, llms_substitute, llms_txt_applies, media_fallback_notice, render_blocker,
+        rendered_challenge_message, resolve_waf, shown_markdown, still_a_challenge,
+        stored_markdown, waf_outcome,
     };
 
     /// A plain `GET` of one URL with every option at its default.
@@ -3389,52 +3329,6 @@ mod tests {
         // A byte-for-byte file (`-o logo.png`) is worked out once by the caller.
         assert!(focus_refusal(&cfg, true).is_some());
         assert!(focus_refusal(&cfg, false).is_none());
-    }
-
-    /// MIK-11386 FOC.2: with `--focus` the converter sees no token budget, so
-    /// it cannot use one to prefer the article over the page before focus
-    /// has chosen its sections. Without `--focus` it sees the caller's.
-    #[test]
-    fn the_converter_sees_no_token_budget_when_focus_is_given() {
-        assert_eq!(conversion_budget(Some("refund"), Some(300)), None);
-        assert_eq!(conversion_budget(None, Some(300)), Some(300));
-        assert_eq!(conversion_budget(None, None), None);
-        assert_eq!(conversion_budget(Some("refund"), None), None);
-    }
-
-    /// A blank `--focus` is a no-op for focus, so it must not drop the budget.
-    #[test]
-    fn a_blank_focus_keeps_the_converters_budget() {
-        assert_eq!(conversion_budget(Some(""), Some(300)), Some(300));
-        assert_eq!(conversion_budget(Some("  \t"), Some(300)), Some(300));
-    }
-
-    /// MIK-11386: with `--focus` and a budget, focus reads an unbudgeted
-    /// conversion, and the saved page and diff baseline keep the budgeted one.
-    #[test]
-    fn focus_with_a_budget_reads_a_second_unbudgeted_conversion() {
-        let mut cfg = base_cfg();
-        cfg.max_output_tokens = Some(300);
-        cfg.html_options.max_output_tokens = Some(300);
-        assert!(
-            unbudgeted_options(&cfg).is_none(),
-            "no focus: one conversion"
-        );
-        cfg.focus = Some("refund".to_owned());
-        let options = unbudgeted_options(&cfg).expect("focus and budget: a second conversion");
-        assert_eq!(options.max_output_tokens, None);
-        cfg.focus = Some("   ".to_owned());
-        assert!(
-            unbudgeted_options(&cfg).is_none(),
-            "a blank focus is no focus"
-        );
-        cfg.focus = Some("refund".to_owned());
-        cfg.max_output_tokens = None;
-        cfg.html_options.max_output_tokens = None;
-        assert!(
-            unbudgeted_options(&cfg).is_none(),
-            "no budget: one conversion"
-        );
     }
 
     #[test]
