@@ -1965,6 +1965,21 @@ fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
     )
 }
 
+/// The token budget the HTML converter may see. With `--focus` it sees none:
+/// a budget makes the converter prefer the article over the whole page, which
+/// can cut away the passage focus would have picked, so focus chooses its
+/// sections first and the budget is applied to what it leaves.
+pub(crate) fn conversion_budget(
+    focus: Option<&str>,
+    max_output_tokens: Option<usize>,
+) -> Option<usize> {
+    if focus.is_some() {
+        None
+    } else {
+        max_output_tokens
+    }
+}
+
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
     let Some(max_tokens) = max_output_tokens else {
         return markdown.to_string();
@@ -2392,10 +2407,10 @@ mod tests {
     use super::{
         FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat, PROXY_ENV_VARS,
         RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, apply_focus, browser_config,
-        build_client, build_fetch_diagnostics, challenge_page_is_empty, cookie_load_notice,
-        cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal,
-        json_output, llms_substitute, llms_txt_applies, media_fallback_notice, render_blocker,
-        rendered_challenge_message, resolve_waf, shown_markdown, still_a_challenge,
+        build_client, build_fetch_diagnostics, challenge_page_is_empty, conversion_budget,
+        cookie_load_notice, cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using,
+        focus_refusal, json_output, llms_substitute, llms_txt_applies, media_fallback_notice,
+        render_blocker, rendered_challenge_message, resolve_waf, shown_markdown, still_a_challenge,
         stored_markdown, waf_outcome,
     };
 
@@ -3329,6 +3344,17 @@ mod tests {
         // A byte-for-byte file (`-o logo.png`) is worked out once by the caller.
         assert!(focus_refusal(&cfg, true).is_some());
         assert!(focus_refusal(&cfg, false).is_none());
+    }
+
+    /// MIK-11386 FOC.2: with `--focus` the converter sees no token budget, so
+    /// it cannot use one to prefer the article over the page before focus
+    /// has chosen its sections. Without `--focus` it sees the caller's.
+    #[test]
+    fn the_converter_sees_no_token_budget_when_focus_is_given() {
+        assert_eq!(conversion_budget(Some("refund"), Some(300)), None);
+        assert_eq!(conversion_budget(None, Some(300)), Some(300));
+        assert_eq!(conversion_budget(None, None), None);
+        assert_eq!(conversion_budget(Some("refund"), None), None);
     }
 
     #[test]

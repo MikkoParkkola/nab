@@ -373,16 +373,12 @@ impl NextByte {
         let offset = bytes
             .get(from..)
             .and_then(|rest| rest.iter().position(|b| *b == self.byte));
-        match offset {
-            Some(offset) => {
-                self.found = Some(from + offset);
-                self.found
-            }
-            None => {
-                self.none_left = true;
-                None
-            }
+        if let Some(offset) = offset {
+            self.found = Some(from + offset);
+            return self.found;
         }
+        self.none_left = true;
+        None
     }
 }
 

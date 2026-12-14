@@ -1120,14 +1120,10 @@ async fn run_cli() -> Result<()> {
                 let ssrf_policy = nab::SsrfPolicy::from_env()
                     .with_allow_private(allow_private_ips)
                     .with_allowlist_entries(allow_private_ip.iter());
-                // With `--focus` the converter must not use the token budget to
-                // prefer the article over the page: focus chooses the sections
-                // first, and the budget is applied to what it leaves.
-                let conversion_budget = if focus.is_some() {
-                    None
-                } else {
-                    max_output_tokens
-                };
+                // With `--focus` the converter sees no token budget: focus
+                // chooses the sections first, and the budget is applied to
+                // what it leaves.
+                let conversion_budget = cmd::conversion_budget(focus.as_deref(), max_output_tokens);
                 let cfg = cmd::FetchConfig {
                     url,
                     show_headers: headers,
