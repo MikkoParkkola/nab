@@ -44,7 +44,7 @@ impl FakeCdp {
     }
 }
 
-fn clean_command(cdp: &str) -> assert_cmd::Command {
+fn clean_command(cdp: &str) -> common::Nab {
     let mut command = nab();
     for name in PROXY_VARS {
         command.env_remove(name);
