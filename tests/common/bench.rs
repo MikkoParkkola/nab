@@ -131,7 +131,7 @@ impl Bench {
                         let (handler, log) = (Arc::clone(&handler), Arc::clone(&log));
                         let (failures, done) = (Arc::clone(&failures), Arc::clone(&done));
                         thread::spawn(move || {
-                            serve(stream, &handler, extra, &log, &failures, &done)
+                            serve(stream, &handler, extra, &log, &failures, &done);
                         });
                     }
                     Err(_) => thread::sleep(Duration::from_millis(10)),

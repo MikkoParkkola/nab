@@ -292,7 +292,7 @@ fn mcp_fetch(bench: &Bench, path: &str) -> (String, String) {
         "jsonrpc": "2.0", "id": 7614, "method": "tools/call",
         "params": {
             "name": "fetch",
-            "arguments": {"url": format!("http://{ORIGIN_HOST}{path}"), "cookies": "none"},
+            "arguments": {"url": format!("http://{ORIGIN_HOST}{path}"), "cookies": "none", "body": true},
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {}
