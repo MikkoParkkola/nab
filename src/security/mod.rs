@@ -24,6 +24,7 @@
 //! strict with `NAB_WEBMCP_STRICT=true` plus an explicit
 //! `NAB_WEBMCP_OPT_IN` allow-list.
 
+pub(crate) mod decoded_views;
 pub mod fetch_yara;
 pub(crate) mod hidden_channels;
 pub mod ingestion_guard;
