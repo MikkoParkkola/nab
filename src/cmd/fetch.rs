@@ -1980,6 +1980,15 @@ pub(crate) fn conversion_budget(
     }
 }
 
+/// The converter options for the text focus reads, when they differ from the
+/// ones the page is saved and diffed with: with `--focus` and a token budget,
+/// focus reads a conversion made without the budget, while the saved page and
+/// the diff baseline keep the budgeted one, so toggling `--focus` never
+/// changes them. RED stub: never.
+fn unbudgeted_options(_cfg: &FetchConfig) -> Option<nab::content::html::HtmlConversionOptions> {
+    None
+}
+
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
     let Some(max_tokens) = max_output_tokens else {
         return markdown.to_string();
@@ -3355,6 +3364,41 @@ mod tests {
         assert_eq!(conversion_budget(None, Some(300)), Some(300));
         assert_eq!(conversion_budget(None, None), None);
         assert_eq!(conversion_budget(Some("refund"), None), None);
+    }
+
+    /// A blank `--focus` is a no-op for focus, so it must not drop the budget.
+    #[test]
+    fn a_blank_focus_keeps_the_converters_budget() {
+        assert_eq!(conversion_budget(Some(""), Some(300)), Some(300));
+        assert_eq!(conversion_budget(Some("  \t"), Some(300)), Some(300));
+    }
+
+    /// MIK-11386: with `--focus` and a budget, focus reads an unbudgeted
+    /// conversion, and the saved page and diff baseline keep the budgeted one.
+    #[test]
+    fn focus_with_a_budget_reads_a_second_unbudgeted_conversion() {
+        let mut cfg = base_cfg();
+        cfg.max_output_tokens = Some(300);
+        cfg.html_options.max_output_tokens = Some(300);
+        assert!(
+            unbudgeted_options(&cfg).is_none(),
+            "no focus: one conversion"
+        );
+        cfg.focus = Some("refund".to_owned());
+        let options = unbudgeted_options(&cfg).expect("focus and budget: a second conversion");
+        assert_eq!(options.max_output_tokens, None);
+        cfg.focus = Some("   ".to_owned());
+        assert!(
+            unbudgeted_options(&cfg).is_none(),
+            "a blank focus is no focus"
+        );
+        cfg.focus = Some("refund".to_owned());
+        cfg.max_output_tokens = None;
+        cfg.html_options.max_output_tokens = None;
+        assert!(
+            unbudgeted_options(&cfg).is_none(),
+            "no budget: one conversion"
+        );
     }
 
     #[test]
