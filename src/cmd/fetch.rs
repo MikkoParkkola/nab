@@ -3022,27 +3022,30 @@ mod tests {
     fn response_header_urls_are_screened() {
         let url = "https://example.com/";
         let hostile = format!("https://other.example/p#{FRAGMENT_PAYLOAD}");
+        // A hostile fragment withholds the whole value (never edits it): the
+        // value is hostile, not a benign URL (layer 1).
         for name in ["Location", "content-location"] {
             assert_eq!(
                 screen_header_value(name, &hostile, url).unwrap(),
-                "https://other.example/p",
+                "[withheld by the content screen]",
                 "{name}"
             );
         }
         let link = format!("</next#{FRAGMENT_PAYLOAD}>; rel=\"next\"");
         assert_eq!(
             screen_header_value("Link", &link, url).unwrap(),
-            "</next>; rel=\"next\""
+            "[withheld by the content screen]"
         );
         // Compatibility: other headers and ordinary URLs are untouched.
-        assert_eq!(
-            screen_header_value("Content-Type", "text/html", url).unwrap(),
-            "text/html"
-        );
-        assert_eq!(
-            screen_header_value("Location", "https://other.example/p#section", url).unwrap(),
-            "https://other.example/p#section"
-        );
+        for (name, value) in [
+            ("Content-Type", "text/html"),
+            ("Location", "https://other.example/p"),
+            ("Location", "https://other.example/p#section"),
+            ("Location", "https://other.example/login?next=/a/b&ref=docs"),
+            ("Link", "</next?page=3>; rel=\"next\""),
+        ] {
+            assert_eq!(screen_header_value(name, value, url).unwrap(), value);
+        }
     }
 
     #[test]

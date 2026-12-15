@@ -141,15 +141,12 @@ pub(crate) fn decode_character_references(text: &str) -> String {
                     .map(|_| (*c, name.len() + 2))
             })
         };
-        match decoded {
-            Some((c, len)) => {
-                out.push(c);
-                rest = &rest[len..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
+        if let Some((c, len)) = decoded {
+            out.push(c);
+            rest = &rest[len..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
         }
     }
     out.push_str(rest);
@@ -198,7 +195,7 @@ mod tests {
         assert!(views.settled);
         assert_eq!(views.forms, vec!["a%2Bb", "a+b", "a b"]);
         // Nothing to decode: no views.
-        assert!(decoded_views("plain").forms.is_empty());
+        assert_eq!(decoded_views("plain").forms, Vec::<String>::new());
         // Nested encodings settle within the bound, or are reported unsettled.
         let deep = (0..12).fold("x".to_owned(), |text, _| text.replace('x', "%2578"));
         let views = decoded_views(&deep);
@@ -266,6 +263,13 @@ mod tests {
             "https://example.com/docs/getting-started?q=a%20b",
             "https://example.com/blog/previous-posts",
             "https://example.com/a%2Fb",
+            "https://other.example/p",
+            "https://other.example/login?next=/account/settings&ref=docs",
+            "https://cdn.example.net/assets/v2/app.min.js?v=3.1.4#top",
+            "https://example.org/en-US/docs/Web/API/fetch#parameters",
+            "/relative/path/to-the-next_page?page=2&sort=date-desc",
+            "</next?page=3>; rel=\"next\"",
+            "https://example.com/?utm_source=news+letter&utm_medium=e-mail",
         ] {
             texts.push((url.to_owned(), url.to_owned()));
         }
