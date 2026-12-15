@@ -4819,7 +4819,7 @@ mod emptied_section_tests {
 
     use super::{
         HtmlConversionOptions, convert_html_with_sources, detect_empty_spa_shell,
-        emptied_sections_warning, looks_like_js_shell,
+        emptied_sections_warning, looks_like_js_shell, mount_is_populated,
     };
     use crate::content::spa_extract::{SpaCandidate, SpaSource};
 
