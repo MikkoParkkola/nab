@@ -1606,8 +1606,7 @@ impl SsrfFetchGuard {
             let armed = self
                 .credential_login_url
                 .lock()
-                .ok()
-                .is_some_and(|slot| slot.is_some());
+                .is_ok_and(|slot| slot.is_some());
             if armed {
                 // The refused URL can carry what was typed: fixed text.
                 anyhow::bail!(
