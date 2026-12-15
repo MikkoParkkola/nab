@@ -84,6 +84,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: bash scripts/install-vendor-lint-cap.sh
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # Opt-in features outside default; browser,task are the ones verified to build and test on ubuntu-latest (--all-features not verified).
+      - run: cargo clippy --locked --all-targets --features browser,task -- -D warnings
 
   test:
     name: Test (${{ matrix.name }})
@@ -238,7 +240,7 @@ jobs:
       # Prebuilt cargo-audit binary instead of `cargo install` (which compiled
       # it from source, ~3-5 min per run). Same tool, same version, ~10s.
       # cargo-audit only parses Cargo.lock, so no Rust toolchain build is needed.
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-audit@0.22.0
       - name: Run cargo audit
