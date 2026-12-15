@@ -1323,7 +1323,7 @@ fn article_blocker(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String>
         given.push("--no-redirect".to_owned());
     }
     // Everything else that shapes or reports the request the article route
-    // never sends, and the one output form it cannot print.
+    // never sends, and the output forms it cannot print (JSON and compact).
     let more = [
         (cfg.auto_referer, "--auto-referer"),
         (cfg.warmup_url.is_some(), "--warmup-url"),

@@ -161,6 +161,39 @@ mod article_landing_tests {
         assert!(message.contains(landed), "{message}");
     }
 
+    /// The exact text for every supported alias host, with a query and a
+    /// fragment: origin and article id only, always on x.com.
+    #[test]
+    fn the_landing_message_is_pinned_for_every_alias_host() {
+        let expected = format!(
+            "{} The link went to https://x.com/i/article/55.",
+            nab::url_class::X_ARTICLE_REMEDY
+        );
+        for host in [
+            "x.com",
+            "www.x.com",
+            "mobile.x.com",
+            "twitter.com",
+            "www.twitter.com",
+            "mobile.twitter.com",
+        ] {
+            let landed = format!("https://{host}/i/article/55?s=20&t=secret-token#frag");
+            let message = refuse_article_landing("https://t.co/abc", &landed)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(message, expected, "{host}");
+        }
+    }
+
+    /// A landing address with userinfo is not an X Article address at all (the
+    /// userinfo hides the real host), so it is not refused as one and no
+    /// message carries the credentials.
+    #[test]
+    fn userinfo_in_a_landing_address_never_reaches_a_message() {
+        let landed = "https://user:hunter2@x.com/i/article/55?s=20#frag";
+        assert!(refuse_article_landing("https://t.co/abc", landed).is_ok());
+    }
+
     #[test]
     fn the_landing_message_carries_the_origin_and_id_only() {
         let landed = "https://twitter.com/i/article/55?s=20&t=secret-token#frag";
