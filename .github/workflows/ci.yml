@@ -84,6 +84,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: bash scripts/install-vendor-lint-cap.sh
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # Opt-in features outside default; browser,task are the ones verified to build and test on ubuntu-latest (--all-features not verified).
+      - run: cargo clippy --locked --all-targets --features browser,task -- -D warnings
 
   test:
     name: Test (${{ matrix.name }})
