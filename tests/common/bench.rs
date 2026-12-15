@@ -87,6 +87,9 @@ pub struct Bench {
     /// Connections accepted; `done` counts the ones answered.
     accepted: Arc<AtomicUsize>,
     done: Arc<AtomicUsize>,
+    /// Held across each accept and its count, so a connection taken off the
+    /// queue by the accept thread is counted before [`Bench::drain`] looks.
+    accept_lock: Arc<Mutex<()>>,
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
 }
@@ -94,16 +97,17 @@ pub struct Bench {
 impl Bench {
     /// A proxy that answers every request with `handler`.
     pub fn with_handler(handler: Handler) -> Self {
-        Self::start(handler, false)
+        Self::start(handler, false, Arc::default())
     }
 
     /// A proxy for a test that makes exactly one request: any later request
     /// is answered 503 and recorded as a failure the waiter sees.
     pub fn one_shot(handler: Handler) -> Self {
-        Self::start(handler, true)
+        Self::start(handler, true, Arc::default())
     }
 
-    fn start(handler: Handler, once: bool) -> Self {
+    /// `failures` is shared so a handler can record a malformed request.
+    fn start(handler: Handler, once: bool, failures: Arc<Mutex<Vec<String>>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the local bench proxy");
         listener
             .set_nonblocking(true)
@@ -116,9 +120,10 @@ impl Bench {
             once,
             log: Arc::default(),
             unmapped: Arc::default(),
-            failures: Arc::default(),
+            failures,
             accepted: Arc::default(),
             done: Arc::default(),
+            accept_lock: Arc::default(),
             stop: Arc::default(),
             accept: None,
         };
@@ -127,10 +132,11 @@ impl Bench {
             Arc::clone(&bench.handler),
             [Arc::clone(&bench.log), Arc::clone(&bench.failures)],
             [Arc::clone(&bench.accepted), Arc::clone(&bench.done)],
+            Arc::clone(&bench.accept_lock),
             Arc::clone(&bench.stop),
         );
         let accept = thread::spawn(move || {
-            let (listener, handler, logs, counts, stop) = shared;
+            let (listener, handler, logs, counts, lock, stop) = shared;
             while !stop.load(Ordering::Relaxed) {
                 accept_ready(
                     &listener,
@@ -138,6 +144,7 @@ impl Bench {
                     once,
                     [&logs[0], &logs[1]],
                     [&counts[0], &counts[1]],
+                    &lock,
                 );
                 thread::sleep(Duration::from_millis(10));
             }
@@ -147,20 +154,28 @@ impl Bench {
     }
 
     /// A proxy that serves `routes` by path under [`ORIGIN_HOST`] and answers
-    /// 599 to anything else, recording it.
+    /// 599 to anything else, recording it. A request line that is not exactly
+    /// `METHOD TARGET HTTP/1.0|1.1` is answered 400 and recorded as a failure.
     pub fn routed(routes: Vec<Route>) -> Self {
         let unmapped = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&unmapped);
+        let failures = Arc::new(Mutex::new(Vec::new()));
+        let malformed = Arc::clone(&failures);
         let handler: Handler = Arc::new(move |request| {
             let line = request.lines().next().unwrap_or_default();
-            let mut parts = line.split(' ');
-            let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            if !parts
-                .next()
-                .is_some_and(|version| version.starts_with("HTTP/"))
-            {
-                // No HTTP version in the request line: malformed, never served.
-                seen.lock().unwrap().push(line.to_string());
+            let fields: Vec<&str> = line.split(' ').collect();
+            let [method, target, version] = fields[..] else {
+                malformed
+                    .lock()
+                    .unwrap()
+                    .push(format!("malformed request line: {line:?}"));
+                return http_bytes_response("400 Bad Request", None, b"");
+            };
+            if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+                malformed
+                    .lock()
+                    .unwrap()
+                    .push(format!("unsupported HTTP version in: {line:?}"));
                 return http_bytes_response("400 Bad Request", None, b"");
             }
             if method != "GET" {
@@ -181,7 +196,7 @@ impl Bench {
             let body = format!("{{\"unmapped\":\"{method} {target}\"}}");
             http_bytes_response("599 Unmapped", Some("application/json"), body.as_bytes())
         });
-        let mut bench = Self::with_handler(handler);
+        let mut bench = Self::start(handler, false, failures);
         bench.unmapped = unmapped;
         bench
     }
@@ -228,6 +243,7 @@ impl Bench {
             self.once,
             [&self.log, &self.failures],
             [&self.accepted, &self.done],
+            &self.accept_lock,
         );
     }
 
@@ -304,16 +320,32 @@ impl Drop for Bench {
 }
 
 /// Accept every connection waiting on the (nonblocking) listener and hand each
-/// to a worker thread; stops at the first `WouldBlock`.
+/// to a worker thread. Each accept and its count happen under `lock`, so no
+/// caller sees a connection that was taken off the queue but not yet counted.
+/// `WouldBlock` is the empty queue; any other listener error is a failure.
 fn accept_ready(
     listener: &TcpListener,
     handler: &Handler,
     once: bool,
     [log, failures]: [&Arc<Mutex<Vec<String>>>; 2],
     [accepted, done]: [&Arc<AtomicUsize>; 2],
+    lock: &Mutex<()>,
 ) {
-    while let Ok((stream, _)) = listener.accept() {
+    loop {
+        let guard = lock.lock().unwrap();
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+            Err(error) => {
+                failures
+                    .lock()
+                    .unwrap()
+                    .push(format!("accepting a connection failed: {error}"));
+                return;
+            }
+        };
         let before = accepted.fetch_add(1, Ordering::SeqCst);
+        drop(guard);
         let extra = once && before >= 1;
         let (handler, log) = (Arc::clone(handler), Arc::clone(log));
         let (failures, done) = (Arc::clone(failures), Arc::clone(done));
