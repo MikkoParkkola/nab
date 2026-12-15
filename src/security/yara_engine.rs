@@ -232,7 +232,16 @@ impl YaraEngine {
         scanner.set_timeout(limit);
         let results = scanner
             .scan(bytes)
-            .map_err(|err| YaraEngineError::Scan(err.to_string()))?;
+            .map_err(|err| {
+                let why = err.to_string();
+                // yara-x reports a timeout as the bare word; say how long the
+                // scan was given, so a slow machine knows what it hit.
+                YaraEngineError::Scan(if why == "timeout" {
+                    format!("scan exceeded {} s", limit.as_secs())
+                } else {
+                    why
+                })
+            })?;
 
         let mut matches = Vec::new();
         for rule in results.matching_rules() {
@@ -2032,7 +2041,7 @@ mod tests {
             .scan_within(body.as_bytes(), Duration::ZERO)
             .expect_err("a zero limit must time out");
         assert!(
-            matches!(&err, YaraEngineError::Scan(why) if why == "timeout"),
+            matches!(&err, YaraEngineError::Scan(why) if why == "scan exceeded 0 s"),
             "{err:?}"
         );
     }
@@ -2047,7 +2056,7 @@ mod tests {
             };
             let result = guard_body_within(&body, &config, Duration::ZERO);
             assert!(
-                matches!(&result, Err(YaraEngineError::Scan(why)) if why == "timeout"),
+                matches!(&result, Err(YaraEngineError::Scan(why)) if why == "scan exceeded 0 s"),
                 "{action:?}: {result:?}"
             );
         }
