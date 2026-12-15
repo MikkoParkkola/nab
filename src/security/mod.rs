@@ -24,11 +24,8 @@
 //! strict with `NAB_WEBMCP_STRICT=true` plus an explicit
 //! `NAB_WEBMCP_OPT_IN` allow-list.
 
-// Falsifier stage: compiled for tests only until the scan is wired in.
-#[cfg(test)]
 pub(crate) mod decoded_views;
 pub mod fetch_yara;
-pub(crate) mod hidden_channels;
 pub mod ingestion_guard;
 pub mod yara_engine;
 

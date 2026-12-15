@@ -196,7 +196,7 @@ fn fetch_output_schema() -> ToolOutputSchema {
     );
     let mut screen_notices = schema_prop(
         "array",
-        "What the content screen changed (for example a removed URL fragment), one line each; present only when it changed something",
+        "What the content screen changed (for example a withheld body line), one line each; present only when it changed something",
     );
     screen_notices.insert("items".into(), serde_json::json!({"type": "string"}));
     props.insert("screen_notices".into(), screen_notices);
