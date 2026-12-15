@@ -2721,14 +2721,14 @@ mod tests {
 
     use super::{
         ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat,
-        PROXY_ENV_VARS, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, browser_config,
-        build_client, build_fetch_diagnostics, challenge_page_is_empty, class_route,
-        class_route_applies, cookie_load_notice, cookie_report, emptied_sections_diagnostic,
-        enrich_with_ocr_using, gate_page_is_whole, is_html_media_type, is_rate_limited,
-        json_output, llms_substitute, llms_txt_applies, media_fallback_notice, rate_limit_is_final,
-        render_availability, render_blocker, render_recovered, rendered_challenge_message,
-        resolve_waf, route_class_render, run_class_render, session_cookies_sent, still_a_challenge,
-        waf_outcome,
+        PROXY_ENV_VARS, PageFacts, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome,
+        browser_config, build_client, build_fetch_diagnostics, challenge_page_is_empty,
+        class_route, class_route_applies, classify_fetch, cookie_load_notice, cookie_report,
+        emptied_sections_diagnostic, enrich_with_ocr_using, gate_page_is_whole, is_html_media_type,
+        is_rate_limited, json_output, llms_substitute, llms_txt_applies, media_fallback_notice,
+        rate_limit_is_final, render_availability, render_blocker, render_recovered,
+        rendered_challenge_message, resolve_waf, route_class_render, run_class_render,
+        session_cookies_sent, still_a_challenge, waf_outcome,
     };
 
     /// A plain `GET` of one URL with every option at its default.
