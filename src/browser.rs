@@ -371,14 +371,18 @@ impl ConfinedContext {
 
     /// Disposes of the context if the login is dropped before it ends, so a
     /// cancelled login never leaves a filled tab open. Disarmed by the normal
-    /// close.
-    fn dispose_guard(&self) -> Option<DisposeGuard<impl FnOnce() + use<>>> {
-        let page = self.anchor.clone()?;
+    /// close. The command goes over the browser's own connection: a page
+    /// session may not manage contexts, and would end with the page anyway.
+    fn dispose_guard(
+        &self,
+        browser: &std::sync::Arc<chromiumoxide::Browser>,
+    ) -> DisposeGuard<impl FnOnce() + use<>> {
+        let browser = std::sync::Arc::clone(browser);
         let context_id = self.context_id.clone();
-        Some(DisposeGuard::new(move || {
+        DisposeGuard::new(move || {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 runtime.spawn(async move {
-                    let _ = page
+                    let _ = browser
                         .execute(RawCdp {
                             method: "Target.disposeBrowserContext",
                             params: serde_json::json!({ "browserContextId": context_id }),
@@ -386,7 +390,7 @@ impl ConfinedContext {
                         .await;
                 });
             }
-        }))
+        })
     }
 
     /// Ends the proxy and disposes of the context. The proxy's own failure
@@ -409,7 +413,7 @@ impl ConfinedContext {
 /// Chrome `DevTools` Protocol client for browser automation
 #[cfg(feature = "browser")]
 pub struct BrowserLogin {
-    browser: chromiumoxide::Browser,
+    browser: std::sync::Arc<chromiumoxide::Browser>,
 }
 
 #[cfg(feature = "browser")]
@@ -450,7 +454,9 @@ impl BrowserLogin {
         });
 
         info!("Connected to Chrome on port {}", port);
-        Ok(Self { browser })
+        Ok(Self {
+            browser: std::sync::Arc::new(browser),
+        })
     }
 
     /// Automated login flow with browser interaction
@@ -485,7 +491,9 @@ impl BrowserLogin {
         };
         // A login dropped half way (a cancelled call) still disposes of the
         // context, which may hold a filled tab.
-        let mut guard = confined.as_ref().and_then(ConfinedContext::dispose_guard);
+        let mut guard = confined
+            .as_ref()
+            .map(|context| context.dispose_guard(&self.browser));
         let result = self.login_in(url, credential, confined.as_ref()).await;
         let closed = match confined {
             Some(confined) => {
@@ -3625,6 +3633,22 @@ document.getElementById('f').submit();
         assert_eq!(failed.unwrap_err().to_string(), "login failed");
         let both = settle::<u8>(Err(anyhow::anyhow!("login failed")), closed_badly());
         assert_eq!(both.unwrap_err().to_string(), "login failed");
+    }
+
+    /// MIK-11224 round 7: a cancelled login disposes of its context over the
+    /// browser's own connection, not through a page session (which may not
+    /// manage contexts, and whose result was discarded).
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_cancellation_fallback_disposes_over_the_browser_connection() {
+        let source = include_str!("browser.rs");
+        let start = source.find("fn dispose_guard(").expect("dispose_guard");
+        let body: String = source[start..start + 900]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(body.contains("browser.execute("), "{body}");
+        assert!(!body.contains("page"), "{body}");
     }
 
     #[test]
