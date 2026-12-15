@@ -74,9 +74,7 @@ fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     if let Some(setting) = &cfg.proxy_setting {
-        bail!(
-            "the browser render cannot honour {setting}: Chrome would connect to the site directly and show your address; drop the render option or the proxy setting"
-        );
+        bail!(super::fetch::proxy_refusal(setting));
     }
     let started = Instant::now();
     let cdp_url = resolve_cdp_url(cfg.cdp_url.as_deref())?;

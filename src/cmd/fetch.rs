@@ -315,6 +315,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 "--render-dom cannot be combined with --batch; render one URL at a time"
             ));
         }
+        // Chrome connects on its own here too, so a proxy would be ignored.
+        if cfg.render_dom
+            && let Some(setting) = proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env_var())
+        {
+            return Err(anyhow::anyhow!(proxy_refusal(&setting)));
+        }
         return cmd_fetch_render_dom(cfg).await;
     }
 
@@ -926,6 +932,13 @@ pub fn proxy_env_var() -> Option<&'static str> {
     PROXY_ENV_VARS
         .into_iter()
         .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+}
+
+/// The error a browser render gives for the routing setting it cannot honour.
+pub fn proxy_refusal(setting: &str) -> String {
+    format!(
+        "the browser render cannot honour {setting}: Chrome would connect to the site directly and show your address; drop the render option or the proxy setting"
+    )
 }
 
 /// The routing setting a browser render would ignore, by name: `--proxy`,
