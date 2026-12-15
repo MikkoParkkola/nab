@@ -339,13 +339,13 @@ pub fn guard_fetch_body(
     body: &str,
     config: &FetchGuardConfig,
 ) -> Result<GuardedBody, YaraEngineError> {
-    guard_body_within(body, config, scan_timeout(body.len()))
+    guard_body_within(body, *config, scan_timeout(body.len()))
 }
 
 /// [`guard_fetch_body`] with an explicit scan time limit (see [`YaraEngine::scan_within`]).
 fn guard_body_within(
     body: &str,
-    config: &FetchGuardConfig,
+    config: FetchGuardConfig,
     limit: Duration,
 ) -> Result<GuardedBody, YaraEngineError> {
     if config.bypass {
@@ -2054,7 +2054,7 @@ mod tests {
                 action,
                 bypass: false,
             };
-            let result = guard_body_within(&body, &config, Duration::ZERO);
+            let result = guard_body_within(&body, config, Duration::ZERO);
             assert!(
                 matches!(&result, Err(YaraEngineError::Scan(why)) if why == "scan exceeded 0 s"),
                 "{action:?}: {result:?}"
