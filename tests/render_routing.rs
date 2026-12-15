@@ -159,3 +159,86 @@ fn render_without_a_proxy_still_reaches_the_browser() {
         .failure();
     assert!(cdp.connected(), "no proxy is set: the render must start");
 }
+
+#[test]
+fn render_dom_with_a_proxy_flag_refuses_before_the_browser() {
+    let cdp = FakeCdp::start();
+    clean_command(&cdp.url())
+        .args([
+            "fetch",
+            "--render-dom",
+            "--cookies",
+            "none",
+            "--proxy",
+            "http://127.0.0.1:9",
+            "http://93.184.216.34/",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--proxy"));
+    assert!(!cdp.connected(), "the browser endpoint was contacted");
+}
+
+#[test]
+fn render_dom_with_a_proxy_variable_refuses_before_the_browser() {
+    let cdp = FakeCdp::start();
+    clean_command(&cdp.url())
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .args([
+            "fetch",
+            "--render-dom",
+            "--cookies",
+            "none",
+            "http://93.184.216.34/",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("HTTPS_PROXY"));
+    assert!(!cdp.connected(), "the browser endpoint was contacted");
+}
+
+#[test]
+fn every_proxy_variable_name_refuses_the_render() {
+    for name in PROXY_VARS {
+        let cdp = FakeCdp::start();
+        clean_command(&cdp.url())
+            .env(name, "http://127.0.0.1:9")
+            .args([
+                "fetch",
+                "--render",
+                "--cookies",
+                "none",
+                "http://93.184.216.34/",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(name));
+        assert!(
+            !cdp.connected(),
+            "{name}: the browser endpoint was contacted"
+        );
+    }
+}
+
+#[test]
+fn an_empty_or_blank_proxy_variable_is_not_a_proxy() {
+    for value in ["", "   "] {
+        let cdp = FakeCdp::start();
+        clean_command(&cdp.url())
+            .env("HTTPS_PROXY", value)
+            .args([
+                "fetch",
+                "--render",
+                "--cookies",
+                "none",
+                "http://93.184.216.34/",
+            ])
+            .timeout(Duration::from_secs(8))
+            .assert()
+            .failure();
+        assert!(
+            cdp.connected(),
+            "{value:?} is no proxy: the render must start"
+        );
+    }
+}
