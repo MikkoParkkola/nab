@@ -110,13 +110,6 @@ fn refusal_is_fatal(method: &str, has_body: bool, document: bool) -> bool {
     document || has_body || !matches!(method, "GET" | "HEAD")
 }
 
-/// Whether a newly created target is a page the login tab opened (a popup,
-/// `target=_blank`, `window.open`).
-#[cfg(any(feature = "browser", test))]
-fn is_popup_of(own_target: &str, target_type: &str, opener: Option<&str>) -> bool {
-    target_type == "page" && opener == Some(own_target)
-}
-
 /// The refusal for a login page that is not alone in its context. Fixed text:
 /// nothing the page or its frames chose is echoed.
 #[cfg(any(feature = "browser", test))]
@@ -146,16 +139,30 @@ fn ensure_context_holds_only(
     context_id: &str,
     allowed: &[&str],
 ) -> Result<()> {
-    let _ = (targets, context_id, allowed);
-    Ok(())
+    let here: Vec<&str> = targets
+        .iter()
+        .filter(|target| target.context == Some(context_id))
+        .map(|target| target.id)
+        .collect();
+    if here.len() == allowed.len() && allowed.iter().all(|id| here.contains(id)) {
+        Ok(())
+    } else {
+        anyhow::bail!(FOREIGN_FRAME_REFUSAL)
+    }
 }
 
 /// No frame under the login page may have another origin than the login
 /// origin (an opaque origin counts as another).
 #[cfg(any(feature = "browser", test))]
 fn ensure_no_foreign_frames(root: &FrameNode, login_origin: &str) -> Result<()> {
-    let _ = (root, login_origin);
-    Ok(())
+    fn same(node: &FrameNode, origin: &str) -> bool {
+        node.origin == origin && node.children.iter().all(|child| same(child, origin))
+    }
+    if same(root, login_origin) {
+        Ok(())
+    } else {
+        anyhow::bail!(FOREIGN_FRAME_REFUSAL)
+    }
 }
 
 /// Chrome's cookies for the login URL itself, so host-only, path and Secure
@@ -279,7 +286,7 @@ fn disarm_after_close<F: FnOnce()>(guard: Option<&mut DisposeGuard<F>>, closed: 
 }
 
 /// A background task that is aborted when this is dropped, so a cancelled
-/// login does not leave its popup watcher running.
+/// login does not leave its context watcher running.
 #[cfg(any(feature = "browser", test))]
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -287,6 +294,104 @@ struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// What the login context's watcher has seen. Shared with its task.
+#[cfg(feature = "browser")]
+#[derive(Default)]
+struct WatchState {
+    /// Target ids the login may hold: the login page and the anchor.
+    allowed: std::sync::Mutex<Vec<String>>,
+    /// Set once the context was checked to hold only `allowed`; a target
+    /// created after that is a violation.
+    armed: std::sync::atomic::AtomicBool,
+    violated: std::sync::atomic::AtomicBool,
+}
+
+/// Watches the login context from before the first navigation. From the
+/// moment it is armed (just before the form is filled) any new page or frame
+/// target in the context ends the login and disposes of the context: such a
+/// target never ran the per-target lockdown.
+#[cfg(feature = "browser")]
+struct ContextWatch {
+    state: std::sync::Arc<WatchState>,
+    _task: AbortOnDrop,
+}
+
+#[cfg(feature = "browser")]
+impl ContextWatch {
+    async fn start(
+        browser: &std::sync::Arc<chromiumoxide::Browser>,
+        context_id: &str,
+    ) -> Result<Self> {
+        use chromiumoxide::cdp::browser_protocol::target::EventTargetCreated;
+        use std::sync::atomic::Ordering;
+        let mut events = browser
+            .event_listener::<EventTargetCreated>()
+            .await
+            .context("failed to watch the login context")?;
+        let state = std::sync::Arc::new(WatchState::default());
+        let (seen, browser, context) = (
+            std::sync::Arc::clone(&state),
+            std::sync::Arc::clone(browser),
+            context_id.to_owned(),
+        );
+        let task = tokio::spawn(async move {
+            while let Some(event) = events.next().await {
+                let info = &event.target_info;
+                if info
+                    .browser_context_id
+                    .as_ref()
+                    .map(|id| id.inner().as_str())
+                    != Some(context.as_str())
+                {
+                    continue;
+                }
+                let id = info.target_id.inner();
+                let allowed = seen
+                    .allowed
+                    .lock()
+                    .is_ok_and(|ids| ids.iter().any(|allowed| allowed == id));
+                if seen.armed.load(Ordering::SeqCst) && !allowed {
+                    seen.violated.store(true, Ordering::SeqCst);
+                    let _ = browser
+                        .execute(RawCdp {
+                            method: "Target.disposeBrowserContext",
+                            params: serde_json::json!({ "browserContextId": context }),
+                        })
+                        .await;
+                }
+            }
+        });
+        Ok(Self {
+            state,
+            _task: AbortOnDrop(task),
+        })
+    }
+
+    /// Names the targets the login may hold and starts treating any other as
+    /// a violation. Called before the context is listed, so a target created
+    /// after the list is still caught.
+    fn arm(&self, allowed: Vec<String>) {
+        if let Ok(mut ids) = self.state.allowed.lock() {
+            *ids = allowed;
+        }
+        self.state
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fails the login if a page or frame target appeared after arming.
+    fn ensure_clean(&self) -> Result<()> {
+        if self
+            .state
+            .violated
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("a new page or frame opened in the login; the login was stopped");
+        }
+        Ok(())
     }
 }
 
@@ -566,6 +671,12 @@ impl BrowserLogin {
         credential: Option<&Credential>,
         confined: Option<&ConfinedContext>,
     ) -> Result<Vec<Cookie>> {
+        // The watcher first, so a page opened while the login page loads is
+        // seen; dropped with this call, so a cancelled login stops it too.
+        let watch = match confined {
+            Some(confined) => Some(ContextWatch::start(&self.browser, &confined.context_id).await?),
+            None => None,
+        };
         let (page, guard) = self
             .open_guarded(confined.map(|c| c.context_id.as_str()))
             .await?;
@@ -594,7 +705,7 @@ impl BrowserLogin {
         // From here the tab is closed on any error, which also ends the Fetch
         // guard's listener.
         match self
-            .finish_login(&page, &guard, url, credential, confined)
+            .finish_login(&page, &guard, url, credential, confined, watch.as_ref())
             .await
         {
             Ok(cookies) => Ok(cookies),
@@ -606,8 +717,10 @@ impl BrowserLogin {
     }
 
     /// Fill the form (if credentials are supplied), wait out a CAPTCHA, and
-    /// read the cookies, for a page that has loaded. While credentials are in
-    /// play, any new page the tab opens is closed and fails the login.
+    /// read the cookies, for a page that has loaded. Before the fill the
+    /// context must hold only the login page and its anchor, with no frame of
+    /// another origin; from the fill on, any new page or frame in it stops the
+    /// login.
     async fn finish_login(
         &self,
         page: &chromiumoxide::Page,
@@ -615,75 +728,27 @@ impl BrowserLogin {
         url: &str,
         credential: Option<&Credential>,
         confined: Option<&ConfinedContext>,
-    ) -> Result<Vec<Cookie>> {
-        // Dropped with this call, so a cancelled login stops the watcher too.
-        let _watcher = match credential {
-            Some(_) => Some(AbortOnDrop(self.watch_popups(page, guard).await?)),
-            None => None,
-        };
-        self.finish_login_watched(page, guard, url, credential, confined)
-            .await
-    }
-
-    /// Close, and record as a failure, every page the login tab opens (a
-    /// popup, `target=_blank`, `window.open`), from Chrome's target events. A
-    /// child page cannot be given the Fetch guard, so none may exist.
-    async fn watch_popups(
-        &self,
-        page: &chromiumoxide::Page,
-        guard: &SsrfFetchGuard,
-    ) -> Result<tokio::task::JoinHandle<()>> {
-        use chromiumoxide::cdp::browser_protocol::target::{CloseTargetParams, EventTargetCreated};
-        let mut events = self
-            .browser
-            .event_listener::<EventTargetCreated>()
-            .await
-            .context("failed to listen for new browser pages")?;
-        let own = page.target_id().inner().clone();
-        let page = page.clone();
-        let guard = guard.clone();
-        Ok(tokio::spawn(async move {
-            while let Some(event) = events.next().await {
-                let info = &event.target_info;
-                let opener = info.opener_id.as_ref().map(|id| id.inner().as_str());
-                if is_popup_of(&own, &info.r#type, opener) {
-                    guard.record_refusal(
-                        "a new page opened from the login tab; credentials stay in the login tab"
-                            .to_owned(),
-                    );
-                    let _ = page
-                        .execute(CloseTargetParams::new(info.target_id.clone()))
-                        .await;
-                }
-            }
-        }))
-    }
-
-    async fn finish_login_watched(
-        &self,
-        page: &chromiumoxide::Page,
-        guard: &SsrfFetchGuard,
-        url: &str,
-        credential: Option<&Credential>,
-        confined: Option<&ConfinedContext>,
+        watch: Option<&ContextWatch>,
     ) -> Result<Vec<Cookie>> {
         // If credentials provided, try to fill the form
         if let Some(cred) = credential {
             // The barrier first: the proxy serves only the login origin and
             // every connection admitted before is gone. Nothing is typed
             // before it returns.
-            let Some(confined) = confined else {
+            let (Some(confined), Some(watch)) = (confined, watch) else {
                 anyhow::bail!("credentials were not typed: no confined login context");
             };
             // Fail closed: if the removal did not take effect in this
             // document, there may be a channel outside the proxy.
             verify_confinement(page).await?;
+            self.ensure_login_alone(page, confined, watch, url).await?;
             confined.proxy.arm(url).await?;
             // From here a request to any other origin is refused.
             guard.arm_credentials(url);
             self.fill_login_form(page, url, cred).await?;
             // A refusal during the fill ends the login before any CAPTCHA wait.
             guard.ensure_clean()?;
+            watch.ensure_clean()?;
         }
 
         // Check for CAPTCHA indicators
@@ -703,12 +768,74 @@ impl BrowserLogin {
         // A navigation refused during form submission or the CAPTCHA wait
         // fails the login rather than returning its cookies.
         guard.ensure_clean()?;
+        if let Some(watch) = watch {
+            watch.ensure_clean()?;
+        }
 
         info!(
             "Browser login complete, extracted {} cookies",
             cookies.len()
         );
         Ok(cookies)
+    }
+
+    /// Refuses the fill unless the login context holds only the login page
+    /// and the anchor, and no frame under the login page has another origin.
+    /// The lockdown script runs per target, so a popup, an out-of-process
+    /// frame or a cross-site frame is a place it may never have run (and a
+    /// WebRTC socket there would leave by UDP, past the proxy).
+    async fn ensure_login_alone(
+        &self,
+        page: &chromiumoxide::Page,
+        confined: &ConfinedContext,
+        watch: &ContextWatch,
+        login_url: &str,
+    ) -> Result<()> {
+        use chromiumoxide::cdp::browser_protocol::page::{FrameTree, GetFrameTreeParams};
+        use chromiumoxide::cdp::browser_protocol::target::GetTargetsParams;
+        let Some(anchor) = confined.anchor.as_ref() else {
+            anyhow::bail!("the login context has no anchor page");
+        };
+        let allowed = vec![
+            page.target_id().inner().clone(),
+            anchor.target_id().inner().clone(),
+        ];
+        // Armed before the list is read: a target created after the list is
+        // still a violation, and one created before is in the list.
+        watch.arm(allowed.clone());
+        let listed = self
+            .browser
+            .execute(GetTargetsParams::default())
+            .await
+            .context("could not list the login context's pages")?
+            .result
+            .target_infos;
+        let targets: Vec<TargetRef<'_>> = listed
+            .iter()
+            .map(|info| TargetRef {
+                id: info.target_id.inner().as_str(),
+                context: info
+                    .browser_context_id
+                    .as_ref()
+                    .map(|id| id.inner().as_str()),
+            })
+            .collect();
+        let allowed_ids: Vec<&str> = allowed.iter().map(String::as_str).collect();
+        ensure_context_holds_only(&targets, &confined.context_id, &allowed_ids)?;
+
+        fn node(tree: &FrameTree) -> FrameNode {
+            FrameNode {
+                origin: tree.frame.security_origin.clone(),
+                children: tree.child_frames.iter().flatten().map(node).collect(),
+            }
+        }
+        let tree = page
+            .execute(GetFrameTreeParams::default())
+            .await
+            .context("could not read the login page's frames")?
+            .result
+            .frame_tree;
+        ensure_no_foreign_frames(&node(&tree), &origin_of(login_url)?)
     }
 
     /// Fill login form fields with credentials
@@ -2270,15 +2397,6 @@ mod tests {
         assert!(!refusal_is_fatal("HEAD", false, false));
     }
 
-    #[test]
-    fn a_page_opened_by_the_login_tab_is_a_popup() {
-        assert!(is_popup_of("tab-1", "page", Some("tab-1")));
-        assert!(!is_popup_of("tab-1", "page", Some("tab-2")));
-        assert!(!is_popup_of("tab-1", "page", None));
-        assert!(!is_popup_of("tab-1", "service_worker", Some("tab-1")));
-        assert!(!is_popup_of("tab-1", "iframe", Some("tab-1")));
-    }
-
     /// MIK-11224 panel: the lockdown is per target, so before the fill the
     /// context must hold only the login page and the anchor; a popup, an
     /// out-of-process iframe or a worker target there is a place it never ran.
@@ -3673,7 +3791,7 @@ document.getElementById('f').submit();
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    /// The popup watcher stops when its owner is dropped, not only when the
+    /// The context watcher stops when its owner is dropped, not only when the
     /// login completes.
     #[tokio::test]
     async fn a_dropped_abort_guard_stops_its_task() {
