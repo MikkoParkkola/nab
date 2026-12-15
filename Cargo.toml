@@ -314,7 +314,7 @@ tokio-rustls = "0.26"
 [[test]]
 name = "bench_hermetic"
 path = "tests/bench_hermetic.rs"
-required-features = ["bench-offline"]
+required-features = ["bench-offline", "cli"]
 
 [[bin]]
 name = "nab"

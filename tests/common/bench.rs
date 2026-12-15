@@ -78,6 +78,9 @@ impl Route {
 /// The proxy: a listener thread, a request log and the failures it saw.
 pub struct Bench {
     addr: SocketAddr,
+    listener: Arc<TcpListener>,
+    handler: Handler,
+    once: bool,
     log: Arc<Mutex<Vec<String>>>,
     unmapped: Arc<Mutex<Vec<String>>>,
     failures: Arc<Mutex<Vec<String>>>,
@@ -108,6 +111,9 @@ impl Bench {
         let addr = listener.local_addr().expect("bench proxy address");
         let mut bench = Self {
             addr,
+            listener: Arc::new(listener),
+            handler,
+            once,
             log: Arc::default(),
             unmapped: Arc::default(),
             failures: Arc::default(),
@@ -117,27 +123,23 @@ impl Bench {
             accept: None,
         };
         let shared = (
-            Arc::clone(&bench.log),
-            Arc::clone(&bench.failures),
-            Arc::clone(&bench.accepted),
-            Arc::clone(&bench.done),
+            Arc::clone(&bench.listener),
+            Arc::clone(&bench.handler),
+            [Arc::clone(&bench.log), Arc::clone(&bench.failures)],
+            [Arc::clone(&bench.accepted), Arc::clone(&bench.done)],
             Arc::clone(&bench.stop),
         );
         let accept = thread::spawn(move || {
-            let (log, failures, accepted, done, stop) = shared;
+            let (listener, handler, logs, counts, stop) = shared;
             while !stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let before = accepted.fetch_add(1, Ordering::SeqCst);
-                        let extra = once && before >= 1;
-                        let (handler, log) = (Arc::clone(&handler), Arc::clone(&log));
-                        let (failures, done) = (Arc::clone(&failures), Arc::clone(&done));
-                        thread::spawn(move || {
-                            serve(stream, &handler, extra, &log, &failures, &done);
-                        });
-                    }
-                    Err(_) => thread::sleep(Duration::from_millis(10)),
-                }
+                accept_ready(
+                    &listener,
+                    &handler,
+                    once,
+                    [&logs[0], &logs[1]],
+                    [&counts[0], &counts[1]],
+                );
+                thread::sleep(Duration::from_millis(10));
             }
         });
         bench.accept = Some(accept);
@@ -153,6 +155,14 @@ impl Bench {
             let line = request.lines().next().unwrap_or_default();
             let mut parts = line.split(' ');
             let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            if !parts
+                .next()
+                .is_some_and(|version| version.starts_with("HTTP/"))
+            {
+                // No HTTP version in the request line: malformed, never served.
+                seen.lock().unwrap().push(line.to_string());
+                return http_bytes_response("400 Bad Request", None, b"");
+            }
             if method != "GET" {
                 // CONNECT (a tunnel) and any other verb leave the bench's mapped GET routes.
                 seen.lock().unwrap().push(line.to_string());
@@ -181,7 +191,7 @@ impl Bench {
         format!("http://{}", self.addr)
     }
 
-    /// The request line of every request seen, in arrival order.
+    /// The request line of every request seen, in the order the workers log them.
     pub fn requests(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
     }
@@ -208,17 +218,33 @@ impl Bench {
         }
     }
 
-    /// Wait until every accepted connection was answered, so nothing is still
-    /// in flight. Call it after the client under test has exited.
+    /// Accept and serve every connection waiting on the listener; the accept
+    /// thread and [`Bench::drain`] both call it, so a connection the thread has
+    /// not reached yet is still counted before the bench reports clean.
+    fn accept_ready(&self) {
+        accept_ready(
+            &self.listener,
+            &self.handler,
+            self.once,
+            [&self.log, &self.failures],
+            [&self.accepted, &self.done],
+        );
+    }
+
+    /// Wait until every connection was accepted and answered, so nothing is
+    /// queued or in flight. Call it after the client under test has exited.
     fn drain(&self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
-        while self.done.load(Ordering::SeqCst) < self.accepted.load(Ordering::SeqCst) {
+        loop {
+            self.accept_ready();
+            if self.done.load(Ordering::SeqCst) >= self.accepted.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             if Instant::now() >= deadline {
                 return Err("a connection was accepted and never answered".to_string());
             }
             thread::sleep(Duration::from_millis(10));
         }
-        Ok(())
     }
 
     /// For a test that expects exactly `expected` requests: after the client
@@ -274,6 +300,26 @@ impl Drop for Bench {
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
+    }
+}
+
+/// Accept every connection waiting on the (nonblocking) listener and hand each
+/// to a worker thread; stops at the first `WouldBlock`.
+fn accept_ready(
+    listener: &TcpListener,
+    handler: &Handler,
+    once: bool,
+    [log, failures]: [&Arc<Mutex<Vec<String>>>; 2],
+    [accepted, done]: [&Arc<AtomicUsize>; 2],
+) {
+    while let Ok((stream, _)) = listener.accept() {
+        let before = accepted.fetch_add(1, Ordering::SeqCst);
+        let extra = once && before >= 1;
+        let (handler, log) = (Arc::clone(handler), Arc::clone(log));
+        let (failures, done) = (Arc::clone(failures), Arc::clone(done));
+        thread::spawn(move || {
+            serve(stream, &handler, extra, &log, &failures, &done);
+        });
     }
 }
 
