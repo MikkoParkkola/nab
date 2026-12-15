@@ -76,14 +76,13 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     // is never dropped half-settled and cleanup always runs).
     let rendered = render(BrowserRenderOptions {
         url: cfg.url.clone(),
-        default_cookies: nab::render_session::DefaultCookies::Copy,
+        cookie_source: nab::render_session::RenderCookies::BrowserDefault(Vec::new()),
         cdp_url,
         headers,
         wait_ms: cfg.wait_ms,
         policy: cfg.ssrf_policy.clone(),
         page_load_timeout: PAGE_LOAD_TIMEOUT,
         render_timeout: RENDER_TIMEOUT,
-        cookies: Vec::new(),
         basic_auth: Some(std::sync::Arc::new(one_password_basic_auth)),
     })
     .await?;
