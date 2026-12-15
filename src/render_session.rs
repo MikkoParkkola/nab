@@ -40,7 +40,10 @@ pub const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(45);
 /// Cookies are CDP `Network.CookieParam` objects as raw JSON rather than
 /// chromiumoxide's `CookieParam`: chromiumoxide is behind the optional
 /// `browser` feature, and this module serves the CLI without it.
-#[derive(Clone, Debug)]
+///
+/// `Debug` shows the variant and how many cookies it holds, never a name or a
+/// value, so a log line or a failed assertion cannot leak a session.
+#[derive(Clone)]
 pub enum RenderCookies {
     /// The browser's own cookies for the host are copied into the render
     /// context (`nab browser`: the page sees what the browser would send),
@@ -49,8 +52,21 @@ pub enum RenderCookies {
     /// Only these cookies, set in the render context, and none of the
     /// browser's own.
     Caller(Vec<Value>),
-    /// No cookies at all.
+    /// None are copied or set before the page loads. The page itself may still
+    /// set cookies of its own while it runs.
     NoCookies,
+}
+
+impl std::fmt::Debug for RenderCookies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BrowserDefault(extra) => {
+                write!(f, "BrowserDefault({} extra cookie(s))", extra.len())
+            }
+            Self::Caller(own) => write!(f, "Caller({} cookie(s))", own.len()),
+            Self::NoCookies => f.write_str("NoCookies"),
+        }
+    }
 }
 
 /// What one render needs.
@@ -2495,7 +2511,7 @@ pub(crate) mod tests {
         for (source, expect_set) in [
             (RenderCookies::NoCookies, false),
             (RenderCookies::Caller(Vec::new()), false),
-            (RenderCookies::Caller(vec![caller]), true),
+            (RenderCookies::Caller(vec![caller.clone()]), true),
         ] {
             let (cdp_url, log, _proxied, peer_task) = spawn_scripted_cdp(Peer::default()).await;
             let mut options = test_options("http://1.1.1.1/page", cdp_url, TEST_RENDER_TIMEOUT);
@@ -2516,7 +2532,36 @@ pub(crate) mod tests {
                 expect_set,
                 "{source:?}: {sent:?}"
             );
+            if expect_set {
+                // Exactly the caller's cookie, in this render's context only.
+                let set = index_where(&sent, "Storage.setCookies", |_| true)
+                    .map(|i| sent[i]["params"].clone())
+                    .unwrap_or_default();
+                assert_eq!(set["browserContextId"], "ctx-1", "{set}");
+                assert_eq!(set["cookies"], json!([caller]), "{set}");
+            }
         }
+    }
+
+    /// `Debug` never prints a cookie's name or value.
+    #[test]
+    fn the_cookie_source_debug_output_has_no_cookie_content() {
+        let secret = json!({ "name": "session-name", "value": "hunter2" });
+        for source in [
+            RenderCookies::BrowserDefault(vec![secret.clone()]),
+            RenderCookies::Caller(vec![secret.clone()]),
+            RenderCookies::NoCookies,
+        ] {
+            let shown = format!("{source:?}");
+            assert!(
+                !shown.contains("hunter2") && !shown.contains("session-name"),
+                "{shown}"
+            );
+        }
+        assert_eq!(
+            format!("{:?}", RenderCookies::Caller(vec![secret])),
+            "Caller(1 cookie(s))"
+        );
     }
 
     #[tokio::test]
