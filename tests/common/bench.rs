@@ -30,7 +30,9 @@ pub const ORIGIN_HOST: &str = "93.184.216.34";
 /// [`ORIGIN_HOST`] as an `http` origin.
 pub const ORIGIN_URL: &str = "http://93.184.216.34";
 
-const READ_TIMEOUT: Duration = Duration::from_secs(15);
+// A bound that only catches a hang: a gate host under load ran this suite about
+// 7x slower than usual (see PROXY_ACCEPT_TIMEOUT in cli_fetch.rs).
+const READ_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_REQUEST: usize = 1024 * 1024;
 
 /// Answers one request (its full text) with the bytes of an HTTP response.

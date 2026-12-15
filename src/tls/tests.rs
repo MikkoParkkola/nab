@@ -664,6 +664,19 @@ pub(crate) async fn https_login_server(
     impl Fn() -> reqwest::ClientBuilder,
     tokio::task::JoinHandle<(String, String)>,
 ) {
+    https_login_server_after(Duration::ZERO, reply).await
+}
+
+/// [`https_login_server`] that holds `reply` for `delay` after reading the
+/// request, as a slow hop does under load.
+pub(crate) async fn https_login_server_after(
+    delay: Duration,
+    reply: String,
+) -> (
+    u16,
+    impl Fn() -> reqwest::ClientBuilder,
+    tokio::task::JoinHandle<(String, String)>,
+) {
     use tokio::io::AsyncWriteExt;
 
     let pki = test_pki();
@@ -688,6 +701,7 @@ pub(crate) async fn https_login_server(
             return (String::new(), String::new());
         };
         let request = read_request(&mut tls, idle).await;
+        tokio::time::sleep(delay).await;
         let _ = tls.write_all(reply.as_bytes()).await;
         let _ = tls.shutdown().await;
         request
