@@ -117,6 +117,47 @@ fn is_popup_of(own_target: &str, target_type: &str, opener: Option<&str>) -> boo
     target_type == "page" && opener == Some(own_target)
 }
 
+/// The refusal for a login page that is not alone in its context. Fixed text:
+/// nothing the page or its frames chose is echoed.
+#[cfg(any(feature = "browser", test))]
+const FOREIGN_FRAME_REFUSAL: &str =
+    "the login page embeds another site's frame; nab will not fill credentials";
+
+/// A browser target as the login-alone check sees it.
+#[cfg(any(feature = "browser", test))]
+struct TargetRef<'a> {
+    id: &'a str,
+    context: Option<&'a str>,
+}
+
+/// A frame and its children, reduced to the origin Chrome reports for each.
+#[cfg(any(feature = "browser", test))]
+struct FrameNode {
+    origin: String,
+    children: Vec<FrameNode>,
+}
+
+/// The login context may hold only the `allowed` targets (the login page and
+/// the anchor): any other page, iframe or worker target in it is a place the
+/// per-target lockdown never ran.
+#[cfg(any(feature = "browser", test))]
+fn ensure_context_holds_only(
+    targets: &[TargetRef<'_>],
+    context_id: &str,
+    allowed: &[&str],
+) -> Result<()> {
+    let _ = (targets, context_id, allowed);
+    Ok(())
+}
+
+/// No frame under the login page may have another origin than the login
+/// origin (an opaque origin counts as another).
+#[cfg(any(feature = "browser", test))]
+fn ensure_no_foreign_frames(root: &FrameNode, login_origin: &str) -> Result<()> {
+    let _ = (root, login_origin);
+    Ok(())
+}
+
 /// Chrome's cookies for the login URL itself, so host-only, path and Secure
 /// scope stay Chrome's rather than a filter of ours.
 #[cfg(feature = "browser")]
@@ -2236,6 +2277,95 @@ mod tests {
         assert!(!is_popup_of("tab-1", "page", None));
         assert!(!is_popup_of("tab-1", "service_worker", Some("tab-1")));
         assert!(!is_popup_of("tab-1", "iframe", Some("tab-1")));
+    }
+
+    /// MIK-11224 panel: the lockdown is per target, so before the fill the
+    /// context must hold only the login page and the anchor; a popup, an
+    /// out-of-process iframe or a worker target there is a place it never ran.
+    #[test]
+    fn the_login_context_must_hold_only_the_login_page_and_the_anchor() {
+        let alone = [
+            TargetRef {
+                id: "page",
+                context: Some("ctx"),
+            },
+            TargetRef {
+                id: "anchor",
+                context: Some("ctx"),
+            },
+            // Another context (the user's own tabs) is not this login's.
+            TargetRef {
+                id: "user-tab",
+                context: Some("default"),
+            },
+            TargetRef {
+                id: "no-context",
+                context: None,
+            },
+        ];
+        assert!(ensure_context_holds_only(&alone, "ctx", &["page", "anchor"]).is_ok());
+        for extra in ["popup", "oopif-frame", "worker"] {
+            let mut targets = vec![
+                TargetRef {
+                    id: "page",
+                    context: Some("ctx"),
+                },
+                TargetRef {
+                    id: "anchor",
+                    context: Some("ctx"),
+                },
+            ];
+            targets.push(TargetRef {
+                id: extra,
+                context: Some("ctx"),
+            });
+            let error = ensure_context_holds_only(&targets, "ctx", &["page", "anchor"])
+                .expect_err(extra)
+                .to_string();
+            assert_eq!(error, FOREIGN_FRAME_REFUSAL, "{extra}");
+        }
+        // A missing allowed target is not a pass either: the page must still be there.
+        assert!(ensure_context_holds_only(&alone[1..2], "ctx", &["page", "anchor"]).is_err());
+    }
+
+    #[test]
+    fn a_login_page_with_a_frame_of_another_origin_is_refused() {
+        let origin = "https://login.example";
+        let frame = |origin: &str, children: Vec<FrameNode>| FrameNode {
+            origin: origin.to_owned(),
+            children,
+        };
+        // Alone, or with a same-origin child, passes.
+        assert!(ensure_no_foreign_frames(&frame(origin, vec![]), origin).is_ok());
+        let same = frame(origin, vec![frame(origin, vec![])]);
+        assert!(ensure_no_foreign_frames(&same, origin).is_ok());
+        // A cross-site child, a nested one and an opaque one are refused.
+        for (name, tree) in [
+            (
+                "child",
+                frame(origin, vec![frame("https://captcha.invalid", vec![])]),
+            ),
+            (
+                "grandchild",
+                frame(
+                    origin,
+                    vec![frame(origin, vec![frame("https://idp.invalid", vec![])])],
+                ),
+            ),
+            ("opaque", frame(origin, vec![frame("://", vec![])])),
+            ("empty", frame(origin, vec![frame("", vec![])])),
+        ] {
+            let error = ensure_no_foreign_frames(&tree, origin)
+                .expect_err(name)
+                .to_string();
+            assert_eq!(error, FOREIGN_FRAME_REFUSAL, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_foreign_frame_refusal_names_nothing_the_page_chose() {
+        assert!(!FOREIGN_FRAME_REFUSAL.contains("http"));
+        assert!(FOREIGN_FRAME_REFUSAL.contains("will not fill credentials"));
     }
 
     #[cfg(feature = "browser")]
