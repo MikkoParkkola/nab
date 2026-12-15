@@ -120,7 +120,15 @@ const FOREIGN_FRAME_REFUSAL: &str =
 #[cfg(any(feature = "browser", test))]
 struct TargetRef<'a> {
     id: &'a str,
+    kind: &'a str,
     context: Option<&'a str>,
+}
+
+/// Only a page or an iframe can hold WebRTC; a worker target has none and
+/// fetches through the same proxy, so it is outside the isolation check.
+#[cfg(any(feature = "browser", test))]
+fn counts_toward_isolation(kind: &str) -> bool {
+    matches!(kind, "page" | "iframe")
 }
 
 /// A frame and its children, reduced to the origin Chrome reports for each.
@@ -141,7 +149,7 @@ fn ensure_context_holds_only(
 ) -> Result<()> {
     let here: Vec<&str> = targets
         .iter()
-        .filter(|target| target.context == Some(context_id))
+        .filter(|target| target.context == Some(context_id) && counts_toward_isolation(target.kind))
         .map(|target| target.id)
         .collect();
     if here.len() == allowed.len() && allowed.iter().all(|id| here.contains(id)) {
@@ -345,6 +353,7 @@ impl ContextWatch {
                     .as_ref()
                     .map(|id| id.inner().as_str())
                     != Some(context.as_str())
+                    || !counts_toward_isolation(&info.r#type)
                 {
                     continue;
                 }
@@ -814,6 +823,7 @@ impl BrowserLogin {
             .iter()
             .map(|info| TargetRef {
                 id: info.target_id.inner().as_str(),
+                kind: info.r#type.as_str(),
                 context: info
                     .browser_context_id
                     .as_ref()
@@ -2398,50 +2408,43 @@ mod tests {
     }
 
     /// MIK-11224 panel: the lockdown is per target, so before the fill the
-    /// context must hold only the login page and the anchor; a popup, an
-    /// out-of-process iframe or a worker target there is a place it never ran.
+    /// context must hold only the login page and the anchor; a popup or an
+    /// out-of-process iframe there is a place it never ran. Workers are not:
+    /// they have no WebRTC and fetch through the same proxy, and many real
+    /// login pages register a service worker.
     #[test]
     fn the_login_context_must_hold_only_the_login_page_and_the_anchor() {
-        let alone = [
-            TargetRef {
-                id: "page",
-                context: Some("ctx"),
-            },
-            TargetRef {
-                id: "anchor",
-                context: Some("ctx"),
-            },
-            // Another context (the user's own tabs) is not this login's.
-            TargetRef {
-                id: "user-tab",
-                context: Some("default"),
-            },
-            TargetRef {
-                id: "no-context",
-                context: None,
-            },
-        ];
+        let target = |id, kind, context| TargetRef { id, kind, context };
+        let base = || {
+            vec![
+                target("page", "page", Some("ctx")),
+                target("anchor", "page", Some("ctx")),
+            ]
+        };
+        let mut alone = base();
+        // Another context (the user's own tabs) is not this login's.
+        alone.push(target("user-tab", "page", Some("default")));
+        alone.push(target("no-context", "page", None));
         assert!(ensure_context_holds_only(&alone, "ctx", &["page", "anchor"]).is_ok());
-        for extra in ["popup", "oopif-frame", "worker"] {
-            let mut targets = vec![
-                TargetRef {
-                    id: "page",
-                    context: Some("ctx"),
-                },
-                TargetRef {
-                    id: "anchor",
-                    context: Some("ctx"),
-                },
-            ];
-            targets.push(TargetRef {
-                id: extra,
-                context: Some("ctx"),
-            });
+        for (extra, kind) in [("popup", "page"), ("oopif-frame", "iframe")] {
+            let mut targets = base();
+            targets.push(target(extra, kind, Some("ctx")));
             let error = ensure_context_holds_only(&targets, "ctx", &["page", "anchor"])
                 .expect_err(extra)
                 .to_string();
             assert_eq!(error, FOREIGN_FRAME_REFUSAL, "{extra}");
         }
+        // A worker target in the context does not refuse the login.
+        for kind in ["service_worker", "shared_worker", "worker"] {
+            let mut targets = base();
+            targets.push(target("a-worker", kind, Some("ctx")));
+            assert!(
+                ensure_context_holds_only(&targets, "ctx", &["page", "anchor"]).is_ok(),
+                "{kind}"
+            );
+        }
+        assert!(counts_toward_isolation("page") && counts_toward_isolation("iframe"));
+        assert!(!counts_toward_isolation("service_worker"));
         // A missing allowed target is not a pass either: the page must still be there.
         assert!(ensure_context_holds_only(&alone[1..2], "ctx", &["page", "anchor"]).is_err());
     }
