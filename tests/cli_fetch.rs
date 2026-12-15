@@ -13,7 +13,6 @@ use predicates::prelude::*;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
-#[cfg(not(feature = "browser"))]
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::process::Command as StdCommand;
