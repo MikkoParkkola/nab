@@ -222,7 +222,9 @@ fn closes_fence(line: &str, open: (char, usize)) -> bool {
 /// blank line between a paragraph and the heading that follows it, so taking
 /// the whole preceding paragraph would swallow that paragraph into the heading.
 fn setext_level(text: &str, underline: &str) -> Option<u8> {
-    let text = text.trim();
+    // Four spaces or a tab of indent make the line code, never heading text,
+    // so the indent is checked before the line is trimmed.
+    let text = fence_indent(text)?.trim();
     if text.is_empty()
         || is_list_item(text)
         || text
@@ -307,7 +309,10 @@ fn score_sections(sections: &[Section], query_terms: &[String]) -> Vec<f64> {
 
 /// Strip markdown link URLs: `[text](url)` -> `text`, bare `https?://...` -> empty.
 fn strip_urls(text: &str) -> String {
-    // Two-pass replacement keeps the implementation O(n) with a single allocation.
+    // Two forward-only finders keep the scan linear: however many `[` the page
+    // holds, no byte is searched more than a bounded number of times.
+    let mut brackets = NextByte::new(b']');
+    let mut parens = NextByte::new(b')');
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -316,7 +321,8 @@ fn strip_urls(text: &str) -> String {
     while i < len {
         // Inline link: [text](url) — keep only "text".
         if bytes[i] == b'['
-            && let Some((close_bracket, _open_paren, close_paren)) = find_inline_link(bytes, i)
+            && let Some((close_bracket, _open_paren, close_paren)) =
+                find_inline_link(bytes, i, &mut brackets, &mut parens)
         {
             out.push_str(&text[i + 1..close_bracket]);
             i = close_paren + 1;
@@ -336,28 +342,61 @@ fn strip_urls(text: &str) -> String {
     out
 }
 
+/// The first position of one byte at or after a start that never moves back.
+///
+/// The first match after an earlier start is still the first match after a
+/// later one until the later start passes it, so a match found once is reused
+/// until the start moves beyond it, and a search that finds nothing is never
+/// repeated.
+struct NextByte {
+    byte: u8,
+    found: Option<usize>,
+    none_left: bool,
+}
+
+impl NextByte {
+    fn new(byte: u8) -> Self {
+        Self {
+            byte,
+            found: None,
+            none_left: false,
+        }
+    }
+
+    fn at_or_after(&mut self, bytes: &[u8], from: usize) -> Option<usize> {
+        if self.none_left {
+            return None;
+        }
+        if let Some(position) = self.found.filter(|position| *position >= from) {
+            return Some(position);
+        }
+        let offset = bytes
+            .get(from..)
+            .and_then(|rest| rest.iter().position(|b| *b == self.byte));
+        if let Some(offset) = offset {
+            self.found = Some(from + offset);
+            return self.found;
+        }
+        self.none_left = true;
+        None
+    }
+}
+
 /// Find `[text](url)` components: returns `(close_bracket, open_paren, close_paren)`.
-fn find_inline_link(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
-    let len = bytes.len();
-    // Find `](`
-    let mut j = start + 1;
-    while j < len && bytes[j] != b']' {
-        j += 1;
-    }
-    if j >= len || j + 1 >= len || bytes[j + 1] != b'(' {
+fn find_inline_link(
+    bytes: &[u8],
+    start: usize,
+    brackets: &mut NextByte,
+    parens: &mut NextByte,
+) -> Option<(usize, usize, usize)> {
+    // The first `]` after the `[` must open the URL with `(`.
+    let close_bracket = brackets.at_or_after(bytes, start + 1)?;
+    let open_paren = close_bracket + 1;
+    if bytes.get(open_paren) != Some(&b'(') {
         return None;
     }
-    let close_bracket = j;
-    let open_paren = j + 1;
-    // Find matching `)`
-    let mut k = open_paren + 1;
-    while k < len && bytes[k] != b')' {
-        k += 1;
-    }
-    if k >= len {
-        return None;
-    }
-    Some((close_bracket, open_paren, k))
+    let close_paren = parens.at_or_after(bytes, open_paren + 1)?;
+    Some((close_bracket, open_paren, close_paren))
 }
 
 /// Tokenise text into lowercase words: runs of letters and digits, one
@@ -600,6 +639,51 @@ mod tests {
     }
 
     // ── split_sections ────────────────────────────────────────────────────────
+
+    /// MIK-11386 FOC.1: stripping link URLs reads the text once. A hostile page
+    /// of unmatched `[` used to cost a scan to the end of the page per bracket.
+    #[test]
+    fn strip_urls_is_linear_on_many_unmatched_open_brackets() {
+        let page = "[".repeat(200_000);
+        let started = std::time::Instant::now();
+        let out = strip_urls(&page);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(out.len(), page.len());
+    }
+
+    #[test]
+    fn strip_urls_is_linear_on_many_links_that_never_close() {
+        // `[x](` over and over with no `)` anywhere: each one used to scan to the end.
+        let page = "[x](".repeat(50_000);
+        let started = std::time::Instant::now();
+        let out = strip_urls(&page);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(out, page);
+    }
+
+    #[test]
+    fn strip_urls_still_strips_links_around_unmatched_brackets() {
+        assert_eq!(strip_urls("a [b [c](http://x.test) d"), "a b [c d");
+        assert_eq!(strip_urls("[one](u) [two](v) [three"), "one two [three");
+    }
+
+    /// MIK-11386 FOC.3: indentation is checked before the line is trimmed, so
+    /// an indented code line above a thematic break is not a heading.
+    #[test]
+    fn an_indented_code_line_above_a_dash_line_is_not_a_heading() {
+        assert_eq!(split_sections("Intro.\n    code line\n---\nBody.").len(), 1);
+        assert_eq!(split_sections("Intro.\n\tcode line\n---\nBody.").len(), 1);
+        // Up to three spaces of indent is still a heading.
+        assert_eq!(split_sections("Intro.\n   Title\n---\nBody.").len(), 2);
+    }
 
     /// A one-letter query word is a word: `C` finds the section about C.
     #[test]
