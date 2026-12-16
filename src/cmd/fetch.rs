@@ -1560,7 +1560,7 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
             "🌐 Authed DOM render: {cookie_count} session cookie(s) for x.com"
         ))?;
     }
-    let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
+    let markdown = shown_markdown(cfg, &markdown);
     output_body(
         &markdown,
         cfg.output_file.as_deref(),

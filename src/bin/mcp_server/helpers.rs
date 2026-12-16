@@ -84,9 +84,15 @@ pub(crate) fn refuse_article_landing(
         return Err(CallToolError::from_message(remedy.to_owned()));
     }
     // Where it landed, as origin and article id only: the rest of a
-    // server-chosen address (query, fragment) is not for the user's logs.
-    let landed = nab::url_class::canonical_x_article_url(final_url).unwrap_or_default();
-    let landed = landed.split(['?', '#']).next().unwrap_or_default();
+    // server-chosen address (more path, query, fragment) is not for the user's
+    // logs.
+    let landed = nab::url_class::canonical_x_article_url(final_url)
+        .and_then(|canonical| url::Url::parse(&canonical).ok())
+        .and_then(|parsed| {
+            let id = parsed.path_segments()?.nth(2)?.to_owned();
+            Some(format!("https://x.com/i/article/{id}"))
+        })
+        .unwrap_or_default();
     Err(CallToolError::from_message(format!(
         "{remedy} The link went to {landed}."
     )))
