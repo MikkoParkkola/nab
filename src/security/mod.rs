@@ -27,6 +27,7 @@
 pub(crate) mod decoded_views;
 pub mod fetch_yara;
 pub mod ingestion_guard;
+pub(crate) mod lookalike;
 pub mod yara_engine;
 
 pub use fetch_yara::{

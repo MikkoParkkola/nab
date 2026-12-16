@@ -141,6 +141,7 @@ wasmtime = { version = "48.0.8", optional = true, default-features = false, feat
 # ═══════════════════════════════════════════════════════════════════════════════
 html2md = "0.2"                     # HTML to Markdown
 url = "2"                           # URL parsing
+idna = "1"                          # Unicode form of a host name, for the lookalike check
 addr = "0.15"                       # eTLD+1 via Mozilla's public suffix list
 urlencoding = "2"                   # URL encoding for forms
 readability = { version = "0.3", default-features = false }  # Mozilla-style article extraction
