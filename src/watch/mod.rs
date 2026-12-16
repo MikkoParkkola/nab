@@ -31,6 +31,8 @@ pub mod types;
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]
+mod integrity_tests;
+#[cfg(test)]
 mod registration_tests;
 
 use std::collections::{HashMap, HashSet};
