@@ -2219,7 +2219,22 @@ fn extract_title(html: &str) -> Option<String> {
 /// A page title after the content screen; `None` when the screen refuses it.
 fn screen_title(title: Option<String>, url: &str) -> Option<String> {
     let _ = url;
-    nab::security::guard_server_url(&title?, "cli_title").ok()
+    screen_title_with(title, |text| {
+        nab::security::guard_server_url(text, "cli_title")
+    })
+    .unwrap_or(None)
+}
+
+/// [`screen_title`] with the screen passed in, so a test stands in for either
+/// policy.
+fn screen_title_with(
+    title: Option<String>,
+    screen: impl Fn(&str) -> Result<String>,
+) -> Result<Option<String>> {
+    let Some(title) = title else {
+        return Ok(None);
+    };
+    Ok(screen(&title).ok())
 }
 
 /// A response header value as it may be printed. Every value is screened as a
@@ -2249,10 +2264,22 @@ fn header_lines(headers: &[(String, String)], url: &str) -> Result<Vec<String>> 
 /// screen: a heading the screen refuses is left out. Keep in step with
 /// `screen_headings_counted` in the MCP server's `tools/fetch.rs`.
 fn screened_headings(headings: &[String]) -> Vec<String> {
-    headings
+    screen_headings_with(headings, |heading| {
+        nab::security::guard_server_url(heading, "cli_heading")
+    })
+    .unwrap_or_default()
+}
+
+/// [`screened_headings`] with the screen passed in, so a test stands in for
+/// either policy.
+fn screen_headings_with(
+    headings: &[String],
+    screen: impl Fn(&str) -> Result<String>,
+) -> Result<Vec<String>> {
+    Ok(headings
         .iter()
-        .filter_map(|heading| nab::security::guard_server_url(heading, "cli_heading").ok())
-        .collect()
+        .filter_map(|heading| screen(heading).ok())
+        .collect())
 }
 
 /// Said in place of a diff when the content screen refuses the stored baseline.
