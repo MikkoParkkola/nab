@@ -502,6 +502,9 @@ impl FetchTool {
         let (markdown, mut screen_notices) = screen_fetch_markdown(markdown, &self.url)?;
         // The server chose its Content-Type too: screened like any header value.
         let content_type = screen_content_type(content_type, &mut screen_notices)?;
+        // What the conversion noticed about the page (lookalike links) goes
+        // after the screen's own notices, for the response that is returned.
+        screen_notices.extend(diagnostics.page_notices.iter().cloned());
         let content_type = content_type.as_str();
         let (emptied_sections, changed) = screen_headings_counted(&diagnostics.emptied_sections);
         // Compared heading by heading: a heading the screen shortened,
