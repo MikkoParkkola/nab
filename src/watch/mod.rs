@@ -26,6 +26,7 @@
 pub mod diff;
 pub mod poller;
 pub mod storage;
+mod store;
 pub mod types;
 
 #[cfg(test)]
@@ -178,6 +179,7 @@ impl WatchManager {
             last_last_modified: last_modified,
             snapshots: vec![snapshot],
             consecutive_errors: 0,
+            version: String::new(),
             options: opts.options,
         };
 
@@ -417,6 +419,7 @@ mod tests {
             last_last_modified: None,
             snapshots: vec![],
             consecutive_errors: 0,
+            version: String::new(),
             options: WatchOptions::default(),
         };
         // The watch left the table while its poll ran. Its result owes a
@@ -479,6 +482,7 @@ mod tests {
             last_last_modified: None,
             snapshots: vec![],
             consecutive_errors: 0,
+            version: String::new(),
             options: WatchOptions::default(),
         };
 
@@ -510,6 +514,7 @@ mod tests {
             last_last_modified: None,
             snapshots: vec![],
             consecutive_errors: 0,
+            version: String::new(),
             options: WatchOptions::default(),
         };
         {

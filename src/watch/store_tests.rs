@@ -1,0 +1,231 @@
+//! Offline tests of the store: one writer, a version token, one collector.
+
+use super::*;
+use crate::watch::types::{WatchOptions, WatchSnapshot};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+use time::OffsetDateTime;
+
+fn hash(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+fn watch(id: &str, bodies: &[&[u8]]) -> Watch {
+    Watch {
+        id: id.into(),
+        url: format!("https://{id}.example/"),
+        selector: None,
+        interval_secs: 3600,
+        created_at: OffsetDateTime::now_utc(),
+        last_check_at: None,
+        last_change_at: None,
+        last_etag: None,
+        last_last_modified: None,
+        snapshots: bodies
+            .iter()
+            .map(|body| WatchSnapshot {
+                sha256: hash(body),
+                captured_at: OffsetDateTime::now_utc(),
+                size: body.len(),
+            })
+            .collect(),
+        consecutive_errors: 0,
+        version: String::new(),
+        options: WatchOptions::default(),
+    }
+}
+
+fn budget() -> Budget {
+    Budget::new(Duration::from_millis(300))
+}
+
+fn store() -> (Store, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    (Store::new(dir.path().to_path_buf()), dir)
+}
+
+#[test]
+fn create_stores_the_watch_with_a_version_and_never_replaces() {
+    let (store, _dir) = store();
+    let mut txn = store.begin(&mut budget()).expect("lock");
+    let made = txn.create(&watch("aaaa0001", &[]), None).expect("creates");
+    assert!(!made.version.is_empty(), "a fresh token");
+    assert!(
+        txn.create(&watch("aaaa0001", &[]), None).is_err(),
+        "an existing id is never replaced"
+    );
+    assert_eq!(txn.watches().unwrap().len(), 1);
+}
+
+#[test]
+fn a_commit_from_the_current_version_saves_and_changes_the_version() {
+    let (store, _dir) = store();
+    let mut txn = store.begin(&mut budget()).unwrap();
+    let made = txn.create(&watch("aaaa0002", &[]), None).unwrap();
+    let mut next = made.clone();
+    next.consecutive_errors = 3;
+    let Commit::Saved(saved) = txn.commit(&made.version, &next, None).unwrap() else {
+        panic!("expected a save");
+    };
+    assert_eq!(saved.consecutive_errors, 3);
+    assert_ne!(
+        saved.version, made.version,
+        "every commit draws a new token"
+    );
+}
+
+#[test]
+fn a_commit_from_a_stale_version_is_dropped() {
+    let (store, _dir) = store();
+    let mut txn = store.begin(&mut budget()).unwrap();
+    let made = txn.create(&watch("aaaa0003", &[]), None).unwrap();
+    let winner = made.clone();
+    txn.commit(&made.version, &winner, None).unwrap();
+    let late = txn.commit(&made.version, &made, None).unwrap();
+    assert!(
+        matches!(late, Commit::Dropped),
+        "the late poll started from an old version"
+    );
+}
+
+#[test]
+fn a_commit_for_a_deleted_watch_recreates_nothing() {
+    let (store, _dir) = store();
+    let mut txn = store.begin(&mut budget()).unwrap();
+    let made = txn.create(&watch("aaaa0004", &[]), None).unwrap();
+    txn.delete("aaaa0004").unwrap();
+    assert!(matches!(
+        txn.commit(&made.version, &made, None).unwrap(),
+        Commit::Dropped
+    ));
+    assert!(txn.watches().unwrap().is_empty(), "no file came back");
+}
+
+#[test]
+fn a_watch_deleted_and_recreated_under_the_same_id_has_a_new_version() {
+    let (store, _dir) = store();
+    let mut txn = store.begin(&mut budget()).unwrap();
+    let old = txn.create(&watch("aaaa0005", &[]), None).unwrap();
+    txn.delete("aaaa0005").unwrap();
+    let replacement = txn.create(&watch("aaaa0005", &[]), None).unwrap();
+    assert_ne!(
+        old.version, replacement.version,
+        "a counter would repeat here"
+    );
+    assert!(matches!(
+        txn.commit(&old.version, &old, None).unwrap(),
+        Commit::Dropped
+    ));
+}
+
+#[test]
+fn fresh_id_redraws_while_the_id_is_taken_on_disk_or_in_the_table() {
+    let (store, _dir) = store();
+    let mut txn = store.begin(&mut budget()).unwrap();
+    txn.create(&watch("bbbb0001", &[]), None).unwrap();
+    let mut draws = ["bbbb0001", "bbbb0002", "bbbb0003"].into_iter();
+    let id = txn.fresh_id(|| draws.next().unwrap().to_string(), |id| id == "bbbb0002");
+    assert_eq!(id, "bbbb0003");
+}
+
+#[test]
+fn a_body_that_does_not_match_its_name_is_rewritten() {
+    let (store, dir) = store();
+    let body = b"the real page";
+    let name = hash(body);
+    std::fs::create_dir_all(store.snapshot_dir()).unwrap();
+    std::fs::write(store.snapshot_dir().join(&name), b"trunc").unwrap();
+    let mut txn = store.begin(&mut budget()).unwrap();
+    txn.write_body(&name, body).unwrap();
+    drop(txn);
+    assert_eq!(
+        std::fs::read(store.snapshot_dir().join(&name)).unwrap(),
+        body
+    );
+    let read = store.begin_shared(&mut budget()).unwrap();
+    assert_eq!(read.body(&name), Body::Found(body.to_vec()));
+    assert_eq!(read.body("0000"), Body::Missing);
+    drop(dir);
+}
+
+#[test]
+fn a_corrupt_body_reads_as_corrupt_and_a_missing_one_as_missing() {
+    let (store, _dir) = store();
+    let name = hash(b"page");
+    std::fs::create_dir_all(store.snapshot_dir()).unwrap();
+    std::fs::write(store.snapshot_dir().join(&name), b"damaged").unwrap();
+    let read = store.begin_shared(&mut budget()).unwrap();
+    assert_eq!(read.body(&name), Body::Corrupt);
+    assert_eq!(read.body(&hash(b"other")), Body::Missing);
+}
+
+#[test]
+fn collection_deletes_only_unreferenced_bodies() {
+    let (store, _dir) = store();
+    let mut txn = store.begin(&mut budget()).unwrap();
+    let kept: &[u8] = b"kept";
+    let orphan: &[u8] = b"orphan";
+    txn.create(&watch("cccc0001", &[kept]), Some((&hash(kept), kept)))
+        .unwrap();
+    txn.write_body(&hash(orphan), orphan).unwrap();
+    assert_eq!(txn.collect().unwrap(), 1);
+    drop(txn);
+    assert!(store.snapshot_dir().join(hash(kept)).is_file());
+    assert!(!store.snapshot_dir().join(hash(orphan)).exists());
+}
+
+#[test]
+fn collection_deletes_nothing_when_a_watch_file_cannot_be_read() {
+    let (store, dir) = store();
+    let mut txn = store.begin(&mut budget()).unwrap();
+    let orphan: &[u8] = b"orphan";
+    txn.write_body(&hash(orphan), orphan).unwrap();
+    std::fs::write(dir.path().join("dddd0001.json"), b"{ not json").unwrap();
+    let error = txn.collect().expect_err("an untrusted scan");
+    assert!(
+        error.to_string().contains("dddd0001.json"),
+        "names the file: {error}"
+    );
+    drop(txn);
+    assert!(
+        store.snapshot_dir().join(hash(orphan)).is_file(),
+        "nothing was deleted"
+    );
+}
+
+#[test]
+fn a_second_writer_waits_then_fails_busy_after_the_budget() {
+    let (store, dir) = store();
+    let held = store.begin(&mut budget()).unwrap();
+    let other = Store::new(dir.path().to_path_buf());
+    let started = std::time::Instant::now();
+    let result = other.begin(&mut Budget::new(Duration::from_millis(150)));
+    assert!(result.is_err(), "the lock is held");
+    assert!(
+        result.err().unwrap().to_string().contains("busy"),
+        "the error says the store is busy"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(100), "it waited");
+    drop(held);
+    assert!(other.begin(&mut budget()).is_ok(), "free once released");
+}
+
+#[test]
+fn the_budget_is_spent_once_per_batch_not_once_per_item() {
+    let (store, dir) = store();
+    let _held = store.begin(&mut budget()).unwrap();
+    let other = Store::new(dir.path().to_path_buf());
+    let mut shared = Budget::new(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    for _ in 0..8 {
+        assert!(other.begin(&mut shared).is_err());
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "eight items behind one held lock cost about one budget, not eight"
+    );
+}

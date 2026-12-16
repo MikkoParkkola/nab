@@ -155,6 +155,7 @@ mod tests {
             last_last_modified: None,
             snapshots: vec![],
             consecutive_errors: 0,
+            version: String::new(),
             options: WatchOptions::default(),
         }
     }

@@ -38,6 +38,12 @@ pub struct Watch {
     pub snapshots: Vec<WatchSnapshot>,
     /// Consecutive error count (reset on 200; mutes at 5).
     pub consecutive_errors: u32,
+    /// Random token written by every create and every commit of this watch's
+    /// file. Another process's write, or a watch deleted and recreated under
+    /// the same id, changes it, so a stale poll result is recognised. Files
+    /// from before the token existed load with an empty one.
+    #[serde(default)]
+    pub version: String,
     /// Configuration options.
     pub options: WatchOptions,
 }
@@ -204,6 +210,7 @@ mod tests {
             last_last_modified: None,
             snapshots: vec![],
             consecutive_errors: 0,
+            version: String::new(),
             options: WatchOptions::default(),
         }
     }
