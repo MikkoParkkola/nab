@@ -136,7 +136,8 @@ pub struct FetchTool {
     session: Option<String>,
     /// Route the request through Tor (requires Tor daemon on localhost:9050).
     ///
-    /// DNS resolution is performed through the proxy (`socks5h://`): no name is
+    /// In Tor mode nab applies its address policy to IP literals and leaves
+    /// hostname resolution to the Tor daemon (`socks5h://`): no name is
     /// resolved on this machine. Tor fails closed: if the Tor client cannot be
     /// built or Tor is unreachable the call is an error, never a direct
     /// connection. Site-specific readers are not used over Tor (some open their
