@@ -414,11 +414,13 @@ fn title_cut(heading: &str, max_bytes: usize) -> Option<String> {
 /// is still exactly one paragraph, cut at whitespace.
 ///
 /// Candidate cut points come from the original paragraph's inline events: a
-/// cut never falls inside a code span or inline HTML. A cut is accepted only
+/// cut never falls inside a code span, inline HTML, a link, an image or an
+/// emphasis span, so each of those stays whole. A cut is accepted only
 /// if its prefix re-parses as exactly one paragraph, which refuses a prefix
 /// that would turn into a link reference definition or open a fence. At most
 /// [`CUT_TRIES`] prefixes are re-parsed, longest first; then the paragraph
-/// is dropped. Open emphasis and links stay confined to this paragraph.
+/// is dropped. A pair of inline HTML tags with text between them is two
+/// separate spans, so a cut can still fall between the tags.
 ///
 /// Returns `None` when no prefix is long enough to be worth showing.
 fn split_prefix(text: &str, limit: usize) -> Option<String> {
@@ -448,13 +450,22 @@ fn split_prefix(text: &str, limit: usize) -> Option<String> {
     None
 }
 
-/// Byte ranges of the code spans and inline HTML in the paragraph `text`.
+/// Byte ranges of the inline constructs in the paragraph `text` that a cut
+/// must not split: code spans, inline HTML, links, images, emphasis and strong
+/// emphasis. Their boundaries are the only cut points that keep each whole.
 fn inline_spans(text: &str) -> Vec<std::ops::Range<usize>> {
-    use pulldown_cmark::{Event, Options, Parser};
+    use pulldown_cmark::{Event, Options, Parser, Tag};
 
     Parser::new_ext(text, Options::ENABLE_TABLES)
         .into_offset_iter()
-        .filter(|(event, _)| matches!(event, Event::Code(_) | Event::InlineHtml(_)))
+        .filter(|(event, _)| match event {
+            Event::Code(_) | Event::InlineHtml(_) => true,
+            Event::Start(tag) => matches!(
+                tag,
+                Tag::Link { .. } | Tag::Image { .. } | Tag::Emphasis | Tag::Strong
+            ),
+            _ => false,
+        })
         .map(|(_, range)| range)
         .collect()
 }
@@ -1213,6 +1224,21 @@ mod tests {
         assert!(result.truncated);
         assert_eq!(result.markdown.len(), 80);
         assert_eq!(result.shown_tokens, 20);
+    }
+
+    /// A cut never lands inside a link: the longest cut that fits would end
+    /// after `[one`, so it is refused and the cut before the link is taken.
+    #[test]
+    fn a_cut_never_splits_a_link() {
+        let text = format!(
+            "{}[one two three four](https://example.com/a) and more words after the link",
+            "start ".repeat(12)
+        );
+
+        let cut = split_prefix(&text, 20).expect("a cut before the link");
+
+        assert!(!cut.contains("[one"), "{cut:?}");
+        assert!(cut.ends_with("start"), "{cut:?}");
     }
 
     #[test]

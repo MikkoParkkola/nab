@@ -543,8 +543,18 @@ impl FetchTool {
             );
             let (diff_output, had_diff) = apply_diff(&self.url, &snapshot_text);
             // What is shown of the diff goes through the budget like any text.
+            // The page's counts do not describe the diff, so a cut diff says
+            // so in its own line, in front of it where nothing can swallow it.
+            let shown_diff = truncate_to_budget(&diff_output, max_tok);
             output.push('\n');
-            output.push_str(&truncate_to_budget(&diff_output, max_tok).markdown);
+            if shown_diff.truncated {
+                let _ = writeln!(
+                    output,
+                    "[diff truncated: shown {} of {} tokens]\n",
+                    shown_diff.shown_tokens, shown_diff.total_tokens
+                );
+            }
+            output.push_str(&shown_diff.markdown);
             had_diff
         } else {
             if self.body {
