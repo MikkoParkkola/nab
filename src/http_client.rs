@@ -2307,7 +2307,10 @@ pub(crate) fn redirect_failure(error: anyhow::Error, origin: &str) -> anyhow::Er
     if refused {
         return error;
     }
-    if error.chain().any(|cause| cause.is::<TooManyRedirects>()) {
+    if error
+        .chain()
+        .any(<(dyn std::error::Error + 'static)>::is::<TooManyRedirects>)
+    {
         return anyhow::anyhow!("too many redirects after the redirect target at {origin}");
     }
     anyhow::anyhow!("request failed for the redirect target at {origin}")
@@ -3038,7 +3041,7 @@ mod tests {
         .await;
         assert_eq!(response.cap_note(), None);
     }
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
