@@ -11,12 +11,14 @@
 //! - Configurable response body size cap (default 10 MB)
 //! - Cloudflare `text/markdown` support via `Accept` header
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
+use reqwest::cookie::CookieStore as _;
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap,
     ORIGIN, PROXY_AUTHORIZATION, REFERER,
@@ -29,11 +31,17 @@ use url::Url;
 use crate::fingerprint::{BrowserProfile, random_profile};
 use crate::ssrf::{self, DEFAULT_MAX_BODY_SIZE, DEFAULT_MAX_REDIRECTS, SsrfPolicy};
 
+#[cfg(test)]
+mod lookup_tests;
+
 /// `SOCKS5h` proxy URL for the Tor anonymity network.
 ///
 /// The `socks5h` scheme routes DNS through the proxy, preventing leaks to the
 /// local resolver that would reveal the destination to the ISP.
 pub const TOR_PROXY_URL: &str = "socks5h://127.0.0.1:9050";
+
+#[cfg(test)]
+mod tor_tests;
 
 /// HTTP client with all acceleration features
 pub struct AcceleratedClient {
@@ -540,6 +548,65 @@ fn new_jar() -> Arc<reqwest::cookie::Jar> {
     Arc::new(reqwest::cookie::Jar::default())
 }
 
+/// The jars of one redirect chain by scheme and effective port.
+type JarsBySchemeAndPort = HashMap<(String, Option<u16>), Arc<reqwest::cookie::Jar>>;
+
+/// The cookie jars of one redirect chain, one per scheme and effective port:
+/// reqwest's cookie rules look at domain, path and `Secure`, never at the
+/// port, so one jar for the whole chain would hand a cookie set by `host:8443`
+/// to another service on `host:9000`.
+struct ChainJars {
+    jars: std::sync::Mutex<JarsBySchemeAndPort>,
+}
+
+impl ChainJars {
+    fn new() -> Self {
+        Self {
+            jars: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The jar for `url`'s scheme and port (a default port counts as itself).
+    fn jar_for(&self, url: &Url) -> Arc<reqwest::cookie::Jar> {
+        let key = (url.scheme().to_owned(), url.port_or_known_default());
+        let mut jars = self
+            .jars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(jars.entry(key).or_insert_with(new_jar))
+    }
+}
+
+/// The `Cookie` header of one hop: the caller's own cookies of names the jar
+/// does not hold, then the jar's cookies in their order. A server's update of
+/// a cookie replaces every caller value of that name; two jar cookies of one
+/// name (set for different paths) both stay. `None` when there is nothing to
+/// send.
+fn compose_cookie_header(caller: Option<&str>, jar: Option<&str>) -> Option<String> {
+    let pairs = |header: Option<&str>| -> Vec<String> {
+        header
+            .into_iter()
+            .flat_map(|header| header.split(';'))
+            .map(str::trim)
+            .filter(|pair| !pair.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let name = |pair: &str| {
+        pair.split_once('=')
+            .map_or(pair, |(name, _)| name)
+            .to_owned()
+    };
+    let from_jar = pairs(jar);
+    let jar_names: Vec<String> = from_jar.iter().map(|pair| name(pair)).collect();
+    let mut merged: Vec<String> = pairs(caller)
+        .into_iter()
+        .filter(|pair| !jar_names.contains(&name(pair)))
+        .collect();
+    merged.extend(from_jar);
+    (!merged.is_empty()).then(|| merged.join("; "))
+}
+
 impl AcceleratedClient {
     fn from_parts(
         client: Client,
@@ -772,6 +839,24 @@ impl AcceleratedClient {
             guard,
             redirects,
             &Route::Direct,
+            TransportMode::Http2Adaptive,
+            None,
+        )
+    }
+
+    /// Test support: the guarded Tor client ([`Route::Tor`]'s guard and
+    /// transport) with the SOCKS endpoint `socks_url` in place of
+    /// [`TOR_PROXY_URL`], so a fixture on an ephemeral port can stand in for Tor.
+    #[cfg(test)]
+    pub(crate) fn new_guarded_tor_at(
+        policy: SsrfPolicy,
+        redirects: Redirects,
+        socks_url: &str,
+    ) -> Result<Self> {
+        Self::with_guard(
+            SsrfGuard::new(policy, &Route::Tor),
+            redirects,
+            &Route::Proxy(socks_url.to_owned()),
             TransportMode::Http2Adaptive,
             None,
         )
@@ -1146,13 +1231,22 @@ impl AcceleratedClient {
     ) -> Result<SafeFetchResponse> {
         let initial_policy = options.ssrf_policy.clone();
         let redirect_policy = options.ssrf_policy.clone();
-        self.request_safe_gated(
+        // Each name is looked up off the runtime thread, under a deadline, and
+        // the check below runs on those very answers (none for Tor, which
+        // resolves nothing here).
+        let pre = PreLookup::default();
+        let lookup = self.tor_guard().is_none().then_some(&pre);
+        self.request_safe_noticed(
             url,
             options,
-            move |u: &Url| self.validate_first_url(u, &initial_policy),
-            move |u: &Url| self.validate_redirect_hop(u, &redirect_policy),
-            gate,
-            read_body,
+            move |u: &Url| self.validate_first_url_with(u, &initial_policy, lookup),
+            move |u: &Url| self.validate_redirect_hop_with(u, &redirect_policy, lookup),
+            HopRules {
+                gate,
+                read_body,
+                lookup,
+            },
+            &mut std::io::stderr(),
         )
         .await
     }
@@ -1184,6 +1278,7 @@ impl AcceleratedClient {
     /// The redirect loop of [`Self::request_safe`]: every hop is validated,
     /// then admitted by `gate`, then sent. `read_body` says whether the final
     /// body is read. The one-line notice about dropped headers goes to stderr.
+    #[cfg(test)]
     pub(crate) async fn request_safe_gated<V, R>(
         &self,
         url: &str,
@@ -1202,7 +1297,11 @@ impl AcceleratedClient {
             options,
             validate_url,
             validate_redirect_target,
-            HopRules { gate, read_body },
+            HopRules {
+                gate,
+                read_body,
+                lookup: None,
+            },
             &mut std::io::stderr(),
         )
         .await
@@ -1316,6 +1415,7 @@ impl AcceleratedClient {
             .map_err(|e| anyhow::anyhow!("Invalid URL '{url}': {e}"))?;
 
         // Validate initial URL against SSRF deny list
+        rules.prepare(&current_url).await;
         let mut pinned_addr = validate_url(&current_url)?;
         debug!(pinned = %pinned_addr, "SSRF validation passed for {current_url}");
         rules.gate.admit(&current_url).await?;
@@ -1324,16 +1424,48 @@ impl AcceleratedClient {
         let mut method = options.method.clone();
         let mut body = options.body.clone();
         let mut request_headers = options.headers.clone();
+        // The caller's own cookies travel with the chain while it stays on
+        // the origin it started on; the cookies a hop sets are kept per
+        // scheme and port for this one chain, whatever the caller sent.
+        // Every Cookie field of the caller, in order, as one list.
+        let mut caller_cookie = {
+            let fields: Vec<&str> = request_headers
+                .get_all(COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect();
+            (!fields.is_empty()).then(|| fields.join("; "))
+        };
+        let chain_jars = self.safe_client_config.is_some().then(ChainJars::new);
 
         loop {
+            let hop_jar = chain_jars.as_ref().map(|jars| jars.jar_for(&current_url));
             let (request_client, pinned) =
-                self.pinned_no_redirect_client(&current_url, pinned_addr)?;
+                self.pinned_no_redirect_client(&current_url, pinned_addr, hop_jar.clone())?;
             // The address a failed connection can be blamed on, when the
             // connection really goes to it.
             let resolved = pinned.then_some(pinned_addr);
+            let mut hop_headers = request_headers.clone();
+            if let Some(jar) = &hop_jar {
+                // reqwest adds jar cookies only when no Cookie header is set,
+                // so the hop's one header is composed here.
+                let from_jar = jar
+                    .cookies(&current_url)
+                    .and_then(|value| value.to_str().ok().map(str::to_owned));
+                match compose_cookie_header(caller_cookie.as_deref(), from_jar.as_deref())
+                    .and_then(|value| reqwest::header::HeaderValue::from_str(&value).ok())
+                {
+                    Some(value) => {
+                        hop_headers.insert(COOKIE, value);
+                    }
+                    None => {
+                        hop_headers.remove(COOKIE);
+                    }
+                }
+            }
             let mut request = request_client
                 .request(method.clone(), current_url.as_str())
-                .headers(request_headers.clone());
+                .headers(hop_headers);
 
             // Add Accept header preferring text/markdown (Cloudflare Markdown for Agents)
             if config.prefer_markdown && !request_headers.contains_key(ACCEPT) {
@@ -1406,12 +1538,16 @@ impl AcceleratedClient {
                     }
                     // Validate redirect target against SSRF deny list, then
                     // let the gate admit the hop
+                    rules.prepare(&next_url).await;
                     pinned_addr = validate_redirect_target(&next_url)?;
                     rules.gate.admit(&next_url).await?;
                     debug!("Redirect hop {redirect_count}: {current_url} -> {next_url}");
                     // A hop that leaves the origin sends none of the caller's
                     // headers on (a 307/308 body keeps only the ones describing it).
                     let resends_body = body.is_some() && !should_redirect_with_get(status, &method);
+                    if !same_origin(&current_url, &next_url) {
+                        caller_cookie = None;
+                    }
                     if let Some(hop) = drop_caller_headers_cross_origin(
                         &mut request_headers,
                         &current_url,
@@ -1479,33 +1615,94 @@ impl AcceleratedClient {
     /// Vet the first URL of a request: the address it will connect to (the
     /// one the connection is pinned to). Through Tor only the scheme and an
     /// IP-literal host are checked, and no name is resolved here.
+    #[cfg(test)]
     pub(crate) fn validate_first_url(
         &self,
         url: &Url,
         policy: &SsrfPolicy,
     ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+        self.validate_first_url_with(url, policy, None)
+    }
+
+    /// Vets the first URL on the answer `lookup` prepared for the name, when
+    /// there is one.
+    fn validate_first_url_with(
+        &self,
+        url: &Url,
+        policy: &SsrfPolicy,
+        lookup: Option<&PreLookup>,
+    ) -> std::result::Result<SocketAddr, crate::error::NabError> {
         if self.tor_guard().is_some() {
             return literals_only(url, policy);
         }
-        ssrf::validate_url_with_policy(url, policy)
+        match lookup {
+            Some(pre) => ssrf::validate_url_with_lookup(url, policy, |h, p| pre.take(h, p)),
+            None => ssrf::validate_url_with_policy(url, policy),
+        }
     }
 
     /// Vet a redirect target the same way.
+    #[cfg(test)]
     pub(crate) fn validate_redirect_hop(
         &self,
         url: &Url,
         policy: &SsrfPolicy,
     ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+        self.validate_redirect_hop_with(url, policy, None)
+    }
+
+    /// Vets a redirect target on the answer `lookup` prepared.
+    fn validate_redirect_hop_with(
+        &self,
+        url: &Url,
+        policy: &SsrfPolicy,
+        lookup: Option<&PreLookup>,
+    ) -> std::result::Result<SocketAddr, crate::error::NabError> {
         if self.tor_guard().is_some() {
             return literals_only(url, policy);
         }
-        validate_redirect_target_and_pin_with_policy(url, policy)
+        match lookup {
+            Some(pre) => {
+                validate_redirect_target_and_pin_with_lookup(url, policy, |h, p| pre.take(h, p))
+            }
+            None => validate_redirect_target_and_pin_with_policy(url, policy),
+        }
     }
 
     /// Get the underlying reqwest client
     #[must_use]
     pub fn inner(&self) -> &Client {
         &self.client
+    }
+
+    /// The client a request that carries a credential goes on: the credential
+    /// POST's own redirect-free twin, on this client's network path, cookie
+    /// store and TLS. For a named session `url` is first approved under the
+    /// SSRF policy; a direct connection is then pinned to the approved
+    /// address (a request a proxy carries is approved, not pinned: the proxy
+    /// resolves the host itself).
+    ///
+    /// `Ok(None)` means this client cannot carry a credential: it was made
+    /// from reqwest clients the caller supplied, whose redirect policy and
+    /// default headers are unknown, so the caller sends without one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the SSRF policy refuses `url`; the caller must not send
+    /// the request on another route.
+    pub(crate) fn credential_client(&self, url: &Url) -> Result<Option<Client>> {
+        let SecretTwin::Built(post) = &self.secret_twin else {
+            return Ok(None);
+        };
+        match post.approve(url)? {
+            Some(addr) => {
+                let host = url
+                    .host_str()
+                    .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
+                post.client(Some((host, addr))).map(Some)
+            }
+            None => post.client(None).map(Some),
+        }
     }
 
     /// The redirect-free client for one hop of [`Self::request_safe`], pinned
@@ -1523,6 +1720,7 @@ impl AcceleratedClient {
         &self,
         url: &Url,
         pinned_addr: SocketAddr,
+        jar: Option<Arc<reqwest::cookie::Jar>>,
     ) -> Result<(Client, bool)> {
         let host = url
             .host_str()
@@ -1531,7 +1729,7 @@ impl AcceleratedClient {
             (Some(config), _) => Ok((
                 config.build(
                     reqwest::redirect::Policy::none(),
-                    None,
+                    jar,
                     Some((host, pinned_addr)),
                 )?,
                 connection_is_pinned(
@@ -1664,6 +1862,16 @@ pub(crate) fn validate_redirect_target_and_pin_with_policy(
     url: &Url,
     policy: &SsrfPolicy,
 ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+    validate_redirect_target_and_pin_with_lookup(url, policy, ssrf::blocking_lookup)
+}
+
+/// [`validate_redirect_target_and_pin_with_policy`] with the name lookup
+/// passed in.
+fn validate_redirect_target_and_pin_with_lookup(
+    url: &Url,
+    policy: &SsrfPolicy,
+    lookup: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+) -> std::result::Result<SocketAddr, crate::error::NabError> {
     match url.scheme() {
         "http" | "https" => {}
         scheme => {
@@ -1673,7 +1881,7 @@ pub(crate) fn validate_redirect_target_and_pin_with_policy(
         }
     }
 
-    ssrf::validate_url_with_policy(url, policy)
+    ssrf::validate_url_with_lookup(url, policy, lookup)
 }
 
 pub(crate) fn should_redirect_with_get(status: StatusCode, method: &Method) -> bool {
@@ -1735,6 +1943,95 @@ pub(crate) enum ReadBody {
 struct HopRules<'a> {
     gate: &'a dyn HopGate,
     read_body: ReadBody,
+    /// The lookups run ahead of each hop's check, when the request resolves
+    /// names here at all (not through Tor).
+    lookup: Option<&'a PreLookup>,
+}
+
+impl HopRules<'_> {
+    /// Looks the name of `url` up, if this request resolves names here.
+    async fn prepare(&self, url: &Url) {
+        if let Some(lookup) = self.lookup {
+            lookup.prepare(url).await;
+        }
+    }
+}
+
+/// How long one name lookup may take: past it the name is refused.
+const LOOKUP_DEADLINE: Duration = ssrf::LOOKUP_DEADLINE;
+
+/// The answer of the one name lookup a hop's check is about to use. The
+/// lookup runs on its own thread under a permit of a process-wide pool and
+/// [`LOOKUP_DEADLINE`] (see [`ssrf::lookup_within`]), so a slow or dead
+/// resolver neither stalls the runtime nor outlasts the caller's deadline nor
+/// piles up threads; the SSRF check then runs on this very answer and the
+/// connection is pinned to the address that check approved: one lookup per
+/// hop, and the checked address is the dialled one.
+/// What a hop's lookup found: the name and port asked, and the answer.
+type Prepared = (String, u16, std::io::Result<Vec<SocketAddr>>);
+
+struct PreLookup {
+    pool: Arc<tokio::sync::Semaphore>,
+    slot: std::sync::Mutex<Option<Prepared>>,
+}
+
+impl Default for PreLookup {
+    fn default() -> Self {
+        Self::with_pool(Arc::clone(ssrf::lookup_pool()))
+    }
+}
+
+impl PreLookup {
+    /// A lookup that draws its permits from `pool` (tests use their own).
+    fn with_pool(pool: Arc<tokio::sync::Semaphore>) -> Self {
+        Self {
+            pool,
+            slot: std::sync::Mutex::new(None),
+        }
+    }
+
+    async fn prepare(&self, url: &Url) {
+        self.prepare_within(url, LOOKUP_DEADLINE).await;
+    }
+
+    /// [`Self::prepare`] with the deadline passed in.
+    async fn prepare_within(&self, url: &Url, deadline: Duration) {
+        // An IP literal needs no lookup; a scheme the check refuses gets none.
+        let Some(url::Host::Domain(name)) = url.host() else {
+            return;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        let host = name.to_owned();
+        let answer = ssrf::lookup_within(&self.pool, host.clone(), port, deadline).await;
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((host, port, answer));
+    }
+
+    /// The lookup a check asks for: the answer prepared for this name. A name
+    /// nothing prepared is refused: the check never falls back to a lookup on
+    /// the runtime thread.
+    fn take(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.take() {
+            Some((name, asked, answer)) if name.eq_ignore_ascii_case(host) && asked == port => {
+                answer
+            }
+            other => {
+                *slot = other;
+                Err(std::io::Error::other(format!(
+                    "no lookup was prepared for {host}:{port}"
+                )))
+            }
+        }
+    }
 }
 
 impl HopRules<'static> {
@@ -1744,6 +2041,7 @@ impl HopRules<'static> {
         Self {
             gate: &NoGate,
             read_body: ReadBody::Always,
+            lookup: None,
         }
     }
 }
@@ -4204,6 +4502,583 @@ mod tests {
             .unwrap()
             .parse()
             .expect("test server address")
+    }
+
+    // ─── MIK-11408: one cookie jar per redirect chain ─────────────────────
+
+    /// A guarded client whose hops are pinned to the fixture addresses.
+    fn chain_client(admit: &[SocketAddr]) -> AcceleratedClient {
+        AcceleratedClient::new_guarded_for_test(
+            SsrfPolicy::deny_all(),
+            Redirects::NoFollow,
+            Arc::new(|_: &str| Vec::new()),
+            admit.to_vec(),
+        )
+        .expect("guarded client")
+    }
+
+    /// Every host name of the chain is the one fixture.
+    fn pin_all(
+        addr: SocketAddr,
+    ) -> impl Fn(&Url) -> std::result::Result<SocketAddr, NabError> + Clone {
+        move |_: &Url| Ok(addr)
+    }
+
+    /// The `Host` header of a request, lower-cased, with its port.
+    fn host_of(request: &str) -> String {
+        request
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("host:")
+                    .map(|host| host.trim().to_owned())
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_cookie_a_redirect_sets_reaches_the_next_hop() {
+        let (base, server) = spawn_test_server(2, |request| {
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect_setting_cookie("/next", "k=1; Path=/")
+            } else {
+                assert!(request.contains("k=1"), "cookie missing: {request}");
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let response = client
+            .request_safe_with_validators(
+                &format!("http://jar.test:{}/start", addr.port()),
+                SafeRequestOptions::default(),
+                pin_all(addr),
+                pin_all(addr),
+            )
+            .await
+            .expect("the chain is followed");
+        assert_eq!(response.text_lossy(), "done");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_chain_starts_with_an_empty_jar() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(4, move |request| {
+            seen_by_server.lock().unwrap().push(request.clone());
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect_setting_cookie("/next", "k=1; Path=/")
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        for _ in 0..2 {
+            client
+                .request_safe_with_validators(
+                    &format!("http://jar.test:{}/start", addr.port()),
+                    SafeRequestOptions::default(),
+                    pin_all(addr),
+                    pin_all(addr),
+                )
+                .await
+                .expect("the chain is followed");
+        }
+        server.await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen[2].contains("k=1"),
+            "the first chain's cookie: {}",
+            seen[2]
+        );
+    }
+
+    /// A cookie for the parent domain, set on `a.site.test`, goes to
+    /// `b.site.test` (same scheme and port) and never to another site.
+    #[tokio::test]
+    async fn a_parent_domain_cookie_reaches_a_sibling_host_and_no_other_site() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(3, move |request| {
+            seen_by_server.lock().unwrap().push(request.clone());
+            let host = host_of(&request);
+            let port = host.rsplit(':').next().unwrap_or("0").to_owned();
+            if host.starts_with("a.site.test") {
+                TestResponse::redirect_setting_cookie(
+                    &format!("http://b.site.test:{port}/two"),
+                    "k=1; Domain=site.test; Path=/",
+                )
+            } else if host.starts_with("b.site.test") {
+                TestResponse::redirect(&format!("http://other.test:{port}/three"))
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        client
+            .request_safe_with_validators(
+                &format!("http://a.site.test:{}/start", addr.port()),
+                SafeRequestOptions::default(),
+                pin_all(addr),
+                pin_all(addr),
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen[1].contains("k=1"),
+            "the sibling host got no cookie: {}",
+            seen[1]
+        );
+        assert!(
+            !seen[2].contains("k=1"),
+            "another site got the cookie: {}",
+            seen[2]
+        );
+    }
+
+    /// One plain GET of `url` on `client`, every host name of it served by `addr`.
+    async fn chain_get(client: &AcceleratedClient, addr: SocketAddr, url: &str) -> Result<()> {
+        let pin = pin_all(addr);
+        client
+            .request_safe_with_validators(url, SafeRequestOptions::default(), pin.clone(), pin)
+            .await
+            .map(|_| ())
+    }
+
+    /// A hop gate that asks for `/robots.txt` of each new host the way the
+    /// robots gate does: a request of its own on the same client.
+    struct RobotsLikeGate<'a> {
+        client: &'a AcceleratedClient,
+        addr: SocketAddr,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl HopGate for RobotsLikeGate<'_> {
+        fn admit<'a>(&'a self, url: &'a Url) -> futures::future::BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let host = url.host_str().unwrap_or_default().to_owned();
+                let first_visit = {
+                    let mut asked = self.asked.lock().unwrap();
+                    let new = !asked.contains(&host);
+                    if new {
+                        asked.push(host.clone());
+                    }
+                    new
+                };
+                if first_visit {
+                    let robots = format!("http://{host}:{}/robots.txt", self.addr.port());
+                    chain_get(self.client, self.addr, &robots).await?;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// Every `name=value` pair the request sent, from all of its Cookie header
+    /// fields, lower-cased and sorted.
+    fn cookie_pairs(request: &str) -> Vec<String> {
+        let mut pairs: Vec<String> = request
+            .lines()
+            .filter_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("cookie:")
+                    .map(str::to_owned)
+            })
+            .flat_map(|fields| {
+                fields
+                    .split(';')
+                    .map(|pair| pair.trim().to_owned())
+                    .filter(|pair| !pair.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    /// MIK-11408.JAR.3: a robots.txt request made beside a redirect chain has a
+    /// jar of its own. The chain's cookies are not sent to it, and its cookies
+    /// are not sent on the chain, whether they were set before the chain's jar
+    /// was made (`r`) or while the chain was running (`s`).
+    #[tokio::test]
+    async fn a_robots_request_and_a_redirect_chain_do_not_share_cookies() {
+        // (host, request line, cookie pairs) of every request, in arrival order.
+        type Seen = Vec<(String, String, Vec<String>)>;
+        let log = Arc::new(Mutex::new(Seen::new()));
+        let log_of_server = Arc::clone(&log);
+        let (base, server) = spawn_test_server(6, move |request| {
+            let host = host_of(&request);
+            let line = request.lines().next().unwrap_or_default().to_owned();
+            log_of_server.lock().unwrap().push((
+                host.clone(),
+                line.clone(),
+                cookie_pairs(&request),
+            ));
+            let site = "Domain=site.test; Path=/";
+            if line.starts_with("GET /robots.txt ") && host.starts_with("a.site.test") {
+                TestResponse::redirect_setting_cookie("/robots-a.txt", &format!("r=1; {site}"))
+            } else if line.starts_with("GET /robots.txt ") {
+                // The sibling host's robots request sets a cookie of its own
+                // while the page chain is running.
+                TestResponse::redirect_setting_cookie("/robots-b.txt", &format!("s=1; {site}"))
+            } else if line.starts_with("GET /robots-") {
+                TestResponse::ok("User-agent: *\nAllow: /\n", "text/plain")
+            } else if line.starts_with("GET /start ") {
+                let port = host.split(':').nth(1).unwrap_or("0");
+                TestResponse::redirect_setting_cookie(
+                    &format!("http://b.site.test:{port}/page"),
+                    &format!("c=1; {site}"),
+                )
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let client = chain_client(&[addr_of(&base)]);
+        let addr = addr_of(&base);
+        let gate = RobotsLikeGate {
+            client: &client,
+            addr,
+            asked: Mutex::new(Vec::new()),
+        };
+        let pin = pin_all(addr);
+        client
+            .request_safe_gated(
+                &format!("http://a.site.test:{}/start", addr.port()),
+                SafeRequestOptions::default(),
+                pin.clone(),
+                pin,
+                &gate,
+                ReadBody::Always,
+            )
+            .await
+            .expect("the page chain finished");
+        // A robots request that never came would leave the server waiting:
+        // bound the wait and show what did arrive.
+        let finished = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert!(
+            finished.is_ok(),
+            "the fixture server never saw all its requests: {:?}",
+            log.lock().unwrap()
+        );
+        let log = log.lock().unwrap();
+        let pairs_on = |line: &str, host: &str| {
+            log.iter()
+                .find(|(h, l, _)| h.starts_with(host) && l.starts_with(line))
+                .unwrap_or_else(|| panic!("no request {line} on {host}: {log:?}"))
+                .2
+                .clone()
+        };
+        // Each robots request carries its own cookies and no others ...
+        assert!(
+            pairs_on("GET /robots.txt ", "a.site.test").is_empty(),
+            "{log:?}"
+        );
+        assert_eq!(
+            pairs_on("GET /robots-a.txt ", "a.site.test"),
+            ["r=1"],
+            "{log:?}"
+        );
+        assert!(
+            pairs_on("GET /robots.txt ", "b.site.test").is_empty(),
+            "{log:?}"
+        );
+        assert_eq!(
+            pairs_on("GET /robots-b.txt ", "b.site.test"),
+            ["s=1"],
+            "{log:?}"
+        );
+        // ... and the page chain carries its own and no others.
+        assert!(pairs_on("GET /start ", "a.site.test").is_empty(), "{log:?}");
+        assert_eq!(pairs_on("GET /page ", "b.site.test"), ["c=1"], "{log:?}");
+    }
+
+    /// The same host name on another port is another service.
+    #[tokio::test]
+    async fn a_cookie_does_not_go_to_another_port_of_the_same_host() {
+        let (other_base, other_server) = spawn_test_server(1, |request| {
+            assert!(!request.contains("k=1"), "cookie crossed a port: {request}");
+            TestResponse::ok("other service", "text/plain")
+        })
+        .await;
+        let other = addr_of(&other_base);
+        let (base, server) = spawn_test_server(1, move |_| {
+            TestResponse::redirect_setting_cookie(
+                &format!("http://same.test:{}/next", other.port()),
+                "k=1; Path=/",
+            )
+        })
+        .await;
+        let first = addr_of(&base);
+        let by_port = move |url: &Url| {
+            if url.port() == Some(other.port()) {
+                Ok(other)
+            } else {
+                Ok(first)
+            }
+        };
+        let client = chain_client(&[first, other]);
+        client
+            .request_safe_with_validators(
+                &format!("http://same.test:{}/start", first.port()),
+                SafeRequestOptions::default(),
+                by_port,
+                by_port,
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        other_server.await.unwrap();
+    }
+
+    #[test]
+    fn the_jars_of_a_chain_are_split_by_scheme_and_port() {
+        let jars = ChainJars::new();
+        let jar = |url: &str| jars.jar_for(&url.parse().unwrap());
+        assert!(Arc::ptr_eq(
+            &jar("http://h.test/a"),
+            &jar("http://other.test:80/b")
+        ));
+        assert!(!Arc::ptr_eq(
+            &jar("http://h.test/"),
+            &jar("http://h.test:8443/")
+        ));
+        assert!(!Arc::ptr_eq(
+            &jar("http://h.test/"),
+            &jar("https://h.test/")
+        ));
+        assert!(Arc::ptr_eq(
+            &jar("https://h.test/"),
+            &jar("https://sub.h.test:443/")
+        ));
+    }
+
+    #[test]
+    fn a_hop_sends_the_callers_cookies_and_the_jars_with_the_jars_winning() {
+        assert_eq!(
+            compose_cookie_header(Some("a=1; b=2"), Some("b=9; c=3")).as_deref(),
+            Some("a=1; b=9; c=3")
+        );
+        assert_eq!(
+            compose_cookie_header(None, Some("c=3")).as_deref(),
+            Some("c=3")
+        );
+        assert_eq!(
+            compose_cookie_header(Some("a=1"), None).as_deref(),
+            Some("a=1")
+        );
+        assert_eq!(compose_cookie_header(None, None), None);
+    }
+
+    #[test]
+    fn jar_cookies_of_one_name_stay_apart_and_replace_every_caller_value_of_it() {
+        // Two cookies of one name (different paths) both go, in the jar's order.
+        assert_eq!(
+            compose_cookie_header(Some("a=1"), Some("b=9; b=8; c=3")).as_deref(),
+            Some("a=1; b=9; b=8; c=3")
+        );
+        // Every caller value of a name the jar holds is dropped, none is left
+        // beside the jar's.
+        assert_eq!(
+            compose_cookie_header(Some("b=1; a=2; b=7"), Some("b=9")).as_deref(),
+            Some("a=2; b=9")
+        );
+    }
+
+    #[test]
+    fn http_and_https_on_one_explicit_port_have_different_jars() {
+        let jars = ChainJars::new();
+        let jar = |url: &str| jars.jar_for(&url.parse().unwrap());
+        assert!(!Arc::ptr_eq(
+            &jar("http://h.test:8443/"),
+            &jar("https://h.test:8443/")
+        ));
+    }
+
+    #[tokio::test]
+    async fn every_caller_cookie_header_field_is_read() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(2, move |request| {
+            seen_by_server
+                .lock()
+                .unwrap()
+                .push(request.to_ascii_lowercase());
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect_setting_cookie("/next", "k=1; Path=/")
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let mut headers = HeaderMap::new();
+        headers.append(reqwest::header::COOKIE, "sid=one".parse().unwrap());
+        headers.append(reqwest::header::COOKIE, "tok=two".parse().unwrap());
+        client
+            .request_safe_with_validators(
+                &format!("http://jar.test:{}/start", addr.port()),
+                SafeRequestOptions {
+                    headers,
+                    ..SafeRequestOptions::default()
+                },
+                pin_all(addr),
+                pin_all(addr),
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        let seen = seen.lock().unwrap();
+        for hop in 0..2 {
+            assert!(
+                seen[hop].contains("sid=one") && seen[hop].contains("tok=two"),
+                "hop {hop} lost a Cookie field: {}",
+                seen[hop]
+            );
+        }
+        assert!(seen[1].contains("k=1"), "{}", seen[1]);
+    }
+
+    /// Every Cookie field the caller sent goes on the first hop, and none of
+    /// them goes to another site.
+    #[tokio::test]
+    async fn no_caller_cookie_field_follows_a_cross_origin_redirect() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(2, move |request| {
+            seen_by_server
+                .lock()
+                .unwrap()
+                .push(request.to_ascii_lowercase());
+            let host = host_of(&request);
+            if host.starts_with("a.site.test") {
+                let port = host.rsplit(':').next().unwrap_or("0").to_owned();
+                TestResponse::redirect(&format!("http://other.test:{port}/two"))
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let mut headers = HeaderMap::new();
+        headers.append(reqwest::header::COOKIE, "sid=one".parse().unwrap());
+        headers.append(reqwest::header::COOKIE, "tok=two".parse().unwrap());
+        client
+            .request_safe_with_validators(
+                &format!("http://a.site.test:{}/start", addr.port()),
+                SafeRequestOptions {
+                    headers,
+                    ..SafeRequestOptions::default()
+                },
+                pin_all(addr),
+                pin_all(addr),
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen[0].contains("sid=one") && seen[0].contains("tok=two"),
+            "{}",
+            seen[0]
+        );
+        assert!(
+            !seen[1].contains("sid=one") && !seen[1].contains("tok=two"),
+            "a caller cookie crossed sites: {}",
+            seen[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_cookie_header_still_gets_the_cookies_a_redirect_sets() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(2, move |request| {
+            seen_by_server
+                .lock()
+                .unwrap()
+                .push(request.to_ascii_lowercase());
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect_setting_cookie("/next", "k=1; Path=/")
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::COOKIE, "sid=caller".parse().unwrap());
+        client
+            .request_safe_with_validators(
+                &format!("http://jar.test:{}/start", addr.port()),
+                SafeRequestOptions {
+                    headers,
+                    ..SafeRequestOptions::default()
+                },
+                pin_all(addr),
+                pin_all(addr),
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen[1].contains("sid=caller") && seen[1].contains("k=1"),
+            "the next hop's cookies: {}",
+            seen[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_update_of_a_cookie_the_caller_sent_wins_on_the_next_hop() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(2, move |request| {
+            seen_by_server
+                .lock()
+                .unwrap()
+                .push(request.to_ascii_lowercase());
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect_setting_cookie("/next", "sid=fresh; Path=/")
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::COOKIE, "sid=caller".parse().unwrap());
+        client
+            .request_safe_with_validators(
+                &format!("http://jar.test:{}/start", addr.port()),
+                SafeRequestOptions {
+                    headers,
+                    ..SafeRequestOptions::default()
+                },
+                pin_all(addr),
+                pin_all(addr),
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen[1].contains("sid=fresh") && !seen[1].contains("sid=caller"),
+            "the next hop's cookies: {}",
+            seen[1]
+        );
     }
 
     #[tokio::test]

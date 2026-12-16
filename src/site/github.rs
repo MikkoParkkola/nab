@@ -147,14 +147,10 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
     let api_url = format!("https://api.github.com/repos/{owner}/{repo}/readme");
     tracing::debug!("Fetching README from GitHub: {}", api_url);
 
-    let response = client
-        .inner()
-        .get(&api_url)
-        .header("User-Agent", "nab/0.5.0")
-        .header("Accept", "application/vnd.github.html+json")
-        .send()
-        .await
-        .context("Failed to fetch README from GitHub API")?;
+    let token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
+    let response = readme_get(client, &api_url, token.as_deref(), is_github_api_url).await?;
     let status = response.status().as_u16();
     let body = response
         .text()
@@ -162,6 +158,69 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
         .context("Failed to read README response body")?;
 
     readme_from_response(status, &body)
+}
+
+/// Whether `url` may carry `GITHUB_TOKEN`: `https://api.github.com` on port
+/// 443 with no userinfo. The token is bound to this URL, not to a reader: a
+/// rewrite that does not match would otherwise leave an arbitrary URL.
+pub(crate) fn is_github_api_url(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("api.github.com")
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+/// One README GET. The token is carried only where `may_carry` says the URL
+/// may have it and the client is one nab built (see
+/// [`AcceleratedClient::credential_client`]), on a client that follows no
+/// redirect; a redirect answer is repeated without the token through the
+/// ordinary client, which follows redirects as it always did.
+async fn readme_get(
+    client: &AcceleratedClient,
+    url: &str,
+    token: Option<&str>,
+    may_carry: fn(&url::Url) -> bool,
+) -> Result<reqwest::Response> {
+    let credentialed = match token {
+        Some(token) => match url::Url::parse(url).ok().filter(may_carry) {
+            // A refusal (the SSRF policy) is an error, never a reason to try
+            // the same URL on another route.
+            Some(parsed) => client.credential_client(&parsed)?.map(|http| (token, http)),
+            None => None,
+        },
+        None => None,
+    };
+    if let Some((token, http)) = credentialed {
+        let response = readme_builder(&http, url, Some(token))
+            .send()
+            .await
+            .context("Failed to fetch README from GitHub API")?;
+        if !response.status().is_redirection() {
+            return Ok(response);
+        }
+    }
+    readme_builder(client.inner(), url, None)
+        .send()
+        .await
+        .context("Failed to fetch README from GitHub API")
+}
+
+/// The README API request on `http`, with a bearer token when one is given
+/// (`bearer_auth` marks the value sensitive, so it never prints).
+fn readme_builder(
+    http: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let request = http
+        .get(url)
+        .header("User-Agent", "nab/0.5.0")
+        .header("Accept", "application/vnd.github.html+json");
+    match token {
+        Some(token) => request.bearer_auth(token),
+        None => request,
+    }
 }
 
 /// Heading permalink anchors and their icons; they are not README text.
@@ -373,5 +432,235 @@ mod tests {
         assert!(err.to_string().contains("404"), "{err}");
         let err = readme_from_response(403, rate_limited).unwrap_err();
         assert!(err.to_string().contains("403"), "{err}");
+    }
+
+    fn built_readme_request(token: Option<&str>) -> reqwest::Request {
+        let client = AcceleratedClient::new().unwrap();
+        readme_builder(
+            client.inner(),
+            "https://api.github.com/repos/o/r/readme",
+            token,
+        )
+        .build()
+        .unwrap()
+    }
+
+    #[test]
+    fn readme_request_sends_the_token_as_bearer_auth() {
+        let request = built_readme_request(Some("t0k"));
+        let auth = request.headers().get("authorization");
+        assert_eq!(auth.map(|v| v.to_str().unwrap()), Some("Bearer t0k"));
+    }
+
+    #[test]
+    fn only_a_client_nab_built_can_carry_the_token() {
+        let parsed = url::Url::parse("https://api.github.com/x").unwrap();
+        let built = AcceleratedClient::new().unwrap();
+        assert!(built.credential_client(&parsed).unwrap().is_some());
+        let callers = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .build()
+            .unwrap();
+        let opaque = AcceleratedClient::from_client(callers).unwrap();
+        assert!(opaque.credential_client(&parsed).unwrap().is_none());
+    }
+
+    #[test]
+    fn only_https_api_github_com_gets_the_token() {
+        for (url, expected) in [
+            ("https://api.github.com/repositories/1/readme", true),
+            ("https://api.github.com:443/repositories/1/readme", true),
+            ("https://API.GitHub.com/x", true),
+            ("https://api.github.com:8443/x", false),
+            ("http://api.github.com/x", false),
+            ("http://api.github.com:443/x", false),
+            ("https://api.github.com.evil.example/x", false),
+            ("https://evil@api.github.com/x", false),
+            ("https://user:pw@api.github.com/x", false),
+            ("https://api.github.com@evil.example/x", false),
+            ("https://github.com/x", false),
+        ] {
+            let parsed = url::Url::parse(url).unwrap();
+            assert_eq!(is_github_api_url(&parsed), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn readme_request_without_a_token_stays_anonymous() {
+        let request = built_readme_request(None);
+        assert!(request.headers().get("authorization").is_none());
+        assert_eq!(
+            request.headers().get("accept").map(|v| v.to_str().unwrap()),
+            Some("application/vnd.github.html+json")
+        );
+    }
+
+    const SENTINEL: &str = "sentinel-gh-token-7f3a";
+
+    type Heads = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A local server on a background thread. `/readme` is answered with a
+    /// redirect to `location`; every other path gets a short 200 page. The
+    /// raw head of each request is kept in the returned list.
+    fn serve_readme(location: String) -> (u16, Heads) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Heads::default();
+        let record = Heads::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw).into_owned();
+                let is_readme = head.starts_with("GET /readme ");
+                record.lock().unwrap().push(head);
+                let status_line = if is_readme { "302 Found" } else { "200 OK" };
+                let target = if is_readme {
+                    format!("Location: {location}\r\n")
+                } else {
+                    String::new()
+                };
+                let body = if is_readme { "" } else { "ok" };
+                let reply = format!(
+                    "HTTP/1.1 {status_line}\r\n{target}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    fn carries_token(head: &str) -> bool {
+        head.to_ascii_lowercase().contains(SENTINEL)
+    }
+
+    fn heads_of(seen: &Heads) -> Vec<String> {
+        seen.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_repeated_without_the_token() {
+        let (port, seen) = serve_readme("/final".to_string());
+        let client = AcceleratedClient::new().unwrap();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        let response = readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let heads = heads_of(&seen);
+        assert_eq!(heads.len(), 3, "{heads:?}");
+        assert!(carries_token(&heads[0]), "{heads:?}");
+        assert!(!heads[1..].iter().any(|h| carries_token(h)), "{heads:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cross_host_redirect_never_sees_the_token() {
+        let (other_port, other_seen) = serve_readme("/unused".to_string());
+        let (port, seen) = serve_readme(format!("http://127.0.0.1:{other_port}/final"));
+        let client = AcceleratedClient::new().unwrap();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .unwrap();
+        let others = heads_of(&other_seen);
+        assert_eq!(others.len(), 1, "{others:?}");
+        assert!(!carries_token(&others[0]), "{others:?}");
+        let heads = heads_of(&seen);
+        assert!(carries_token(&heads[0]), "{heads:?}");
+        assert!(!heads[1..].iter().any(|h| carries_token(h)), "{heads:?}");
+    }
+
+    #[tokio::test]
+    async fn no_token_goes_where_the_predicate_refuses() {
+        let (port, seen) = serve_readme("/final".to_string());
+        let client = AcceleratedClient::new().unwrap();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        readme_get(&client, &url, Some(SENTINEL), |_| false)
+            .await
+            .unwrap();
+        let heads = heads_of(&seen);
+        assert!(!heads.is_empty(), "no request reached the server");
+        assert!(!heads.iter().any(|h| carries_token(h)), "{heads:?}");
+    }
+
+    #[tokio::test]
+    async fn a_client_nab_did_not_build_sends_no_token() {
+        let (port, seen) = serve_readme("/final".to_string());
+        let callers = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .build()
+            .unwrap();
+        let client = AcceleratedClient::from_client(callers).unwrap();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .unwrap();
+        let heads = heads_of(&seen);
+        assert!(!heads.is_empty(), "no request reached the server");
+        assert!(!heads.iter().any(|h| carries_token(h)), "{heads:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_credential_client_sends_nothing() {
+        let (port, seen) = serve_readme("/final".to_string());
+        let url = format!("http://127.0.0.1:{port}/readme");
+        let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
+        let client = AcceleratedClient::from_session(&entry).unwrap();
+        let err = readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .expect_err("the approval refuses a loopback address");
+        let text = format!("{err:#}");
+        assert!(text.contains("SSRF blocked"), "{text}");
+        assert!(
+            err.chain().any(|cause| matches!(
+                cause.downcast_ref::<crate::error::NabError>(),
+                Some(crate::error::NabError::SsrfBlocked(_))
+            )),
+            "the typed SSRF refusal is missing from the chain: {text}"
+        );
+        assert!(!text.contains(SENTINEL), "{text}");
+        let heads = heads_of(&seen);
+        assert!(heads.is_empty(), "a request reached the server: {heads:?}");
+    }
+
+    #[derive(Clone, Default)]
+    struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_token_is_in_no_error_and_no_log_line() {
+        let sink = LogSink::default();
+        let store = std::sync::Arc::clone(&sink.0);
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let client = AcceleratedClient::new().unwrap();
+        let unreachable = "http://127.0.0.1:1/readme";
+        let err = readme_get(&client, unreachable, Some(SENTINEL), |_| true)
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:#}").contains(SENTINEL), "{err:#}");
+        let logged = String::from_utf8_lossy(&store.lock().unwrap()).into_owned();
+        assert!(!logged.contains(SENTINEL), "{logged}");
     }
 }
