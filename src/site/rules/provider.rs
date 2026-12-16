@@ -587,8 +587,20 @@ impl ApiRuleProvider {
         cookies: Option<&str>,
     ) -> Result<String> {
         let accept = self.config.request.accept.as_deref();
-        let request =
-            self.with_auth(self.rule_request(client, api_url, original_url, accept, cookies)?);
+        let request = match self.resolve_auth() {
+            // A credential goes on a client that follows no redirect, so it
+            // is never re-sent to wherever the answer points.
+            Some((name, value)) => self
+                .request_on(
+                    client.no_redirect_inner(),
+                    api_url,
+                    original_url,
+                    accept,
+                    cookies,
+                )
+                .header(name.as_str(), value.as_str()),
+            None => self.rule_request(client, api_url, original_url, accept, cookies)?,
+        };
         send_for_text(request, api_url).await
     }
 
@@ -604,7 +616,8 @@ impl ApiRuleProvider {
     /// - custom headers are configured for the primary API and may carry
     ///   credentials, so only the User-Agent goes to another origin; the rest
     ///   go only to the primary API's origin;
-    /// - auth is added by [`Self::with_auth`] to the primary request alone.
+    /// - auth is added by [`Self::fetch_body`] to the primary request alone,
+    ///   on a client that follows no redirect.
     fn rule_request(
         &self,
         client: &AcceleratedClient,
@@ -613,10 +626,23 @@ impl ApiRuleProvider {
         accept: Option<&str>,
         cookies: Option<&str>,
     ) -> Result<reqwest::RequestBuilder> {
-        let mut request = match self.config.request.client {
-            ClientKind::Standard => client.negotiating_client()?.get(url),
-            ClientKind::Default => client.inner().get(url),
+        let http = match self.config.request.client {
+            ClientKind::Standard => client.negotiating_client()?,
+            ClientKind::Default => std::borrow::Cow::Borrowed(client.inner()),
         };
+        Ok(self.request_on(&http, url, original_url, accept, cookies))
+    }
+
+    /// [`Self::rule_request`] on a given `http` client.
+    fn request_on(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        original_url: &str,
+        accept: Option<&str>,
+        cookies: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut request = http.get(url);
         if let Some(accept) = accept {
             request = request.header(reqwest::header::ACCEPT, accept);
         }
@@ -631,44 +657,44 @@ impl ApiRuleProvider {
         {
             request = request.header(reqwest::header::COOKIE, cookie_val);
         }
-        Ok(request)
+        request
     }
 
-    /// Add the rule's auth header to a primary request.
+    /// The rule's auth header (name, value) for a primary request.
     ///
     /// Auth injection is best-effort: when `request.auth` is set but the
     /// referenced env var is absent, the request proceeds without the auth
     /// header (unauthenticated access — correct for public APIs such as GitHub).
-    fn with_auth(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(auth_str) = &self.config.request.auth {
-            match AuthConfig::parse(auth_str) {
-                Ok(auth_cfg) => {
-                    if let Some((header_name, header_value)) = auth_cfg.resolve() {
-                        tracing::debug!(
-                            "ApiRuleProvider '{}': injecting auth header '{}'",
-                            self.config.site.name,
-                            header_name
-                        );
-                        request = request.header(header_name.as_str(), header_value.as_str());
-                    } else {
-                        tracing::debug!(
-                            "ApiRuleProvider '{}': env var '{}' not set, proceeding without auth",
-                            self.config.site.name,
-                            auth_cfg.env_var
-                        );
-                    }
-                }
-                Err(e) => {
-                    // Config was already validated at parse time; this branch is
-                    // unreachable in practice but defensive against stale configs.
-                    tracing::warn!(
-                        "ApiRuleProvider '{}': invalid auth config ignored: {e}",
-                        self.config.site.name
+    fn resolve_auth(&self) -> Option<(String, String)> {
+        let auth_str = self.config.request.auth.as_ref()?;
+        match AuthConfig::parse(auth_str) {
+            Ok(auth_cfg) => {
+                let resolved = auth_cfg.resolve();
+                if let Some((header_name, _)) = &resolved {
+                    tracing::debug!(
+                        "ApiRuleProvider '{}': injecting auth header '{}'",
+                        self.config.site.name,
+                        header_name
+                    );
+                } else {
+                    tracing::debug!(
+                        "ApiRuleProvider '{}': env var '{}' not set, proceeding without auth",
+                        self.config.site.name,
+                        auth_cfg.env_var
                     );
                 }
+                resolved
+            }
+            Err(e) => {
+                // Config was already validated at parse time; this branch is
+                // unreachable in practice but defensive against stale configs.
+                tracing::warn!(
+                    "ApiRuleProvider '{}': invalid auth config ignored: {e}",
+                    self.config.site.name
+                );
+                None
             }
         }
-        request
     }
 }
 
@@ -699,10 +725,17 @@ fn same_site(a: &str, b: &str) -> bool {
 /// Send `request` and return its body; an HTTP error status is an error
 /// that keeps the status (see [`refusal_status`]).
 async fn send_for_text(request: reqwest::RequestBuilder, url: &str) -> Result<String> {
-    request
+    let response = request
         .send()
         .await
-        .with_context(|| format!("request failed for '{url}'"))?
+        .with_context(|| format!("request failed for '{url}'"))?;
+    if response.status().is_redirection() {
+        bail!(
+            "'{url}' answered HTTP {} (a redirect); credentials are not re-sent to another URL",
+            response.status().as_u16()
+        );
+    }
+    response
         .error_for_status()
         .with_context(|| format!("HTTP error for '{url}'"))?
         .text()

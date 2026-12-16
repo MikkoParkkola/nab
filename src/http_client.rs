@@ -1328,6 +1328,12 @@ impl AcceleratedClient {
         &self.client
     }
 
+    /// The client that never follows a redirect: for requests that carry a
+    /// credential, which must not be re-sent to wherever a redirect points.
+    pub(crate) fn no_redirect_inner(&self) -> &Client {
+        &self.no_redirect_client
+    }
+
     /// The redirect-free client for one hop of [`Self::request_safe`], pinned
     /// to the address the SSRF check approved. A named session's client has
     /// no transport spec of its own: its hop client is the session's twin

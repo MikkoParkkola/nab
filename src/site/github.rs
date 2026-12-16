@@ -147,7 +147,9 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
     let api_url = format!("https://api.github.com/repos/{owner}/{repo}/readme");
     tracing::debug!("Fetching README from GitHub: {}", api_url);
 
-    let token = std::env::var("GITHUB_TOKEN").ok();
+    let token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty());
     let response = readme_request(client, &api_url, token.as_deref())
         .send()
         .await
@@ -162,13 +164,22 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
 }
 
 /// The README API request; `token` is the optional `GITHUB_TOKEN`.
+///
+/// The token goes only to `https://api.github.com`, and on a client that does
+/// not follow redirects: a redirect answer is an error here, so the token
+/// never reaches another URL. Anonymous requests follow redirects as usual.
 fn readme_request(
     client: &AcceleratedClient,
     api_url: &str,
     token: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    let request = client
-        .inner()
+    let to_github_api = url::Url::parse(api_url)
+        .is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some("api.github.com"));
+    let (http, token) = match token {
+        Some(token) if to_github_api => (client.no_redirect_inner(), Some(token)),
+        _ => (client.inner(), None),
+    };
+    let request = http
         .get(api_url)
         .header("User-Agent", "nab/0.5.0")
         .header("Accept", "application/vnd.github.html+json");
