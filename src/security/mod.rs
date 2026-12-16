@@ -24,13 +24,14 @@
 //! strict with `NAB_WEBMCP_STRICT=true` plus an explicit
 //! `NAB_WEBMCP_OPT_IN` allow-list.
 
+pub(crate) mod decoded_views;
 pub mod fetch_yara;
 pub mod ingestion_guard;
 pub mod yara_engine;
 
 pub use fetch_yara::{
     guard_fetch_bytes, guard_fetch_output, guard_fetch_output_with_config,
-    guard_fetch_output_with_notice,
+    guard_fetch_output_with_notice, guard_server_url,
 };
 pub use ingestion_guard::{
     DetectionReport, DirectiveKind, IngestionGuardError, IngestionPolicy, Sample, Severity, detect,
