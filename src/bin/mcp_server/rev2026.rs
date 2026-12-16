@@ -430,7 +430,7 @@ mod skill_tests {
         assert_eq!(result["cacheScope"], "public");
         assert_eq!(result["ttlMs"], 0);
         assert_eq!(result["skills"], json!([crate::skills::entry()]));
-        assert!(result["skills"][0]["uri"] == SKILL_URI);
+        assert_eq!(result["skills"][0]["uri"], SKILL_URI);
     }
 
     #[tokio::test]
