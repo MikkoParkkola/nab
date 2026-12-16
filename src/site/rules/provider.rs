@@ -597,6 +597,21 @@ impl ApiRuleProvider {
         .await
     }
 
+    /// The request that carries `auth` to `api_url` on `http`.
+    fn credentialed_request(
+        &self,
+        http: &reqwest::Client,
+        api_url: &str,
+        original_url: &str,
+        accept: Option<&str>,
+        cookies: Option<&str>,
+        auth: &ResolvedAuth,
+    ) -> Result<reqwest::RequestBuilder> {
+        Ok(self
+            .request_on(http, api_url, original_url, accept, cookies)
+            .header(auth.name.as_str(), auth.value.as_str()))
+    }
+
     /// [`Self::fetch_body`] with the resolved credential and the URL check
     /// passed in, so a test needs no environment variable.
     ///

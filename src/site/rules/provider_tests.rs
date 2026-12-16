@@ -2534,16 +2534,10 @@ async fn serve_redirect(location: String) -> (u16, std::sync::Arc<std::sync::Mut
     (port, seen)
 }
 
-/// The rule's primary fetch against `http://127.0.0.1:{port}/api`, with a
-/// resolved fixture credential (no environment): the body, or the error text
-/// (the whole chain).
-async fn credentialed_fetch(
-    port: u16,
-    client: &AcceleratedClient,
-    github_token: bool,
-    may_carry: fn(&url::Url) -> bool,
-) -> Result<String, String> {
-    let p = make_provider(
+/// A rule whose auth source is `env:GITHUB_TOKEN`; `extra` is more lines for
+/// its `[request]` table.
+fn auth_provider(extra: &str) -> ApiRuleProvider {
+    make_provider(&format!(
         r#"
 [site]
 name = "redirect-auth"
@@ -2555,20 +2549,46 @@ to = "$1/api"
 
 [request]
 auth = "env:GITHUB_TOKEN"
+{extra}
 
 [json]
 title = ".title"
 
 [template]
-format = "{title}"
-"#,
-    );
-    let url = format!("http://127.0.0.1:{port}/api");
-    let auth = ResolvedAuth {
+format = "{{title}}"
+"#
+    ))
+}
+
+fn fixture_auth(github_token: bool) -> ResolvedAuth {
+    ResolvedAuth {
         name: "Authorization".to_string(),
         value: format!("Bearer {REDIRECT_TOKEN}"),
         github_token,
-    };
+    }
+}
+
+/// The rule's primary fetch against `http://127.0.0.1:{port}/api`, with a
+/// resolved fixture credential (no environment): the body, or the error text
+/// (the whole chain).
+async fn credentialed_fetch(
+    port: u16,
+    client: &AcceleratedClient,
+    github_token: bool,
+    may_carry: fn(&url::Url) -> bool,
+) -> Result<String, String> {
+    credentialed_fetch_with(&auth_provider(""), port, client, github_token, may_carry).await
+}
+
+async fn credentialed_fetch_with(
+    p: &ApiRuleProvider,
+    port: u16,
+    client: &AcceleratedClient,
+    github_token: bool,
+    may_carry: fn(&url::Url) -> bool,
+) -> Result<String, String> {
+    let url = format!("http://127.0.0.1:{port}/api");
+    let auth = fixture_auth(github_token);
     p.fetch_body_with(client, &url, &url, None, Some(auth), may_carry)
         .await
         .map_err(|err| format!("{err:#}"))
@@ -2678,7 +2698,58 @@ async fn another_rules_auth_keeps_the_ordinary_route() {
         .await
         .expect("the ordinary route reads the page");
     let requests = seen.lock().unwrap().clone();
-    assert!(has_token(&requests[0]), "{requests:?}");
+    // Same origin: the ordinary client keeps the credential through the
+    // redirect, and there is no retry path of the GitHub token.
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests.iter().all(|r| has_token(r)), "{requests:?}");
+}
+
+#[tokio::test]
+async fn a_rule_that_sets_its_own_host_header_gets_no_github_token() {
+    let (port, seen) = serve_redirect_then_ok().await;
+    let client = AcceleratedClient::new().unwrap();
+    let p = auth_provider("headers = { \"Host\" = \"elsewhere.example\" }");
+    credentialed_fetch_with(&p, port, &client, true, |_| true)
+        .await
+        .expect("the anonymous route reads the page");
+    let requests = seen.lock().unwrap().clone();
+    assert!(!requests.is_empty(), "no request reached the server");
+    assert!(!requests.iter().any(|r| has_token(r)), "{requests:?}");
+}
+
+#[tokio::test]
+async fn a_standard_client_rule_gets_no_github_token() {
+    let (port, seen) = serve_redirect_then_ok().await;
+    let client = AcceleratedClient::new().unwrap();
+    let p = auth_provider("client = \"standard\"");
+    credentialed_fetch_with(&p, port, &client, true, |_| true)
+        .await
+        .expect("the anonymous route reads the page");
+    let requests = seen.lock().unwrap().clone();
+    assert!(!requests.is_empty(), "no request reached the server");
+    assert!(!requests.iter().any(|r| has_token(r)), "{requests:?}");
+}
+
+#[test]
+fn the_credential_header_is_marked_sensitive() {
+    let p = auth_provider("");
+    let http = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .build()
+        .unwrap();
+    let request = p
+        .credentialed_request(
+            &http,
+            "http://127.0.0.1:1/api",
+            "http://127.0.0.1:1/api",
+            None,
+            None,
+            &fixture_auth(true),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    let shown = format!("{:?}", request.headers());
+    assert!(!shown.contains(REDIRECT_TOKEN), "{shown}");
 }
 
 #[derive(Clone, Default)]
