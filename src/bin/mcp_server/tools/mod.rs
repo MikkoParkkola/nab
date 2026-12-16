@@ -42,7 +42,7 @@ pub use benchmark::BenchmarkTool;
 pub use client::get_client;
 pub use fetch::FetchTool;
 #[cfg(test)]
-pub(crate) use fetch::apply_diff_with_store;
+pub(crate) use fetch::{apply_diff_with_screen, apply_diff_with_store};
 pub use fetch_batch::FetchBatchTool;
 pub use fingerprint::FingerprintTool;
 pub use login::LoginTool;

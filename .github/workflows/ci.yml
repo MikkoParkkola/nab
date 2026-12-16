@@ -84,6 +84,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: bash scripts/install-vendor-lint-cap.sh
       - run: cargo clippy --locked --all-targets -- -D warnings
+      # The bench target builds only with its feature, so --all-targets skips it.
+      - run: cargo clippy --locked --features bench-offline --test bench_hermetic -- -D warnings
+      # Opt-in features outside default; browser,task are the ones verified to build and test on ubuntu-latest (--all-features not verified).
+      - run: cargo clippy --locked --all-targets --features browser,task -- -D warnings
 
   test:
     name: Test (${{ matrix.name }})
@@ -124,7 +128,7 @@ jobs:
             rustflags: -Dwarnings
           - name: mcp-2026
             os: ubuntu-latest
-            command: cargo test --locked --features task --test mcp_2026
+            command: cargo test --locked --features task --test mcp_2026 --test robots_automated
             net_tests: "1"
             rustflags: -Dwarnings
     steps:
@@ -198,6 +202,40 @@ jobs:
       - run: cargo fmt --manifest-path examples/wasm_provider/Cargo.toml -- --check
       - run: cargo build --locked --target wasm32-wasip2 --release --manifest-path examples/wasm_provider/Cargo.toml
 
+  # The hermetic bench (MIK-9961): synthetic pages through a local proxy, run
+  # in a network namespace that holds a loopback interface and nothing else.
+  # A request that tries to leave the machine cannot succeed, so a pass shows
+  # the extraction and injection-scan tests need no outbound network (not that
+  # none was attempted; the bench proxy's request log covers proxied requests).
+  # The bench builds only with `--features bench-offline`, so the default test
+  # jobs never run it with network available.
+  # (`unshare -rn` is refused on this runner by AppArmor; `sudo unshare -n`
+  # works, see the probe of 2026-12-13.)
+  bench-offline:
+    name: Bench (no network)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: bash scripts/install-vendor-lint-cap.sh
+      - name: Build the bench
+        run: cargo test --locked --features bench-offline --test bench_hermetic --no-run
+        env:
+          RUSTFLAGS: -Dwarnings
+      - name: Run the bench with loopback only
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: |
+          bin=$(cargo test --locked --features bench-offline --test bench_hermetic --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "bench_hermetic") | .executable' \
+            | tail -1)
+          test -x "${bin}"
+          sudo unshare -n sh -c "ip link set lo up && ! curl -sS --max-time 5 -o /dev/null https://example.org && exec ${bin}"
+
   package:
     name: Package
     needs: changes
@@ -218,7 +256,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: trufflesecurity/trufflehog@3bb6ee84a8fda40a3d28fef276d91059cf6bf388 # main
+      - uses: trufflesecurity/trufflehog@a8c32a789beff846704ed9d72a1ae66a17bcac5f # main
         with:
           # On a PR, scan only the base..head diff (fast). On a push to main,
           # base/head resolve empty and TruffleHog falls back to a full-repo
@@ -238,7 +276,7 @@ jobs:
       # Prebuilt cargo-audit binary instead of `cargo install` (which compiled
       # it from source, ~3-5 min per run). Same tool, same version, ~10s.
       # cargo-audit only parses Cargo.lock, so no Rust toolchain build is needed.
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-audit@0.22.0
       - name: Run cargo audit
@@ -264,7 +302,7 @@ jobs:
   ci-gate:
     name: CI Gate
     if: always()
-    needs: [changes, fmt, clippy, test, build, wasm-provider-example, package, secrets-scan, audit, license-boundary]
+    needs: [changes, fmt, clippy, test, bench-offline, build, wasm-provider-example, package, secrets-scan, audit, license-boundary]
     runs-on: ubuntu-latest
     steps:
       - name: Verify no required job failed
