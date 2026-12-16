@@ -216,9 +216,12 @@ enum Commands {
         ///
         /// X long-form Article URLs (`x.com/i/article/<id>`, and the same path on
         /// `twitter.com`) take this path automatically when their text is asked
-        /// for. Requires a build with the `browser` feature and a Chrome running
-        /// on `--remote-debugging-port=9222`; without the feature, fetching an
-        /// Article as text fails at once with that remedy.
+        /// for, unless a proxy, `--tor` or a proxy variable is set: the browser
+        /// would ignore it, so the article is then fetched like any page, and an
+        /// explicit `--render-dom` refuses. Requires a build with the `browser`
+        /// feature and a Chrome running on `--remote-debugging-port=9222`;
+        /// without the feature, a request that takes this path (no proxy set)
+        /// fails at once with that remedy.
         #[arg(long)]
         render_dom: bool,
 
@@ -253,7 +256,8 @@ enum Commands {
         /// Route through Tor (requires Tor daemon on localhost:9050).
         ///
         /// DNS resolution is also proxied (`socks5h://`) to prevent leaks.
-        /// Falls back to a direct connection with a warning if Tor is unavailable.
+        /// If the Tor client cannot be built, the fetch fails: it never falls
+        /// back to a direct connection.
         #[arg(long)]
         tor: bool,
 
@@ -1199,6 +1203,7 @@ async fn run_cli() -> Result<()> {
                     ssrf_policy: nab::SsrfPolicy::from_env(),
                     reject_challenge: false,
                     detect_labyrinth: false,
+                    proxy_setting: cmd::proxy_setting(None, false, cmd::proxy_env_var()),
                 };
                 cmd::cmd_browser(&cfg).await?;
             }
