@@ -183,11 +183,18 @@ impl DomEndpoint {
     }
 
     fn assert_untouched(&self) {
-        if let Some(listener) = &self.listener {
-            assert!(
+        match &self.listener {
+            Some(listener) => assert!(
                 listener.accept().is_err(),
                 "the DOM renderer's port was contacted"
-            );
+            ),
+            // Said loudly so a pass that checked nothing about the port shows
+            // in the log. Written to the real stderr: the test harness hides
+            // `eprintln!` of a passing test.
+            None => {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "SKIPPED 9222 check: port in use");
+            }
         }
     }
 }
