@@ -831,6 +831,28 @@ mod tests {
         );
     }
 
+    /// MIK-11406: blank lines inside a code block are code, not separators.
+    /// The article rebuild drops empty lines and joins the rest with a blank
+    /// line; the fence interior must come out byte for byte.
+    #[test]
+    fn an_article_code_block_keeps_its_blank_lines_byte_for_byte() {
+        let long_text = "word ".repeat(80);
+        let article = Article {
+            title: "T".into(),
+            content_html: format!(
+                "<p>{long_text}</p><pre><code class=\"language-rust\">fn a() {{\n\n    1\n\n\n}}\n</code></pre><p>{long_text}</p>"
+            ),
+            excerpt: String::new(),
+            text_content: String::new(),
+            source: ArticleSource::Generic,
+        };
+        let markdown = article_to_markdown(&article);
+        assert!(
+            markdown.contains("```rust\nfn a() {\n\n    1\n\n\n}\n```"),
+            "{markdown}"
+        );
+    }
+
     /// MIK-9752 review: indentation between elements is not text, so it
     /// cannot force the plain-text fallback that drops headings and links.
     #[test]
