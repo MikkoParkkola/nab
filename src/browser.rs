@@ -28,6 +28,13 @@ use crate::auth::Credential;
 #[cfg(feature = "browser")]
 const RENDER_SETTLE: Duration = Duration::from_millis(800);
 
+/// The remote debugging port a connect without an explicit port uses: the
+/// value of `NAB_BROWSER_CDP_PORT` (`var`), else Chrome's usual 9222.
+#[cfg(feature = "browser")]
+fn default_cdp_port(_var: Option<&str>) -> Result<u16> {
+    Ok(9222)
+}
+
 /// How long the login page gets to finish loading.
 #[cfg(feature = "browser")]
 const PAGE_LOAD_TIMEOUT: Duration = crate::render_session::PAGE_LOAD_TIMEOUT;
@@ -61,7 +68,8 @@ impl BrowserLogin {
     /// Connect to a running Chrome instance on the remote debugging port
     ///
     /// # Arguments
-    /// * `port` - Remote debugging port (default: 9222)
+    /// * `port` - Remote debugging port (default: `NAB_BROWSER_CDP_PORT` when
+    ///   set, else 9222)
     ///
     /// # Example
     /// ```no_run
@@ -74,7 +82,10 @@ impl BrowserLogin {
     /// }
     /// ```
     pub async fn connect(port: Option<u16>) -> Result<Self> {
-        let port = port.unwrap_or(9222);
+        let port = match port {
+            Some(port) => port,
+            None => default_cdp_port(std::env::var("NAB_BROWSER_CDP_PORT").ok().as_deref())?,
+        };
 
         debug!("Connecting to Chrome on port {}", port);
 
@@ -1839,5 +1850,19 @@ document.getElementById('f').submit();
                 .is_ok_and(|md| md.contains("moved page body")),
             "replaceState render failed: {replaced:?}"
         );
+    }
+
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_default_debugging_port_follows_nab_browser_cdp_port() {
+        assert_eq!(default_cdp_port(None).unwrap(), 9222);
+        assert_eq!(default_cdp_port(Some("")).unwrap(), 9222);
+        assert_eq!(default_cdp_port(Some("  ")).unwrap(), 9222);
+        assert_eq!(default_cdp_port(Some(" 9333 ")).unwrap(), 9333);
+        for bad in ["0", "70000", "abc", "-1"] {
+            let err = default_cdp_port(Some(bad)).unwrap_err();
+            let text = err.to_string();
+            assert!(text.contains("NAB_BROWSER_CDP_PORT"), "{bad}: {text}");
+        }
     }
 }

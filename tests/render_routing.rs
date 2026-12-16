@@ -175,7 +175,7 @@ fn nab_browser_with_a_proxy_variable_refuses_before_the_browser() {
 #[test]
 fn login_with_the_browser_and_a_proxy_variable_refuses_before_chrome() {
     let dom = DomEndpoint::watch();
-    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+    dom_command(&dom)
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .args([
             "login",
@@ -215,47 +215,65 @@ fn refusal_text(setting: &str) -> String {
     format!("the browser render cannot honour {setting}")
 }
 
-/// The endpoint the DOM renderer (`--render-dom`, an X Article) connects to:
-/// Chrome's debugging port, 9222, which the renderer hardcodes. One test at a
-/// time holds it (`LOCK`), and a test that cannot get the port fails: a check
-/// that is skipped when the port is taken would pass without checking.
+/// A stand-in for the browser the DOM render (`--render-dom`, and an X
+/// Article link) talks to. It sits on a port the kernel picks, and each run is
+/// pointed at it with `NAB_BROWSER_CDP_PORT` (see [`dom_command`]); so no test
+/// needs Chrome's usual 9222, which another run, a real Chrome or a sibling
+/// test could hold.
 struct DomEndpoint {
-    listener: TcpListener,
-    _lock: std::sync::MutexGuard<'static, ()>,
+    cdp: FakeCdp,
 }
-
-static DOM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl DomEndpoint {
     fn watch() -> Self {
-        let lock = DOM_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let listener = TcpListener::bind("127.0.0.1:9222").expect(
-            "port 9222 is held by another process, most likely a Chrome started with \
-             --remote-debugging-port=9222 (or another run of these tests). The DOM \
-             renderer always connects to that port, so these tests need it free: quit \
-             that Chrome, or run them on a machine without one",
-        );
-        listener.set_nonblocking(true).expect("nonblocking");
         Self {
-            listener,
-            _lock: lock,
+            cdp: FakeCdp::start(),
         }
     }
 
-    fn assert_untouched(&self) {
-        assert!(
-            self.listener.accept().is_err(),
-            "the DOM renderer's port was contacted"
-        );
+    fn port(&self) -> u16 {
+        self.cdp.listener.local_addr().expect("address").port()
     }
+
+    /// Whether a run has connected since the last check.
+    #[cfg(feature = "browser")]
+    fn connected(&self) -> bool {
+        self.cdp.connected()
+    }
+
+    /// Fails, naming the peer, if anything connected to the endpoint.
+    fn assert_untouched(&self) {
+        if let Ok((_, peer)) = self.cdp.listener.accept() {
+            panic!("a client connected to the DOM endpoint: {peer}");
+        }
+    }
+}
+
+/// A run whose DOM render finds `dom` rather than Chrome's usual 9222.
+fn dom_command(dom: &DomEndpoint) -> common::Nab {
+    let mut command = clean_command("ws://127.0.0.1:9/devtools/browser/none");
+    command.env("NAB_BROWSER_CDP_PORT", dom.port().to_string());
+    command
+}
+
+/// With the `browser` feature, `--render-dom` connects to the endpoint that
+/// `NAB_BROWSER_CDP_PORT` names, not to 9222. The endpoint never answers, so
+/// the run ends by failing (or by the time limit); only the connection counts.
+#[cfg(feature = "browser")]
+#[test]
+fn render_dom_connects_to_the_port_named_by_nab_browser_cdp_port() {
+    let dom = DomEndpoint::watch();
+    let mut run = dom_command(&dom);
+    run.arg("fetch").arg("--render-dom");
+    run.args(["--cookies", "none"]).arg("http://93.184.216.34/");
+    run.timeout(Duration::from_secs(8)).assert().failure();
+    assert!(dom.connected(), "the run did not connect to the named port");
 }
 
 #[test]
 fn render_dom_with_a_proxy_flag_refuses_before_the_browser() {
     let dom = DomEndpoint::watch();
-    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+    dom_command(&dom)
         .args([
             "fetch",
             "--render-dom",
@@ -274,7 +292,7 @@ fn render_dom_with_a_proxy_flag_refuses_before_the_browser() {
 #[test]
 fn render_dom_with_tor_refuses_before_the_browser() {
     let dom = DomEndpoint::watch();
-    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+    dom_command(&dom)
         .args([
             "fetch",
             "--render-dom",
@@ -292,7 +310,7 @@ fn render_dom_with_tor_refuses_before_the_browser() {
 #[test]
 fn render_dom_with_a_proxy_variable_refuses_before_the_browser() {
     let dom = DomEndpoint::watch();
-    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+    dom_command(&dom)
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .args([
             "fetch",
@@ -358,7 +376,7 @@ impl FakeProxy {
 fn an_x_article_with_a_proxy_goes_through_the_proxy_not_the_browser() {
     let dom = DomEndpoint::watch();
     let proxy = FakeProxy::start();
-    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+    dom_command(&dom)
         .args([
             "fetch",
             "--cookies",
@@ -382,7 +400,7 @@ fn an_x_article_with_a_proxy_goes_through_the_proxy_not_the_browser() {
 fn an_x_article_with_a_proxy_variable_goes_through_the_proxy_not_the_browser() {
     let dom = DomEndpoint::watch();
     let proxy = FakeProxy::start();
-    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+    dom_command(&dom)
         .env("HTTPS_PROXY", proxy.url())
         .args([
             "fetch",
