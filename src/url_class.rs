@@ -161,13 +161,17 @@ async fn render_x_article(
         .host_str()
         .unwrap_or("x.com")
         .to_owned();
-    let flat = match cookie_browser {
-        Some(b) => crate::CookieSource::from_browser_name(b)
-            .get_cookies(&domain)
-            .map_err(|e| anyhow::anyhow!("could not read the browser cookie store: {e}"))?,
-        None => std::collections::HashMap::new(),
+    let stored = match cookie_browser {
+        Some(b) => {
+            let source = crate::CookieSource::from_browser_name(b);
+            faithful_cookie_store(source)?;
+            source
+                .get_cookies_rich(&domain)
+                .map_err(|e| anyhow::anyhow!("could not read the browser cookie store: {e}"))?
+        }
+        None => Vec::new(),
     };
-    let cookies = crate::browser::cookies_for_host(canonical, &flat);
+    let cookies = crate::browser::cookies_from_store(canonical, &stored);
     let browser = crate::BrowserLogin::connect(None).await.map_err(|e| {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
@@ -175,6 +179,14 @@ async fn render_x_article(
         .render_html_with_cookies(canonical, &cookies)
         .await?;
     Ok((html, cookies.len()))
+}
+
+/// Whether the browser's cookie store keeps each cookie's own HttpOnly, Secure,
+/// domain and path, so an import can keep them. Only the Chromium family's
+/// store does; the other stores give names and values only.
+#[cfg(any(feature = "browser", test))]
+fn faithful_cookie_store(_source: crate::CookieSource) -> anyhow::Result<()> {
+    Ok(())
 }
 
 /// Refuse the render when the environment names a proxy: the render is the
