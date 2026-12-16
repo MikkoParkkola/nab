@@ -2753,7 +2753,7 @@ async fn a_standard_client_rule_gets_no_github_token() {
     assert!(!requests.iter().any(|r| has_token(r)), "{requests:?}");
 }
 
-/// A GITHUB_TOKEN rule with an HTML fallback to the same site.
+/// A `GITHUB_TOKEN` rule with an HTML fallback to the same site.
 fn auth_fallback_provider() -> ApiRuleProvider {
     make_provider(
         r#"
