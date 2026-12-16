@@ -143,6 +143,31 @@ async fn a_session_continuation_carries_the_cookie_the_credentialed_response_set
     );
 }
 
+/// The guarded redirect path logs the origin of each hop, never its URL: the
+/// query of a continuation target may hold a signature.
+#[tokio::test]
+async fn the_log_of_a_continuation_has_no_query_string() {
+    let sink = super::tests::LogSink::default();
+    let store = std::sync::Arc::clone(&sink.0);
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let (port, _seen) = serve(302, "/boom?sig=secret-sig-11411".to_string());
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+    let _ = rule(Kind::Primary, Source::Literal)
+        .extract_with(&url_of(port, "start"), &client, None, None, None, |_| true)
+        .await;
+    let logged = String::from_utf8_lossy(&store.lock().unwrap()).into_owned();
+    assert!(
+        logged.contains("Response received"),
+        "nothing was captured: {logged}"
+    );
+    assert!(!logged.contains("secret-sig-11411"), "{logged}");
+}
+
 /// The status of a failed continuation stays inspectable (a 403 or 429 is a
 /// named refusal) while its URL, which may hold a signature, is not in the
 /// error.
