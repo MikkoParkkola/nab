@@ -9,6 +9,7 @@
 //! `frontmatter`, so the reader refuses every line it cannot read exactly as a
 //! YAML parser would, and a test pins its output against a real parse.
 
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use serde_json::{Map, Value, json};
@@ -120,7 +121,10 @@ pub(crate) fn entry() -> Value {
     static ENTRY: LazyLock<Value> = LazyLock::new(|| {
         let front = frontmatter(SKILL_MD).expect("the embedded skill's frontmatter is readable");
         let digest = Sha256::digest(SKILL_MD.as_bytes());
-        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(hex, "{byte:02x}");
+        }
         json!({
             "uri": SKILL_URI,
             "frontmatter": front,
