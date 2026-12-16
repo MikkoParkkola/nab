@@ -751,9 +751,11 @@ pub fn cookies_for_host<S: std::hash::BuildHasher>(
         .collect()
 }
 
-/// The cookies of a browser's own store that apply to `target_url`, as
-/// injectable cookies. Each keeps what the browser stored it with: its domain
-/// and path, HttpOnly and Secure. A cookie for another site is not taken.
+/// The cookies of a browser's own store whose domain applies to the host of
+/// `target_url`, as injectable cookies. Each keeps what the browser stored it
+/// with: its domain and path, HttpOnly and Secure. Selection is by domain only;
+/// a cookie's own path is kept and left for Chrome to enforce. A cookie for
+/// another site is not taken.
 #[must_use]
 pub(crate) fn cookies_from_store(
     target_url: &str,

@@ -90,7 +90,8 @@ pub fn canonical_x_article_url(url: &str) -> Option<String> {
 pub const X_ARTICLE_REMEDY: &str = "Fetch one article at a time with `nab fetch <url>`: \
      X Articles are filled in by the logged-in page after it loads, so a plain fetch returns \
      an empty shell. Start Chrome with --remote-debugging-port=9222 and log in to x.com in \
-     the browser nab reads cookies from, then retry.";
+     Chrome or Brave, then retry with `--cookies chrome` or `--cookies brave` (the article \
+     render reads only their cookies).";
 
 /// What to do about an X Article, in every build: read one article at a time
 /// with `nab fetch`. The page is filled in after it loads, so a plain fetch
@@ -100,7 +101,8 @@ pub const X_ARTICLE_REMEDY: &str = "Fetch one article at a time with `nab fetch 
      X Articles are filled in by the logged-in page after it loads, so a plain fetch returns \
      an empty shell. Reading one needs a nab built with the `browser` feature \
      (`cargo install nab --features browser`), Chrome started with \
-     --remote-debugging-port=9222, and a login to x.com in the browser nab reads cookies from.";
+     --remote-debugging-port=9222, and a login to x.com in Chrome or Brave, read with \
+     `--cookies chrome` or `--cookies brave`.";
 
 /// One Chrome tab: concurrent callers wait their turn.
 #[cfg(feature = "browser")]
@@ -255,8 +257,8 @@ fn check_article_dom(html: &str) -> anyhow::Result<()> {
     };
     if !with_testid(LOGIN_WALL_TESTID).is_empty() {
         anyhow::bail!(
-            "X showed its login wall instead of the article; log in to x.com in the browser \
-             nab reads cookies from, then retry"
+            "X showed its login wall instead of the article; log in to x.com in Chrome or \
+             Brave, then retry with `--cookies chrome` or `--cookies brave`"
         );
     }
     // Readable text only: what a script, style or noscript element holds is
