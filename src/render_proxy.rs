@@ -2509,6 +2509,26 @@ mod tests {
         assert_eq!(&echoed, b"ok");
     }
 
+    /// An armed proxy refuses plain http even to the login host (a same-host
+    /// http form POST would put the credential on the wire in the clear), and
+    /// dials nothing for it.
+    #[tokio::test]
+    async fn an_armed_proxy_refuses_plain_http_to_the_login_host() {
+        let (server, seen) = origin(OK_HELLO).await;
+        let (proxy, calls) = test_proxy(server).await;
+        proxy.arm("https://a.test/signin").await.unwrap();
+        let mut conn = client(&proxy).await;
+        let (head, _) = ask(
+            &mut conn,
+            "POST http://a.test/collect HTTP/1.1\r\nHost: a.test\r\nContent-Length: 2\r\n\r\npw",
+            "POST",
+        )
+        .await;
+        assert!(!head.starts_with("HTTP/1.1 200"), "{head}");
+        assert_no_dial(&calls);
+        assert!(first_lines(&seen).is_empty());
+    }
+
     /// `arm` returns only once everything admitted before it is gone: an open
     /// tunnel (even to the login origin) is closed, so the browser must
     /// reconnect under the strict rule.

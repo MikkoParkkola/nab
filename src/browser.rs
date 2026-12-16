@@ -102,6 +102,39 @@ fn credential_request_allowed(login_url: &str, request_url: &str) -> bool {
     ensure_credential_origin(login_url, request_url).is_ok()
 }
 
+/// Whether `other_url` is on the login origin: both parse, the login URL is
+/// https, and the two `Url::origin()` values are equal (scheme, host with case
+/// folded, port with the default normalised; userinfo, path and query ignored).
+#[cfg(any(feature = "browser", test))]
+fn same_login_origin(login_url: &str, other_url: &str) -> bool {
+    let _ = (login_url, other_url);
+    false
+}
+
+/// The object id a `Runtime.evaluate` reply found. A null result is "not
+/// found" (`Ok(None)`: try the next selector); a protocol or script error is
+/// an error, never "not found".
+#[cfg(any(feature = "browser", test))]
+fn found_object(reply: &serde_json::Value) -> Result<Option<String>> {
+    let _ = reply;
+    Ok(None)
+}
+
+/// Whether a refused navigation or request ends the login: a top-level
+/// document, a request with a body, or a write method. A refused child
+/// document (a frame the proxy refuses) or a subresource does not.
+#[cfg(any(feature = "browser", test))]
+fn refusal_ends_login(method: &str, has_body: bool, document: bool, top_level: bool) -> bool {
+    let _ = top_level;
+    refusal_is_fatal(method, has_body, document)
+}
+
+/// Aborts every task it owns when dropped, with no await: how a cancelled
+/// login stops the tasks that keep its CDP connection and Fetch listener open.
+#[cfg(any(feature = "browser", test))]
+#[derive(Default)]
+struct TaskGuard(Vec<tokio::task::JoinHandle<()>>);
+
 /// Whether a refused request fails the login. A document navigation, a request
 /// with a body and any non-GET/HEAD request do; a bodyless subresource GET
 /// (an image, a script) is only blocked, so a stray beacon does not end it.
@@ -2396,6 +2429,108 @@ mod tests {
         assert!(!allowed("http://login.example.com/session"));
         assert!(!allowed("https://login.example.com:8443/session"));
         assert!(!allowed("https://accounts.example.com/session"));
+    }
+
+    /// MIK-11224 rev 6, R1: one origin contract for the typed-field check and
+    /// the redirect policy.
+    #[test]
+    fn the_login_origin_is_compared_by_url_origin_and_must_be_https() {
+        let login = "https://login.example/signin?next=/a";
+        for same in [
+            "https://login.example/other",
+            "https://LOGIN.example:443/x#frag",
+            "https://user:pw@login.example/x",
+        ] {
+            assert!(same_login_origin(login, same), "{same}");
+        }
+        for other in [
+            "http://login.example/signin",
+            "https://login.example:8443/signin",
+            "https://other.example/signin",
+            "https://login.example.evil.example/",
+            "not a url",
+        ] {
+            assert!(!same_login_origin(login, other), "{other}");
+        }
+        // An http login URL is never a credential origin, even against itself.
+        assert!(!same_login_origin(
+            "http://login.example/",
+            "http://login.example/"
+        ));
+    }
+
+    /// R3: a failed evaluation is an error, not "no such control".
+    #[test]
+    fn a_failed_find_is_an_error_and_a_null_result_is_not_found() {
+        let found = serde_json::json!({"result": {"type": "object", "objectId": "obj-1"}});
+        assert_eq!(found_object(&found).unwrap().as_deref(), Some("obj-1"));
+        let none =
+            serde_json::json!({"result": {"type": "object", "subtype": "null", "value": null}});
+        assert_eq!(found_object(&none).unwrap(), None);
+        let thrown = serde_json::json!({
+            "result": {"type": "object"},
+            "exceptionDetails": {"text": "SyntaxError"}
+        });
+        assert!(found_object(&thrown).is_err());
+        assert!(found_object(&serde_json::json!({})).is_err());
+    }
+
+    /// A4: a child document the proxy refuses (a cross-site frame) does not
+    /// fail the login; a top-level navigation, a body or a write method does.
+    #[test]
+    fn a_refused_child_document_does_not_end_the_login() {
+        assert!(!refusal_ends_login("GET", false, true, false));
+        assert!(refusal_ends_login("GET", false, true, true));
+        assert!(refusal_ends_login("POST", true, true, false));
+        assert!(refusal_ends_login("PUT", false, false, false));
+        assert!(!refusal_ends_login("GET", false, false, false));
+    }
+
+    /// A1: dropping the guard stops every task it owns (the CDP handler and
+    /// the Fetch listener), with no await.
+    #[tokio::test]
+    async fn dropping_a_task_guard_aborts_every_task_it_owns() {
+        let spin = || {
+            tokio::spawn(async {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+        };
+        let (a, b) = (spin(), spin());
+        let probes = (a.abort_handle(), b.abort_handle());
+        drop(TaskGuard(vec![a, b]));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(probes.0.is_finished() && probes.1.is_finished());
+    }
+
+    /// R2: the proxy and the credential redirect policy are armed before the
+    /// first navigation, never in `finish_login` after the page loaded.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_credential_arms_come_before_the_first_navigation() {
+        let source = include_str!("browser.rs");
+        let section = |start: &str, end: &str| {
+            let from = source.find(start).expect(start);
+            let to = source[from..]
+                .find(end)
+                .map_or(source.len(), |at| from + at);
+            source[from..to].to_owned()
+        };
+        let confined = section("async fn open_confined(", "async fn login_in(");
+        assert!(
+            confined.contains("proxy.arm("),
+            "proxy armed in open_confined"
+        );
+        let guarded = section("async fn open_guarded(", "fn new_page_in");
+        let arm = guarded
+            .find("arm_credentials(")
+            .expect("arm_credentials in open_guarded");
+        let goto_in_login = section("async fn login_in(", "async fn finish_login(");
+        assert!(arm < guarded.len() && goto_in_login.contains("goto_guarded("));
+        let finish = section("async fn finish_login(", "async fn ensure_login_alone(");
+        assert!(!finish.contains("proxy.arm("), "armed too late");
+        assert!(!finish.contains("arm_credentials("), "armed too late");
     }
 
     #[test]
