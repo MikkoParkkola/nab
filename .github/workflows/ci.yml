@@ -128,7 +128,7 @@ jobs:
             rustflags: -Dwarnings
           - name: mcp-2026
             os: ubuntu-latest
-            command: cargo test --locked --features task --test mcp_2026
+            command: cargo test --locked --features task --test mcp_2026 --test robots_automated
             net_tests: "1"
             rustflags: -Dwarnings
     steps:

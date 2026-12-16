@@ -1,23 +1,26 @@
 //! `fetch_batch` tool — parallel multi-URL fetch with task-augmented support.
 
 use std::fmt::Write as FmtWrite;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use nab::robots::{Checked, RobotsCache, fetch_checked, no_pace};
+use nab::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent, schema_utils::CallToolError};
 use serde::{Deserialize, Serialize};
 
 use crate::structured::{BATCH_PREVIEW_LIMIT, build_structured, truncate_markdown};
-use crate::tools::client::get_client;
+
+/// The most redirects one URL follows (reqwest's default).
+const MAX_REDIRECTS: u32 = 10;
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
 
 #[mcp_tool(
     name = "fetch_batch",
-    description = "Fetch multiple URLs in parallel with HTTP/2 multiplexing.
+    description = "Fetch multiple URLs concurrently.
 
-Uses connection pooling and multiplexing for maximum efficiency.
-All URLs are fetched concurrently.
+Each URL's robots.txt is read first; a URL it disallows for nab is not requested and comes back with status null and a `skipped` field. Redirects are followed hop by hop, each under the SSRF policy.
 
 Returns: Results for each URL with timing.",
     read_only_hint = true,
@@ -31,17 +34,42 @@ pub struct FetchBatchTool {
 impl FetchBatchTool {
     pub async fn run(&self) -> Result<CallToolResult, CallToolError> {
         let start = Instant::now();
-        let client = get_client().await;
+        // Redirects are followed by `request_safe`, which vets every hop, with
+        // robots.txt asked for each target first. One answer per origin per
+        // call. The client is guarded like the shared one (MIK-11358).
+        let policy = nab::SsrfPolicy::from_env();
+        let client = AcceleratedClient::new_guarded(
+            policy.clone(),
+            nab::Redirects::NoFollow,
+            &nab::Route::Environment,
+        )
+        .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let client = &client;
+        let day = Duration::from_hours(24);
+        let robots = RobotsCache::new(day, day);
 
         let tasks: Vec<_> = self
             .urls
             .iter()
             .map(|url| {
                 let url = url.clone();
+                let robots = &robots;
+                let options = SafeRequestOptions {
+                    config: SafeFetchConfig {
+                        max_redirects: MAX_REDIRECTS,
+                        prefer_markdown: false,
+                        ..SafeFetchConfig::default()
+                    },
+                    ssrf_policy: policy.clone(),
+                    ..SafeRequestOptions::default()
+                };
                 async move {
+                    // The item is built here, so the body of a finished URL is
+                    // dropped while the slower ones are still running.
                     let fetch_start = Instant::now();
-                    let result = client.fetch(&url).await;
-                    (url, result, fetch_start.elapsed())
+                    let result =
+                        fetch_checked(client, robots, "nab", &url, options, &no_pace, None).await;
+                    render(&url, result, fetch_start.elapsed())
                 }
             })
             .collect();
@@ -51,37 +79,9 @@ impl FetchBatchTool {
         let mut output = format!("🚀 Batch fetch: {} URLs\n\n", self.urls.len());
         let mut structured_items: Vec<serde_json::Value> = Vec::new();
 
-        for (url, result, elapsed) in results {
-            let _ = writeln!(output, "=== {url} ===");
-            let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
-            match result {
-                Ok(response) => {
-                    let status = response.status().as_u16();
-                    let body = response.text().await.unwrap_or_default(); // Body read errors → empty string (non-fatal)
-                    let preview = truncate_markdown(&body, BATCH_PREVIEW_LIMIT);
-                    let _ = writeln!(
-                        output,
-                        "Status: {status} | {elapsed_ms:.0}ms | {} bytes\n{preview}\n",
-                        body.len()
-                    );
-                    structured_items.push(serde_json::json!({
-                        "url": url,
-                        "status": status,
-                        "content": preview,
-                        "timing_ms": elapsed_ms,
-                    }));
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let _ = writeln!(output, "Error: {msg}\n");
-                    structured_items.push(serde_json::json!({
-                        "url": url,
-                        "status": null,
-                        "content": msg,
-                        "timing_ms": elapsed_ms,
-                    }));
-                }
-            }
+        for (text, item) in results {
+            output.push_str(&text);
+            structured_items.push(item);
         }
 
         let _ = write!(
@@ -96,5 +96,121 @@ impl FetchBatchTool {
         let mut result = CallToolResult::text_content(vec![TextContent::from(output)]);
         result.structured_content = Some(structured);
         Ok(result)
+    }
+}
+
+/// The text block and the structured item of one URL's outcome. The response
+/// body is dropped here, so only its preview is kept.
+fn render(
+    url: &str,
+    result: anyhow::Result<Checked>,
+    elapsed: Duration,
+) -> (String, serde_json::Value) {
+    let mut text = format!("=== {url} ===\n");
+    let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+    let item = match result {
+        Ok(Checked::Fetched(response)) => {
+            let status = response.status.as_u16();
+            // Said in both formats, so a prefix is never taken for the page.
+            let note = response.cap_note();
+            let truncated = response.truncated;
+            let body = response.text_lossy();
+            let preview = truncate_markdown(&body, BATCH_PREVIEW_LIMIT);
+            let _ = writeln!(
+                text,
+                "Status: {status} | {elapsed_ms:.0}ms | {} bytes\n{preview}\n",
+                body.len()
+            );
+            if let Some(note) = &note {
+                let _ = writeln!(text, "{note}\n");
+            }
+            let mut item = serde_json::json!({
+                "url": url,
+                "status": status,
+                "content": preview,
+                "timing_ms": elapsed_ms,
+            });
+            if truncated {
+                item["truncated"] = true.into();
+            }
+            if let Some(note) = note {
+                item["note"] = note.into();
+            }
+            item
+        }
+        Ok(Checked::Skipped {
+            url: target,
+            reason,
+        }) => {
+            let why = reason.describe();
+            let note = if target == url {
+                format!("skipped: {why}")
+            } else {
+                format!("skipped: {why} ({target})")
+            };
+            let _ = writeln!(text, "{note}\n");
+            serde_json::json!({
+                "url": url,
+                "status": null,
+                "skipped": reason.label(),
+                "content": note,
+                "timing_ms": elapsed_ms,
+            })
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = writeln!(text, "Error: {msg}\n");
+            serde_json::json!({
+                "url": url,
+                "status": null,
+                "content": msg,
+                "timing_ms": elapsed_ms,
+            })
+        }
+    };
+    (text, item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fetched(truncated: bool) -> anyhow::Result<Checked> {
+        Ok(Checked::Fetched(nab::SafeFetchResponse {
+            status: reqwest::StatusCode::OK,
+            version: reqwest::Version::HTTP_11,
+            url: "http://page.test/".parse().expect("url"),
+            content_type: "text/html".to_owned(),
+            headers: Vec::new(),
+            body: bytes::Bytes::from_static(b"<p>kept</p>"),
+            truncated,
+            redirect_count: 0,
+        }))
+    }
+
+    #[test]
+    fn a_partial_206_entry_carries_the_note_but_is_not_flagged_cut() {
+        let mut partial = fetched(false);
+        if let Ok(Checked::Fetched(response)) = &mut partial {
+            response.status = reqwest::StatusCode::PARTIAL_CONTENT;
+        }
+        let (text, item) = render("http://page.test/", partial, Duration::ZERO);
+        assert_eq!(item["status"], 206, "{item}");
+        assert!(item.get("truncated").is_none(), "{item}");
+        let note = item["note"].as_str().expect("a note for a partial answer");
+        assert!(text.contains(note), "{text}");
+    }
+
+    #[test]
+    fn an_entry_cut_at_the_cap_says_so_in_both_formats() {
+        let (text, item) = render("http://page.test/", fetched(true), Duration::ZERO);
+        assert_eq!(item["truncated"], true, "{item}");
+        let note = item["note"].as_str().expect("a note");
+        assert!(note.contains("TRUNCATED"), "{note}");
+        assert!(text.contains("TRUNCATED"), "{text}");
+
+        let (text, item) = render("http://page.test/", fetched(false), Duration::ZERO);
+        assert!(item.get("truncated").is_none() && item.get("note").is_none());
+        assert!(!text.contains("TRUNCATED"), "{text}");
     }
 }
