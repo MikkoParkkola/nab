@@ -72,33 +72,68 @@ fn short_hash(bytes: &[u8]) -> String {
     text
 }
 
-/// Write `bytes` to `path` through a temporary file in the same folder and a
-/// rename, so a reader never sees half a file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Write `bytes` to a temporary file in `folder` and sync it, not yet in place.
+/// Dropped, it deletes itself, so a later failure leaves no stray file.
+fn synced_temp(folder: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     use std::io::Write as _;
-    let folder = path.parent().context("the skill file has no folder")?;
     let mut temp = tempfile::NamedTempFile::new_in(folder)
         .with_context(|| format!("cannot write in {}", folder.display()))?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
+    Ok(temp)
+}
+
+/// Rename the temporary file over `path`: the one step that changes the
+/// working skill, and an atomic one.
+fn rename_over(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
     temp.persist(path)
         .map_err(|error| error.error)
         .with_context(|| format!("cannot write {}", path.display()))?;
     Ok(())
 }
 
-/// Install `bytes` as `<skills_dir>/nab/SKILL.md`.
+/// Copy `bytes` to `path` without replacing anything: the name must be free.
+fn create_new_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("cannot keep a copy at {}", path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// `~/.claude/skills/nab`, checking each component from the home directory down
+/// without following links and creating the missing ones one level at a time.
+/// A path swapped between this check and the rename needs a hostile process in
+/// the user's own home: out of scope.
+fn skill_folder(home: &Path) -> Result<PathBuf> {
+    let mut folder = home.to_path_buf();
+    for part in [".claude", "skills", "nab"] {
+        folder.push(part);
+        if !exists_plainly(&folder, true)? {
+            std::fs::create_dir(&folder)
+                .with_context(|| format!("cannot create {}", folder.display()))?;
+        }
+    }
+    Ok(folder)
+}
+
+/// Install `bytes` as `~/.claude/skills/nab/SKILL.md` below `home`.
 ///
-/// Identical bytes change nothing. A different file is moved aside first, to
-/// `SKILL.md.replaced-<first 8 hex of its sha256>` in the same folder (the same
-/// content gives the same name, so repeats do not pile up), then the skill is
-/// written. A symlinked file or folder is refused.
+/// Identical bytes change nothing. Otherwise the new bytes go to a temporary
+/// file and are synced; a different old file is kept as a copy
+/// `SKILL.md.replaced-<first 8 hex of its sha256>` while the original is still
+/// in place (a name already taken by other bytes aborts first, naming both
+/// paths); only then does the rename replace the original. A failure at any
+/// step leaves the working skill where it was. Any link on the path is refused.
 pub(crate) fn install_into(home: &Path, bytes: &[u8]) -> Result<Installed> {
     install_steps(home, bytes, &mut |_| Ok(()))
 }
 
 /// The steps of an install in order, so a test can fail between them.
-#[allow(dead_code)] // RED stub: the fix reports each step to the hook
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
     /// The new bytes written to a temporary file and synced.
@@ -109,23 +144,20 @@ pub(crate) enum Step {
     RenameOver,
 }
 
-/// RED stub (MIK-11110): the old order (move aside, then write), a skills folder
-/// below `home` checked only at `nab` and `SKILL.md`, and the hook ignored.
+/// [`install_into`] with `hook` told each step just before it runs; an error
+/// from the hook stops the install there.
 pub(crate) fn install_steps(
     home: &Path,
     bytes: &[u8],
     hook: &mut dyn FnMut(Step) -> Result<()>,
 ) -> Result<Installed> {
-    let _ = hook;
-    let skills_dir = home.join(".claude").join("skills");
-    let folder = skills_dir.join("nab");
+    let folder = skill_folder(home)?;
     let path = folder.join("SKILL.md");
-    if !exists_plainly(&folder, true)? {
-        std::fs::create_dir_all(&folder)
-            .with_context(|| format!("cannot create {}", folder.display()))?;
-    }
     if !exists_plainly(&path, false)? {
-        write_atomic(&path, bytes)?;
+        hook(Step::WriteTemp)?;
+        let temp = synced_temp(&folder, bytes)?;
+        hook(Step::RenameOver)?;
+        rename_over(temp, &path)?;
         return Ok(Installed::Written { path });
     }
     let current =
@@ -134,13 +166,22 @@ pub(crate) fn install_steps(
         return Ok(Installed::Unchanged { path });
     }
     let moved_to = folder.join(format!("SKILL.md.replaced-{}", short_hash(&current)));
-    if exists_plainly(&moved_to, false)? {
-        std::fs::remove_file(&moved_to)
-            .with_context(|| format!("cannot replace {}", moved_to.display()))?;
+    let kept = exists_plainly(&moved_to, false)?;
+    if kept && std::fs::read(&moved_to)? != current {
+        bail!(
+            "{} already exists with other bytes; not touching {}",
+            moved_to.display(),
+            path.display()
+        );
     }
-    std::fs::rename(&path, &moved_to)
-        .with_context(|| format!("cannot move {} aside", path.display()))?;
-    write_atomic(&path, bytes)?;
+    hook(Step::WriteTemp)?;
+    let temp = synced_temp(&folder, bytes)?;
+    hook(Step::PreserveOld)?;
+    if !kept {
+        create_new_synced(&moved_to, &current)?;
+    }
+    hook(Step::RenameOver)?;
+    rename_over(temp, &path)?;
     Ok(Installed::Replaced { path, moved_to })
 }
 
