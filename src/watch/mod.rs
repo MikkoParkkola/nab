@@ -35,6 +35,8 @@ mod hardening_tests;
 mod integrity_tests;
 #[cfg(test)]
 mod registration_tests;
+#[cfg(test)]
+mod store_child_tests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
