@@ -53,6 +53,9 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
         }
         other => other?,
     };
+    // A login the site rejected is a failed command: the message says why, and
+    // no session is saved for it.
+    ensure_login_succeeded(&result)?;
     if cfg.save_session {
         login_flow.save_session(&cfg.url, cfg.save_session)?;
         outln!("✅ Session saved");
@@ -106,6 +109,12 @@ async fn attempt(
     Ok((flow, result))
 }
 
+/// Fails with the login's own message unless the site accepted the login.
+fn ensure_login_succeeded(_result: &nab::LoginResult) -> Result<()> {
+    // Stub for the RED commit: today every result is reported as a success.
+    Ok(())
+}
+
 /// Whether the login flow stopped because 1Password has no login saved for
 /// exactly this host, so a login for a parent domain is worth asking about.
 fn needs_parent_login(error: &anyhow::Error) -> bool {
@@ -133,4 +142,28 @@ fn create_login_client(cookies: &str, url: &str) -> Result<(AcceleratedClient, O
     };
 
     Ok((client, cookie_header))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(success: bool, message: &str) -> nab::LoginResult {
+        nab::LoginResult {
+            success,
+            final_url: "https://site.example/home".to_owned(),
+            body: String::new(),
+            message: message.to_owned(),
+        }
+    }
+
+    /// MIK-11414.REP.2: a rejected login fails the command with its message;
+    /// an accepted one does not.
+    #[test]
+    fn a_rejected_login_fails_the_command_with_its_message() {
+        let error = ensure_login_succeeded(&result(false, "Login rejected: the site answered 403"))
+            .expect_err("a rejected login must fail");
+        assert!(error.to_string().contains("answered 403"), "{error}");
+        assert!(ensure_login_succeeded(&result(true, "Authenticated")).is_ok());
+    }
 }

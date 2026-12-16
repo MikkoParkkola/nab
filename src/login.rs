@@ -572,11 +572,23 @@ impl LoginFlow {
         let cookie_header = BrowserLogin::cookies_to_header(&cookies);
 
         // Fetch the page with the authenticated session
+        self.replay_cookies(url, &cookie_header).await
+    }
+
+    /// The most of a replayed page that is read. A login page is small; a
+    /// larger one cannot be checked for a login form, and is not accepted.
+    #[cfg(any(feature = "browser", test))]
+    const REPLAY_BODY_CAP: usize = 2 * 1024 * 1024;
+
+    /// Fetch `url` with `cookies` (a `Cookie:` header value) and judge the page.
+    /// Test seam: the replay of [`Self::browser_login`], drivable without Chrome.
+    #[cfg(any(feature = "browser", test))]
+    async fn replay_cookies(&self, url: &str, cookies: &str) -> Result<LoginResult> {
         let response = self
             .client
             .inner()
             .get(url)
-            .header("Cookie", &cookie_header)
+            .header("Cookie", cookies)
             .send()
             .await?;
 
@@ -1653,6 +1665,93 @@ mod tests {
             ("/login", page_setting_cookie("csrf=t1; Path=/", LOGIN_FORM)),
             ("/session", page("<p>Welcome</p>")),
         ]
+    }
+
+    fn reply_with_status(status: &str, html: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{html}",
+            html.len()
+        )
+    }
+
+    /// The replay of the browser's cookies (MIK-11414): `url` is fetched on a
+    /// client that can carry credentials, with `sid=abc` as the browser's cookie.
+    async fn replayed(
+        routes: Vec<(&'static str, String)>,
+        path: &str,
+    ) -> (LoginResult, Vec<String>) {
+        let (port, server) = record_heads(routes).await;
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let result = flow_using(&url, client, None)
+            .replay_cookies(&url, "sid=abc")
+            .await
+            .unwrap();
+        (result, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_replay_answered_with_a_page_that_needs_no_login_is_a_success() {
+        let routes = vec![("/home", page("<p>Welcome back</p>"))];
+        let (result, heads) = replayed(routes, "/home").await;
+        assert!(result.success, "{}", result.message);
+        assert_eq!(sent_cookies(&heads[0]), ["sid=abc"]);
+    }
+
+    /// MIK-11414.REP.2: an error status is a failed login, named in the
+    /// message, and its body is not read.
+    #[tokio::test]
+    async fn a_replay_answered_with_an_error_status_is_not_a_login() {
+        for status in ["403 Forbidden", "500 Internal Server Error"] {
+            let routes = vec![("/home", reply_with_status(status, "<p>Welcome back</p>"))];
+            let (result, _) = replayed(routes, "/home").await;
+            assert!(!result.success, "{status}: {}", result.message);
+            let code = status.split(' ').next().unwrap();
+            assert!(
+                result.message.contains(code),
+                "{status}: {}",
+                result.message
+            );
+            assert!(result.body.is_empty(), "{status}: the body was read");
+        }
+    }
+
+    /// MIK-11414.REP.2: a 2xx page that still shows the login form is not a
+    /// login either, and the message still names the status.
+    #[tokio::test]
+    async fn a_replay_that_shows_the_login_form_again_is_not_a_login() {
+        let routes = vec![("/home", page(LOGIN_FORM))];
+        let (result, _) = replayed(routes, "/home").await;
+        assert!(!result.success, "{}", result.message);
+        assert!(result.message.contains("200"), "{}", result.message);
+    }
+
+    /// A redirect to another origin drops the cookie, so the page it ends on
+    /// proves nothing about the session: not a login, and no cookie went there.
+    #[tokio::test]
+    async fn a_replay_that_ends_on_another_origin_is_not_a_login() {
+        // Another origin: the same host on another port.
+        let (other_port, other) =
+            record_heads(vec![("/public", page("<p>A public page</p>"))]).await;
+        let elsewhere = format!("http://127.0.0.1:{other_port}/public");
+        let routes = vec![("/home", redirect("302 Found", &elsewhere))];
+        let (result, _) = replayed(routes, "/home").await;
+        let heads = other.await.unwrap();
+        assert!(!result.success, "{}", result.message);
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!(sent_cookies(&heads[0]).is_empty(), "{}", heads[0]);
+    }
+
+    /// A page larger than the cap cannot be checked for a login form: the
+    /// answer is inconclusive, so not a login.
+    #[tokio::test]
+    async fn a_replay_page_over_the_cap_is_not_accepted() {
+        let big = "a".repeat(LoginFlow::REPLAY_BODY_CAP + 1);
+        let routes = vec![("/home", page(&format!("<p>{big}</p>")))];
+        let (result, _) = replayed(routes, "/home").await;
+        assert!(!result.success, "{}", result.message);
+        assert!(result.message.contains("200"), "{}", result.message);
     }
 
     #[tokio::test]
