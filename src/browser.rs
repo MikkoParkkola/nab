@@ -3030,44 +3030,72 @@ mod tests {
         assert!(failures.is_empty(), "redirects not refused: {failures:#?}");
     }
 
-    /// Launch a throwaway headless Chrome and connect to it.
+    /// How a throwaway Chrome treats TLS certificates.
     #[cfg(feature = "browser")]
-    async fn launch_test_chrome() -> (std::process::Child, tempfile::TempDir, BrowserLogin) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum ChromeCerts {
+        /// Chrome's own rules: for tests that never serve https.
+        Strict,
+        /// `--ignore-certificate-errors`: for a test that serves its own
+        /// self-signed https page. Throwaway profile only.
+        AcceptSelfSigned,
+    }
+
+    /// Launch a throwaway headless Chrome and connect to it.
+    ///
+    /// Chrome picks its own debugging port (`--remote-debugging-port=0`) and
+    /// writes it to `DevToolsActivePort` in this child's fresh profile; the
+    /// test connects to exactly that port. No port is reserved and released
+    /// beforehand, so no other listener can be mistaken for this Chrome.
+    #[cfg(feature = "browser")]
+    pub(super) async fn launch_test_chrome(
+        certs: ChromeCerts,
+    ) -> (std::process::Child, tempfile::TempDir, BrowserLogin) {
         let chrome = std::env::var("NAB_TEST_CHROME")
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("free port")
-            .port();
         let profile = tempfile::tempdir().expect("chrome profile dir");
         // Chrome's stderr goes to a file so a failed start explains itself.
         let stderr_path = profile.path().join("chrome-stderr.log");
         let stderr = std::fs::File::create(&stderr_path).expect("chrome stderr log");
-        let mut child = std::process::Command::new(chrome)
+        let mut command = std::process::Command::new(chrome);
+        command
             .arg("--headless=new")
-            .arg(format!("--remote-debugging-port={port}"))
+            .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .args(["--no-first-run", "--disable-extensions", "--disable-gpu"])
             // Popups must be stopped by nab, not by Chrome's own blocker.
             .arg("--disable-popup-blocking")
             // Test browser only (own local pages): hosts without user
             // namespaces, such as CI arm64 boxes, otherwise abort at start.
-            .arg("--no-sandbox")
+            .arg("--no-sandbox");
+        if certs == ChromeCerts::AcceptSelfSigned {
+            command.arg("--ignore-certificate-errors");
+        }
+        let mut child = command
             .arg("about:blank")
             .stdout(std::process::Stdio::null())
             .stderr(stderr)
             .spawn()
             .expect("launch chrome");
+        let active_port = profile.path().join("DevToolsActivePort");
+        let mut last_port = None;
         for _ in 0..50 {
-            if let Ok(browser) = BrowserLogin::connect(Some(port)).await {
-                return (child, profile, browser);
+            // First line: the port Chrome bound for this child.
+            let port = std::fs::read_to_string(&active_port)
+                .ok()
+                .and_then(|text| text.lines().next()?.trim().parse::<u16>().ok());
+            if let Some(port) = port {
+                last_port = Some(port);
+                if let Ok(browser) = BrowserLogin::connect(Some(port)).await {
+                    return (child, profile, browser);
+                }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let _ = child.kill();
         let status = child.wait();
         let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-        let why = format!("port {port}, exit {status:?}");
+        let why = format!("port {last_port:?}, exit {status:?}");
         panic!("could not connect to the throwaway chrome ({why}); its stderr:\n{log}");
     }
 
@@ -3104,7 +3132,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a local Chrome binary, a network interface and DNS"]
     async fn browser_guards_popups_and_cross_site_frames() {
-        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let sink = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("sink");
@@ -3314,7 +3342,7 @@ try {{
 </script></body></html>"#
         );
         let page_port = serve_html(lan_ip, page).await;
-        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let url = format!("http://{lan_ip}:{page_port}/");
         let rendered =
             tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
@@ -3493,7 +3521,7 @@ document.getElementById('f').submit();
 </script></body></html>"#
         );
         let page_port = serve_html(lan_ip, page).await;
-        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let url = format!("http://{lan_ip}:{page_port}/");
         let rendered =
             tokio::time::timeout(Duration::from_secs(60), browser.render_markdown(&url)).await;
@@ -3552,7 +3580,7 @@ document.getElementById('f').submit();
         // Accepts and never answers, so the render is still loading.
         let (stall_port, _) = counting_listener(lan_ip).await;
         let quick = serve_html(lan_ip, "<p>quick page</p>".to_string()).await;
-        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let contexts = || async {
             let listed = browser.browser.execute(GetBrowserContextsParams::default());
             listed.await.map(|r| r.result.browser_context_ids.len())
@@ -3626,7 +3654,7 @@ document.getElementById('f').submit();
             .to_string();
         let plain_port = serve_html(lan_ip, plain).await;
         let moved_port = serve_html(lan_ip, moved).await;
-        let (mut child, _profile, browser) = launch_test_chrome().await;
+        let (mut child, _profile, browser) = launch_test_chrome(ChromeCerts::Strict).await;
         let with_fragment = format!("http://{lan_ip}:{plain_port}/page#section");
         let fragment = browser.render_markdown(&with_fragment).await;
         let replaced = browser
@@ -3753,4 +3781,10 @@ document.getElementById('f').submit();
         assert!(EFFECTIVE_JS.contains("Element.prototype.hasAttribute.call"));
         assert!(EFFECTIVE_JS.contains("Element.prototype.getAttribute.call"));
     }
+
+    // The proof on a real Chrome that nab controls (MIK-11224): the login
+    // script against a two-form page. Ignored by default; the CI job
+    // `browser-chrome` runs each test by its exact name.
+    #[cfg(feature = "browser")]
+    mod real_chrome_tests;
 }
