@@ -2587,8 +2587,17 @@ async fn credentialed_fetch_with(
     github_token: bool,
     may_carry: fn(&url::Url) -> bool,
 ) -> Result<String, String> {
+    credentialed_fetch_auth(p, port, client, fixture_auth(github_token), may_carry).await
+}
+
+async fn credentialed_fetch_auth(
+    p: &ApiRuleProvider,
+    port: u16,
+    client: &AcceleratedClient,
+    auth: ResolvedAuth,
+    may_carry: fn(&url::Url) -> bool,
+) -> Result<String, String> {
     let url = format!("http://127.0.0.1:{port}/api");
-    let auth = fixture_auth(github_token);
     p.fetch_body_with(client, &url, &url, None, Some(auth), may_carry)
         .await
         .map_err(|err| format!("{err:#}"))
@@ -2718,6 +2727,20 @@ async fn a_rule_that_sets_its_own_host_header_gets_no_github_token() {
 }
 
 #[tokio::test]
+async fn an_auth_header_named_host_is_never_sent() {
+    let (port, seen) = serve_redirect_then_ok().await;
+    let client = AcceleratedClient::new().unwrap();
+    let mut auth = fixture_auth(true);
+    auth.name = "Host".to_string();
+    credentialed_fetch_auth(&auth_provider(""), port, &client, auth, |_| true)
+        .await
+        .expect("the anonymous route reads the page");
+    let requests = seen.lock().unwrap().clone();
+    assert!(!requests.is_empty(), "no request reached the server");
+    assert!(!requests.iter().any(|r| has_token(r)), "{requests:?}");
+}
+
+#[tokio::test]
 async fn a_standard_client_rule_gets_no_github_token() {
     let (port, seen) = serve_redirect_then_ok().await;
     let client = AcceleratedClient::new().unwrap();
@@ -2748,6 +2771,14 @@ fn the_credential_header_is_marked_sensitive() {
         .unwrap()
         .build()
         .unwrap();
+    let header = request
+        .headers()
+        .get("authorization")
+        .expect("the credential header is on the request");
+    assert!(
+        header.is_sensitive(),
+        "the credential header is not sensitive"
+    );
     let shown = format!("{:?}", request.headers());
     assert!(!shown.contains(REDIRECT_TOKEN), "{shown}");
 }
