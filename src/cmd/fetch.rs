@@ -3693,6 +3693,7 @@ mod tests {
             quality: None,
             cap_note: None,
             file_output: FileOutput::Text,
+            browser_render: None,
         };
         let error = json_output("https://example.test/a.pdf", &response, None).unwrap_err();
         assert!(error.to_string().contains("not screened"), "{error}");
