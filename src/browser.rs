@@ -144,21 +144,58 @@ fn find_expression(selector: &str) -> Result<String> {
 }
 
 /// The function (no arguments, run on the last field the login filled) that
-/// selects the enabled submit button of that field's own form: a `<button>`
+/// selects the enabled submit control of that field's own form: a `<button>`
 /// with no `type` attribute submits its form, and one of another form must not
-/// be chosen. `null` when the field has no form or its form has no such button.
+/// be chosen. Answers the control; `null` when the field's form has no such
+/// control; the text `no-form` when the field has no form at all (a
+/// script-driven login), so the caller may look page-wide.
 #[cfg(feature = "browser")]
 const FORM_SUBMIT_JS: &str = r"function() {
   const form = this.form;
-  if (!form) { return null; }
+  if (!form) { return 'no-form'; }
   const elements = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')
     .get.call(form);
   for (const control of elements) {
-    if (control.tagName === 'BUTTON' && control.type === 'submit' && !control.disabled
+    if ((control.tagName === 'BUTTON' || control.tagName === 'INPUT')
+      && control.type === 'submit' && !control.disabled
       && control.form === form) { return control; }
   }
   return null;
 }";
+
+/// The function (argument: a list of CSS selectors, run on the anchor field,
+/// the password field) that selects the first control matching one of the
+/// selectors INSIDE the anchor's own form: the username of the form the
+/// password belongs to, never the like-named field of another form on the page.
+/// A selector the page rejects reads as no match; any other exception is
+/// rethrown. Answers the control, `null` when the form has none, or the text
+/// `no-form` when the anchor has no form.
+#[cfg(feature = "browser")]
+const FORM_SCOPED_JS: &str = r"function(selectors) {
+  const form = this.form;
+  if (!form) { return 'no-form'; }
+  for (const selector of selectors) {
+    try {
+      const found = form.querySelector(selector);
+      if (found) { return found; }
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === 'SyntaxError')) { throw e; }
+    }
+  }
+  return null;
+}";
+
+/// What a lookup inside the selected field's form found.
+#[cfg(feature = "browser")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormLookup {
+    /// A control of that form, now selected.
+    Found,
+    /// The field has a form, and it holds no such control.
+    NoneInForm,
+    /// The field has no form (a script-driven login).
+    NoForm,
+}
 
 /// What the login needs to turn a tab's Fetch interception off.
 #[cfg(feature = "browser")]
@@ -1003,6 +1040,24 @@ fn expect_ok(answer: Option<&serde_json::Value>, consequence: &str) -> Result<()
     }
 }
 
+/// What a form-scoped page function answered: the control it found (by
+/// reference), nothing in the form, or "the field has no form" (`no-form`).
+#[cfg(feature = "browser")]
+fn form_lookup_of(reply: &serde_json::Value) -> Result<(FormLookup, Option<String>)> {
+    if let Some(id) = found_object(reply)? {
+        return Ok((FormLookup::Found, Some(id)));
+    }
+    let no_form = reply["result"]["value"].as_str() == Some("no-form");
+    Ok((
+        if no_form {
+            FormLookup::NoForm
+        } else {
+            FormLookup::NoneInForm
+        },
+        None,
+    ))
+}
+
 /// What the login form filler needs from a browser page, so a test can stand
 /// in for the page and change its document between two writes.
 #[cfg(feature = "browser")]
@@ -1012,10 +1067,16 @@ trait LoginPage {
     /// Look up the first of `selectors` that exists and select it, without
     /// clicking, focusing or changing anything; `false` when none exists.
     async fn find_first(&self, selectors: &[&str]) -> Result<bool>;
-    /// Select the enabled submit button of the form of the control selected
-    /// last (a button with no `type` attribute submits its form); `false` when
-    /// there is none. Never a button of another form.
-    async fn find_form_submit(&self) -> Result<bool>;
+    /// Like [`Self::find_first`], but inside the form of the first of `anchors`
+    /// that exists (the password field): the like-named field of another form
+    /// on the page is never chosen. With no anchor field, or an anchor with no
+    /// form (a script-driven login), it looks page-wide.
+    async fn find_scoped(&self, selectors: &[&str], anchors: &[&str]) -> Result<bool>;
+    /// Select the enabled submit control of the form of the control selected
+    /// last (a button with no `type` attribute submits its form). Never a
+    /// control of another form; [`FormLookup::NoForm`] tells the caller the
+    /// field has no form, so a page-wide lookup is the only one left.
+    async fn find_form_submit(&self) -> Result<FormLookup>;
     /// The native submission of the selected control's form; `None` when it has
     /// no form (a script-driven login).
     async fn submission(&self) -> Result<Option<Submission>>;
@@ -1047,6 +1108,56 @@ impl<'a> LivePage<'a> {
             origin,
             selected: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Make `object_id` the control the next step acts on.
+    fn select(&self, object_id: String) {
+        if let Ok(mut slot) = self.selected.lock() {
+            *slot = Some(object_id);
+        }
+    }
+
+    /// Look `selector` up in the document of the isolated world `context`.
+    /// A protocol failure is an error: it must not read as "no control".
+    async fn lookup(&self, context: i64, selector: &str) -> Result<Option<String>> {
+        let reply = self
+            .page
+            .execute(RawCdp {
+                method: "Runtime.evaluate",
+                params: serde_json::json!({
+                    "expression": find_expression(selector)?,
+                    "contextId": context,
+                    "returnByValue": false,
+                }),
+            })
+            .await
+            .context("the browser could not look for the form control")?;
+        found_object(&reply.result)
+    }
+
+    /// `Runtime.callFunctionOn` on `object_id`, answering the control (or a
+    /// plain value) by reference. `arguments` are CDP call arguments.
+    async fn call_function_on(
+        &self,
+        object_id: &str,
+        function: &str,
+        arguments: Vec<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        Ok(self
+            .page
+            .execute(RawCdp {
+                method: "Runtime.callFunctionOn",
+                params: serde_json::json!({
+                    "objectId": object_id,
+                    "functionDeclaration": function,
+                    "arguments": arguments,
+                    "returnByValue": false,
+                    "awaitPromise": false,
+                    "generatePreview": false,
+                }),
+            })
+            .await?
+            .result)
     }
 
     fn selected_object(&self) -> Result<String> {
@@ -1138,56 +1249,60 @@ impl LoginPage for LivePage<'_> {
     async fn find_first(&self, selectors: &[&str]) -> Result<bool> {
         let context = self.isolated_world().await?;
         for selector in selectors {
-            let expression = find_expression(selector)?;
-            // A protocol failure is an error: it must not read as "no control".
-            let reply = self
-                .page
-                .execute(RawCdp {
-                    method: "Runtime.evaluate",
-                    params: serde_json::json!({
-                        "expression": expression,
-                        "contextId": context,
-                        "returnByValue": false,
-                    }),
-                })
-                .await
-                .context("the browser could not look for the form control")?;
-            if let Some(id) = found_object(&reply.result)? {
+            if let Some(id) = self.lookup(context, selector).await? {
                 debug!("Found form element: {}", selector);
-                if let Ok(mut slot) = self.selected.lock() {
-                    *slot = Some(id);
-                }
+                self.select(id);
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    async fn find_form_submit(&self) -> Result<bool> {
-        let Ok(Some(field)) = self.selected.lock().map(|slot| slot.clone()) else {
-            return Ok(false);
+    async fn find_scoped(&self, selectors: &[&str], anchors: &[&str]) -> Result<bool> {
+        let context = self.isolated_world().await?;
+        let mut anchor = None;
+        for selector in anchors {
+            if let Some(id) = self.lookup(context, selector).await? {
+                anchor = Some(id);
+                break;
+            }
+        }
+        // No anchor field: nothing says which form is meant, so look page-wide.
+        let Some(anchor) = anchor else {
+            return self.find_first(selectors).await;
         };
         let reply = self
-            .page
-            .execute(RawCdp {
-                method: "Runtime.callFunctionOn",
-                params: serde_json::json!({
-                    "objectId": field,
-                    "functionDeclaration": FORM_SUBMIT_JS,
-                    "returnByValue": false,
-                    "awaitPromise": false,
-                    "generatePreview": false,
-                }),
-            })
+            .call_function_on(
+                &anchor,
+                FORM_SCOPED_JS,
+                vec![serde_json::json!({ "value": selectors })],
+            )
+            .await
+            .context("the browser could not look inside the form")?;
+        match form_lookup_of(&reply)? {
+            (FormLookup::Found, Some(id)) => {
+                self.select(id);
+                Ok(true)
+            }
+            (FormLookup::NoneInForm, _) => Ok(false),
+            // The anchor has no form (a script-driven login): page-wide.
+            _ => self.find_first(selectors).await,
+        }
+    }
+
+    async fn find_form_submit(&self) -> Result<FormLookup> {
+        let Ok(Some(field)) = self.selected.lock().map(|slot| slot.clone()) else {
+            return Ok(FormLookup::NoForm);
+        };
+        let reply = self
+            .call_function_on(&field, FORM_SUBMIT_JS, Vec::new())
             .await
             .context("the browser could not look for the form's submit button")?;
-        let Some(id) = found_object(&reply.result)? else {
-            return Ok(false);
-        };
-        if let Ok(mut slot) = self.selected.lock() {
-            *slot = Some(id);
+        let (lookup, id) = form_lookup_of(&reply)?;
+        if let Some(id) = id {
+            self.select(id);
         }
-        Ok(true)
+        Ok(lookup)
     }
 
     async fn submission(&self) -> Result<Option<Submission>> {
@@ -1273,8 +1388,18 @@ async fn fill_login_form_on(
         if matches!(step, Step::Username | Step::Password) && text.is_none() {
             continue;
         }
-        let found = page.find_first(selectors).await?
-            || (matches!(step, Step::Submit) && page.find_form_submit().await?);
+        // The username and the submit control come from the form of the
+        // password field, never from another form of the page; only a field
+        // with no form (a script-driven login) is looked for page-wide.
+        let found = match step {
+            Step::Username => page.find_scoped(selectors, &PASSWORD_SELECTORS[..]).await?,
+            Step::Password => page.find_first(selectors).await?,
+            Step::Submit => match page.find_form_submit().await? {
+                FormLookup::Found => true,
+                FormLookup::NoneInForm => false,
+                FormLookup::NoForm => page.find_first(selectors).await?,
+            },
+        };
         if !found {
             continue;
         }
@@ -2246,6 +2371,36 @@ mod tests {
         assert!(page.events.lock().unwrap().contains(&"find_form_submit"));
     }
 
+    /// The username comes from the form of the password field: the lookup runs
+    /// on the anchor's own form, and rethrows anything but a rejected selector.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_username_lookup_runs_inside_the_password_fields_form() {
+        assert!(FORM_SCOPED_JS.contains("this.form"), "{FORM_SCOPED_JS}");
+        assert!(FORM_SCOPED_JS.contains("form.querySelector(selector)"));
+        assert!(FORM_SCOPED_JS.contains("e instanceof DOMException && e.name === 'SyntaxError'"));
+        assert!(FORM_SCOPED_JS.contains("throw e;"));
+        assert!(FORM_SCOPED_JS.contains("no-form"));
+    }
+
+    /// A form with no submit control of its own gets no click: another form's
+    /// button is never the fallback.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_form_with_no_submit_control_is_not_given_another_forms_button() {
+        let page = FakePage::at(&[LOGIN]).with_form_without_submit();
+        fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .unwrap();
+        assert_eq!(*page.clicked.lock().unwrap(), 0);
+        let events = page.events.lock().unwrap().clone();
+        let at = events
+            .iter()
+            .position(|e| *e == "find_form_submit")
+            .unwrap();
+        assert!(!events[at..].contains(&"find"), "{events:?}");
+    }
+
     /// A selector the page rejects must read as "not found" so the next one is
     /// tried; any other exception is rethrown and stays an error.
     #[cfg(feature = "browser")]
@@ -2437,6 +2592,9 @@ mod tests {
         /// Whether the submit button is typeless: no selector finds it, only
         /// the lookup in the filled field's own form.
         typeless_submit: bool,
+        /// Whether the filled field's form holds no submit control at all
+        /// (another form on the page may: it must not be used).
+        form_without_submit: bool,
     }
 
     #[cfg(feature = "browser")]
@@ -2454,7 +2612,13 @@ mod tests {
                 }),
                 finds: true,
                 typeless_submit: false,
+                form_without_submit: false,
             }
+        }
+
+        fn with_form_without_submit(mut self) -> Self {
+            self.form_without_submit = true;
+            self
         }
 
         fn with_typeless_submit(mut self) -> Self {
@@ -2502,9 +2666,25 @@ mod tests {
             std::future::ready(Ok(self.finds && !(is_submit && self.typeless_submit)))
         }
 
-        fn find_form_submit(&self) -> impl std::future::Future<Output = Result<bool>> {
+        fn find_scoped(
+            &self,
+            _selectors: &[&str],
+            _anchors: &[&str],
+        ) -> impl std::future::Future<Output = Result<bool>> {
+            self.events.lock().unwrap().push("find");
+            std::future::ready(Ok(self.finds))
+        }
+
+        fn find_form_submit(&self) -> impl std::future::Future<Output = Result<FormLookup>> {
             self.events.lock().unwrap().push("find_form_submit");
-            std::future::ready(Ok(self.typeless_submit))
+            let lookup = if self.typeless_submit {
+                FormLookup::Found
+            } else if self.form_without_submit {
+                FormLookup::NoneInForm
+            } else {
+                FormLookup::NoForm
+            };
+            std::future::ready(Ok(lookup))
         }
 
         fn submission(&self) -> impl std::future::Future<Output = Result<Option<Submission>>> {
@@ -2606,6 +2786,7 @@ mod tests {
                 "url",
                 "submission",
                 "write",
+                "find_form_submit",
                 "find",
                 "url",
                 "submission",
