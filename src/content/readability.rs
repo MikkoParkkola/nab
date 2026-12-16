@@ -795,6 +795,27 @@ mod tests {
         );
     }
 
+    /// MIK-11406: the public article converter takes no marker characters
+    /// from its caller; they would act as placeholders and move real code.
+    #[test]
+    fn article_to_markdown_ignores_marker_characters_in_the_article() {
+        let page = "<p>intro \u{FDD0}0\u{FDD1} text</p><pre>CODE = 1</pre><p>tail</p>";
+        let mut article = Article {
+            source: ArticleSource::Generic,
+            title: String::from("T"),
+            content_html: String::new(),
+            excerpt: String::new(),
+            text_content: String::new(),
+        };
+        article.content_html.push_str(page);
+        let markdown = article_to_markdown(&article);
+        assert!(
+            markdown.contains("intro \u{FFFD}0\u{FFFD} text"),
+            "{markdown:?}"
+        );
+        assert_eq!(markdown.matches("CODE = 1").count(), 1, "{markdown:?}");
+    }
+
     /// MIK-11333 review: the language marker written in front of a code
     /// block's text passes through the readability crate's parse and clean-up.
     #[test]

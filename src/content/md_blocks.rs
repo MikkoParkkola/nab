@@ -1014,6 +1014,57 @@ mod tests {
         }
     }
 
+    /// Text written before a discarded token stays on its own line: the next
+    /// fence starts on a new line, never inline.
+    #[test]
+    fn prose_before_a_discarded_token_keeps_its_line() {
+        let out = restoring(|| {
+            let t = token(stash(String::new(), "x = 1".into()));
+            format!("prose {OPEN}9{CLOSE} {t}")
+        });
+        assert_eq!(
+            out.lines().next().map(str::trim_end),
+            Some("prose"),
+            "{out:?}"
+        );
+        assert!(out.lines().any(|l| l.starts_with("```")), "{out:?}");
+    }
+
+    /// A token whose digits overflow names no block: all of it goes.
+    #[test]
+    fn an_overflowing_token_leaves_no_digits_behind() {
+        let out = restoring(|| format!("a {OPEN}99999999999999999999999{CLOSE} b"));
+        assert_eq!(out, "a  b");
+    }
+
+    /// Appending a lost block adds a separator and does not trim the text.
+    #[test]
+    fn appending_a_block_keeps_the_trailing_text_as_it_was() {
+        let out = restoring(|| {
+            stash(String::new(), "x = 1".into());
+            "intro   \n".to_string()
+        });
+        assert!(out.starts_with("intro   \n\n```"), "{out:?}");
+    }
+
+    /// Each conversion gets back its own blocks only.
+    #[test]
+    fn a_range_restores_only_its_own_blocks() {
+        let _scope = Scope::enter();
+        let a = token(stash(String::new(), "A_CODE = 1".into()));
+        let b = token(stash(String::new(), "B_CODE = 2".into()));
+        let first = restore_code_blocks(&format!("one\n\n{a}"), 0..1);
+        let second = restore_code_blocks(&format!("two\n\n{b}"), 1..2);
+        assert!(
+            first.contains("A_CODE") && !first.contains("B_CODE"),
+            "{first:?}"
+        );
+        assert!(
+            second.contains("B_CODE") && !second.contains("A_CODE"),
+            "{second:?}"
+        );
+    }
+
     /// An unknown index or a half token holds no code: it is removed.
     #[test]
     fn an_unknown_token_is_removed_and_the_real_block_stays() {

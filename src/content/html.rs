@@ -4705,6 +4705,30 @@ mod emptied_section_tests {
         )
     }
 
+    /// MIK-11406: SPA data is read from the page as it is. Hydration JSON may
+    /// hold text that only looks like a numeric character reference, and the
+    /// marker scrubbing must not rewrite it.
+    #[test]
+    fn spa_extraction_sees_the_original_html() {
+        let html = format!(
+            "<html><body><script id=\"__NEXT_DATA__\" type=\"application/json\">{{\"note\":\"literal &#64976a text\"}}</script>{}</body></html>",
+            paragraphs()
+        );
+        let seen = std::cell::RefCell::new(String::new());
+        let (markdown, _) = convert_html_with_sources(
+            &html,
+            None,
+            HtmlConversionOptions::default(),
+            |page: &str| {
+                *seen.borrow_mut() = page.to_string();
+                None
+            },
+            |_: &str| None,
+        );
+        assert!(seen.borrow().contains("literal &#64976a text"), "scrubbed");
+        assert!(!markdown.contains('\u{FDD0}'), "{markdown:?}");
+    }
+
     fn paragraphs() -> String {
         (0..6)
             .map(|i| {
