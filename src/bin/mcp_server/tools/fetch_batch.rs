@@ -16,7 +16,9 @@ const MAX_REDIRECTS: u32 = 10;
 
 /// Paces every request of a batch (robots.txt lookups and redirect hops
 /// included) per domain, against the whole process: the watch poller shares
-/// this pacer, so a batch and a poll do not hit one origin together.
+/// this pacer, so a batch and a poll do not hit one origin together. No pacing
+/// logic lives here (the pacer reads the host in lower case without a trailing
+/// dot), so this copy of the watch poller's callback cannot drift from it.
 fn paced(hop: &url::Url) -> futures::future::BoxFuture<'static, ()> {
     let domain = hop.host_str().unwrap_or_default().to_owned();
     Box::pin(async move { nab::rate_limit::shared_domain_pacer().wait(&domain).await })

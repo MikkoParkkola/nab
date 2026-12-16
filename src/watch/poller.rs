@@ -271,7 +271,9 @@ pub(super) fn header_value(headers: &[(String, String)], name: &str) -> Option<S
 
 /// Paces every request of a poll (robots.txt lookups and redirect hops
 /// included) per domain, against the whole process: the MCP `fetch_batch`
-/// tool shares this pacer.
+/// tool shares this pacer. No pacing logic lives here (the pacer reads the
+/// host in lower case without a trailing dot), so the copy in the MCP tool
+/// cannot drift from it.
 fn paced(hop: &url::Url) -> futures::future::BoxFuture<'static, ()> {
     let domain = hop.host_str().unwrap_or_default().to_owned();
     Box::pin(async move { crate::rate_limit::shared_domain_pacer().wait(&domain).await })

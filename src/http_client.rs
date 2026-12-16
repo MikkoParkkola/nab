@@ -571,9 +571,11 @@ impl ChainJars {
     }
 }
 
-/// The `Cookie` header of one hop: the caller's own cookies, then the jar's
-/// (a server's update of a cookie wins over the caller's value of that name).
-/// `None` when there is nothing to send.
+/// The `Cookie` header of one hop: the caller's own cookies of names the jar
+/// does not hold, then the jar's cookies in their order. A server's update of
+/// a cookie replaces every caller value of that name; two jar cookies of one
+/// name (set for different paths) both stay. `None` when there is nothing to
+/// send.
 fn compose_cookie_header(caller: Option<&str>, jar: Option<&str>) -> Option<String> {
     let pairs = |header: Option<&str>| -> Vec<String> {
         header
@@ -589,13 +591,13 @@ fn compose_cookie_header(caller: Option<&str>, jar: Option<&str>) -> Option<Stri
             .map_or(pair, |(name, _)| name)
             .to_owned()
     };
-    let mut merged = pairs(caller);
-    for pair in pairs(jar) {
-        match merged.iter().position(|kept| name(kept) == name(&pair)) {
-            Some(at) => merged[at] = pair,
-            None => merged.push(pair),
-        }
-    }
+    let from_jar = pairs(jar);
+    let jar_names: Vec<String> = from_jar.iter().map(|pair| name(pair)).collect();
+    let mut merged: Vec<String> = pairs(caller)
+        .into_iter()
+        .filter(|pair| !jar_names.contains(&name(pair)))
+        .collect();
+    merged.extend(from_jar);
     (!merged.is_empty()).then(|| merged.join("; "))
 }
 
@@ -1386,10 +1388,15 @@ impl AcceleratedClient {
         // The caller's own cookies travel with the chain while it stays on
         // the origin it started on; the cookies a hop sets are kept per
         // scheme and port for this one chain, whatever the caller sent.
-        let mut caller_cookie = request_headers
-            .get(COOKIE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        // Every Cookie field of the caller, in order, as one list.
+        let mut caller_cookie = {
+            let fields: Vec<&str> = request_headers
+                .get_all(COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect();
+            (!fields.is_empty()).then(|| fields.join("; "))
+        };
         let chain_jars = self.safe_client_config.is_some().then(ChainJars::new);
 
         loop {

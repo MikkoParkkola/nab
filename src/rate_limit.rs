@@ -35,8 +35,10 @@ use tokio::sync::Mutex;
 /// --batch` uses.
 const SHARED_PACE: Duration = Duration::from_millis(200);
 
-/// The most domains the limiter remembers before it drops the ones whose
-/// interval has already passed (they constrain nothing).
+/// The most domains the limiter keeps before it first drops the ones whose
+/// interval has already passed (they constrain nothing). The check repeats
+/// each time the map has doubled since the last one, so a run of busy domains
+/// costs one scan per doubling, not one per request.
 const REMEMBERED_DOMAINS: usize = 1024;
 
 /// The one pacer every long-running automated caller in this process shares:
@@ -56,7 +58,20 @@ pub fn shared_domain_pacer() -> &'static DomainRateLimiter {
 /// are independent — only requests to the *same* domain are throttled.
 pub struct DomainRateLimiter {
     min_interval: Duration,
-    last_request: Mutex<HashMap<String, Instant>>,
+    last_request: Mutex<Slots>,
+}
+
+/// The next free time of each domain, and the size at which the map is next
+/// cleaned.
+struct Slots {
+    next_free: HashMap<String, Instant>,
+    prune_at: usize,
+}
+
+impl Slots {
+    fn len(&self) -> usize {
+        self.next_free.len()
+    }
 }
 
 impl DomainRateLimiter {
@@ -66,45 +81,42 @@ impl DomainRateLimiter {
     pub fn new(min_interval: Duration) -> Self {
         Self {
             min_interval,
-            last_request: Mutex::new(HashMap::new()),
+            last_request: Mutex::new(Slots {
+                next_free: HashMap::new(),
+                prune_at: REMEMBERED_DOMAINS,
+            }),
         }
     }
 
     /// Wait until the rate limit allows a request to `domain`.
     ///
-    /// If this is the first request to `domain`, returns immediately.
-    /// Otherwise, sleeps until `min_interval` has elapsed since the last
-    /// request to the same domain.
+    /// Each caller reserves its own slot, one interval after the previous
+    /// caller's, so any number of concurrent waits on one domain are released
+    /// an interval apart. The first request to a domain proceeds at once. The
+    /// domain is compared in lower case without one trailing dot.
     pub async fn wait(&self, domain: &str) {
-        let sleep_duration = {
-            let mut map = self.last_request.lock().await;
+        let key = domain.to_ascii_lowercase();
+        let key = key.strip_suffix('.').unwrap_or(&key).to_owned();
+        let at = {
+            let mut slots = self.last_request.lock().await;
             let now = Instant::now();
-            // A domain whose interval has passed constrains nothing: a
+            // A domain whose slot has passed constrains nothing: a
             // process-wide limiter does not keep every domain it ever saw.
-            if map.len() >= REMEMBERED_DOMAINS {
-                map.retain(|_, last| *last + self.min_interval > now);
+            if slots.next_free.len() >= slots.prune_at {
+                slots.next_free.retain(|_, free| *free > now);
+                slots.prune_at = (slots.next_free.len() * 2).max(REMEMBERED_DOMAINS);
             }
-
-            if let Some(last) = map.get(domain) {
-                let elapsed = now.duration_since(*last);
-                if elapsed < self.min_interval {
-                    let wait = self.min_interval.saturating_sub(elapsed);
-                    // Update the timestamp to when we'll actually send.
-                    map.insert(domain.to_owned(), now + wait);
-                    Some(wait)
-                } else {
-                    map.insert(domain.to_owned(), now);
-                    None
-                }
-            } else {
-                map.insert(domain.to_owned(), now);
-                None
-            }
+            let at = slots
+                .next_free
+                .get(&key)
+                .map_or(now, |free| (*free).max(now));
+            slots.next_free.insert(key, at + self.min_interval);
+            at
         };
 
-        if let Some(d) = sleep_duration {
-            tokio::time::sleep(d).await;
-        }
+        // The lock is not held while sleeping: another domain never waits
+        // for this one.
+        tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
     }
 }
 
