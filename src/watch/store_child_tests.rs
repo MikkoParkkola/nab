@@ -165,9 +165,8 @@ fn two_pollers_from_one_version_finishing_in_reverse_order_save_only_one() {
     let saved = |pid| std::fs::read_to_string(outcome_file(dir.path(), pid)).unwrap();
     assert_eq!(saved(second_pid), "saved", "the first to finish commits");
     assert_eq!(saved(first_pid), "dropped", "the late one is stale");
-    let txn = Store::new(dir.path().to_path_buf())
-        .begin(&mut budget())
-        .unwrap();
+    let store = Store::new(dir.path().to_path_buf());
+    let txn = store.begin(&mut budget()).unwrap();
     assert_eq!(txn.watches().unwrap()[0].0.consecutive_errors, 7);
 }
 
