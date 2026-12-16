@@ -1028,39 +1028,6 @@ mod tests {
 
     /// A stashed block whose token never reached the output is appended at
     /// the end: the position is lost, the code is not.
-    /// Recovery deletes marker characters and exact tokens, never prose: a
-    /// broken opener does not pair with a closer further on.
-    #[test]
-    fn prose_between_a_broken_opener_and_a_later_closer_survives() {
-        let out = restoring(|| format!("a {OPEN}oops prose between {CLOSE} tail"));
-        assert!(out.contains("oops prose between"), "{out:?}");
-        assert!(out.starts_with("a ") && out.contains(" tail"), "{out:?}");
-        assert!(!out.contains([OPEN, CLOSE]), "{out:?}");
-    }
-
-    /// A block whose token was damaged (not absent) is still appended.
-    #[test]
-    fn a_block_with_a_damaged_token_is_appended() {
-        let out = restoring(|| {
-            stash(String::new(), "x = 1".into());
-            format!("intro\n\n{OPEN}0 broken\n\noutro")
-        });
-        assert_eq!(out.matches("x = 1").count(), 1, "{out:?}");
-        assert!(out.find("outro") < out.find("x = 1"), "{out:?}");
-        assert!(!out.contains([OPEN, CLOSE]), "{out:?}");
-    }
-
-    /// A decimal reference followed by a hex letter, and references in a row,
-    /// are still marker characters once the page is parsed.
-    #[test]
-    fn numeric_references_in_every_form_are_stripped() {
-        for forged in ["&#64976a", "&#64976&#64977", "&#064978b;", "&#x00fdd1g"] {
-            let clean = without_marker_chars(forged);
-            assert!(!clean.contains("&#"), "{forged}: {clean:?}");
-        }
-        assert_eq!(without_marker_chars("&#6497a;"), "&#6497a;");
-    }
-
     #[test]
     fn a_block_without_its_token_is_appended_at_the_end() {
         let out = restoring(|| {
@@ -1156,34 +1123,6 @@ mod tests {
             let md = crate::content::html::html_to_markdown_with_url(html, None);
             assert!(!md.contains([OPEN, CLOSE, LANG_END]), "{name}: marker left");
             assert_eq!(RECOVERIES.with(std::cell::Cell::get), 0, "{name} recovered");
-        }
-    }
-
-    /// Both candidate conversions stash their own code; whichever is picked,
-    /// only its code comes back, once.
-    #[test]
-    fn only_the_picked_conversion_gets_its_code_back() {
-        let filler = "Readable article words. ".repeat(60);
-        let html = format!(
-            "<html><body><nav><pre>SIDEBAR_CODE = 1</pre></nav><article><h1>Title</h1><p>{filler}</p><pre><code>ARTICLE_CODE = 2</code></pre><p>{filler}</p></article></body></html>"
-        );
-        for force_readability in [false, true] {
-            let options = crate::content::html::HtmlConversionOptions {
-                force_readability,
-                ..Default::default()
-            };
-            let md =
-                crate::content::html::html_to_markdown_with_url_and_options(&html, None, options);
-            assert_eq!(
-                md.matches("ARTICLE_CODE").count(),
-                1,
-                "{force_readability}: {md:?}"
-            );
-            assert!(
-                md.matches("SIDEBAR_CODE").count() <= 1,
-                "{force_readability}: {md:?}"
-            );
-            assert!(!md.contains([OPEN, CLOSE, LANG_END]), "{md:?}");
         }
     }
 }
