@@ -184,3 +184,53 @@ async fn ip_literals_and_schemes_are_still_checked_under_tor() {
         "nothing is sent for a refused URL"
     );
 }
+
+/// An origin whose `/start` redirects to `/next` and sets a cookie, and whose
+/// `/next` answers 200 only to a request that carries that cookie (403 else).
+async fn origin_needing_the_cookie() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&request).to_lowercase();
+            let response = if text.starts_with("get /start ") {
+                "HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: sid=tor1; Path=/\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            } else if text.contains("cookie: sid=tor1") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            } else {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    addr
+}
+
+/// A cookie set by a redirect hop over Tor is sent on the next hop of the same
+/// chain: the Tor client goes through the same per-chain cookie jar as every
+/// guarded client (PR 569). Passes only with that change; before it the second
+/// hop carried no cookie and was refused.
+#[tokio::test]
+async fn a_cookie_set_by_a_tor_redirect_hop_is_sent_on_the_next_hop() {
+    let origin = origin_needing_the_cookie().await;
+    let socks = Socks::start(Some(origin)).await;
+    let response = send(&tor_client(&socks), "http://cookie-hop.example/start").await;
+    let response = response.expect("the chain ends in a 200");
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        socks.hosts(),
+        vec![
+            "cookie-hop.example".to_owned(),
+            "cookie-hop.example".to_owned()
+        ]
+    );
+}
