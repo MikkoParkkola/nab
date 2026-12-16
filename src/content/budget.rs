@@ -233,9 +233,11 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
     use pulldown_cmark::{Event, Options, Parser, Tag};
 
     let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    let parser = Parser::new_ext(markdown, options);
     // Where each reference definition sits, to find the ones a block uses.
-    let refs = parser.reference_definitions().clone();
+    // A second parser keeps the definitions alive while the first is consumed.
+    let defs_parser = Parser::new_ext(markdown, options);
+    let refs = defs_parser.reference_definitions();
+    let parser = Parser::new_ext(markdown, options);
     let mut blocks = Vec::new();
     let mut depth = 0usize;
     // The open top-level block: its kind, source range and the definitions
