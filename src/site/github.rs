@@ -222,10 +222,8 @@ async fn readme_get(
         .map_err(|error| anyhow::Error::new(error.without_url()))?
         .headers()
         .clone();
-    let from = url::Url::parse(url).with_context(|| format!("invalid URL '{url}'"))?;
     let reply = client
         .continue_redirect(
-            &from,
             &target,
             headers,
             crate::ssrf::DEFAULT_MAX_REDIRECTS.saturating_sub(1),

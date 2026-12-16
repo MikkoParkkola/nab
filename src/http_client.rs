@@ -1490,7 +1490,7 @@ impl AcceleratedClient {
         // Validate initial URL against SSRF deny list
         rules.prepare(&current_url).await;
         let mut pinned_addr = validate_url(&current_url)?;
-        debug!(pinned = %pinned_addr, "SSRF validation passed for {}", origin_label(&current_url));
+        debug!(pinned = %pinned_addr, "SSRF validation passed for {current_url}");
         rules.gate.admit(&current_url).await?;
 
         let mut redirect_count = 0u32;
@@ -1561,7 +1561,7 @@ impl AcceleratedClient {
             info!(
                 status = %status,
                 version = ?version,
-                origin = %origin_label(&current_url),
+                url = %current_url,
                 "Response received"
             );
 
@@ -1614,11 +1614,7 @@ impl AcceleratedClient {
                     rules.prepare(&next_url).await;
                     pinned_addr = validate_redirect_target(&next_url)?;
                     rules.gate.admit(&next_url).await?;
-                    debug!(
-                        "Redirect hop {redirect_count}: {} -> {}",
-                        origin_label(&current_url),
-                        origin_label(&next_url)
-                    );
+                    debug!("Redirect hop {redirect_count}: {current_url} -> {next_url}");
                     // A hop that leaves the origin sends none of the caller's
                     // headers on (a 307/308 body keeps only the ones describing it).
                     let resends_body = body.is_some() && !should_redirect_with_get(status, &method);
@@ -1784,31 +1780,23 @@ impl AcceleratedClient {
         }
     }
 
-    /// Carry on a redirect that answered a credentialed request to `from`:
-    /// `next` is fetched through [`Self::request_safe`], the guarded redirect
-    /// path, with the caller's `headers` (the credential is not among them).
-    /// Every hop, the first included, is approved and pinned as a hop of any
-    /// guarded request is: by the approval of a named session, by the policy
-    /// of a guarded client, otherwise by the policy of the environment. At
-    /// most `max_redirects` further hops are followed.
-    ///
-    /// When `next` is on the origin of `from`, the cookies this client's jar
-    /// holds for it (the credentialed response may have set one) go along;
-    /// another origin gets none.
+    /// Carry on a redirect that answered a credentialed request: `next` is
+    /// fetched through [`Self::request_safe`], the guarded redirect path, with
+    /// the caller's `headers` (the credential is not among them). Every hop,
+    /// the first included, is approved and pinned as a hop of any guarded
+    /// request is: by the approval of a named session, by the policy of a
+    /// guarded client, otherwise by the policy of the environment. At most
+    /// `max_redirects` further hops are followed.
     ///
     /// # Errors
     ///
     /// Fails with the SSRF refusal of a hop, or when the request fails.
     pub(crate) async fn continue_redirect(
         &self,
-        from: &Url,
         next: &Url,
-        mut headers: HeaderMap,
+        headers: HeaderMap,
         max_redirects: u32,
     ) -> Result<SafeFetchResponse> {
-        if same_origin(from, next) {
-            self.seed_cookies(next, &mut headers);
-        }
         let guard_policy = self
             .safe_client_config
             .as_ref()
@@ -1852,29 +1840,6 @@ impl AcceleratedClient {
                 self.request_safe_with_gate(next.as_str(), options, &NoGate, read_body)
                     .await
             }
-        }
-    }
-
-    /// Adds the cookies this client's jar holds for `url` to the `Cookie`
-    /// header of `headers`, after any the caller set, as one hop of a chain
-    /// composes them.
-    fn seed_cookies(&self, url: &Url, headers: &mut HeaderMap) {
-        let Some(held) = self
-            .cookies
-            .as_ref()
-            .and_then(|store| store.cookies(url))
-            .and_then(|value| value.to_str().ok().map(str::to_owned))
-        else {
-            return;
-        };
-        let caller = headers
-            .get(COOKIE)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        if let Some(value) = compose_cookie_header(caller.as_deref(), Some(&held))
-            .and_then(|value| reqwest::header::HeaderValue::from_str(&value).ok())
-        {
-            headers.insert(COOKIE, value);
         }
     }
 
