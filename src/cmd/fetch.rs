@@ -1482,17 +1482,15 @@ where
                 ),
                 None,
             ),
-            Err(err) => {
-                let reason = format!("{err:#}").replace('\n', " ");
-                result(
-                    Some(format!(
-                        "The browser render failed ({reason}); showing the plain fetch."
-                    )),
-                    None,
-                )
-            }
+            Err(err) => result(Some(render_failed_notice(&err)), None),
         },
     }
+}
+
+/// The one line for a render that failed: the plain fetch stays.
+fn render_failed_notice(err: &anyhow::Error) -> String {
+    let reason = format!("{err:#}").replace('\n', " ");
+    format!("The browser render failed ({reason}); showing the plain fetch.")
 }
 
 /// What a recovered class render swaps in for the plain page.
@@ -1520,8 +1518,6 @@ struct ClassOutcome {
 /// screen here and the swap carries a minimal document holding only it. `screen`
 /// is the output screen (title, url): a title it refuses is a failed render, and
 /// the plain fetch stays.
-///
-/// RED stub (MIK-6331): a refused title aborts the whole fetch.
 async fn run_class_render<R, Fut, S>(
     route: ClassRoute,
     plain: &str,
@@ -1535,19 +1531,30 @@ where
 {
     let routed = route_class_render(route, plain, render).await?;
     let swap = match routed.page {
-        Some(page) => {
-            let title = screen(&page.title, &page.final_url)?;
-            let title = title
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            Some(Swap {
-                raw_text: format!("<html><head><title>{title}</title></head><body></body></html>"),
-                markdown: page.markdown,
-                body_len: page.html.len(),
-                status: page.status,
-            })
-        }
+        Some(page) => match screen(&page.title, &page.final_url) {
+            Ok(title) => {
+                let title = title
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                Some(Swap {
+                    raw_text: format!(
+                        "<html><head><title>{title}</title></head><body></body></html>"
+                    ),
+                    markdown: page.markdown,
+                    body_len: page.html.len(),
+                    status: page.status,
+                })
+            }
+            // A title the screen refuses is a failed render: the plain fetch,
+            // already screened, is what the caller prints.
+            Err(err) => {
+                return Ok(ClassOutcome {
+                    notice: Some(render_failed_notice(&err)),
+                    swap: None,
+                });
+            }
+        },
         None => None,
     };
     Ok(ClassOutcome {
