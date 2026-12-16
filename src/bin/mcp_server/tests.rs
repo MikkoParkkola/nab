@@ -869,3 +869,16 @@ async fn a_tor_fetch_with_a_session_is_an_error_and_connects_to_nothing() {
         "{error}"
     );
 }
+
+/// RED: fails on main (the router runs whatever `tor` says). Site readers can
+/// build their own direct clients (`site/google/mod.rs`), so over Tor none runs.
+#[test]
+fn no_site_reader_runs_over_tor() {
+    use crate::tools::fetch::uses_site_router;
+
+    assert!(!uses_site_router(false, true), "Tor must skip the router");
+    assert!(!uses_site_router(true, true));
+    // GUARD: without Tor the router runs unless the rule needs a browser.
+    assert!(uses_site_router(false, false));
+    assert!(!uses_site_router(true, false));
+}

@@ -166,6 +166,12 @@ pub struct FetchTool {
     allow_private_ip: Vec<String>,
 }
 
+/// Whether the site-specific readers (`SiteRouter`) may run for this call.
+/// A site whose rule needs a browser engine goes to the generic path.
+pub(crate) fn uses_site_router(force_browser_engine: bool, _tor: bool) -> bool {
+    !force_browser_engine
+}
+
 impl FetchTool {
     /// Builds the SSRF policy for this call: the env-derived default
     /// ([`nab::SsrfPolicy::from_env`]) layered with the per-call MCP params.
@@ -312,13 +318,13 @@ impl FetchTool {
         };
         let force_browser_engine = nab::site::rules::engine_for_url(&self.url)
             .is_some_and(nab::site::rules::config::RuleEngine::is_browser);
-        let site_content = if force_browser_engine {
-            None
-        } else {
+        let site_content = if uses_site_router(force_browser_engine, self.tor) {
             nab::site::SiteRouter::new()
                 .try_extract(&self.url, client, cookie_opt)
                 .await
                 .map_err(|e| CallToolError::from_message(e.to_string()))?
+        } else {
+            None
         };
 
         // Determine markdown, status, content_type, and elapsed_ms from either
