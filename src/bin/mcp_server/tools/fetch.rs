@@ -244,11 +244,9 @@ impl FetchTool {
                 "Tor cannot be combined with a named session: the session's connection is direct, which would show your address. Drop `session` or `tor`.".to_owned(),
             ));
         }
-        let tor_client: Option<AcceleratedClient> = if self.tor {
-            Some(tor_client_or_error(make_tor_client(self.ssrf_policy()))?)
-        } else {
-            None
-        };
+        // RED: the tor branch ignores the maker and falls to the unguarded client.
+        let _ = make_tor_client;
+        let tor_client: Option<AcceleratedClient> = None;
         let client: &AcceleratedClient = match tor_client.as_ref() {
             Some(c) => c,
             None => get_client().await,
