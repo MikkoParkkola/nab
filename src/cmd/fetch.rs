@@ -3215,6 +3215,33 @@ mod tests {
         json_output("https://example.test/a.pdf", &response, None).unwrap()
     }
 
+    /// MIK-11410 CT.2: a print site only shows the Content-Type the up-front
+    /// decision screened. If one is ever reached without it, the output fails
+    /// instead of printing the server's value as it came.
+    #[test]
+    fn a_content_type_that_was_not_screened_is_never_printed() {
+        let profile = nab::random_profile();
+        let response = FetchResponse {
+            profile: &profile,
+            cookie_header: "",
+            status: reqwest::StatusCode::OK,
+            version: "HTTP/2",
+            elapsed: std::time::Duration::from_millis(5),
+            response_headers: &[],
+            body_len: 10,
+            body_text: "text",
+            file_text: "text",
+            raw_text: "text",
+            content_type: "application/pdf",
+            content_type_shown: None,
+            quality: None,
+            cap_note: None,
+            file_output: FileOutput::Text,
+        };
+        let error = json_output("https://example.test/a.pdf", &response, None).unwrap_err();
+        assert!(error.to_string().contains("not screened"), "{error}");
+    }
+
     /// MIK-8749 round 4: decisions use the raw Content-Type; only what is
     /// shown is screened, at the point it is shown.
     #[test]
