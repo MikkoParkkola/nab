@@ -358,11 +358,7 @@ pub fn origin_and_path(url: &str) -> Option<(String, String)> {
         return None;
     }
     // `Url` lower-cases the host and drops a default port.
-    let host = url.host_str()?;
-    let origin = match url.port() {
-        Some(port) => format!("{}://{host}:{port}", url.scheme()),
-        None => format!("{}://{host}", url.scheme()),
-    };
+    let origin = crate::http_client::origin_label(&url);
     let path = match url.query() {
         Some(query) => format!("{}?{query}", url.path()),
         None => url.path().to_string(),

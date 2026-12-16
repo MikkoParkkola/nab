@@ -692,6 +692,24 @@ impl AcceleratedClient {
             redirects,
             route,
             TransportMode::Http2Adaptive,
+            None,
+        )
+    }
+
+    /// [`Self::new_guarded`] for a client that is not a browser: it says
+    /// `user_agent` on every request and every redirect hop.
+    pub(crate) fn new_guarded_as(
+        policy: SsrfPolicy,
+        redirects: Redirects,
+        route: &Route,
+        user_agent: &'static str,
+    ) -> Result<Self> {
+        Self::with_guard(
+            SsrfGuard::new(policy, route),
+            redirects,
+            route,
+            TransportMode::Http2Adaptive,
+            Some(user_agent),
         )
     }
 
@@ -707,6 +725,7 @@ impl AcceleratedClient {
             redirects,
             route,
             TransportMode::Http1Only,
+            None,
         )
     }
 
@@ -754,17 +773,29 @@ impl AcceleratedClient {
             redirects,
             &Route::Direct,
             TransportMode::Http2Adaptive,
+            None,
         )
     }
 
+    /// `user_agent`, when given, is the client's own User-Agent in place of a
+    /// browser profile's, so it stays on every redirect hop (a hop that
+    /// leaves the origin sends none of the caller's request headers).
     fn with_guard(
         guard: SsrfGuard,
         redirects: Redirects,
         route: &Route,
         transport: TransportMode,
+        user_agent: Option<&'static str>,
     ) -> Result<Self> {
         let profile = random_profile();
-        let mut spec = TransportSpec::new(profile.to_headers(), transport).guarded(guard);
+        let mut headers = profile.to_headers();
+        if let Some(user_agent) = user_agent {
+            headers.insert(
+                reqwest::header::USER_AGENT,
+                reqwest::header::HeaderValue::from_static(user_agent),
+            );
+        }
+        let mut spec = TransportSpec::new(headers, transport).guarded(guard);
         match route {
             // Straight to the destination, whatever the environment says.
             Route::Direct => spec.no_proxy = true,

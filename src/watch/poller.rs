@@ -497,10 +497,13 @@ fn handle_body(
 /// policy (MIK-11358). It does not follow redirects: `request_safe` does,
 /// vetting each hop, with the target's robots.txt asked first.
 fn watch_client() -> anyhow::Result<AcceleratedClient> {
-    AcceleratedClient::new_guarded(
+    // The watcher's own User-Agent is the client's, so it survives a hop to
+    // another origin, which drops the request's own headers.
+    AcceleratedClient::new_guarded_as(
         SsrfPolicy::from_env(),
         Redirects::NoFollow,
         &Route::Environment,
+        WATCH_USER_AGENT,
     )
 }
 
