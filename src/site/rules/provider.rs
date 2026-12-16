@@ -1017,5 +1017,9 @@ impl ApiRuleProvider {
 }
 
 #[cfg(test)]
+#[path = "credential_matrix_tests.rs"]
+mod credential_matrix_tests;
+
+#[cfg(test)]
 #[path = "provider_tests.rs"]
 mod tests;
