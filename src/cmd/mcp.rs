@@ -162,15 +162,19 @@ fn nab_mcp_binary() -> Result<String> {
 
 pub fn cmd_mcp_install(cfg: &InstallConfig) -> Result<()> {
     let client = McpClient::from_str(&cfg.client)?;
-    install_config(cfg, &client)?;
-    // Claude Code also gets nab's skill (`~/.claude/skills` is its folder): its
-    // own plan and its own line, whether or not the entry was already there.
-    // `--force` governs the config entry only and never bypasses the skill's
-    // refusals. People who want the skill without an MCP entry keep the plugin.
-    if matches!(client, McpClient::ClaudeCode) {
-        super::skill::install_for_claude_code(cfg.dry_run)?;
-    }
-    Ok(())
+    // The two parts are independent and each reports itself: a config that
+    // fails does not stop the skill step, and the skill step runs whether or
+    // not the entry was already there. Claude Code only (`~/.claude/skills` is
+    // its folder). `--force` keeps its meaning for the entry and, for the
+    // skill, means "replace a differing file"; it never overrides a link
+    // refusal. People who want the skill without an MCP entry keep the plugin.
+    let config = install_config(cfg, &client);
+    let skill = if matches!(client, McpClient::ClaudeCode) {
+        super::skill::install_for_claude_code(cfg.dry_run, cfg.force)
+    } else {
+        Ok(())
+    };
+    config.and(skill)
 }
 
 /// The MCP server entry in the client's config file.
