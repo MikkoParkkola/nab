@@ -191,7 +191,17 @@ async fn fetch_one_batch_url(
         Box::pin(async move { limiter.wait(&domain).await })
     };
 
-    match fetch_checked(&client, &gate.robots, ROBOTS_AGENT, &url, options, &pace).await {
+    match fetch_checked(
+        &client,
+        &gate.robots,
+        ROBOTS_AGENT,
+        &url,
+        options,
+        &pace,
+        None,
+    )
+    .await
+    {
         Ok(Checked::Fetched(response)) => response_entry(response, &url, params, start),
         Ok(Checked::Skipped {
             url: target,
@@ -228,13 +238,20 @@ async fn prepare(
     {
         headers.insert(REFERER, HeaderValue::from_str(&referer)?);
     }
-    for header in &params.custom_headers {
+    // The first custom header of a name replaces the browser's own; the ones
+    // after it of the same name are added next to it. A malformed one is
+    // named by its place, never by what it holds: it may be a credential.
+    let mut replaced = std::collections::HashSet::new();
+    for (index, header) in params.custom_headers.iter().enumerate() {
         if let Some((name, value)) = header.split_once(':') {
-            let invalid = || format!("Invalid header '{header}'");
-            headers.insert(
-                HeaderName::from_bytes(name.trim().as_bytes()).with_context(invalid)?,
-                HeaderValue::from_str(value.trim()).with_context(invalid)?,
-            );
+            let invalid = || format!("Invalid --add-header #{}", index + 1);
+            let name = HeaderName::from_bytes(name.trim().as_bytes()).with_context(invalid)?;
+            let value = HeaderValue::from_str(value.trim()).with_context(invalid)?;
+            if replaced.insert(name.clone()) {
+                headers.insert(name, value);
+            } else {
+                headers.append(name, value);
+            }
         }
     }
     let body = params.data.as_ref().map(|data| Bytes::from(data.clone()));
@@ -280,6 +297,10 @@ fn response_entry(
         .map_or("text/html", |(_, value)| value.as_str())
         .to_string();
 
+    // Said in the entry, so a prefix is never taken for the whole page: the
+    // cap note also names a 206 that holds only part of it.
+    let note = response.cap_note();
+    let truncated = response.truncated;
     let body_bytes = response.body;
     let body_len = body_bytes.len();
     let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
@@ -308,14 +329,21 @@ fn response_entry(
         "content_type": content_type,
     });
 
-    serde_json::json!({
+    let mut entry = serde_json::json!({
         "url": url,
         "status": status,
         "content_type": content_type,
         "markdown": markdown,
         "metadata": metadata,
         "elapsed_ms": (elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
-    })
+    });
+    if truncated {
+        entry["truncated"] = true.into();
+    }
+    if let Some(note) = note {
+        entry["note"] = note.into();
+    }
+    entry
 }
 
 /// A batch entry for a URL robots.txt kept from being requested. `target` is
@@ -410,6 +438,9 @@ fn print_batch_compact(results: &[serde_json::Value]) {
                     .unwrap_or(0.0),
                 r.get("url").and_then(|u| u.as_str()).unwrap_or("?"),
             );
+            if let Some(note) = r.get("note").and_then(|n| n.as_str()) {
+                outln!("   {note}");
+            }
         }
     }
 }
@@ -435,6 +466,9 @@ fn print_batch_full(results: &[serde_json::Value], show_body: bool, max_body: us
                     .and_then(serde_json::Value::as_f64)
                     .unwrap_or(0.0),
             );
+            if let Some(note) = r.get("note").and_then(|n| n.as_str()) {
+                outln!("   {note}");
+            }
             if show_body && let Some(md) = r.get("markdown").and_then(|m| m.as_str()) {
                 if max_body > 0 && md.len() > max_body {
                     // Find char boundary at or before limit (UTF-8 safe)

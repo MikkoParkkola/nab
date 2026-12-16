@@ -304,6 +304,9 @@ pub const MAX_ROBOTS_REDIRECTS: u32 = 5;
 #[must_use]
 pub fn classify_status(status: u16) -> StatusClass {
     match status {
+        // A partial answer is not the whole policy: parsing it could allow
+        // what the rest of the file forbids.
+        206 => StatusClass::Unreachable,
         200..=299 => StatusClass::Body,
         300..=399 => StatusClass::Redirect,
         400..=499 => StatusClass::Unavailable,
@@ -646,6 +649,11 @@ fn status_decides(status: reqwest::StatusCode) -> bool {
     !matches!(classify_status(status.as_u16()), StatusClass::Body)
 }
 
+/// The most time one robots.txt lookup takes, redirects included. Shorter
+/// than a watch's whole-request deadline, so a stalled server is an
+/// unreachable policy (a skip) and never a failed poll.
+const ROBOTS_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// What a caller does before each request it sends (the per-domain rate
 /// limit): `fn(&Url) -> BoxFuture<'static, ()>`. The future owns what it
 /// needs (clone an `Arc`); [`no_pace`] does nothing.
@@ -716,16 +724,22 @@ impl RobotsGate<'_> {
             ssrf_policy: self.policy.clone(),
             ..SafeRequestOptions::default()
         };
-        let sent = self
-            .client
-            .request_safe_with_gate(
+        let sent = tokio::time::timeout(
+            ROBOTS_TIMEOUT,
+            self.client.request_safe_with_gate(
                 &robots_url,
                 options,
                 &PaceGate(self.pace),
                 // A 4xx decides the answer; a stalled error body must not.
                 ReadBody::UnlessStatus(status_decides),
-            )
-            .await;
+            ),
+        )
+        .await;
+        // A server that never answers is an unreachable policy, decided here
+        // and not by a caller's deadline that would call it an error.
+        let Ok(sent) = sent else {
+            return Fetched::Unreachable;
+        };
         match sent {
             Ok(response) => match classify_status(response.status.as_u16()) {
                 StatusClass::Body => Fetched::Body(robots_text(&response.body, response.truncated)),
@@ -770,7 +784,9 @@ impl HopGate for RobotsGate<'_> {
 /// target on its own origin: a disallowed or unreachable one is not requested
 /// and comes back as [`Checked::Skipped`]. `options` carries everything else
 /// (method, body, headers, hop limit, SSRF policy); `pace` runs before each
-/// page hop.
+/// page hop. `skip_body_for` names the statuses whose answer needs no body
+/// (a watch's 304, 429 and 503): their body is not read, so a stalled one
+/// cannot change the result. `None` reads every body.
 ///
 /// # Errors
 ///
@@ -783,6 +799,7 @@ pub async fn fetch_checked(
     url: &str,
     options: SafeRequestOptions,
     pace: Pace<'_>,
+    skip_body_for: Option<fn(reqwest::StatusCode) -> bool>,
 ) -> anyhow::Result<Checked> {
     let gate = RobotsGate {
         cache,
@@ -792,8 +809,9 @@ pub async fn fetch_checked(
         user_agent: options.headers.get(USER_AGENT).cloned(),
         policy: options.ssrf_policy.clone(),
     };
+    let read_body = skip_body_for.map_or(ReadBody::Always, ReadBody::UnlessStatus);
     match client
-        .request_safe_with_gate(url, options, &gate, ReadBody::Always)
+        .request_safe_with_gate(url, options, &gate, read_body)
         .await
     {
         Ok(response) => Ok(Checked::Fetched(response)),
@@ -1005,13 +1023,13 @@ mod tests {
     #[test]
     fn a_status_that_alone_decides_a_robots_txt_skips_its_body() {
         use reqwest::StatusCode;
-        for code in [301, 302, 304, 307, 400, 403, 404, 410, 429, 500, 503] {
+        for code in [301, 302, 304, 307, 400, 403, 404, 410, 429, 500, 503, 206] {
             assert!(
                 status_decides(StatusCode::from_u16(code).unwrap()),
                 "{code}"
             );
         }
-        for code in [200, 204, 206] {
+        for code in [200, 204] {
             assert!(
                 !status_decides(StatusCode::from_u16(code).unwrap()),
                 "{code}"

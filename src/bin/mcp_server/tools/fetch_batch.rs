@@ -68,7 +68,7 @@ impl FetchBatchTool {
                     // dropped while the slower ones are still running.
                     let fetch_start = Instant::now();
                     let result =
-                        fetch_checked(client, robots, "nab", &url, options, &no_pace).await;
+                        fetch_checked(client, robots, "nab", &url, options, &no_pace, None).await;
                     render(&url, result, fetch_start.elapsed())
                 }
             })

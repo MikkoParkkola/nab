@@ -266,6 +266,16 @@ pub(super) fn header_value(headers: &[(String, String)], name: &str) -> Option<S
         .filter(|value| value != "<binary>")
 }
 
+/// The statuses that decide a poll by themselves (not modified, and the two
+/// that back the watch off): their body is not read, so a stalled one cannot
+/// turn a back-off into a failed poll.
+fn status_alone_decides(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::NOT_MODIFIED | StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    )
+}
+
 async fn fetch_with_conditional_get(
     client: &AcceleratedClient,
     watch: &Watch,
@@ -283,7 +293,15 @@ async fn fetch_with_conditional_get(
     }
     let checked = within(
         REQUEST_DEADLINE,
-        fetch_checked(client, &ROBOTS, ROBOTS_AGENT, &watch.url, options, &no_pace),
+        fetch_checked(
+            client,
+            &ROBOTS,
+            ROBOTS_AGENT,
+            &watch.url,
+            options,
+            &no_pace,
+            Some(status_alone_decides),
+        ),
     )
     .await
     .context("HTTP request failed")?;
@@ -496,7 +514,7 @@ pub(super) async fn registration_get(url: &str) -> anyhow::Result<SafeFetchRespo
     // named as the initial fetch's.
     let checked = within(
         REQUEST_DEADLINE,
-        fetch_checked(&client, &ROBOTS, ROBOTS_AGENT, url, options, &no_pace),
+        fetch_checked(&client, &ROBOTS, ROBOTS_AGENT, url, options, &no_pace, None),
     )
     .await
     .map_err(|error| {
