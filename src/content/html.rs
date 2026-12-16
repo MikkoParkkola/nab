@@ -696,7 +696,7 @@ fn is_loading_placeholder(text: &str) -> bool {
     ];
     let lower = text.to_lowercase();
     let squeezed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bare = squeezed.trim_end_matches(|c: char| matches!(c, '.' | '…' | ' '));
+    let bare = squeezed.trim_end_matches(['.', '…', ' ']);
     PLACEHOLDERS.contains(&bare)
 }
 
