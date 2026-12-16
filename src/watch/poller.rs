@@ -269,7 +269,23 @@ async fn poll_noting_version(
 /// [`poll_one`] without the writes. Only `snapshot_dir` is read, for the
 /// previous snapshot's body.
 pub(super) async fn poll_pending(watch: Watch, snapshot_dir: &std::path::Path) -> Polled {
+    // A missing or damaged latest body needs the full page once, so the fetch
+    // carries no validators and cannot be answered with a 304.
+    let body_gap = watch.snapshots.first().is_some_and(|latest| {
+        !matches!(
+            super::store::body_state(snapshot_dir, &latest.sha256),
+            super::store::Body::Found(_)
+        )
+    });
     let result = match watch_client() {
+        Ok(client) if body_gap => {
+            let unconditional = Watch {
+                last_etag: None,
+                last_last_modified: None,
+                ..watch.clone()
+            };
+            fetch_with_conditional_get(&client, &unconditional).await
+        }
         Ok(client) => fetch_with_conditional_get(&client, &watch).await,
         Err(e) => Err(e),
     };
@@ -665,13 +681,30 @@ fn handle_body(
             id: watch.id.clone(),
             changed: false,
         };
-        Polled::without_body(
+        // The page is the one stored, but the stored body is missing or fails
+        // its hash: this fetch holds the right bytes, so it repairs the body.
+        // Only the latest snapshot is repaired; an older one stays a gap.
+        let repair = match super::store::body_state(snapshot_dir, &new_hash) {
+            super::store::Body::Found(_) => None,
+            fault => {
+                warn!(
+                    id = %watch.id,
+                    url = %watch.url,
+                    fault = ?fault,
+                    "stored snapshot body is missing or damaged; repairing it from this fetch",
+                );
+                Some((new_hash, content.into_bytes()))
+            }
+        };
+        Polled::outcome(
             previous,
             PollResult {
                 id: watch.id.clone(),
                 event,
                 updated_watch: watch,
             },
+            repair,
+            Marker::Clear,
         )
     }
 }
@@ -728,6 +761,8 @@ pub(super) async fn registration_get(url: &str) -> anyhow::Result<SafeFetchRespo
 
 #[cfg(test)]
 mod persist_tests;
+#[cfg(test)]
+mod repair_tests;
 
 #[cfg(test)]
 mod tests {

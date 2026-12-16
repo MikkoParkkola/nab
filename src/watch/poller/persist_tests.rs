@@ -124,7 +124,7 @@ fn a_failed_snapshot_write_stops_persist_with_an_error_event() {
     std::fs::write(&snapshots, b"in the way").unwrap();
     let w = watch("persist01");
 
-    let result = changed(w.clone(), &snapshots).persist(storage_dir.path(), &snapshots);
+    let result = changed(w.clone(), &snapshots).persist(storage_dir.path());
 
     assert!(
         matches!(result.event, WatchEvent::Error { .. }),
@@ -236,7 +236,7 @@ fn a_failed_persist_returns_the_watch_it_was_given() {
     std::fs::write(&snapshots, b"in the way").unwrap();
     let given = watch("persist02");
 
-    let result = changed(given.clone(), &snapshots).persist(storage_dir.path(), &snapshots);
+    let result = changed(given.clone(), &snapshots).persist(storage_dir.path());
 
     assert!(
         result.updated_watch.snapshots.is_empty(),

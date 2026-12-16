@@ -275,10 +275,6 @@ pub(super) struct ReadTxn<'a> {
 }
 
 impl ReadTxn<'_> {
-    pub(super) fn watch(&self, id: &str) -> Option<Versioned> {
-        read_watch(&watch_file(&self.store.dir, id)).ok().flatten()
-    }
-
     /// Every watch file, strictly (see [`Txn::watches`]).
     pub(super) fn watches(&self) -> Result<Vec<Versioned>> {
         list_watches(&self.store.dir)
@@ -317,6 +313,13 @@ pub(super) fn new_version() -> String {
 /// A body file name is the 64-hex SHA-256 of its bytes.
 fn is_body_name(name: &str) -> bool {
     name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The stored body under `hash` in `snapshot_dir`, checked against its name.
+/// Read without the lock: a poll uses it only to notice a fault, and the
+/// repair itself is written under the lock.
+pub(super) fn body_state(snapshot_dir: &Path, hash: &str) -> Body {
+    read_body(&snapshot_dir.join(hash))
 }
 
 /// Read a body and check its bytes against the hash in its name.

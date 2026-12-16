@@ -202,10 +202,15 @@ fn a_file_written_before_the_token_existed_loads_with_an_empty_version() {
         serde_json::to_vec(&old).unwrap(),
     )
     .unwrap();
-    let read = store.begin_shared(&mut budget()).unwrap();
-    let (loaded, version) = read.watch("eeee0001").expect("loads");
+    let (loaded, version) = store
+        .begin_shared(&mut budget())
+        .unwrap()
+        .watches()
+        .unwrap()
+        .remove(0);
     assert_eq!(loaded.url, old.url);
     assert_eq!(version, "", "no token yet");
+    assert_eq!(store.version_of("eeee0001"), "");
 }
 
 #[test]
