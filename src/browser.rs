@@ -1012,6 +1012,41 @@ mod tests {
         assert!(c.secure);
     }
 
+    /// MIK-5688: a cookie read from the browser's own store keeps the attributes
+    /// the browser stored it with (HttpOnly, Secure, domain, path), and a cookie
+    /// for another site is not taken at all.
+    #[test]
+    fn cookies_from_store_keep_each_cookies_own_attributes() {
+        use crate::auth::cookies::storage_state::{PlaywrightCookie, SameSite};
+        let stored = |name: &str, domain: &str, path: &str, http_only: bool, secure: bool| {
+            PlaywrightCookie {
+                name: name.to_owned(),
+                value: "v".to_owned(),
+                domain: domain.to_owned(),
+                path: path.to_owned(),
+                expires: -1.0,
+                http_only,
+                secure,
+                same_site: SameSite::Lax,
+            }
+        };
+        let cookies = cookies_from_store(
+            "https://x.com/i/article/1",
+            &[
+                stored("auth_token", ".x.com", "/", true, true),
+                stored("lang", "x.com", "/i", false, false),
+                stored("other", ".example.com", "/", true, true),
+            ],
+        );
+        assert_eq!(cookies.len(), 2, "{cookies:?}");
+        let auth = cookies.iter().find(|c| c.name == "auth_token").unwrap();
+        assert!(auth.http_only && auth.secure, "{auth:?}");
+        assert_eq!((auth.domain.as_str(), auth.path.as_str()), (".x.com", "/"));
+        let lang = cookies.iter().find(|c| c.name == "lang").unwrap();
+        assert!(!lang.http_only && !lang.secure, "{lang:?}");
+        assert_eq!((lang.domain.as_str(), lang.path.as_str()), ("x.com", "/i"));
+    }
+
     #[test]
     fn cookies_for_host_empty_map_yields_no_cookies() {
         let flat = std::collections::HashMap::new();

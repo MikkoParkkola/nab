@@ -263,6 +263,20 @@ mod tests {
         refuse_proxy(None).unwrap();
     }
 
+    /// MIK-5688: only a store that keeps each cookie's own attributes is read;
+    /// the others give names and values only, which an import would have to
+    /// invent attributes for.
+    #[test]
+    fn only_a_chromium_family_store_is_imported() {
+        use crate::CookieSource;
+        faithful_cookie_store(CookieSource::Chrome).unwrap();
+        faithful_cookie_store(CookieSource::Brave).unwrap();
+        for source in [CookieSource::Firefox, CookieSource::Safari] {
+            let err = faithful_cookie_store(source).unwrap_err().to_string();
+            assert!(err.contains("HttpOnly"), "{err}");
+        }
+    }
+
     #[test]
     fn script_and_style_text_is_not_an_article_body() {
         for hidden in [
