@@ -138,9 +138,89 @@ impl HtmlHandler {
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             quality: Some(quality),
             emptied_sections,
-            notices: Vec::new(),
+            notices: lookalike_link_notices(&html, url),
         })
     }
+}
+
+/// The notices of a page's links: one sentence naming the well-known domains
+/// the page's links are written to imitate, or none.
+///
+/// Which anchors count is the rule of the `--links` list (`extract_links` in
+/// the CLI's `cmd/output.rs`, a separate crate, so the rule is repeated
+/// here): an href that starts with `#` or `javascript:` and a repeated href
+/// are left out, so no notice names a link the list would not print.
+///
+/// The base is the document URL, or the first `<base href>` joined to it once
+/// (a relative or scheme-relative base works) when the result is http or
+/// https. A relative anchor takes the base's host; an absolute or
+/// scheme-relative anchor is parsed on its own. Hosts are checked once each,
+/// and the sentence names only the static domains, never a host or a label.
+fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String> {
+    use std::collections::{BTreeSet, HashSet};
+    let document = scraper::Html::parse_document(html);
+    let (Ok(anchors), Ok(bases)) = (Selector::parse("a[href]"), Selector::parse("base[href]"))
+    else {
+        return Vec::new();
+    };
+    let document_url = document_url.and_then(|url| url::Url::parse(url).ok());
+    let base_element = document
+        .select(&bases)
+        .next()
+        .and_then(|base| base.value().attr("href"));
+    let base = match (&document_url, base_element) {
+        (Some(document_url), Some(href)) => document_url
+            .join(href)
+            .ok()
+            .filter(|joined| matches!(joined.scheme(), "http" | "https"))
+            .or_else(|| Some(document_url.clone())),
+        (Some(document_url), None) => Some(document_url.clone()),
+        (None, Some(href)) => url::Url::parse(href)
+            .ok()
+            .filter(|parsed| matches!(parsed.scheme(), "http" | "https")),
+        (None, None) => None,
+    };
+    let mut seen = HashSet::new();
+    let mut hosts = BTreeSet::new();
+    for anchor in document.select(&anchors) {
+        let Some(href) = anchor.value().attr("href") else {
+            continue;
+        };
+        if href.starts_with('#') || href.starts_with("javascript:") || !seen.insert(href) {
+            continue;
+        }
+        let parsed = if href.starts_with("//") {
+            let scheme = base.as_ref().map_or("https", url::Url::scheme);
+            url::Url::parse(&format!("{scheme}:{href}")).ok()
+        } else {
+            url::Url::parse(href).ok()
+        };
+        match parsed {
+            Some(link) if matches!(link.scheme(), "http" | "https") => {
+                if let Some(host) = link.host_str() {
+                    hosts.insert(host.to_owned());
+                }
+            }
+            Some(_) => {}
+            // Not absolute: a relative href has the base's host.
+            None => {
+                if let Some(host) = base.as_ref().and_then(url::Url::host_str) {
+                    hosts.insert(host.to_owned());
+                }
+            }
+        }
+    }
+    let domains: BTreeSet<&'static str> = hosts
+        .iter()
+        .filter_map(|host| crate::security::lookalike::lookalike_of(host))
+        .collect();
+    if domains.is_empty() {
+        return Vec::new();
+    }
+    let names = domains.into_iter().collect::<Vec<_>>().join(", ");
+    vec![format!(
+        "These links are written to look like a well-known domain but lead to a different site: {names}."
+    )]
 }
 
 /// Convert HTML to markdown with URL-aware readability extraction.
