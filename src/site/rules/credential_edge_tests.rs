@@ -136,6 +136,25 @@ async fn the_redirect_target_query_is_not_in_the_error() {
     );
 }
 
+/// The origin test behind "carry the explicit cookie into the follow-up":
+/// a change of scheme alone (same host, same explicit port) is another origin,
+/// as is a change of host or of port. The HTTP client's own drop of the
+/// `Cookie` header on such a change is reqwest `redirect.rs:239-252`.
+#[test]
+fn a_scheme_only_change_is_another_origin() {
+    assert!(!same_origin(
+        "https://example.test:8443/a",
+        "http://example.test:8443/a"
+    ));
+    assert!(!same_origin(
+        "http://example.test:8080/a",
+        "https://example.test:8080/a"
+    ));
+    assert!(!same_origin("http://a.test/x", "http://b.test/x"));
+    assert!(!same_origin("http://a.test:1/x", "http://a.test:2/x"));
+    assert!(same_origin("http://a.test:1/x", "http://a.test:1/y?q=1"));
+}
+
 /// A configured credential value is marked sensitive, as a resolved one is.
 #[test]
 fn a_configured_credential_value_is_marked_sensitive() {

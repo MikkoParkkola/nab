@@ -667,9 +667,7 @@ impl ApiRuleProvider {
                 .any(|name| name.eq_ignore_ascii_case("host"));
         matches!(self.config.request.client, ClientKind::Default)
             && !own_host_header
-            && url::Url::parse(api_url)
-                .ok()
-                .is_some_and(|url| may_carry(&url))
+            && url::Url::parse(api_url).is_ok_and(|url| may_carry(&url))
     }
 
     /// The rule's configured headers that go on a request to `url`: one

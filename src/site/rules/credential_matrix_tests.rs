@@ -120,7 +120,7 @@ pub(super) fn rule_with(kind: Kind, source: Source, request_extra: &str) -> ApiR
         ),
         Source::Auth => String::new(),
     };
-    let from = r#"^(http://127\\.0\\.0\\.1:[0-9]+)/.*"#;
+    let from = r"^(http://127\\.0\\.0\\.1:[0-9]+)/.*";
     let (primary, extra) = match kind {
         Kind::Primary => ("start", String::new()),
         Kind::JsonFallback => (
