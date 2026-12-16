@@ -894,3 +894,19 @@ fn no_site_reader_runs_over_tor() {
     assert!(uses_site_router(false, false));
     assert!(!uses_site_router(true, false));
 }
+
+/// GUARD for the GREEN code: a Tor client that cannot be built ends the call
+/// with an error naming that no direct connection was made.
+#[test]
+fn a_tor_client_that_cannot_be_built_is_an_error() {
+    use crate::tools::fetch::tor_client_or_error;
+
+    let error = tor_client_or_error(Err(anyhow::anyhow!("no socks")))
+        .err()
+        .expect("an error")
+        .to_string();
+    assert!(
+        error.contains("no socks") && error.contains("no direct connection"),
+        "{error}"
+    );
+}

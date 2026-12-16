@@ -136,10 +136,13 @@ pub struct FetchTool {
     session: Option<String>,
     /// Route the request through Tor (requires Tor daemon on localhost:9050).
     ///
-    /// DNS resolution is performed through the proxy (`socks5h://`) to prevent
-    /// DNS leaks.  If Tor is unavailable the request falls back to a direct
-    /// connection and a warning is logged.  Use this when the destination
-    /// server must not be able to correlate the request to your IP address.
+    /// DNS resolution is performed through the proxy (`socks5h://`): no name is
+    /// resolved on this machine. Tor fails closed: if the Tor client cannot be
+    /// built or Tor is unreachable the call is an error, never a direct
+    /// connection. Site-specific readers are not used over Tor (some open their
+    /// own connections), and Tor cannot be combined with a named `session`
+    /// (the call is rejected). Use this when the destination server must not
+    /// be able to correlate the request to your IP address.
     #[serde(default)]
     tor: bool,
     /// Allow fetching **private/internal** IP addresses (RFC 1918, IPv6 ULA,
@@ -167,9 +170,24 @@ pub struct FetchTool {
 }
 
 /// Whether the site-specific readers (`SiteRouter`) may run for this call.
-/// A site whose rule needs a browser engine goes to the generic path.
-pub(crate) fn uses_site_router(force_browser_engine: bool, _tor: bool) -> bool {
-    !force_browser_engine
+/// A site whose rule needs a browser engine goes to the generic path, and so
+/// does every site over Tor: some readers open their own direct connections
+/// (`site/google/mod.rs` builds its own client), which would show the caller's
+/// address.
+pub(crate) fn uses_site_router(force_browser_engine: bool, tor: bool) -> bool {
+    !force_browser_engine && !tor
+}
+
+/// The Tor client, or the error that ends the call: a Tor client that cannot
+/// be built is never replaced by a direct connection.
+pub(crate) fn tor_client_or_error(
+    built: anyhow::Result<AcceleratedClient>,
+) -> Result<AcceleratedClient, CallToolError> {
+    built.map_err(|e| {
+        CallToolError::from_message(format!(
+            "Tor was requested but the Tor client could not be built ({e:#}); no direct connection was made"
+        ))
+    })
 }
 
 impl FetchTool {
@@ -203,20 +221,21 @@ impl FetchTool {
 
         let start = Instant::now();
 
-        // When `--tor` is requested build a dedicated client that routes through
-        // the Tor SOCKS5 proxy.  On failure (Tor not running) fall back to the
-        // shared global client and log a warning — this matches the CLI behaviour.
+        // With Tor requested, every request goes through one guarded Tor client
+        // (Tor resolves the names), and a client that cannot be built is an
+        // error: there is no direct fallback. A named session has its own direct
+        // client, so the two cannot be combined.
+        if self.tor && self.session.is_some() {
+            return Err(CallToolError::from_message(
+                "Tor cannot be combined with a named session: the session's connection is direct, which would show your address. Drop `session` or `tor`.".to_owned(),
+            ));
+        }
         let tor_client: Option<AcceleratedClient> = if self.tor {
-            match AcceleratedClient::with_tor_proxy() {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "Tor proxy unavailable; falling back to direct connection"
-                    );
-                    None
-                }
-            }
+            Some(tor_client_or_error(AcceleratedClient::new_guarded(
+                self.ssrf_policy(),
+                nab::Redirects::Follow,
+                &nab::Route::Tor,
+            ))?)
         } else {
             None
         };
