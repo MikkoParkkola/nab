@@ -48,7 +48,6 @@ pub use mcp::{
 pub use models::{cmd_models_fetch, cmd_models_list, cmd_models_update, cmd_models_verify};
 pub use otp::cmd_otp;
 pub use provider::{cmd_provider_install, cmd_provider_list, cmd_provider_remove};
-pub use skill::cmd_skill_install;
 pub use spa::{SpaConfig, cmd_spa};
 pub use stream::{StreamCmdConfig, cmd_stream, resolve_stream_id};
 pub use submit::{SubmitConfig, cmd_submit};

@@ -162,12 +162,25 @@ fn nab_mcp_binary() -> Result<String> {
 
 pub fn cmd_mcp_install(cfg: &InstallConfig) -> Result<()> {
     let client = McpClient::from_str(&cfg.client)?;
+    install_config(cfg, &client)?;
+    // Claude Code also gets nab's skill (`~/.claude/skills` is its folder): its
+    // own plan and its own line, whether or not the entry was already there.
+    // `--force` governs the config entry only and never bypasses the skill's
+    // refusals. People who want the skill without an MCP entry keep the plugin.
+    if matches!(client, McpClient::ClaudeCode) {
+        super::skill::install_for_claude_code(cfg.dry_run)?;
+    }
+    Ok(())
+}
+
+/// The MCP server entry in the client's config file.
+fn install_config(cfg: &InstallConfig, client: &McpClient) -> Result<()> {
     let config_path = client.config_path()?;
     let binary = nab_mcp_binary()?;
 
     // Codex uses TOML, not JSON.
     if client.is_toml() {
-        return cmd_mcp_install_toml(&config_path, &binary, &client, cfg.force, cfg.dry_run);
+        return cmd_mcp_install_toml(&config_path, &binary, client, cfg.force, cfg.dry_run);
     }
 
     let key = client.mcp_config_key();

@@ -1,4 +1,5 @@
-//! `nab skill install`: write nab's skill to `~/.claude/skills/nab/SKILL.md`.
+//! The skill step of `nab mcp install --client claude-code`: write nab's skill
+//! to `~/.claude/skills/nab/SKILL.md`.
 //!
 //! The bytes are the plugin's own `SKILL.md`, embedded at build time, the same
 //! file the MCP server serves (`nab-mcp`, Skills extension), so the installed
@@ -26,13 +27,22 @@ pub(crate) enum Installed {
 
 impl Installed {
     /// The line a dry run prints: the same facts, in the conditional.
-    ///
-    /// RED stub (MIK-11110): empty.
     pub(crate) fn would_line(&self) -> String {
-        String::new()
+        match self {
+            Self::Written { path } => format!("Would install the nab skill: {}", path.display()),
+            Self::Unchanged { path } => format!(
+                "The nab skill is already installed: {} (would not change)",
+                path.display()
+            ),
+            Self::Replaced { path, moved_to } => format!(
+                "Would install the nab skill: {} (your different SKILL.md would be kept as {})",
+                path.display(),
+                moved_to.display()
+            ),
+        }
     }
 
-    /// The one line `nab skill install` prints.
+    /// The line the skill step prints.
     pub(crate) fn line(&self) -> String {
         match self {
             Self::Written { path } => format!("Installed the nab skill: {}", path.display()),
@@ -40,7 +50,7 @@ impl Installed {
                 format!("The nab skill is already installed: {}", path.display())
             }
             Self::Replaced { path, moved_to } => format!(
-                "Installed the nab skill: {} (your different SKILL.md was moved to {})",
+                "Installed the nab skill: {} (your different SKILL.md is kept as {})",
                 path.display(),
                 moved_to.display()
             ),
@@ -173,14 +183,7 @@ pub(crate) fn install_steps(
         return Ok(Installed::Unchanged { path });
     }
     let moved_to = folder.join(format!("SKILL.md.replaced-{}", short_hash(&current)));
-    let kept = exists_plainly(&moved_to, false)?;
-    if kept && std::fs::read(&moved_to)? != current {
-        bail!(
-            "{} already exists with other bytes; not touching {}",
-            moved_to.display(),
-            path.display()
-        );
-    }
+    let kept = aside_is_free_or_ours(&path, &moved_to, &current)?;
     hook(Step::WriteTemp)?;
     let temp = synced_temp(&folder, bytes)?;
     hook(Step::PreserveOld)?;
@@ -194,18 +197,60 @@ pub(crate) fn install_steps(
 
 /// What [`install_into`] would do, with every refusal it would make and nothing
 /// created or changed.
-///
-/// RED stub (MIK-11110): plans nothing.
 pub(crate) fn plan_into(home: &Path, bytes: &[u8]) -> Result<Installed> {
-    let _ = (home, bytes);
-    bail!("not implemented")
+    let mut folder = home.to_path_buf();
+    let mut present = true;
+    for part in [".claude", "skills", "nab"] {
+        folder.push(part);
+        if present {
+            present = exists_plainly(&folder, true)?;
+        }
+    }
+    let path = folder.join("SKILL.md");
+    if !present || !exists_plainly(&path, false)? {
+        return Ok(Installed::Written { path });
+    }
+    let current =
+        std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    if current == bytes {
+        return Ok(Installed::Unchanged { path });
+    }
+    let moved_to = folder.join(format!("SKILL.md.replaced-{}", short_hash(&current)));
+    aside_is_free_or_ours(&path, &moved_to, &current)?;
+    Ok(Installed::Replaced { path, moved_to })
 }
 
-/// `nab skill install`: the target is always `~/.claude/skills/nab`.
-pub fn cmd_skill_install() -> Result<()> {
+/// Whether the copy's name is already taken by the very bytes being kept
+/// (`Ok(true)`, nothing to copy), free (`Ok(false)`), or taken by other bytes,
+/// which aborts naming both paths before anything changes.
+fn aside_is_free_or_ours(path: &Path, moved_to: &Path, current: &[u8]) -> Result<bool> {
+    if !exists_plainly(moved_to, false)? {
+        return Ok(false);
+    }
+    if std::fs::read(moved_to).with_context(|| format!("cannot read {}", moved_to.display()))?
+        != current
+    {
+        bail!(
+            "{} already exists with other bytes; not touching {}",
+            moved_to.display(),
+            path.display()
+        );
+    }
+    Ok(true)
+}
+
+/// The skill step of `nab mcp install --client claude-code`, reported as its
+/// own line. The target is always `~/.claude/skills/nab`; `dry_run` prints the
+/// plan and writes nothing. `--force` is not an input here: it governs the
+/// config entry only, and no refusal below can be bypassed.
+pub(crate) fn install_for_claude_code(dry_run: bool) -> Result<()> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot resolve home directory"))?;
-    let done = install_into(&home, SKILL_MD)?;
-    super::output::write_stdout_line(&done.line())
+    let line = if dry_run {
+        plan_into(&home, SKILL_MD)?.would_line()
+    } else {
+        install_into(&home, SKILL_MD)?.line()
+    };
+    super::output::write_stdout_line(&format!("skill: {line}"))
 }
 
 #[cfg(test)]
