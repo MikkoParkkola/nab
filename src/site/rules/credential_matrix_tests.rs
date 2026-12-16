@@ -65,7 +65,7 @@ pub(super) fn serve(status: u16, target: String) -> (u16, Heads) {
             let head = String::from_utf8_lossy(&raw).into_owned();
             let redirect = head.starts_with("GET /start ");
             let hop = head.starts_with("GET /hop ");
-            let step = head.starts_with("GET /step ");
+            let is_step = head.starts_with("GET /step ");
             let boom = head.starts_with("GET /boom");
             let body = if head.starts_with("GET /empty ") {
                 "{}"
@@ -73,7 +73,7 @@ pub(super) fn serve(status: u16, target: String) -> (u16, Heads) {
                 r#"{"title":"done","items":[{"title":"x"}]}"#
             };
             record.lock().unwrap().push(head);
-            let reply = if step {
+            let reply = if is_step {
                 // A first hop that stays on this server.
                 "HTTP/1.1 302 Moved\r\nLocation: /hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
             } else if hop {

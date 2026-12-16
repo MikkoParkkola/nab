@@ -2309,7 +2309,7 @@ pub(crate) fn redirect_failure(error: anyhow::Error, origin: &str) -> anyhow::Er
     }
     if error
         .chain()
-        .any(<(dyn std::error::Error + 'static)>::is::<TooManyRedirects>)
+        .any(<dyn std::error::Error + 'static>::is::<TooManyRedirects>)
     {
         return anyhow::anyhow!("too many redirects after the redirect target at {origin}");
     }
