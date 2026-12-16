@@ -26,8 +26,8 @@ use crate::ssrf::SsrfPolicy;
 const MAX_ORIGINS: usize = 4096;
 
 /// The most bytes of fetched robots.txt text a cache keeps: 32 MiB, 64 files
-/// of the 500 KiB cap, or thousands of ordinary ones. The parsed rules are of
-/// the same order as the text, so the worst case is some tens of MB.
+/// of the 500 KiB cap, or thousands of ordinary ones. It is a budget on the
+/// fetched text, not on heap use: a dense file parses into more than its text.
 const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The most of a robots.txt that is read (RFC 9309 2.5: at least 500 KiB).
@@ -623,7 +623,8 @@ impl RobotsCache {
 }
 
 /// Drop stored answers, oldest first, until the text they were parsed from
-/// fits `budget` bytes. Loading entries hold no text and stay.
+/// fits `budget` bytes. Loading entries hold no text and stay. The total is
+/// summed over at most `MAX_ORIGINS` entries, once per finished load.
 fn drop_oldest_over(slots: &mut HashMap<String, Slot>, budget: usize) {
     let held = |slots: &HashMap<String, Slot>| -> usize {
         slots

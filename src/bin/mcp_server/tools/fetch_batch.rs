@@ -189,6 +189,19 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_206_entry_carries_the_note_but_is_not_flagged_cut() {
+        let mut partial = fetched(false);
+        if let Ok(Checked::Fetched(response)) = &mut partial {
+            response.status = reqwest::StatusCode::PARTIAL_CONTENT;
+        }
+        let (text, item) = render("http://page.test/", partial, Duration::ZERO);
+        assert_eq!(item["status"], 206, "{item}");
+        assert!(item.get("truncated").is_none(), "{item}");
+        let note = item["note"].as_str().expect("a note for a partial answer");
+        assert!(text.contains(note), "{text}");
+    }
+
+    #[test]
     fn an_entry_cut_at_the_cap_says_so_in_both_formats() {
         let (text, item) = render("http://page.test/", fetched(true), Duration::ZERO);
         assert_eq!(item["truncated"], true, "{item}");

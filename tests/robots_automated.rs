@@ -184,15 +184,15 @@ fn answer(mut stream: std::net::TcpStream, shared: &Shared) {
         thread::sleep(gauge.delay);
         gauge.now.fetch_sub(1, SeqCst);
     }
-    let route = shared.routes.lock().unwrap().get(&path).cloned();
-    let route = match route {
-        Some(Route::Slow(seconds, inner)) => {
-            thread::sleep(std::time::Duration::from_secs(seconds));
-            Some(*inner)
-        }
-        other => other,
-    };
+    let mut route = shared.routes.lock().unwrap().get(&path).cloned();
+    // Each delay is served in turn; what is left is answered below.
+    while let Some(Route::Slow(seconds, inner)) = route {
+        thread::sleep(std::time::Duration::from_secs(seconds));
+        route = Some(*inner);
+    }
     let response = match route {
+        // The loop above leaves no `Slow` behind.
+        Some(Route::Slow(..)) => unreachable!("every delay was served"),
         Some(Route::Text(status, content_type, body)) => format!(
             "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n{body}",
@@ -581,12 +581,19 @@ mod watch {
         start.set("/robots.txt", slow(robots("")));
         start.set("/go", slow(Route::Redirect(target.url("/page"))));
         target.set("/robots.txt", slow(robots("")));
-        target.set("/page", slow(page("fine")));
+        target.set("/page", slow(page("changed")));
 
         let watch = home.poll();
         assert_eq!(
             watch["consecutive_errors"], 0,
             "a slow chain is not a failure: {watch}"
+        );
+        // The poll went through to the page (a skipped poll would leave
+        // the count as it was and also record no error).
+        assert_eq!(
+            watch["snapshots"].as_array().map(Vec::len),
+            Some(2),
+            "the changed page was not recorded: {watch}"
         );
     }
 
