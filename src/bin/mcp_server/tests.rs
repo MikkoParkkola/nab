@@ -942,7 +942,7 @@ fn the_mcp_value_sinks_withhold_an_encoded_instruction() {
     let plain =
         crate::tools::fetch::screen_content_type("text/html; charset=utf-8", &mut notices).unwrap();
     assert_eq!(plain, "text/html; charset=utf-8");
-    assert!(notices.is_empty());
+    assert_eq!(notices, Vec::<String>::new());
 }
 
 #[test]
