@@ -691,18 +691,24 @@ fn batch_refused() -> Check {
         Caps::Empty,
         Some(json!({})),
     );
-    let mut http = HttpChild::start();
-    let observed = http.post(
-        &message,
-        Proto::Value(wire::V2026),
-        None,
-        Accept::JsonAndSse,
-        wire::LISTENER,
-    );
-    let over_http = check::http_tool(&observed).and_then(|result| refused_items(result, &urls));
-    let mut stdio = StdioChild::start();
-    let exchange = stdio.exchange(&message, wire::LISTENER, Answer::Record);
-    let over_stdio = check::stdio_tool(&exchange).and_then(|result| refused_items(result, &urls));
+    // Each child holds the harness-wide lock until it is dropped, so the HTTP
+    // child must be gone before the stdio child starts.
+    let over_http = {
+        let mut http = HttpChild::start();
+        let observed = http.post(
+            &message,
+            Proto::Value(wire::V2026),
+            None,
+            Accept::JsonAndSse,
+            wire::LISTENER,
+        );
+        check::http_tool(&observed).and_then(|result| refused_items(result, &urls))
+    };
+    let over_stdio = {
+        let mut stdio = StdioChild::start();
+        let exchange = stdio.exchange(&message, wire::LISTENER, Answer::Record);
+        check::stdio_tool(&exchange).and_then(|result| refused_items(result, &urls))
+    };
     check::both(over_http, over_stdio)
 }
 
