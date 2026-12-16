@@ -548,20 +548,22 @@ impl LoginFlow {
     /// MFA challenge or a login path.
     async fn replay_session(&self, url: &str) -> Result<LoginResult> {
         self.client.ensure_can_submit_credentials()?;
-        let start = url::Url::parse(url).context("Invalid login URL")?;
-        // Nothing to replay when the store holds no cookie for the page (the
-        // site removed it, or none was supplied): no request is sent, and a
-        // public page can never pass for a login.
-        if !self.client.has_cookies_for(&start) {
-            return Ok(LoginResult {
-                success: false,
-                final_url: url.to_owned(),
-                body: String::new(),
-                message: "Login rejected: no session cookie is left to replay for this page"
-                    .to_owned(),
-            });
-        }
-        let fetched = fetch_checked(&self.client, url, RedirectScope::SameOriginOnly).await?;
+        // A hop with no session cookie to send (none was supplied, or the site
+        // removed it) is not sent: no request goes out without the session,
+        // and a public page can never pass for a login.
+        let fetched = match fetch_checked(&self.client, url, RedirectScope::SameOriginOnly).await {
+            Ok(fetched) => fetched,
+            Err(error) if error.downcast_ref::<NoSessionCookie>().is_some() => {
+                return Ok(LoginResult {
+                    success: false,
+                    final_url: url.to_owned(),
+                    body: String::new(),
+                    message: "Login rejected: no session cookie is left to replay for this page"
+                        .to_owned(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
         let (response, left_origin) = (fetched.response, fetched.left_origin);
         let final_url = response.url().to_string();
         let status = response.status();
@@ -571,15 +573,6 @@ impl LoginFlow {
             body,
             message: format!("Login rejected: the site answered {status}{reason}"),
         };
-        // The answer that declares success must come from a request that
-        // carried a session cookie: one that dropped it on the way (a redirect
-        // that deleted it) proves nothing.
-        if !fetched.sent_cookie {
-            return Ok(rejected(
-                String::new(),
-                ", and the request that got it carried no session cookie",
-            ));
-        }
         // The status decides before the body is read: a stalled or huge error
         // body cannot change the answer.
         if !status.is_success() && !left_origin {
@@ -967,7 +960,7 @@ pub async fn login_with_password(
 }
 
 mod secret_post;
-use secret_post::{RedirectScope, fetch_checked, post_secret};
+use secret_post::{NoSessionCookie, RedirectScope, fetch_checked, post_secret};
 
 /// The login a lookup with no user confirmation may use: the first one saved
 /// for exactly the visited host. A parent-domain login reaches the flow only

@@ -716,12 +716,12 @@ impl AcceleratedClient {
         }
     }
 
-    /// Whether this client's cookie store would send a cookie to `url` now.
-    /// False when the store is not reachable.
-    pub(crate) fn has_cookies_for(&self, url: &Url) -> bool {
-        self.cookies
-            .as_ref()
-            .is_some_and(|store| store.cookies(url).is_some())
+    /// The `Cookie` header value this client's cookie store would send to
+    /// `url` right now, if any. A caller that must know what a request
+    /// carried reads it once and sends that value itself, so the store is not
+    /// read a second time at send time (a cookie may expire in between).
+    pub(crate) fn cookie_header_for(&self, url: &Url) -> Option<reqwest::header::HeaderValue> {
+        self.cookies.as_ref().and_then(|store| store.cookies(url))
     }
 
     /// Add the pairs of a `Cookie:` header value to this client's cookie
