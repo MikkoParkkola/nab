@@ -31,65 +31,46 @@ fn manager() -> (WatchManager, tempfile::TempDir) {
     (mgr, dir)
 }
 
-fn changed(w: Watch, storage: &Path, snapshots: &Path) -> PollResult {
+fn changed(w: Watch, snapshots: &Path) -> Polled {
     let body = bytes::Bytes::from_static(b"new page text");
-    handle_body(w, &body, None, None, storage, snapshots)
+    handle_body(w, &body, None, None, snapshots)
 }
 
 fn snapshot_files(dir: &Path) -> usize {
     std::fs::read_dir(dir).map_or(0, Iterator::count)
 }
 
-/// RED: fails on main (each handler saves the watch file itself, and the
-/// changed-page handler saves the snapshot body too).
+/// A changed page's handler returns its snapshot body instead of writing it;
+/// no other handler owes a body. (A handler takes no storage directory, so it
+/// cannot write a watch file.)
 #[test]
 fn no_handler_writes_to_disk() {
     let url = "https://x.test/p";
-    let mut offenders = Vec::new();
-    for case in 0..5_u8 {
-        let storage_dir = tempfile::tempdir().unwrap();
-        let snapshot_dir = tempfile::tempdir().unwrap();
-        let (s, p) = (storage_dir.path(), snapshot_dir.path());
-        let w = watch("nowrite01");
-        let name = match case {
-            0 => {
-                let _ = handle_not_modified(w.clone(), s);
-                "not modified"
-            }
-            1 => {
-                let _ = handle_backoff(w.clone(), 429, s);
-                "back-off"
-            }
-            2 => {
-                let _ = handle_fetch_error(w.clone(), "boom".to_owned(), s);
-                "fetch error"
-            }
-            3 => {
-                let _ = handle_robots_skip(w.clone(), url, Reason::Disallowed, s);
-                "robots skip"
-            }
-            _ => {
-                let _ = changed(w.clone(), s, p);
-                "changed page"
-            }
-        };
-        if storage::load_watch(s, &w.id).is_some() || snapshot_files(p) > 0 {
-            offenders.push(name);
-        }
-    }
-    assert!(offenders.is_empty(), "wrote to disk: {offenders:?}");
+    let snapshots = tempfile::tempdir().unwrap();
+    let w = watch("nowrite01");
+
+    let polled = changed(w.clone(), snapshots.path());
+    assert_eq!(snapshot_files(snapshots.path()), 0, "the body was written");
+    let (hash, body) = polled.body.expect("a changed page owes its body");
+    assert_eq!(hash, crate::watch::diff::sha256_hex(&body));
+
+    let owed = [
+        handle_not_modified(w.clone()).body,
+        handle_backoff(w.clone(), 429).body,
+        handle_fetch_error(w.clone(), "boom".to_owned()).body,
+        handle_robots_skip(w, url, Reason::Disallowed).body,
+    ];
+    assert!(owed.iter().all(Option::is_none), "a body is owed: {owed:?}");
 }
 
-/// RED: fails on main (the manager does not save; it relies on the handler).
+/// The manager saves a registered watch's result.
 #[tokio::test]
 async fn the_manager_saves_the_result_of_a_registered_watch() {
     let (mgr, _dir) = manager();
     let w = watch("saved001");
     mgr.watches.write().await.insert(w.id.clone(), w.clone());
-    // The handler gets a scratch directory, not the manager's.
-    let scratch = tempfile::tempdir().unwrap();
-    let result = handle_not_modified(w.clone(), scratch.path());
-    mgr.apply_results(vec![result]).await;
+    mgr.apply_results(vec![handle_not_modified(w.clone())])
+        .await;
     let saved = storage::load_watch(&mgr.storage_dir, &w.id);
     assert!(
         saved.is_some_and(|saved| saved.last_check_at.is_some()),
@@ -97,15 +78,31 @@ async fn the_manager_saves_the_result_of_a_registered_watch() {
     );
 }
 
-/// RED: fails on main (the changed-page handler writes the body, so a watch
-/// removed during its poll leaves a snapshot file behind).
+/// A changed page's body is saved with its watch, and only then.
+#[tokio::test]
+async fn the_manager_saves_the_body_with_the_watch() {
+    let (mgr, _dir) = manager();
+    let w = watch("saved002");
+    mgr.watches.write().await.insert(w.id.clone(), w.clone());
+    let polled = changed(w.clone(), &mgr.snapshot_dir);
+    let hash = polled.body.as_ref().map(|(hash, _)| hash.clone()).unwrap();
+    mgr.apply_results(vec![polled]).await;
+    assert!(storage::load_snapshot_body(&mgr.snapshot_dir, &hash).is_some());
+    let saved = storage::load_watch(&mgr.storage_dir, &w.id).expect("a saved watch");
+    assert_eq!(
+        saved.snapshots.first().map(|s| s.sha256.clone()),
+        Some(hash)
+    );
+}
+
+/// A result for a watch removed during its poll leaves nothing on disk.
 #[tokio::test]
 async fn a_removed_watchs_result_leaves_nothing_on_disk() {
     let (mgr, _dir) = manager();
     let w = watch("gone0002");
     // Not in the table: it was removed while the poll ran.
-    let result = changed(w.clone(), &mgr.storage_dir, &mgr.snapshot_dir);
-    mgr.apply_results(vec![result]).await;
+    let polled = changed(w.clone(), &mgr.snapshot_dir);
+    mgr.apply_results(vec![polled]).await;
     let table_len = mgr.list().await.len();
     let file_left = storage::load_watch(&mgr.storage_dir, &w.id).is_some();
     let snapshots_left = snapshot_files(&mgr.snapshot_dir);

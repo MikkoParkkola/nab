@@ -145,9 +145,13 @@ impl WatchManager {
         let id = generate_id(url, opts.selector.as_deref());
         info!(%id, %url, "Adding watch");
 
-        // Initial fetch to seed the first snapshot.
-        let (etag, last_modified, snapshot) =
+        // One response seeds everything: validators, hash and stored body.
+        let (etag, last_modified, snapshot, content) =
             initial_fetch(url, opts.selector.as_deref(), &opts.options, &get).await?;
+        // The body is saved first, and a failure ends the registration: a
+        // watch is never registered with a snapshot it has no body for.
+        storage::save_snapshot_body(&self.snapshot_dir, &snapshot.sha256, content.as_bytes())
+            .context("save the first snapshot")?;
 
         let now = OffsetDateTime::now_utc();
         let watch = Watch {
@@ -160,19 +164,10 @@ impl WatchManager {
             last_change_at: Some(now),
             last_etag: etag,
             last_last_modified: last_modified,
-            snapshots: snapshot.into_iter().collect(),
+            snapshots: vec![snapshot],
             consecutive_errors: 0,
             options: opts.options,
         };
-
-        // Save snapshot body.
-        if let Some(snap) = watch.snapshots.first() {
-            let content =
-                load_initial_content(url, watch.selector.as_deref(), &watch.options, &get).await;
-            if let Ok(c) = content {
-                let _ = storage::save_snapshot_body(&self.snapshot_dir, &snap.sha256, c.as_bytes());
-            }
-        }
 
         storage::save_watch(&self.storage_dir, &watch).context("persist new watch")?;
 
@@ -287,24 +282,45 @@ impl WatchManager {
 
         info!("Polling {} due watches", due.len());
 
-        let results = poller::poll_batch(due, &self.storage_dir, &self.snapshot_dir).await;
+        let results = poller::poll_batch_pending(due, &self.snapshot_dir).await;
         self.apply_results(results).await;
     }
 
-    /// Write the results of a poll back to the table. A watch removed while
-    /// it was being polled is not brought back: the file its poll saved and
-    /// its disallowed marker go too.
-    async fn apply_results(&self, results: Vec<poller::PollResult>) {
+    /// Write the results of a poll back to the table and to disk, under the
+    /// table lock. A result for a watch that is no longer registered writes
+    /// nothing (no snapshot, no watch file), so a removed watch cannot come
+    /// back, in this process or after a restart.
+    async fn apply_results(&self, results: Vec<poller::Polled>) {
         let mut table = self.watches.write().await;
-        for result in results {
-            if table.contains_key(&result.id) {
-                table.insert(result.id.clone(), result.updated_watch);
-                let _ = self.event_tx.send(result.event);
-            } else {
-                let _ = storage::delete_watch(&self.storage_dir, &result.id);
+        for polled in results {
+            let poller::Polled { result, body } = polled;
+            if !table.contains_key(&result.id) {
                 poller::forget_watch(&result.id);
+                continue;
             }
+            let event = match self.save_poll(&result.updated_watch, body) {
+                Ok(()) => {
+                    table.insert(result.id.clone(), result.updated_watch);
+                    result.event
+                }
+                // Not saved, so not recorded: the next poll sees the page as
+                // changed again and tries once more.
+                Err(error) => WatchEvent::Error {
+                    id: result.id.clone(),
+                    error: format!("could not save the poll: {error:#}"),
+                },
+            };
+            let _ = self.event_tx.send(event);
         }
+    }
+
+    /// Saves a poll's new snapshot body, if any, then the watch.
+    fn save_poll(&self, watch: &Watch, body: Option<(String, Vec<u8>)>) -> Result<()> {
+        if let Some((hash, bytes)) = body {
+            storage::save_snapshot_body(&self.snapshot_dir, &hash, &bytes)
+                .context("save the snapshot body")?;
+        }
+        storage::save_watch(&self.storage_dir, watch).context("save the watch")
     }
 
     // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -343,7 +359,7 @@ async fn initial_fetch<G, F>(
     selector: Option<&str>,
     options: &WatchOptions,
     get: &G,
-) -> Result<(Option<String>, Option<String>, Option<WatchSnapshot>)>
+) -> Result<(Option<String>, Option<String>, WatchSnapshot, String)>
 where
     G: Fn(String) -> F,
     F: std::future::Future<Output = Result<SafeFetchResponse>>,
@@ -372,30 +388,7 @@ where
         size: body.len(),
     };
 
-    Ok((etag, last_modified, Some(snap)))
-}
-
-async fn load_initial_content<G, F>(
-    url: &str,
-    selector: Option<&str>,
-    options: &WatchOptions,
-    get: &G,
-) -> Result<String>
-where
-    G: Fn(String) -> F,
-    F: std::future::Future<Output = Result<SafeFetchResponse>>,
-{
-    let response = get(url.to_owned()).await?;
-    if let Some(reason) = poller::incomplete_reason(&response) {
-        bail!("initial fetch: {reason}");
-    }
-    let body = response.body;
-
-    Ok(diff::extract_content(
-        &String::from_utf8_lossy(&body),
-        selector,
-        &options.diff_kind,
-    ))
+    Ok((etag, last_modified, snap, content))
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -428,21 +421,28 @@ mod tests {
             consecutive_errors: 0,
             options: WatchOptions::default(),
         };
-        // The poll's handler wrote the file; the watch left the table meanwhile.
-        storage::save_watch(&mgr.storage_dir, &watch).unwrap();
-        let result = poller::PollResult {
-            id: watch.id.clone(),
-            event: WatchEvent::Checked {
+        // The watch left the table while its poll ran. Its result owes a
+        // snapshot body; none of it may reach disk.
+        let result = poller::Polled {
+            result: poller::PollResult {
                 id: watch.id.clone(),
-                changed: false,
+                event: WatchEvent::Checked {
+                    id: watch.id.clone(),
+                    changed: false,
+                },
+                updated_watch: watch.clone(),
             },
-            updated_watch: watch.clone(),
+            body: Some(("abc123".to_owned(), b"page".to_vec())),
         };
         mgr.apply_results(vec![result]).await;
         assert!(mgr.list().await.is_empty(), "the watch came back");
         assert!(
             storage::load_watch(&mgr.storage_dir, &watch.id).is_none(),
             "its file came back"
+        );
+        assert!(
+            storage::load_snapshot_body(&mgr.snapshot_dir, "abc123").is_none(),
+            "its snapshot came back"
         );
     }
 
