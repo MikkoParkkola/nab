@@ -1118,18 +1118,25 @@ fn exceeds_token_budget(
 /// Applied as a final post-processing pass on the markdown string.
 #[must_use]
 fn clean_markdown_noise(md: &str) -> String {
-    join_split_links(md)
-        .lines()
-        .map(clean_line)
-        .filter(|l| {
-            let trimmed = l.trim();
-            // Drop lines that are entirely base64 data or became empty after cleaning
-            !trimmed.is_empty()
+    // Original blank lines are block separators and stay (a run collapses to
+    // one); only lines this clean-up empties, or that are entirely base64
+    // data, go.
+    let joined = join_split_links(md);
+    let mut lines: Vec<String> = Vec::new();
+    for line in joined.lines() {
+        let was_blank = line.trim().is_empty();
+        let cleaned = clean_line(line);
+        let trimmed = cleaned.trim();
+        let keep = was_blank
+            || (!trimmed.is_empty()
                 && !trimmed.starts_with("![](data:")
-                && !trimmed.starts_with("```\n[![")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+                && !trimmed.starts_with("```\n[!["));
+        if !keep || (was_blank && lines.last().is_none_or(String::is_empty)) {
+            continue;
+        }
+        lines.push(if was_blank { String::new() } else { cleaned });
+    }
+    lines.join("\n").trim_end().to_string()
 }
 
 /// One line without its base64 data images and empty links, in one pass:
@@ -1944,14 +1951,24 @@ pub fn html_to_markdown(html: &str) -> String {
 fn html_to_markdown_raw(html: &str) -> String {
     let md = html2md_parse_raw(html);
 
-    let lines: Vec<&str> = md
-        .lines()
-        .map(md_blocks::trim_line)
-        .filter(|l| !l.is_empty())
-        .filter(|l| !is_boilerplate(l))
-        .collect();
+    // Blank lines the converter wrote are block separators and stay (a run
+    // collapses to one); only lines this clean-up empties or drops go.
+    let mut lines: Vec<&str> = Vec::new();
+    for line in md.lines().map(md_blocks::trim_line) {
+        if line.is_empty() || !is_boilerplate(line) {
+            push_collapsed(&mut lines, line);
+        }
+    }
+    lines.join("\n").trim_end().to_string()
+}
 
-    lines.join("\n")
+/// Push `line` unless it is a blank line that would lead the text or follow
+/// another blank line.
+fn push_collapsed<'a>(lines: &mut Vec<&'a str>, line: &'a str) {
+    if line.is_empty() && lines.last().is_none_or(|last| last.is_empty()) {
+        return;
+    }
+    lines.push(line);
 }
 
 /// `markdown` with the page's own title as a `# ` heading on top, unless a

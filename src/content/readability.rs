@@ -184,12 +184,17 @@ pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
     let md = crate::content::html::html2md_parse_raw(&article.content_html);
     // The code this article stashed, counted even where a token got lost.
     let owned = first_block..super::md_blocks::block_count();
-    let lines: Vec<&str> = md
-        .lines()
-        .map(super::md_blocks::trim_line)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let md_result = lines.join("\n\n");
+    // The converter's blank lines are the block separators and stay (a run
+    // collapses to one); the lines are joined as they came, so a table keeps
+    // its rows together.
+    let mut lines: Vec<&str> = Vec::new();
+    for line in md.lines().map(super::md_blocks::trim_line) {
+        if line.is_empty() && lines.last().is_none_or(|last| last.is_empty()) {
+            continue;
+        }
+        lines.push(line);
+    }
+    let md_result = lines.join("\n").trim_end().to_string();
 
     // html2md sometimes truncates list-heavy content (<ol>/<li>). If the
     // article's plain text is significantly longer than the markdown output,
