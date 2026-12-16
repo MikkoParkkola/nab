@@ -742,9 +742,8 @@ pub(crate) async fn resolve_and_validate_within(
     deadline: std::time::Duration,
 ) -> Result<SocketAddr, NabError> {
     // An address needs no lookup, so it takes no permit and no thread.
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        validate_ip_with_policy(ip, policy)?;
-        return Ok(SocketAddr::new(ip, port));
+    if let Some(checked) = literal_address(host, port, policy) {
+        return checked;
     }
     let answer = lookup_within(pool, host.to_owned(), port, deadline).await;
     resolve_and_validate_with(host, port, policy, |_, _| answer)
@@ -959,20 +958,28 @@ pub(crate) fn validate_url_with_lookup(
 
     let port = url.port_or_known_default().unwrap_or(443);
 
-    // Check if host is a raw IP address first (no DNS needed)
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        validate_ip_with_policy(ip, policy)?;
-        return Ok(SocketAddr::new(ip, port));
-    }
-
-    // Also check bracket-stripped IPv6 literals like [::ffff:127.0.0.1]
-    let stripped = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = stripped.parse::<IpAddr>() {
-        validate_ip_with_policy(ip, policy)?;
-        return Ok(SocketAddr::new(ip, port));
+    // A raw IP address, bare or in brackets (`[::ffff:127.0.0.1]`), needs no DNS.
+    if let Some(checked) = literal_address(host, port, policy) {
+        return checked;
     }
 
     resolve_and_validate_with(host, port, policy, lookup)
+}
+
+/// The checked address of an IP-literal `host`, bare or in brackets; `None`
+/// for a name. The one place a literal is parsed and vetted, for the sync
+/// check and the async one.
+fn literal_address(
+    host: &str,
+    port: u16,
+    policy: &SsrfPolicy,
+) -> Option<Result<SocketAddr, NabError>> {
+    let ip: IpAddr = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .ok()?;
+    Some(validate_ip_with_policy(ip, policy).map(|()| SocketAddr::new(ip, port)))
 }
 
 /// Validates a redirect target URL against the SSRF deny list (fully-locked-down

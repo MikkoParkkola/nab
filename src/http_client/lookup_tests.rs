@@ -217,3 +217,30 @@ fn the_browser_validator_looks_names_up_through_the_shared_lookup() {
     ssrf::validate_browser_request(&url, &SsrfPolicy::deny_all())
         .expect("the shared lookup answered a public address");
 }
+
+/// An answer that is ready after the deadline, before the caller is polled
+/// again, is refused: the timer alone would let it through, because a ready
+/// future is taken before the timer is looked at. Pins the explicit check made
+/// when the answer is accepted.
+#[tokio::test]
+async fn an_answer_ready_after_the_deadline_is_refused() {
+    let gate = ssrf::test_lookup::register_gated("past-deadline.test", public());
+    let pool = Arc::new(tokio::sync::Semaphore::new(1));
+    let mut lookup = Box::pin(ssrf::lookup_within(
+        &pool,
+        "past-deadline.test".to_owned(),
+        80,
+        Duration::from_millis(50),
+    ));
+
+    // The first poll takes the permit and starts the lookup, which waits.
+    assert!(futures::poll!(lookup.as_mut()).is_pending());
+    // The deadline passes while the caller is not being polled, then the answer
+    // arrives.
+    std::thread::sleep(Duration::from_millis(100));
+    gate.release();
+    std::thread::sleep(Duration::from_millis(100));
+
+    let error = lookup.await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+}
