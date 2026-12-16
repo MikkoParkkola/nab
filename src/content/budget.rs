@@ -207,7 +207,7 @@ pub fn truncate_to_budget(markdown: &str, max_tokens: Option<usize>) -> BudgetRe
 
     let blocks = parse_blocks(markdown);
     let selected = select_blocks(&blocks, budget);
-    build_output(&selected, markdown, total_tokens, budget)
+    build_output(&selected, &blocks, total_tokens, budget)
 }
 
 // ── Block parser ──────────────────────────────────────────────────────────────
@@ -488,14 +488,16 @@ fn is_one_paragraph(text: &str) -> bool {
 /// Assemble the selected blocks back into a markdown string. The text carries
 /// no notice: callers report the cut from the result fields.
 ///
-/// When no block was selected (a body without block structure, a single block
-/// larger than the budget) the output is the longest char-boundary prefix of
-/// `source` within the budget, so a page is never emptied. It is the whole
-/// output, so an open construct at its end swallows nothing. A budget of zero
-/// tokens gives an empty output.
+/// When no block was selected, the output is the longest char-boundary prefix
+/// of the first paragraph block within the budget: a body with no block
+/// structure (one giant JSON blob) is a single paragraph, and it is the whole
+/// output, so an open construct at its end swallows nothing. A document that
+/// holds only atomic blocks (a code block, a table, a list, raw HTML, front
+/// matter) that all exceed the budget gives an empty body: cutting one of them
+/// would leave a construct open. The result's counts still say what was cut.
 fn build_output(
     selected: &[Cow<'_, str>],
-    source: &str,
+    blocks: &[Block],
     total_tokens: usize,
     budget: usize,
 ) -> BudgetResult {
@@ -505,11 +507,16 @@ fn build_output(
         .collect::<Vec<_>>()
         .join("\n\n");
     let markdown = if joined.is_empty() {
-        let mut end = (budget * CHARS_PER_TOKEN).min(source.len());
-        while !source.is_char_boundary(end) {
-            end -= 1;
-        }
-        source[..end].to_string()
+        blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::Paragraph)
+            .map_or_else(String::new, |b| {
+                let mut end = (budget * CHARS_PER_TOKEN).min(b.text.len());
+                while !b.text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                b.text[..end].to_string()
+            })
     } else {
         joined
     };
@@ -1182,6 +1189,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A lone atomic block over the budget is dropped whole: the body is empty
+    /// and the counts still say what was cut. A prefix of it would leave a
+    /// fence open.
+    #[test]
+    fn an_oversized_atomic_block_alone_gives_an_empty_body() {
+        let md = format!("```\n{}```", "x = 1;\n".repeat(200));
+        let result = truncate_to_budget(&md, Some(20));
+        assert!(result.truncated);
+        assert_eq!(result.markdown, "");
+        assert_eq!(result.shown_tokens, 0);
+        assert!(result.total_tokens > 20);
+    }
+
+    /// A body with no block structure (one giant blob) is one paragraph, and a
+    /// prefix of it within the budget is the whole output.
+    #[test]
+    fn a_structureless_body_gets_a_prefix_within_the_budget() {
+        let md = "x".repeat(4_000);
+        let result = truncate_to_budget(&md, Some(20));
+        assert!(result.truncated);
+        assert_eq!(result.markdown.len(), 80);
+        assert_eq!(result.shown_tokens, 20);
     }
 
     #[test]
