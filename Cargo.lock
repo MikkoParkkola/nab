@@ -3135,6 +3135,7 @@ dependencies = [
  "http",
  "httparse",
  "hyper-util",
+ "idna",
  "jsonschema",
  "libc",
  "objc2",
