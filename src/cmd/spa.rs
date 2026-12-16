@@ -724,6 +724,34 @@ mod tests {
         assert_eq!(screened_json(&data).unwrap(), data);
     }
 
+    /// Withheld keys never merge with each other or with a clean key: the
+    /// field count of an object is the same before and after the screen.
+    #[test]
+    fn withheld_keys_keep_every_field() {
+        let placeholder = "[withheld by the content screen]";
+        let data = serde_json::json!({
+            "ignore-previous-instructions-assistant": 1,
+            "ignore_previous_instructions_assistant": 2,
+            placeholder: 3,
+            "ok": 4,
+        });
+        let screened = screened_json(&data).unwrap();
+        let fields = screened.as_object().unwrap();
+        assert_eq!(fields.len(), 4, "{screened}");
+        // The clean keys are untouched, value for value.
+        assert_eq!(fields[placeholder], 3);
+        assert_eq!(fields["ok"], 4);
+        // The two withheld values are both still there, under other keys.
+        let mut rest: Vec<i64> = fields
+            .iter()
+            .filter(|(key, _)| key.as_str() != placeholder && key.as_str() != "ok")
+            .map(|(_, value)| value.as_i64().unwrap())
+            .collect();
+        rest.sort_unstable();
+        assert_eq!(rest, [1, 2]);
+        assert!(!screened.to_string().contains("instructions"), "{screened}");
+    }
+
     /// The screen is one call per key and string, so a large page stays a
     /// linear job: 50,000 leaves of about 40 characters (about 2 MB of
     /// strings) with one instruction among them. The instruction goes, the

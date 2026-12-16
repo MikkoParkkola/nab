@@ -132,8 +132,9 @@ fn next_data(json: &str) -> String {
 }
 
 /// SNK.2: a server JSON value and key that spell an instruction in an encoded
-/// form are withheld on stdout, in the pretty, minified and summary outputs,
-/// and the rest of the data is kept.
+/// form are withheld on stdout. In the pretty and minified outputs the printed
+/// JSON is exactly the page's data with that one string or key replaced; the
+/// summary names the withheld key in its place.
 #[test]
 fn spa_withholds_an_encoded_instruction_in_json_keys_and_values() {
     let leaf = next_data(&format!(
@@ -142,36 +143,68 @@ fn spa_withholds_an_encoded_instruction_in_json_keys_and_values() {
     let key = next_data(&format!(
         r#"{{"props":{{"{SPELLING}":1,"title":"Hello"}}}}"#
     ));
-    for (page, args) in [
-        (&leaf, vec![]),
-        (&leaf, vec!["--minify"]),
-        (&key, vec![]),
-        (&key, vec!["--summary"]),
+    let placeholder = "[withheld by the content screen]";
+    let leaf_expected = serde_json::json!({"props": {"note": placeholder, "title": "Hello"}});
+    let key_expected = serde_json::json!({"props": {placeholder: 1, "title": "Hello"}});
+    for (page, args, expected) in [
+        (&leaf, vec![], &leaf_expected),
+        (&leaf, vec!["--minify"], &leaf_expected),
+        (&key, vec![], &key_expected),
+        (&key, vec!["--minify"], &key_expected),
     ] {
         let output = spa_on(page, &args, false);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{args:?}: {stderr}");
-        assert!(!stdout.contains(SPELLING), "{args:?} printed it: {stdout}");
-        assert!(
-            stdout.contains(WITHHELD),
-            "{args:?} withheld nothing: {stdout}"
-        );
-        assert!(stdout.contains("title"), "{args:?} lost the data: {stdout}");
+        let printed: serde_json::Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("{args:?}: stdout is not JSON ({e}): {stdout}"));
+        assert_eq!(&printed, expected, "{args:?}");
     }
+    let output = spa_on(&key, &["--summary"], false);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "summary failed");
+    assert!(!stdout.contains(SPELLING), "summary printed it: {stdout}");
+    assert!(
+        stdout.contains(WITHHELD),
+        "summary kept no marker: {stdout}"
+    );
+    assert!(stdout.contains("title"), "summary lost the data: {stdout}");
 }
 
-/// SNK.2: under the refuse policy the same page fails and prints nothing.
+/// SNK.2: under the refuse policy the same page fails with the screen's own
+/// diagnostic, and prints nothing.
 #[test]
 fn spa_refuses_an_encoded_instruction_under_the_refuse_policy() {
     let page = next_data(&format!(r#"{{"props":{{"note":"{SPELLING}"}}}}"#));
     let output = spa_on(&page, &[], true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "not refused");
+    assert!(
+        stderr.contains("refused by YARA-X guard"),
+        "failed for another reason: {stderr}"
+    );
     assert!(!String::from_utf8_lossy(&output.stdout).contains(SPELLING));
 }
 
-/// SNK.2: the HTML preview and the endpoint list a run prints on stderr carry
-/// no server instruction either.
+/// SNK.2: a script error whose message spells an instruction is a screen
+/// refusal under the refuse policy; the command fails with the screen's
+/// diagnostic, it does not print a placeholder and carry on.
+#[test]
+fn spa_refuses_a_script_error_that_spells_an_instruction() {
+    let page =
+        format!(r#"<html><body><script>throw new Error("{SPELLING}")</script></body></html>"#);
+    let output = spa_on(&page, &["--console"], true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "carried on: {stderr}");
+    assert!(
+        stderr.contains("refused by YARA-X guard"),
+        "failed for another reason: {stderr}"
+    );
+}
+
+/// SNK.2: the HTML preview, the endpoint list and the fetch log a run prints
+/// on stderr carry no server instruction. The run succeeds, and each of those
+/// diagnostics is seen to run, so a run that stopped early cannot pass.
 #[test]
 fn spa_diagnostics_carry_no_encoded_instruction() {
     let page = format!(
@@ -179,6 +212,16 @@ fn spa_diagnostics_carry_no_encoded_instruction() {
     );
     let output = spa_on(&page, &["--html", "--console"], false);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the run failed: {stderr}");
+    for branch in [
+        "Discovered 1 API endpoints",
+        "Skipping an endpoint whose URL the content screen withheld",
+        "JavaScript made 1 fetch() calls",
+        "HTML preview",
+    ] {
+        assert!(stderr.contains(branch), "{branch:?} did not run: {stderr}");
+    }
+    assert!(stderr.contains(WITHHELD), "nothing was withheld: {stderr}");
     assert!(
         !stderr.contains(SPELLING),
         "diagnostics printed it: {stderr}"
