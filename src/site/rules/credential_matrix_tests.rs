@@ -34,7 +34,8 @@ impl Drop for Heads {
 /// A local server. `/start` answers `status` with `Location: target`;
 /// `/empty` answers an empty JSON object; `/boom` answers 500; every other
 /// path answers `{"title":"done","items":[{"title":"x"}]}`. Each request head
-/// is recorded. The thread ends when the returned [`Heads`] is dropped.
+/// is recorded; `/hop` answers 302 to the link-local metadata address. The
+/// thread ends when the returned [`Heads`] is dropped.
 pub(super) fn serve(status: u16, target: String) -> (u16, Heads) {
     use std::io::{Read, Write};
 
@@ -59,6 +60,7 @@ pub(super) fn serve(status: u16, target: String) -> (u16, Heads) {
             }
             let head = String::from_utf8_lossy(&raw).into_owned();
             let redirect = head.starts_with("GET /start ");
+            let hop = head.starts_with("GET /hop ");
             let boom = head.starts_with("GET /boom");
             let body = if head.starts_with("GET /empty ") {
                 "{}"
@@ -66,7 +68,10 @@ pub(super) fn serve(status: u16, target: String) -> (u16, Heads) {
                 r#"{"title":"done","items":[{"title":"x"}]}"#
             };
             record.lock().unwrap().push(head);
-            let reply = if redirect {
+            let reply = if hop {
+                // A second hop, to an address no policy admits.
+                "HTTP/1.1 302 Moved\r\nLocation: http://169.254.169.254/hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+            } else if redirect {
                 format!(
                     "HTTP/1.1 {status} Moved\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )

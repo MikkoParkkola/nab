@@ -1204,6 +1204,10 @@ impl ApiRuleProvider {
 mod credential_edge_tests;
 
 #[cfg(test)]
+#[path = "credential_guard_tests.rs"]
+mod credential_guard_tests;
+
+#[cfg(test)]
 #[path = "credential_matrix_tests.rs"]
 mod credential_matrix_tests;
 
