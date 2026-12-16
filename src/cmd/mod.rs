@@ -18,6 +18,7 @@ pub mod otp;
 pub mod output;
 pub mod parent_login;
 pub mod provider;
+pub mod skill;
 pub mod spa;
 pub mod stream;
 pub mod submit;

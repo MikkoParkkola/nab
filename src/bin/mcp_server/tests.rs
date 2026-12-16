@@ -1064,3 +1064,145 @@ async fn a_session_fetch_of_a_partial_206_below_the_cap_warns() {
         "{note:?}"
     );
 }
+
+// ── MIK-11380: fetch over Tor never connects on its own ─────────────────────
+
+/// RED: fails on main (the session path ignores Tor and connects directly).
+#[tokio::test]
+async fn a_tor_fetch_with_a_session_is_an_error_and_connects_to_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&connections);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let tool: crate::tools::FetchTool = serde_json::from_value(serde_json::json!({
+        "url": format!("http://{addr}/"),
+        "tor": true,
+        "session": "mik-11380-tor-session",
+        "allow_private_ips": true,
+    }))
+    .expect("fetch arguments");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(20), tool.run())
+        .await
+        .expect("the fetch ends");
+    server.abort();
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "a direct connection was made"
+    );
+    let error = result
+        .expect_err("Tor with a session is an error")
+        .to_string()
+        .to_lowercase();
+    assert!(
+        error.contains("tor") && error.contains("session"),
+        "{error}"
+    );
+}
+
+/// RED: fails on main (the router runs whatever `tor` says). Site readers can
+/// build their own direct clients (`site/google/mod.rs`), so over Tor none runs.
+#[test]
+fn no_site_reader_runs_over_tor() {
+    use crate::tools::fetch::uses_site_router;
+
+    assert!(!uses_site_router(false, true), "Tor must skip the router");
+    assert!(!uses_site_router(true, true));
+    // GUARD: without Tor the router runs unless the rule needs a browser.
+    assert!(uses_site_router(false, false));
+    assert!(!uses_site_router(true, false));
+}
+
+/// GUARD for the GREEN code: a Tor client that cannot be built ends the call
+/// with an error naming that no direct connection was made.
+#[test]
+fn a_tor_client_that_cannot_be_built_is_an_error() {
+    use crate::tools::fetch::tor_client_or_error;
+
+    let error = tor_client_or_error(Err(anyhow::anyhow!("no socks")))
+        .err()
+        .expect("an error")
+        .to_string();
+    assert!(
+        error.contains("no socks") && error.contains("no direct connection"),
+        "{error}"
+    );
+}
+
+/// A local origin that counts the connections it is dialled on.
+async fn counting_origin() -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (addr, hits, task)
+}
+
+fn tor_fetch_tool(url: &str) -> crate::tools::FetchTool {
+    serde_json::from_value(serde_json::json!({
+        "url": url,
+        "tor": true,
+        "allow_private_ips": true,
+    }))
+    .expect("fetch arguments")
+}
+
+/// Selection: a `tor: true` call asks the Tor maker for its client, once, and
+/// makes no request on any other client. Pointing the tool at the unguarded
+/// client instead leaves the maker uncalled.
+#[tokio::test]
+async fn a_tor_fetch_gets_its_client_from_the_tor_maker_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let result = tor_fetch_tool("http://selection-test.invalid/")
+        .run_with(move |_policy| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::anyhow!("the Tor maker was asked"))
+        })
+        .await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "Tor client requests");
+    let error = result.expect_err("the maker's failure ends the call");
+    assert!(error.to_string().contains("the Tor maker was asked"));
+}
+
+/// No direct fallback: when the Tor client fails (a refused SOCKS connection),
+/// the call is an error and a reachable origin sees no connection.
+#[tokio::test]
+async fn a_refused_tor_client_never_falls_back_to_a_direct_request() {
+    use std::sync::atomic::Ordering;
+
+    let (addr, hits, origin) = counting_origin().await;
+    let result = tor_fetch_tool(&format!("http://{addr}/"))
+        .run_with(|_policy| Err(anyhow::anyhow!("socks connection refused")))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    origin.abort();
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "the origin was dialled");
+    let error = result
+        .expect_err("a refused Tor client is an error")
+        .to_string();
+    assert!(
+        error.contains("socks connection refused") && error.contains("no direct connection"),
+        "{error}"
+    );
+}
