@@ -301,12 +301,19 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // `fetch_batch` with the same message. nab's own daily heartbeat is a
     // separate request, to nab's telemetry endpoint, not to the site.
     let is_head = cfg.method.eq_ignore_ascii_case("HEAD");
+    // A browser connects on its own, so a proxy, Tor or proxy variable would
+    // be ignored. The caller never asked for a browser on the automatic
+    // route: with a routing setting in force that route does not render, and
+    // the article is fetched like any page, through the proxy. An explicit
+    // `--render-dom` refuses instead.
+    let routing = proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env_var());
     let auto_article = !cfg.render
         && !cfg.interactive
         && !cfg.raw_html
         && !is_head
         && file_destination.is_none()
         && cfg.batch_file.is_none()
+        && routing.is_none()
         && nab::url_class::is_x_article_url(&cfg.url);
     // FETCH-STEP: render-dom
     if cfg.render_dom || auto_article {
@@ -315,11 +322,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 "--render-dom cannot be combined with --batch; render one URL at a time"
             ));
         }
-        // Chrome connects on its own here too, so a proxy would be ignored.
         if cfg.render_dom
-            && let Some(setting) = proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env_var())
+            && let Some(setting) = &routing
         {
-            return Err(anyhow::anyhow!(proxy_refusal(&setting)));
+            return Err(anyhow::anyhow!(proxy_refusal(setting)));
         }
         return cmd_fetch_render_dom(cfg).await;
     }
