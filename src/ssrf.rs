@@ -705,6 +705,7 @@ pub(crate) async fn lookup_within(
 ///
 /// As [`resolve_and_validate_with_policy`], and when the lookup misses its
 /// deadline.
+#[cfg(any(test, feature = "http3"))]
 pub(crate) async fn resolve_and_validate_within(
     pool: &std::sync::Arc<tokio::sync::Semaphore>,
     host: &str,
