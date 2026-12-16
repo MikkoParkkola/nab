@@ -1241,26 +1241,78 @@ fn raw_html_prints_the_page_without_body_flag() {
     }
 }
 
-#[test]
-fn fetch_links_flag() {
-    if !net_tests_enabled() {
-        return;
-    }
+/// `--links` lists the links of the page and counts them. The page is a local
+/// fixture served through the bench proxy: the test used to read a live site
+/// and failed whenever that page changed its links (MIK-11409).
+///
+/// A relative `href` is printed as written (`/about`): the listing does not
+/// resolve it against the page URL. That is pinned here.
+const LINKS_FIXTURE: &str = "<html><head><title>Links</title></head><body><h1>Links</h1>\
+    <p>See <a href=\"https://links.test/domains/example\">the example page</a> \
+    and <a href=\"/about\">About us</a>.</p></body></html>";
 
-    nab()
+const ABSOLUTE_ENTRY: &str = "[the example page](https://links.test/domains/example)";
+const RELATIVE_ENTRY: &str = "[About us](/about)";
+
+/// Runs `nab fetch` on the links fixture with `extra` options and returns its
+/// stdout lines.
+fn fetch_links_fixture(extra: &[&str]) -> Vec<String> {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(LINKS_FIXTURE), |_| {});
+    let output = nab()
         .args([
             "fetch",
-            "--links",
             "--cookies",
             "none",
-            "https://example.com",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
         ])
-        .timeout(std::time::Duration::from_secs(30))
+        .args(extra)
+        .arg(format!("{PROXY_TEST_ORIGIN}/links"))
+        .timeout(PROXY_COMMAND_TIMEOUT)
         .assert()
         .success()
-        // example.com has a link to iana.org
-        .stdout(predicate::str::contains("iana.org"))
-        .stdout(predicate::str::contains("links)"));
+        .get_output()
+        .stdout
+        .clone();
+    wait_for_test_proxy(&proxy_result);
+    String::from_utf8_lossy(&output)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn fetch_links_flag() {
+    let lines = fetch_links_fixture(&["--links"]);
+    // The listing is exactly the two entries, then a blank line and the count
+    // that belongs to it.
+    let count = lines
+        .iter()
+        .position(|line| line == "(2 links)")
+        .unwrap_or_else(|| panic!("no count line: {lines:?}"));
+    assert!(count >= 3, "the listing is missing: {lines:?}");
+    assert_eq!(lines[count - 1], "", "{lines:?}");
+    assert_eq!(lines[count - 3], ABSOLUTE_ENTRY, "{lines:?}");
+    assert_eq!(lines[count - 2], RELATIVE_ENTRY, "{lines:?}");
+}
+
+/// The same page without `--links`: no listing and no count.
+#[test]
+fn fetch_without_links_prints_no_link_listing() {
+    let lines = fetch_links_fixture(&[]);
+    assert!(
+        !lines.iter().any(|line| line == ABSOLUTE_ENTRY),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line == RELATIVE_ENTRY),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.ends_with(" links)")),
+        "{lines:?}"
+    );
 }
 
 #[test]
