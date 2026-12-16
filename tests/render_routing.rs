@@ -169,8 +169,8 @@ fn nab_browser_with_a_proxy_variable_refuses_before_the_browser() {
 }
 
 /// `nab login --browser` drives the caller's own Chrome, which does not follow
-/// a proxy variable: it refuses before Chrome's port (9222, hardcoded) is
-/// touched. Only in a build with the `browser` feature.
+/// a proxy variable: it refuses before Chrome's debugging port (here the
+/// test's own endpoint) is touched. Only in a build with the `browser` feature.
 #[cfg(feature = "browser")]
 #[test]
 fn login_with_the_browser_and_a_proxy_variable_refuses_before_chrome() {
@@ -235,12 +235,6 @@ impl DomEndpoint {
         self.cdp.listener.local_addr().expect("address").port()
     }
 
-    /// Whether a run has connected since the last check.
-    #[cfg(feature = "browser")]
-    fn connected(&self) -> bool {
-        self.cdp.connected()
-    }
-
     /// Fails, naming the peer, if anything connected to the endpoint.
     fn assert_untouched(&self) {
         if let Ok((_, peer)) = self.cdp.listener.accept() {
@@ -256,18 +250,80 @@ fn dom_command(dom: &DomEndpoint) -> common::Nab {
     command
 }
 
+/// A stand-in for the browser that answers its first connection with an HTTP
+/// error at once, so a run ends quickly; the flag tells whether anything
+/// connected.
+#[cfg(feature = "browser")]
+fn answering_endpoint() -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let hit = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = std::sync::Arc::clone(&hit);
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            seen.store(true, Ordering::SeqCst);
+            let _ = stream.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    (port, hit)
+}
+
+/// A `--render-dom` run with `NAB_BROWSER_CDP_PORT` set to `port` (an
+/// `OsStr`, so a value that is not text can be tried), against a made-up
+/// page: it fails, and `stderr` says why.
+#[cfg(feature = "browser")]
+fn render_dom_run(port: &std::ffi::OsStr) -> std::process::Output {
+    let mut run = clean_command("ws://127.0.0.1:9/devtools/browser/none");
+    run.env("NAB_BROWSER_CDP_PORT", port);
+    run.arg("fetch").arg("--render-dom");
+    run.args(["--cookies", "none"]).arg("http://93.184.216.34/");
+    run.timeout(Duration::from_secs(8))
+        .output()
+        .expect("run nab")
+}
+
 /// With the `browser` feature, `--render-dom` connects to the endpoint that
-/// `NAB_BROWSER_CDP_PORT` names, not to 9222. The endpoint never answers, so
-/// the run ends by failing (or by the time limit); only the connection counts.
+/// `NAB_BROWSER_CDP_PORT` names, not to 9222.
 #[cfg(feature = "browser")]
 #[test]
 fn render_dom_connects_to_the_port_named_by_nab_browser_cdp_port() {
-    let dom = DomEndpoint::watch();
-    let mut run = dom_command(&dom);
-    run.arg("fetch").arg("--render-dom");
-    run.args(["--cookies", "none"]).arg("http://93.184.216.34/");
-    run.timeout(Duration::from_secs(8)).assert().failure();
-    assert!(dom.connected(), "the run did not connect to the named port");
+    let (port, hit) = answering_endpoint();
+    let output = render_dom_run(std::ffi::OsStr::new(&port.to_string()));
+    assert!(!output.status.success());
+    assert!(
+        hit.load(std::sync::atomic::Ordering::SeqCst),
+        "the run did not connect to the named port"
+    );
+}
+
+/// A value that is not a port number is refused and named, never replaced by
+/// 9222: a run told to use one port must not quietly use another.
+#[cfg(feature = "browser")]
+#[test]
+fn render_dom_refuses_a_malformed_nab_browser_cdp_port() {
+    for bad in ["", "  ", "0", "70000", "abc"] {
+        let output = render_dom_run(std::ffi::OsStr::new(bad));
+        let text = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(!output.status.success(), "{bad:?}: {text}");
+        assert!(text.contains("NAB_BROWSER_CDP_PORT"), "{bad:?}: {text}");
+    }
+}
+
+/// The same for a value that is not text at all.
+#[cfg(all(feature = "browser", unix))]
+#[test]
+fn render_dom_refuses_a_nab_browser_cdp_port_that_is_not_text() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let output = render_dom_run(std::ffi::OsStr::from_bytes(&[0xff, 0xfe]));
+    let text = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("NAB_BROWSER_CDP_PORT"), "{text}");
 }
 
 #[test]

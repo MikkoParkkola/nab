@@ -1864,10 +1864,8 @@ document.getElementById('f').submit();
     #[test]
     fn the_default_debugging_port_follows_nab_browser_cdp_port() {
         assert_eq!(default_cdp_port(None).unwrap(), 9222);
-        assert_eq!(default_cdp_port(Some("")).unwrap(), 9222);
-        assert_eq!(default_cdp_port(Some("  ")).unwrap(), 9222);
         assert_eq!(default_cdp_port(Some(" 9333 ")).unwrap(), 9333);
-        for bad in ["0", "70000", "abc", "-1"] {
+        for bad in ["", "  ", "0", "70000", "abc", "-1"] {
             let err = default_cdp_port(Some(bad)).unwrap_err();
             let text = err.to_string();
             assert!(text.contains("NAB_BROWSER_CDP_PORT"), "{bad}: {text}");
