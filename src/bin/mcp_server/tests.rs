@@ -825,3 +825,144 @@ async fn a_session_fetch_of_a_partial_206_below_the_cap_warns() {
         "{note:?}"
     );
 }
+
+// ── MIK-11380: fetch over Tor never resolves or connects on its own ─────────
+
+/// The Tor client connects to this port, so the tests that stand a SOCKS5
+/// fixture on it run one at a time.
+static TOR_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A SOCKS5 server on the Tor port that records the host of every CONNECT it
+/// is asked for and then refuses it.
+async fn spawn_socks_fixture() -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn serve(
+        mut stream: tokio::net::TcpStream,
+        hosts: Arc<Mutex<Vec<String>>>,
+    ) -> std::io::Result<()> {
+        let mut head = [0_u8; 2];
+        stream.read_exact(&mut head).await?;
+        let mut methods = vec![0_u8; usize::from(head[1])];
+        stream.read_exact(&mut methods).await?;
+        stream.write_all(&[5, 0]).await?;
+        let mut request = [0_u8; 4];
+        stream.read_exact(&mut request).await?;
+        let host = match request[3] {
+            3 => {
+                let mut len = [0_u8; 1];
+                stream.read_exact(&mut len).await?;
+                let mut name = vec![0_u8; usize::from(len[0])];
+                stream.read_exact(&mut name).await?;
+                String::from_utf8_lossy(&name).into_owned()
+            }
+            1 => {
+                let mut ip = [0_u8; 4];
+                stream.read_exact(&mut ip).await?;
+                std::net::Ipv4Addr::from(ip).to_string()
+            }
+            _ => "<other>".to_owned(),
+        };
+        hosts.lock().unwrap().push(host);
+        // General failure: the fixture never carries a request on.
+        stream.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:9050")
+        .await
+        .expect("port 9050 must be free for the SOCKS fixture: stop any local Tor");
+    let hosts = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&hosts);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = serve(stream, Arc::clone(&seen)).await;
+        }
+    });
+    (hosts, server)
+}
+
+/// Runs the MCP `fetch` tool on `args` and returns its error text, if any.
+async fn run_fetch(args: serde_json::Value) -> Option<String> {
+    let tool: crate::tools::FetchTool = serde_json::from_value(args).expect("fetch arguments");
+    tokio::time::timeout(std::time::Duration::from_secs(20), tool.run())
+        .await
+        .expect("the fetch ends")
+        .err()
+        .map(|error| error.to_string())
+}
+
+/// RED: fails on main (the name is resolved locally and never reaches the
+/// SOCKS server).
+#[tokio::test]
+async fn a_tor_fetch_hands_the_hostname_to_the_socks_server() {
+    let _port = TOR_PORT.lock().await;
+    let (hosts, server) = spawn_socks_fixture().await;
+    let _ = run_fetch(serde_json::json!({
+        "url": "http://tor-dns-test.invalid/",
+        "tor": true,
+    }))
+    .await;
+    server.abort();
+    let _ = server.await;
+    assert_eq!(
+        *hosts.lock().unwrap(),
+        vec!["tor-dns-test.invalid".to_owned()]
+    );
+}
+
+/// GUARD: passes on main already (a literal is checked before any send).
+#[tokio::test]
+async fn a_tor_fetch_still_refuses_private_and_metadata_literals() {
+    let _port = TOR_PORT.lock().await;
+    let (hosts, server) = spawn_socks_fixture().await;
+    for url in [
+        "http://127.0.0.1/",
+        "http://169.254.169.254/latest/meta-data/",
+    ] {
+        let error = run_fetch(serde_json::json!({ "url": url, "tor": true })).await;
+        assert!(error.is_some(), "{url} must be refused");
+    }
+    server.abort();
+    let _ = server.await;
+    assert!(
+        hosts.lock().unwrap().is_empty(),
+        "nothing is sent for a refused literal"
+    );
+}
+
+/// RED: fails on main (the session path ignores Tor and connects directly).
+#[tokio::test]
+async fn a_tor_fetch_with_a_session_is_an_error_and_connects_to_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&connections);
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let error = run_fetch(serde_json::json!({
+        "url": format!("http://{addr}/"),
+        "tor": true,
+        "session": "mik-11380-tor-session",
+        "allow_private_ips": true,
+    }))
+    .await;
+    server.abort();
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        0,
+        "a direct connection was made"
+    );
+    let error = error
+        .expect("Tor with a session is an error")
+        .to_lowercase();
+    assert!(
+        error.contains("tor") && error.contains("session"),
+        "{error}"
+    );
+}
