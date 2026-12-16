@@ -172,12 +172,31 @@ pub fn article_to_markdown(article: &Article) -> String {
 /// trim and blank-line rebuild below would otherwise rewrite the code.
 pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
     let md = crate::content::html::html2md_parse_raw(&article.content_html);
-    let lines: Vec<&str> = md
-        .lines()
-        .map(super::md_blocks::trim_line)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let md_result = lines.join("\n\n");
+    // A fence block (left in the text by the stock `<pre>` retry) goes in as
+    // one piece, so the blank-line join below cannot enter it.
+    let fenced = super::md_blocks::fence_flags(&md);
+    let mut lines: Vec<(String, bool)> = Vec::new();
+    for (line, in_code) in md.lines().zip(fenced) {
+        if in_code {
+            match lines.last_mut() {
+                Some((last, true)) => {
+                    last.push('\n');
+                    last.push_str(line);
+                }
+                _ => lines.push((line.to_string(), true)),
+            }
+            continue;
+        }
+        let line = super::md_blocks::trim_line(line);
+        if !line.is_empty() {
+            lines.push((line.to_string(), false));
+        }
+    }
+    let md_result = lines
+        .iter()
+        .map(|(line, _)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
 
     // html2md sometimes truncates list-heavy content (<ol>/<li>). If the
     // article's plain text is significantly longer than the markdown output,

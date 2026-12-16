@@ -1136,9 +1136,16 @@ fn clean_and_restore(markdown: &str) -> Option<String> {
 /// Applied as a final post-processing pass on the markdown string.
 #[must_use]
 fn clean_markdown_noise(md: &str) -> String {
-    join_split_links(md)
+    let joined = join_split_links(md);
+    // Fenced lines (the stock `<pre>` retry leaves code in the text) stay as they are.
+    let fenced = md_blocks::fence_flags(&joined);
+    joined
         .lines()
-        .map(|line| {
+        .zip(fenced)
+        .map(|(line, in_code)| {
+            if in_code {
+                return (line.to_string(), true);
+            }
             let mut cleaned = line.to_string();
 
             // Remove inline base64 data URIs: ![alt](data:...) or ![](data:...)
@@ -1168,15 +1175,17 @@ fn clean_markdown_noise(md: &str) -> String {
                 break;
             }
 
-            cleaned
+            (cleaned, false)
         })
-        .filter(|l| {
+        .filter(|(l, in_code)| {
             let trimmed = l.trim();
             // Drop lines that are entirely base64 data or became empty after cleaning
-            !trimmed.is_empty()
-                && !trimmed.starts_with("![](data:")
-                && !trimmed.starts_with("```\n[![")
+            *in_code
+                || (!trimmed.is_empty()
+                    && !trimmed.starts_with("![](data:")
+                    && !trimmed.starts_with("```\n[!["))
         })
+        .map(|(l, _)| l)
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1960,11 +1969,18 @@ pub fn html_to_markdown(html: &str) -> String {
 fn html_to_markdown_raw(html: &str) -> String {
     let md = html2md_parse_raw(html);
 
+    // The stock `<pre>` retry leaves code as fenced lines: those stay as they are.
+    let fenced = md_blocks::fence_flags(&md);
     let lines: Vec<&str> = md
         .lines()
-        .map(md_blocks::trim_line)
-        .filter(|l| !l.is_empty())
-        .filter(|l| !is_boilerplate(l))
+        .zip(fenced)
+        .filter_map(|(line, in_code)| {
+            if in_code {
+                return Some(line);
+            }
+            let line = md_blocks::trim_line(line);
+            (!line.is_empty() && !is_boilerplate(line)).then_some(line)
+        })
         .collect();
 
     lines.join("\n")
