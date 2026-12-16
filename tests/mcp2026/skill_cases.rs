@@ -48,6 +48,14 @@ fn skill_over_stdio() -> Check {
         &wire::discover(wire::id_num(), Field::Value(wire::V2026), Caps::Empty),
     );
     let found = result_of(&discover)?;
+    // Claude Code 2.1.349 stays on the 2025 path (no skills/list) when the
+    // answer carries no serverInfo, so the answer must name the server.
+    if found["serverInfo"]["name"] != "nab" || !found["serverInfo"]["version"].is_string() {
+        return Err(format!(
+            "discover lacks serverInfo: {}",
+            check::short(found)
+        ));
+    }
     if found["capabilities"]["extensions"][EXTENSION] != json!({}) {
         return Err(format!(
             "discover lacks the extension: {}",

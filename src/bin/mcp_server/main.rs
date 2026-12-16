@@ -50,6 +50,24 @@ fn install_revision(watch: &Arc<WatchManager>) {
     let _ = watch;
 }
 
+/// Who this server is, as both revisions report it: `initialize` (2025-11-25)
+/// answers with it and `server/discover` (2026-07-28) carries it as
+/// `serverInfo`, from this one function so the two cannot drift.
+pub(crate) fn implementation() -> Implementation {
+    Implementation {
+        name: "nab".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        title: Some("nab Microfetch".into()),
+        description: Some(
+            "Token-optimized web fetcher with HTTP/3, browser fingerprinting, \
+             and 1Password integration."
+                .into(),
+        ),
+        icons: server_icons(),
+        website_url: None,
+    }
+}
+
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -1402,18 +1420,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(InMemoryTaskStore::<ClientJsonrpcRequest, ResultFromServer>::new(None));
 
     let server_details = InitializeResult {
-        server_info: Implementation {
-            name: "nab".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            title: Some("nab Microfetch".into()),
-            description: Some(
-                "Token-optimized web fetcher with HTTP/3, browser fingerprinting, \
-                 and 1Password integration."
-                    .into(),
-            ),
-            icons: server_icons(),
-            website_url: None,
-        },
+        server_info: implementation(),
         capabilities: ServerCapabilities {
             // list_changed: Some(true) advertises that tools/prompts lists can
             // change at runtime; we use notify_tool_list_changed() when dynamic

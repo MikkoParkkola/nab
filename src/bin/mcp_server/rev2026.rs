@@ -428,6 +428,19 @@ mod skill_tests {
     }
 
     #[tokio::test]
+    async fn discover_names_the_server_the_way_initialize_does() {
+        let answer = ask("server/discover", json!({})).await;
+        let info = &answer["result"]["serverInfo"];
+        assert_eq!(info["name"], "nab", "{answer}");
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            *info,
+            serde_json::to_value(crate::implementation()).unwrap(),
+            "one source for both revisions"
+        );
+    }
+
+    #[tokio::test]
     async fn skills_list_is_stamped_like_the_other_lists() {
         let answer = ask("skills/list", json!({})).await;
         let result = &answer["result"];
