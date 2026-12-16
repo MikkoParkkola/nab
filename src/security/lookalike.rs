@@ -266,6 +266,20 @@ mod tests {
     }
 
     #[test]
+    fn an_unmapped_character_in_a_subdomain_does_not_hide_a_lookalike() {
+        // The subdomain label holds a character the table does not know; the
+        // registered domain is still apple.com with a Cyrillic first letter.
+        assert_eq!(
+            lookalike_of(&ascii("\u{4e2d}.\u{430}pple.com")),
+            Some("apple.com")
+        );
+        assert_eq!(
+            lookalike_of(&ascii("b\u{FC}cher.p\u{430}ypal.com")),
+            Some("paypal.com")
+        );
+    }
+
+    #[test]
     fn an_ascii_typosquat_is_out_of_scope() {
         assert_eq!(lookalike_of("paypa1.com"), None);
         assert_eq!(lookalike_of("g00gle.com"), None);
