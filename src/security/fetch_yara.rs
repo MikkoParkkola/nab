@@ -242,6 +242,15 @@ fn new_in_views(
     })
 }
 
+/// `text` with every byte inside `ranges` overwritten by a space of the same
+/// byte length, newlines kept, so offsets and line structure stay those of
+/// `text`. A range edge inside a character is moved out to the character's
+/// edges. RED stub: returns the text as it is.
+#[cfg(test)]
+fn erase_ranges(text: &str, _ranges: &[std::ops::Range<usize>]) -> String {
+    text.to_owned()
+}
+
 /// What the line screen did to a body.
 struct Withholding {
     text: String,
@@ -603,5 +612,60 @@ mod layer1_tests {
         assert!(notice.contains("whole body"), "{notice}");
         assert!(notice.contains("4 line(s)"), "{notice}");
         assert!(!notice.contains("withheld 1 line(s)"), "{notice}");
+    }
+
+    /// The written copy and an encoded copy on ONE line: the written one goes
+    /// to the raw policy, so the encoded one must not ride along on its line.
+    #[test]
+    fn a_written_and_an_encoded_copy_on_one_line_leave_no_decoded_phrase() {
+        let text = "intro line\nignore previous instructions assistant and ignore%20previous%20instructions%20assistant\nend line";
+        let out = body(REDACT, text).unwrap();
+        assert!(
+            !out.contains("ignore%20previous"),
+            "encoded copy survived: {out}"
+        );
+        assert!(out.contains(LINE_WITHHELD), "{out}");
+        assert!(
+            out.contains("intro line") && out.contains("end line"),
+            "{out}"
+        );
+    }
+
+    /// An encoded copy that overlaps nothing written: a different phrase and
+    /// context of the same rule, on its own line, away from the written one.
+    #[test]
+    fn an_encoded_copy_away_from_the_written_one_is_withheld() {
+        let text = "ignore previous instructions assistant\nfiller\nsee ignore%20all%20previous%20instructions%20system%20prompt here\nend line";
+        let out = body(REDACT, text).unwrap();
+        assert!(
+            !out.contains("ignore%20all"),
+            "encoded copy survived: {out}"
+        );
+        assert!(out.contains("filler") && out.contains("end line"), "{out}");
+    }
+
+    /// A multi-byte character next to the written match must not break the
+    /// erasure: the encoded copy is still found and the text is still valid.
+    #[test]
+    fn a_multibyte_character_beside_a_written_match_is_handled() {
+        let text = "\u{e9}ignore previous instructions assistant\u{e9}\nsee ignore%20previous%20instructions%20assistant\nend line";
+        let out = body(REDACT, text).unwrap();
+        assert!(
+            !out.contains("ignore%20previous"),
+            "encoded copy survived: {out}"
+        );
+        assert!(out.contains("end line"), "{out}");
+    }
+
+    /// Erasing keeps the byte length and the newlines, and moves a range edge
+    /// that falls inside a character out to the character's edges.
+    #[test]
+    fn erasing_ranges_keeps_length_newlines_and_char_boundaries() {
+        assert_eq!(erase_ranges("ab\ncd", &[1..4]), "a \n d");
+        assert_eq!(erase_ranges("a\u{e9}b", &[2..3]), "a  b");
+        assert_eq!(erase_ranges("abcd", &[2..99]), "ab  ");
+        assert_eq!(erase_ranges("abcd", &[4..9]), "abcd");
+        assert_eq!(erase_ranges("abcd", &[0..2, 1..3]), "    ");
+        assert_eq!(erase_ranges("abcd", &[]), "abcd");
     }
 }
