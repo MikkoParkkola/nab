@@ -57,6 +57,32 @@ pub use watch::{
     cmd_watch_list, cmd_watch_logs, cmd_watch_remove,
 };
 
+/// The page under the `--max-output-tokens` budget, with nothing printed.
+///
+/// `None` means no budget. The text carries no notice; the result's fields
+/// say what was cut (see [`report_cut`]).
+pub(crate) fn apply_token_budget(
+    markdown: &str,
+    max_output_tokens: Option<usize>,
+) -> nab::content::budget::BudgetResult {
+    let budget = max_output_tokens.map(nab::content::budget::max_tokens_with_output_headroom);
+    nab::content::budget::truncate_to_budget(markdown, budget)
+}
+
+/// Say on stderr that the output was cut: the one line every command prints,
+/// so stdout stays the page and nothing else. `label` names the page when a
+/// command handles several (batch fetch).
+pub(crate) fn report_cut(result: &nab::content::budget::BudgetResult, label: Option<&str>) {
+    if !result.truncated {
+        return;
+    }
+    let (shown, total) = (result.shown_tokens, result.total_tokens);
+    match label {
+        Some(label) => diag!("[truncated: {label}: shown {shown} of {total} tokens]"),
+        None => diag!("[truncated: shown {shown} of {total} tokens]"),
+    }
+}
+
 /// Extract the host/domain from a URL, returning an empty string on failure.
 ///
 /// Replaces the 8× repeated `url::Url::parse(...).ok().and_then(|u| u.host_str().map(…))`
