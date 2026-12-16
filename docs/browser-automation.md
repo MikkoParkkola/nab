@@ -243,7 +243,7 @@ All browser tests are unit tests (no actual Chrome instance required):
 
 ## Security Considerations
 
-1. **Chrome must be running locally** - Only connects to `localhost:9222`
+1. **Chrome must be running locally** - Only connects to `localhost`, on port 9222 unless `NAB_BROWSER_CDP_PORT` names another
 2. **Cookies are in memory only** - Not persisted to disk (session saving TODO)
 3. **1Password integration** - Uses official `op` CLI (secure credential access)
 4. **No credentials in logs** - Passwords/tokens never logged
@@ -251,7 +251,7 @@ All browser tests are unit tests (no actual Chrome instance required):
 ## Limitations
 
 1. **Chrome must be started manually** - No automatic Chrome launch
-2. **Port 9222 hardcoded** - Cannot customize (TODO: make configurable)
+2. **Port 9222 by default** - Set `NAB_BROWSER_CDP_PORT` (1-65535) to use another debugging port; a value that is not a port number is an error
 3. **60-second CAPTCHA timeout** - Fixed duration (TODO: make configurable)
 4. **No session persistence** - Cookies not saved to disk yet
 
