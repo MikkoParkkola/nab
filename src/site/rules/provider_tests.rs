@@ -2610,13 +2610,12 @@ async fn a_same_origin_redirect_is_followed_with_the_token() {
     let body = credentialed_fetch(port).await.expect("redirect followed");
     assert!(body.contains("done"), "{body}");
     let requests = seen.lock().unwrap().clone();
-    let with_token = |head: &&String| head.contains(REDIRECT_TOKEN);
     let finals: Vec<_> = requests
         .iter()
         .filter(|head| head.starts_with("GET /final "))
         .collect();
     assert_eq!(finals.len(), 1, "{requests:?}");
-    assert_eq!(finals.iter().filter(with_token).count(), 1, "{requests:?}");
+    assert!(finals[0].contains(REDIRECT_TOKEN), "{requests:?}");
 }
 
 #[tokio::test]
