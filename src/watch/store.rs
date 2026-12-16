@@ -3,19 +3,25 @@
 //! lock (`<dir>/.store.lock`). Several managers and processes share one folder,
 //! so the lock is an advisory OS file lock; the OS frees it if the holder dies.
 //!
-//! RED stub (MIK-11423): every method fails.
+//! Limits: no power-loss durability (directory entries are not synced), and a
+//! snapshot folder shared with a different metadata root is not protected.
 
-#![allow(dead_code)] // RED stub: the fix uses every item
-
+use std::collections::HashSet;
+use std::fs::{File, TryLockError};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
+use sha2::{Digest, Sha256};
 
 use super::types::Watch;
 
 /// Longest a batch waits for the store lock, in total.
 pub(super) const LOCK_BUDGET: Duration = Duration::from_secs(5);
+
+/// How often a waiting writer looks at the lock again.
+const LOCK_POLL: Duration = Duration::from_millis(10);
 
 /// How much waiting for the store lock a batch may still spend. Only time spent
 /// waiting is charged, never fetch time.
@@ -61,22 +67,72 @@ impl Store {
         self.dir.join("snapshots")
     }
 
+    /// Take the lock, waiting at most what `budget` has left. Once the budget is
+    /// spent every call makes one immediate attempt and then fails, so a batch
+    /// behind one stuck holder pays for one wait, not one per item.
+    fn lock(&self, budget: &mut Budget, exclusive: bool) -> Result<File> {
+        std::fs::create_dir_all(&self.dir)
+            .with_context(|| format!("create watch storage dir {}", self.dir.display()))?;
+        let path = self.dir.join(".store.lock");
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        let attempt = |file: &File| -> Result<bool> {
+            let result = if exclusive {
+                file.try_lock()
+            } else {
+                file.try_lock_shared()
+            };
+            match result {
+                Ok(()) => Ok(true),
+                Err(TryLockError::WouldBlock) => Ok(false),
+                Err(TryLockError::Error(error)) => {
+                    Err(error).with_context(|| format!("lock {}", path.display()))
+                }
+            }
+        };
+        if attempt(&file)? {
+            return Ok(file);
+        }
+        let started = Instant::now();
+        let allowance = budget.left;
+        while !budget.left.is_zero() {
+            std::thread::sleep(LOCK_POLL.min(budget.left));
+            budget.left = allowance.saturating_sub(started.elapsed());
+            if attempt(&file)? {
+                return Ok(file);
+            }
+        }
+        bail!("the watch store is busy (locked by another process or manager)")
+    }
+
     /// An exclusive transaction: the only way to write.
     pub(super) fn begin(&self, budget: &mut Budget) -> Result<Txn<'_>> {
-        let _ = budget;
-        bail!("not implemented")
+        let lock = self.lock(budget, true)?;
+        Ok(Txn {
+            store: self,
+            _lock: lock,
+        })
     }
 
     /// A shared transaction: reads that must not race a deleter.
     pub(super) fn begin_shared(&self, budget: &mut Budget) -> Result<ReadTxn<'_>> {
-        let _ = budget;
-        bail!("not implemented")
+        let lock = self.lock(budget, false)?;
+        Ok(ReadTxn {
+            store: self,
+            _lock: lock,
+        })
     }
 }
 
 /// An exclusive transaction on one store.
 pub(super) struct Txn<'a> {
     store: &'a Store,
+    _lock: File,
 }
 
 impl Txn<'_> {
@@ -86,14 +142,41 @@ impl Txn<'_> {
         mut draw: impl FnMut() -> String,
         in_table: impl Fn(&str) -> bool,
     ) -> String {
-        let _ = (&mut draw, &in_table);
-        String::new()
+        let mut id = draw();
+        // A real collision is rare (4 random bytes); the cap only guards a
+        // broken id source from looping for ever.
+        for _ in 0..1000 {
+            if !in_table(&id) && !watch_file(&self.store.dir, &id).exists() {
+                break;
+            }
+            id = draw();
+        }
+        id
     }
 
     /// Write a new watch (and its first body); fails if `<id>.json` exists.
     pub(super) fn create(&mut self, watch: &Watch, body: Option<(&str, &[u8])>) -> Result<Watch> {
-        let _ = (watch, body);
-        bail!("not implemented")
+        let path = watch_file(&self.store.dir, &watch.id);
+        if path.exists() {
+            bail!(
+                "watch id '{}' already exists; refusing to replace it",
+                watch.id
+            );
+        }
+        if let Some((hash, bytes)) = body {
+            self.write_body(hash, bytes)
+                .context("save the first snapshot")?;
+        }
+        let mut stored = watch.clone();
+        stored.version = new_version();
+        self.save(&stored)?;
+        Ok(stored)
+    }
+
+    /// Write a watch file: serialize, then temp file, sync, rename.
+    fn save(&self, watch: &Watch) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(watch).context("serialize watch")?;
+        write_atomic(&watch_file(&self.store.dir, &watch.id), &bytes)
     }
 
     /// Commit a poll that started from `start_version`.
@@ -103,55 +186,159 @@ impl Txn<'_> {
         watch: &Watch,
         body: Option<(&str, &[u8])>,
     ) -> Result<Commit> {
-        let _ = (start_version, watch, body);
-        bail!("not implemented")
+        let Some(stored) = read_watch(&watch_file(&self.store.dir, &watch.id))? else {
+            return Ok(Commit::Dropped);
+        };
+        if stored.version != start_version {
+            return Ok(Commit::Dropped);
+        }
+        if let Some((hash, bytes)) = body {
+            self.write_body(hash, bytes)
+                .context("save the snapshot body")?;
+        }
+        let mut next = watch.clone();
+        next.version = new_version();
+        self.save(&next).context("save the watch")?;
+        Ok(Commit::Saved(next))
     }
 
     /// Delete a watch file.
     pub(super) fn delete(&mut self, id: &str) -> Result<()> {
-        let _ = id;
-        bail!("not implemented")
+        let path = watch_file(&self.store.dir, id);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("delete {}", path.display())),
+        }
     }
 
     /// Every watch file, strictly: any unreadable or unparsable file is an error
     /// naming it.
     pub(super) fn watches(&self) -> Result<Vec<Watch>> {
-        bail!("not implemented")
+        list_watches(&self.store.dir)
     }
 
     /// Delete the bodies no watch names, or nothing when the scan cannot be
     /// trusted. Returns how many were deleted.
     pub(super) fn collect(&mut self) -> Result<usize> {
-        bail!("not implemented")
+        let named: HashSet<String> = self
+            .watches()?
+            .into_iter()
+            .flat_map(|w| w.snapshots.into_iter().map(|s| s.sha256))
+            .collect();
+        let dir = self.store.snapshot_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Ok(0);
+        };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_body_name(&name) || named.contains(&name) {
+                continue;
+            }
+            std::fs::remove_file(entry.path())
+                .with_context(|| format!("collect {}", entry.path().display()))?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 
     /// Store a body, replacing a stored file whose bytes do not match its name.
     pub(super) fn write_body(&mut self, hash: &str, bytes: &[u8]) -> Result<()> {
-        let _ = (hash, bytes);
-        bail!("not implemented")
+        let dir = self.store.snapshot_dir();
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("create snapshot dir {}", dir.display()))?;
+        let path = dir.join(hash);
+        if matches!(read_body(&path), Body::Found(_)) {
+            return Ok(());
+        }
+        write_atomic(&path, bytes)
     }
 }
 
 /// A shared transaction: reads only.
 pub(super) struct ReadTxn<'a> {
     store: &'a Store,
+    _lock: File,
 }
 
 impl ReadTxn<'_> {
     pub(super) fn watch(&self, id: &str) -> Option<Watch> {
-        let _ = id;
-        None
+        read_watch(&watch_file(&self.store.dir, id)).ok().flatten()
     }
 
     pub(super) fn body(&self, hash: &str) -> Body {
-        let _ = hash;
-        Body::Missing
+        read_body(&self.store.snapshot_dir().join(hash))
     }
 }
 
-/// A fresh random version token: 16 random bytes as hex.
+/// A fresh random version token: 128 random bits as hex.
 pub(super) fn new_version() -> String {
-    String::new()
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// A body file name is the 64-hex SHA-256 of its bytes.
+fn is_body_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Read a body and check its bytes against the hash in its name.
+fn read_body(path: &Path) -> Body {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Body::Missing;
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if hex::encode(Sha256::digest(&bytes)) == name {
+        Body::Found(bytes)
+    } else {
+        Body::Corrupt
+    }
+}
+
+/// Read one watch file: `None` when absent, an error naming it when unreadable.
+fn read_watch(path: &Path) -> Result<Option<Watch>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let watch =
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+    Ok(Some(watch))
+}
+
+/// Every `<id>.json` in `dir`, strictly.
+fn list_watches(dir: &Path) -> Result<Vec<Watch>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("list {}", dir.display())),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let path = entry
+            .with_context(|| format!("list {}", dir.display()))?
+            .path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        out.extend(read_watch(&path)?);
+    }
+    Ok(out)
+}
+
+/// Write a file whole: temp file in the same folder, sync, rename over.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", new_version()));
+    let mut file = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
 }
 
 pub(super) fn watch_file(dir: &Path, id: &str) -> PathBuf {
