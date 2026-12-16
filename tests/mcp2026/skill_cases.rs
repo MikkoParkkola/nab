@@ -108,6 +108,35 @@ fn skill_over_stdio() -> Check {
     if resource["digest"] != digest || resource["size"] != bytes.len() {
         return Err(format!("digest/size do not match the read: {resource}"));
     }
+    installed_copy_has_the_advertised_digest(resource)
+}
+
+/// `nab skill install` into a throwaway home writes a file whose sha256 is the
+/// digest `skills/list` advertises: the served copy and the installed copy are
+/// one file.
+fn installed_copy_has_the_advertised_digest(resource: &Value) -> Check {
+    let home = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_nab"))
+        .args(["skill", "install"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !run.status.success() {
+        return Err(format!(
+            "nab skill install failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        ));
+    }
+    let installed = std::fs::read(home.path().join(".claude/skills/nab/SKILL.md"))
+        .map_err(|error| format!("no installed file: {error}"))?;
+    let digest = format!("sha256:{}", check::hex_sha256(&installed));
+    if resource["digest"] != digest {
+        return Err(format!(
+            "installed {digest}, advertised {}",
+            resource["digest"]
+        ));
+    }
     Ok(())
 }
 

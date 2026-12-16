@@ -93,7 +93,31 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 /// `SKILL.md.replaced-<first 8 hex of its sha256>` in the same folder (the same
 /// content gives the same name, so repeats do not pile up), then the skill is
 /// written. A symlinked file or folder is refused.
-pub(crate) fn install_into(skills_dir: &Path, bytes: &[u8]) -> Result<Installed> {
+pub(crate) fn install_into(home: &Path, bytes: &[u8]) -> Result<Installed> {
+    install_steps(home, bytes, &mut |_| Ok(()))
+}
+
+/// The steps of an install in order, so a test can fail between them.
+#[allow(dead_code)] // RED stub: the fix reports each step to the hook
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The new bytes written to a temporary file and synced.
+    WriteTemp,
+    /// The old file copied aside while the original is still in place.
+    PreserveOld,
+    /// The temporary file renamed over the original.
+    RenameOver,
+}
+
+/// RED stub (MIK-11110): the old order (move aside, then write), a skills folder
+/// below `home` checked only at `nab` and `SKILL.md`, and the hook ignored.
+pub(crate) fn install_steps(
+    home: &Path,
+    bytes: &[u8],
+    hook: &mut dyn FnMut(Step) -> Result<()>,
+) -> Result<Installed> {
+    let _ = hook;
+    let skills_dir = home.join(".claude").join("skills");
     let folder = skills_dir.join("nab");
     let path = folder.join("SKILL.md");
     if !exists_plainly(&folder, true)? {
@@ -123,7 +147,7 @@ pub(crate) fn install_into(skills_dir: &Path, bytes: &[u8]) -> Result<Installed>
 /// `nab skill install`: the target is always `~/.claude/skills/nab`.
 pub fn cmd_skill_install() -> Result<()> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot resolve home directory"))?;
-    let done = install_into(&home.join(".claude").join("skills"), SKILL_MD)?;
+    let done = install_into(&home, SKILL_MD)?;
     super::output::write_stdout_line(&done.line())
 }
 
@@ -144,8 +168,17 @@ mod tests {
         text
     }
 
-    fn target(dir: &Path) -> PathBuf {
-        dir.join("nab").join("SKILL.md")
+    /// `home` is a throwaway home directory; the skill lives below it.
+    fn folder(home: &Path) -> PathBuf {
+        home.join(".claude").join("skills").join("nab")
+    }
+
+    fn target(home: &Path) -> PathBuf {
+        folder(home).join("SKILL.md")
+    }
+
+    fn aside_of(home: &Path, old: &[u8]) -> PathBuf {
+        folder(home).join(format!("SKILL.md.replaced-{}", hex8(old)))
     }
 
     fn names(folder: &Path) -> Vec<String> {
@@ -175,7 +208,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(target(dir.path())).unwrap(), NEW);
         assert_eq!(
-            names(&dir.path().join("nab")),
+            names(&folder(dir.path())),
             ["SKILL.md"],
             "no temp file stays"
         );
@@ -192,18 +225,15 @@ mod tests {
                 path: target(dir.path())
             }
         );
-        assert_eq!(names(&dir.path().join("nab")), ["SKILL.md"]);
+        assert_eq!(names(&folder(dir.path())), ["SKILL.md"]);
     }
 
     #[test]
     fn a_different_file_is_moved_aside_by_its_own_hash_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("nab")).unwrap();
+        std::fs::create_dir_all(folder(dir.path())).unwrap();
         std::fs::write(target(dir.path()), OLD).unwrap();
-        let aside = dir
-            .path()
-            .join("nab")
-            .join(format!("SKILL.md.replaced-{}", hex8(OLD)));
+        let aside = aside_of(dir.path(), OLD);
         let done = install_into(dir.path(), NEW).expect("installs");
         assert_eq!(
             done,
@@ -229,11 +259,11 @@ mod tests {
     fn the_same_old_content_gives_the_same_name_so_repeats_do_not_pile_up() {
         let dir = tempfile::tempdir().unwrap();
         for _ in 0..2 {
-            std::fs::create_dir_all(dir.path().join("nab")).unwrap();
+            std::fs::create_dir_all(folder(dir.path())).unwrap();
             std::fs::write(target(dir.path()), OLD).unwrap();
             install_into(dir.path(), NEW).expect("installs");
         }
-        let kept = names(&dir.path().join("nab"));
+        let kept = names(&folder(dir.path()));
         assert_eq!(kept.len(), 2, "SKILL.md and one aside, got {kept:?}");
     }
 
@@ -245,7 +275,7 @@ mod tests {
         let elsewhere = tempfile::tempdir().unwrap();
         let real = elsewhere.path().join("real.md");
         std::fs::write(&real, OLD).unwrap();
-        std::fs::create_dir_all(dir.path().join("nab")).unwrap();
+        std::fs::create_dir_all(folder(dir.path())).unwrap();
         symlink(&real, target(dir.path())).unwrap();
         let error = install_into(dir.path(), NEW).expect_err("a symlinked file");
         assert!(
@@ -259,20 +289,91 @@ mod tests {
             OLD,
             "the link's target is untouched"
         );
+    }
 
-        let other = tempfile::tempdir().unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        symlink(folder.path(), other.path().join("nab")).unwrap();
-        let error = install_into(other.path(), NEW).expect_err("a symlinked folder");
+    /// Every component below home is checked without following links.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_at_any_component_is_refused_by_path() {
+        use std::os::unix::fs::symlink;
+        for depth in [".claude", ".claude/skills", ".claude/skills/nab"] {
+            let home = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let link = home.path().join(depth);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(elsewhere.path(), &link).unwrap();
+            let error = install_into(home.path(), NEW).expect_err(depth);
+            assert!(
+                error.to_string().contains(&link.display().to_string()),
+                "{depth}: {error}"
+            );
+            assert!(
+                names(elsewhere.path()).is_empty(),
+                "{depth}: nothing written through the link"
+            );
+        }
+    }
+
+    #[test]
+    fn a_taken_aside_name_with_other_bytes_aborts_before_the_active_file_changes() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder(home.path())).unwrap();
+        std::fs::write(target(home.path()), OLD).unwrap();
+        let aside = aside_of(home.path(), OLD);
+        std::fs::write(&aside, b"somebody else's file").unwrap();
+        let error = install_into(home.path(), NEW).expect_err("the name is taken");
+        let text = error.to_string();
+        assert!(text.contains(&aside.display().to_string()), "{text}");
         assert!(
-            error
-                .to_string()
-                .contains(&other.path().join("nab").display().to_string()),
-            "{error}"
+            text.contains(&target(home.path()).display().to_string()),
+            "{text}"
         );
-        assert!(
-            names(folder.path()).is_empty(),
-            "nothing written through the link"
+        assert_eq!(
+            std::fs::read(target(home.path())).unwrap(),
+            OLD,
+            "active file kept"
         );
+        assert_eq!(
+            std::fs::read(&aside).unwrap(),
+            b"somebody else's file",
+            "not clobbered"
+        );
+    }
+
+    #[test]
+    fn a_failure_between_the_steps_leaves_the_working_skill_in_place() {
+        for stop in [Step::WriteTemp, Step::PreserveOld, Step::RenameOver] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(folder(home.path())).unwrap();
+            std::fs::write(target(home.path()), OLD).unwrap();
+            let mut seen = Vec::new();
+            let result = install_steps(home.path(), NEW, &mut |step| {
+                seen.push(step);
+                if step == stop {
+                    anyhow::bail!("injected failure before {step:?}");
+                }
+                Ok(())
+            });
+            assert!(result.is_err(), "{stop:?}");
+            assert_eq!(
+                std::fs::read(target(home.path())).unwrap(),
+                OLD,
+                "{stop:?}: the working file is where it was"
+            );
+            let leftovers: Vec<String> = names(&folder(home.path()))
+                .into_iter()
+                .filter(|name| name != "SKILL.md" && !name.starts_with("SKILL.md.replaced-"))
+                .collect();
+            assert!(leftovers.is_empty(), "{stop:?}: stray files {leftovers:?}");
+            assert_eq!(
+                seen,
+                [Step::WriteTemp, Step::PreserveOld, Step::RenameOver][..=match stop {
+                    Step::WriteTemp => 0,
+                    Step::PreserveOld => 1,
+                    Step::RenameOver => 2,
+                }],
+                "the order is write, preserve, rename"
+            );
+        }
     }
 }
