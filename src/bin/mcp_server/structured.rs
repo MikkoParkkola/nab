@@ -58,6 +58,9 @@ pub(crate) struct FetchStructuredParams<'a> {
     /// Warning text when the download cap cut the response body (not the
     /// token budget); `None` when the body arrived whole.
     pub download_note: Option<&'a str>,
+    /// What the fetch screen changed, as one line each; empty when it changed
+    /// nothing. Built from the screen's findings, never parsed from the markdown.
+    pub screen_notices: &'a [String],
 }
 
 /// Build the `structuredContent` map for the `fetch` tool response.
@@ -139,6 +142,12 @@ pub(crate) fn build_fetch_structured_v2(
 
     if let Some(note) = p.download_note {
         map.insert("download_note".to_string(), serde_json::json!(note));
+    }
+    if !p.screen_notices.is_empty() {
+        map.insert(
+            "screen_notices".to_string(),
+            serde_json::json!(p.screen_notices),
+        );
     }
 
     map
