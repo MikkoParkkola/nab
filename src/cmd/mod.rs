@@ -78,9 +78,10 @@ pub(crate) fn report_cut(result: &nab::content::budget::BudgetResult, label: Opt
         return;
     }
     let (shown, total) = (result.shown_tokens, result.total_tokens);
-    match label {
-        Some(label) => diag!("[truncated: {label}: shown {shown} of {total} tokens]"),
-        None => diag!("[truncated: shown {shown} of {total} tokens]"),
+    if let Some(label) = label {
+        diag!("[truncated: {label}: shown {shown} of {total} tokens]");
+    } else {
+        diag!("[truncated: shown {shown} of {total} tokens]");
     }
 }
 

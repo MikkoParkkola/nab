@@ -2630,9 +2630,14 @@ fn a_header_is_screened_only_in_the_format_that_prints_it() {
 /// Forty sibling paragraphs: html2md separates the blocks, and the token
 /// budget has to cut between them (MIK-11376).
 fn many_paragraph_page() -> String {
-    let body: String = (0..40)
-        .map(|i| format!("<p>Paragraph {i}. {}</p>", "alpha beta gamma ".repeat(12)))
-        .collect();
+    let mut body = String::new();
+    for i in 0..40 {
+        let _ = write!(
+            body,
+            "<p>Paragraph {i}. {}</p>",
+            "alpha beta gamma ".repeat(12)
+        );
+    }
     format!("<html><head><title>Long</title></head><body><article>{body}</article></body></html>")
 }
 

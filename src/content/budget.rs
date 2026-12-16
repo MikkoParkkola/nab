@@ -430,8 +430,6 @@ fn split_prefix(text: &str, limit: usize) -> Option<String> {
     for (end, _) in text
         .char_indices()
         .filter(|(i, c)| c.is_whitespace() && (min_bytes..=max_bytes).contains(i))
-        .collect::<Vec<_>>()
-        .into_iter()
         .rev()
         .take(CUT_CANDIDATES)
     {
