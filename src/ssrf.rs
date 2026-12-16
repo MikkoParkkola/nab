@@ -625,6 +625,78 @@ pub fn validate_ip_with_policy(ip: IpAddr, policy: &SsrfPolicy) -> Result<(), Na
     Ok(())
 }
 
+/// The system lookup of `host`: a blocking `getaddrinfo`. Every name this
+/// module vets goes through here, so a test can stand in for the resolver
+/// (see [`test_lookup`]).
+fn blocking_lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    #[cfg(test)]
+    {
+        if let Some(answers) = test_lookup::answer(host, port) {
+            return Ok(answers);
+        }
+    }
+    Ok(format!("{host}:{port}").to_socket_addrs()?.collect())
+}
+
+/// Test seam for [`blocking_lookup`]: a name registered here is answered
+/// after a delay (a slow resolver) and its lookups are counted. Names are
+/// unique per test, so parallel tests do not see each other's.
+#[cfg(test)]
+pub(crate) mod test_lookup {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct Entry {
+        delay: Duration,
+        answers: Vec<std::net::IpAddr>,
+        lookups: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    static TABLE: std::sync::LazyLock<Mutex<HashMap<String, Entry>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    /// Registers `host`: its lookup sleeps `delay`, then answers `answers`.
+    /// Returns the counter of lookups made.
+    pub(crate) fn register(
+        host: &str,
+        delay: Duration,
+        answers: Vec<std::net::IpAddr>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        TABLE.lock().unwrap().insert(
+            host.to_owned(),
+            Entry {
+                delay,
+                answers,
+                lookups: Arc::clone(&lookups),
+            },
+        );
+        lookups
+    }
+
+    pub(super) fn answer(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+        let (delay, answers, lookups) = {
+            let table = TABLE.lock().unwrap();
+            let entry = table.get(host)?;
+            (
+                entry.delay,
+                entry.answers.clone(),
+                Arc::clone(&entry.lookups),
+            )
+        };
+        lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(delay);
+        Some(
+            answers
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect(),
+        )
+    }
+}
+
 /// Resolves a hostname to IP addresses and validates each against the SSRF
 /// deny list (fully-locked-down default policy).
 ///
@@ -645,11 +717,8 @@ pub fn resolve_and_validate_with_policy(
     port: u16,
     policy: &SsrfPolicy,
 ) -> Result<SocketAddr, NabError> {
-    let addr_str = format!("{host}:{port}");
-    let addrs: Vec<SocketAddr> = addr_str
-        .to_socket_addrs()
-        .map_err(|e| NabError::SsrfBlocked(format!("DNS resolution failed for {host}: {e}")))?
-        .collect();
+    let addrs = blocking_lookup(host, port)
+        .map_err(|e| NabError::SsrfBlocked(format!("DNS resolution failed for {host}: {e}")))?;
 
     if addrs.is_empty() {
         return Err(NabError::SsrfBlocked(format!(
