@@ -319,7 +319,7 @@ jobs:
       - name: Chrome is installed
         run: google-chrome --version
       - name: Browser unit tests
-        run: cargo test --locked --features browser --lib browser::
+        run: "cargo test --locked --features browser --lib browser::"
       - name: Real Chrome, two-form login
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_two_form_login --locked --features browser --lib
       - name: Real Chrome, selector recovery
