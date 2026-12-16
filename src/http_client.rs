@@ -542,12 +542,15 @@ fn new_jar() -> Arc<reqwest::cookie::Jar> {
     Arc::new(reqwest::cookie::Jar::default())
 }
 
+/// The jars of one redirect chain by scheme and effective port.
+type JarsBySchemeAndPort = HashMap<(String, Option<u16>), Arc<reqwest::cookie::Jar>>;
+
 /// The cookie jars of one redirect chain, one per scheme and effective port:
 /// reqwest's cookie rules look at domain, path and `Secure`, never at the
 /// port, so one jar for the whole chain would hand a cookie set by `host:8443`
 /// to another service on `host:9000`.
 struct ChainJars {
-    jars: std::sync::Mutex<HashMap<(String, Option<u16>), Arc<reqwest::cookie::Jar>>>,
+    jars: std::sync::Mutex<JarsBySchemeAndPort>,
 }
 
 impl ChainJars {
