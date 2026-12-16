@@ -1155,45 +1155,19 @@ fn fetch_with_headers_flag() {
 
 #[test]
 fn fetch_body_flag_shows_content() {
-    if !net_tests_enabled() {
-        return;
-    }
-
-    nab()
-        .args([
-            "fetch",
-            "--body",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        // Readability extracts article body (strips h1 title); check for actual content
-        .stdout(predicate::str::contains("documentation examples"));
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--body"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // Readability extracts article body (strips h1 title); check for actual content
+    assert!(stdout.contains("documentation examples"), "{stdout}");
 }
 
 #[test]
 fn fetch_raw_html_flag() {
-    if !net_tests_enabled() {
-        return;
-    }
-
-    nab()
-        .args([
-            "fetch",
-            "--body",
-            "--raw-html",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        // Raw HTML should still contain the text, but without markdown conversion
-        .stdout(predicate::str::contains("Example Domain"));
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--body", "--raw-html"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // Raw HTML keeps the markup: the title tag survives, which markdown
+    // conversion would drop.
+    assert!(stdout.contains("<title>Example Domain</title>"), "{stdout}");
 }
 
 /// `--raw-html` asks for the page itself, so it must print without `--body`.
