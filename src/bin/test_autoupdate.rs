@@ -1,15 +1,16 @@
-//! Test autoupdate functionality
+//! Print the bundled browser versions nab presents in its fingerprints.
+//!
+//! The list is bundled and refreshed with each release; nab does not fetch it
+//! at run time any more (MIK-11367).
 
 use nab::fingerprint::autoupdate::BrowserVersions;
 
 fn main() {
-    println!("Testing browser version auto-update...\n");
+    println!("Bundled browser versions (no runtime refresh)\n");
 
-    let versions = BrowserVersions::load_or_update();
+    let versions = BrowserVersions::default();
 
     println!("Chrome versions: {:?}", versions.chrome);
     println!("Firefox versions: {:?}", versions.firefox);
     println!("Safari versions: {:?}", versions.safari);
-    println!("\nLast updated: {}", versions.last_updated);
-    println!("Safari last checked: {}", versions.safari_last_checked);
 }
