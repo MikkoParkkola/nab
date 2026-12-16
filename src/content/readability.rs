@@ -165,13 +165,25 @@ pub(crate) fn extract_article_marked(html: &str, url: &str) -> Option<Article> {
 /// Convert an extracted article into compact markdown.
 #[must_use]
 pub fn article_to_markdown(article: &Article) -> String {
-    super::md_blocks::restoring(|| article_to_markdown_raw(article))
+    // Marker characters never come from the caller. nab's own pipeline keeps
+    // the markers `extract_article_marked` wrote and calls the raw converter.
+    let clean = Article {
+        title: article.title.clone(),
+        content_html: super::md_blocks::without_marker_chars(&article.content_html).into_owned(),
+        excerpt: article.excerpt.clone(),
+        text_content: article.text_content.clone(),
+        source: article.source,
+    };
+    super::md_blocks::restoring(|| article_to_markdown_raw(&clean))
 }
 
 /// [`article_to_markdown`] with code blocks still one-line placeholders: the
 /// trim and blank-line rebuild below would otherwise rewrite the code.
 pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
+    let first_block = super::md_blocks::block_count();
     let md = crate::content::html::html2md_parse_raw(&article.content_html);
+    // The code this article stashed, counted even where a token got lost.
+    let owned = first_block..super::md_blocks::block_count();
     let lines: Vec<&str> = md
         .lines()
         .map(super::md_blocks::trim_line)
@@ -187,8 +199,8 @@ pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
     // code blocks (it would flatten their lines), so an article that has one
     // keeps the markdown. The markdown is measured with its code restored.
     let text = visible_text(&article.content_html);
-    let has_code = super::md_blocks::token_count(&md_result) > 0;
-    if !has_code && text.len() > super::md_blocks::restored_len(&md_result) + 100 {
+    let has_code = super::md_blocks::owned_count(&owned) > 0;
+    if !has_code && text.len() > super::md_blocks::restored_text(&md_result, &owned).len() + 100 {
         plain_text_to_markdown_blocks(&text)
     } else {
         md_result
@@ -792,6 +804,27 @@ mod tests {
         );
     }
 
+    /// MIK-11406: the public article converter takes no marker characters
+    /// from its caller; they would act as placeholders and move real code.
+    #[test]
+    fn article_to_markdown_ignores_marker_characters_in_the_article() {
+        let page = "<p>intro \u{FDD0}0\u{FDD1} text</p><pre>CODE = 1</pre><p>tail</p>";
+        let mut article = Article {
+            source: ArticleSource::Generic,
+            title: String::from("T"),
+            content_html: String::new(),
+            excerpt: String::new(),
+            text_content: String::new(),
+        };
+        article.content_html.push_str(page);
+        let markdown = article_to_markdown(&article);
+        assert!(
+            markdown.contains("intro \u{FFFD}0\u{FFFD} text"),
+            "{markdown:?}"
+        );
+        assert_eq!(markdown.matches("CODE = 1").count(), 1, "{markdown:?}");
+    }
+
     /// MIK-11333 review: the language marker written in front of a code
     /// block's text passes through the readability crate's parse and clean-up.
     #[test]
@@ -827,6 +860,28 @@ mod tests {
         let markdown = article_to_markdown(&article);
         assert!(
             markdown.contains("```rust\nfn a() {\n    1\n}\n```"),
+            "{markdown}"
+        );
+    }
+
+    /// MIK-11406: blank lines inside a code block are code, not separators.
+    /// The article rebuild drops empty lines and joins the rest with a blank
+    /// line; the fence interior must come out byte for byte.
+    #[test]
+    fn an_article_code_block_keeps_its_blank_lines_byte_for_byte() {
+        let long_text = "word ".repeat(80);
+        let article = Article {
+            title: "T".into(),
+            content_html: format!(
+                "<p>{long_text}</p><pre><code class=\"language-rust\">fn a() {{\n\n    1\n\n\n}}\n</code></pre><p>{long_text}</p>"
+            ),
+            excerpt: String::new(),
+            text_content: String::new(),
+            source: ArticleSource::Generic,
+        };
+        let markdown = article_to_markdown(&article);
+        assert!(
+            markdown.contains("```rust\nfn a() {\n\n    1\n\n\n}\n```"),
             "{markdown}"
         );
     }
