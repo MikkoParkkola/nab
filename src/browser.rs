@@ -159,6 +159,15 @@ fn ensure_context_holds_only(
     }
 }
 
+/// Chrome's frame tree reduced to each frame's security origin.
+#[cfg(feature = "browser")]
+fn frame_node(tree: &chromiumoxide::cdp::browser_protocol::page::FrameTree) -> FrameNode {
+    FrameNode {
+        origin: tree.frame.security_origin.clone(),
+        children: tree.child_frames.iter().flatten().map(frame_node).collect(),
+    }
+}
+
 /// No frame under the login page may have another origin than the login
 /// origin (an opaque origin counts as another).
 #[cfg(any(feature = "browser", test))]
@@ -800,7 +809,7 @@ impl BrowserLogin {
         watch: &ContextWatch,
         login_url: &str,
     ) -> Result<()> {
-        use chromiumoxide::cdp::browser_protocol::page::{FrameTree, GetFrameTreeParams};
+        use chromiumoxide::cdp::browser_protocol::page::GetFrameTreeParams;
         use chromiumoxide::cdp::browser_protocol::target::GetTargetsParams;
         let Some(anchor) = confined.anchor.as_ref() else {
             anyhow::bail!("the login context has no anchor page");
@@ -833,19 +842,13 @@ impl BrowserLogin {
         let allowed_ids: Vec<&str> = allowed.iter().map(String::as_str).collect();
         ensure_context_holds_only(&targets, &confined.context_id, &allowed_ids)?;
 
-        fn node(tree: &FrameTree) -> FrameNode {
-            FrameNode {
-                origin: tree.frame.security_origin.clone(),
-                children: tree.child_frames.iter().flatten().map(node).collect(),
-            }
-        }
         let tree = page
             .execute(GetFrameTreeParams::default())
             .await
             .context("could not read the login page's frames")?
             .result
             .frame_tree;
-        ensure_no_foreign_frames(&node(&tree), &origin_of(login_url)?)
+        ensure_no_foreign_frames(&frame_node(&tree), &origin_of(login_url)?)
     }
 
     /// Fill login form fields with credentials
