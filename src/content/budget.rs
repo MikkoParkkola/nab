@@ -158,7 +158,7 @@ pub fn max_tokens_with_output_headroom(max_tokens: usize) -> usize {
 ///
 /// # Block preservation
 ///
-/// Blocks are the top-level elements CommonMark finds, taken as verbatim source
+/// Blocks are the top-level elements `CommonMark` finds, taken as verbatim source
 /// slices. Whole blocks are selected first by priority; a block that exceeds the
 /// remaining budget is skipped, and no block is exempt, the first heading and
 /// paragraph included. Leftover budget is then spent on a prefix of the best
@@ -212,7 +212,7 @@ pub fn truncate_to_budget(markdown: &str, max_tokens: Option<usize>) -> BudgetRe
 
 // ── Block parser ──────────────────────────────────────────────────────────────
 
-/// Parse `markdown` into the blocks CommonMark finds at its top level.
+/// Parse `markdown` into the blocks `CommonMark` finds at its top level.
 ///
 /// Each block is the verbatim source slice of one top-level element: a whole
 /// list is one block, so ranges never overlap. Reference definitions are
