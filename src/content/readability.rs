@@ -165,7 +165,16 @@ pub(crate) fn extract_article_marked(html: &str, url: &str) -> Option<Article> {
 /// Convert an extracted article into compact markdown.
 #[must_use]
 pub fn article_to_markdown(article: &Article) -> String {
-    super::md_blocks::restoring(|| article_to_markdown_raw(article))
+    // Marker characters never come from the caller. nab's own pipeline keeps
+    // the markers `extract_article_marked` wrote and calls the raw converter.
+    let clean = Article {
+        title: article.title.clone(),
+        content_html: super::md_blocks::without_marker_chars(&article.content_html).into_owned(),
+        excerpt: article.excerpt.clone(),
+        text_content: article.text_content.clone(),
+        source: article.source,
+    };
+    super::md_blocks::restoring(|| article_to_markdown_raw(&clean))
 }
 
 /// [`article_to_markdown`] with code blocks still one-line placeholders: the
@@ -191,7 +200,7 @@ pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
     // keeps the markdown. The markdown is measured with its code restored.
     let text = visible_text(&article.content_html);
     let has_code = super::md_blocks::owned_count(&owned) > 0;
-    if !has_code && text.len() > super::md_blocks::restored_len(&md_result, owned) + 100 {
+    if !has_code && text.len() > super::md_blocks::restored_text(&md_result, &owned).len() + 100 {
         plain_text_to_markdown_blocks(&text)
     } else {
         md_result

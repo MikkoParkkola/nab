@@ -244,9 +244,9 @@ where
 {
     let spa_extractor = &spa_extractor;
     let jina_fetcher = &jina_fetcher;
-    // The converter's marker characters never come from the page.
-    let html = md_blocks::without_marker_chars(html);
-    let html = html.as_ref();
+    // The page is used as it is for SPA data, thin-content checks and the
+    // summary: hydration JSON may hold text that merely looks like a character
+    // reference. Only the conversion to markdown reads sanitised HTML.
     // One table of code blocks per attempt; it is gone when the attempt ends.
     let _scope = md_blocks::Scope::enter();
     // Try SPA data extraction first (Next.js, Nuxt, etc.)
@@ -278,7 +278,8 @@ where
 
     // Pre-strip noise before readability to prevent non-article content
     // from dominating the scoring.
-    let cleaned_html = strip_page_noise(html);
+    // The converter's marker characters never come from the page.
+    let cleaned_html = strip_page_noise(&md_blocks::without_marker_chars(html));
     // The readability crate deletes whitespace-only text nodes, also inside
     // `<pre>`; the readability extractor collapses each code block to one
     // text node first (see `readability::extract_article`).
@@ -301,14 +302,14 @@ where
     let readability_blocks = readability_start..direct_start;
     let direct_blocks = direct_start..md_blocks::block_count();
     // Sizes are measured on the markdown as it will be, code included.
-    let direct_len = md_blocks::restored_len(&direct_md, direct_blocks.clone());
+    let direct_len = md_blocks::restored_text(&direct_md, &direct_blocks).len();
     let direct_exceeds_budget =
         exceeds_token_budget(&direct_md, direct_blocks.clone(), options.max_output_tokens);
     let prefer_readability = options.force_readability || direct_exceeds_budget;
 
     let readability_len = readability
         .as_ref()
-        .map(|(md, _)| md_blocks::restored_len(md, readability_blocks.clone()));
+        .map(|(md, _)| md_blocks::restored_text(md, &readability_blocks).len());
     let readability_source = readability.as_ref().map(|(_, source)| *source);
     let pick = pick_html_result_for_page(
         html,
@@ -1090,7 +1091,7 @@ fn exceeds_token_budget(
     let Some(max_tokens) = max_tokens.filter(|max| *max > 0) else {
         return false;
     };
-    let tokens = md_blocks::restored_len(markdown, owned).div_ceil(budget::CHARS_PER_TOKEN);
+    let tokens = budget::estimate_tokens(&md_blocks::restored_text(markdown, &owned));
     if tokens > max_tokens {
         tracing::debug!(
             direct_tokens = tokens,

@@ -133,16 +133,16 @@ fn token(index: usize) -> String {
     format!("{OPEN}{index}{CLOSE}")
 }
 
-/// The block index and the byte length of a token, when `after` (the text
-/// right behind an `OPEN`) holds exactly `digits CLOSE`. Nothing else is a
-/// token, so a broken opener never pairs with a closer further on.
-fn token_at(after: &str) -> Option<(usize, usize)> {
+/// The block index (`None` when the digits overflow) and the byte length of a
+/// token, when `after` (the text right behind an `OPEN`) holds exactly
+/// `digits CLOSE`. Nothing else is a token, so a broken opener never pairs
+/// with a closer further on.
+fn token_at(after: &str) -> Option<(Option<usize>, usize)> {
     let digits = after.bytes().take_while(u8::is_ascii_digit).count();
     if !after[digits..].starts_with(CLOSE) {
         return None;
     }
-    let index = after[..digits].parse().ok()?;
-    Some((index, digits + CLOSE.len_utf8()))
+    Some((after[..digits].parse().ok(), digits + CLOSE.len_utf8()))
 }
 
 /// `line` trimmed for the line-based clean-ups. The line of a code token keeps
@@ -184,33 +184,11 @@ pub(crate) fn strip_block_prefixes(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// The length `markdown` has once the blocks of `owned` are restored: every
-/// block counts, also one whose token was lost (it is appended at the end).
-/// Size checks (thin content, source choice, token budget) use this, not the
-/// token length.
-pub(crate) fn restored_len(markdown: &str, owned: std::ops::Range<usize>) -> usize {
-    let mut tokens_len = 0;
-    let mut rest = markdown;
-    while let Some(start) = rest.find(OPEN) {
-        let after = &rest[start + OPEN.len_utf8()..];
-        if let Some((_, used)) = token_at(after) {
-            tokens_len += OPEN.len_utf8() + used;
-            rest = &after[used..];
-        } else {
-            rest = after;
-        }
-    }
-    let blocks_len: usize = BLOCKS.with(|b| {
-        let blocks = b.borrow();
-        let end = owned.end.min(blocks.len());
-        blocks
-            .get(owned.start.min(end)..end)
-            .unwrap_or_default()
-            .iter()
-            .map(|b| b.text.len() + b.lang.len() + 8)
-            .sum()
-    });
-    markdown.len() - tokens_len + blocks_len
+/// `markdown` as it will read once the blocks of `owned` are restored, without
+/// touching the table: size checks (thin content, source choice, token
+/// budget) measure this real text, not the token one.
+pub(crate) fn restored_text(markdown: &str, owned: &std::ops::Range<usize>) -> String {
+    render(markdown, owned).0
 }
 
 /// How many code blocks `owned` names, the lost-token ones included.
@@ -474,104 +452,31 @@ thread_local! {
     static RECOVERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The block `index` of the table, marked as restored. Each block goes back
-/// into the text once: a second restore of it is a bug (debug build panics).
-fn take_block(index: usize) -> Option<(String, String)> {
+/// Language and text of table block `index`, when there is one.
+fn block_text(index: usize) -> Option<(String, String)> {
     BLOCKS.with(|b| {
-        let mut blocks = b.borrow_mut();
-        let block = blocks.get_mut(index)?;
-        debug_assert!(!block.restored, "code block {index} restored twice");
-        block.restored = true;
+        let blocks = b.borrow();
+        let block = blocks.get(index)?;
         Some((block.lang.clone(), block.text.clone()))
     })
 }
 
 /// Replace each token of `markdown` with a fenced block holding its exact
-/// text, and never fail. The fence is one backtick longer than the longest
-/// run inside the text, so a fence line in a sample cannot end the block. A
-/// token on a quote or list line gives every line of its block that prefix.
-/// `owned` is the range of table indices this conversion stashed. Call it
-/// exactly once per conversion.
-///
-/// A damaged token is handled on its own, never by converting again, and
-/// recovery only ever deletes marker characters and exact tokens, never prose:
-/// - a token is exactly `OPEN digits CLOSE`; the first one of a block restores
-///   it in place, a repeat is removed, and so is one that names no block of
-///   `owned`;
-/// - any other marker character is removed alone, one character at a time;
-/// - every block of `owned` that was not restored in place is appended at the
-///   end, whatever happened to its token.
+/// text, and never fail. `owned` is the range of table indices this
+/// conversion stashed. Call it exactly once per conversion: it marks every
+/// block of `owned` as restored, and a second call trips a debug assertion.
+/// [`restored_text`] is the same text without the marking.
 pub(crate) fn restore_code_blocks(markdown: &str, owned: std::ops::Range<usize>) -> String {
-    let mut stats = Recovery::default();
-    let mut out = String::with_capacity(markdown.len());
-    let mut rest = markdown;
-    let mut seen: Vec<usize> = Vec::new();
-    while let Some(start) = rest.find(OPEN) {
-        let after = &rest[start + OPEN.len_utf8()..];
-        let Some((index, used)) = token_at(after) else {
-            // A broken opener: only its own character goes.
-            stats.stray += 1;
-            out.push_str(&rest[..start]);
-            rest = after;
-            continue;
-        };
-        let after = &after[used..];
-        if seen.contains(&index) {
-            stats.repeated += 1;
+    let (out, stats) = render(markdown, &owned);
+    BLOCKS.with(|b| {
+        let mut blocks = b.borrow_mut();
+        let end = owned.end.min(blocks.len());
+        let range = owned.start.min(end)..end;
+        for block in &mut blocks[range] {
+            debug_assert!(!block.restored, "a code block was restored twice");
+            block.restored = true;
         }
-        let block = (owned.contains(&index) && !seen.contains(&index))
-            .then(|| take_block(index))
-            .flatten();
-        let Some((lang, text)) = block else {
-            if !seen.contains(&index) {
-                stats.unknown += 1;
-            }
-            out.push_str(&rest[..start]);
-            rest = after;
-            continue;
-        };
-        seen.push(index);
-        // Whatever precedes the token on its line (`> `, list indent) goes in
-        // front of every line of the block.
-        let line_start = rest[..start].rfind('\n').map_or(0, |i| i + 1);
-        let lead = &rest[line_start..start];
-        let block = fenced(&lang, &text);
-        if lead.chars().all(|c| matches!(c, '>' | ' ' | '\t')) {
-            out.push_str(&rest[..line_start]);
-            out.push_str(&prefixed(&block, lead));
-        } else {
-            out.push_str(&rest[..start]);
-            out.push('\n');
-            out.push_str(&block);
-        }
-        rest = after;
-        if !rest.is_empty() && !rest.starts_with('\n') {
-            out.push('\n');
-        }
-    }
-    out.push_str(rest);
-    // The other two marker characters are never page text either.
-    let before = out.len();
-    out.retain(|c| c != CLOSE && c != LANG_END);
-    if out.len() != before {
-        stats.stray += 1;
-    }
-    for index in owned {
-        if seen.contains(&index) {
-            continue;
-        }
-        let Some((lang, text)) = take_block(index) else {
-            continue;
-        };
-        stats.appended += 1;
-        let kept = out.trim_end().len();
-        out.truncate(kept);
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(&fenced(&lang, &text));
-        out.push('\n');
-    }
+    });
     if stats.repeated + stats.unknown + stats.stray + stats.appended > 0 {
         #[cfg(test)]
         RECOVERIES.with(|n| n.set(n.get() + 1));
@@ -584,6 +489,98 @@ pub(crate) fn restore_code_blocks(markdown: &str, owned: std::ops::Range<usize>)
         );
     }
     out
+}
+
+/// The text of [`restore_code_blocks`], and what its recovery rules did.
+/// The fence is one backtick longer than the longest run inside the text, so
+/// a fence line in a sample cannot end the block. A token on a quote or list
+/// line gives every line of its block that prefix.
+///
+/// A damaged token is handled on its own, never by converting again, and
+/// recovery only ever deletes marker characters and exact tokens, never prose:
+/// - a token is exactly `OPEN digits CLOSE`; the first one of a block restores
+///   it in place, a repeat is removed, and so is one that names no block of
+///   `owned` (an overflowing index included);
+/// - any other marker character is removed alone, one character at a time;
+/// - every block of `owned` that was not restored in place is appended at the
+///   end, whatever happened to its token.
+fn render(markdown: &str, owned: &std::ops::Range<usize>) -> (String, Recovery) {
+    let mut stats = Recovery::default();
+    let mut out = String::with_capacity(markdown.len());
+    let mut rest = markdown;
+    let mut done = vec![false; owned.end.saturating_sub(owned.start)];
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + OPEN.len_utf8()..];
+        let Some((index, used)) = token_at(after) else {
+            // A broken opener: only its own character goes.
+            stats.stray += 1;
+            rest = after;
+            continue;
+        };
+        rest = &after[used..];
+        let slot = index.filter(|i| owned.contains(i)).map(|i| i - owned.start);
+        let block = match slot {
+            Some(slot) if done[slot] => {
+                stats.repeated += 1;
+                None
+            }
+            Some(slot) => {
+                let block = block_text(owned.start + slot);
+                if block.is_some() {
+                    done[slot] = true;
+                }
+                block
+            }
+            None => None,
+        };
+        let Some((lang, text)) = block else {
+            if slot.is_none_or(|s| !done[s]) {
+                stats.unknown += 1;
+            }
+            continue;
+        };
+        // Whatever precedes the token on its line (`> `, list indent) goes in
+        // front of every line of the block: the whole surviving line counts,
+        // text before a discarded marker included.
+        let line_start = out.rfind('\n').map_or(0, |i| i + 1);
+        let lead = out[line_start..].to_string();
+        let block = fenced(&lang, &text);
+        if lead.chars().all(|c| matches!(c, '>' | ' ' | '\t')) {
+            out.truncate(line_start);
+            out.push_str(&prefixed(&block, &lead));
+        } else {
+            out.push('\n');
+            out.push_str(&block);
+        }
+        if !rest.is_empty() && !rest.starts_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str(rest);
+    // The other two marker characters are never page text either.
+    let before = out.len();
+    out.retain(|c| c != CLOSE && c != LANG_END);
+    if out.len() != before {
+        stats.stray += 1;
+    }
+    for (slot, was_done) in done.iter().enumerate() {
+        if *was_done {
+            continue;
+        }
+        let Some((lang, text)) = block_text(owned.start + slot) else {
+            continue;
+        };
+        stats.appended += 1;
+        // Two line breaks before the block, whatever the text ends with.
+        let breaks = out.bytes().rev().take_while(|b| *b == b'\n').count();
+        if !out.is_empty() {
+            out.push_str(&"\n".repeat(2usize.saturating_sub(breaks)));
+        }
+        out.push_str(&fenced(&lang, &text));
+        out.push('\n');
+    }
+    (out, stats)
 }
 
 /// `block` with `prefix` in front of each line.
