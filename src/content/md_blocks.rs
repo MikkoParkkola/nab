@@ -878,6 +878,19 @@ mod tests {
         assert!(!stock_pre(), "stock mode leaked out of the conversion");
     }
 
+    /// MIK-11406: the stock `<pre>` retry sends the code through the line
+    /// cleaners with no placeholder, so they must leave a fence interior
+    /// (blank lines and indentation) alone.
+    #[test]
+    fn the_stock_retry_keeps_the_blank_lines_of_a_code_block() {
+        let html = "<html><body><p>Intro text.</p><pre><code>let a = 1;\n\n    let b = 2;\n\n\nlet c = 3;\n</code></pre><p>Outro text.</p></body></html>";
+        let md = with_stock_pre(|| crate::content::html::html_to_markdown(html));
+        assert!(
+            md.contains("let a = 1;\n\n    let b = 2;\n\n\nlet c = 3;"),
+            "{md:?}"
+        );
+    }
+
     #[test]
     fn a_failed_restore_runs_the_conversion_again_in_stock_mode() {
         let out = restoring(|| {
