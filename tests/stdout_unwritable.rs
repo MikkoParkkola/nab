@@ -126,3 +126,30 @@ fn a_closed_stdout_does_not_skip_the_work_after_a_print() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(exported_files(profile.path()), expected);
 }
+
+/// The skill step's own failure (a differing file left in place) still decides
+/// the exit status when the line it prints cannot be written: a piped run must
+/// not end with 0.
+#[test]
+fn a_differing_skill_fails_the_exit_status_even_with_a_closed_stdout() {
+    let sinks = [
+        Sink::BrokenPipe,
+        #[cfg(target_os = "linux")]
+        Sink::DevFull,
+    ];
+    for sink in sinks {
+        let profile = tempfile::tempdir().expect("profile dir");
+        let skill = profile.path().join(".claude/skills/nab/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, b"my own skill").unwrap();
+        let output = run(
+            profile.path(),
+            &["mcp", "install", "--client", "claude-code"],
+            sink,
+        );
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(std::fs::read(&skill).unwrap(), b"my own skill");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+}
