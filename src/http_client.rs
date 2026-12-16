@@ -1678,23 +1678,30 @@ impl AcceleratedClient {
     /// The client a request that carries a credential goes on: the credential
     /// POST's own redirect-free twin, on this client's network path, cookie
     /// store and TLS. For a named session `url` is first approved under the
-    /// SSRF policy and the connection pinned to the approved address.
+    /// SSRF policy; a direct connection is then pinned to the approved
+    /// address (a request a proxy carries is approved, not pinned: the proxy
+    /// resolves the host itself).
+    ///
+    /// `Ok(None)` means this client cannot carry a credential: it was made
+    /// from reqwest clients the caller supplied, whose redirect policy and
+    /// default headers are unknown, so the caller sends without one.
     ///
     /// # Errors
     ///
-    /// Fails for a client made from reqwest clients the caller supplied (its
-    /// redirect policy and default headers are unknown), and when the SSRF
-    /// policy refuses `url`.
-    pub(crate) fn credential_client(&self, url: &Url) -> Result<Client> {
-        let post = self.secret_post_client()?;
+    /// Fails when the SSRF policy refuses `url`; the caller must not send
+    /// the request on another route.
+    pub(crate) fn credential_client(&self, url: &Url) -> Result<Option<Client>> {
+        let SecretTwin::Built(post) = &self.secret_twin else {
+            return Ok(None);
+        };
         match post.approve(url)? {
             Some(addr) => {
                 let host = url
                     .host_str()
                     .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
-                post.client(Some((host, addr)))
+                post.client(Some((host, addr))).map(Some)
             }
-            None => post.client(None),
+            None => post.client(None).map(Some),
         }
     }
 

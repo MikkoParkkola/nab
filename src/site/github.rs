@@ -182,11 +182,15 @@ async fn readme_get(
     token: Option<&str>,
     may_carry: fn(&url::Url) -> bool,
 ) -> Result<reqwest::Response> {
-    let credentialed = token.and_then(|token| {
-        let parsed = url::Url::parse(url).ok().filter(may_carry)?;
-        let http = client.credential_client(&parsed).ok()?;
-        Some((token, http))
-    });
+    let credentialed = match token {
+        Some(token) => match url::Url::parse(url).ok().filter(may_carry) {
+            // A refusal (the SSRF policy) is an error, never a reason to try
+            // the same URL on another route.
+            Some(parsed) => client.credential_client(&parsed)?.map(|http| (token, http)),
+            None => None,
+        },
+        None => None,
+    };
     if let Some((token, http)) = credentialed {
         let response = readme_builder(&http, url, Some(token))
             .send()
@@ -446,6 +450,18 @@ mod tests {
         let request = built_readme_request(Some("t0k"));
         let auth = request.headers().get("authorization");
         assert_eq!(auth.map(|v| v.to_str().unwrap()), Some("Bearer t0k"));
+    }
+
+    #[test]
+    fn only_a_client_nab_built_can_carry_the_token() {
+        let parsed = url::Url::parse("https://api.github.com/x").unwrap();
+        let built = AcceleratedClient::new().unwrap();
+        assert!(built.credential_client(&parsed).unwrap().is_some());
+        let callers = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .build()
+            .unwrap();
+        let opaque = AcceleratedClient::from_client(callers).unwrap();
+        assert!(opaque.credential_client(&parsed).unwrap().is_none());
     }
 
     #[test]

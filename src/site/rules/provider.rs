@@ -655,17 +655,23 @@ impl ApiRuleProvider {
             return send_for_text(request, api_url).await;
         }
         let default_client = matches!(self.config.request.client, ClientKind::Default);
-        let own_host_header = self
-            .config
-            .request
-            .headers
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case("host"));
-        let credential_client = (default_client && !own_host_header)
-            .then(|| url::Url::parse(api_url).ok())
-            .flatten()
-            .filter(may_carry)
-            .and_then(|parsed| client.credential_client(&parsed).ok());
+        let own_host_header = auth.name.eq_ignore_ascii_case("host")
+            || self
+                .config
+                .request
+                .headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("host"));
+        let credential_client = if default_client && !own_host_header {
+            match url::Url::parse(api_url).ok().filter(may_carry) {
+                // A refusal (the SSRF policy) is an error, never a reason to
+                // try the same URL on the ordinary route.
+                Some(parsed) => client.credential_client(&parsed)?,
+                None => None,
+            }
+        } else {
+            None
+        };
         if let Some(http) = credential_client {
             let request =
                 self.credentialed_request(&http, api_url, original_url, accept, cookies, &auth)?;
