@@ -41,6 +41,8 @@ pub struct FetchConfig {
     pub links: bool,
     pub max_body: usize,
     pub max_output_tokens: Option<usize>,
+    /// Keep only the sections that match this query (`--focus`).
+    pub focus: Option<String>,
     pub custom_headers: Vec<String>,
     pub auto_referer: bool,
     pub warmup_url: Option<String>,
@@ -116,6 +118,7 @@ impl FetchConfig {
             links: false,
             max_body: 0,
             max_output_tokens: None,
+            focus: None,
             custom_headers: Vec::new(),
             auto_referer: false,
             warmup_url: None,
@@ -263,6 +266,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         .output_file
         .as_deref()
         .filter(|path| destination_for(path) == Destination::File);
+    if let Some(reason) = focus_refusal(cfg, file_destination.is_some()) {
+        return Err(anyhow::anyhow!(reason));
+    }
     if let Some(path) = file_destination
         && (cfg.render_dom || cfg.render || cfg.interactive)
     {
@@ -332,7 +338,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         return super::fetch_batch::cmd_fetch_batch(cfg).await;
     }
 
-    let client = build_client(cfg.no_redirect, cfg.proxy.as_deref(), cfg.tor)?;
+    let client = build_client(
+        cfg.no_redirect,
+        cfg.proxy.as_deref(),
+        cfg.tor,
+        &cfg.ssrf_policy,
+    )?;
     let profile = client.profile().await;
 
     let domain = super::extract_domain(&cfg.url);
@@ -373,10 +384,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 if let Some(notice) = screen_notice {
                     diag!("{notice}");
                 }
-                let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
+                let stored = stored_markdown(cfg, &markdown);
                 if !cfg.no_save {
-                    save_to_hebb(&cfg.url, &markdown, "").await;
+                    save_to_hebb(&cfg.url, &stored, "").await;
                 }
+                let markdown = shown_markdown(cfg, &markdown);
                 output_body(
                     &markdown,
                     cfg.output_file.as_deref(),
@@ -423,7 +435,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             if let Some(notice) = screen_notice {
                 diag!("{notice}");
             }
-            let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
+            let markdown = shown_markdown(cfg, &markdown);
             output_body(
                 &markdown,
                 cfg.output_file.as_deref(),
@@ -800,26 +812,32 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     // The thin-content check at the end judges the page, not the token budget.
     let untruncated_text = body_text.clone();
-    let body_text = apply_output_token_budget(&body_text, cfg.max_output_tokens);
+    let stored_text = stored_markdown(cfg, &body_text);
+    let body_text = shown_markdown(cfg, &body_text);
 
     // The note goes in front of rendered markdown only: the checks above judge
     // the page itself, JSON carries it as a field, and raw HTML or a link list
     // must stay as the server sent them (stderr has the note for those). What
     // is stored or written to disk carries it too, so a later reader or diff
     // knows the download was incomplete.
-    let noted_text = if markdown && !cfg.links {
-        nab::http_client::prefix_truncation_note(body_text.clone(), cap_note.as_deref())
-    } else {
-        body_text.clone()
+    let with_note = |text: &str| {
+        if markdown && !cfg.links {
+            nab::http_client::prefix_truncation_note(text.to_owned(), cap_note.as_deref())
+        } else {
+            text.to_owned()
+        }
     };
+    let noted_text = with_note(&body_text);
+    let noted_stored = with_note(&stored_text);
 
     // ── Auto-save to hebb kv:urls ──────────────────────────────────────────
+    // The saved page and the diff use the page as fetched, never the excerpt.
     if !cfg.no_save {
-        save_to_hebb(&cfg.url, &noted_text, &raw_text).await;
+        save_to_hebb(&cfg.url, &noted_stored, &raw_text).await;
     }
 
     if cfg.show_diff {
-        emit_diff(&cfg.url, &noted_text, cfg.format)?;
+        emit_diff(&cfg.url, &noted_stored, cfg.format)?;
     }
 
     let shown_text = if matches!(cfg.format, OutputFormat::Json) {
@@ -916,6 +934,7 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         output_file: cfg.output_file.clone(),
         max_body: cfg.max_body,
         max_output_tokens: cfg.max_output_tokens,
+        focus: cfg.focus.clone(),
         cdp_url: cfg.browser_cdp_url.clone(),
         headers_env: cfg.browser_headers_env.clone(),
         wait_ms: cfg.browser_wait_ms,
@@ -971,8 +990,8 @@ fn proxy_env_var() -> Option<&'static str> {
 }
 
 /// The proxy URL from the environment, by the same selection as
-/// [`proxy_env_var`]: what `build_client` connects through, and what makes the
-/// browser render unsafe to offer.
+/// [`proxy_env_var`]: what makes the browser render and the llms.txt lookup
+/// unsafe to offer.
 fn env_proxy() -> Option<String> {
     proxy_env_var().and_then(|name| std::env::var(name).ok())
 }
@@ -1565,7 +1584,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
     let markdown = browser.render_with_cookies(&url, &cookies).await?;
-    let markdown = apply_output_token_budget(&markdown, cfg.max_output_tokens);
+    let markdown = shown_markdown(cfg, &markdown);
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
@@ -1629,7 +1648,12 @@ pub struct FetchedContent {
 /// (tracked in docs/design/2026-05-31-nab-task-engine.md §11).
 #[cfg(feature = "task")]
 pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
-    let client = build_client(cfg.no_redirect, cfg.proxy.as_deref(), cfg.tor)?;
+    let client = build_client(
+        cfg.no_redirect,
+        cfg.proxy.as_deref(),
+        cfg.tor,
+        &cfg.ssrf_policy,
+    )?;
     let profile = client.profile().await;
     let domain = super::extract_domain(&cfg.url);
     let cookie_header = super::resolve_cookie_header(&cfg.cookies, &domain);
@@ -2230,6 +2254,43 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
     Ok(())
 }
 
+/// `--focus`: keep only the sections matching the query, same as the MCP
+/// `focus` option. The result carries its own one-line note when nothing
+/// matched.
+pub(super) fn apply_focus(markdown: &str, focus: Option<&str>) -> String {
+    match focus {
+        Some(query) => nab::content::focus::extract_focused(markdown, query).markdown,
+        None => markdown.to_string(),
+    }
+}
+
+/// The page as stored (Hebb) and diffed: within the budget, never focused, so
+/// a focused run cannot overwrite the saved page or break a diff.
+fn stored_markdown(cfg: &FetchConfig, markdown: &str) -> String {
+    apply_output_token_budget(markdown, cfg.max_output_tokens)
+}
+
+/// The page as shown: focused first, then budgeted. The one place `--focus`
+/// is applied to text on its way to the screen or a file.
+fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
+    apply_output_token_budget(
+        &apply_focus(markdown, cfg.focus.as_deref()),
+        cfg.max_output_tokens,
+    )
+}
+
+/// Why `--focus` cannot be combined with this fetch, if it cannot: there are
+/// no text sections to choose from. `--raw-html` and a byte-for-byte `-o` file
+/// output the wire bytes, and `--links` prints a link list, not the page.
+/// `byte_file` is whether `-o` names a byte-for-byte file, already worked out
+/// by the caller.
+fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
+    cfg.focus.as_ref()?;
+    (cfg.raw_html || cfg.links || byte_file).then_some(
+        "--focus works on text sections, so it cannot be used with --raw-html, --links or a non-text -o file",
+    )
+}
+
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
     let Some(max_tokens) = max_output_tokens else {
         return markdown.to_string();
@@ -2642,9 +2703,14 @@ fn url_key(url: &str) -> String {
 ///
 /// The `socks5h` scheme routes DNS through the proxy, preventing leaks to the
 /// local resolver that would reveal the destination to the ISP.
+#[cfg(test)]
 const TOR_PROXY_URL: &str = nab::TOR_PROXY_URL;
 
 /// Build HTTP client with optional proxy and redirect settings.
+///
+/// The client is guarded ([`AcceleratedClient::new_guarded`]): under
+/// `ssrf_policy` it refuses any connection or redirect hop to a disallowed
+/// address (MIK-11358).
 ///
 /// When `tor` is `true` the client is configured to route all traffic through
 /// the Tor SOCKS5 proxy at `127.0.0.1:9050`.  An explicit `proxy` value takes
@@ -2654,54 +2720,28 @@ pub(super) fn build_client(
     no_redirect: bool,
     proxy: Option<&str>,
     tor: bool,
+    ssrf_policy: &nab::SsrfPolicy,
 ) -> Result<AcceleratedClient> {
-    let proxy_url = proxy
-        .map(String::from)
-        .or_else(|| tor.then(|| TOR_PROXY_URL.to_owned()))
-        .or_else(env_proxy);
-
-    if let Some(ref purl) = proxy_url {
-        match build_client_with_proxy(purl, no_redirect) {
-            Ok(client) => return Ok(client),
-            Err(e) if tor && proxy.is_none() => {
-                // Tor was requested but the daemon is not running; warn and fall
-                // back to a direct connection so the caller still gets a result.
-                diag!("⚠️  Tor proxy unavailable ({e:#}); falling back to direct connection");
-            }
-            Err(e) => return Err(e),
-        }
-    }
-
-    if no_redirect {
-        AcceleratedClient::new_no_redirect()
+    let redirects = if no_redirect {
+        nab::Redirects::NoFollow
     } else {
-        AcceleratedClient::new()
+        nab::Redirects::Follow
+    };
+    let route = match proxy {
+        Some(url) => nab::Route::Proxy(url.to_owned()),
+        None if tor => nab::Route::Tor,
+        None => nab::Route::Environment,
+    };
+
+    match AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, &route) {
+        Err(e) if tor && proxy.is_none() => {
+            // Tor was requested but the client could not be built; warn and
+            // fall back to a direct connection so the caller still gets a result.
+            diag!("⚠️  Tor proxy unavailable ({e:#}); falling back to direct connection");
+            AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, &nab::Route::Direct)
+        }
+        built => built,
     }
-}
-
-/// Build a `reqwest` client that routes all traffic through the given proxy URL.
-fn build_client_with_proxy(proxy_url: &str, no_redirect: bool) -> Result<AcceleratedClient> {
-    let proxy = reqwest::Proxy::all(proxy_url)
-        .map_err(|e| anyhow::anyhow!("Invalid proxy URL '{proxy_url}': {e}"))?;
-    let no_redirect_proxy = reqwest::Proxy::all(proxy_url)
-        .map_err(|e| anyhow::anyhow!("Invalid proxy URL '{proxy_url}': {e}"))?;
-    let profile = nab::random_profile();
-    let headers = profile.to_headers();
-
-    let mut builder = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-        .proxy(proxy)
-        .default_headers(headers.clone());
-    if no_redirect {
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-    }
-
-    let inner_client = builder.build()?;
-    let no_redirect_client = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2)
-        .proxy(no_redirect_proxy)
-        .default_headers(headers)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    AcceleratedClient::from_clients_with_profile(inner_client, no_redirect_client, profile)
 }
 
 // Re-export from mod.rs for internal use.
@@ -2722,13 +2762,14 @@ mod tests {
     use super::{
         ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat,
         PROXY_ENV_VARS, PageFacts, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome,
-        browser_config, build_client, build_fetch_diagnostics, challenge_page_is_empty,
-        class_route, class_route_applies, classify_fetch, cookie_load_notice, cookie_report,
-        emptied_sections_diagnostic, enrich_with_ocr_using, gate_page_is_whole, is_html_media_type,
-        is_rate_limited, json_output, llms_substitute, llms_txt_applies, media_fallback_notice,
-        rate_limit_is_final, render_availability, render_blocker, render_recovered,
-        rendered_challenge_message, resolve_waf, route_class_render, run_class_render,
-        session_cookies_sent, still_a_challenge, waf_outcome,
+        apply_focus, browser_config, build_client, build_fetch_diagnostics,
+        challenge_page_is_empty, class_route, class_route_applies, classify_fetch,
+        cookie_load_notice, cookie_report, emptied_sections_diagnostic, enrich_with_ocr_using,
+        focus_refusal, gate_page_is_whole, is_html_media_type, is_rate_limited, json_output,
+        llms_substitute, llms_txt_applies, media_fallback_notice, rate_limit_is_final,
+        render_availability, render_blocker, render_recovered, rendered_challenge_message,
+        resolve_waf, route_class_render, run_class_render, session_cookies_sent, shown_markdown,
+        still_a_challenge, stored_markdown, waf_outcome,
     };
 
     /// A plain `GET` of one URL with every option at its default.
@@ -2745,6 +2786,7 @@ mod tests {
             links: false,
             max_body: 0,
             max_output_tokens: None,
+            focus: None,
             custom_headers: Vec::new(),
             auto_referer: false,
             warmup_url: None,
@@ -3590,6 +3632,96 @@ mod tests {
         FetchConfig::for_url(URL.to_string(), crate::OutputFormat::Full)
     }
 
+    /// A page of eight sections, one of which answers the query.
+    fn focus_fixture() -> String {
+        use std::fmt::Write as _;
+        let mut page = String::from("# Guide\n\nIntro text.\n\n");
+        for i in 1..=8 {
+            let body = if i == 5 {
+                "The refund window is thirty days from delivery."
+            } else {
+                "Shipping, packaging and unrelated notes about warehouses."
+            };
+            let _ = write!(page, "## Part {i}\n\n{body} {}\n\n", "filler ".repeat(40));
+        }
+        page
+    }
+
+    #[test]
+    fn focus_keeps_the_matching_section_and_gives_fewer_bytes() {
+        let page = focus_fixture();
+        let out = apply_focus(&page, Some("refund window"));
+        assert!(out.contains("refund window is thirty days"), "{out}");
+        assert!(out.len() < page.len(), "{} !< {}", out.len(), page.len());
+    }
+
+    #[test]
+    fn what_is_stored_and_diffed_is_never_focused() {
+        let page = focus_fixture();
+        let mut cfg = base_cfg();
+        cfg.focus = Some("refund window".to_owned());
+        assert_eq!(stored_markdown(&cfg, &page), page);
+    }
+
+    #[test]
+    fn what_is_shown_is_focused() {
+        let page = focus_fixture();
+        let mut cfg = base_cfg();
+        cfg.focus = Some("refund window".to_owned());
+        let shown = shown_markdown(&cfg, &page);
+        assert!(shown.contains("refund window is thirty days"), "{shown}");
+        assert!(shown.len() < page.len());
+    }
+
+    #[test]
+    fn the_render_paths_carry_the_focus() {
+        let page = focus_fixture();
+        let mut cfg = base_cfg();
+        cfg.focus = Some("refund window".to_owned());
+        let browser = browser_config(&cfg, true);
+        assert_eq!(browser.focus.as_deref(), Some("refund window"));
+        let shown = apply_focus(&page, browser.focus.as_deref());
+        assert!(shown.len() < page.len(), "the render path ignored --focus");
+    }
+
+    #[test]
+    fn focus_is_refused_with_raw_html_or_a_byte_for_byte_file() {
+        let mut cfg = base_cfg();
+        assert!(focus_refusal(&cfg, false).is_none());
+        cfg.focus = Some("q".to_owned());
+        assert!(focus_refusal(&cfg, false).is_none());
+        cfg.raw_html = true;
+        assert!(focus_refusal(&cfg, false).is_some());
+        cfg.raw_html = false;
+        cfg.links = true;
+        assert!(
+            focus_refusal(&cfg, false).is_some(),
+            "--links lists the page's links"
+        );
+        cfg.links = false;
+        // A byte-for-byte file (`-o logo.png`) is worked out once by the caller.
+        assert!(focus_refusal(&cfg, true).is_some());
+        assert!(focus_refusal(&cfg, false).is_none());
+    }
+
+    #[test]
+    fn no_focus_leaves_the_page_untouched() {
+        let page = focus_fixture();
+        assert_eq!(apply_focus(&page, None), page);
+    }
+
+    #[test]
+    fn the_fetch_command_takes_a_focus_flag() {
+        use clap::Parser;
+        let cli =
+            crate::Cli::try_parse_from(["nab", "fetch", "https://x.test/", "--focus", "refund"])
+                .expect("--focus parses");
+        match cli.command {
+            crate::Commands::Fetch { focus, .. } => assert_eq!(focus.as_deref(), Some("refund")),
+            _ => panic!("not a fetch command"),
+        }
+    }
+
     /// One option and the edit that sets it on a config.
     type BlockerCase = (&'static str, fn(&mut FetchConfig));
 
@@ -3928,7 +4060,7 @@ mod tests {
         // GIVEN: no proxy, no Tor flag
         // WHEN: we build a client
         // THEN: it succeeds and uses the default configuration
-        let result = build_client(false, None, false);
+        let result = build_client(false, None, false, &nab::SsrfPolicy::deny_all());
         assert!(
             result.is_ok(),
             "build_client(no_redirect=false, proxy=None, tor=false) must succeed"
@@ -3942,7 +4074,12 @@ mod tests {
         // THEN: the explicit proxy is used (no error from bad SOCKS5h address)
         //       The proxy parse step validates URL syntax only; a real TCP
         //       connection is not made, so this succeeds even without a proxy daemon.
-        let result = build_client(false, Some("http://127.0.0.1:8080"), true);
+        let result = build_client(
+            false,
+            Some("http://127.0.0.1:8080"),
+            true,
+            &nab::SsrfPolicy::deny_all(),
+        );
         assert!(
             result.is_ok(),
             "explicit proxy must override tor flag without error"
@@ -3954,7 +4091,12 @@ mod tests {
         // GIVEN: a syntactically invalid proxy URL
         // WHEN: we build the client
         // THEN: an error is returned (not a panic)
-        let result = build_client(false, Some("not-a-valid-url:::"), false);
+        let result = build_client(
+            false,
+            Some("not-a-valid-url:::"),
+            false,
+            &nab::SsrfPolicy::deny_all(),
+        );
         assert!(
             result.is_err(),
             "invalid proxy URL must return an error, not panic"

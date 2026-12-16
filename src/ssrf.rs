@@ -838,7 +838,7 @@ pub fn validate_render_target(url: &Url, policy: &SsrfPolicy) -> Result<(), NabE
 }
 
 /// Fails unless every answer passes `policy`; an empty answer set fails too.
-fn check_every_answer(
+pub(crate) fn check_every_answer(
     name: &str,
     answers: &[SocketAddr],
     policy: &SsrfPolicy,

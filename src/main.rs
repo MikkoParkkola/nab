@@ -111,8 +111,9 @@ enum OverlayStyleArg {
 enum Commands {
     /// Fetch a URL (token-optimized output available)
     Fetch {
-        /// URL to fetch
-        url: String,
+        /// URL to fetch (not used with --batch)
+        #[arg(required_unless_present = "batch")]
+        url: Option<String>,
 
         /// Show response headers
         #[arg(short = 'H', long)]
@@ -157,6 +158,10 @@ enum Commands {
         /// Maximum output token envelope; returned markdown uses 80% for headroom
         #[arg(long)]
         max_output_tokens: Option<usize>,
+
+        /// Keep only the sections that match this query; the first section and any section that carries a diff marker always stay, and pages of three sections or fewer are shown whole
+        #[arg(long)]
+        focus: Option<String>,
 
         /// Add custom request headers (can be repeated: --add-header "Accept: application/json")
         #[arg(long = "add-header", action = clap::ArgAction::Append)]
@@ -1068,6 +1073,7 @@ async fn run_cli() -> Result<()> {
                 max_body,
                 readability,
                 max_output_tokens,
+                focus,
                 add_headers,
                 auto_referer,
                 warmup_url,
@@ -1100,6 +1106,17 @@ async fn run_cli() -> Result<()> {
                 allow_private_ip,
                 ..
             } => {
+                // Clap requires a URL unless --batch is given. A URL together
+                // with --batch is ignored, as it always was, with a notice:
+                // scripts had to pass one before this release.
+                let url = match (url, &batch) {
+                    (Some(_), Some(_)) => {
+                        diag!("a URL with --batch is ignored; drop it");
+                        String::new()
+                    }
+                    (Some(url), None) => url,
+                    (None, _) => String::new(),
+                };
                 let ssrf_policy = nab::SsrfPolicy::from_env()
                     .with_allow_private(allow_private_ips)
                     .with_allowlist_entries(allow_private_ip.iter());
@@ -1115,6 +1132,7 @@ async fn run_cli() -> Result<()> {
                     links,
                     max_body,
                     max_output_tokens,
+                    focus,
                     custom_headers: add_headers,
                     auto_referer,
                     warmup_url,
@@ -1168,6 +1186,7 @@ async fn run_cli() -> Result<()> {
                     output_file: output,
                     max_body,
                     max_output_tokens,
+                    focus: None,
                     cdp_url,
                     headers_env,
                     wait_ms,

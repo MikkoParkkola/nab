@@ -23,6 +23,8 @@ pub struct BrowserConfig {
     pub output_file: Option<PathBuf>,
     pub max_body: usize,
     pub max_output_tokens: Option<usize>,
+    /// Keep only the sections matching this query (`nab fetch --focus`).
+    pub focus: Option<String>,
     pub cdp_url: Option<String>,
     pub headers_env: String,
     pub wait_ms: u64,
@@ -69,7 +71,12 @@ fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     let page = render_page(cfg).await?;
-    let budgeted = apply_browser_output_token_budget(&page.markdown, cfg.max_output_tokens);
+    // `--focus` first, then the budget, as the fetch path does; `nab fetch`
+    // applies both itself to a page it takes from `render_page`.
+    let budgeted = apply_browser_output_token_budget(
+        &super::fetch::apply_focus(&page.markdown, cfg.focus.as_deref()),
+        cfg.max_output_tokens,
+    );
     print_browser_output(
         cfg,
         &BrowserResponse {
