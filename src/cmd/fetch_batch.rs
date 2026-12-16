@@ -10,7 +10,6 @@ use bytes::Bytes;
 use reqwest::Method;
 
 use nab::content::ContentRouter;
-use nab::content::budget::{max_tokens_with_output_headroom, truncate_to_budget};
 use nab::content::html::HtmlConversionOptions;
 use nab::rate_limit::DomainRateLimiter;
 use nab::robots::{Checked, Reason, RobotsCache, fetch_checked};
@@ -324,7 +323,12 @@ fn response_entry(
         Ok(markdown) => markdown,
         Err(e) => return serde_json::json!({"url": url, "error": e.to_string()}),
     };
-    let markdown = apply_output_token_budget(&markdown, params.max_output_tokens);
+    let budgeted = super::apply_token_budget(&markdown, params.max_output_tokens);
+    super::report_cut(&budgeted, Some(url));
+    let budget_cut = budgeted
+        .truncated
+        .then_some((budgeted.shown_tokens, budgeted.total_tokens));
+    let markdown = budgeted.markdown;
 
     let title = extract_title_from_bytes(&body_bytes);
     let metadata = serde_json::json!({
@@ -343,6 +347,11 @@ fn response_entry(
     });
     if truncated {
         entry["truncated"] = true.into();
+    }
+    // The token budget cut the page; `truncated` above is the download cap.
+    if let Some((shown, total)) = budget_cut {
+        entry["shown_tokens"] = shown.into();
+        entry["full_tokens"] = total.into();
     }
     if let Some(note) = note {
         entry["note"] = note.into();
@@ -370,14 +379,6 @@ fn x_article_batch_error() -> &'static str {
     } else {
         super::fetch::X_ARTICLE_NEEDS_BROWSER
     }
-}
-
-fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
-    let Some(max_tokens) = max_output_tokens else {
-        return markdown.to_string();
-    };
-    let content_budget = max_tokens_with_output_headroom(max_tokens);
-    truncate_to_budget(markdown, Some(content_budget)).markdown
 }
 
 /// Extract `<title>` from raw HTML bytes.
