@@ -50,22 +50,6 @@ where
     }
 }
 
-/// Credentials go only to the origin the login started on: https, the same
-/// host and port. `page_url` is where the browser page is now; the error names
-/// hosts only, never a path or query.
-#[cfg(any(feature = "browser", test))]
-fn ensure_credential_origin(login_url: &str, page_url: &str) -> Result<()> {
-    use crate::login::{SecretTransport, ensure_action_origin, ensure_same_host};
-    ensure_same_host(login_url, page_url, SecretTransport::HttpsOnly)
-        .and_then(|()| ensure_action_origin(login_url, page_url))
-        .map_err(|refusal| {
-            anyhow::anyhow!(
-                "{refusal}; only the login URL's origin (https, same host and port) gets \
-                 credentials, so a single sign-on login on another host is not supported"
-            )
-        })
-}
-
 /// Credentials may be supplied only for an https login URL: the browser path
 /// has no plain-http exception.
 #[cfg(any(feature = "browser", test))]
@@ -99,7 +83,7 @@ fn carries_body(has_post_data: Option<bool>, post_data_entries: usize) -> bool {
 /// the credentials in its URL).
 #[cfg(any(feature = "browser", test))]
 fn credential_request_allowed(login_url: &str, request_url: &str) -> bool {
-    ensure_credential_origin(login_url, request_url).is_ok()
+    same_login_origin(login_url, request_url)
 }
 
 /// Whether `other_url` is on the login origin: both parse, the login URL is
@@ -107,8 +91,7 @@ fn credential_request_allowed(login_url: &str, request_url: &str) -> bool {
 /// folded, port with the default normalised; userinfo, path and query ignored).
 #[cfg(any(feature = "browser", test))]
 fn same_login_origin(login_url: &str, other_url: &str) -> bool {
-    let _ = (login_url, other_url);
-    false
+    crate::render_session::same_https_origin(login_url, other_url)
 }
 
 /// The object id a `Runtime.evaluate` reply found. A null result is "not
@@ -116,8 +99,16 @@ fn same_login_origin(login_url: &str, other_url: &str) -> bool {
 /// an error, never "not found".
 #[cfg(any(feature = "browser", test))]
 fn found_object(reply: &serde_json::Value) -> Result<Option<String>> {
-    let _ = reply;
-    Ok(None)
+    if reply.get("exceptionDetails").is_some() {
+        anyhow::bail!("the browser could not look for the form control");
+    }
+    let Some(result) = reply.get("result") else {
+        anyhow::bail!("the browser's answer about the form control was unreadable");
+    };
+    Ok(result
+        .get("objectId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned))
 }
 
 /// Whether a refused navigation or request ends the login: a top-level
@@ -125,8 +116,7 @@ fn found_object(reply: &serde_json::Value) -> Result<Option<String>> {
 /// document (a frame the proxy refuses) or a subresource does not.
 #[cfg(any(feature = "browser", test))]
 fn refusal_ends_login(method: &str, has_body: bool, document: bool, top_level: bool) -> bool {
-    let _ = top_level;
-    refusal_is_fatal(method, has_body, document)
+    refusal_is_fatal(method, has_body, document && top_level)
 }
 
 /// Aborts every task it owns when dropped, with no await: how a cancelled
@@ -135,84 +125,21 @@ fn refusal_ends_login(method: &str, has_body: bool, document: bool, top_level: b
 #[derive(Default)]
 struct TaskGuard(Vec<tokio::task::JoinHandle<()>>);
 
+#[cfg(any(feature = "browser", test))]
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
 /// Whether a refused request fails the login. A document navigation, a request
 /// with a body and any non-GET/HEAD request do; a bodyless subresource GET
 /// (an image, a script) is only blocked, so a stray beacon does not end it.
 #[cfg(any(feature = "browser", test))]
 fn refusal_is_fatal(method: &str, has_body: bool, document: bool) -> bool {
     document || has_body || !matches!(method, "GET" | "HEAD")
-}
-
-/// The refusal for a login page that is not alone in its context. Fixed text:
-/// nothing the page or its frames chose is echoed.
-#[cfg(any(feature = "browser", test))]
-const FOREIGN_FRAME_REFUSAL: &str =
-    "the login page embeds another site's frame; nab will not fill credentials";
-
-/// A browser target as the login-alone check sees it.
-#[cfg(any(feature = "browser", test))]
-struct TargetRef<'a> {
-    id: &'a str,
-    kind: &'a str,
-    context: Option<&'a str>,
-}
-
-/// Only a page or an iframe can hold WebRTC; a worker target has none and
-/// fetches through the same proxy, so it is outside the isolation check.
-#[cfg(any(feature = "browser", test))]
-fn counts_toward_isolation(kind: &str) -> bool {
-    matches!(kind, "page" | "iframe")
-}
-
-/// A frame and its children, reduced to the origin Chrome reports for each.
-#[cfg(any(feature = "browser", test))]
-struct FrameNode {
-    origin: String,
-    children: Vec<FrameNode>,
-}
-
-/// The login context may hold only the `allowed` targets (the login page and
-/// the anchor): any other page, iframe or worker target in it is a place the
-/// per-target lockdown never ran.
-#[cfg(any(feature = "browser", test))]
-fn ensure_context_holds_only(
-    targets: &[TargetRef<'_>],
-    context_id: &str,
-    allowed: &[&str],
-) -> Result<()> {
-    let here: Vec<&str> = targets
-        .iter()
-        .filter(|target| target.context == Some(context_id) && counts_toward_isolation(target.kind))
-        .map(|target| target.id)
-        .collect();
-    if here.len() == allowed.len() && allowed.iter().all(|id| here.contains(id)) {
-        Ok(())
-    } else {
-        anyhow::bail!(FOREIGN_FRAME_REFUSAL)
-    }
-}
-
-/// Chrome's frame tree reduced to each frame's security origin.
-#[cfg(feature = "browser")]
-fn frame_node(tree: &chromiumoxide::cdp::browser_protocol::page::FrameTree) -> FrameNode {
-    FrameNode {
-        origin: tree.frame.security_origin.clone(),
-        children: tree.child_frames.iter().flatten().map(frame_node).collect(),
-    }
-}
-
-/// No frame under the login page may have another origin than the login
-/// origin (an opaque origin counts as another).
-#[cfg(any(feature = "browser", test))]
-fn ensure_no_foreign_frames(root: &FrameNode, login_origin: &str) -> Result<()> {
-    fn same(node: &FrameNode, origin: &str) -> bool {
-        node.origin == origin && node.children.iter().all(|child| same(child, origin))
-    }
-    if same(root, login_origin) {
-        Ok(())
-    } else {
-        anyhow::bail!(FOREIGN_FRAME_REFUSAL)
-    }
 }
 
 /// Chrome's cookies for the login URL itself, so host-only, path and Secure
@@ -254,196 +181,6 @@ impl chromiumoxide::Method for RawCdp {
 #[cfg(feature = "browser")]
 impl chromiumoxide::Command for RawCdp {
     type Response = serde_json::Value;
-}
-
-/// Installs [`confine_js`] so it runs in every document and frame of `page`
-/// before any page script.
-#[cfg(feature = "browser")]
-async fn install_confinement(page: &chromiumoxide::Page) -> Result<()> {
-    page.execute(RawCdp {
-        method: "Page.addScriptToEvaluateOnNewDocument",
-        params: serde_json::json!({ "source": confine_js() }),
-    })
-    .await
-    .context("could not install the login confinement script")?;
-    Ok(())
-}
-
-/// Requires the page to report every non-proxied API gone; a Chrome that did
-/// not apply the script, or a document where it did not run, refuses the
-/// credentialed login. There is no flag that overrides this.
-#[cfg(feature = "browser")]
-async fn verify_confinement(page: &chromiumoxide::Page) -> Result<()> {
-    let reply = page
-        .execute(RawCdp {
-            method: "Runtime.evaluate",
-            params: serde_json::json!({
-                "expression": confinement_check_js(),
-                "returnByValue": true,
-            }),
-        })
-        .await
-        .context("could not verify the login confinement")?
-        .result;
-    if reply["result"]["value"] == serde_json::json!(true) {
-        Ok(())
-    } else {
-        anyhow::bail!(
-            "the browser still offers channels outside nab's proxy, so credentials were not typed"
-        )
-    }
-}
-
-/// Runs its closure when dropped unless disarmed: how a cancelled login still
-/// disposes of the isolated context that may hold a filled form.
-#[cfg(any(feature = "browser", test))]
-struct DisposeGuard<F: FnOnce()> {
-    on_drop: Option<F>,
-}
-
-#[cfg(any(feature = "browser", test))]
-impl<F: FnOnce()> DisposeGuard<F> {
-    fn new(on_drop: F) -> Self {
-        Self {
-            on_drop: Some(on_drop),
-        }
-    }
-
-    /// The work was done in the normal way: nothing to do on drop.
-    fn disarm(&mut self) {
-        self.on_drop = None;
-    }
-}
-
-#[cfg(any(feature = "browser", test))]
-impl<F: FnOnce()> Drop for DisposeGuard<F> {
-    fn drop(&mut self) {
-        if let Some(on_drop) = self.on_drop.take() {
-            on_drop();
-        }
-    }
-}
-
-/// Disarms the dispose fallback only when the normal close succeeded: a close
-/// that failed leaves the fallback armed, so the context is still disposed.
-#[cfg(any(feature = "browser", test))]
-fn disarm_after_close<F: FnOnce()>(guard: Option<&mut DisposeGuard<F>>, closed: &Result<()>) {
-    if let Some(guard) = guard
-        && closed.is_ok()
-    {
-        guard.disarm();
-    }
-}
-
-/// A background task that is aborted when this is dropped, so a cancelled
-/// login does not leave its context watcher running.
-#[cfg(any(feature = "browser", test))]
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-#[cfg(any(feature = "browser", test))]
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-/// What the login context's watcher has seen. Shared with its task.
-#[cfg(feature = "browser")]
-#[derive(Default)]
-struct WatchState {
-    /// Target ids the login may hold: the login page and the anchor.
-    allowed: std::sync::Mutex<Vec<String>>,
-    /// Set once the context was checked to hold only `allowed`; a target
-    /// created after that is a violation.
-    armed: std::sync::atomic::AtomicBool,
-    violated: std::sync::atomic::AtomicBool,
-}
-
-/// Watches the login context from before the first navigation. From the
-/// moment it is armed (just before the form is filled) any new page or frame
-/// target in the context ends the login and disposes of the context: such a
-/// target never ran the per-target lockdown.
-#[cfg(feature = "browser")]
-struct ContextWatch {
-    state: std::sync::Arc<WatchState>,
-    _task: AbortOnDrop,
-}
-
-#[cfg(feature = "browser")]
-impl ContextWatch {
-    async fn start(
-        browser: &std::sync::Arc<chromiumoxide::Browser>,
-        context_id: &str,
-    ) -> Result<Self> {
-        use chromiumoxide::cdp::browser_protocol::target::EventTargetCreated;
-        use std::sync::atomic::Ordering;
-        let mut events = browser
-            .event_listener::<EventTargetCreated>()
-            .await
-            .context("failed to watch the login context")?;
-        let state = std::sync::Arc::new(WatchState::default());
-        let (seen, browser, context) = (
-            std::sync::Arc::clone(&state),
-            std::sync::Arc::clone(browser),
-            context_id.to_owned(),
-        );
-        let task = tokio::spawn(async move {
-            while let Some(event) = events.next().await {
-                let info = &event.target_info;
-                if info
-                    .browser_context_id
-                    .as_ref()
-                    .map(|id| id.inner().as_str())
-                    != Some(context.as_str())
-                    || !counts_toward_isolation(&info.r#type)
-                {
-                    continue;
-                }
-                let id = info.target_id.inner();
-                let allowed = seen
-                    .allowed
-                    .lock()
-                    .is_ok_and(|ids| ids.iter().any(|allowed| allowed == id));
-                if seen.armed.load(Ordering::SeqCst) && !allowed {
-                    seen.violated.store(true, Ordering::SeqCst);
-                    let _ = browser
-                        .execute(RawCdp {
-                            method: "Target.disposeBrowserContext",
-                            params: serde_json::json!({ "browserContextId": context }),
-                        })
-                        .await;
-                }
-            }
-        });
-        Ok(Self {
-            state,
-            _task: AbortOnDrop(task),
-        })
-    }
-
-    /// Names the targets the login may hold and starts treating any other as
-    /// a violation. Called before the context is listed, so a target created
-    /// after the list is still caught.
-    fn arm(&self, allowed: Vec<String>) {
-        if let Ok(mut ids) = self.state.allowed.lock() {
-            *ids = allowed;
-        }
-        self.state
-            .armed
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Fails the login if a page or frame target appeared after arming.
-    fn ensure_clean(&self) -> Result<()> {
-        if self
-            .state
-            .violated
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            anyhow::bail!("a new page or frame opened in the login; the login was stopped");
-        }
-        Ok(())
-    }
 }
 
 /// The result of a login given the result of closing its context: a login
@@ -566,30 +303,6 @@ impl ConfinedContext {
         Ok(())
     }
 
-    /// Disposes of the context if the login is dropped before it ends, so a
-    /// cancelled login never leaves a filled tab open. Disarmed by the normal
-    /// close. The command goes over the browser's own connection: a page
-    /// session may not manage contexts, and would end with the page anyway.
-    fn dispose_guard(
-        &self,
-        browser: &std::sync::Arc<chromiumoxide::Browser>,
-    ) -> DisposeGuard<impl FnOnce() + use<>> {
-        let browser = std::sync::Arc::clone(browser);
-        let context_id = self.context_id.clone();
-        DisposeGuard::new(move || {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    let _ = browser
-                        .execute(RawCdp {
-                            method: "Target.disposeBrowserContext",
-                            params: serde_json::json!({ "browserContextId": context_id }),
-                        })
-                        .await;
-                });
-            }
-        })
-    }
-
     /// Ends the proxy and disposes of the context. The proxy's own failure
     /// (its byte budget ran out) is returned: the auth traffic was cut, so the
     /// login's result cannot be trusted.
@@ -607,10 +320,43 @@ impl ConfinedContext {
     }
 }
 
+/// One credentialed login's own CDP connection. Dropping it ends the
+/// connection (the task that drives it is aborted, with no await), and Chrome
+/// then disposes of every context created on it with `disposeOnDetach`: a
+/// cancelled login, a panic or a reply that never came all end the same way.
+#[cfg(feature = "browser")]
+struct LoginConnection {
+    browser: chromiumoxide::Browser,
+    _tasks: TaskGuard,
+}
+
+#[cfg(feature = "browser")]
+impl LoginConnection {
+    async fn open(websocket_address: &str) -> Result<Self> {
+        let (browser, mut handler) = chromiumoxide::Browser::connect(websocket_address.to_owned())
+            .await
+            .context("could not open the login's own browser connection")?;
+        let driver = tokio::spawn(async move {
+            while let Some(event) = handler.next().await {
+                if let Err(e) = event {
+                    warn!("CDP handler error: {}", e);
+                }
+            }
+        });
+        Ok(Self {
+            browser,
+            _tasks: TaskGuard(vec![driver]),
+        })
+    }
+}
+
 /// Chrome `DevTools` Protocol client for browser automation
 #[cfg(feature = "browser")]
 pub struct BrowserLogin {
     browser: std::sync::Arc<chromiumoxide::Browser>,
+    /// The browser's websocket address: a credentialed login opens its own
+    /// connection to it.
+    websocket_address: String,
 }
 
 #[cfg(feature = "browser")]
@@ -651,8 +397,10 @@ impl BrowserLogin {
         });
 
         info!("Connected to Chrome on port {}", port);
+        let websocket_address = browser.websocket_address().clone();
         Ok(Self {
             browser: std::sync::Arc::new(browser),
+            websocket_address,
         })
     }
 
@@ -674,68 +422,57 @@ impl BrowserLogin {
     pub async fn login(&self, url: &str, credential: Option<&Credential>) -> Result<Vec<Cookie>> {
         // Saved credentials go only into an https login page: refuse before any
         // browser work.
-        if credential.is_some() {
-            ensure_credential_login_url(url)?;
-        }
+        let Some(credential) = credential else {
+            // A login without credentials keeps the browser's current session.
+            return self.login_in(&self.browser, url, None, None).await;
+        };
+        ensure_credential_login_url(url)?;
         info!("Starting browser login for {}", host_label(url));
 
         // Credentials are only ever typed in an isolated context whose whole
-        // network is nab's confined proxy; a login without credentials keeps
-        // the browser's current session.
-        let confined = match credential {
-            Some(_) => Some(self.open_confined(url).await?),
-            None => None,
-        };
-        // A login dropped half way (a cancelled call) still disposes of the
-        // context, which may hold a filled tab.
-        let mut guard = confined
-            .as_ref()
-            .map(|context| context.dispose_guard(&self.browser));
-        let result = self.login_in(url, credential, confined.as_ref()).await;
-        let closed = match confined {
-            Some(confined) => {
-                let closed = confined.close(&self.browser).await;
-                disarm_after_close(guard.as_mut(), &closed);
-                closed
-            }
-            None => Ok(()),
-        };
+        // network is nab's confined proxy, on a connection of this login's
+        // own: dropping it (a cancelled call included) makes Chrome dispose
+        // of the context.
+        let connection = LoginConnection::open(&self.websocket_address).await?;
+        let confined = ConfinedContext::open(&connection.browser, url).await?;
+        let result = self
+            .confined_login(&connection.browser, &confined, url, credential)
+            .await;
+        let closed = confined.close(&connection.browser).await;
         settle(result, closed)
     }
 
-    /// The isolated login context, with the proxy's reachability proven by
-    /// its anchor page.
-    async fn open_confined(&self, url: &str) -> Result<ConfinedContext> {
-        let confined = ConfinedContext::open(&self.browser, url).await?;
-        match confined.confirm_reachable().await {
-            Ok(()) => Ok(confined),
-            Err(error) => {
-                let _ = confined.close(&self.browser).await;
-                Err(error)
-            }
-        }
+    /// The credentialed login inside its isolated context. The proxy admits
+    /// only the login origin from before the first navigation to the end.
+    async fn confined_login(
+        &self,
+        browser: &chromiumoxide::Browser,
+        confined: &ConfinedContext,
+        url: &str,
+        credential: &Credential,
+    ) -> Result<Vec<Cookie>> {
+        confined.confirm_reachable().await?;
+        // From here the proxy serves only the login origin, over https, and
+        // every connection admitted before is gone.
+        confined.proxy.arm(url).await?;
+        self.login_in(browser, url, Some(credential), Some(confined))
+            .await
     }
 
     async fn login_in(
         &self,
+        browser: &chromiumoxide::Browser,
         url: &str,
         credential: Option<&Credential>,
         confined: Option<&ConfinedContext>,
     ) -> Result<Vec<Cookie>> {
-        // The watcher first, so a page opened while the login page loads is
-        // seen; dropped with this call, so a cancelled login stops it too.
-        let watch = match confined {
-            Some(confined) => Some(ContextWatch::start(&self.browser, &confined.context_id).await?),
-            None => None,
-        };
-        let (page, guard) = self
-            .open_guarded(confined.map(|c| c.context_id.as_str()))
+        let (page, guard, _tasks) = self
+            .open_guarded(browser, confined.map(|c| c.context_id.as_str()))
             .await?;
-        if confined.is_some()
-            && let Err(err) = install_confinement(&page).await
-        {
-            let _ = page.close().await;
-            return Err(err);
+        if confined.is_some() {
+            // In force for the first navigation: a redirect chain that leaves
+            // the login origin and returns is refused at its first hop.
+            guard.arm_credentials(url);
         }
         if let Err(err) = goto_guarded(&page, &guard, url).await {
             let _ = page.close().await;
@@ -755,10 +492,7 @@ impl BrowserLogin {
 
         // From here the tab is closed on any error, which also ends the Fetch
         // guard's listener.
-        match self
-            .finish_login(&page, &guard, url, credential, confined, watch.as_ref())
-            .await
-        {
+        match self.finish_login(&page, &guard, url, credential).await {
             Ok(cookies) => Ok(cookies),
             Err(err) => {
                 let _ = page.close().await;
@@ -768,38 +502,20 @@ impl BrowserLogin {
     }
 
     /// Fill the form (if credentials are supplied), wait out a CAPTCHA, and
-    /// read the cookies, for a page that has loaded. Before the fill the
-    /// context must hold only the login page and its anchor, with no frame of
-    /// another origin; from the fill on, any new page or frame in it stops the
-    /// login.
+    /// read the cookies, for a page that has loaded. The proxy and the
+    /// credential redirect policy have been in force since before the first
+    /// navigation, so only the login origin ever loaded.
     async fn finish_login(
         &self,
         page: &chromiumoxide::Page,
         guard: &SsrfFetchGuard,
         url: &str,
         credential: Option<&Credential>,
-        confined: Option<&ConfinedContext>,
-        watch: Option<&ContextWatch>,
     ) -> Result<Vec<Cookie>> {
-        // If credentials provided, try to fill the form
         if let Some(cred) = credential {
-            // The barrier first: the proxy serves only the login origin and
-            // every connection admitted before is gone. Nothing is typed
-            // before it returns.
-            let (Some(confined), Some(watch)) = (confined, watch) else {
-                anyhow::bail!("credentials were not typed: no confined login context");
-            };
-            // Fail closed: if the removal did not take effect in this
-            // document, there may be a channel outside the proxy.
-            verify_confinement(page).await?;
-            self.ensure_login_alone(page, confined, watch, url).await?;
-            confined.proxy.arm(url).await?;
-            // From here a request to any other origin is refused.
-            guard.arm_credentials(url);
             self.fill_login_form(page, url, cred).await?;
             // A refusal during the fill ends the login before any CAPTCHA wait.
             guard.ensure_clean()?;
-            watch.ensure_clean()?;
         }
 
         // Check for CAPTCHA indicators
@@ -819,69 +535,12 @@ impl BrowserLogin {
         // A navigation refused during form submission or the CAPTCHA wait
         // fails the login rather than returning its cookies.
         guard.ensure_clean()?;
-        if let Some(watch) = watch {
-            watch.ensure_clean()?;
-        }
 
         info!(
             "Browser login complete, extracted {} cookies",
             cookies.len()
         );
         Ok(cookies)
-    }
-
-    /// Refuses the fill unless the login context holds only the login page
-    /// and the anchor, and no frame under the login page has another origin.
-    /// The lockdown script runs per target, so a popup, an out-of-process
-    /// frame or a cross-site frame is a place it may never have run (and a
-    /// WebRTC socket there would leave by UDP, past the proxy).
-    async fn ensure_login_alone(
-        &self,
-        page: &chromiumoxide::Page,
-        confined: &ConfinedContext,
-        watch: &ContextWatch,
-        login_url: &str,
-    ) -> Result<()> {
-        use chromiumoxide::cdp::browser_protocol::page::GetFrameTreeParams;
-        use chromiumoxide::cdp::browser_protocol::target::GetTargetsParams;
-        let Some(anchor) = confined.anchor.as_ref() else {
-            anyhow::bail!("the login context has no anchor page");
-        };
-        let allowed = vec![
-            page.target_id().inner().clone(),
-            anchor.target_id().inner().clone(),
-        ];
-        // Armed before the list is read: a target created after the list is
-        // still a violation, and one created before is in the list.
-        watch.arm(allowed.clone());
-        let listed = self
-            .browser
-            .execute(GetTargetsParams::default())
-            .await
-            .context("could not list the login context's pages")?
-            .result
-            .target_infos;
-        let targets: Vec<TargetRef<'_>> = listed
-            .iter()
-            .map(|info| TargetRef {
-                id: info.target_id.inner().as_str(),
-                kind: info.r#type.as_str(),
-                context: info
-                    .browser_context_id
-                    .as_ref()
-                    .map(|id| id.inner().as_str()),
-            })
-            .collect();
-        let allowed_ids: Vec<&str> = allowed.iter().map(String::as_str).collect();
-        ensure_context_holds_only(&targets, &confined.context_id, &allowed_ids)?;
-
-        let tree = page
-            .execute(GetFrameTreeParams::default())
-            .await
-            .context("could not read the login page's frames")?
-            .result
-            .frame_tree;
-        ensure_no_foreign_frames(&frame_node(&tree), &origin_of(login_url)?)
     }
 
     /// Fill login form fields with credentials
@@ -1017,14 +676,16 @@ impl BrowserLogin {
 
     /// Open `about:blank` (in `context`, the isolated login context, when
     /// given) with the SSRF Fetch guard armed, so no later navigation or
-    /// redirect hop on the page reaches a denied address.
+    /// redirect hop on the page reaches a denied address. The returned
+    /// [`TaskGuard`] owns the guard's listener task: dropped, it stops.
     async fn open_guarded(
         &self,
+        browser: &chromiumoxide::Browser,
         context: Option<&str>,
-    ) -> Result<(chromiumoxide::Page, SsrfFetchGuard)> {
-        let page = self.new_page_in(context).await?;
+    ) -> Result<(chromiumoxide::Page, SsrfFetchGuard, TaskGuard)> {
+        let page = Self::new_page_in(browser, context).await?;
         match SsrfFetchGuard::arm(&page).await {
-            Ok(guard) => Ok((page, guard)),
+            Ok((guard, listener)) => Ok((page, guard, TaskGuard(vec![listener]))),
             Err(err) => {
                 let _ = page.close().await;
                 Err(err)
@@ -1033,11 +694,14 @@ impl BrowserLogin {
     }
 
     /// A blank page in `context` (the user's default context when `None`).
-    async fn new_page_in(&self, context: Option<&str>) -> Result<chromiumoxide::Page> {
+    async fn new_page_in(
+        browser: &chromiumoxide::Browser,
+        context: Option<&str>,
+    ) -> Result<chromiumoxide::Page> {
         use chromiumoxide::cdp::browser_protocol::target::CreateTargetParams;
         let mut params = CreateTargetParams::new("about:blank");
         params.browser_context_id = context.map(|id| id.to_owned().into());
-        self.browser
+        browser
             .new_page(params)
             .await
             .context("failed to open browser page")
@@ -1085,40 +749,6 @@ const PASSWORD_SELECTORS: [&str; 3] = [
     "input[type='password']",
     "input[id='password']",
 ];
-
-/// Page APIs that can open a channel outside the context's HTTP proxy
-/// (WebRTC over UDP, QUIC through WebTransport) or run code in a scope the
-/// page-side guards do not reach (workers). Removed in every document of a
-/// credentialed login, and checked absent before a credential is typed.
-#[cfg(feature = "browser")]
-const NON_PROXIED_APIS: [&str; 6] = [
-    "RTCPeerConnection",
-    "webkitRTCPeerConnection",
-    "RTCDataChannel",
-    "WebTransport",
-    "Worker",
-    "SharedWorker",
-];
-
-/// The init script of the login context: the lockdown both browser paths
-/// install on every document before any page script (it removes
-/// [`NON_PROXIED_APIS`] and service workers, and stubs `window.open`).
-#[cfg(feature = "browser")]
-fn confine_js() -> String {
-    crate::ssrf::RENDER_PAGE_LOCKDOWN.to_owned()
-}
-
-/// The page-side check that [`confine_js`] took effect: every API gone. It
-/// uses only `typeof` and a comparison, nothing a page can replace.
-#[cfg(feature = "browser")]
-fn confinement_check_js() -> String {
-    let mut checks: Vec<String> = NON_PROXIED_APIS
-        .iter()
-        .map(|name| format!("typeof {name} === 'undefined'"))
-        .collect();
-    checks.push("navigator.serviceWorker === undefined".to_owned());
-    checks.join(" && ")
-}
 
 #[cfg(feature = "browser")]
 const SUBMIT_SELECTORS: [&str; 5] = [
@@ -1396,7 +1026,8 @@ impl LoginPage for LivePage<'_> {
                 "document.querySelector({})",
                 serde_json::to_string(selector)?
             );
-            let Ok(reply) = self
+            // A protocol failure is an error: it must not read as "no control".
+            let reply = self
                 .page
                 .execute(RawCdp {
                     method: "Runtime.evaluate",
@@ -1407,17 +1038,11 @@ impl LoginPage for LivePage<'_> {
                     }),
                 })
                 .await
-            else {
-                continue;
-            };
-            let found = &reply.result;
-            if found.get("exceptionDetails").is_some() {
-                continue;
-            }
-            if let Some(id) = found["result"]["objectId"].as_str() {
+                .context("the browser could not look for the form control")?;
+            if let Some(id) = found_object(&reply.result)? {
                 debug!("Found form element: {}", selector);
                 if let Ok(mut slot) = self.selected.lock() {
-                    *slot = Some(id.to_owned());
+                    *slot = Some(id);
                 }
                 return Ok(true);
             }
@@ -1633,7 +1258,7 @@ impl SsrfFetchGuard {
     /// the login page, which keeps frames and popups for sign-in flows;
     /// renders are guarded by [`crate::render_session`] instead. Worker traffic on a
     /// login page is not intercepted.
-    async fn arm(page: &chromiumoxide::Page) -> Result<Self> {
+    async fn arm(page: &chromiumoxide::Page) -> Result<(Self, tokio::task::JoinHandle<()>)> {
         use chromiumoxide::cdp::browser_protocol::fetch::{
             ContinueRequestParams, ContinueResponseParams, EnableParams, EventRequestPaused,
             FailRequestParams, RequestPattern, RequestStage,
@@ -1667,9 +1292,10 @@ impl SsrfFetchGuard {
         .await
         .context("failed to enable the browser Fetch domain")?;
 
+        let main_frame = page.mainframe().await.ok().flatten();
         let page = page.clone();
         let task_guard = guard.clone();
-        tokio::spawn(async move {
+        let listener = tokio::spawn(async move {
             use crate::ssrf::PausedStep;
             while let Some(event) = events.next().await {
                 let document = event.resource_type == ResourceType::Document;
@@ -1688,13 +1314,15 @@ impl SsrfFetchGuard {
                 // Request and redirect alike: an off-origin redirect target is
                 // refused before it is ever looked up.
                 if let Some(reason) = task_guard.credential_refusal(&url) {
-                    let fatal = refusal_is_fatal(
+                    let top_level = main_frame.as_ref() == Some(&event.frame_id);
+                    let fatal = refusal_ends_login(
                         &event.request.method,
                         carries_body(
                             event.request.has_post_data,
                             event.request.post_data_entries.as_ref().map_or(0, Vec::len),
                         ),
                         document,
+                        top_level,
                     );
                     task_guard
                         .block_credential_request(&page, request_id, reason, fatal)
@@ -1731,7 +1359,7 @@ impl SsrfFetchGuard {
                 task_guard.note_rejection(settled);
             }
         });
-        Ok(guard)
+        Ok((guard, listener))
     }
 
     /// Keeps the first settlement error for [`Self::ensure_clean`].
@@ -2383,7 +2011,7 @@ mod tests {
             "https://login.example.com/other?x=1",
             "https://login.example.com:443/",
         ] {
-            assert!(ensure_credential_origin(login, ok).is_ok(), "{ok}");
+            assert!(same_login_origin(login, ok), "{ok}");
         }
         for refused in [
             "http://login.example.com/signin",
@@ -2394,28 +2022,8 @@ mod tests {
             "https://login.example.com:8443/signin",
             "not a url",
         ] {
-            assert!(
-                ensure_credential_origin(login, refused).is_err(),
-                "{refused}"
-            );
+            assert!(!same_login_origin(login, refused), "{refused}");
         }
-    }
-
-    #[test]
-    fn a_refusal_names_hosts_never_a_path_or_query() {
-        let error = ensure_credential_origin(
-            "https://login.example.com/signin",
-            "https://evil.example/secret/path?token=abc",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("evil.example"), "{error}");
-        assert!(error.contains("login.example.com"), "{error}");
-        assert!(error.contains("login URL"), "{error}");
-        assert!(
-            !error.contains("secret") && !error.contains("token"),
-            "{error}"
-        );
     }
 
     #[test]
@@ -2517,18 +2125,15 @@ mod tests {
                 .map_or(source.len(), |at| from + at);
             source[from..to].to_owned()
         };
-        let confined = section("async fn open_confined(", "async fn login_in(");
-        assert!(
-            confined.contains("proxy.arm("),
-            "proxy armed in open_confined"
-        );
-        let guarded = section("async fn open_guarded(", "fn new_page_in");
-        let arm = guarded
-            .find("arm_credentials(")
-            .expect("arm_credentials in open_guarded");
-        let goto_in_login = section("async fn login_in(", "async fn finish_login(");
-        assert!(arm < guarded.len() && goto_in_login.contains("goto_guarded("));
-        let finish = section("async fn finish_login(", "async fn ensure_login_alone(");
+        let confined = section("async fn confined_login(", "async fn login_in(");
+        let arm = confined.find("proxy.arm(").expect("proxy armed");
+        let open = confined.find("self.login_in(").expect("login_in called");
+        assert!(arm < open, "the proxy is armed before the page is opened");
+        let login = section("async fn login_in(", "async fn finish_login(");
+        let creds = login.find("arm_credentials(").expect("arm_credentials");
+        let goto = login.find("goto_guarded(").expect("first navigation");
+        assert!(creds < goto, "the redirect policy is armed before the goto");
+        let finish = section("async fn finish_login(", "async fn detect_captcha(");
         assert!(!finish.contains("proxy.arm("), "armed too late");
         assert!(!finish.contains("arm_credentials("), "armed too late");
     }
@@ -2543,88 +2148,6 @@ mod tests {
         // A stray bodyless subresource is blocked, not fatal.
         assert!(!refusal_is_fatal("GET", false, false));
         assert!(!refusal_is_fatal("HEAD", false, false));
-    }
-
-    /// MIK-11224 panel: the lockdown is per target, so before the fill the
-    /// context must hold only the login page and the anchor; a popup or an
-    /// out-of-process iframe there is a place it never ran. Workers are not:
-    /// they have no WebRTC and fetch through the same proxy, and many real
-    /// login pages register a service worker.
-    #[test]
-    fn the_login_context_must_hold_only_the_login_page_and_the_anchor() {
-        let target = |id, kind, context| TargetRef { id, kind, context };
-        let base = || {
-            vec![
-                target("page", "page", Some("ctx")),
-                target("anchor", "page", Some("ctx")),
-            ]
-        };
-        let mut alone = base();
-        // Another context (the user's own tabs) is not this login's.
-        alone.push(target("user-tab", "page", Some("default")));
-        alone.push(target("no-context", "page", None));
-        assert!(ensure_context_holds_only(&alone, "ctx", &["page", "anchor"]).is_ok());
-        for (extra, kind) in [("popup", "page"), ("oopif-frame", "iframe")] {
-            let mut targets = base();
-            targets.push(target(extra, kind, Some("ctx")));
-            let error = ensure_context_holds_only(&targets, "ctx", &["page", "anchor"])
-                .expect_err(extra)
-                .to_string();
-            assert_eq!(error, FOREIGN_FRAME_REFUSAL, "{extra}");
-        }
-        // A worker target in the context does not refuse the login.
-        for kind in ["service_worker", "shared_worker", "worker"] {
-            let mut targets = base();
-            targets.push(target("a-worker", kind, Some("ctx")));
-            assert!(
-                ensure_context_holds_only(&targets, "ctx", &["page", "anchor"]).is_ok(),
-                "{kind}"
-            );
-        }
-        assert!(counts_toward_isolation("page") && counts_toward_isolation("iframe"));
-        assert!(!counts_toward_isolation("service_worker"));
-        // A missing allowed target is not a pass either: the page must still be there.
-        assert!(ensure_context_holds_only(&alone[1..2], "ctx", &["page", "anchor"]).is_err());
-    }
-
-    #[test]
-    fn a_login_page_with_a_frame_of_another_origin_is_refused() {
-        let origin = "https://login.example";
-        let frame = |origin: &str, children: Vec<FrameNode>| FrameNode {
-            origin: origin.to_owned(),
-            children,
-        };
-        // Alone, or with a same-origin child, passes.
-        assert!(ensure_no_foreign_frames(&frame(origin, vec![]), origin).is_ok());
-        let same = frame(origin, vec![frame(origin, vec![])]);
-        assert!(ensure_no_foreign_frames(&same, origin).is_ok());
-        // A cross-site child, a nested one and an opaque one are refused.
-        for (name, tree) in [
-            (
-                "child",
-                frame(origin, vec![frame("https://captcha.invalid", vec![])]),
-            ),
-            (
-                "grandchild",
-                frame(
-                    origin,
-                    vec![frame(origin, vec![frame("https://idp.invalid", vec![])])],
-                ),
-            ),
-            ("opaque", frame(origin, vec![frame("://", vec![])])),
-            ("empty", frame(origin, vec![frame("", vec![])])),
-        ] {
-            let error = ensure_no_foreign_frames(&tree, origin)
-                .expect_err(name)
-                .to_string();
-            assert_eq!(error, FOREIGN_FRAME_REFUSAL, "{name}");
-        }
-    }
-
-    #[test]
-    fn the_foreign_frame_refusal_names_nothing_the_page_chose() {
-        assert!(!FOREIGN_FRAME_REFUSAL.contains("http"));
-        assert!(FOREIGN_FRAME_REFUSAL.contains("will not fill credentials"));
     }
 
     #[cfg(feature = "browser")]
@@ -2944,41 +2467,6 @@ mod tests {
         assert!(submission_js().contains("JSON.stringify(effective(this))"));
     }
 
-    /// MIK-11224 rev4: channels outside the HTTP proxy are removed from every
-    /// document of a credentialed login, and the same list is what is checked.
-    #[cfg(feature = "browser")]
-    #[test]
-    fn the_init_script_removes_every_non_proxied_api_and_service_workers() {
-        let script = confine_js();
-        for api in NON_PROXIED_APIS {
-            assert!(script.contains(api), "{api} is not removed");
-        }
-        assert!(script.contains("serviceWorker"));
-        assert!(!script.contains('"'), "the script sits in a raw string");
-        // One lockdown for both browser paths, not a copy of it.
-        assert_eq!(script, crate::ssrf::RENDER_PAGE_LOCKDOWN);
-    }
-
-    /// MIK-11224 rev4 review: the check that the removal took effect runs in the
-    /// page, so it uses nothing the page can replace (no array methods): a
-    /// plain `typeof` per API.
-    #[cfg(feature = "browser")]
-    #[test]
-    fn the_confinement_check_uses_nothing_a_page_can_override() {
-        let check = confinement_check_js();
-        assert!(
-            !check.contains(".every(") && !check.contains('['),
-            "{check}"
-        );
-        for api in NON_PROXIED_APIS {
-            assert!(
-                check.contains(&format!("typeof {api} === 'undefined'")),
-                "{api} is not checked: {check}"
-            );
-        }
-        assert!(check.contains("navigator.serviceWorker === undefined"));
-    }
-
     /// MIK-11224 rev4 review: a focus handler may have moved the field, so the
     /// document, frame and origin are checked again after `focus()`.
     #[cfg(feature = "browser")]
@@ -3020,17 +2508,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_default_port_pair_may_change_scheme_and_other_ports_are_refused() {
-        // MIK-11224: the same scheme means the same port; plain http to https is
-        // the default 80 to 443 pair only.
-        let http_login = "http://login.example.com/signin";
-        assert!(ensure_credential_origin(http_login, "https://login.example.com/x").is_ok());
-        assert!(ensure_credential_origin(http_login, "https://login.example.com:8443/x").is_err());
-        let tls_login = "https://login.example.com/signin";
-        let error = ensure_credential_origin(tls_login, "https://login.example.com:8443/x")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("8443") && error.contains("443"), "{error}");
+    fn the_login_origin_check_is_strict_about_scheme_and_port() {
+        // MIK-11224: an http login never counts (no http-to-https upgrade
+        // pair), and another port is another origin.
+        assert!(!same_login_origin(
+            "http://login.example.com/signin",
+            "https://login.example.com/x"
+        ));
+        assert!(!same_login_origin(
+            "https://login.example.com/signin",
+            "https://login.example.com:8443/x"
+        ));
     }
 
     #[test]
@@ -3913,40 +3401,6 @@ document.getElementById('f').submit();
         );
     }
 
-    /// A dispose fallback stays armed when the normal close failed.
-    #[test]
-    fn a_failed_close_leaves_the_dispose_fallback_armed() {
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        let count = || {
-            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        };
-        {
-            let mut guard = DisposeGuard::new(count);
-            disarm_after_close(Some(&mut guard), &Err(anyhow::anyhow!("rejected")));
-        }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        {
-            let mut guard = DisposeGuard::new(count);
-            disarm_after_close(Some(&mut guard), &Ok(()));
-        }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
-
-    /// The context watcher stops when its owner is dropped, not only when the
-    /// login completes.
-    #[tokio::test]
-    async fn a_dropped_abort_guard_stops_its_task() {
-        let task = tokio::spawn(async {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        });
-        let probe = task.abort_handle();
-        drop(AbortOnDrop(task));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(probe.is_finished(), "the task is still running");
-    }
-
     /// A refused navigation is reported with fixed text while credentials are
     /// armed: its URL can carry what was typed.
     #[cfg(feature = "browser")]
@@ -4024,38 +3478,19 @@ document.getElementById('f').submit();
         assert_eq!(both.unwrap_err().to_string(), "login failed");
     }
 
-    /// MIK-11224 round 7: a cancelled login disposes of its context over the
-    /// browser's own connection, not through a page session (which may not
-    /// manage contexts, and whose result was discarded).
+    /// MIK-11224 rev 6, R4: a credentialed login runs on a connection of its
+    /// own and creates its context with `disposeOnDetach`, so dropping the
+    /// login makes Chrome dispose of the context, replied or not.
     #[cfg(feature = "browser")]
     #[test]
-    fn the_cancellation_fallback_disposes_over_the_browser_connection() {
+    fn a_credentialed_login_runs_on_its_own_connection_with_dispose_on_detach() {
         let source = include_str!("browser.rs");
-        let start = source.find("fn dispose_guard(").expect("dispose_guard");
-        let body: String = source[start..start + 900]
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(body.contains("browser.execute("), "{body}");
-        assert!(!body.contains("page"), "{body}");
-    }
-
-    #[test]
-    fn a_dropped_dispose_guard_disposes_and_a_disarmed_one_does_not() {
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        {
-            let _guard = DisposeGuard::new(|| {
-                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            });
-        }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        {
-            let mut guard = DisposeGuard::new(|| {
-                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            });
-            guard.disarm();
-        }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let login = &source[source.find("pub async fn login(").expect("login")..];
+        let login = &login[..login.find("async fn confined_login(").expect("end")];
+        assert!(login.contains("LoginConnection::open("), "own connection");
+        assert!(!login.contains("self.browser.execute"), "shared connection");
+        let params = crate::render_session::proxied_context_params("127.0.0.1:1");
+        assert_eq!(params["disposeOnDetach"], true);
     }
 
     /// A control named like a method shadows it on the form instance, so the

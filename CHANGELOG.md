@@ -391,14 +391,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- The browser login (`nab login --browser`, `BrowserLogin::login`) types the
-  saved username and password only while the page is on the login URL's origin
-  (https, same host and port), checked right before each field and the submit
-  click. While it holds credentials, every request goes only to that origin
-  over https (a request to another origin is refused, and a navigation or a
-  request with a body fails the login), a page the tab opens is closed and
-  fails the login, and the cookies it returns are Chrome's cookies for
-  the login URL. Behaviour change: a login that goes through a single sign-on
+- The browser login (`nab login --browser`, `BrowserLogin::login`) is
+  experimental. With saved credentials it runs in an isolated browser context
+  of its own, on its own connection to the browser (dropping the login makes
+  Chrome dispose of the context), whose whole network is nab's proxy, and the
+  proxy serves only the login origin over https from before the first
+  navigation. It types the saved username and password only while the page is
+  on the login URL's origin (https, same host and port), checked right before
+  each field and the submit click. Every request goes only to that origin
+  (a request to another origin is refused; a refused top-level navigation or a
+  request with a body fails the login), and the cookies it returns are
+  Chrome's cookies for the login URL. Frames of other sites (some CAPTCHAs and
+  sign-in widgets) load blank inside the login, so a login that needs one
+  fails at the site's own step. Channels that do not use the browser's HTTP
+  proxy (WebRTC over UDP, QUIC, DNS prefetch) are not confined on a Chrome nab
+  did not launch. Behaviour change: a login that goes through a single sign-on
   hop (an accounts subdomain, or an identity provider on another domain) now
   stops with an error saying only the login URL's origin gets credentials
   (the error names no host: a refused address can hold typed text). The
