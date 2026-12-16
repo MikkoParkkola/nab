@@ -5,29 +5,50 @@
 //! against the primary request, a JSON fallback, an additional fetch and a
 //! concurrent fetch; local servers record every request head.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::site::rules::config::SiteRuleConfig;
 
-const KEY: &str = "k-sentinel-11411";
+pub(super) const KEY: &str = "k-sentinel-11411";
+/// A harmless configured header's value: it must survive every follow-up.
+const VERSION: &str = "2022-11-28";
 const STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
 
-type Heads = Arc<Mutex<Vec<String>>>;
+/// What a fixture server has seen. Dropping it stops the server's thread.
+pub(super) struct Heads {
+    log: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    port: u16,
+}
+
+impl Drop for Heads {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Wake the accept loop so it sees the flag.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+    }
+}
 
 /// A local server. `/start` answers `status` with `Location: target`;
-/// `/empty` answers an empty JSON object; every other path answers
-/// `{"title":"done","items":[{"title":"x"}]}`. Each request head is recorded.
-fn serve(status: u16, target: String) -> (u16, Heads) {
+/// `/empty` answers an empty JSON object; `/boom` answers 500; every other
+/// path answers `{"title":"done","items":[{"title":"x"}]}`. Each request head
+/// is recorded. The thread ends when the returned [`Heads`] is dropped.
+pub(super) fn serve(status: u16, target: String) -> (u16, Heads) {
     use std::io::{Read, Write};
 
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let seen = Heads::default();
-    let record = Heads::clone(&seen);
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (record, halt) = (Arc::clone(&log), Arc::clone(&stop));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
+            if halt.load(Ordering::SeqCst) {
+                return;
+            }
             let mut raw = Vec::new();
             let mut chunk = [0u8; 512];
             while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -38,6 +59,7 @@ fn serve(status: u16, target: String) -> (u16, Heads) {
             }
             let head = String::from_utf8_lossy(&raw).into_owned();
             let redirect = head.starts_with("GET /start ");
+            let boom = head.starts_with("GET /boom");
             let body = if head.starts_with("GET /empty ") {
                 "{}"
             } else {
@@ -48,6 +70,8 @@ fn serve(status: u16, target: String) -> (u16, Heads) {
                 format!(
                     "HTTP/1.1 {status} Moved\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )
+            } else if boom {
+                "HTTP/1.1 500 Boom\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
             } else {
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -57,25 +81,26 @@ fn serve(status: u16, target: String) -> (u16, Heads) {
             let _ = stream.write_all(reply.as_bytes());
         }
     });
-    (port, seen)
+    (port, Heads { log, stop, port })
 }
 
-fn heads(seen: &Heads) -> Vec<String> {
-    seen.lock().unwrap().clone()
+pub(super) fn heads(seen: &Heads) -> Vec<String> {
+    seen.log.lock().unwrap().clone()
 }
 
 /// Which request the matrix redirects.
 #[derive(Clone, Copy, Debug)]
-enum Kind {
+pub(super) enum Kind {
     Primary,
     JsonFallback,
+    HtmlFallback,
     Additional,
     Concurrent,
 }
 
 /// How the credential reaches the rule.
 #[derive(Clone, Copy, Debug)]
-enum Source {
+pub(super) enum Source {
     /// `headers = { "X-Api-Key" = ... }` in the rule file.
     Literal,
     /// A resolved auth value (injected: no process environment).
@@ -83,14 +108,16 @@ enum Source {
 }
 
 /// A rule whose request for `kind` is the one that gets redirected.
-fn rule(kind: Kind, source: Source) -> ApiRuleProvider {
+pub(super) fn rule(kind: Kind, source: Source) -> ApiRuleProvider {
     rule_with(kind, source, "")
 }
 
 /// [`rule`] with more lines for the rule's `[request]` table.
-fn rule_with(kind: Kind, source: Source, request_extra: &str) -> ApiRuleProvider {
+pub(super) fn rule_with(kind: Kind, source: Source, request_extra: &str) -> ApiRuleProvider {
     let headers = match source {
-        Source::Literal => format!("headers = {{ \"X-Api-Key\" = \"{KEY}\" }}"),
+        Source::Literal => format!(
+            "headers = {{ \"X-Api-Key\" = \"{KEY}\", \"X-GitHub-Api-Version\" = \"{VERSION}\" }}"
+        ),
         Source::Auth => String::new(),
     };
     let from = r#"^(http://127\\.0\\.0\\.1:[0-9]+)/.*"#;
@@ -100,6 +127,12 @@ fn rule_with(kind: Kind, source: Source, request_extra: &str) -> ApiRuleProvider
             "empty",
             format!(
                 "[[fallback]]\nrewrite_from = \"{from}\"\nrewrite_to = \"$1/start\"\ntype = \"json\"\n[fallback.json]\ntitle = \".title\"\n"
+            ),
+        ),
+        Kind::HtmlFallback => (
+            "empty",
+            format!(
+                "[[fallback]]\nrewrite_from = \"{from}\"\nrewrite_to = \"$1/start\"\ntype = \"html\"\n[fallback.css]\ntitle = \"h1\"\n"
             ),
         ),
         Kind::Additional => (
@@ -122,7 +155,7 @@ fn rule_with(kind: Kind, source: Source, request_extra: &str) -> ApiRuleProvider
     ApiRuleProvider::new(cfg).expect("a valid matrix provider")
 }
 
-fn matrix_auth(source: Source) -> Option<ResolvedAuth> {
+pub(super) fn matrix_auth(source: Source) -> Option<ResolvedAuth> {
     match source {
         Source::Literal => None,
         Source::Auth => Some(ResolvedAuth {
@@ -145,7 +178,7 @@ async fn run(kind: Kind, source: Source, status: u16, cross_origin: bool) {
     let (port, seen) = serve(status, target);
     let first = match kind {
         Kind::Primary => "start",
-        Kind::JsonFallback => "empty",
+        Kind::JsonFallback | Kind::HtmlFallback => "empty",
         Kind::Additional | Kind::Concurrent => "ok",
     };
     let url = format!("http://127.0.0.1:{port}/{first}");
@@ -161,6 +194,10 @@ async fn run(kind: Kind, source: Source, status: u16, cross_origin: bool) {
             .any(|h| h.starts_with("GET /start ") && h.contains(KEY)),
         "the redirected request lacked the credential: {ctx}"
     );
+    // The redirecting URL is asked for once: a replay of it without the
+    // credential would also keep the credential off the target.
+    let starts = here.iter().filter(|h| h.starts_with("GET /start ")).count();
+    assert_eq!(starts, 1, "the starting URL was requested again: {ctx}");
     let followed: Vec<&String> = here
         .iter()
         .chain(there.iter())
@@ -171,6 +208,13 @@ async fn run(kind: Kind, source: Source, status: u16, cross_origin: bool) {
         followed.iter().all(|h| !h.contains(KEY)),
         "the credential followed the redirect: {ctx}"
     );
+    // A harmless configured header (an API version pin) goes on to any host.
+    if matches!(source, Source::Literal) {
+        assert!(
+            followed.iter().all(|h| h.contains(VERSION)),
+            "the harmless header was dropped: {ctx}"
+        );
+    }
 }
 
 async fn run_all(kind: Kind, source: Source) {
@@ -194,6 +238,11 @@ async fn a_resolved_auth_value_is_not_resent_after_a_redirect() {
 #[tokio::test]
 async fn a_configured_header_is_not_resent_after_a_redirect_on_a_json_fallback() {
     run_all(Kind::JsonFallback, Source::Literal).await;
+}
+
+#[tokio::test]
+async fn a_configured_header_is_not_resent_after_a_redirect_on_an_html_fallback() {
+    run_all(Kind::HtmlFallback, Source::Literal).await;
 }
 
 #[tokio::test]

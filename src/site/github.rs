@@ -643,6 +643,57 @@ mod tests {
         assert!(heads.is_empty(), "a request reached the server: {heads:?}");
     }
 
+    #[tokio::test]
+    async fn a_refused_continuation_destination_receives_no_connection() {
+        let (other_port, other_seen) = serve_readme("/unused".to_string());
+        let (port, seen) = serve_readme(format!("http://127.0.0.1:{other_port}/final"));
+        let url = format!("http://127.0.0.1:{port}/readme");
+        let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
+        let allowed = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let client = AcceleratedClient::from_test_session(&entry, allowed).unwrap();
+        let err = readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .expect_err("the continuation destination is refused");
+        let text = format!("{err:#}");
+        assert!(text.contains("SSRF blocked"), "{text}");
+        assert!(
+            !heads_of(&seen).is_empty(),
+            "the first request was not sent"
+        );
+        let reached = heads_of(&other_seen);
+        assert!(
+            reached.is_empty(),
+            "the refused host was reached: {reached:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_that_follows_no_redirect_is_not_made_to_follow_one() {
+        let (port, seen) = serve_readme("/final".to_string());
+        let client = AcceleratedClient::new_no_redirect().unwrap();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        let response = readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 302);
+        let heads = heads_of(&seen);
+        assert_eq!(heads.len(), 1, "the redirect was followed: {heads:?}");
+    }
+
+    #[tokio::test]
+    async fn the_redirect_target_query_is_not_in_the_error() {
+        // The target refuses the connection, so the follow-up fails.
+        let (port, _seen) =
+            serve_readme("http://127.0.0.1:1/final?sig=secret-sig-11411".to_string());
+        let client = AcceleratedClient::new().unwrap();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        let err = readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .expect_err("the follow-up cannot connect");
+        let text = format!("{err:#}");
+        assert!(!text.contains("secret-sig-11411"), "{text}");
+    }
+
     #[derive(Clone, Default)]
     struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
