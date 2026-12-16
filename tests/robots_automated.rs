@@ -664,6 +664,75 @@ mod watch {
     }
 
     #[test]
+    fn a_batch_and_a_watch_poll_in_one_server_are_paced_against_each_other() {
+        net_only!();
+        use std::io::{BufRead, BufReader};
+        let site = Site::start(vec![
+            ("/robots.txt", robots("")),
+            ("/w", page("watched")),
+            ("/a", page("a")),
+            ("/b", page("b")),
+        ]);
+        let home = Home::new(&site);
+        assert!(registered(&home.add(&site.url("/w"))));
+        let before = site.seen();
+        // The 1 s interval must have passed for the watch to be due at start.
+        thread::sleep(Duration::from_millis(1400));
+        let mut server = Reaped(
+            home.command(env!("CARGO_BIN_EXE_nab-mcp"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn nab-mcp"),
+        );
+        let mut stdin = server.0.stdin.take().unwrap();
+        let stdout = server.0.stdout.take().unwrap();
+        let (lines_tx, lines_rx) = std::sync::mpsc::channel::<String>();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if lines_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut send = |message: Value| {
+            writeln!(stdin, "{message}").unwrap();
+            stdin.flush().unwrap();
+        };
+        let reply = |id: i64| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let line = lines_rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|e| panic!("nab-mcp did not answer {id}: {e}"));
+                let value: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+                if value["id"] == serde_json::json!(id) {
+                    return;
+                }
+            }
+        };
+        send(
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},
+            "clientInfo":{"name":"robots-test","version":"0"}}}),
+        );
+        reply(1);
+        send(serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        send(
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+            "name":"fetch_batch","arguments":{"urls":[site.url("/a"), site.url("/b")]}}}),
+        );
+        reply(2);
+        let gaps = site.gaps_after(before);
+        assert!(gaps.len() >= 3, "the server sent too little: {gaps:?}");
+        assert!(
+            gaps[0] >= Duration::from_millis(120),
+            "requests together: {gaps:?}"
+        );
+    }
+
+    #[test]
     fn a_robots_txt_that_never_answers_skips_the_poll_and_is_not_an_error() {
         net_only!();
         let site = Site::start(vec![("/robots.txt", robots("")), ("/ok", page("fine"))]);

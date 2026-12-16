@@ -4513,6 +4513,76 @@ mod tests {
         assert_eq!(compose_cookie_header(None, None), None);
     }
 
+    #[test]
+    fn jar_cookies_of_one_name_stay_apart_and_replace_every_caller_value_of_it() {
+        // Two cookies of one name (different paths) both go, in the jar's order.
+        assert_eq!(
+            compose_cookie_header(Some("a=1"), Some("b=9; b=8; c=3")).as_deref(),
+            Some("a=1; b=9; b=8; c=3")
+        );
+        // Every caller value of a name the jar holds is dropped, none is left
+        // beside the jar's.
+        assert_eq!(
+            compose_cookie_header(Some("b=1; a=2; b=7"), Some("b=9")).as_deref(),
+            Some("a=2; b=9")
+        );
+    }
+
+    #[test]
+    fn http_and_https_on_one_explicit_port_have_different_jars() {
+        let jars = ChainJars::new();
+        let jar = |url: &str| jars.jar_for(&url.parse().unwrap());
+        assert!(!Arc::ptr_eq(
+            &jar("http://h.test:8443/"),
+            &jar("https://h.test:8443/")
+        ));
+    }
+
+    #[tokio::test]
+    async fn every_caller_cookie_header_field_is_read() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(2, move |request| {
+            seen_by_server
+                .lock()
+                .unwrap()
+                .push(request.to_ascii_lowercase());
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect_setting_cookie("/next", "k=1; Path=/")
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let mut headers = HeaderMap::new();
+        headers.append(reqwest::header::COOKIE, "sid=one".parse().unwrap());
+        headers.append(reqwest::header::COOKIE, "tok=two".parse().unwrap());
+        client
+            .request_safe_with_validators(
+                &format!("http://jar.test:{}/start", addr.port()),
+                SafeRequestOptions {
+                    headers,
+                    ..SafeRequestOptions::default()
+                },
+                pin_all(addr),
+                pin_all(addr),
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        let seen = seen.lock().unwrap();
+        for hop in 0..2 {
+            assert!(
+                seen[hop].contains("sid=one") && seen[hop].contains("tok=two"),
+                "hop {hop} lost a Cookie field: {}",
+                seen[hop]
+            );
+        }
+        assert!(seen[1].contains("k=1"), "{}", seen[1]);
+    }
+
     #[tokio::test]
     async fn a_caller_cookie_header_still_gets_the_cookies_a_redirect_sets() {
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));

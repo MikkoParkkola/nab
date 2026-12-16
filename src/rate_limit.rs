@@ -118,7 +118,61 @@ mod tests {
         for n in 0..(REMEMBERED_DOMAINS * 3) {
             limiter.wait(&format!("host{n}.test")).await;
         }
-        assert!(limiter.last_request.lock().await.len() <= REMEMBERED_DOMAINS);
+        // The prune is amortised: the map may reach twice the cap before it
+        // is cleaned, never more.
+        assert!(limiter.last_request.lock().await.len() <= 2 * REMEMBERED_DOMAINS);
+    }
+
+    #[tokio::test]
+    async fn domains_seen_within_one_interval_are_neither_dropped_nor_delayed() {
+        let limiter = DomainRateLimiter::new(Duration::from_secs(3600));
+        let start = Instant::now();
+        for n in 0..(REMEMBERED_DOMAINS * 2) {
+            limiter.wait(&format!("host{n}.test")).await;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "a new domain waited"
+        );
+        assert_eq!(
+            limiter.last_request.lock().await.len(),
+            REMEMBERED_DOMAINS * 2
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_waits_on_one_domain_are_released_an_interval_apart() {
+        let limiter = std::sync::Arc::new(DomainRateLimiter::new(Duration::from_millis(60)));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let limiter = std::sync::Arc::clone(&limiter);
+                tokio::spawn(async move {
+                    limiter.wait("one.test").await;
+                    Instant::now()
+                })
+            })
+            .collect();
+        let mut released = Vec::new();
+        for handle in handles {
+            released.push(handle.await.unwrap());
+        }
+        released.sort();
+        for pair in released.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= Duration::from_millis(45),
+                "two waits released together: {:?}",
+                pair[1] - pair[0]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_with_another_case_or_a_trailing_dot_is_the_same_domain() {
+        let limiter = DomainRateLimiter::new(Duration::from_millis(100));
+        limiter.wait("Host.test").await;
+        let start = Instant::now();
+        limiter.wait("host.test.").await;
+        assert!(start.elapsed() >= Duration::from_millis(80));
     }
 
     #[tokio::test]
