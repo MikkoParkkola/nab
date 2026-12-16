@@ -36,6 +36,7 @@ impl ContentHandler for PlainHandler {
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             quality: None,
             emptied_sections: Vec::new(),
+            notices: Vec::new(),
         })
     }
 }

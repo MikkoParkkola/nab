@@ -70,6 +70,10 @@ pub struct ConversionResult {
     /// (MIK-9504), so callers can say the page lost content. Empty for
     /// non-HTML content and when nothing was dropped.
     pub emptied_sections: Vec<String>,
+    /// Notes about the page, for the caller to show beside the screen's own
+    /// notices (for example links written to look like a well-known domain).
+    /// Empty for non-HTML content and when there is nothing to say.
+    pub notices: Vec<String>,
 }
 
 /// Converts response bytes into markdown.
