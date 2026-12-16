@@ -768,6 +768,15 @@ fn is_inline_element(name: &str) -> bool {
     )
 }
 
+/// An ancestor node as its element, with the node's id.
+fn element_of(
+    node: ego_tree::NodeRef<'_, scraper::Node>,
+) -> Option<(ego_tree::NodeId, &scraper::node::Element)> {
+    node.value()
+        .as_element()
+        .map(|element| (node.id(), element))
+}
+
 /// The blocks of text under an element that a reader sees, whitespace
 /// collapsed and empty ones dropped. Text under inline markup stays in its
 /// block with its whitespace, so a word or a phrase split across inline nodes
@@ -777,9 +786,6 @@ fn visible_blocks(element: scraper::ElementRef<'_>, outside_mounts: bool) -> Vec
     for node in element.descendants() {
         let Some(text) = node.value().as_text() else {
             continue;
-        };
-        let element_of = |ancestor: ego_tree::NodeRef<'_, scraper::Node>| {
-            ancestor.value().as_element().map(|el| (ancestor.id(), el))
         };
         if node
             .ancestors()
