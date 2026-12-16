@@ -87,15 +87,18 @@ pub fn output_body(
         return Ok(());
     }
 
-    // Extract links if requested
+    // Extract links if requested. The list is assembled here from the page's
+    // anchors (a label joins the text nodes inside the link), so each line is
+    // screened as it will be printed, not only as the page wrote it.
     if links {
         let extracted = extract_links(body);
         for (text, href) in &extracted {
-            if text.is_empty() {
-                write_stdout_line(href)?;
+            let line = if text.is_empty() {
+                href.clone()
             } else {
-                write_stdout_line(&format!("[{}]({href})", truncate_text(text, 50)))?;
-            }
+                format!("[{}]({href})", truncate_text(text, 50))
+            };
+            write_stdout_line(&nab::security::guard_server_url(&line, "cli_links")?)?;
         }
         write_stdout_line(&format!("\n({} links)", extracted.len()))?;
         return Ok(());
@@ -154,22 +157,27 @@ pub fn truncate_text(text: &str, max: usize) -> String {
     }
 }
 
-/// Print response headers and markdown body for form-submission results.
+/// Print response headers and markdown body for form-submission results. The
+/// server chose every header and the body, so each passes the content screen
+/// first (a refusing policy ends the command).
 pub async fn output_response(response: reqwest::Response, show_headers: bool) -> Result<()> {
+    let final_url = response.url().to_string();
     if show_headers {
         write_stdout_line("\nResponse Headers:")?;
         for (key, value) in response.headers() {
-            write_stdout_line(&format!(
-                "  {}: {}",
-                key,
-                value.to_str().unwrap_or("<binary>")
-            ))?;
+            let line = format!("  {}: {}", key, value.to_str().unwrap_or("<binary>"));
+            write_stdout_line(&nab::security::guard_server_url(&line, "cli_submit_header")?)?;
         }
     }
 
     let body_text = response.text().await?;
     let router = nab::content::ContentRouter::new();
     let markdown = router.convert(body_text.as_bytes(), "text/html")?.markdown;
+    let (markdown, notice) =
+        nab::security::guard_fetch_output_with_notice(&markdown, "cli_submit", &final_url)?;
+    if let Some(notice) = notice {
+        diag!("{notice}");
+    }
     output_body(&markdown, None, false, 0)?;
 
     Ok(())
