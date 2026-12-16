@@ -173,16 +173,21 @@ async fn bounded_yields_a_later_result_before_a_held_one_completes() {
 
     let running = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
-    let hold = Arc::new(tokio::sync::Notify::new());
-    let (live, highest, held) = (Arc::clone(&running), Arc::clone(&peak), Arc::clone(&hold));
+    let unblock = Arc::new(tokio::sync::Notify::new());
+    let (live, highest, parked) = (
+        Arc::clone(&running),
+        Arc::clone(&peak),
+        Arc::clone(&unblock),
+    );
     let stream = bounded((0..40_u32).collect(), 4, move |n| {
-        let (live, highest, held) = (Arc::clone(&live), Arc::clone(&highest), Arc::clone(&held));
+        let (live, highest, parked) =
+            (Arc::clone(&live), Arc::clone(&highest), Arc::clone(&parked));
         async move {
             let now = live.fetch_add(1, Ordering::SeqCst) + 1;
             highest.fetch_max(now, Ordering::SeqCst);
             if n == 0 {
                 // The first poll ends only when the consumer lets it.
-                held.notified().await;
+                parked.notified().await;
             } else {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
@@ -197,7 +202,7 @@ async fn bounded_yields_a_later_result_before_a_held_one_completes() {
         .expect("a result before the held poll ends")
         .expect("a result");
     assert_ne!(first, 0, "the held poll cannot be the first to be yielded");
-    hold.notify_one();
+    unblock.notify_one();
     let mut yielded = 1;
     while stream.next().await.is_some() {
         yielded += 1;
