@@ -113,15 +113,35 @@ fn found_object(reply: &serde_json::Value) -> Result<Option<String>> {
 
 /// The script that looks `selector` up in the document. A selector the page
 /// rejects (one that is not CSS) would throw and end the whole lookup: it
-/// reads as "no such control" here, so the next selector is tried. Only a
-/// failure of the evaluation itself is an error.
+/// reads as "no such control" here, so the next selector is tried. Only an
+/// invalid-selector `SyntaxError` reads that way: any other exception is
+/// rethrown, so a real lookup failure stays an error.
 #[cfg(feature = "browser")]
 fn find_expression(selector: &str) -> Result<String> {
     Ok(format!(
-        "(() => {{ try {{ return document.querySelector({}); }} catch (_) {{ return null; }} }})()",
+        "(() => {{ try {{ return document.querySelector({}); }} catch (e) {{ \
+         if (e instanceof DOMException && e.name === 'SyntaxError') {{ return null; }} \
+         throw e; }} }})()",
         serde_json::to_string(selector)?
     ))
 }
+
+/// The function (no arguments, run on the last field the login filled) that
+/// selects the enabled submit button of that field's own form: a `<button>`
+/// with no `type` attribute submits its form, and one of another form must not
+/// be chosen. `null` when the field has no form or its form has no such button.
+#[cfg(feature = "browser")]
+const FORM_SUBMIT_JS: &str = r"function() {
+  const form = this.form;
+  if (!form) { return null; }
+  const elements = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')
+    .get.call(form);
+  for (const control of elements) {
+    if (control.tagName === 'BUTTON' && control.type === 'submit' && !control.disabled
+      && control.form === form) { return control; }
+  }
+  return null;
+}";
 
 /// What the login needs to turn a tab's Fetch interception off.
 #[cfg(feature = "browser")]
@@ -142,15 +162,17 @@ impl FetchControl for chromiumoxide::Page {
 
 /// A tab that outlives the Fetch listener (a login without saved credentials
 /// keeps the user's own tab) must not be left intercepting: its requests
-/// would pause for ever with nobody to settle them.
+/// would pause for ever with nobody to settle them. A failure to turn it off
+/// is an error: the caller closes the tab rather than report a success with
+/// the interception still on.
 #[cfg(feature = "browser")]
-async fn release_tab<P: FetchControl>(page: &P, confined: bool) {
+async fn release_tab<P: FetchControl>(page: &P, confined: bool) -> Result<()> {
     // A confined login's context is disposed with the connection; only a tab
-    // of the user's own browser outlives it. A failure to turn interception
-    // off has nowhere to go: the login itself already succeeded.
-    if !confined {
-        let _ = page.disable_fetch().await;
+    // of the user's own browser outlives it.
+    if confined {
+        return Ok(());
     }
+    page.disable_fetch().await
 }
 
 /// Which cookies a finished login returns.
@@ -556,13 +578,16 @@ impl BrowserLogin {
 
         // From here the tab is closed on any error, which also ends the Fetch
         // guard's listener.
-        match self.finish_login(&page, &guard, url, credential).await {
-            Ok(cookies) => {
-                // The tab may outlive the listener that settles its paused
-                // requests: leave it without interception.
-                release_tab(&page, confined.is_some()).await;
-                Ok(cookies)
-            }
+        let finished = match self.finish_login(&page, &guard, url, credential).await {
+            // The tab may outlive the listener that settles its paused
+            // requests: leave it without interception, or fail the login.
+            Ok(cookies) => release_tab(&page, confined.is_some())
+                .await
+                .map(|()| cookies),
+            Err(err) => Err(err),
+        };
+        match finished {
+            Ok(cookies) => Ok(cookies),
             Err(err) => {
                 let _ = page.close().await;
                 Err(explain_failure(&guard, err))
@@ -826,12 +851,7 @@ const PASSWORD_SELECTORS: [&str; 3] = [
 ];
 
 #[cfg(feature = "browser")]
-const SUBMIT_SELECTORS: [&str; 3] = [
-    "button[type='submit']",
-    "input[type='submit']",
-    // A button with no `type` attribute submits its form.
-    "form button:not([type])",
-];
+const SUBMIT_SELECTORS: [&str; 2] = ["button[type='submit']", "input[type='submit']"];
 
 /// How a form would submit itself natively, as the browser would read it from
 /// the selected control: the effective action, method and target.
@@ -965,6 +985,10 @@ trait LoginPage {
     /// Look up the first of `selectors` that exists and select it, without
     /// clicking, focusing or changing anything; `false` when none exists.
     async fn find_first(&self, selectors: &[&str]) -> Result<bool>;
+    /// Select the enabled submit button of the form of the control selected
+    /// last (a button with no `type` attribute submits its form); `false` when
+    /// there is none. Never a button of another form.
+    async fn find_form_submit(&self) -> Result<bool>;
     /// The native submission of the selected control's form; `None` when it has
     /// no form (a script-driven login).
     async fn submission(&self) -> Result<Option<Submission>>;
@@ -1112,6 +1136,33 @@ impl LoginPage for LivePage<'_> {
         Ok(false)
     }
 
+    async fn find_form_submit(&self) -> Result<bool> {
+        let Ok(Some(field)) = self.selected.lock().map(|slot| slot.clone()) else {
+            return Ok(false);
+        };
+        let reply = self
+            .page
+            .execute(RawCdp {
+                method: "Runtime.callFunctionOn",
+                params: serde_json::json!({
+                    "objectId": field,
+                    "functionDeclaration": FORM_SUBMIT_JS,
+                    "returnByValue": false,
+                    "awaitPromise": false,
+                    "generatePreview": false,
+                }),
+            })
+            .await
+            .context("the browser could not look for the form's submit button")?;
+        let Some(id) = found_object(&reply.result)? else {
+            return Ok(false);
+        };
+        if let Ok(mut slot) = self.selected.lock() {
+            *slot = Some(id);
+        }
+        Ok(true)
+    }
+
     async fn submission(&self) -> Result<Option<Submission>> {
         // The effective action, method and target: a submit button's own
         // `formaction`, `formmethod` and `formtarget` win over the form's.
@@ -1195,7 +1246,9 @@ async fn fill_login_form_on(
         if matches!(step, Step::Username | Step::Password) && text.is_none() {
             continue;
         }
-        if !page.find_first(selectors).await? {
+        let found = page.find_first(selectors).await?
+            || (matches!(step, Step::Submit) && page.find_form_submit().await?);
+        if !found {
             continue;
         }
         // Checked after the control is found, right before it is acted on.
@@ -2124,36 +2177,50 @@ mod tests {
 
     /// A form control selector is plain CSS: a selector the page's
     /// `querySelector` rejects would throw, so none is allowed in the lists
-    /// (a Playwright-only `:has-text(...)` is not CSS). A submit button with
-    /// no `type` attribute is a submit button in a form, and is found.
+    /// (a Playwright-only `:has-text(...)` is not CSS).
     #[cfg(feature = "browser")]
     #[test]
-    fn every_form_selector_is_css_and_a_submit_button_without_a_type_is_matched() {
-        let page = scraper::Html::parse_document(
-            "<form><input name=username><input type=password><button>Sign in</button></form>",
-        );
-        let mut submit_matched = false;
+    fn every_form_selector_is_css() {
         for (list, selectors) in [
             ("username", &USERNAME_SELECTORS[..]),
             ("password", &PASSWORD_SELECTORS[..]),
             ("submit", &SUBMIT_SELECTORS[..]),
         ] {
             for selector in selectors {
-                let parsed = scraper::Selector::parse(selector)
+                scraper::Selector::parse(selector)
                     .unwrap_or_else(|e| panic!("{list} selector {selector} is not CSS: {e}"));
-                if list == "submit" && page.select(&parsed).next().is_some() {
-                    submit_matched = true;
-                }
             }
         }
-        assert!(
-            submit_matched,
-            "no submit selector matches a typeless button"
-        );
+    }
+
+    /// A button with no `type` attribute submits its form, and is found only
+    /// through the filled field's own form: no page-wide selector, so a button
+    /// of another form is never chosen.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_typeless_submit_lookup_stays_inside_the_filled_fields_form() {
+        for selector in SUBMIT_SELECTORS {
+            assert!(!selector.contains(":not([type])"), "{selector}");
+        }
+        assert!(FORM_SUBMIT_JS.contains("this.form"), "{FORM_SUBMIT_JS}");
+        assert!(FORM_SUBMIT_JS.contains("control.form === form"));
+        assert!(FORM_SUBMIT_JS.contains("!control.disabled"));
+        assert!(FORM_SUBMIT_JS.contains("control.type === 'submit'"));
+    }
+
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_typeless_submit_button_is_clicked_through_the_form_lookup() {
+        let page = FakePage::at(&[LOGIN]).with_typeless_submit();
+        fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .unwrap();
+        assert_eq!(*page.clicked.lock().unwrap(), 1);
+        assert!(page.events.lock().unwrap().contains(&"find_form_submit"));
     }
 
     /// A selector the page rejects must read as "not found" so the next one is
-    /// tried; only a failure of the evaluation itself is an error.
+    /// tried; any other exception is rethrown and stays an error.
     #[cfg(feature = "browser")]
     #[test]
     fn a_lookup_that_throws_on_one_selector_does_not_end_the_search() {
@@ -2163,18 +2230,32 @@ mod tests {
             "{script}"
         );
         assert!(script.contains("\"button:has-text('x')\""), "{script}");
+        // Only the invalid-selector SyntaxError reads as not found.
+        assert!(
+            script.contains("e instanceof DOMException && e.name === 'SyntaxError'"),
+            "{script}"
+        );
+        assert!(script.contains("throw e;"), "{script}");
+        assert!(!script.contains("catch (_)"), "{script}");
     }
 
     #[cfg(feature = "browser")]
     #[derive(Default)]
-    struct FakeFetch(std::sync::Mutex<usize>);
+    struct FakeFetch {
+        calls: std::sync::Mutex<usize>,
+        fail: bool,
+    }
 
     #[cfg(feature = "browser")]
     impl FetchControl for FakeFetch {
         // The fake never awaits: it answers at once with a ready future.
         fn disable_fetch(&self) -> impl std::future::Future<Output = Result<()>> {
-            *self.0.lock().unwrap() += 1;
-            std::future::ready(Ok(()))
+            *self.calls.lock().unwrap() += 1;
+            std::future::ready(if self.fail {
+                Err(anyhow::anyhow!("Chrome refused Fetch.disable"))
+            } else {
+                Ok(())
+            })
         }
     }
 
@@ -2185,14 +2266,33 @@ mod tests {
     #[tokio::test]
     async fn a_tab_that_outlives_the_listener_has_its_interception_turned_off() {
         let page = FakeFetch::default();
-        release_tab(&page, true).await;
-        assert_eq!(*page.0.lock().unwrap(), 0, "a disposed context was touched");
-        release_tab(&page, false).await;
+        release_tab(&page, true).await.unwrap();
         assert_eq!(
-            *page.0.lock().unwrap(),
+            *page.calls.lock().unwrap(),
+            0,
+            "a disposed context was touched"
+        );
+        release_tab(&page, false).await.unwrap();
+        assert_eq!(
+            *page.calls.lock().unwrap(),
             1,
             "the user's tab stays intercepting"
         );
+    }
+
+    /// Chrome rejecting the command that turns interception off is a failed
+    /// login, not a success with the tab left intercepting.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_tab_whose_interception_stays_on_fails_the_login() {
+        let page = FakeFetch {
+            fail: true,
+            ..FakeFetch::default()
+        };
+        let err = release_tab(&page, false).await.unwrap_err();
+        assert!(err.to_string().contains("Fetch.disable"), "{err}");
+        // A confined context is disposed; there is nothing to refuse.
+        release_tab(&page, true).await.unwrap();
     }
 
     #[test]
@@ -2307,6 +2407,9 @@ mod tests {
         submission: Option<Submission>,
         /// Whether any control is found at all.
         finds: bool,
+        /// Whether the submit button is typeless: no selector finds it, only
+        /// the lookup in the filled field's own form.
+        typeless_submit: bool,
     }
 
     #[cfg(feature = "browser")]
@@ -2323,7 +2426,13 @@ mod tests {
                     target: String::new(),
                 }),
                 finds: true,
+                typeless_submit: false,
             }
+        }
+
+        fn with_typeless_submit(mut self) -> Self {
+            self.typeless_submit = true;
+            self
         }
 
         fn submitting(mut self, action: &str, method: &str, target: &str) -> Self {
@@ -2358,10 +2467,17 @@ mod tests {
 
         fn find_first(
             &self,
-            _selectors: &[&str],
+            selectors: &[&str],
         ) -> impl std::future::Future<Output = Result<bool>> {
             self.events.lock().unwrap().push("find");
-            std::future::ready(Ok(self.finds))
+            // A typeless submit button matches no selector, only the form lookup.
+            let is_submit = selectors == &SUBMIT_SELECTORS[..];
+            std::future::ready(Ok(self.finds && !(is_submit && self.typeless_submit)))
+        }
+
+        fn find_form_submit(&self) -> impl std::future::Future<Output = Result<bool>> {
+            self.events.lock().unwrap().push("find_form_submit");
+            std::future::ready(Ok(self.typeless_submit))
         }
 
         fn submission(&self) -> impl std::future::Future<Output = Result<Option<Submission>>> {
