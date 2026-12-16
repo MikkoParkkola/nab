@@ -162,35 +162,63 @@ async fn a_failed_save_lets_the_robots_warning_be_reported_again() {
     );
 }
 
-/// Guard: polls run at most `limit` at a time and each result is yielded as it
-/// completes, so a caller that applies one result before asking for the next
-/// holds no more than `limit` changed bodies.
+/// Guard: results are yielded as polls complete, not in a batch: with the
+/// first poll held pending, a later one is yielded before it ends, and at most
+/// `limit` polls run at a time.
 #[tokio::test]
-async fn bounded_runs_at_most_the_limit_at_a_time() {
+async fn bounded_yields_a_later_result_before_a_held_one_completes() {
     use futures::StreamExt as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let running = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
-    let (live, highest) = (Arc::clone(&running), Arc::clone(&peak));
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let (live, highest, held) = (Arc::clone(&running), Arc::clone(&peak), Arc::clone(&hold));
     let stream = bounded((0..40_u32).collect(), 4, move |n| {
-        let (live, highest) = (Arc::clone(&live), Arc::clone(&highest));
+        let (live, highest, held) = (Arc::clone(&live), Arc::clone(&highest), Arc::clone(&held));
         async move {
             let now = live.fetch_add(1, Ordering::SeqCst) + 1;
             highest.fetch_max(now, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if n == 0 {
+                // The first poll ends only when the consumer lets it.
+                held.notified().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
             live.fetch_sub(1, Ordering::SeqCst);
             n
         }
     });
     let mut stream = std::pin::pin!(stream);
-    let mut yielded = 0;
+
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("a result before the held poll ends")
+        .expect("a result");
+    assert_ne!(first, 0, "the held poll cannot be the first to be yielded");
+    hold.notify_one();
+    let mut yielded = 1;
     while stream.next().await.is_some() {
         yielded += 1;
     }
     assert_eq!(yielded, 40);
     assert!(peak.load(Ordering::SeqCst) <= 4, "more than 4 ran at once");
+}
+
+/// Guard: the public helper's results follow the order of its input, whatever
+/// order the polls end in.
+#[tokio::test]
+async fn bounded_in_order_keeps_the_input_order() {
+    use futures::StreamExt as _;
+
+    let stream = bounded_in_order((0..12_u64).collect(), 4, |n| async move {
+        // The earlier the item, the later it ends.
+        tokio::time::sleep(Duration::from_millis((12 - n) * 3)).await;
+        n
+    });
+    let out: Vec<u64> = stream.collect().await;
+    assert_eq!(out, (0..12_u64).collect::<Vec<_>>());
 }
 
 /// RED: fails on the code it follows (a failed persist still hands back the

@@ -61,40 +61,115 @@ pub async fn poll_batch(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> Vec<PollResult> {
-    pending_results(due, snapshot_dir)
-        .map(|polled| polled.persist(storage_dir, snapshot_dir))
-        .collect()
-        .await
+    // In the order of `due`, whatever order the polls end in: a caller that
+    // pairs a result with its watch by position gets the right one.
+    bounded_in_order(due, MAX_CONCURRENT_POLLS, |watch| {
+        poll_pending(watch, snapshot_dir)
+    })
+    .map(|polled| polled.persist(storage_dir, snapshot_dir))
+    .collect()
+    .await
 }
 
-/// A poll's outcome with the writes it owes: nothing is on disk yet.
+/// What a committed poll does to the "already reported" robots marker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Marker {
+    /// A disallowed skip: the warning has been reported.
+    Set,
+    /// Any other outcome: the next disallowed skip is reported anew.
+    Clear,
+}
+
+/// A poll's outcome with the writes it owes: nothing is on disk yet, and the
+/// robots marker is untouched until the poll commits.
 pub(super) struct Polled {
     pub(super) result: PollResult,
     /// The new snapshot's hash and body, when the page changed.
     pub(super) body: Option<(String, Vec<u8>)>,
+    /// The watch as the poll was given it: what a failed save leaves in force.
+    previous: Watch,
+    marker: Marker,
 }
 
 impl Polled {
-    fn without_body(result: PollResult) -> Self {
-        Self { result, body: None }
+    fn outcome(
+        previous: Watch,
+        result: PollResult,
+        body: Option<(String, Vec<u8>)>,
+        marker: Marker,
+    ) -> Self {
+        Self {
+            result,
+            body,
+            previous,
+            marker,
+        }
     }
 
-    /// Writes the snapshot body and the watch file through the one routine the
-    /// manager uses too. It stops at the first failed write: the event then
-    /// says the poll was not saved, and the "already reported" marker is
-    /// forgotten so a robots warning is reported next time.
-    fn persist(self, storage_dir: &std::path::Path, snapshot_dir: &std::path::Path) -> PollResult {
-        let Self { mut result, body } = self;
-        if let Err(error) =
-            super::storage::save_poll(storage_dir, snapshot_dir, &result.updated_watch, body)
-        {
-            forget_watch(&result.id);
-            result.event = WatchEvent::Error {
-                id: result.id.clone(),
-                error: format!("could not save the poll: {error:#}"),
-            };
+    fn without_body(previous: Watch, result: PollResult) -> Self {
+        Self::outcome(previous, result, None, Marker::Clear)
+    }
+
+    /// A poll built from a result alone, for tests of the manager.
+    #[cfg(test)]
+    pub(super) fn new(result: PollResult, body: Option<(String, Vec<u8>)>) -> Self {
+        let previous = result.updated_watch.clone();
+        Self::outcome(previous, result, body, Marker::Clear)
+    }
+
+    /// Writes the snapshot body, then the watch, stopping at the first failure.
+    /// The one write routine of the manager and the public helpers.
+    pub(super) fn write(
+        &mut self,
+        storage_dir: &std::path::Path,
+        snapshot_dir: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        super::storage::save_poll(
+            storage_dir,
+            snapshot_dir,
+            &self.result.updated_watch,
+            self.body.take(),
+        )
+    }
+
+    /// The poll after its write. A saved poll moves the robots marker and keeps
+    /// its result. A failed one reports the failure, hands back the watch it
+    /// was given (never the unsaved snapshot or validators) and leaves the
+    /// marker alone, so a warning it raised is reported again. Also says
+    /// whether the poll was saved.
+    pub(super) fn settle(mut self, saved: anyhow::Result<()>) -> (PollResult, bool) {
+        match saved {
+            Ok(()) => {
+                match self.marker {
+                    Marker::Set => {
+                        DISALLOWED
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(self.result.id.clone());
+                    }
+                    Marker::Clear => forget_watch(&self.result.id),
+                }
+                (self.result, true)
+            }
+            Err(error) => {
+                self.result.event = WatchEvent::Error {
+                    id: self.result.id.clone(),
+                    error: format!("could not save the poll: {error:#}"),
+                };
+                self.result.updated_watch = self.previous;
+                (self.result, false)
+            }
         }
-        result
+    }
+
+    /// Writes and settles in one step, as the public helpers do.
+    fn persist(
+        mut self,
+        storage_dir: &std::path::Path,
+        snapshot_dir: &std::path::Path,
+    ) -> PollResult {
+        let saved = self.write(storage_dir, snapshot_dir);
+        self.settle(saved).0
     }
 }
 
@@ -124,6 +199,19 @@ where
     futures::stream::iter(items)
         .map(work)
         .buffer_unordered(limit)
+}
+
+/// [`bounded`], with the outputs in the order of `items`.
+fn bounded_in_order<T, F, Fut>(
+    items: Vec<T>,
+    limit: usize,
+    work: F,
+) -> impl futures::Stream<Item = Fut::Output>
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future,
+{
+    futures::stream::iter(items).map(work).buffered(limit)
 }
 
 /// Poll a single watch URL.
@@ -180,19 +268,22 @@ pub(super) fn forget_watch(id: &WatchId) {
 /// A poll robots.txt kept from requesting `url`. Not an error: no error
 /// count, no back-off. The first disallowed poll is reported as an event;
 /// the polls after it, while still disallowed, are quiet checks. An
-/// unreachable robots.txt is reported every time, as it may clear.
+/// unreachable robots.txt is reported every time, as it may clear. Nothing is
+/// marked here: the marker follows the poll's commit (see [`Polled::settle`]),
+/// so a poll that is not saved reports its warning again.
 fn handle_robots_skip(mut watch: Watch, url: &str, reason: Reason) -> Polled {
+    let previous = watch.clone();
     watch.last_check_at = Some(OffsetDateTime::now_utc());
-    let first = match reason {
-        Reason::Disallowed => DISALLOWED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(watch.id.clone()),
+    let (first, marker) = match reason {
+        Reason::Disallowed => (
+            !DISALLOWED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&watch.id),
+            Marker::Set,
+        ),
         // Reported every time, and it ends a run of disallowed polls.
-        Reason::Unreachable => {
-            forget_watch(&watch.id);
-            true
-        }
+        Reason::Unreachable => (true, Marker::Clear),
     };
     let event = if first {
         warn!(id = %watch.id, url = %url, "robots.txt: {}", reason.describe());
@@ -206,11 +297,16 @@ fn handle_robots_skip(mut watch: Watch, url: &str, reason: Reason) -> Polled {
             changed: false,
         }
     };
-    Polled::without_body(PollResult {
-        id: watch.id.clone(),
-        event,
-        updated_watch: watch,
-    })
+    Polled::outcome(
+        previous,
+        PollResult {
+            id: watch.id.clone(),
+            event,
+            updated_watch: watch,
+        },
+        None,
+        marker,
+    )
 }
 
 // ─── Fetch ────────────────────────────────────────────────────────────────────
@@ -380,7 +476,7 @@ async fn fetch_with_conditional_get(
 // ─── Outcome handlers ─────────────────────────────────────────────────────────
 
 fn handle_fetch_error(mut watch: Watch, error: String) -> Polled {
-    forget_watch(&watch.id);
+    let previous = watch.clone();
     watch.consecutive_errors += 1;
     watch.last_check_at = Some(OffsetDateTime::now_utc());
 
@@ -399,15 +495,18 @@ fn handle_fetch_error(mut watch: Watch, error: String) -> Polled {
         id: watch.id.clone(),
         error,
     };
-    Polled::without_body(PollResult {
-        id: watch.id.clone(),
-        event,
-        updated_watch: watch,
-    })
+    Polled::without_body(
+        previous,
+        PollResult {
+            id: watch.id.clone(),
+            event,
+            updated_watch: watch,
+        },
+    )
 }
 
 fn handle_not_modified(mut watch: Watch) -> Polled {
-    forget_watch(&watch.id);
+    let previous = watch.clone();
     info!(id = %watch.id, url = %watch.url, "304 Not Modified");
     watch.consecutive_errors = 0;
     watch.last_check_at = Some(OffsetDateTime::now_utc());
@@ -416,15 +515,18 @@ fn handle_not_modified(mut watch: Watch) -> Polled {
         id: watch.id.clone(),
         changed: false,
     };
-    Polled::without_body(PollResult {
-        id: watch.id.clone(),
-        event,
-        updated_watch: watch,
-    })
+    Polled::without_body(
+        previous,
+        PollResult {
+            id: watch.id.clone(),
+            event,
+            updated_watch: watch,
+        },
+    )
 }
 
 fn handle_backoff(mut watch: Watch, status: u16) -> Polled {
-    forget_watch(&watch.id);
+    let previous = watch.clone();
     let old_interval = watch.interval_secs;
     let new_interval = (old_interval * 2).clamp(MIN_INTERVAL_SECS, MAX_BACKOFF_SECS);
     watch.interval_secs = new_interval;
@@ -443,11 +545,14 @@ fn handle_backoff(mut watch: Watch, status: u16) -> Polled {
         id: watch.id.clone(),
         error: format!("HTTP {status} — interval backed off to {new_interval}s"),
     };
-    Polled::without_body(PollResult {
-        id: watch.id.clone(),
-        event,
-        updated_watch: watch,
-    })
+    Polled::without_body(
+        previous,
+        PollResult {
+            id: watch.id.clone(),
+            event,
+            updated_watch: watch,
+        },
+    )
 }
 
 fn handle_body(
@@ -457,7 +562,7 @@ fn handle_body(
     last_modified: Option<String>,
     snapshot_dir: &std::path::Path,
 ) -> Polled {
-    forget_watch(&watch.id);
+    let previous = watch.clone();
     let now = OffsetDateTime::now_utc();
     watch.consecutive_errors = 0;
     watch.last_check_at = Some(now);
@@ -503,24 +608,29 @@ fn handle_body(
             id: watch.id.clone(),
             summary,
         };
-        Polled {
-            result: PollResult {
+        Polled::outcome(
+            previous,
+            PollResult {
                 id: watch.id.clone(),
                 event,
                 updated_watch: watch,
             },
-            body: Some((new_hash, content.into_bytes())),
-        }
+            Some((new_hash, content.into_bytes())),
+            Marker::Clear,
+        )
     } else {
         let event = WatchEvent::Checked {
             id: watch.id.clone(),
             changed: false,
         };
-        Polled::without_body(PollResult {
-            id: watch.id.clone(),
-            event,
-            updated_watch: watch,
-        })
+        Polled::without_body(
+            previous,
+            PollResult {
+                id: watch.id.clone(),
+                event,
+                updated_watch: watch,
+            },
+        )
     }
 }
 
@@ -585,26 +695,29 @@ mod tests {
     use time::OffsetDateTime;
 
     // The handlers return what a poll owes (see `Polled`) and take no
-    // directory; these keep the older tests on the result they check.
+    // directory; these settle a saved poll, as the manager does, so the older
+    // tests see the committed result and marker.
     fn handle_robots_skip(
         watch: Watch,
         url: &str,
         reason: Reason,
         _dir: &std::path::Path,
     ) -> PollResult {
-        super::handle_robots_skip(watch, url, reason).result
+        super::handle_robots_skip(watch, url, reason)
+            .settle(Ok(()))
+            .0
     }
 
     fn handle_fetch_error(watch: Watch, error: String, _dir: &std::path::Path) -> PollResult {
-        super::handle_fetch_error(watch, error).result
+        super::handle_fetch_error(watch, error).settle(Ok(())).0
     }
 
     fn handle_backoff(watch: Watch, status: u16, _dir: &std::path::Path) -> PollResult {
-        super::handle_backoff(watch, status).result
+        super::handle_backoff(watch, status).settle(Ok(())).0
     }
 
     fn handle_not_modified(watch: Watch, _dir: &std::path::Path) -> PollResult {
-        super::handle_not_modified(watch).result
+        super::handle_not_modified(watch).settle(Ok(())).0
     }
 
     #[test]

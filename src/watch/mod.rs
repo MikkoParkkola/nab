@@ -312,35 +312,21 @@ impl WatchManager {
     /// back, in this process or after a restart.
     async fn apply_results(&self, results: Vec<poller::Polled>) {
         let mut table = self.watches.write().await;
-        for polled in results {
-            let poller::Polled { result, body } = polled;
-            if !table.contains_key(&result.id) {
-                poller::forget_watch(&result.id);
+        for mut polled in results {
+            let id = polled.result.id.clone();
+            if !table.contains_key(&id) {
+                poller::forget_watch(&id);
                 continue;
             }
-            let saved = storage::save_poll(
-                &self.storage_dir,
-                &self.snapshot_dir,
-                &result.updated_watch,
-                body,
-            );
-            let event = match saved {
-                Ok(()) => {
-                    table.insert(result.id.clone(), result.updated_watch);
-                    result.event
-                }
-                // Not saved, so not recorded: the next poll sees the page as
-                // changed again and tries once more. A robots warning this
-                // poll raised is reported again then.
-                Err(error) => {
-                    poller::forget_watch(&result.id);
-                    WatchEvent::Error {
-                        id: result.id.clone(),
-                        error: format!("could not save the poll: {error:#}"),
-                    }
-                }
-            };
-            let _ = self.event_tx.send(event);
+            // The one write and settle the public helpers use too: a poll that
+            // is not saved is not recorded (the next poll sees the page as
+            // changed again) and its robots warning is reported again.
+            let saved = polled.write(&self.storage_dir, &self.snapshot_dir);
+            let (result, saved) = polled.settle(saved);
+            if saved {
+                table.insert(id, result.updated_watch);
+            }
+            let _ = self.event_tx.send(result.event);
         }
     }
 }
@@ -433,8 +419,8 @@ mod tests {
         };
         // The watch left the table while its poll ran. Its result owes a
         // snapshot body; none of it may reach disk.
-        let result = poller::Polled {
-            result: poller::PollResult {
+        let result = poller::Polled::new(
+            poller::PollResult {
                 id: watch.id.clone(),
                 event: WatchEvent::Checked {
                     id: watch.id.clone(),
@@ -442,8 +428,8 @@ mod tests {
                 },
                 updated_watch: watch.clone(),
             },
-            body: Some(("abc123".to_owned(), b"page".to_vec())),
-        };
+            Some(("abc123".to_owned(), b"page".to_vec())),
+        );
         mgr.apply_results(vec![result]).await;
         assert!(mgr.list().await.is_empty(), "the watch came back");
         assert!(
