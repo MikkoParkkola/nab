@@ -1440,24 +1440,13 @@ fn fetch_unreachable_host_fails() {
 
 #[test]
 fn fetch_cookies_none_works() {
-    if !net_tests_enabled() {
-        return;
-    }
-
     // "none" should skip cookie loading entirely
-    nab()
-        .args([
-            "fetch",
-            "--cookies",
-            "none",
-            "--format",
-            "compact",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::is_match(r"^200 ").unwrap());
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--format", "compact"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        predicate::str::is_match(r"^200 ").unwrap().eval(&stdout),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -1545,20 +1534,22 @@ fn fetch_post_with_data() {
 #[cfg(unix)]
 #[test]
 fn fetch_piped_to_head_exits_without_broken_pipe_panic() {
-    if !net_tests_enabled() {
-        return;
-    }
-
+    // The page is served through the test proxy; its full-format output is
+    // longer than the five lines `head` keeps, so the pipe closes early.
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(EXAMPLE_PAGE), |_| {});
     let profile = tempfile::tempdir().expect("profile dir");
     let mut shell = StdCommand::new("sh");
     common::use_profile(&mut shell, profile.path());
     let output = shell
         .arg("-c")
-        .arg(r#""$1" fetch --cookies none https://example.com | head -n 5 > /dev/null"#)
+        .arg(r#""$1" fetch --cookies none --no-save --proxy "$2" "$3" | head -n 5 > /dev/null"#)
         .arg("sh")
         .arg(env!("CARGO_BIN_EXE_nab"))
+        .arg(&proxy_url)
+        .arg(example_url())
         .output()
         .expect("shell pipeline should execute");
+    wait_for_test_proxy(&proxy_result);
 
     assert!(
         output.status.success(),
