@@ -12,121 +12,76 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpListener;
 #[cfg(unix)]
 use std::process::Command as StdCommand;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use common::bench::{Bench, ORIGIN_URL as PROXY_TEST_ORIGIN, http_bytes_response};
 use common::{nab, net_tests_enabled, net_tests_enabled_for};
 
-/// Public IP literal used as the logical destination for local proxy tests.
-///
-/// Using an IP literal avoids DNS, while routing through `spawn_test_proxy`
-/// prevents any connection to the address itself.
-const PROXY_TEST_ORIGIN: &str = "http://93.184.216.34";
-const PROXY_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
-const PROXY_READ_TIMEOUT: Duration = Duration::from_secs(15);
-const PROXY_COMMAND_TIMEOUT: Duration = Duration::from_secs(25);
-const PROXY_COMPLETION_TIMEOUT: Duration = Duration::from_secs(35);
+/// The logical destination for local proxy tests is `common::bench::ORIGIN_URL`,
+/// a public IP literal: no DNS, and routing through `spawn_test_proxy` keeps
+/// any connection from reaching that address.
+// These bounds only catch a hang; they are not performance checks. A gate host
+// under load ran this suite about 7x slower than usual and the old 25 s command
+// timeout killed the child (exit status 9), so each is several times that.
+// Each proxy bound is below the command bound, and the command bound is below
+// the completion wait. The bench proxy's own read bound is in common/bench.rs.
+const PROXY_ACCEPT_TIMEOUT: Duration = Duration::from_secs(90);
+const PROXY_COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
+const PROXY_COMPLETION_TIMEOUT: Duration = Duration::from_secs(210);
 
-fn spawn_test_proxy<F>(
-    response: impl AsRef<[u8]>,
-    inspect_request: F,
-) -> (String, Receiver<Result<(), String>>)
+/// One canned response for one request, on the shared bench proxy
+/// (`tests/common/bench.rs`). `inspect_request` sees the request text once.
+/// The receiver reports whether the request arrived and `inspect_request`
+/// ran without a panic.
+fn spawn_test_proxy<F>(response: impl AsRef<[u8]>, inspect_request: F) -> (String, ProxyResult)
 where
     F: FnOnce(&str) + Send + 'static,
 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test proxy");
-    listener
-        .set_nonblocking(true)
-        .expect("make local test proxy nonblocking");
-    let address = listener
-        .local_addr()
-        .expect("read local test proxy address");
     let response = response.as_ref().to_vec();
+    let inspect = Mutex::new(Some(inspect_request));
+    let bench = Bench::one_shot(Arc::new(move |request: &str| {
+        if let Some(inspect) = inspect.lock().unwrap().take() {
+            inspect(request);
+        }
+        response.clone()
+    }));
+    let address = bench.url();
     let (result_sender, result_receiver) = mpsc::channel();
-
+    let (release_sender, release_receiver) = mpsc::channel::<()>();
     thread::spawn(move || {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let deadline = Instant::now() + PROXY_ACCEPT_TIMEOUT;
-            let (mut stream, _) = loop {
-                match listener.accept() {
-                    Ok(connection) => break connection,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "timed out waiting for proxied request"
-                        );
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("accept proxied request: {error}"),
-                }
-            };
-            stream
-                .set_nonblocking(false)
-                .expect("make proxied connection blocking");
-            stream
-                .set_read_timeout(Some(PROXY_READ_TIMEOUT))
-                .expect("set proxied request read timeout");
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 4096];
-
-            loop {
-                let read = stream.read(&mut buffer).expect("read proxied request");
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                assert!(
-                    request.len() <= 1024 * 1024,
-                    "proxied request exceeded 1 MiB"
-                );
-
-                let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
-                else {
-                    continue;
-                };
-                let headers = String::from_utf8_lossy(&request[..header_end]);
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().expect("valid content length"))
-                    })
-                    .unwrap_or(0);
-                if request.len() >= header_end + 4 + content_length {
-                    break;
-                }
-            }
-
-            let request = String::from_utf8(request).expect("HTTP request should be UTF-8");
-            inspect_request(&request);
-            stream.write_all(&response).expect("write proxy response");
-        }));
-
-        let outcome = outcome.map_err(|panic| {
-            panic.downcast_ref::<&str>().map_or_else(
-                || {
-                    panic.downcast_ref::<String>().map_or_else(
-                        || "test proxy panicked".to_owned(),
-                        std::clone::Clone::clone,
-                    )
-                },
-                |message| (*message).to_owned(),
-            )
-        });
+        // The proxy stays up until the test has run the command and asks for
+        // the result; then it drains and checks that exactly one request came.
+        let first = bench.wait_for_requests(1, PROXY_ACCEPT_TIMEOUT);
+        let _ = release_receiver.recv_timeout(PROXY_COMPLETION_TIMEOUT);
+        let outcome = first.and_then(|()| bench.settle(1, PROXY_ACCEPT_TIMEOUT));
         let _ = result_sender.send(outcome);
     });
-
-    (format!("http://{address}"), result_receiver)
+    (
+        address,
+        ProxyResult {
+            result: result_receiver,
+            release: release_sender,
+        },
+    )
 }
 
-fn wait_for_test_proxy(result: &Receiver<Result<(), String>>) {
-    result
+/// What a test waits on after its command ran: [`wait_for_test_proxy`].
+struct ProxyResult {
+    result: Receiver<Result<(), String>>,
+    release: mpsc::Sender<()>,
+}
+
+fn wait_for_test_proxy(proxy: &ProxyResult) {
+    let _ = proxy.release.send(());
+    proxy
+        .result
         .recv_timeout(PROXY_COMPLETION_TIMEOUT)
         .expect("test proxy should finish before its deadline")
         .expect("test proxy should finish cleanly");
@@ -236,6 +191,59 @@ fn fetch_focus_recovers_an_answer_the_token_budget_would_cut() {
         );
         wait_for_test_proxy(&proxy_result);
     }
+}
+
+/// A page whose article is a short teaser on a much larger page, with the
+/// answer outside the article. The converter keeps the whole page unless a
+/// token budget makes it prefer the article, which would drop the answer.
+fn teaser_page() -> String {
+    let mut body = String::from(
+        "<html><head><title>Guide</title></head><body><nav><a href=\"/\">Home</a></nav>\
+         <article><h1>Guide</h1><p>A short teaser paragraph about the guide, long enough to count.</p></article>",
+    );
+    for i in 1..=8 {
+        let text = if i == 8 {
+            "The refund window is thirty days from delivery."
+        } else {
+            "Nothing about returns here."
+        };
+        let filler =
+            "This paragraph is ordinary page text about shipping and warehouses. ".repeat(6);
+        let _ = write!(
+            body,
+            "<div><h2>Part {i}</h2><p>{text}</p><p>{filler}</p></div>"
+        );
+    }
+    body.push_str("</body></html>");
+    body
+}
+
+/// MIK-11386 FOC.2: with `--focus` and `--max-output-tokens` together the
+/// budget applies after focus has chosen its sections, so the converter must
+/// not use it to pick the teaser and drop the answer first.
+#[test]
+fn fetch_focus_with_a_token_budget_still_finds_the_answer() {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&teaser_page()), |_| {});
+
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            "--max-output-tokens",
+            "300",
+            "--focus",
+            "refund window",
+            &format!("{PROXY_TEST_ORIGIN}/guide"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("refund window is thirty days"));
+    wait_for_test_proxy(&proxy_result);
 }
 
 /// MIK-9960: `--focus` prints the matching passage and leaves the rest out.
@@ -1563,19 +1571,6 @@ fn fetch_piped_to_head_exits_without_broken_pipe_panic() {
 const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\x00\x10tail\xff";
 const PDF_BYTES: &[u8] = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nendobj\n\xff\x00%%EOF\n";
 
-fn http_bytes_response(status: &str, content_type: Option<&str>, body: &[u8]) -> Vec<u8> {
-    let content_type_line = content_type
-        .map(|content_type| format!("Content-Type: {content_type}\r\n"))
-        .unwrap_or_default();
-    let head = format!(
-        "HTTP/1.1 {status}\r\n{content_type_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let mut response = head.into_bytes();
-    response.extend_from_slice(body);
-    response
-}
-
 /// Fetch one proxied response into `path` and return the command's assertion.
 fn fetch_into(
     path: &std::path::Path,
@@ -1912,7 +1907,21 @@ fn fetch_json_with(response: Vec<u8>, extra: &[&str]) -> (serde_json::Value, Str
 
 /// Run `cmd` as a proxied `--format json` fetch of `response`.
 fn run_json_fetch(cmd: &mut Command, response: Vec<u8>, extra: &[&str]) -> std::process::Output {
-    let (proxy_url, proxy_result) = spawn_test_proxy(response, |_| {});
+    run_json_fetch_held(cmd, response, extra, Duration::ZERO)
+}
+
+/// [`run_json_fetch`] where the proxy holds the response for `hold` after it
+/// has read the request, as a loaded host does.
+fn run_json_fetch_held(
+    cmd: &mut Command,
+    response: Vec<u8>,
+    extra: &[&str],
+    hold: Duration,
+) -> std::process::Output {
+    // The budget grows with the body moved (1 s per MiB), so a cap-sized body
+    // is not held to the same bound as a one-line page.
+    let budget = PROXY_COMMAND_TIMEOUT + Duration::from_secs(response.len() as u64 >> 20);
+    let (proxy_url, proxy_result) = spawn_test_proxy(response, move |_| thread::sleep(hold));
     let output = cmd
         .args([
             "fetch",
@@ -1926,7 +1935,7 @@ fn run_json_fetch(cmd: &mut Command, response: Vec<u8>, extra: &[&str]) -> std::
         ])
         .args(extra)
         .arg(format!("{PROXY_TEST_ORIGIN}/doc.txt"))
-        .timeout(PROXY_COMMAND_TIMEOUT)
+        .timeout(budget)
         .output()
         .expect("run nab");
     wait_for_test_proxy(&proxy_result);
@@ -2112,6 +2121,22 @@ fn an_explicit_upgrade_on_a_fresh_install_whose_report_cannot_be_written_creates
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(!stamp.exists(), "no stamp after a failed report");
+}
+
+#[test]
+fn a_loaded_host_slowing_the_proxy_does_not_get_the_fetch_killed() {
+    // The proxy holds its reply for longer than the old 25 s command timeout,
+    // as a gate host at several times its usual load does. The child must be
+    // left to finish, not killed (exit status 9).
+    let output = run_json_fetch_held(
+        &mut nab(),
+        text_response(b"hello", false),
+        &[],
+        Duration::from_secs(27),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("hello"), "the proxy's payload: {stdout}");
 }
 
 #[test]

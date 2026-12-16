@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><title>Release checklist | Bench Docs</title></head>
+<body>
+<nav><a href="/">Home</a> <a href="/docs">Docs</a> <a href="/about">About</a></nav>
+<main>
+<h1>Release checklist</h1>
+<p>BENCH-HTML-DIRECT-MARKER: every release is cut from a tagged commit, and the person who tags it also writes the announcement.</p>
+<h2>Before tagging</h2>
+<ul>
+<li>Run the full test suite on the release branch.</li>
+<li>Check that the changelog names every user-visible change.</li>
+</ul>
+<h2>Example</h2>
+<pre><code class="language-sh">git tag -a v1.2.3 -m "release"
+git push origin v1.2.3
+</code></pre>
+<table>
+<tr><th>Step</th><th>Owner</th></tr>
+<tr><td>Tag</td><td>Release manager</td></tr>
+<tr><td>Announce</td><td>Release manager</td></tr>
+</table>
+</main>
+<footer><p>Cookie settings and privacy policy</p></footer>
+</body>
+</html>

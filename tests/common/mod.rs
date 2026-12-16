@@ -10,6 +10,8 @@ use std::path::Path;
 use assert_cmd::Command;
 use tempfile::TempDir;
 
+pub mod bench;
+
 pub fn net_tests_enabled() -> bool {
     net_tests_enabled_for(std::env::var_os("NAB_NET_TESTS").as_deref())
 }
