@@ -301,12 +301,19 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // `fetch_batch` with the same message. nab's own daily heartbeat is a
     // separate request, to nab's telemetry endpoint, not to the site.
     let is_head = cfg.method.eq_ignore_ascii_case("HEAD");
+    // A browser connects on its own, so a proxy, Tor or proxy variable would
+    // be ignored. The caller never asked for a browser on the automatic
+    // route: with a routing setting in force that route does not render, and
+    // the article is fetched like any page, through the proxy. An explicit
+    // `--render-dom` refuses instead.
+    let routing = proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env_var());
     let auto_article = !cfg.render
         && !cfg.interactive
         && !cfg.raw_html
         && !is_head
         && file_destination.is_none()
         && cfg.batch_file.is_none()
+        && routing.is_none()
         && nab::url_class::is_x_article_url(&cfg.url);
     // FETCH-STEP: render-dom
     if cfg.render_dom || auto_article {
@@ -314,6 +321,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             return Err(anyhow::anyhow!(
                 "--render-dom cannot be combined with --batch; render one URL at a time"
             ));
+        }
+        if cfg.render_dom {
+            browser_guard(routing.as_deref())?;
         }
         return cmd_fetch_render_dom(cfg).await;
     }
@@ -564,6 +574,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
         // Browser escape hatch.
         if matches!(cfg.waf_mode, WafMode::Browser) {
+            // The system browser connects on its own: stop here, before it opens.
+            browser_guard(
+                proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env_var()).as_deref(),
+            )?;
             diag!("   opening default browser for manual solve (60s)…");
             #[cfg(any(feature = "browser", feature = "browser-launcher"))]
             {
@@ -880,6 +894,7 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         ssrf_policy: cfg.ssrf_policy.clone(),
         reject_challenge: auto,
         detect_labyrinth: cfg.detect_labyrinth,
+        proxy_setting: proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env_var()),
     }
 }
 
@@ -921,10 +936,42 @@ const PROXY_ENV_VARS: [&str; 6] = [
 ];
 
 /// The first proxy environment variable that is set to something.
-fn proxy_env_var() -> Option<&'static str> {
+pub fn proxy_env_var() -> Option<&'static str> {
     PROXY_ENV_VARS
         .into_iter()
         .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+}
+
+/// The one guard in front of everything that starts or opens a browser (the
+/// CDP render, the DOM render and the manual-solve hand-off of
+/// `--waf-mode browser`): a browser opens its own connections, so a routing
+/// setting in force (`setting`, from [`proxy_setting`]) would be ignored and
+/// the caller's address would reach the site.
+///
+/// # Errors
+///
+/// Fails, naming the setting, when one is in force.
+pub fn browser_guard(setting: Option<&str>) -> Result<()> {
+    match setting {
+        Some(setting) => Err(anyhow::anyhow!(
+            "the browser render cannot honour {setting}: a browser connects to the site on its own and would show your address. To keep {setting}, repeat your command with only the browser option removed ({setting} stays in it); to use the browser, drop {setting}"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The routing setting a browser render would ignore, by name: `--proxy`,
+/// `--tor`, or the proxy variable `env` found in the environment. Chrome opens
+/// its own connections, so any of them would let the caller's address reach
+/// the site. The one check the render paths share.
+pub fn proxy_setting(proxy: Option<&str>, tor: bool, env: Option<&str>) -> Option<String> {
+    if proxy.is_some() {
+        Some("--proxy".to_string())
+    } else if tor {
+        Some("--tor".to_string())
+    } else {
+        env.map(str::to_string)
+    }
 }
 
 /// The proxy URL from the environment, by the same selection as
@@ -958,12 +1005,8 @@ fn render_blocker(
         flag("--data")
     } else if !cfg.custom_headers.is_empty() {
         flag("--add-header")
-    } else if cfg.proxy.is_some() {
-        flag("--proxy")
-    } else if cfg.tor {
-        flag("--tor")
-    } else if let Some(name) = proxy_env {
-        Some(name.to_string())
+    } else if let Some(setting) = proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env) {
+        Some(setting)
     } else if !cfg.cookies.eq_ignore_ascii_case("auto") {
         Some(format!("--cookies {}", cfg.cookies))
     } else if session_cookies {
@@ -2348,8 +2391,9 @@ const TOR_PROXY_URL: &str = nab::TOR_PROXY_URL;
 ///
 /// When `tor` is `true` the client is configured to route all traffic through
 /// the Tor SOCKS5 proxy at `127.0.0.1:9050`.  An explicit `proxy` value takes
-/// precedence over `tor` — they are mutually exclusive.  If Tor is unavailable
-/// a warning is emitted and the request proceeds without a proxy.
+/// precedence over `tor` — they are mutually exclusive.  If the client for the
+/// route cannot be built (Tor included) that is an error: there is never a
+/// fallback to a direct connection, which would show the caller's address.
 pub(super) fn build_client(
     no_redirect: bool,
     proxy: Option<&str>,
@@ -2361,21 +2405,26 @@ pub(super) fn build_client(
     } else {
         nab::Redirects::Follow
     };
+    build_client_via(
+        |route| AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, route),
+        proxy,
+        tor,
+    )
+}
+
+/// [`build_client`] with the client maker given, so the route it picks, and
+/// that a failed build is the end of it, can be tried with a maker that fails.
+fn build_client_via(
+    make: impl Fn(&nab::Route) -> Result<AcceleratedClient>,
+    proxy: Option<&str>,
+    tor: bool,
+) -> Result<AcceleratedClient> {
     let route = match proxy {
         Some(url) => nab::Route::Proxy(url.to_owned()),
         None if tor => nab::Route::Tor,
         None => nab::Route::Environment,
     };
-
-    match AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, &route) {
-        Err(e) if tor && proxy.is_none() => {
-            // Tor was requested but the client could not be built; warn and
-            // fall back to a direct connection so the caller still gets a result.
-            diag!("⚠️  Tor proxy unavailable ({e:#}); falling back to direct connection");
-            AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, &nab::Route::Direct)
-        }
-        built => built,
-    }
+    make(&route)
 }
 
 // Re-export from mod.rs for internal use.
@@ -3680,6 +3729,22 @@ mod tests {
             TOR_PROXY_URL.contains("127.0.0.1:9050"),
             "Tor proxy must target 127.0.0.1:9050; got: {TOR_PROXY_URL}"
         );
+    }
+
+    #[test]
+    fn tor_makes_exactly_one_attempt_on_the_tor_route_and_returns_its_error() {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let result = super::build_client_via(
+            |route| {
+                tried.borrow_mut().push(route.clone());
+                Err(anyhow::anyhow!("no tor"))
+            },
+            None,
+            true,
+        );
+        let error = result.err().expect("a failed Tor client is an error");
+        assert!(format!("{error:#}").contains("no tor"), "{error:#}");
+        assert_eq!(tried.into_inner(), vec![nab::Route::Tor]);
     }
 
     #[test]
