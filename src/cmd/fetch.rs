@@ -1819,6 +1819,12 @@ fn json_output(
     if let Some(note) = resp.cap_note {
         output["truncated"] = serde_json::json!(note);
     }
+    // The status, size and timing above are the fetch's; this says the content
+    // is the browser's render and what the browser saw.
+    if let Some(render) = resp.browser_render {
+        output["browser_render"] =
+            serde_json::json!({ "status": render.status, "bytes": render.bytes });
+    }
     if let Some(q) = resp.quality {
         output["confidence"] = serde_json::json!(q.confidence);
         output["quality"] = serde_json::to_value(q)?;
