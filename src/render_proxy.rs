@@ -2526,7 +2526,7 @@ mod tests {
         .await;
         assert!(!head.starts_with("HTTP/1.1 200"), "{head}");
         assert_no_dial(&calls);
-        assert!(first_lines(&seen).is_empty());
+        assert_eq!(first_lines(&seen), Vec::<String>::new());
     }
 
     /// `arm` returns only once everything admitted before it is gone: an open
