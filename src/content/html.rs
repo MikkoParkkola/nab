@@ -4484,19 +4484,45 @@ mod tests {
     }
 
     /// MIK-11406: the cleaner makes one pass per line. A line dense with
-    /// artefacts used to be copied once per removal.
+    /// artefacts used to be copied once per removal, so four times the
+    /// artefacts took sixteen times as long. No absolute time is asserted
+    /// (a loaded machine would flake): only that growth stays near linear.
     #[test]
     fn a_line_of_artefacts_is_cleaned_in_one_pass() {
-        let artefacts = "[](x)".repeat(100_000);
-        let line = format!("keep {artefacts} text ![](data:image/png;base64,AAAA) end");
-        let started = std::time::Instant::now();
-        let cleaned = clean_markdown_noise(&line);
-        assert_eq!(cleaned, "keep text  end");
+        fn best_of_three(count: usize) -> std::time::Duration {
+            let line = format!(
+                "keep {} text ![](data:image/png;base64,AAAA) end",
+                "[](x)".repeat(count)
+            );
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let cleaned = clean_markdown_noise(&line);
+                    let took = started.elapsed();
+                    assert_eq!(cleaned, "keep text  end");
+                    took
+                })
+                .min()
+                .expect("three runs")
+        }
+        let small = best_of_three(25_000);
+        let large = best_of_three(100_000);
+        // Linear is about 4x, the old loop about 16x; 10x is the line, with
+        // a floor so a very fast small run cannot fail it by noise.
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
+            large < small * 10 + std::time::Duration::from_millis(50),
+            "25k took {small:?}, 100k took {large:?}"
         );
+    }
+
+    /// MIK-11406, a decision on record: the cleaner no longer re-scans the
+    /// seam where a removal joins two parts. A `!` before a removed data
+    /// image and a `[](data:` after it used to join into a second data image
+    /// and vanish; now the second one is removed as an empty link and the
+    /// `!` stays.
+    #[test]
+    fn removal_seams_are_not_rescanned() {
+        assert_eq!(clean_markdown_noise("!![](data:a)[](data:b)"), "!");
     }
 
     #[test]
