@@ -5141,6 +5141,53 @@ mod emptied_section_tests {
     }
 
     #[test]
+    fn placeholder_wording_is_judged_on_the_mounts_combined_text() {
+        let split = "<html><head><script src=\"/main.js\"></script></head><body><div id=\"root\"><span>Loading</span><span>…</span></div></body></html>";
+        assert!(!mount_is_populated(split), "two spans, one placeholder");
+        let words =
+            "<html><body><div id=\"root\"><span>Please</span> <b>wait</b>...</div></body></html>";
+        assert!(!mount_is_populated(words));
+        let real = "<html><body><div id=\"root\"><span>Loading</span><span> dock prices</span></div></body></html>";
+        assert!(mount_is_populated(real), "a sentence is not a placeholder");
+    }
+
+    #[test]
+    fn hidden_text_does_not_populate_a_mount() {
+        for (name, inner) in [
+            (
+                "hidden attribute",
+                "<p hidden>Secret page text that is not shown.</p>",
+            ),
+            (
+                "hidden ancestor",
+                "<div hidden><p>Secret page text that is not shown.</p></div>",
+            ),
+            (
+                "closed dialog",
+                "<dialog><p>Secret page text that is not shown.</p></dialog>",
+            ),
+        ] {
+            let html = format!("<html><body><div id=\"root\">{inner}</div></body></html>");
+            assert!(!mount_is_populated(&html), "{name}");
+        }
+        let open = "<html><body><div id=\"root\"><dialog open><p>Welcome back, here is your page.</p></dialog></div></body></html>";
+        assert!(mount_is_populated(open), "an open dialog is shown");
+    }
+
+    #[test]
+    fn a_large_shell_with_only_a_loading_message_is_still_a_js_shell() {
+        let pad = "var chunk = 1;".repeat(2_000);
+        let html = format!(
+            "<html><head><script type=\"module\" src=\"/main.js\"></script><script>{pad}</script></head><body><div id=\"root\">Loading…</div></body></html>"
+        );
+        assert!(html.len() > 20_000);
+        assert!(
+            looks_like_js_shell(&html, "Loading…"),
+            "inline bundles inflate a rendered shell; the size is no evidence of content"
+        );
+    }
+
+    #[test]
     fn a_mount_holding_only_inert_or_placeholder_text_is_not_populated() {
         for (name, mount) in [
             (

@@ -4679,6 +4679,19 @@ mod tests {
     }
 
     #[test]
+    fn a_large_shell_whose_loading_message_only_changed_is_not_recovered() {
+        let pad = "var chunk = 1;".repeat(2_000);
+        let html = format!(
+            "<html><head><script type=\"module\" src=\"/main.js\"></script><script>{pad}</script></head><body><div id=\"root\">Loading…</div></body></html>"
+        );
+        let page = rendered_page("Loading…", &html);
+        assert!(
+            !render_recovered(&page, "Loading"),
+            "different loading text is not content"
+        );
+    }
+
+    #[test]
     fn a_short_readable_render_that_keeps_its_scripts_is_recovered() {
         let text = "A short readable page. ".repeat(12);
         let scripts = "var a = 1;".repeat(900);

@@ -1573,11 +1573,16 @@ pub(crate) mod tests {
     /// A new main-frame document that passes the hook: its 200 response
     /// pauses under `loader`, then it commits.
     fn admitted_document(loader: &str) -> Vec<Value> {
+        admitted_document_with_status(loader, 200)
+    }
+
+    /// [`admitted_document`] with the paused response's own HTTP status.
+    fn admitted_document_with_status(loader: &str, status: u16) -> Vec<Value> {
         let mut pause = paused_request(
             &format!("doc-{loader}"),
             RENDERED_URL,
             "Document",
-            Some(200),
+            Some(status),
             None,
         );
         pause["params"]["networkId"] = json!(loader);
@@ -2863,7 +2868,7 @@ pub(crate) mod tests {
         // loader-2 passes the hook and commits once, during the first DOM
         // read: the DOM returned must be the second read's, loader-2's.
         let script = Peer {
-            before_dom: admitted_document("loader-2"),
+            before_dom: admitted_document_with_status("loader-2", 503),
             numbered_reads: true,
             ..Peer::default()
         };
@@ -2878,6 +2883,10 @@ pub(crate) mod tests {
         assert_eq!(
             rendered.title, "read-2",
             "the first document's DOM was returned"
+        );
+        assert_eq!(
+            rendered.status, 503,
+            "the status is the document that was read, not the first one's"
         );
     }
 
