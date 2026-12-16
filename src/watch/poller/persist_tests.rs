@@ -192,3 +192,41 @@ async fn bounded_runs_at_most_the_limit_at_a_time() {
     assert_eq!(yielded, 40);
     assert!(peak.load(Ordering::SeqCst) <= 4, "more than 4 ran at once");
 }
+
+/// RED: fails on the code it follows (a failed persist still hands back the
+/// watch with the snapshot that was never saved, and the new validators).
+#[test]
+fn a_failed_persist_returns_the_watch_it_was_given() {
+    let storage_dir = tempfile::tempdir().unwrap();
+    let blocked = tempfile::tempdir().unwrap();
+    let snapshots = blocked.path().join("snapshots");
+    std::fs::write(&snapshots, b"in the way").unwrap();
+    let given = watch("persist02");
+
+    let result = changed(given.clone(), &snapshots).persist(storage_dir.path(), &snapshots);
+
+    assert!(
+        result.updated_watch.snapshots.is_empty(),
+        "the result names a snapshot that was never saved"
+    );
+    assert_eq!(result.updated_watch.last_check_at, given.last_check_at);
+}
+
+/// RED: fails on the code it follows (the "already reported" marker is set by
+/// the handler, before anything is committed, so a second uncommitted outcome
+/// is quiet).
+#[test]
+fn an_uncommitted_robots_outcome_marks_nothing() {
+    let url = "https://x.test/private";
+    let w = watch("robots77");
+
+    let first = handle_robots_skip(w.clone(), url, Reason::Disallowed);
+    assert!(matches!(first.result.event, WatchEvent::Error { .. }));
+    let second = handle_robots_skip(w, url, Reason::Disallowed);
+
+    assert!(
+        matches!(second.result.event, WatchEvent::Error { .. }),
+        "the first outcome was never committed, so it is reported again: {:?}",
+        second.result.event
+    );
+}
