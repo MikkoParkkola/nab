@@ -100,6 +100,15 @@ enum BlockKind {
     Html,
 }
 
+/// A reference link inside a block and the definition it uses.
+#[derive(Debug, Clone)]
+struct Use {
+    /// Byte offset of the link inside the block's text.
+    at: usize,
+    /// Where the definition sits in the whole document.
+    definition: std::ops::Range<usize>,
+}
+
 /// A single contiguous markdown block.
 #[derive(Debug, Clone)]
 struct Block {
@@ -109,6 +118,9 @@ struct Block {
     kind: BlockKind,
     /// Position in the original document (0-based block index).
     doc_order: usize,
+    /// The reference definitions this block's links need. They are not blocks
+    /// of their own: a kept block brings the ones it uses, at the end.
+    uses: Vec<Use>,
 }
 
 /// Result of [`truncate_to_budget`].
@@ -206,7 +218,7 @@ pub fn truncate_to_budget(markdown: &str, max_tokens: Option<usize>) -> BudgetRe
     }
 
     let blocks = parse_blocks(markdown);
-    let selected = select_blocks(&blocks, budget);
+    let selected = select_blocks(&blocks, markdown, budget);
     build_output(&selected, &blocks, total_tokens, budget)
 }
 
@@ -221,44 +233,82 @@ fn parse_blocks(markdown: &str) -> Vec<Block> {
     use pulldown_cmark::{Event, Options, Parser, Tag};
 
     let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let parser = Parser::new_ext(markdown, options);
+    // Where each reference definition sits, to find the ones a block uses.
+    let refs = parser.reference_definitions().clone();
     let mut blocks = Vec::new();
     let mut depth = 0usize;
-    for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
-        let kind = match event {
+    // The open top-level block: its kind, source range and the definitions
+    // its links use.
+    let mut open: Option<(BlockKind, std::ops::Range<usize>, Vec<Use>)> = None;
+    for (event, range) in parser.into_offset_iter() {
+        match event {
             Event::Start(tag) => {
                 depth += 1;
-                if depth > 1 {
-                    continue;
-                }
-                match tag {
-                    Tag::Heading { level, .. } => BlockKind::Heading(level as u8),
-                    Tag::CodeBlock(_) => BlockKind::CodeBlock,
-                    Tag::Table(_) => BlockKind::Table,
-                    Tag::BlockQuote(_) => BlockKind::Blockquote,
-                    Tag::List(_) => BlockKind::ListItem,
-                    Tag::MetadataBlock(_) => BlockKind::FrontMatter,
-                    Tag::HtmlBlock => BlockKind::Html,
-                    _ => BlockKind::Paragraph,
+                if depth == 1 {
+                    let kind = match tag {
+                        Tag::Heading { level, .. } => BlockKind::Heading(level as u8),
+                        Tag::CodeBlock(_) => BlockKind::CodeBlock,
+                        Tag::Table(_) => BlockKind::Table,
+                        Tag::BlockQuote(_) => BlockKind::Blockquote,
+                        Tag::List(_) => BlockKind::ListItem,
+                        Tag::MetadataBlock(_) => BlockKind::FrontMatter,
+                        Tag::HtmlBlock => BlockKind::Html,
+                        _ => BlockKind::Paragraph,
+                    };
+                    open = Some((kind, range, Vec::new()));
+                } else if let Tag::Link { id, .. } | Tag::Image { id, .. } = tag
+                    && !id.is_empty()
+                    && let Some(def) = refs.get(&id)
+                    && let Some((_, block, uses)) = open.as_mut()
+                {
+                    uses.push(Use {
+                        at: range.start.saturating_sub(block.start),
+                        definition: def.span.clone(),
+                    });
                 }
             }
             Event::End(_) => {
                 depth = depth.saturating_sub(1);
-                continue;
+                if depth == 0
+                    && let Some((kind, range, uses)) = open.take()
+                {
+                    push_block(&mut blocks, markdown, kind, range, uses);
+                }
             }
-            Event::Rule if depth == 0 => BlockKind::HorizontalRule,
-            _ => continue,
-        };
-        let text = markdown[range].trim_end_matches(['\n', '\r']);
-        if text.trim().is_empty() {
-            continue;
+            Event::Rule if depth == 0 => {
+                push_block(
+                    &mut blocks,
+                    markdown,
+                    BlockKind::HorizontalRule,
+                    range,
+                    vec![],
+                );
+            }
+            _ => {}
         }
-        blocks.push(Block {
-            text: text.to_string(),
-            kind,
-            doc_order: blocks.len(),
-        });
     }
     blocks
+}
+
+/// Add the block at `range` of `markdown`, unless it is blank.
+fn push_block(
+    blocks: &mut Vec<Block>,
+    markdown: &str,
+    kind: BlockKind,
+    range: std::ops::Range<usize>,
+    uses: Vec<Use>,
+) {
+    let text = markdown[range].trim_end_matches(['\n', '\r']);
+    if text.trim().is_empty() {
+        return;
+    }
+    blocks.push(Block {
+        text: text.to_string(),
+        kind,
+        doc_order: blocks.len(),
+        uses,
+    });
 }
 
 // ── Priority assignment ───────────────────────────────────────────────────────
@@ -301,7 +351,7 @@ fn assign_priorities(blocks: &[Block]) -> Vec<Priority> {
 /// from the budget, the first heading and paragraph included.
 ///
 /// Returns blocks in their original document order.
-fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
+fn select_blocks<'a>(blocks: &'a [Block], source: &'a str, budget: usize) -> Vec<Cow<'a, str>> {
     let priorities = assign_priorities(blocks);
     let max_bytes = budget * CHARS_PER_TOKEN;
     let heading_cap = max_bytes * HEADING_BUDGET_PERCENT / 100;
@@ -310,9 +360,12 @@ fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
     let mut order: Vec<usize> = (0..blocks.len()).collect();
     order.sort_by_key(|&i| (priorities[i], blocks[i].doc_order));
 
-    // Bytes of the joined text so far: block bytes plus two per join.
+    // Bytes of the joined text so far: block bytes plus two per join. The
+    // reference definitions the kept blocks use come after them as one more
+    // block, charged through `Definitions`.
     let mut total = 0usize;
     let mut kept = 0usize;
+    let mut defs = Definitions::new(source);
     let mut heading_used = 0usize;
     let mut included = vec![false; blocks.len()];
     let mut title: Option<(usize, String)> = None;
@@ -326,10 +379,10 @@ fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
         first_heading_seen |= is_title;
         let join = if kept == 0 { 0 } else { SEPARATOR_CHARS };
 
-        if is_title && total + join + len > max_bytes {
+        if is_title && total + join + len + defs.cost_with(&block.uses) > max_bytes {
             // The title does not fit whole: plain, escaped text within the
             // room and the heading allowance, or nothing.
-            let room = (max_bytes.saturating_sub(total + join)).min(heading_cap);
+            let room = (max_bytes.saturating_sub(total + join + defs.cost())).min(heading_cap);
             if let Some(text) = title_cut(&block.text, room) {
                 total += join + text.len();
                 kept += 1;
@@ -338,16 +391,18 @@ fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
             }
             continue;
         }
-        if total + join + len > max_bytes {
+        // A block that cannot bring its definitions along is skipped.
+        if total + join + len + defs.cost_with(&block.uses) > max_bytes {
             continue;
         }
-        if is_heading && !is_title {
-            if heading_used + len > heading_cap {
+        if is_heading {
+            if !is_title && heading_used + len > heading_cap {
                 continue;
             }
             heading_used += len;
         }
         included[idx] = true;
+        defs.add(&block.uses);
         total += join + len;
         kept += 1;
     }
@@ -358,32 +413,114 @@ fn select_blocks(blocks: &[Block], budget: usize) -> Vec<Cow<'_, str>> {
     // HTML are kept whole or dropped whole. Output is verbatim source blocks
     // in source order, plus at most this one paragraph prefix.
     let join = if kept == 0 { 0 } else { SEPARATOR_CHARS };
-    let fill_room = max_bytes.saturating_sub(total + join) / CHARS_PER_TOKEN;
+    let fill_room = max_bytes.saturating_sub(total + join + defs.cost()) / CHARS_PER_TOKEN;
 
-    let mut partial: Option<(usize, String)> = None;
+    let mut partial: Option<(usize, String, Vec<Use>)> = None;
     if fill_room > MIN_FILL_TOKENS {
         for &idx in &order {
             if included[idx] || !matches!(blocks[idx].kind, BlockKind::Paragraph) {
                 continue;
             }
-            if let Some(text) = split_prefix(&blocks[idx].text, fill_room) {
-                partial = Some((idx, text));
-                break;
+            let Some(text) = split_prefix(&blocks[idx].text, fill_room) else {
+                continue;
+            };
+            // The links the prefix still holds bring their definitions.
+            let uses: Vec<Use> = blocks[idx]
+                .uses
+                .iter()
+                .filter(|u| u.at < text.len())
+                .cloned()
+                .collect();
+            if total + join + text.len() + defs.cost_with(&uses) > max_bytes {
+                continue;
             }
+            partial = Some((idx, text, uses));
+            break;
         }
     }
+    if let Some((_, _, uses)) = &partial {
+        defs.add(uses);
+    }
 
-    // Return in document order.
-    blocks
+    // Return in document order, the definitions last.
+    let mut out: Vec<Cow<'a, str>> = blocks
         .iter()
         .enumerate()
         .filter_map(|(i, b)| match (&partial, &title) {
-            (Some((pi, text)), _) if *pi == i => Some(Cow::Owned(text.clone())),
+            (Some((pi, text, _)), _) if *pi == i => Some(Cow::Owned(text.clone())),
             (_, Some((ti, text))) if *ti == i => Some(Cow::Owned(text.clone())),
             _ if included[i] => Some(Cow::Borrowed(b.text.as_str())),
             _ => None,
         })
-        .collect()
+        .collect();
+    if let Some(text) = defs.text() {
+        out.push(Cow::Owned(text));
+    }
+    out
+}
+
+/// The reference definitions the kept blocks use, in document order. They are
+/// emitted as one block after the kept blocks, so a kept link still resolves.
+struct Definitions<'a> {
+    source: &'a str,
+    /// Start of the definition in the source, and its range.
+    kept: std::collections::BTreeMap<usize, std::ops::Range<usize>>,
+}
+
+impl<'a> Definitions<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            kept: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn slice(&self, range: &std::ops::Range<usize>) -> &'a str {
+        self.source[range.clone()].trim_end()
+    }
+
+    /// Bytes the definitions take as one block after the kept blocks: their
+    /// text, a line break between them and the join in front.
+    fn cost(&self) -> usize {
+        Self::cost_of(self.kept.values().map(|r| self.slice(r).len()))
+    }
+
+    /// [`Self::cost`] once `uses` are added.
+    fn cost_with(&self, uses: &[Use]) -> usize {
+        let mut all = self.kept.clone();
+        for u in uses {
+            all.entry(u.definition.start)
+                .or_insert_with(|| u.definition.clone());
+        }
+        Self::cost_of(all.values().map(|r| self.slice(r).len()))
+    }
+
+    fn cost_of(lens: impl Iterator<Item = usize>) -> usize {
+        let (count, sum) = lens.fold((0usize, 0usize), |(c, s), l| (c + 1, s + l));
+        if count == 0 {
+            0
+        } else {
+            sum + (count - 1) + SEPARATOR_CHARS
+        }
+    }
+
+    fn add(&mut self, uses: &[Use]) {
+        for u in uses {
+            self.kept
+                .entry(u.definition.start)
+                .or_insert_with(|| u.definition.clone());
+        }
+    }
+
+    fn text(&self) -> Option<String> {
+        (!self.kept.is_empty()).then(|| {
+            self.kept
+                .values()
+                .map(|r| self.slice(r))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
 }
 
 /// A heading shown as plain text when it does not fit whole: the leading `#`
@@ -1239,6 +1376,55 @@ mod tests {
 
         assert!(!cut.contains("[one"), "{cut:?}");
         assert!(cut.ends_with("start"), "{cut:?}");
+    }
+
+    /// MIK-11379 seat finding B: a kept link brings its reference definition
+    /// along, as one block at the end, and a block whose definition cannot fit
+    /// is skipped rather than left with a dead link.
+    #[test]
+    fn a_kept_reference_link_keeps_its_definition() {
+        let filler = "unrelated words that fill the document out. ".repeat(40);
+        let doc = format!(
+            "# T\n\nSee [the docs][id] for details.\n\n{filler}\n\n[id]: /target \"Title\"\n\n[other]: /unused"
+        );
+
+        let result = truncate_to_budget(&doc, Some(40));
+
+        assert!(result.truncated);
+        assert!(
+            result.markdown.contains("[the docs][id]"),
+            "{:?}",
+            result.markdown
+        );
+        assert!(
+            result.markdown.ends_with("[id]: /target \"Title\""),
+            "{:?}",
+            result.markdown
+        );
+        assert!(
+            !result.markdown.contains("/unused"),
+            "{:?}",
+            result.markdown
+        );
+        assert!(estimate_tokens(&result.markdown) <= 40);
+    }
+
+    #[test]
+    fn a_block_whose_definition_cannot_fit_is_skipped() {
+        let long_target = "a".repeat(100);
+        let doc = format!(
+            "# T\n\nSee [x][id].\n\n{}\n\n[id]: /{long_target}",
+            "other words here ".repeat(30)
+        );
+
+        // 8 tokens hold `# T` and `See [x][id].` but not the 104-byte definition.
+        let result = truncate_to_budget(&doc, Some(8));
+
+        assert!(
+            !result.markdown.contains("[x][id]"),
+            "{:?}",
+            result.markdown
+        );
     }
 
     #[test]

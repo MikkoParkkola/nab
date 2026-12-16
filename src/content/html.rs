@@ -3079,6 +3079,16 @@ mod tests {
         assert_eq!(clean_markdown_noise(noisy), "one\n\ntwo");
     }
 
+    /// MIK-11379 seat note O: collapsing runs of blank lines never reaches
+    /// code. A `<pre>` block is one placeholder line while the converters run
+    /// and comes back byte for byte, blank runs included.
+    #[test]
+    fn collapsing_blank_runs_leaves_code_blocks_verbatim() {
+        let html = "<html><body><p>before</p><pre><code>x\n\n\n\ny\n\n\nz</code></pre><p>after</p></body></html>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("x\n\n\n\ny\n\n\nz"), "{md:?}");
+    }
+
     #[test]
     fn a_split_link_inside_a_code_fence_is_left_alone() {
         let md = "```\n[\n](https://example.com/x)\n```";
