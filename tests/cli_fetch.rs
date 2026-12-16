@@ -2626,3 +2626,35 @@ fn a_header_is_screened_only_in_the_format_that_prints_it() {
         );
     }
 }
+
+/// What `nab fetch <url>` wrote to stderr when the test proxy answers every
+/// request with a small page.
+fn fetch_stderr_for(url: &str) -> String {
+    let (proxy_url, proxy_result) = spawn_test_proxy(
+        html_response("<html><body><p>Hello.</p></body></html>"),
+        |_| {},
+    );
+    let output = nab()
+        .env_remove("NAB_BROWSER_CDP_WS")
+        .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
+        .arg(&proxy_url)
+        .arg(url)
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .output()
+        .expect("nab runs");
+    wait_for_test_proxy(&proxy_result);
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// MIK-8749 AC1: a fetch of a host written to look like a well-known domain
+/// warns on stderr, naming the real domain; a plain IDN does not.
+#[test]
+fn fetch_warns_when_the_host_imitates_a_well_known_domain() {
+    let warned = fetch_stderr_for("http://xn--pple-43d.com/login");
+    assert!(warned.contains("apple.com"), "no warning: {warned}");
+    let quiet = fetch_stderr_for("http://xn--bcher-kva.example/");
+    assert!(
+        !quiet.contains("look like"),
+        "warned on a plain IDN: {quiet}"
+    );
+}

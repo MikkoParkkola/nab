@@ -663,4 +663,35 @@ mod layer1_tests {
         assert_eq!(erase_ranges("abcd", &[0..2, 1..3]), "   d");
         assert_eq!(erase_ranges("abcd", &[]), "abcd");
     }
+
+    /// MIK-8749 AC1: a fetch of a host written to look like a well-known
+    /// domain gets a notice naming the real domain, in the screen's own
+    /// notice list, and the text is left as it was.
+    #[test]
+    fn a_lookalike_url_adds_a_notice_naming_the_real_domain() {
+        // "xn--pple-43d.com" is apple.com with a Cyrillic first letter.
+        let screened =
+            screen_server_text("Hello.", "t", "https://xn--pple-43d.com/login", REDACT).unwrap();
+        assert_eq!(screened.text, "Hello.");
+        let notice = screened.notices.join("\n");
+        assert!(notice.contains("apple.com"), "{notice}");
+        assert!(
+            !notice.contains("xn--"),
+            "the host is server text: {notice}"
+        );
+    }
+
+    /// A plain IDN, the real domain and a subdomain of it say nothing.
+    #[test]
+    fn a_url_that_imitates_nothing_adds_no_notice() {
+        for url in [
+            "https://xn--bcher-kva.example/",
+            "https://id.apple.com/",
+            "https://example.org/",
+            "not a url",
+        ] {
+            let screened = screen_server_text("Hello.", "t", url, REDACT).unwrap();
+            assert!(screened.notices.is_empty(), "{url}: {:?}", screened.notices);
+        }
+    }
 }
