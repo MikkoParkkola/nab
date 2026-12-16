@@ -400,6 +400,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                     cfg.output_file.as_deref(),
                     cfg.links,
                     cfg.max_body,
+                    Some(&cfg.url),
                 )?;
                 return Ok(());
             }
@@ -447,6 +448,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 cfg.output_file.as_deref(),
                 cfg.links,
                 cfg.max_body,
+                Some(&cfg.url),
             )?;
             return Ok(());
         }
@@ -1460,6 +1462,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
         cfg.output_file.as_deref(),
         cfg.links,
         cfg.max_body,
+        Some(&cfg.url),
     )?;
     Ok(())
 }
@@ -2095,7 +2098,13 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
             if let Some((path, bytes)) = saved {
                 write_stdout_line(&format!("💾 Saved {bytes} bytes to {}", path.display()))?;
             } else if prints_body {
-                output_body(resp.body_text, out_path, cfg.links, cfg.max_body)?;
+                output_body(
+                    resp.body_text,
+                    out_path,
+                    cfg.links,
+                    cfg.max_body,
+                    Some(&cfg.url),
+                )?;
             }
         }
         OutputFormat::Json => {
@@ -2141,7 +2150,13 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
                     path.display()
                 ))?;
             } else if prints_body {
-                output_body(resp.body_text, out_path, cfg.links, cfg.max_body)?;
+                output_body(
+                    resp.body_text,
+                    out_path,
+                    cfg.links,
+                    cfg.max_body,
+                    Some(&cfg.url),
+                )?;
             }
         }
     }

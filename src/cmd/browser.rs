@@ -228,7 +228,7 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
                 resp.html_bytes,
                 resp.elapsed.as_secs_f64() * 1000.0
             ))?;
-            output_body(resp.markdown, out_path, false, cfg.max_body)?;
+            output_body(resp.markdown, out_path, false, cfg.max_body, None)?;
         }
         OutputFormat::Json => {
             let output = json!({
@@ -268,7 +268,7 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
                 resp.conversion_elapsed_ms
             ))?;
             write_stdout_line(&format!("\n📄 Body: {} bytes", resp.html_bytes))?;
-            output_body(resp.markdown, out_path, false, cfg.max_body)?;
+            output_body(resp.markdown, out_path, false, cfg.max_body, None)?;
         }
     }
     Ok(())
