@@ -230,6 +230,7 @@ where
 /// The HTML pipeline: the markdown, and the headings it kept with their
 /// section emptied (see [`emptied_sections`]). The headings are only computed
 /// when the markdown came from this HTML, not from an SPA candidate or Jina.
+/// Code blocks are recovered one by one (see [`md_blocks::restore_code_blocks`]).
 fn convert_html_with_sources<S, F>(
     html: &str,
     url: Option<&str>,
@@ -241,29 +242,8 @@ where
     S: Fn(&str) -> Option<spa_extract::SpaCandidate>,
     F: Fn(&str) -> Option<String>,
 {
-    match convert_html_once(html, url, options, &spa_extractor, &jina_fetcher) {
-        Some(done) => done,
-        // A code placeholder could not be decoded: convert again with the
-        // stock `<pre>` handling, so no code is ever dropped.
-        None => md_blocks::with_stock_pre(|| {
-            convert_html_once(html, url, options, &spa_extractor, &jina_fetcher).unwrap_or_default()
-        }),
-    }
-}
-
-/// One pass of the pipeline. `None` when a code placeholder was damaged on the
-/// way (see [`md_blocks::restore_code_blocks`]).
-fn convert_html_once<S, F>(
-    html: &str,
-    url: Option<&str>,
-    options: HtmlConversionOptions,
-    spa_extractor: &S,
-    jina_fetcher: &F,
-) -> Option<(String, Vec<String>)>
-where
-    S: Fn(&str) -> Option<spa_extract::SpaCandidate>,
-    F: Fn(&str) -> Option<String>,
-{
+    let spa_extractor = &spa_extractor;
+    let jina_fetcher = &jina_fetcher;
     // The converter's marker characters never come from the page.
     let html = md_blocks::without_marker_chars(html);
     let html = html.as_ref();
@@ -285,7 +265,7 @@ where
         if spa.source == spa_extract::SpaSource::Framework
             && !is_thin_content(html.len(), spa.text.len())
         {
-            return Some((spa.text.clone(), Vec::new()));
+            return (spa.text.clone(), Vec::new());
         }
 
         tracing::debug!(
@@ -304,6 +284,7 @@ where
     // text node first (see `readability::extract_article`).
     // Try readability extraction with real URL (or fallback placeholder)
     let effective_url = url.unwrap_or("https://example.com");
+    let readability_start = md_blocks::block_count();
     let readability =
         readability::extract_article_marked(&cleaned_html, effective_url).map(|article| {
             (
@@ -313,7 +294,12 @@ where
         });
 
     // Direct html2md on cleaned HTML (preserves tables, lists, etc.)
+    let direct_start = md_blocks::block_count();
     let direct_md = html_to_markdown_raw(&cleaned_html);
+    // Each conversion owns the code blocks it stashed; only the picked one's
+    // blocks are restored below.
+    let readability_blocks = readability_start..direct_start;
+    let direct_blocks = direct_start..md_blocks::block_count();
     // Sizes are measured on the markdown as it will be, code included.
     let direct_len = md_blocks::restored_len(&direct_md);
     let direct_exceeds_budget = exceeds_token_budget(&direct_md, options.max_output_tokens);
@@ -344,14 +330,14 @@ where
         spa_len = spa_candidate.as_ref().map(|spa| spa.text.len()),
         "html selection"
     );
-    let markdown = match (pick, readability) {
-        (HtmlPick::Readability, Some((r_md, _))) => r_md,
-        _ => direct_md,
+    let (markdown, owned) = match (pick, readability) {
+        (HtmlPick::Readability, Some((r_md, _))) => (r_md, readability_blocks),
+        _ => (direct_md, direct_blocks),
     };
 
     // Post-process: strip markdown noise from html2md output, then put the
     // code blocks back; from here on the markdown is the text the reader gets.
-    let markdown = clean_and_restore(&markdown)?;
+    let markdown = md_blocks::restore_code_blocks(&clean_markdown_noise(&markdown), owned);
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -374,7 +360,7 @@ where
 
         // Opt-in fallback: Jina reader can render JS-heavy pages.
         if let Some(jina_md) = jina_recovery(&options, url, jina_fetcher) {
-            return Some((jina_md, Vec::new()));
+            return (jina_md, Vec::new());
         }
 
         // Remote fallback either wasn't enabled, had no URL, or failed.
@@ -395,7 +381,7 @@ where
     } else {
         emptied_sections(&cleaned_html, &markdown)
     };
-    Some((markdown, emptied))
+    (markdown, emptied)
 }
 
 /// Let an SPA candidate replace the HTML result when it should.
@@ -1099,8 +1085,7 @@ fn exceeds_token_budget(markdown: &str, max_tokens: Option<usize>) -> bool {
     let Some(max_tokens) = max_tokens.filter(|max| *max > 0) else {
         return false;
     };
-    let text = md_blocks::restore_code_blocks(markdown);
-    let tokens = budget::estimate_tokens(text.as_deref().unwrap_or(markdown));
+    let tokens = md_blocks::restored_len(markdown).div_ceil(budget::CHARS_PER_TOKEN);
     if tokens > max_tokens {
         tracing::debug!(
             direct_tokens = tokens,
@@ -1109,19 +1094,6 @@ fn exceeds_token_budget(markdown: &str, max_tokens: Option<usize>) -> bool {
         );
     }
     tokens > max_tokens
-}
-
-/// Strip markdown noise from html2md output (code blocks still tokens), then
-/// restore the code blocks. `None` when a clean-up removed a token or a token
-/// cannot be restored: code would be lost, so the caller converts again with
-/// the stock `<pre>` handling.
-fn clean_and_restore(markdown: &str) -> Option<String> {
-    let emitted = md_blocks::token_count(markdown);
-    let cleaned = clean_markdown_noise(markdown);
-    if md_blocks::token_count(&cleaned) != emitted {
-        return None;
-    }
-    md_blocks::restore_code_blocks(&cleaned)
 }
 
 /// Strip common markdown noise produced by html2md.
@@ -1743,9 +1715,7 @@ pub(crate) fn handlers() -> Handlers {
     for tag in ["script", "style"] {
         custom.insert(tag.into(), Box::new(|| Dropped));
     }
-    if !md_blocks::stock_pre() {
-        custom.insert("pre".into(), Box::new(|| md_blocks::CodeBlock));
-    }
+    custom.insert("pre".into(), Box::new(|| md_blocks::CodeBlock));
     for (tag, level) in [("h3", 3), ("h4", 4), ("h5", 5), ("h6", 6)] {
         custom.insert(tag.into(), Box::new(move || md_blocks::Heading { level }));
     }

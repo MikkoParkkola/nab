@@ -46,7 +46,7 @@ thread_local! {
 
 /// The code blocks of one conversion. Entering a scope sets the table aside,
 /// dropping it puts the earlier table back: a table never reaches the next
-/// page, the stock-fallback rerun or a nested conversion.
+/// page or a nested conversion.
 pub(crate) struct Scope(Vec<Block>);
 
 impl Scope {
@@ -154,19 +154,6 @@ pub(crate) fn strip_block_prefixes(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Whether `markdown` holds each stashed block's token exactly once, and no
-/// other token.
-fn tokens_match_table(markdown: &str) -> bool {
-    let Some(mut found) = tokens(markdown) else {
-        return false;
-    };
-    found.sort_unstable();
-    found
-        .iter()
-        .copied()
-        .eq(0..BLOCKS.with(|b| b.borrow().len()))
-}
-
 /// The length `markdown` has once its tokens are restored. Size checks (thin
 /// content, source choice, token budget) use this, not the token length.
 pub(crate) fn restored_len(markdown: &str) -> usize {
@@ -223,7 +210,7 @@ pub(crate) fn keep_pre_newlines(document: &mut Html) {
 /// when there is one: gutters, line numbers and copy buttons around it stay
 /// out. `<br>` counts as a line break.
 pub(crate) fn normalize_pre_blocks(html: &str) -> Cow<'_, str> {
-    if stock_pre() || !html.to_ascii_lowercase().contains("<pre") {
+    if !html.to_ascii_lowercase().contains("<pre") {
         return Cow::Borrowed(html);
     }
     let mut document = Html::parse_document(html);
@@ -426,36 +413,50 @@ fn language_of(pre: &Handle) -> String {
         .unwrap_or_default()
 }
 
-/// Replace every token with a fenced block holding its exact text. The fence
-/// is one backtick longer than the longest run inside the text, so a fence
-/// line in a sample cannot end the block. A token on a quote or list line
-/// gives every line of its block the same prefix. `None` when a token is
-/// malformed or names no block: nothing is ever emitted with a code block
-/// missing, the caller converts again with the stock `<pre>` handling. In
-/// that stock mode there are no tokens, so the text passes through as it is.
-pub(crate) fn restore_code_blocks(markdown: &str) -> Option<String> {
-    if stock_pre() || !markdown.contains(OPEN) {
-        return Some(markdown.to_string());
-    }
-    let found = tokens(markdown)?;
-    // Each block appears once: a repeated index means a token was copied.
-    let mut distinct = found.clone();
-    distinct.sort_unstable();
-    distinct.dedup();
-    if distinct.len() != found.len() {
-        return None;
-    }
+/// Replace each token of `markdown` with a fenced block holding its exact
+/// text, and never fail. The fence is one backtick longer than the longest
+/// run inside the text, so a fence line in a sample cannot end the block. A
+/// token on a quote or list line gives every line of its block that prefix.
+/// `owned` is the range of table indices this conversion stashed.
+///
+/// A damaged token is handled on its own, never by converting again:
+/// - the first token of a block restores it in place; a repeat is removed;
+/// - a token that names no block of `owned`, or is not `OPEN digits CLOSE`,
+///   holds no code and is removed;
+/// - a block of `owned` whose token is not in the text is appended at the end.
+pub(crate) fn restore_code_blocks(markdown: &str, owned: std::ops::Range<usize>) -> String {
     let mut out = String::with_capacity(markdown.len());
     let mut rest = markdown;
-    for index in found {
-        let start = rest.find(OPEN)?;
+    let mut seen: Vec<usize> = Vec::new();
+    while let Some(start) = rest.find(OPEN) {
         let after = &rest[start + OPEN.len_utf8()..];
-        let end = after.find(CLOSE)?;
-        let (lang, text) = BLOCKS.with(|b| {
-            b.borrow()
-                .get(index)
-                .map(|block| (block.lang.clone(), block.text.clone()))
-        })?;
+        // Only `OPEN digits CLOSE` is a token; anything else loses just its OPEN.
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let index = after[digits..]
+            .starts_with(CLOSE)
+            .then(|| after[..digits].parse::<usize>().ok())
+            .flatten();
+        let Some(index) = index else {
+            out.push_str(&rest[..start]);
+            rest = after;
+            continue;
+        };
+        let after = &after[digits + CLOSE.len_utf8()..];
+        let block = (owned.contains(&index) && !seen.contains(&index))
+            .then(|| {
+                BLOCKS.with(|b| {
+                    b.borrow()
+                        .get(index)
+                        .map(|b| (b.lang.clone(), b.text.clone()))
+                })
+            })
+            .flatten();
+        let Some((lang, text)) = block else {
+            out.push_str(&rest[..start]);
+            rest = after;
+            continue;
+        };
+        seen.push(index);
         // Whatever precedes the token on its line (`> `, list indent) goes in
         // front of every line of the block.
         let line_start = rest[..start].rfind('\n').map_or(0, |i| i + 1);
@@ -469,13 +470,34 @@ pub(crate) fn restore_code_blocks(markdown: &str) -> Option<String> {
             out.push('\n');
             out.push_str(&block);
         }
-        rest = &after[end + CLOSE.len_utf8()..];
+        rest = after;
         if !rest.is_empty() && !rest.starts_with('\n') {
             out.push('\n');
         }
     }
     out.push_str(rest);
-    Some(out)
+    // A half token leaves its CLOSE behind; the page cannot supply one.
+    out.retain(|c| c != CLOSE);
+    for index in owned {
+        if seen.contains(&index) {
+            continue;
+        }
+        let Some((lang, text)) = BLOCKS.with(|b| {
+            b.borrow()
+                .get(index)
+                .map(|b| (b.lang.clone(), b.text.clone()))
+        }) else {
+            continue;
+        };
+        let kept = out.trim_end().len();
+        out.truncate(kept);
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&fenced(&lang, &text));
+        out.push('\n');
+    }
+    out
 }
 
 /// `block` with `prefix` in front of each line.
@@ -491,47 +513,18 @@ fn prefixed(block: &str, prefix: &str) -> String {
 }
 
 /// Run `convert` (which leaves code blocks as tokens) and restore them, in a
-/// scope of its own. A token that cannot be restored makes it run again in
-/// stock mode, with a log line.
-pub(crate) fn restoring(convert: impl Fn() -> String) -> String {
-    let restored = {
-        let _scope = Scope::enter();
-        let markdown = convert();
-        // Every stashed block is in the markdown exactly once.
-        if tokens_match_table(&markdown) {
-            restore_code_blocks(&markdown)
-        } else {
-            None
-        }
-    };
-    if let Some(done) = restored {
-        return done;
-    }
-    tracing::warn!(
-        "a code block token could not be restored; converting with stock <pre> handling"
-    );
-    with_stock_pre(convert)
+/// scope of its own. A damaged token is recovered block by block (see
+/// [`restore_code_blocks`]); the conversion never runs twice.
+pub(crate) fn restoring(convert: impl FnOnce() -> String) -> String {
+    let _scope = Scope::enter();
+    let markdown = convert();
+    restore_code_blocks(&markdown, 0..block_count())
 }
 
-thread_local! {
-    static STOCK_PRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether the conversion on this thread uses html2md's own `<pre>` handling.
-pub(crate) fn stock_pre() -> bool {
-    STOCK_PRE.with(std::cell::Cell::get)
-}
-
-/// Run `run` with the stock `<pre>` handling (no placeholders).
-pub(crate) fn with_stock_pre<R>(run: impl FnOnce() -> R) -> R {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            STOCK_PRE.with(|s| s.set(self.0));
-        }
-    }
-    let _reset = Reset(STOCK_PRE.with(|s| s.replace(true)));
-    run()
+/// How many code blocks the current table holds. A conversion notes it before
+/// and after it runs: the difference is the range of blocks it owns.
+pub(crate) fn block_count() -> usize {
+    BLOCKS.with(|b| b.borrow().len())
 }
 
 fn fenced(lang: &str, text: &str) -> String {
@@ -739,7 +732,7 @@ mod tests {
             "before\n{}\nafter",
             token(stash("rust".into(), text.into()))
         );
-        let out = restore_code_blocks(&md).unwrap();
+        let out = restore_code_blocks(&md, 0..block_count());
         assert_eq!(
             out,
             "before\n````rust\n  indented\n\n\ttab\n``` inner fence\n  trailing  \n````\nafter"
@@ -754,13 +747,13 @@ mod tests {
             token(stash(String::new(), "a\nb".into()))
         );
         assert_eq!(
-            restore_code_blocks(&md).unwrap(),
+            restore_code_blocks(&md, 0..block_count()),
             "> note\n> ```\n> a\n> b\n> ```\n> tail"
         );
     }
 
     #[test]
-    fn a_token_that_names_no_block_is_refused_not_dropped() {
+    fn a_token_that_names_no_block_is_removed_with_the_text_around_it_kept() {
         let _scope = Scope::enter();
         for bad in [
             format!("{OPEN}7{CLOSE}"),
@@ -768,7 +761,12 @@ mod tests {
             format!("{OPEN}no end"),
         ] {
             let md = format!("keep {bad} this");
-            assert_eq!(restore_code_blocks(&md), None, "{md:?}");
+            let out = restore_code_blocks(&md, 0..block_count());
+            assert!(!out.contains([OPEN, CLOSE]), "{out:?}");
+            assert!(
+                out.starts_with("keep ") && out.ends_with(" this"),
+                "{out:?}"
+            );
         }
     }
 
@@ -796,27 +794,6 @@ mod tests {
         // A reference that merely starts like one is left alone.
         assert_eq!(without_marker_chars("&#xFDD0A;"), "&#xFDD0A;");
         assert_eq!(without_marker_chars("&#64979; &#x41;"), "&#64979; &#x41;");
-    }
-
-    #[test]
-    fn a_repeated_token_is_refused() {
-        let _scope = Scope::enter();
-        let t = token(stash(String::new(), "x".into()));
-        assert_eq!(restore_code_blocks(&format!("{t}\n{t}")), None);
-    }
-
-    #[test]
-    fn a_missing_token_makes_restoring_run_again_in_stock_mode() {
-        let out = restoring(|| {
-            if stock_pre() {
-                return "stock".to_string();
-            }
-            // Two blocks are stashed, one token reaches the markdown.
-            let kept = token(stash(String::new(), "a".into()));
-            stash(String::new(), "b".into());
-            kept
-        });
-        assert_eq!(out, "stock");
     }
 
     #[test]
@@ -875,7 +852,6 @@ mod tests {
             "{md:?}"
         );
         assert!(md.contains("stray") && md.contains("text"), "{md:?}");
-        assert!(!stock_pre(), "stock mode leaked out of the conversion");
     }
 
     /// MIK-11406: a damaged token is recovered block by block, never by
@@ -984,19 +960,6 @@ mod tests {
             "{out:?}"
         );
         assert!(out.trim_end().ends_with("```"), "{out:?}");
-    }
-
-    #[test]
-    fn a_failed_restore_runs_the_conversion_again_in_stock_mode() {
-        let out = restoring(|| {
-            if stock_pre() {
-                "stock".to_string()
-            } else {
-                format!("{OPEN}9{CLOSE}")
-            }
-        });
-        assert_eq!(out, "stock");
-        assert!(!stock_pre());
     }
 
     #[test]
