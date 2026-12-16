@@ -160,10 +160,42 @@ fn render_without_a_proxy_still_reaches_the_browser() {
     assert!(cdp.connected(), "no proxy is set: the render must start");
 }
 
+/// The refusal every browser render gives for a routing setting it cannot
+/// honour, as the user reads it.
+fn refusal_text(setting: &str) -> String {
+    format!("the browser render cannot honour {setting}")
+}
+
+/// The endpoint the DOM renderer (`--render-dom`, an X Article) connects to:
+/// Chrome's debugging port on this machine. `None` when something else owns
+/// the port, in which case the connection check is skipped.
+struct DomEndpoint {
+    listener: Option<TcpListener>,
+}
+
+impl DomEndpoint {
+    fn watch() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:9222").ok();
+        if let Some(listener) = &listener {
+            listener.set_nonblocking(true).expect("nonblocking");
+        }
+        Self { listener }
+    }
+
+    fn assert_untouched(&self) {
+        if let Some(listener) = &self.listener {
+            assert!(
+                listener.accept().is_err(),
+                "the DOM renderer's port was contacted"
+            );
+        }
+    }
+}
+
 #[test]
 fn render_dom_with_a_proxy_flag_refuses_before_the_browser() {
-    let cdp = FakeCdp::start();
-    clean_command(&cdp.url())
+    let dom = DomEndpoint::watch();
+    clean_command("ws://127.0.0.1:9/devtools/browser/none")
         .args([
             "fetch",
             "--render-dom",
@@ -175,14 +207,32 @@ fn render_dom_with_a_proxy_flag_refuses_before_the_browser() {
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("--proxy"));
-    assert!(!cdp.connected(), "the browser endpoint was contacted");
+        .stderr(predicate::str::contains(refusal_text("--proxy")));
+    dom.assert_untouched();
+}
+
+#[test]
+fn render_dom_with_tor_refuses_before_the_browser() {
+    let dom = DomEndpoint::watch();
+    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+        .args([
+            "fetch",
+            "--render-dom",
+            "--cookies",
+            "none",
+            "--tor",
+            "http://93.184.216.34/",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(refusal_text("--tor")));
+    dom.assert_untouched();
 }
 
 #[test]
 fn render_dom_with_a_proxy_variable_refuses_before_the_browser() {
-    let cdp = FakeCdp::start();
-    clean_command(&cdp.url())
+    let dom = DomEndpoint::watch();
+    clean_command("ws://127.0.0.1:9/devtools/browser/none")
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .args([
             "fetch",
@@ -193,8 +243,76 @@ fn render_dom_with_a_proxy_variable_refuses_before_the_browser() {
         ])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("HTTPS_PROXY"));
-    assert!(!cdp.connected(), "the browser endpoint was contacted");
+        .stderr(predicate::str::contains(refusal_text("HTTPS_PROXY")));
+    dom.assert_untouched();
+}
+
+/// A listener standing in for the proxy: the run went through it when a
+/// connection is waiting.
+struct FakeProxy {
+    listener: TcpListener,
+}
+
+impl FakeProxy {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        Self { listener }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.listener.local_addr().expect("address"))
+    }
+
+    fn was_used(&self) -> bool {
+        // The run has ended; give a late connection no more than this.
+        for _ in 0..20 {
+            if self.listener.accept().is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+}
+
+#[test]
+fn an_x_article_with_a_proxy_goes_through_the_proxy_not_the_browser() {
+    let dom = DomEndpoint::watch();
+    let proxy = FakeProxy::start();
+    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+            &proxy.url(),
+            "https://x.com/i/article/1",
+        ])
+        .assert()
+        .failure();
+    dom.assert_untouched();
+    assert!(proxy.was_used(), "the fetch did not go through the proxy");
+}
+
+#[test]
+fn an_x_article_with_a_proxy_variable_goes_through_the_proxy_not_the_browser() {
+    let dom = DomEndpoint::watch();
+    let proxy = FakeProxy::start();
+    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+        .env("HTTPS_PROXY", proxy.url())
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "https://x.com/i/article/1",
+        ])
+        .assert()
+        .failure();
+    dom.assert_untouched();
+    assert!(proxy.was_used(), "the fetch did not go through the proxy");
 }
 
 #[test]
