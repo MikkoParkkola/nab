@@ -37,7 +37,7 @@ pub fn guard_fetch_output_with_config(
 
 /// Like [`guard_fetch_output`], also returning the notices for stderr: one line
 /// per change the screen made (bytes received and kept with the rules, a
-/// withheld line, a lookalike host or link). A notice can stand alone: a
+/// withheld line, a lookalike host). A notice can stand alone: a
 /// lookalike is reported with the body unchanged.
 ///
 /// # Errors
@@ -170,7 +170,6 @@ pub(crate) fn screen_server_text(
             "⚠️  This host is written to look like {domain} but is a different site; check the address before you trust it."
         ));
     }
-    notices.extend(lookalike_link_notice(body));
     let mut input = std::borrow::Cow::Borrowed(body);
     let mut injection_elsewhere = false;
     if !config.bypass {
@@ -207,31 +206,6 @@ pub(crate) fn screen_server_text(
     Ok(Screened {
         text: guarded.body,
         notices,
-    })
-}
-
-/// One notice for the anchors of a raw-HTML body whose host is written to pass
-/// for a well-known domain, naming each imitated domain once (never the host,
-/// which the page chose). A body with no anchor tag is not parsed.
-fn lookalike_link_notice(body: &str) -> Option<String> {
-    if !body.contains("<a ") && !body.contains("<A ") {
-        return None;
-    }
-    let anchors = scraper::Selector::parse("a[href]").ok()?;
-    let mut domains: Vec<&'static str> = scraper::Html::parse_document(body)
-        .select(&anchors)
-        .filter_map(|anchor| anchor.value().attr("href"))
-        .filter_map(|href| url::Url::parse(href.trim()).ok())
-        .filter_map(|link| link.host_str().and_then(super::lookalike::lookalike_of))
-        .collect();
-    let links = domains.len();
-    domains.sort_unstable();
-    domains.dedup();
-    (links > 0).then(|| {
-        format!(
-            "⚠️  {links} link(s) in this page are written to look like a well-known domain ({}) but lead to a different site.",
-            domains.join(", ")
-        )
     })
 }
 
@@ -717,36 +691,6 @@ mod layer1_tests {
             !notice.contains("xn--"),
             "the host is server text: {notice}"
         );
-    }
-
-    /// MIK-8749 AC1, link list: a page's anchors are read with the HTML
-    /// parser, and one notice names each imitated domain once.
-    #[test]
-    fn a_lookalike_link_in_a_page_adds_one_notice_naming_the_real_domain() {
-        let page = r#"<html><body>
-            <a href="http://xn--pple-43d.com/login">Sign in</a>
-            <a href="http://xn--pple-43d.com/again">again</a>
-            <a href="https://example.org/">fine</a>
-            <a href="/relative">relative</a>
-            <a>no href</a>
-        </body></html>"#;
-        let screened = screen_server_text(page, "t", "https://example.org/", REDACT).unwrap();
-        assert_eq!(screened.text, page);
-        let notice = screened.notices.join("\n");
-        assert!(notice.contains("apple.com"), "{notice}");
-        assert_eq!(notice.matches("apple.com").count(), 1, "{notice}");
-        assert!(
-            !notice.contains("xn--"),
-            "the host is server text: {notice}"
-        );
-    }
-
-    /// Links that imitate nothing say nothing.
-    #[test]
-    fn links_that_imitate_nothing_add_no_notice() {
-        let page = r#"<a href="https://id.apple.com/">a</a> <a href="http://xn--bcher-kva.example/">b</a>"#;
-        let screened = screen_server_text(page, "t", "https://example.org/", REDACT).unwrap();
-        assert!(screened.notices.is_empty(), "{:?}", screened.notices);
     }
 
     /// The notice is exactly this sentence: it names the imitated domain and

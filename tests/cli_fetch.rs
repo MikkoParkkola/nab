@@ -2660,31 +2660,3 @@ fn fetch_warns_when_the_host_imitates_a_well_known_domain() {
         "warned on a plain IDN: {quiet}"
     );
 }
-
-/// MIK-8749 AC1, link list: `nab fetch --links` on a page whose anchor points
-/// at a lookalike host warns on stderr, naming the real domain.
-#[test]
-fn fetch_links_warns_about_a_lookalike_link() {
-    let page = r#"<html><body><a href="http://xn--pple-43d.com/login">Sign in</a><a href="https://example.org/">ok</a></body></html>"#;
-    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(page), |_| {});
-    let output = nab()
-        .env_remove("NAB_BROWSER_CDP_WS")
-        .args([
-            "fetch",
-            "--cookies",
-            "none",
-            "--no-save",
-            "--links",
-            "--proxy",
-        ])
-        .arg(&proxy_url)
-        .arg(format!("{PROXY_TEST_ORIGIN}/page"))
-        .timeout(PROXY_COMMAND_TIMEOUT)
-        .output()
-        .expect("nab runs");
-    wait_for_test_proxy(&proxy_result);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("apple.com"), "no warning: {stderr}");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("(2 links)"), "the list changed: {stdout}");
-}
