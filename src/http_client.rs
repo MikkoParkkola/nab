@@ -1508,10 +1508,27 @@ impl AcceleratedClient {
         &self.client
     }
 
-    /// The client that never follows a redirect: for requests that carry a
-    /// credential, which must not be re-sent to wherever a redirect points.
-    pub(crate) fn no_redirect_inner(&self) -> &Client {
-        &self.no_redirect_client
+    /// The client a request that carries a credential goes on: the credential
+    /// POST's own redirect-free twin, on this client's network path, cookie
+    /// store and TLS. For a named session `url` is first approved under the
+    /// SSRF policy and the connection pinned to the approved address.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a client made from reqwest clients the caller supplied (its
+    /// redirect policy and default headers are unknown), and when the SSRF
+    /// policy refuses `url`.
+    pub(crate) fn credential_client(&self, url: &Url) -> Result<Client> {
+        let post = self.secret_post_client()?;
+        match post.approve(url)? {
+            Some(addr) => {
+                let host = url
+                    .host_str()
+                    .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
+                post.client(Some((host, addr)))
+            }
+            None => post.client(None),
+        }
     }
 
     /// The redirect-free client for one hop of [`Self::request_safe`], pinned

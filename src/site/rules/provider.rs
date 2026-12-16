@@ -597,7 +597,8 @@ impl ApiRuleProvider {
         .await
     }
 
-    /// The request that carries `auth` to `api_url` on `http`.
+    /// The request that carries `auth` to `api_url` on `http`. The header
+    /// value is marked sensitive, so it never shows in a debug rendering.
     fn credentialed_request(
         &self,
         http: &reqwest::Client,
@@ -607,19 +608,29 @@ impl ApiRuleProvider {
         cookies: Option<&str>,
         auth: &ResolvedAuth,
     ) -> Result<reqwest::RequestBuilder> {
+        let mut value = reqwest::header::HeaderValue::from_str(&auth.value)
+            .context("the auth value is not a valid header value")?;
+        value.set_sensitive(true);
+        tracing::debug!(
+            "ApiRuleProvider '{}': sending auth header '{}'",
+            self.config.site.name,
+            auth.name
+        );
         Ok(self
             .request_on(http, api_url, original_url, accept, cookies)
-            .header(auth.name.as_str(), auth.value.as_str()))
+            .header(auth.name.as_str(), value))
     }
 
     /// [`Self::fetch_body`] with the resolved credential and the URL check
     /// passed in, so a test needs no environment variable.
     ///
-    /// Only `GITHUB_TOKEN` gets special handling: it is sent only when
-    /// `may_carry` accepts the final request URL and the client is one nab
-    /// built, on a client that follows no redirect; a redirect answer is
-    /// repeated without it through the ordinary route. Any other rule's auth
-    /// keeps the ordinary route (redirects included; see MIK-11411).
+    /// The redirect guarantee applies to `GITHUB_TOKEN` only. It is sent when
+    /// `may_carry` accepts the final request URL, the rule uses the default
+    /// client (a `standard` rule goes anonymous), the rule sets no `Host`
+    /// header of its own, and the client is one nab built; it goes on a client
+    /// that follows no redirect, and a redirect answer is repeated without it
+    /// through the ordinary route. Any other rule's auth keeps the ordinary
+    /// route (redirects included; see MIK-11411).
     async fn fetch_body_with(
         &self,
         client: &AcceleratedClient,
@@ -635,21 +646,30 @@ impl ApiRuleProvider {
             return send_for_text(ordinary()?, api_url).await;
         };
         if !auth.github_token {
+            tracing::debug!(
+                "ApiRuleProvider '{}': sending auth header '{}'",
+                self.config.site.name,
+                auth.name
+            );
             let request = ordinary()?.header(auth.name.as_str(), auth.value.as_str());
             return send_for_text(request, api_url).await;
         }
-        let carries = url::Url::parse(api_url).is_ok_and(|parsed| may_carry(&parsed))
-            && client.ensure_can_submit_credentials().is_ok();
-        if carries {
-            let response = self
-                .request_on(
-                    client.no_redirect_inner(),
-                    api_url,
-                    original_url,
-                    accept,
-                    cookies,
-                )
-                .header(auth.name.as_str(), auth.value.as_str())
+        let default_client = matches!(self.config.request.client, ClientKind::Default);
+        let own_host_header = self
+            .config
+            .request
+            .headers
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("host"));
+        let credential_client = (default_client && !own_host_header)
+            .then(|| url::Url::parse(api_url).ok())
+            .flatten()
+            .filter(|parsed| may_carry(parsed))
+            .and_then(|parsed| client.credential_client(&parsed).ok());
+        if let Some(http) = credential_client {
+            let request =
+                self.credentialed_request(&http, api_url, original_url, accept, cookies, &auth)?;
+            let response = request
                 .send()
                 .await
                 .with_context(|| format!("request failed for '{api_url}'"))?;
@@ -672,8 +692,9 @@ impl ApiRuleProvider {
     /// - custom headers are configured for the primary API and may carry
     ///   credentials, so only the User-Agent goes to another origin; the rest
     ///   go only to the primary API's origin;
-    /// - auth is added by [`Self::fetch_body`] to the primary request alone,
-    ///   on a client that follows no redirect.
+    /// - auth is added by [`Self::fetch_body_with`] to the primary request
+    ///   alone. Only `GITHUB_TOKEN` is kept off redirects there; any other
+    ///   rule's auth rides the ordinary route (MIK-11411).
     fn rule_request(
         &self,
         client: &AcceleratedClient,
@@ -730,13 +751,7 @@ impl ApiRuleProvider {
                     value,
                     github_token: auth_cfg.env_var == "GITHUB_TOKEN",
                 });
-                if let Some(auth) = &resolved {
-                    tracing::debug!(
-                        "ApiRuleProvider '{}': injecting auth header '{}'",
-                        self.config.site.name,
-                        auth.name
-                    );
-                } else {
+                if resolved.is_none() {
                     tracing::debug!(
                         "ApiRuleProvider '{}': env var '{}' not set, proceeding without auth",
                         self.config.site.name,

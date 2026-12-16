@@ -172,7 +172,8 @@ pub(crate) fn is_github_api_url(url: &url::Url) -> bool {
 }
 
 /// One README GET. The token is carried only where `may_carry` says the URL
-/// may have it and the client is one nab built, on a client that follows no
+/// may have it and the client is one nab built (see
+/// [`AcceleratedClient::credential_client`]), on a client that follows no
 /// redirect; a redirect answer is repeated without the token through the
 /// ordinary client, which follows redirects as it always did.
 async fn readme_get(
@@ -181,12 +182,15 @@ async fn readme_get(
     token: Option<&str>,
     may_carry: fn(&url::Url) -> bool,
 ) -> Result<reqwest::Response> {
-    let carries = token.filter(|_| {
-        url::Url::parse(url).is_ok_and(|parsed| may_carry(&parsed))
-            && client.ensure_can_submit_credentials().is_ok()
+    let credentialed = token.and_then(|token| {
+        let parsed = url::Url::parse(url)
+            .ok()
+            .filter(|parsed| may_carry(parsed))?;
+        let http = client.credential_client(&parsed).ok()?;
+        Some((token, http))
     });
-    if carries.is_some() {
-        let response = readme_builder(client, url, carries)
+    if let Some((token, http)) = credentialed {
+        let response = readme_builder(&http, url, Some(token))
             .send()
             .await
             .context("Failed to fetch README from GitHub API")?;
@@ -194,24 +198,19 @@ async fn readme_get(
             return Ok(response);
         }
     }
-    readme_builder(client, url, None)
+    readme_builder(client.inner(), url, None)
         .send()
         .await
         .context("Failed to fetch README from GitHub API")
 }
 
-/// The README API request: with a token on the no-redirect client, without
-/// one on the ordinary client.
+/// The README API request on `http`, with a bearer token when one is given
+/// (`bearer_auth` marks the value sensitive, so it never prints).
 fn readme_builder(
-    client: &AcceleratedClient,
+    http: &reqwest::Client,
     url: &str,
     token: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    let http = if token.is_some() {
-        client.no_redirect_inner()
-    } else {
-        client.inner()
-    };
     let request = http
         .get(url)
         .header("User-Agent", "nab/0.5.0")
@@ -435,9 +434,13 @@ mod tests {
 
     fn built_readme_request(token: Option<&str>) -> reqwest::Request {
         let client = AcceleratedClient::new().unwrap();
-        readme_builder(&client, "https://api.github.com/repos/o/r/readme", token)
-            .build()
-            .unwrap()
+        readme_builder(
+            client.inner(),
+            "https://api.github.com/repos/o/r/readme",
+            token,
+        )
+        .build()
+        .unwrap()
     }
 
     #[test]
