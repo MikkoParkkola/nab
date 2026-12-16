@@ -540,6 +540,32 @@ fn new_jar() -> Arc<reqwest::cookie::Jar> {
     Arc::new(reqwest::cookie::Jar::default())
 }
 
+/// The cookie jars of one redirect chain, one per scheme and effective port:
+/// reqwest's cookie rules look at domain, path and `Secure`, never at the
+/// port, so one jar for the whole chain would hand a cookie set by `host:8443`
+/// to another service on `host:9000`.
+struct ChainJars {
+    jar: Arc<reqwest::cookie::Jar>,
+}
+
+impl ChainJars {
+    fn new() -> Self {
+        Self { jar: new_jar() }
+    }
+
+    /// The jar for `url`'s scheme and port.
+    fn jar_for(&self, _url: &Url) -> Arc<reqwest::cookie::Jar> {
+        Arc::clone(&self.jar)
+    }
+}
+
+/// The `Cookie` header of one hop: the caller's own cookies, then the jar's
+/// (a server's update of a cookie wins over the caller's value of that name).
+/// `None` when there is nothing to send.
+fn compose_cookie_header(caller: Option<&str>, _jar: Option<&str>) -> Option<String> {
+    caller.map(str::to_owned)
+}
+
 impl AcceleratedClient {
     fn from_parts(
         client: Client,
@@ -4204,6 +4230,305 @@ mod tests {
             .unwrap()
             .parse()
             .expect("test server address")
+    }
+
+    // ─── MIK-11408: one cookie jar per redirect chain ─────────────────────
+
+    /// A guarded client whose hops are pinned to the fixture addresses.
+    fn chain_client(admit: &[SocketAddr]) -> AcceleratedClient {
+        AcceleratedClient::new_guarded_for_test(
+            SsrfPolicy::deny_all(),
+            Redirects::NoFollow,
+            Arc::new(|_: &str| Vec::new()),
+            admit.to_vec(),
+        )
+        .expect("guarded client")
+    }
+
+    /// Every host name of the chain is the one fixture.
+    fn pin_all(
+        addr: SocketAddr,
+    ) -> impl Fn(&Url) -> std::result::Result<SocketAddr, NabError> + Clone {
+        move |_: &Url| Ok(addr)
+    }
+
+    /// The `Host` header of a request, lower-cased, with its port.
+    fn host_of(request: &str) -> String {
+        request
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("host:")
+                    .map(|host| host.trim().to_owned())
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_cookie_a_redirect_sets_reaches_the_next_hop() {
+        let (base, server) = spawn_test_server(2, |request| {
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect_setting_cookie("/next", "k=1; Path=/")
+            } else {
+                assert!(request.contains("k=1"), "cookie missing: {request}");
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let response = client
+            .request_safe_with_validators(
+                &format!("http://jar.test:{}/start", addr.port()),
+                SafeRequestOptions::default(),
+                pin_all(addr),
+                pin_all(addr),
+            )
+            .await
+            .expect("the chain is followed");
+        assert_eq!(response.text_lossy(), "done");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_chain_starts_with_an_empty_jar() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(4, move |request| {
+            seen_by_server.lock().unwrap().push(request.clone());
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect_setting_cookie("/next", "k=1; Path=/")
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        for _ in 0..2 {
+            client
+                .request_safe_with_validators(
+                    &format!("http://jar.test:{}/start", addr.port()),
+                    SafeRequestOptions::default(),
+                    pin_all(addr),
+                    pin_all(addr),
+                )
+                .await
+                .expect("the chain is followed");
+        }
+        server.await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen[2].contains("k=1"),
+            "the first chain's cookie: {}",
+            seen[2]
+        );
+    }
+
+    /// A cookie for the parent domain, set on `a.site.test`, goes to
+    /// `b.site.test` (same scheme and port) and never to another site.
+    #[tokio::test]
+    async fn a_parent_domain_cookie_reaches_a_sibling_host_and_no_other_site() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(3, move |request| {
+            seen_by_server.lock().unwrap().push(request.clone());
+            let host = host_of(&request);
+            let port = host.rsplit(':').next().unwrap_or("0").to_owned();
+            if host.starts_with("a.site.test") {
+                TestResponse::redirect_setting_cookie(
+                    &format!("http://b.site.test:{port}/two"),
+                    "k=1; Domain=site.test; Path=/",
+                )
+            } else if host.starts_with("b.site.test") {
+                TestResponse::redirect(&format!("http://other.test:{port}/three"))
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        client
+            .request_safe_with_validators(
+                &format!("http://a.site.test:{}/start", addr.port()),
+                SafeRequestOptions::default(),
+                pin_all(addr),
+                pin_all(addr),
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen[1].contains("k=1"),
+            "the sibling host got no cookie: {}",
+            seen[1]
+        );
+        assert!(
+            !seen[2].contains("k=1"),
+            "another site got the cookie: {}",
+            seen[2]
+        );
+    }
+
+    /// The same host name on another port is another service.
+    #[tokio::test]
+    async fn a_cookie_does_not_go_to_another_port_of_the_same_host() {
+        let (other_base, other_server) = spawn_test_server(1, |request| {
+            assert!(!request.contains("k=1"), "cookie crossed a port: {request}");
+            TestResponse::ok("other service", "text/plain")
+        })
+        .await;
+        let other = addr_of(&other_base);
+        let (base, server) = spawn_test_server(1, move |_| {
+            TestResponse::redirect_setting_cookie(
+                &format!("http://same.test:{}/next", other.port()),
+                "k=1; Path=/",
+            )
+        })
+        .await;
+        let first = addr_of(&base);
+        let by_port = move |url: &Url| {
+            if url.port() == Some(other.port()) {
+                Ok(other)
+            } else {
+                Ok(first)
+            }
+        };
+        let client = chain_client(&[first, other]);
+        client
+            .request_safe_with_validators(
+                &format!("http://same.test:{}/start", first.port()),
+                SafeRequestOptions::default(),
+                by_port,
+                by_port,
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        other_server.await.unwrap();
+    }
+
+    #[test]
+    fn the_jars_of_a_chain_are_split_by_scheme_and_port() {
+        let jars = ChainJars::new();
+        let jar = |url: &str| jars.jar_for(&url.parse().unwrap());
+        assert!(Arc::ptr_eq(
+            &jar("http://h.test/a"),
+            &jar("http://other.test:80/b")
+        ));
+        assert!(!Arc::ptr_eq(
+            &jar("http://h.test/"),
+            &jar("http://h.test:8443/")
+        ));
+        assert!(!Arc::ptr_eq(
+            &jar("http://h.test/"),
+            &jar("https://h.test/")
+        ));
+        assert!(Arc::ptr_eq(
+            &jar("https://h.test/"),
+            &jar("https://sub.h.test:443/")
+        ));
+    }
+
+    #[test]
+    fn a_hop_sends_the_callers_cookies_and_the_jars_with_the_jars_winning() {
+        assert_eq!(
+            compose_cookie_header(Some("a=1; b=2"), Some("b=9; c=3")).as_deref(),
+            Some("a=1; b=9; c=3")
+        );
+        assert_eq!(
+            compose_cookie_header(None, Some("c=3")).as_deref(),
+            Some("c=3")
+        );
+        assert_eq!(
+            compose_cookie_header(Some("a=1"), None).as_deref(),
+            Some("a=1")
+        );
+        assert_eq!(compose_cookie_header(None, None), None);
+    }
+
+    #[tokio::test]
+    async fn a_caller_cookie_header_still_gets_the_cookies_a_redirect_sets() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(2, move |request| {
+            seen_by_server
+                .lock()
+                .unwrap()
+                .push(request.to_ascii_lowercase());
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect_setting_cookie("/next", "k=1; Path=/")
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::COOKIE, "sid=caller".parse().unwrap());
+        client
+            .request_safe_with_validators(
+                &format!("http://jar.test:{}/start", addr.port()),
+                SafeRequestOptions {
+                    headers,
+                    ..SafeRequestOptions::default()
+                },
+                pin_all(addr),
+                pin_all(addr),
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen[1].contains("sid=caller") && seen[1].contains("k=1"),
+            "the next hop's cookies: {}",
+            seen[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_update_of_a_cookie_the_caller_sent_wins_on_the_next_hop() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(2, move |request| {
+            seen_by_server
+                .lock()
+                .unwrap()
+                .push(request.to_ascii_lowercase());
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect_setting_cookie("/next", "sid=fresh; Path=/")
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let mut headers = HeaderMap::new();
+        headers.insert(reqwest::header::COOKIE, "sid=caller".parse().unwrap());
+        client
+            .request_safe_with_validators(
+                &format!("http://jar.test:{}/start", addr.port()),
+                SafeRequestOptions {
+                    headers,
+                    ..SafeRequestOptions::default()
+                },
+                pin_all(addr),
+                pin_all(addr),
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen[1].contains("sid=fresh") && !seen[1].contains("sid=caller"),
+            "the next hop's cookies: {}",
+            seen[1]
+        );
     }
 
     #[tokio::test]
