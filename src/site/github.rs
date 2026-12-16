@@ -578,7 +578,10 @@ mod tests {
     #[tokio::test]
     async fn a_client_nab_did_not_build_sends_no_token() {
         let (port, seen) = serve_readme("/final".to_string());
-        let client = AcceleratedClient::from_client(reqwest::Client::new()).unwrap();
+        let callers = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .build()
+            .unwrap();
+        let client = AcceleratedClient::from_client(callers).unwrap();
         let url = format!("http://127.0.0.1:{port}/readme");
         readme_get(&client, &url, Some(SENTINEL), |_| true)
             .await

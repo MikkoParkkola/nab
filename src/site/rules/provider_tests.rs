@@ -2656,7 +2656,10 @@ async fn no_token_goes_where_the_predicate_refuses() {
 #[tokio::test]
 async fn a_client_nab_did_not_build_sends_no_github_token() {
     let (port, seen) = serve_redirect_then_ok().await;
-    let client = AcceleratedClient::from_client(reqwest::Client::new()).unwrap();
+    let callers = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .build()
+        .unwrap();
+    let client = AcceleratedClient::from_client(callers).unwrap();
     credentialed_fetch(port, &client, true, |_| true)
         .await
         .expect("an anonymous fetch still reads the page");
