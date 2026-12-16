@@ -628,7 +628,7 @@ pub fn validate_ip_with_policy(ip: IpAddr, policy: &SsrfPolicy) -> Result<(), Na
 /// The system lookup of `host`: a blocking `getaddrinfo`. Every name this
 /// module vets goes through here, so a test can stand in for the resolver
 /// (see [`test_lookup`]).
-fn blocking_lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+pub(crate) fn blocking_lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     #[cfg(test)]
     {
         if let Some(answers) = test_lookup::answer(host, port) {
@@ -717,7 +717,19 @@ pub fn resolve_and_validate_with_policy(
     port: u16,
     policy: &SsrfPolicy,
 ) -> Result<SocketAddr, NabError> {
-    let addrs = blocking_lookup(host, port)
+    resolve_and_validate_with(host, port, policy, blocking_lookup)
+}
+
+/// [`resolve_and_validate_with_policy`] with the lookup passed in: the
+/// answers a caller already has (an async lookup it ran under a deadline)
+/// are the ones checked, so the checked addresses are the ones dialled.
+pub(crate) fn resolve_and_validate_with(
+    host: &str,
+    port: u16,
+    policy: &SsrfPolicy,
+    lookup: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+) -> Result<SocketAddr, NabError> {
+    let addrs = lookup(host, port)
         .map_err(|e| NabError::SsrfBlocked(format!("DNS resolution failed for {host}: {e}")))?;
 
     if addrs.is_empty() {
@@ -761,6 +773,15 @@ pub fn validate_url(url: &Url) -> Result<SocketAddr, NabError> {
 /// Returns [`NabError::InvalidUrl`] when the URL has no host, [`NabError::SsrfBlocked`]
 /// when every candidate address is denied under `policy`.
 pub fn validate_url_with_policy(url: &Url, policy: &SsrfPolicy) -> Result<SocketAddr, NabError> {
+    validate_url_with_lookup(url, policy, blocking_lookup)
+}
+
+/// [`validate_url_with_policy`] with the name lookup passed in.
+pub(crate) fn validate_url_with_lookup(
+    url: &Url,
+    policy: &SsrfPolicy,
+    lookup: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+) -> Result<SocketAddr, NabError> {
     let host = url
         .host_str()
         .ok_or_else(|| NabError::InvalidUrl(format!("URL has no host: {url}")))?;
@@ -780,7 +801,7 @@ pub fn validate_url_with_policy(url: &Url, policy: &SsrfPolicy) -> Result<Socket
         return Ok(SocketAddr::new(ip, port));
     }
 
-    resolve_and_validate_with_policy(host, port, policy)
+    resolve_and_validate_with(host, port, policy, lookup)
 }
 
 /// Validates a redirect target URL against the SSRF deny list (fully-locked-down
