@@ -665,8 +665,8 @@ mod watch {
 
     #[test]
     fn a_batch_and_a_watch_poll_in_one_server_are_paced_against_each_other() {
-        net_only!();
         use std::io::{BufRead, BufReader};
+        net_only!();
         let site = Site::start(vec![
             ("/robots.txt", robots("")),
             ("/w", page("watched")),
@@ -1283,15 +1283,15 @@ mod mcp {
         );
         let _ = reply(1);
         send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-        for (index, urls) in batches.iter().enumerate() {
+        // The ids the calls go out under, in order.
+        let ids = 2..2 + i64::try_from(batches.len()).expect("a handful of batches");
+        for (id, urls) in ids.clone().zip(batches) {
             send(
-                json!({"jsonrpc":"2.0","id":2 + index as i64,"method":"tools/call","params":{
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
                 "name":"fetch_batch","arguments":{"urls":urls}}}),
             );
         }
-        (0..batches.len())
-            .map(|index| reply(2 + index as i64)["result"].clone())
-            .collect()
+        ids.map(|id| reply(id)["result"].clone()).collect()
     }
 
     /// The structured `results` entry for `url`.
