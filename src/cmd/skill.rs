@@ -25,6 +25,13 @@ pub(crate) enum Installed {
 }
 
 impl Installed {
+    /// The line a dry run prints: the same facts, in the conditional.
+    ///
+    /// RED stub (MIK-11110): empty.
+    pub(crate) fn would_line(&self) -> String {
+        String::new()
+    }
+
     /// The one line `nab skill install` prints.
     pub(crate) fn line(&self) -> String {
         match self {
@@ -183,6 +190,15 @@ pub(crate) fn install_steps(
     hook(Step::RenameOver)?;
     rename_over(temp, &path)?;
     Ok(Installed::Replaced { path, moved_to })
+}
+
+/// What [`install_into`] would do, with every refusal it would make and nothing
+/// created or changed.
+///
+/// RED stub (MIK-11110): plans nothing.
+pub(crate) fn plan_into(home: &Path, bytes: &[u8]) -> Result<Installed> {
+    let _ = (home, bytes);
+    bail!("not implemented")
 }
 
 /// `nab skill install`: the target is always `~/.claude/skills/nab`.
@@ -416,5 +432,77 @@ mod tests {
                 "the order is write, preserve, rename"
             );
         }
+    }
+
+    #[test]
+    fn a_plan_names_what_an_install_would_do_and_writes_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let planned = plan_into(home.path(), NEW).expect("plans");
+        assert_eq!(
+            planned,
+            Installed::Written {
+                path: target(home.path())
+            }
+        );
+        assert!(
+            !home.path().join(".claude").exists(),
+            "a plan makes nothing"
+        );
+
+        std::fs::create_dir_all(folder(home.path())).unwrap();
+        std::fs::write(target(home.path()), NEW).unwrap();
+        assert_eq!(
+            plan_into(home.path(), NEW).unwrap(),
+            Installed::Unchanged {
+                path: target(home.path())
+            }
+        );
+
+        std::fs::write(target(home.path()), OLD).unwrap();
+        let aside = aside_of(home.path(), OLD);
+        assert_eq!(
+            plan_into(home.path(), NEW).unwrap(),
+            Installed::Replaced {
+                path: target(home.path()),
+                moved_to: aside.clone()
+            }
+        );
+        assert_eq!(std::fs::read(target(home.path())).unwrap(), OLD);
+        assert!(!aside.exists(), "a plan keeps no copy");
+    }
+
+    #[test]
+    fn a_plan_refuses_what_an_install_refuses() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(folder(home.path())).unwrap();
+        std::fs::write(target(home.path()), OLD).unwrap();
+        let aside = aside_of(home.path(), OLD);
+        std::fs::write(&aside, b"somebody else's file").unwrap();
+        let error = plan_into(home.path(), NEW).expect_err("the aside name is taken");
+        assert!(
+            error.to_string().contains(&aside.display().to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_dry_run_line_is_in_the_conditional() {
+        let path = PathBuf::from("/h/.claude/skills/nab/SKILL.md");
+        let moved_to = PathBuf::from("/h/.claude/skills/nab/SKILL.md.replaced-00112233");
+        let fresh = Installed::Written { path: path.clone() }.would_line();
+        assert!(fresh.contains("Would install the nab skill"), "{fresh}");
+        assert!(fresh.contains(&path.display().to_string()), "{fresh}");
+        let same = Installed::Unchanged { path: path.clone() }.would_line();
+        assert!(same.contains("already installed"), "{same}");
+        let replaced = Installed::Replaced {
+            path,
+            moved_to: moved_to.clone(),
+        }
+        .would_line();
+        assert!(
+            replaced.contains(&moved_to.display().to_string()),
+            "{replaced}"
+        );
+        assert!(replaced.contains("would"), "{replaced}");
     }
 }

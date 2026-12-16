@@ -111,20 +111,20 @@ fn skill_over_stdio() -> Check {
     installed_copy_has_the_advertised_digest(resource)
 }
 
-/// `nab skill install` into a throwaway home writes a file whose sha256 is the
-/// digest `skills/list` advertises: the served copy and the installed copy are
-/// one file.
+/// `nab mcp install --client claude-code` into a throwaway home writes a file
+/// whose sha256 is the digest `skills/list` advertises: the served copy and the
+/// installed copy are one file.
 fn installed_copy_has_the_advertised_digest(resource: &Value) -> Check {
     let home = tempfile::tempdir().map_err(|error| error.to_string())?;
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_nab"))
-        .args(["skill", "install"])
+        .args(["mcp", "install", "--client", "claude-code"])
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
         .output()
         .map_err(|error| error.to_string())?;
     if !run.status.success() {
         return Err(format!(
-            "nab skill install failed: {}",
+            "nab mcp install failed: {}",
             String::from_utf8_lossy(&run.stderr)
         ));
     }
