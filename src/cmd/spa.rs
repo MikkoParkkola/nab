@@ -183,8 +183,16 @@ async fn try_api_discovery(
             continue;
         };
 
+        // A URL the page chose that spells an instruction is not requested:
+        // the fetch would print it in its own log line, outside this screen.
+        let shown_url = shown(&endpoint_url)?;
+        if shown_url != endpoint_url {
+            diag!("🌐 Skipping an endpoint whose URL the content screen withheld");
+            continue;
+        }
+
         if cfg.show_console {
-            diag!("🌐 Trying endpoint: {}", shown(&endpoint_url)?);
+            diag!("🌐 Trying endpoint: {shown_url}");
         }
 
         let fetch_result = fetch_json_endpoint(client, &endpoint_url, cookie_header, profile).await;
