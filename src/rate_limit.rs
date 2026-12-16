@@ -25,10 +25,11 @@
 //! ```
 
 use std::collections::HashMap;
-use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 /// The minimum time between two requests to one domain for the automated
 /// callers that share [`shared_domain_pacer`]: the same 200 ms `nab fetch
@@ -58,20 +59,24 @@ pub fn shared_domain_pacer() -> &'static DomainRateLimiter {
 /// are independent — only requests to the *same* domain are throttled.
 pub struct DomainRateLimiter {
     min_interval: Duration,
-    last_request: Mutex<Slots>,
+    domains: std::sync::Mutex<Domains>,
 }
 
-/// The next free time of each domain, and the size at which the map is next
-/// cleaned.
-struct Slots {
-    next_free: HashMap<String, Instant>,
+/// One domain's mutex, holding the time of its last actual admission.
+type Admission = Arc<Mutex<Option<Instant>>>;
+
+/// The domains the limiter knows, and the size at which the map is next
+/// cleaned. The map lock is held only to fetch or create an entry, never
+/// across a sleep.
+struct Domains {
+    by_name: HashMap<String, Admission>,
     prune_at: usize,
 }
 
-impl Slots {
+impl Domains {
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.next_free.len()
+        self.by_name.len()
     }
 }
 
@@ -82,8 +87,8 @@ impl DomainRateLimiter {
     pub fn new(min_interval: Duration) -> Self {
         Self {
             min_interval,
-            last_request: Mutex::new(Slots {
-                next_free: HashMap::new(),
+            domains: std::sync::Mutex::new(Domains {
+                by_name: HashMap::new(),
                 prune_at: REMEMBERED_DOMAINS,
             }),
         }
@@ -91,33 +96,48 @@ impl DomainRateLimiter {
 
     /// Wait until the rate limit allows a request to `domain`.
     ///
-    /// Each caller reserves its own slot, one interval after the previous
-    /// caller's, so any number of concurrent waits on one domain are released
-    /// an interval apart. The first request to a domain proceeds at once. The
-    /// domain is compared in lower case without one trailing dot.
+    /// A waiter takes its domain's mutex, sleeps until one interval after the
+    /// last request that was really admitted, records the time it was
+    /// admitted at, and releases. So concurrent waits on one domain are
+    /// released an interval apart whenever they wake (a late wake-up cannot
+    /// bunch them), a waiter that is cancelled leaves nothing charged, and
+    /// another domain never waits for this one. The first request to a
+    /// domain proceeds at once. The domain is compared in lower case without
+    /// one trailing dot.
     pub async fn wait(&self, domain: &str) {
         let key = domain.to_ascii_lowercase();
         let key = key.strip_suffix('.').unwrap_or(&key).to_owned();
-        let at = {
-            let mut slots = self.last_request.lock().await;
-            let now = Instant::now();
-            // A domain whose slot has passed constrains nothing: a
-            // process-wide limiter does not keep every domain it ever saw.
-            if slots.next_free.len() >= slots.prune_at {
-                slots.next_free.retain(|_, free| *free > now);
-                slots.prune_at = (slots.next_free.len() * 2).max(REMEMBERED_DOMAINS);
-            }
-            let at = slots
-                .next_free
-                .get(&key)
-                .map_or(now, |free| (*free).max(now));
-            slots.next_free.insert(key, at + self.min_interval);
-            at
-        };
+        let admission = self.admission_of(key);
+        let mut last = admission.lock().await;
+        if let Some(previous) = *last {
+            tokio::time::sleep_until(previous + self.min_interval).await;
+        }
+        *last = Some(Instant::now());
+    }
 
-        // The lock is not held while sleeping: another domain never waits
-        // for this one.
-        tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+    /// The domain's entry, made if it is new. A domain whose interval has
+    /// passed and that nobody waits on constrains nothing: a process-wide
+    /// limiter does not keep every domain it ever saw.
+    fn admission_of(&self, key: String) -> Admission {
+        let mut domains = self
+            .domains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if domains.by_name.len() >= domains.prune_at {
+            let (now, interval) = (Instant::now(), self.min_interval);
+            domains.by_name.retain(|_, entry| {
+                // Held by a waiter, or admitted within the interval: keep.
+                if Arc::strong_count(entry) > 1 {
+                    return true;
+                }
+                match entry.try_lock() {
+                    Ok(last) => last.is_some_and(|at| at + interval > now),
+                    Err(_) => true,
+                }
+            });
+            domains.prune_at = (domains.by_name.len() * 2).max(REMEMBERED_DOMAINS);
+        }
+        Arc::clone(domains.by_name.entry(key).or_default())
     }
 }
 
@@ -190,7 +210,7 @@ mod tests {
         }
         // The prune is amortised: the map may reach twice the cap before it
         // is cleaned, never more.
-        assert!(limiter.last_request.lock().await.len() <= 2 * REMEMBERED_DOMAINS);
+        assert!(limiter.domains.lock().unwrap().len() <= 2 * REMEMBERED_DOMAINS);
     }
 
     #[tokio::test]
@@ -205,7 +225,7 @@ mod tests {
             "a new domain waited"
         );
         assert_eq!(
-            limiter.last_request.lock().await.len(),
+            limiter.domains.lock().unwrap().len(),
             REMEMBERED_DOMAINS * 2
         );
     }

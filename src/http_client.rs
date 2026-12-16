@@ -4590,6 +4590,57 @@ mod tests {
         assert!(seen[1].contains("k=1"), "{}", seen[1]);
     }
 
+    /// Every Cookie field the caller sent goes on the first hop, and none of
+    /// them goes to another site.
+    #[tokio::test]
+    async fn no_caller_cookie_field_follows_a_cross_origin_redirect() {
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_by_server = Arc::clone(&seen);
+        let (base, server) = spawn_test_server(2, move |request| {
+            seen_by_server
+                .lock()
+                .unwrap()
+                .push(request.to_ascii_lowercase());
+            let host = host_of(&request);
+            if host.starts_with("a.site.test") {
+                let port = host.rsplit(':').next().unwrap_or("0").to_owned();
+                TestResponse::redirect(&format!("http://other.test:{port}/two"))
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let addr = addr_of(&base);
+        let client = chain_client(&[addr]);
+        let mut headers = HeaderMap::new();
+        headers.append(reqwest::header::COOKIE, "sid=one".parse().unwrap());
+        headers.append(reqwest::header::COOKIE, "tok=two".parse().unwrap());
+        client
+            .request_safe_with_validators(
+                &format!("http://a.site.test:{}/start", addr.port()),
+                SafeRequestOptions {
+                    headers,
+                    ..SafeRequestOptions::default()
+                },
+                pin_all(addr),
+                pin_all(addr),
+            )
+            .await
+            .expect("the chain is followed");
+        server.await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen[0].contains("sid=one") && seen[0].contains("tok=two"),
+            "{}",
+            seen[0]
+        );
+        assert!(
+            !seen[1].contains("sid=one") && !seen[1].contains("tok=two"),
+            "a caller cookie crossed sites: {}",
+            seen[1]
+        );
+    }
+
     #[tokio::test]
     async fn a_caller_cookie_header_still_gets_the_cookies_a_redirect_sets() {
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
