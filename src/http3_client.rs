@@ -91,6 +91,9 @@ use tracing::{debug, info};
 #[cfg(feature = "http3")]
 use crate::fingerprint::BrowserProfile;
 
+#[cfg(all(test, feature = "http3"))]
+mod lookup_tests;
+
 /// HTTP/3 client with QUIC transport
 #[cfg(feature = "http3")]
 pub struct Http3Client {
@@ -133,12 +136,16 @@ impl Http3Client {
         info!("HTTP/3 connecting to {}:{}", host, port);
 
         // DNS resolution, vetted under the SSRF policy (MIK-11358): the QUIC
-        // connection goes to the address that passed.
-        let addr = crate::ssrf::resolve_and_validate_with_policy(
+        // connection goes to the address that passed. The lookup runs off the
+        // runtime thread, under a deadline (MIK-11381).
+        let addr = crate::ssrf::resolve_and_validate_within(
+            crate::ssrf::lookup_pool(),
             host,
             port,
             &crate::ssrf::SsrfPolicy::from_env(),
-        )?;
+            crate::ssrf::LOOKUP_DEADLINE,
+        )
+        .await?;
 
         // QUIC connection
         let connection = self
