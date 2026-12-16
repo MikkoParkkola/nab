@@ -866,12 +866,18 @@ enum McpAction {
     ///   nab mcp install --client claude-code    # Claude Code
     ///   nab mcp install --client windsurf       # Windsurf
     ///   nab mcp install --dry-run               # show what would change
+    ///
+    /// `--client claude-code` also writes nab's skill to
+    /// ~/.claude/skills/nab/SKILL.md (its own `skill:` line). An existing,
+    /// different SKILL.md is left alone and the command exits with an error;
+    /// `--force` replaces it. For the skill without an MCP entry, use the plugin
+    /// that ships plugin/skills/nab.
     Install {
         /// MCP client to configure: claude-desktop, cursor, claude-code, windsurf
         #[arg(long, default_value = "claude-desktop")]
         client: String,
 
-        /// Overwrite existing nab entry without asking
+        /// Overwrite the existing nab entry, and for claude-code a differing skill file (never a symlink)
         #[arg(long)]
         force: bool,
 
