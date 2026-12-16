@@ -24,6 +24,7 @@ use nab::watch::WatchManager;
 
 use crate::ask::{self, Ask};
 use crate::completion;
+use crate::skills;
 
 const PROTO: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -156,6 +157,8 @@ impl NabHook {
             "tools/list" => ok_bytes(&id, &stamp(Self::tools(), Some("public"))),
             "prompts/list" => ok_bytes(&id, &stamp(Self::prompts(), Some("public"))),
             "resources/list" => ok_bytes(&id, &stamp(self.resources().await, Some("private"))),
+            "skills/list" => ok_bytes(&id, &stamp(skills::list_result(), Some("public"))),
+            "skills/get" => Self::skill(&id, &params),
             "tools/call" => self.call(&id, &params, message).await,
             "prompts/get" => Self::prompt(&id, &params),
             "resources/read" => self.read(&id, &params).await,
@@ -227,10 +230,26 @@ impl NabHook {
         }
     }
 
+    /// `skills/get`: the entry for a skill nab serves, `-32602` for any other URI
+    /// (and for params without one), as the Skills extension requires.
+    fn skill(id: &Value, params: &Value) -> Vec<u8> {
+        let uri = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match skills::get_result(uri) {
+            Some(result) => ok_bytes(id, &stamp(result, None)),
+            None => invalid_params(id, format!("Unknown skill: '{uri}'")),
+        }
+    }
+
     async fn read(&self, id: &Value, params: &Value) -> Vec<u8> {
         let Ok(parsed) = serde_json::from_value::<ReadResourceRequestParams>(params.clone()) else {
             return error_bytes(id);
         };
+        if let Some(result) = skills::read_result(&parsed.uri) {
+            return ok_bytes(id, &stamp(result, Some("public")));
+        }
         let scope = if parsed.uri.starts_with("nab://watch/") {
             "private"
         } else {
@@ -258,7 +277,8 @@ fn discover() -> Value {
             "tools": {},
             "prompts": {},
             "resources": {},
-            "completions": {}
+            "completions": {},
+            "extensions": { (skills::EXTENSION): {} }
         }
     })
 }
@@ -291,6 +311,11 @@ fn error_bytes(id: &Value) -> Vec<u8> {
 
 fn named_error(id: &Value, message: String) -> Vec<u8> {
     let error = RpcError::method_not_found().with_message(message);
+    encode(&json!({"jsonrpc": "2.0", "id": id, "error": error}))
+}
+
+fn invalid_params(id: &Value, message: String) -> Vec<u8> {
+    let error = RpcError::invalid_params().with_message(message);
     encode(&json!({"jsonrpc": "2.0", "id": id, "error": error}))
 }
 

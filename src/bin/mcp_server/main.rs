@@ -38,7 +38,6 @@ mod typed_login_tests;
 mod ask;
 #[cfg(nab_sdk_patch)]
 mod rev2026;
-#[allow(dead_code)] // RED stub: wired into rev2026 by the fix
 mod skills;
 
 fn install_revision(watch: &Arc<WatchManager>) {
