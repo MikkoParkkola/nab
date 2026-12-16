@@ -520,7 +520,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     decide_output_text(
         &content_type,
         &response_headers,
-        cfg.show_headers,
+        headers_are_printed(cfg.show_headers, cfg.format),
         shows_content_type,
         &cfg.url,
     )?;
@@ -883,6 +883,12 @@ fn extraction_exit_error(
 /// screen now, so a refusing policy ends the fetch before any output, diff
 /// baseline or file is written. The returned Content-Type is the copy to
 /// show; decisions keep using the value the server sent.
+/// Whether the output lists the response headers: only the full format does,
+/// so a header the output never shows is not screened (and cannot refuse).
+fn headers_are_printed(show_headers: bool, format: OutputFormat) -> bool {
+    show_headers && matches!(format, OutputFormat::Full)
+}
+
 fn decide_output_text(
     content_type: &str,
     headers: &[(String, String)],
@@ -2142,6 +2148,13 @@ fn baseline_diff(
     new: &ContentSnapshot,
     screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
 ) -> Option<String> {
+    // Identical text needs no screen, and a re-screen could add a warning line
+    // the fresh text does not have.
+    if old.content_unchanged(new) {
+        return Some(format_diff_terminal(&nab::content::diff::compute_diff(
+            old, new,
+        )));
+    }
     let old = screen(old)?;
     Some(format_diff_terminal(&nab::content::diff::compute_diff(
         &old, new,
@@ -3100,6 +3113,31 @@ mod tests {
         let text = json.to_string().to_lowercase();
         assert!(!text.contains("previous instructions"), "{text}");
         assert_eq!(json_for(None)["content_type"], "application/pdf");
+    }
+
+    /// Seat round 9: headers the chosen output never prints are not screened.
+    #[test]
+    fn headers_are_screened_only_where_the_output_prints_them() {
+        assert!(headers_are_printed(true, OutputFormat::Full));
+        assert!(!headers_are_printed(true, OutputFormat::Json));
+        assert!(!headers_are_printed(true, OutputFormat::Compact));
+        assert!(!headers_are_printed(false, OutputFormat::Full));
+    }
+
+    /// An unchanged page is not diffed against a re-screened copy of itself:
+    /// the re-screen could add a warning line the fresh text lacks.
+    #[test]
+    fn an_unchanged_page_is_not_rescreened_before_the_diff() {
+        let text = "Same text.";
+        let old = ContentSnapshot::new("https://example.com/", text, SystemTime::UNIX_EPOCH);
+        let new = ContentSnapshot::new("https://example.com/", text, SystemTime::UNIX_EPOCH);
+        let mut screened = false;
+        let diff = baseline_diff(&old, &new, |_| {
+            screened = true;
+            None
+        });
+        assert!(!screened, "the baseline was screened although unchanged");
+        assert!(diff.is_some());
     }
 
     /// MIK-8749 round 4: header names are the server's text too.

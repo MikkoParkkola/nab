@@ -165,7 +165,7 @@ pub struct GuardedBody {
     screen: ScreenStats,
 }
 
-/// Outcome of [`redact_body`], kept beside the body so the stderr notice need
+/// Outcome of [`redact_body_with`], kept beside the body so the stderr notice need
 /// not search the body for its own markers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ScreenStats {
@@ -324,6 +324,16 @@ pub fn guard_fetch_body(
     body: &str,
     config: &FetchGuardConfig,
 ) -> Result<GuardedBody, YaraEngineError> {
+    guard_fetch_body_with(body, *config, false)
+}
+
+/// [`guard_fetch_body`], with `injection_elsewhere` set when another screen
+/// already found an injection on the page (see [`redact_body_with`]).
+pub(crate) fn guard_fetch_body_with(
+    body: &str,
+    config: FetchGuardConfig,
+    injection_elsewhere: bool,
+) -> Result<GuardedBody, YaraEngineError> {
     if config.bypass {
         tracing::warn!("NAB_YARA_BYPASS=1 active; fetch-time YARA-X guard bypassed");
         return Ok(GuardedBody {
@@ -354,7 +364,7 @@ pub fn guard_fetch_body(
 
     match config.action {
         FetchGuardAction::Redact => {
-            let (body, screen) = redact_body(body, &report.matches);
+            let (body, screen) = redact_body_with(body, &report.matches, injection_elsewhere);
             Ok(GuardedBody {
                 body,
                 report,
@@ -437,10 +447,18 @@ fn sanitized_banner(matches: &[SignatureMatch]) -> String {
     )
 }
 
-fn redact_body(body: &str, matches: &[SignatureMatch]) -> (String, ScreenStats) {
+/// Redacts `matches` out of `body`. `injection_elsewhere` is set when
+/// something outside this scan (a line the decoded-view screen withheld)
+/// already counts as an injection on the page, so no code example is kept as
+/// documentation.
+fn redact_body_with(
+    body: &str,
+    matches: &[SignatureMatch],
+    injection_elsewhere: bool,
+) -> (String, ScreenStats) {
     let bytes = body.as_bytes();
     let fences = closed_fences(bytes);
-    let injection = matches.iter().any(|m| m.category == "prompt_injection");
+    let injection = injection_elsewhere || matches.iter().any(|m| m.category == "prompt_injection");
     let mut held = Vec::new();
     let (mut warned, mut redacted) = (Vec::new(), Vec::new());
     for signature in matches {
@@ -1065,7 +1083,7 @@ mod tests {
     fn redacted(body: &str) -> String {
         let report = YaraEngine::default().scan(body.as_bytes()).unwrap();
         assert!(!report.matches.is_empty(), "fixture must match a rule");
-        redact_body(body, &report.matches).0
+        redact_body_with(body, &report.matches, false).0
     }
 
     #[test]
@@ -1191,7 +1209,7 @@ mod tests {
         let hit = &report.matches[0].ranges[0];
         assert!(!body.is_char_boundary(hit.start - SECRET_WINDOW_BYTES));
         assert!(!body.is_char_boundary(hit.end + SECRET_WINDOW_BYTES));
-        let out = redact_body(&body, &report.matches).0;
+        let out = redact_body_with(&body, &report.matches, false).0;
         assert!(!out.contains(&fake_key()));
         assert!(out.len() * 100 > body.len() * 99);
     }
@@ -1256,7 +1274,7 @@ mod tests {
         let body = format!("{line}\nnext line");
         assert!(line.len() > LONG_LINE_BYTES);
         let report = engine.scan(body.as_bytes()).unwrap();
-        let (out, screen) = redact_body(&body, &report.matches);
+        let (out, screen) = redact_body_with(&body, &report.matches, false);
         assert!(!out.contains("k="), "a hit past the cap survived");
         assert_eq!(screen.kept_bytes, 0, "part of an unjudged body was kept");
     }
@@ -1271,7 +1289,7 @@ mod tests {
         .unwrap();
         let body = format!("{}k=last-secret\n", "k=\n".repeat(MAX_MATCHES_PER_PATTERN));
         let report = engine.scan(body.as_bytes()).unwrap();
-        let (out, screen) = redact_body(&body, &report.matches);
+        let (out, screen) = redact_body_with(&body, &report.matches, false);
         assert!(!out.contains("last-secret"), "a hit past the cap survived");
         assert_eq!(screen.kept_bytes, 0, "part of an unjudged body was kept");
     }

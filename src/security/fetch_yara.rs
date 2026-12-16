@@ -159,10 +159,11 @@ pub(crate) fn screen_server_text(
 ) -> Result<Screened> {
     let mut notices = Vec::new();
     let mut input = std::borrow::Cow::Borrowed(body);
+    let mut injection_elsewhere = false;
     if !config.bypass {
         let engine = crate::security::yara_engine::YaraEngine::default();
-        let whole = view_matches(body, &engine)?;
-        if !whole.matches.is_empty() || !whole.settled {
+        let whole = new_in_views(body, &engine)?;
+        if whole.is_new() {
             if config.action == FetchGuardAction::Refuse {
                 return Err(refusal(whole.matches));
             }
@@ -172,9 +173,12 @@ pub(crate) fn screen_server_text(
                 "⚠️  content screen withheld {withheld} line(s) that spell an instruction in an encoded form"
             ));
             input = std::borrow::Cow::Owned(text);
+            // A withheld line counts as an injection for the whole page.
+            injection_elsewhere = true;
         }
     }
-    let guarded = crate::security::yara_engine::guard_fetch_body(&input, &config)?;
+    let guarded =
+        crate::security::yara_engine::guard_fetch_body_with(&input, config, injection_elsewhere)?;
     audit_guard_result(&guarded, surface);
     notices.extend(crate::security::yara_engine::sanitize_notice(
         input.len(),
@@ -186,9 +190,41 @@ pub(crate) fn screen_server_text(
     })
 }
 
-/// `body` with each line replaced whose decoded views match a rule or never
-/// settle. When no single line explains the hit (it spans lines), the whole body
-/// is withheld. Returns the text and the number of lines withheld.
+/// What decoding adds to a text: matches found only in its decoded views
+/// (their rule is silent on the text as written), and whether decoding
+/// settled. Matches present as written stay with the original policy.
+struct NewInViews {
+    matches: Vec<SignatureMatch>,
+    settled: bool,
+}
+
+impl NewInViews {
+    fn is_new(&self) -> bool {
+        !self.matches.is_empty() || !self.settled
+    }
+}
+
+fn new_in_views(
+    text: &str,
+    engine: &crate::security::yara_engine::YaraEngine,
+) -> Result<NewInViews> {
+    let raw = engine.scan(text.as_bytes())?.matches;
+    let views = view_matches(text, engine)?;
+    let matches = views
+        .matches
+        .into_iter()
+        .filter(|m| !raw.iter().any(|r| r.rule_id == m.rule_id))
+        .collect();
+    Ok(NewInViews {
+        matches,
+        settled: views.settled,
+    })
+}
+
+/// Replaces each line that decoding makes match (or that never settles) with
+/// the placeholder. When the result still has a match that only decoding
+/// shows, because the payload spans lines, the whole body goes. Returns the
+/// text and how many lines were replaced.
 fn withhold_lines(
     body: &str,
     engine: &crate::security::yara_engine::YaraEngine,
@@ -196,18 +232,17 @@ fn withhold_lines(
     let mut out = String::with_capacity(body.len());
     let mut withheld = 0;
     for line in body.split_inclusive('\n') {
-        let scan = view_matches(line, engine)?;
-        if scan.matches.is_empty() && scan.settled {
-            out.push_str(line);
-        } else {
+        if new_in_views(line, engine)?.is_new() {
             withheld += 1;
             out.push_str(LINE_WITHHELD);
             if line.ends_with('\n') {
                 out.push('\n');
             }
+        } else {
+            out.push_str(line);
         }
     }
-    if withheld == 0 {
+    if withheld == 0 || new_in_views(&out, engine)?.is_new() {
         return Ok((format!("{LINE_WITHHELD}\n"), 1));
     }
     Ok((out, withheld))

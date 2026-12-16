@@ -683,7 +683,13 @@ pub(crate) fn apply_diff_with_screen(
 ) -> (String, bool) {
     let new_snap = ContentSnapshot::new(url, markdown, std::time::SystemTime::now());
 
-    let output = match store.load_latest_snapshot(url).map(|old| screen(&old)) {
+    let loaded = store.load_latest_snapshot(url);
+    // Identical text skips the screen: a second pass could add a warning line
+    // that the fresh text lacks.
+    let unchanged = loaded
+        .as_ref()
+        .is_some_and(|old| old.content_unchanged(&new_snap));
+    let output = match loaded.map(|old| if unchanged { Some(old) } else { screen(&old) }) {
         Some(Some(old_snap)) if old_snap.content_unchanged(&new_snap) => {
             let _ = store.save_snapshot(url, &new_snap);
             "No changes since last fetch".to_owned()

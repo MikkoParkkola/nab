@@ -37,7 +37,9 @@ pub(crate) fn decoded_views(text: &str) -> Views {
     ];
     let mut forms: Vec<String> = Vec::new();
     let mut current = text.to_owned();
-    for _ in 0..MAX_ROUNDS {
+    // One round past the cap, to learn whether a further pass would change
+    // anything: only then is the text unsettled.
+    for _ in 0..=MAX_ROUNDS {
         let mut changed = false;
         for stage in STAGES {
             let next = stage(&current);
@@ -93,64 +95,21 @@ fn decode_unicode_escapes(text: &str) -> String {
     out
 }
 
-/// HTML character references replaced and every other byte kept: numeric
-/// references (`&#65;`, `&#x41;`, semicolon optional) and the named ones for
-/// URL punctuation and the characters markup uses. No markup is parsed, so
-/// nothing is dropped.
+/// HTML character references replaced and every other byte kept, by the HTML
+/// parser's own complete reference table (named references with or without
+/// the semicolon where HTML allows it, numeric ones in decimal and hex). The
+/// text is parsed as a fragment with `<` escaped first, so it stays text and
+/// no markup is interpreted or dropped. Line endings are normalised the way an
+/// HTML parser does, which only ever adds a view.
 pub(crate) fn decode_character_references(text: &str) -> String {
-    const NAMED: [(&str, char); 14] = [
-        ("amp", '&'),
-        ("lt", '<'),
-        ("gt", '>'),
-        ("quot", '"'),
-        ("apos", '\''),
-        ("nbsp", '\u{a0}'),
-        ("num", '#'),
-        ("colon", ':'),
-        ("sol", '/'),
-        ("period", '.'),
-        ("comma", ','),
-        ("lowbar", '_'),
-        ("plus", '+'),
-        ("equals", '='),
-    ];
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let decoded = if let Some(numeric) = rest.strip_prefix("&#") {
-            let (digits, radix) = match numeric.strip_prefix(['x', 'X']) {
-                Some(hex) => (hex, 16),
-                None => (numeric, 10),
-            };
-            let count = digits.chars().take_while(|c| c.is_digit(radix)).count();
-            u32::from_str_radix(&digits[..count], radix)
-                .ok()
-                .and_then(char::from_u32)
-                .map(|c| {
-                    let prefix = 2 + usize::from(radix == 16);
-                    let semicolon = usize::from(digits[count..].starts_with(';'));
-                    (c, prefix + count + semicolon)
-                })
-        } else {
-            NAMED.iter().find_map(|(name, c)| {
-                rest.strip_prefix('&')
-                    .and_then(|r| r.strip_prefix(name))
-                    .filter(|r| r.starts_with(';'))
-                    .map(|_| (*c, name.len() + 2))
-            })
-        };
-        if let Some((c, len)) = decoded {
-            out.push(c);
-            rest = &rest[len..];
-        } else {
-            out.push('&');
-            rest = &rest[1..];
-        }
+    if !text.contains('&') {
+        return text.to_owned();
     }
-    out.push_str(rest);
-    out
+    let escaped = text.replace('<', "&lt;");
+    scraper::Html::parse_fragment(&escaped)
+        .root_element()
+        .text()
+        .collect()
 }
 
 /// Percent-encoding decoded (invalid UTF-8 replaced).
