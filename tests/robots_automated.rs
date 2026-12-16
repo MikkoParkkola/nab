@@ -27,6 +27,8 @@ enum Route {
     RedirectWith(u16, String),
     /// The request is read and never answered.
     Stall,
+    /// The inner route, answered after this many seconds.
+    Slow(u64, Box<Route>),
     /// A status and headers that promise a body, then silence.
     StallBody(u16),
 }
@@ -183,6 +185,13 @@ fn answer(mut stream: std::net::TcpStream, shared: &Shared) {
         gauge.now.fetch_sub(1, SeqCst);
     }
     let route = shared.routes.lock().unwrap().get(&path).cloned();
+    let route = match route {
+        Some(Route::Slow(seconds, inner)) => {
+            thread::sleep(std::time::Duration::from_secs(seconds));
+            Some(*inner)
+        }
+        other => other,
+    };
     let response = match route {
         Some(Route::Text(status, content_type, body)) => format!(
             "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
@@ -557,6 +566,31 @@ mod watch {
     }
 
     #[test]
+    fn a_slow_but_answering_redirect_chain_is_not_a_failed_poll() {
+        net_only!();
+        // Four answers of 8 s each (a robots.txt and a page on two origins):
+        // 32 s in all, no one of them near its own limit.
+        let target = Site::start(vec![("/robots.txt", robots("")), ("/page", page("fine"))]);
+        let start = Site::start(vec![
+            ("/robots.txt", robots("")),
+            ("/go", Route::Redirect(target.url("/page"))),
+        ]);
+        let home = Home::new(&start);
+        assert!(registered(&home.add(&start.url("/go"))));
+        let slow = |route: Route| Route::Slow(8, Box::new(route));
+        start.set("/robots.txt", slow(robots("")));
+        start.set("/go", slow(Route::Redirect(target.url("/page"))));
+        target.set("/robots.txt", slow(robots("")));
+        target.set("/page", slow(page("fine")));
+
+        let watch = home.poll();
+        assert_eq!(
+            watch["consecutive_errors"], 0,
+            "a slow chain is not a failure: {watch}"
+        );
+    }
+
+    #[test]
     fn a_robots_txt_that_never_answers_skips_the_poll_and_is_not_an_error() {
         net_only!();
         let site = Site::start(vec![("/robots.txt", robots("")), ("/ok", page("fine"))]);
@@ -732,6 +766,38 @@ mod batch {
         );
         assert!(text.contains("skipped (robots.txt)"), "{text}");
         assert!(text.contains("/private"), "{text}");
+    }
+
+    #[test]
+    fn the_robots_txt_request_carries_none_of_the_callers_headers() {
+        net_only!();
+        let site = Site::start(vec![("/robots.txt", robots("")), ("/ok", page("fine"))]);
+        let (ok, text) = run_batch(
+            &[site.url("/ok")],
+            &[
+                "--add-header",
+                "Authorization: Bearer topsecret",
+                "--add-header",
+                "X-Key: secretkey",
+                "--add-header",
+                "Cookie: sid=secretcookie",
+            ],
+        );
+        assert!(ok, "{text}");
+        // The page request has them: the control.
+        let page_headers = site.last_headers("/ok");
+        assert!(
+            page_headers.contains("authorization: bearer topsecret"),
+            "{page_headers}"
+        );
+        // The policy request carries the User-Agent and nothing of the caller's.
+        let robots_headers = site.last_headers("/robots.txt");
+        for name in ["authorization", "x-key", "cookie", "secret"] {
+            assert!(
+                !robots_headers.contains(name),
+                "{name} reached robots.txt: {robots_headers}"
+            );
+        }
     }
 
     #[test]

@@ -548,6 +548,20 @@ mod tests {
     use tempfile::TempDir;
     use time::OffsetDateTime;
 
+    #[test]
+    fn no_status_but_a_success_reads_its_body() {
+        for code in [304_u16, 404, 410, 429, 500, 503] {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert!(status_alone_decides(status), "{code}: its body is not read");
+        }
+        for code in [200_u16, 204] {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert!(
+                !status_alone_decides(status),
+                "{code}: the body is the page"
+            );
+        }
+    }
     fn tmp_watch(id: &str, url: &str) -> (Watch, TempDir, TempDir) {
         let storage = tempfile::tempdir().unwrap();
         let snaps = tempfile::tempdir().unwrap();

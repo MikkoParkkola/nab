@@ -157,3 +157,34 @@ fn render(
     };
     (text, item)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fetched(truncated: bool) -> anyhow::Result<Checked> {
+        Ok(Checked::Fetched(nab::SafeFetchResponse {
+            status: reqwest::StatusCode::OK,
+            version: reqwest::Version::HTTP_11,
+            url: "http://page.test/".parse().expect("url"),
+            content_type: "text/html".to_owned(),
+            headers: Vec::new(),
+            body: bytes::Bytes::from_static(b"<p>kept</p>"),
+            truncated,
+            redirect_count: 0,
+        }))
+    }
+
+    #[test]
+    fn an_entry_cut_at_the_cap_says_so_in_both_formats() {
+        let (text, item) = render("http://page.test/", fetched(true), Duration::ZERO);
+        assert_eq!(item["truncated"], true, "{item}");
+        let note = item["note"].as_str().expect("a note");
+        assert!(note.contains("TRUNCATED"), "{note}");
+        assert!(text.contains("TRUNCATED"), "{text}");
+
+        let (text, item) = render("http://page.test/", fetched(false), Duration::ZERO);
+        assert!(item.get("truncated").is_none() && item.get("note").is_none());
+        assert!(!text.contains("TRUNCATED"), "{text}");
+    }
+}

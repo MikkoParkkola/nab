@@ -397,6 +397,8 @@ enum Slot {
 
 /// robots.txt policies by origin, one fetch per origin.
 pub struct RobotsCache {
+    /// The most bytes of fetched policy text the cache keeps.
+    byte_budget: usize,
     ttl: Duration,
     unreachable_ttl: Duration,
     capacity: usize,
@@ -478,7 +480,20 @@ impl RobotsCache {
     /// [`Self::new`] holding at most `capacity` origins.
     #[must_use]
     pub(crate) fn with_capacity(ttl: Duration, unreachable_ttl: Duration, capacity: usize) -> Self {
+        Self::with_limits(ttl, unreachable_ttl, capacity, usize::MAX)
+    }
+
+    /// [`Self::with_capacity`] also holding at most `byte_budget` bytes of
+    /// fetched policy text.
+    #[must_use]
+    pub(crate) fn with_limits(
+        ttl: Duration,
+        unreachable_ttl: Duration,
+        capacity: usize,
+        byte_budget: usize,
+    ) -> Self {
         Self {
+            byte_budget,
             ttl,
             unreachable_ttl,
             capacity: capacity.max(1),
@@ -1051,17 +1066,58 @@ mod tests {
     async fn the_robots_txt_url_needs_no_policy_in_any_spelling() {
         let cache = RobotsCache::new(DAY, DAY);
         let (calls, seen) = probe();
-        for url in [
-            "https://h.test/robots.txt",
-            "https://h.test/robots.txt?x=1",
-            "https://h.test/%72obots.txt",
-        ] {
+        for url in ["https://h.test/robots.txt", "https://h.test/%72obots.txt"] {
             let verdict = cache
                 .check(url, "nab", counting(Fetched::Unreachable, &calls, &seen))
                 .await;
             assert_eq!(verdict, Verdict::Allowed, "{url}");
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0, "a policy was asked for");
+    }
+
+    #[tokio::test]
+    async fn the_robots_txt_with_a_query_is_an_ordinary_url() {
+        let cache = RobotsCache::new(DAY, DAY);
+        let (calls, seen) = probe();
+        let verdict = cache
+            .check(
+                "https://h.test/robots.txt?x=1",
+                "nab",
+                counting(Fetched::Unreachable, &calls, &seen),
+            )
+            .await;
+        assert_eq!(verdict, Verdict::Skipped(Reason::Unreachable));
+    }
+
+    #[tokio::test]
+    async fn policies_past_the_byte_budget_are_dropped_oldest_first() {
+        // Each policy is 71 bytes; the budget holds one of them.
+        let cache = RobotsCache::with_limits(DAY, DAY, 100, 100);
+        let (calls, seen) = probe();
+        let body = Fetched::Body(format!("User-agent: *\nDisallow: /{}\n", "a".repeat(45)));
+        for origin in [
+            "https://one.test/",
+            "https://two.test/",
+            "https://three.test/",
+        ] {
+            cache
+                .check(origin, "nab", counting(body.clone(), &calls, &seen))
+                .await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // The newest stays: asking again costs nothing. The oldest went.
+        cache
+            .check(
+                "https://three.test/",
+                "nab",
+                counting(body.clone(), &calls, &seen),
+            )
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "the newest was dropped");
+        cache
+            .check("https://one.test/", "nab", counting(body, &calls, &seen))
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 4, "the oldest was kept");
     }
 
     #[test]

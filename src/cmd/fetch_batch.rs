@@ -574,6 +574,14 @@ mod tests {
     }
 
     #[test]
+    fn a_content_type_that_was_not_text_is_not_reported_as_a_media_type() {
+        let mut response = page_response(false);
+        response.headers = vec![("content-type".to_owned(), "<binary>".to_owned())];
+        let entry = response_entry(response, "http://page.test/", &params(), Instant::now());
+        assert_eq!(entry["content_type"], "text/html", "{entry}");
+    }
+
+    #[test]
     fn a_body_cut_at_the_cap_is_reported_as_cut() {
         let entry = response_entry(
             page_response(true),
