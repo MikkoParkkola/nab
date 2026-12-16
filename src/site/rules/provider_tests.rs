@@ -2640,17 +2640,19 @@ async fn serve_redirect_then_ok() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<S
 }
 
 #[tokio::test]
-async fn a_github_token_redirect_is_repeated_without_the_token() {
+async fn a_github_token_redirect_continues_to_its_location_without_the_token() {
     let (port, seen) = serve_redirect_then_ok().await;
     let client = AcceleratedClient::new().unwrap();
     let body = credentialed_fetch(port, &client, true, |_| true)
         .await
-        .expect("the repeat reads the page");
+        .expect("the follow-up reads the page");
     assert!(body.contains("done"), "{body}");
     let requests = seen.lock().unwrap().clone();
-    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(requests[0].starts_with("GET /api "), "{requests:?}");
     assert!(has_token(&requests[0]), "{requests:?}");
-    assert!(!requests[1..].iter().any(|r| has_token(r)), "{requests:?}");
+    assert!(requests[1].starts_with("GET /final "), "{requests:?}");
+    assert!(!has_token(&requests[1]), "{requests:?}");
 }
 
 #[tokio::test]
@@ -2698,19 +2700,18 @@ async fn a_client_nab_did_not_build_sends_no_github_token() {
 }
 
 #[tokio::test]
-async fn another_rules_auth_keeps_the_ordinary_route() {
-    // Not a GITHUB_TOKEN source: sent on the first request as before, and
-    // followed through the redirect by the ordinary client (MIK-11411 covers it).
+async fn another_rules_auth_is_kept_off_the_redirect_too() {
+    // Not a GITHUB_TOKEN source: sent on the first request on the credential
+    // twin, and withheld from the follow-up to the redirect's Location (MIK-11411).
     let (port, seen) = serve_redirect_then_ok().await;
     let client = AcceleratedClient::new().unwrap();
     credentialed_fetch(port, &client, false, |_| true)
         .await
-        .expect("the ordinary route reads the page");
+        .expect("the follow-up reads the page");
     let requests = seen.lock().unwrap().clone();
-    // Same origin: the ordinary client keeps the credential through the
-    // redirect, and there is no retry path of the GitHub token.
     assert_eq!(requests.len(), 2, "{requests:?}");
-    assert!(requests.iter().all(|r| has_token(r)), "{requests:?}");
+    assert!(has_token(&requests[0]), "{requests:?}");
+    assert!(!has_token(&requests[1]), "{requests:?}");
 }
 
 #[tokio::test]

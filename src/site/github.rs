@@ -174,8 +174,9 @@ pub(crate) fn is_github_api_url(url: &url::Url) -> bool {
 /// One README GET. The token is carried only where `may_carry` says the URL
 /// may have it and the client is one nab built (see
 /// [`AcceleratedClient::credential_client`]), on a client that follows no
-/// redirect; a redirect answer is repeated without the token through the
-/// ordinary client, which follows redirects as it always did.
+/// redirect. A redirect answer is continued by hand to its `Location` through
+/// the ordinary client, with no token: the endpoint may need the token to
+/// issue the redirect, and repeating the original URL would then fail.
 async fn readme_get(
     client: &AcceleratedClient,
     url: &str,
@@ -196,9 +197,18 @@ async fn readme_get(
             .send()
             .await
             .context("Failed to fetch README from GitHub API")?;
-        if !response.status().is_redirection() {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok());
+        let Some(next) = crate::ssrf::redirect_location(url, response.status().as_u16(), location)
+        else {
             return Ok(response);
-        }
+        };
+        return readme_builder(client.inner(), &next, None)
+            .send()
+            .await
+            .context("Failed to fetch README from GitHub API");
     }
     readme_builder(client.inner(), url, None)
         .send()
@@ -548,7 +558,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_redirect_is_repeated_without_the_token() {
+    async fn a_redirect_continues_to_its_location_without_the_token() {
         let (port, seen) = serve_readme("/final".to_string());
         let client = AcceleratedClient::new().unwrap();
         let url = format!("http://127.0.0.1:{port}/readme");
@@ -557,9 +567,11 @@ mod tests {
             .unwrap();
         assert_eq!(response.status().as_u16(), 200);
         let heads = heads_of(&seen);
-        assert_eq!(heads.len(), 3, "{heads:?}");
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(heads[0].starts_with("GET /readme "), "{heads:?}");
         assert!(carries_token(&heads[0]), "{heads:?}");
-        assert!(!heads[1..].iter().any(|h| carries_token(h)), "{heads:?}");
+        assert!(heads[1].starts_with("GET /final "), "{heads:?}");
+        assert!(!carries_token(&heads[1]), "{heads:?}");
     }
 
     #[tokio::test]
