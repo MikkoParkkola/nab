@@ -231,13 +231,12 @@ impl YaraEngine {
         scanner.max_matches_per_pattern(MAX_MATCHES_PER_PATTERN);
         scanner.set_timeout(limit);
         let results = scanner.scan(bytes).map_err(|err| {
-            let why = err.to_string();
-            // yara-x reports a timeout as the bare word; say how long the
-            // scan was given, so a slow machine knows what it hit.
-            YaraEngineError::Scan(if why == "timeout" {
+            // yara-x says only "timeout"; say how long the scan was given, so a
+            // slow machine knows what it hit.
+            YaraEngineError::Scan(if matches!(err, yara_x::ScanError::Timeout) {
                 format!("scan exceeded {} s", limit.as_secs())
             } else {
-                why
+                err.to_string()
             })
         })?;
 
@@ -1215,7 +1214,9 @@ mod tests {
             fake_key(),
             "€".repeat(300_000)
         );
-        let report = YaraEngine::default().scan(body.as_bytes()).unwrap();
+        let report = YaraEngine::default()
+            .scan_within(body.as_bytes(), TEST_SCAN_LIMIT)
+            .unwrap();
         let hit = &report.matches[0].ranges[0];
         assert!(!body.is_char_boundary(hit.start - SECRET_WINDOW_BYTES));
         assert!(!body.is_char_boundary(hit.end + SECRET_WINDOW_BYTES));
