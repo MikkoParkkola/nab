@@ -1418,7 +1418,13 @@ impl AcceleratedClient {
                 .collect();
             (!fields.is_empty()).then(|| fields.join("; "))
         };
-        let chain_jars = self.safe_client_config.is_some().then(ChainJars::new);
+        // MUTANT (never merge): one process-wide jar set instead of one per chain.
+        static SHARED_JARS: std::sync::LazyLock<Arc<ChainJars>> =
+            std::sync::LazyLock::new(|| Arc::new(ChainJars::new()));
+        let chain_jars = self
+            .safe_client_config
+            .is_some()
+            .then(|| Arc::clone(&SHARED_JARS));
 
         loop {
             let hop_jar = chain_jars.as_ref().map(|jars| jars.jar_for(&current_url));
