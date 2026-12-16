@@ -80,6 +80,7 @@ pub mod render_proxy;
 /// command and the library's browser renders; used by nab itself only.
 #[doc(hidden)]
 pub mod render_session;
+pub mod robots;
 pub mod security;
 pub mod session;
 pub mod site;
