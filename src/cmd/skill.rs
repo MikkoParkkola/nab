@@ -124,8 +124,7 @@ pub(crate) fn install_into(skills_dir: &Path, bytes: &[u8]) -> Result<Installed>
 pub fn cmd_skill_install() -> Result<()> {
     let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot resolve home directory"))?;
     let done = install_into(&home.join(".claude").join("skills"), SKILL_MD)?;
-    println!("{}", done.line());
-    Ok(())
+    super::output::write_stdout_line(&done.line())
 }
 
 #[cfg(test)]
