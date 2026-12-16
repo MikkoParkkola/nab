@@ -85,73 +85,75 @@ pub(super) async fn post_secret(
     anyhow::bail!("Too many redirects while submitting credentials")
 }
 
-/// GET `url` to replay a session, on the same redirect-free clients as
-/// [`fetch_login_page`], following only redirects that stay on the origin of
-/// `url`. A redirect to another origin is NOT sent: the cookie rules look at
-/// hosts and paths, never ports or schemes beyond `Secure`, so following it
-/// could hand the session to another service. Returns the last response and
-/// whether the chain stopped because the next hop left the origin (then the
-/// response is the redirect itself).
+/// Which redirects a checked GET follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RedirectScope {
+    /// Any redirect: a login page may pass through single sign-on hops.
+    AnyOrigin,
+    /// Only redirects that stay on the origin of the first URL. A redirect to
+    /// another origin is NOT sent: the cookie rules look at hosts and paths,
+    /// never ports or schemes beyond `Secure`, so following it could hand a
+    /// session to another service.
+    SameOriginOnly,
+}
+
+/// What a checked GET ended on.
+pub(super) struct Fetched {
+    /// The last response (the redirect itself when the chain was stopped).
+    pub(super) response: Response,
+    /// The transport after every hop, so an HTTPS hop anywhere on the way
+    /// keeps the secrets on HTTPS.
+    pub(super) transport: SecretTransport,
+    /// The chain stopped because the next hop left the origin
+    /// ([`RedirectScope::SameOriginOnly`] only).
+    pub(super) left_origin: bool,
+    /// The client's cookie store held a cookie for the request that got
+    /// `response`.
+    pub(super) sent_cookie: bool,
+}
+
+/// GET `url` on the same redirect-free clients as [`post_secret`], following
+/// redirects here as `scope` says: for a named session every hop, the first
+/// included, is approved under the SSRF policy and pinned to the approved
+/// address, and the session's cookie store is used throughout. The one
+/// traversal of the login page fetch and the session replay.
 ///
 /// # Errors
 ///
 /// Fails, before anything is sent, for a client that cannot submit
 /// credentials; and when a hop is denied by the SSRF policy, a request fails
 /// or there are too many hops.
-pub(super) async fn fetch_replay_page(
+pub(super) async fn fetch_checked(
     client: &AcceleratedClient,
     url: &str,
-) -> Result<(Response, bool)> {
+    scope: RedirectScope,
+) -> Result<Fetched> {
     let mut hops = HopClients::new(client.secret_post_client()?);
     let start = Url::parse(url).context("Invalid login URL")?;
     let mut url = start.clone();
+    let mut transport = SecretTransport::AnyScheme;
     for _ in 0..MAX_SECRET_REDIRECTS {
+        transport = transport.after(url.as_str());
+        let sent_cookie = client.has_cookies_for(&url);
         let (hop, resolved) = hops.for_url(&url)?;
         let response = hop.get(url.as_str()).send().await.map_err(|error| {
             connect_context(error, resolved, url.host_str().unwrap_or_default())
         })?;
-        let Some(next) = next_hop(&url, &response) else {
-            return Ok((response, false));
+        let fetched = |response, left_origin| Fetched {
+            response,
+            transport,
+            left_origin,
+            sent_cookie,
         };
-        if !same_origin(&start, &next) {
-            return Ok((response, true));
+        let Some(next) = next_hop(&url, &response) else {
+            return Ok(fetched(response, false));
+        };
+        if scope == RedirectScope::SameOriginOnly && !same_origin(&start, &next) {
+            return Ok(fetched(response, true));
         }
         url = next;
     }
-    anyhow::bail!("Too many redirects while replaying the session")
-}
-
-/// GET the login page at `url`, following redirects here, on the same
-/// redirect-free clients as [`post_secret`]: for a named session every hop,
-/// the first included, is approved under the SSRF policy and pinned to the
-/// approved address, and the session's cookie store is used throughout.
-/// Returns the final response and the transport after every hop, so an HTTPS
-/// hop anywhere on the way keeps the secrets on HTTPS.
-///
-/// # Errors
-///
-/// Fails, before anything is sent, for a client that cannot submit
-/// credentials; and when a hop is denied by the SSRF policy, a request fails
-/// or there are too many hops.
-pub(super) async fn fetch_login_page(
-    client: &AcceleratedClient,
-    url: &str,
-) -> Result<(Response, SecretTransport)> {
-    let mut hops = HopClients::new(client.secret_post_client()?);
-    let mut url = Url::parse(url).context("Invalid login URL")?;
-    let mut transport = SecretTransport::AnyScheme;
-    for _ in 0..MAX_SECRET_REDIRECTS {
-        transport = transport.after(url.as_str());
-        let (client, resolved) = hops.for_url(&url)?;
-        let response = client.get(url.as_str()).send().await.map_err(|error| {
-            connect_context(error, resolved, url.host_str().unwrap_or_default())
-        })?;
-        let Some(next) = next_hop(&url, &response) else {
-            return Ok((response, transport));
-        };
-        url = next;
-    }
-    anyhow::bail!("Too many redirects while fetching the login page")
+    anyhow::bail!("Too many redirects while fetching the page")
 }
 
 /// The redirect-free clients one checked request chain sends through: one
