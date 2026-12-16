@@ -752,17 +752,26 @@ pub fn cookies_for_host<S: std::hash::BuildHasher>(
 }
 
 /// The cookies of a browser's own store that apply to `target_url`, as
-/// injectable cookies.
+/// injectable cookies. Each keeps what the browser stored it with: its domain
+/// and path, HttpOnly and Secure. A cookie for another site is not taken.
 #[must_use]
 pub(crate) fn cookies_from_store(
     target_url: &str,
     stored: &[crate::auth::cookies::storage_state::PlaywrightCookie],
 ) -> Vec<Cookie> {
-    let flat: std::collections::HashMap<String, String> = stored
+    let host = crate::util::extract_domain(target_url);
+    stored
         .iter()
-        .map(|cookie| (cookie.name.clone(), cookie.value.clone()))
-        .collect();
-    cookies_for_host(target_url, &flat)
+        .filter(|cookie| crate::render_proxy::cookie_applies(&host, &cookie.domain))
+        .map(|cookie| Cookie {
+            name: cookie.name.clone(),
+            value: cookie.value.clone(),
+            domain: cookie.domain.clone(),
+            path: cookie.path.clone(),
+            secure: cookie.secure,
+            http_only: cookie.http_only,
+        })
+        .collect()
 }
 
 /// Derive the dot-prefixed registrable parent domain for cookie scoping.

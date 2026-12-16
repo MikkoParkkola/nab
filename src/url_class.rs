@@ -185,8 +185,15 @@ async fn render_x_article(
 /// domain and path, so an import can keep them. Only the Chromium family's
 /// store does; the other stores give names and values only.
 #[cfg(any(feature = "browser", test))]
-fn faithful_cookie_store(_source: crate::CookieSource) -> anyhow::Result<()> {
-    Ok(())
+fn faithful_cookie_store(source: crate::CookieSource) -> anyhow::Result<()> {
+    match source {
+        crate::CookieSource::Chrome | crate::CookieSource::Brave => Ok(()),
+        crate::CookieSource::Firefox | crate::CookieSource::Safari => anyhow::bail!(
+            "An X Article render imports your browser's cookies with their own HttpOnly, Secure, \
+             domain and path, and only a Chrome or Brave cookie store keeps them; use one of \
+             those browsers for it."
+        ),
+    }
 }
 
 /// Refuse the render when the environment names a proxy: the render is the
