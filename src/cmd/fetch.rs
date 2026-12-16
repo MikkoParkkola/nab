@@ -878,17 +878,17 @@ fn extraction_exit_error(
     None
 }
 
-/// The server's own text the output will show, decided up front: the screened
-/// Content-Type and, with `--headers`, every header name and value pass the
-/// screen now, so a refusing policy ends the fetch before any output, diff
-/// baseline or file is written. The returned Content-Type is the copy to
-/// show; decisions keep using the value the server sent.
 /// Whether the output lists the response headers: only the full format does,
 /// so a header the output never shows is not screened (and cannot refuse).
 fn headers_are_printed(show_headers: bool, format: OutputFormat) -> bool {
     show_headers && matches!(format, OutputFormat::Full)
 }
 
+/// The server's own text the output will show, decided up front: the screened
+/// Content-Type and, with `--headers`, every header name and value pass the
+/// screen now, so a refusing policy ends the fetch before any output, diff
+/// baseline or file is written. The returned Content-Type is the copy to
+/// show; decisions keep using the value the server sent.
 fn decide_output_text(
     content_type: &str,
     headers: &[(String, String)],
@@ -2561,8 +2561,8 @@ mod tests {
         RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome, apply_focus, baseline_diff,
         browser_config, build_client, build_fetch_diagnostics, challenge_page_is_empty,
         cookie_load_notice, cookie_report, decide_output_text, emptied_sections_diagnostic,
-        enrich_with_ocr_using, focus_refusal, header_lines, json_output, llms_substitute,
-        llms_txt_applies, media_fallback_notice, ocr_then_screen, render_blocker,
+        enrich_with_ocr_using, focus_refusal, header_lines, headers_are_printed, json_output,
+        llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen, render_blocker,
         rendered_challenge_message, resolve_waf, screen_header_value, screen_title,
         screened_headings, set_cookie_lines, shown_markdown, still_a_challenge, stored_markdown,
         text_response_refusal, waf_outcome,
