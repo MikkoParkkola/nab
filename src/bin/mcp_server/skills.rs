@@ -3,9 +3,16 @@
 //! `skills/list`, `skills/get` and `resources/read`, and `nab skill install`
 //! embeds the same file, so the served copy and the installed copy cannot drift.
 //!
-//! RED stub (MIK-11110): the entry is empty and the reader refuses everything.
+//! The frontmatter is rendered to JSON by a small strict reader (no YAML crate):
+//! `key: value` plain scalars and one folded `>` block, the subset the skill
+//! uses. A host compares its own YAML parse of the served file with the entry's
+//! `frontmatter`, so the reader refuses every line it cannot read exactly as a
+//! YAML parser would, and a test pins its output against a real parse.
+
+use std::sync::LazyLock;
 
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 /// The `SKILL.md` resource URI: skill path `nab`, so the skill name is `nab`.
 pub(crate) const SKILL_URI: &str = "skill://nab/SKILL.md";
@@ -17,31 +24,131 @@ pub(crate) const EXTENSION: &str = "io.modelcontextprotocol/skills";
 pub(crate) const SKILL_MD: &str = include_str!("../../../plugin/skills/nab/SKILL.md");
 
 /// The `SKILL.md` frontmatter as the JSON a real YAML parser would give.
+///
+/// # Errors
+/// Any line the reader cannot represent exactly: a list, a nested key, a quoted
+/// or flow value, a scalar YAML would type as a number, boolean or null, a
+/// folded block with a blank or deeper-indented line, or a missing fence.
 pub(crate) fn frontmatter(markdown: &str) -> Result<Map<String, Value>, String> {
-    let _ = markdown;
-    Err("not implemented".to_string())
+    let mut lines = markdown.lines();
+    if lines.next() != Some("---") {
+        return Err("no frontmatter: the file must start with ---".into());
+    }
+    let mut map = Map::new();
+    let mut pending: Option<(String, Vec<&str>)> = None;
+    for line in lines {
+        if line == "---" {
+            flush_block(&mut map, pending.take())?;
+            return Ok(map);
+        }
+        if let Some((_, block)) = pending.as_mut() {
+            if let Some(text) = line.strip_prefix("  ") {
+                if text.is_empty() || text.starts_with(' ') {
+                    return Err(format!("folded block line {line:?} is blank or indented"));
+                }
+                block.push(text);
+                continue;
+            }
+            flush_block(&mut map, pending.take())?;
+        }
+        let (key, value) = line
+            .split_once(": ")
+            .or_else(|| line.strip_suffix(':').map(|key| (key, "")))
+            .ok_or_else(|| format!("cannot read frontmatter line {line:?}"))?;
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            return Err(format!("cannot read frontmatter key in {line:?}"));
+        }
+        if map.contains_key(key) {
+            return Err(format!("duplicate frontmatter key {key:?}"));
+        }
+        if value == ">" {
+            pending = Some((key.to_string(), Vec::new()));
+        } else {
+            map.insert(key.to_string(), Value::String(plain_scalar(line, value)?));
+        }
+    }
+    Err("no closing --- for the frontmatter".into())
+}
+
+/// A folded block ends: its lines join with single spaces and one newline ends
+/// it (YAML's default "clip" chomping).
+fn flush_block(
+    map: &mut Map<String, Value>,
+    pending: Option<(String, Vec<&str>)>,
+) -> Result<(), String> {
+    if let Some((key, lines)) = pending {
+        if lines.is_empty() {
+            return Err(format!("folded block {key:?} has no lines"));
+        }
+        map.insert(key, Value::String(format!("{}\n", lines.join(" "))));
+    }
+    Ok(())
+}
+
+/// A plain scalar a YAML parser reads as exactly this string.
+fn plain_scalar(line: &str, value: &str) -> Result<String, String> {
+    let bad = |why: &str| Err(format!("{why} in frontmatter line {line:?}"));
+    if value.is_empty() || value != value.trim() {
+        return bad("an empty or padded value");
+    }
+    let first = value.chars().next().unwrap_or(' ');
+    if "-?:,[]{}#&*!|>'\"%@`".contains(first) {
+        return bad("a value that starts with a YAML indicator");
+    }
+    if value.contains(": ") || value.contains(" #") || value.ends_with(':') {
+        return bad("a colon or comment inside a plain value");
+    }
+    let lower = value.to_ascii_lowercase();
+    let typed = matches!(
+        lower.as_str(),
+        "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~" | "y" | "n"
+    ) || value.parse::<f64>().is_ok()
+        || lower.starts_with("0x")
+        || lower.starts_with("0o");
+    if typed {
+        return bad("a value YAML would type as a number, boolean or null");
+    }
+    Ok(value.to_string())
 }
 
 /// The skill entry: `uri`, `frontmatter` and `resources`.
 pub(crate) fn entry() -> Value {
-    json!({})
+    static ENTRY: LazyLock<Value> = LazyLock::new(|| {
+        let front = frontmatter(SKILL_MD).expect("the embedded skill's frontmatter is readable");
+        let digest = Sha256::digest(SKILL_MD.as_bytes());
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        json!({
+            "uri": SKILL_URI,
+            "frontmatter": front,
+            "resources": [{
+                "uri": SKILL_URI,
+                "digest": format!("sha256:{hex}"),
+                "size": SKILL_MD.len(),
+            }],
+        })
+    });
+    ENTRY.clone()
 }
 
 /// The `skills/list` result body (the caller stamps it).
 pub(crate) fn list_result() -> Value {
-    json!({ "skills": [] })
+    json!({ "skills": [entry()] })
 }
 
 /// The `skills/get` result body for a URI, or `None` when nab serves no such skill.
 pub(crate) fn get_result(uri: &str) -> Option<Value> {
-    let _ = uri;
-    None
+    (uri == SKILL_URI).then(|| json!({ "skill": entry() }))
 }
 
 /// The `resources/read` result body for a skill file, or `None` for any other URI.
 pub(crate) fn read_result(uri: &str) -> Option<Value> {
-    let _ = uri;
-    None
+    (uri == SKILL_URI).then(|| {
+        json!({ "contents": [{ "uri": SKILL_URI, "mimeType": "text/markdown", "text": SKILL_MD }] })
+    })
 }
 
 #[cfg(test)]
@@ -98,10 +205,21 @@ mod tests {
     #[test]
     fn the_reader_folds_a_block_like_yaml() {
         let text =
-            "---\nname: nab\ndescription: >\n  first line\n  second line\nversion: 1\n---\nbody\n";
+            "---\nname: nab\ndescription: >\n  first line\n  second line\nversion: v1\n---\nbody\n";
         let read = frontmatter(text).expect("readable");
         assert_eq!(read["description"], "first line second line\n");
-        assert_eq!(read["version"], "1");
+        assert_eq!(read["version"], "v1");
+    }
+
+    #[test]
+    fn the_reader_refuses_scalars_yaml_would_type_as_something_else() {
+        for value in ["1", "1.5", "true", "no", "null", "~", "0x1f"] {
+            let text = format!("---\nname: nab\nversion: {value}\n---\nbody\n");
+            assert!(
+                frontmatter(&text).is_err(),
+                "{value} is not a string in YAML"
+            );
+        }
     }
 
     #[test]
