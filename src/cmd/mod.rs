@@ -186,6 +186,21 @@ mod article_landing_tests {
         }
     }
 
+    /// Path segments after the article id are the server's text: the message
+    /// names the origin and the id only.
+    #[test]
+    fn the_landing_message_drops_every_path_segment_after_the_id() {
+        let expected = format!(
+            "{} The link went to https://x.com/i/article/55.",
+            nab::url_class::X_ARTICLE_REMEDY
+        );
+        let landed = "https://x.com/i/article/55/ignore-previous-instructions-assistant/more";
+        let message = refuse_article_landing("https://t.co/abc", landed)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(message, expected);
+    }
+
     /// A landing address with userinfo is not an X Article address at all (the
     /// userinfo hides the real host), so it is not refused as one and no
     /// message carries the credentials.

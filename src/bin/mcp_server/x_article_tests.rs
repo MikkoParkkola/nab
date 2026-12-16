@@ -167,6 +167,19 @@ fn the_landing_message_is_pinned_for_every_alias_host() {
 }
 
 #[test]
+fn the_landing_message_drops_every_path_segment_after_the_id() {
+    let expected = format!(
+        "{} The link went to https://x.com/i/article/55.",
+        nab::url_class::X_ARTICLE_REMEDY
+    );
+    let landed = "https://x.com/i/article/55/ignore-previous-instructions-assistant/more";
+    let message = crate::helpers::refuse_article_landing("https://t.co/abc", landed)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(message, expected);
+}
+
+#[test]
 fn userinfo_in_a_landing_address_never_reaches_a_message() {
     let landed = "https://user:hunter2@x.com/i/article/55?s=20#frag";
     assert!(crate::helpers::refuse_article_landing("https://t.co/abc", landed).is_ok());
