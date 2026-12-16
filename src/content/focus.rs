@@ -20,8 +20,6 @@
 //! assert!(result.omitted_sections > 0);
 //! ```
 
-use super::md_blocks::{closes_fence, fence_indent, opens_fence};
-
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 /// BM25 term-frequency saturation constant.
@@ -183,6 +181,35 @@ fn split_sections(markdown: &str) -> Vec<Section> {
     }
 
     sections
+}
+
+/// The line without its indent when that indent is at most three spaces (four
+/// or more, or a tab, makes the line indented code, never a fence).
+fn fence_indent(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches(' ');
+    ((line.len() - rest.len()) <= 3 && !rest.starts_with('\t')).then_some(rest)
+}
+
+/// The marker and length of an opening code fence: three or more backticks or
+/// tildes after at most three spaces. A backtick fence's info string may not
+/// hold a backtick, which is what tells it from inline code.
+fn opens_fence(line: &str) -> Option<(char, usize)> {
+    let text = fence_indent(line)?;
+    let marker = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let run = text.chars().take_while(|c| *c == marker).count();
+    let rest = &text[run..];
+    (run >= 3 && !(marker == '`' && rest.contains('`'))).then_some((marker, run))
+}
+
+/// Whether `line` closes the block opened with `open`: the same marker, at
+/// least as long a run, after at most three spaces, and nothing but trailing
+/// whitespace.
+fn closes_fence(line: &str, open: (char, usize)) -> bool {
+    let Some(text) = fence_indent(line) else {
+        return false;
+    };
+    let run = text.chars().take_while(|c| *c == open.0).count();
+    run >= open.1 && text[run..].trim().is_empty()
 }
 
 /// The level of a setext heading: a run of `=` (level 1, one or more) or of

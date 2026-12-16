@@ -547,56 +547,6 @@ fn fenced(lang: &str, text: &str) -> String {
     format!("{fence}{lang}\n{text}{end}{fence}")
 }
 
-/// `line` without its indent, when the indent is at most three spaces: with
-/// four or more (or a tab) the line is indented code, never a fence.
-pub(crate) fn fence_indent(line: &str) -> Option<&str> {
-    let rest = line.trim_start_matches(' ');
-    ((line.len() - rest.len()) <= 3 && !rest.starts_with('\t')).then_some(rest)
-}
-
-/// Marker and run length when `line` opens a code fence: three or more
-/// backticks or tildes after at most three spaces. A backtick fence may not
-/// have a backtick in its info string; that is what separates it from inline
-/// code.
-pub(crate) fn opens_fence(line: &str) -> Option<(char, usize)> {
-    let text = fence_indent(line)?;
-    let marker = text.chars().next().filter(|c| matches!(c, '`' | '~'))?;
-    let run = text.chars().take_while(|c| *c == marker).count();
-    let rest = &text[run..];
-    (run >= 3 && !(marker == '`' && rest.contains('`'))).then_some((marker, run))
-}
-
-/// Whether `line` ends the fence that `open` began: same marker, a run at
-/// least as long, at most three spaces of indent, and only whitespace after.
-pub(crate) fn closes_fence(line: &str, open: (char, usize)) -> bool {
-    let Some(text) = fence_indent(line) else {
-        return false;
-    };
-    let run = text.chars().take_while(|c| *c == open.0).count();
-    run >= open.1 && text[run..].trim().is_empty()
-}
-
-/// For each line of `markdown`: whether it lies inside a fenced code block or
-/// is one of its fence lines. The line cleaners keep such lines as they are.
-pub(crate) fn fence_flags(markdown: &str) -> Vec<bool> {
-    let mut open: Option<(char, usize)> = None;
-    markdown
-        .lines()
-        .map(|line| match open {
-            Some(fence) => {
-                if closes_fence(line, fence) {
-                    open = None;
-                }
-                true
-            }
-            None => {
-                open = opens_fence(line);
-                open.is_some()
-            }
-        })
-        .collect()
-}
-
 // ------------------------------------------------------------------- headings
 
 /// `<h3>` to `<h6>` as `### text`: inline children kept, whitespace runs
