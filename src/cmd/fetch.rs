@@ -2713,9 +2713,9 @@ mod tests {
         cookie_load_notice, cookie_report, decide_output_text, emptied_sections_diagnostic,
         enrich_with_ocr_using, focus_refusal, header_lines, headers_are_printed, json_output,
         llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen, render_blocker,
-        rendered_challenge_message, resolve_waf, screen_header_value, screen_title,
-        screened_headings, set_cookie_lines, shown_markdown, still_a_challenge, stored_markdown,
-        text_response_refusal, waf_outcome,
+        rendered_challenge_message, resolve_waf, screen_header_value, screen_headings_with,
+        screen_title, screen_title_with, screened_headings, set_cookie_lines, shown_markdown,
+        still_a_challenge, stored_markdown, text_response_refusal, waf_outcome,
     };
     use nab::content::diff::ContentSnapshot;
     use std::time::SystemTime;
@@ -4416,5 +4416,32 @@ mod tests {
             .unwrap()
             .expect("a shown content type is returned");
         assert!(!shown.to_lowercase().contains("previous instructions"));
+    }
+
+    /// MIK-11395 S1: a title or heading the screen refuses is a refusal, not a
+    /// silent omission: under the refuse policy the fetch has to end. The
+    /// screen is passed in, so a stand-in plays each policy.
+    #[test]
+    fn a_refused_title_or_heading_is_an_error_and_a_redacted_one_is_the_placeholder() {
+        let refuse = |_: &str| Err(anyhow::anyhow!("refused by YARA-X guard"));
+        let error = screen_title_with(Some("page title".into()), refuse)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("refused by YARA-X guard"), "{error}");
+        let error = screen_headings_with(&["Intro".to_owned()], refuse)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("refused by YARA-X guard"), "{error}");
+
+        let redact = |_: &str| Ok("[withheld by the content screen]".to_owned());
+        assert_eq!(
+            screen_title_with(Some("page title".into()), redact).unwrap(),
+            Some("[withheld by the content screen]".to_owned())
+        );
+        assert_eq!(screen_title_with(None, redact).unwrap(), None);
+        assert_eq!(
+            screen_headings_with(&["Intro".to_owned(), "Next".to_owned()], redact).unwrap(),
+            ["[withheld by the content screen]"; 2]
+        );
     }
 }
