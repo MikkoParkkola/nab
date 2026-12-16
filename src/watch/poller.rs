@@ -101,10 +101,10 @@ impl Polled {
 /// The poll results as they complete, at most [`MAX_CONCURRENT_POLLS`] polls
 /// in flight, so a caller that applies each result before asking for the next
 /// holds no more than that many changed bodies at once. Nothing is written.
-pub(super) fn pending_results<'a>(
+pub(super) fn pending_results(
     due: Vec<Watch>,
-    snapshot_dir: &'a std::path::Path,
-) -> impl futures::Stream<Item = Polled> + 'a {
+    snapshot_dir: &std::path::Path,
+) -> impl futures::Stream<Item = Polled> + '_ {
     bounded(due, MAX_CONCURRENT_POLLS, move |watch| {
         poll_pending(watch, snapshot_dir)
     })
