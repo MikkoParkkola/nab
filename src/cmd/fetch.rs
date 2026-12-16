@@ -720,6 +720,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let body_len = body_bytes.len();
 
+    // What the conversion noticed about the page's links: kept for the response
+    // that is shown, printed after its body has passed the screen below.
+    let mut page_notices: Vec<String> = Vec::new();
     let (body_text, quality, emptied_sections) = if markdown && !cfg.links {
         let converted = convert_body_to_markdown(
             &body_bytes,
@@ -729,6 +732,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             cfg.html_options,
         )
         .await?;
+        page_notices.clone_from(&converted.notices);
 
         // Attempt Next.js content chunk recovery when extraction yields thin content.
         // The readability extractor may capture 300-600 chars of nav/header/footer
@@ -780,6 +784,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // Default verbosity: say when the screen removed part of the page (MIK-8684 RAW.1).
     if let Some(notice) = screen_notice {
         diag!("{notice}");
+    }
+    for notice in &page_notices {
+        diag!("⚠️  {notice}");
     }
 
     for warning in build_fetch_diagnostics(
@@ -1504,6 +1511,9 @@ pub struct FetchedContent {
     /// Raw wire body (HTML/JSON). Used internally (e.g. API discovery); not
     /// surfaced to the model. Empty for site-provider results (already structured).
     pub raw_html: String,
+    /// What the conversion noticed about the page (lookalike links). Returned,
+    /// never printed here: only an interactive caller shows it.
+    pub notices: Vec<String>,
 }
 
 /// Fetch a URL and return the screened content as a VALUE (instead of printing
@@ -1547,6 +1557,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
             return Ok(FetchedContent {
                 markdown: apply_output_token_budget(&md, cfg.max_output_tokens),
                 raw_html: String::new(),
+                notices: Vec::new(),
             });
         }
     }
@@ -1562,18 +1573,20 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
         maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
 
     let raw = String::from_utf8_lossy(&body_bytes).to_string();
+    let mut notices = Vec::new();
     let markdown = if cfg.raw_html {
         raw.clone()
     } else {
-        convert_body_to_markdown(
+        let converted = convert_body_to_markdown(
             &body_bytes,
             &content_type,
             &cfg.url,
             cfg.format,
             cfg.html_options,
         )
-        .await?
-        .markdown
+        .await?;
+        notices = converted.notices;
+        converted.markdown
     };
 
     let markdown = nab::security::guard_fetch_output(&markdown, "task_fetch", &cfg.url)?;
@@ -1585,6 +1598,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     Ok(FetchedContent {
         markdown,
         raw_html: raw,
+        notices,
     })
 }
 
@@ -1922,6 +1936,8 @@ struct ConvertedBody {
     markdown: String,
     quality: Option<nab::content::quality::QualityScore>,
     emptied_sections: Vec<String>,
+    /// Notes the conversion made about the page (lookalike links).
+    notices: Vec<String>,
 }
 
 /// Convert body bytes to markdown via `ContentRouter`.
@@ -1955,6 +1971,7 @@ async fn convert_body_to_markdown(
         quality: result.quality,
         markdown: result.markdown,
         emptied_sections: result.emptied_sections,
+        notices: result.notices,
     })
 }
 
