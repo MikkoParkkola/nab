@@ -147,11 +147,8 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
     let api_url = format!("https://api.github.com/repos/{owner}/{repo}/readme");
     tracing::debug!("Fetching README from GitHub: {}", api_url);
 
-    let response = client
-        .inner()
-        .get(&api_url)
-        .header("User-Agent", "nab/0.5.0")
-        .header("Accept", "application/vnd.github.html+json")
+    let token = std::env::var("GITHUB_TOKEN").ok();
+    let response = readme_request(client, &api_url, token.as_deref())
         .send()
         .await
         .context("Failed to fetch README from GitHub API")?;
@@ -162,6 +159,19 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
         .context("Failed to read README response body")?;
 
     readme_from_response(status, &body)
+}
+
+/// The README API request; `token` is the optional `GITHUB_TOKEN`.
+fn readme_request(
+    client: &AcceleratedClient,
+    api_url: &str,
+    _token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    client
+        .inner()
+        .get(api_url)
+        .header("User-Agent", "nab/0.5.0")
+        .header("Accept", "application/vnd.github.html+json")
 }
 
 /// Heading permalink anchors and their icons; they are not README text.
@@ -373,5 +383,29 @@ mod tests {
         assert!(err.to_string().contains("404"), "{err}");
         let err = readme_from_response(403, rate_limited).unwrap_err();
         assert!(err.to_string().contains("403"), "{err}");
+    }
+
+    fn built_readme_request(token: Option<&str>) -> reqwest::Request {
+        let client = AcceleratedClient::new().unwrap();
+        readme_request(&client, "https://api.github.com/repos/o/r/readme", token)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn readme_request_sends_the_token_as_bearer_auth() {
+        let request = built_readme_request(Some("t0k"));
+        let auth = request.headers().get("authorization");
+        assert_eq!(auth.map(|v| v.to_str().unwrap()), Some("Bearer t0k"));
+    }
+
+    #[test]
+    fn readme_request_without_a_token_stays_anonymous() {
+        let request = built_readme_request(None);
+        assert!(request.headers().get("authorization").is_none());
+        assert_eq!(
+            request.headers().get("accept").map(|v| v.to_str().unwrap()),
+            Some("application/vnd.github.html+json")
+        );
     }
 }
