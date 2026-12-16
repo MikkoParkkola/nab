@@ -1078,45 +1078,60 @@ fn browser_requires_configured_cdp_endpoint() {
         .stderr(predicate::str::contains("never auto-launches"));
 }
 
-// ─── Basic fetch (network) ───────────────────────────────────────────────────
+// ─── Basic fetch (local fixture) ─────────────────────────────────────────────
+
+/// A small page in the shape the live example page had: a title, a heading
+/// and a sentence of body text.
+const EXAMPLE_PAGE: &str = "<html><head><title>Example Domain</title></head><body><div>\
+    <h1>Example Domain</h1><p>This domain is for use in documentation examples \
+    without needing permission. Avoid use in operations.</p></div></body></html>";
+
+/// The URL the fixture page is fetched as (no connection reaches it: the test
+/// proxy answers for it).
+fn example_url() -> String {
+    format!("{PROXY_TEST_ORIGIN}/example")
+}
+
+/// Runs `nab fetch` with `extra` options on `response` (a complete HTTP
+/// response) served through the test proxy, asserts it exited 0 and returns
+/// what it wrote. The shared shape of the basic fetch tests: they read a local
+/// fixture and need no network.
+fn fetch_fixture(response: String, extra: &[&str]) -> std::process::Output {
+    let (proxy_url, proxy_result) = spawn_test_proxy(response, |_| {});
+    let output = nab()
+        .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
+        .arg(&proxy_url)
+        .args(extra)
+        .arg(example_url())
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    wait_for_test_proxy(&proxy_result);
+    output
+}
 
 #[test]
 fn fetch_example_dot_com_full_format() {
-    if !net_tests_enabled() {
-        return;
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for label in ["Fetching:", "Response:", "Status:", "Body:"] {
+        assert!(stdout.contains(label), "{label} missing: {stdout}");
     }
-
-    nab()
-        .args(["fetch", "--cookies", "none", "https://example.com"])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Fetching:"))
-        .stdout(predicate::str::contains("Response:"))
-        .stdout(predicate::str::contains("Status:"))
-        .stdout(predicate::str::contains("Body:"));
 }
 
 #[test]
 fn fetch_compact_format() {
-    if !net_tests_enabled() {
-        return;
-    }
-
     // Compact format outputs: STATUS SIZE TIME
-    nab()
-        .args([
-            "fetch",
-            "--format",
-            "compact",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::is_match(r"200 \d+B \d+").unwrap());
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--format", "compact"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        predicate::str::is_match(r"200 \d+B \d+")
+            .unwrap()
+            .eval(&stdout),
+        "{stdout}"
+    );
 }
 
 #[test]
