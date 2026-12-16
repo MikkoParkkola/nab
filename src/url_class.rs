@@ -196,7 +196,10 @@ where
     };
     let cookies = crate::browser::cookies_from_store(canonical, &stored);
     let browser = connect().await.map_err(|e| {
-        anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
+        anyhow::anyhow!(
+            "authed DOM render needs Chrome on its remote debugging port (NAB_BROWSER_CDP_PORT, \
+             default 9222): {e}"
+        )
     })?;
     let html = browser
         .render_html_with_cookies(canonical, &cookies)
