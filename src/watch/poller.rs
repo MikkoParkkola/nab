@@ -411,6 +411,16 @@ pub(super) fn header_value(headers: &[(String, String)], name: &str) -> Option<S
         .filter(|value| value != "<binary>")
 }
 
+/// Paces every request of a poll (robots.txt lookups and redirect hops
+/// included) per domain, against the whole process: the MCP `fetch_batch`
+/// tool shares this pacer. No pacing logic lives here (the pacer reads the
+/// host in lower case without a trailing dot), so the copy in the MCP tool
+/// cannot drift from it.
+fn paced(hop: &url::Url) -> futures::future::BoxFuture<'static, ()> {
+    let domain = hop.host_str().unwrap_or_default().to_owned();
+    Box::pin(async move { crate::rate_limit::shared_domain_pacer().wait(&domain).await })
+}
+
 /// The statuses that decide a poll by themselves: every one but a success
 /// (not modified, the two that back the watch off, and the errors). Their body
 /// is not read, so a stalled or large one cannot turn them into a failed poll.
@@ -441,7 +451,7 @@ async fn fetch_with_conditional_get(
             ROBOTS_AGENT,
             &watch.url,
             options,
-            &no_pace,
+            &paced,
             Some(status_alone_decides),
         ),
     )
