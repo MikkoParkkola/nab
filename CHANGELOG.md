@@ -403,6 +403,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Fetched text is now screened for instructions written in an encoded form.
+  The whole text is scanned as written and again as a reader would see it
+  after decoding percent-encoding, HTML character references and `\u`
+  escapes, and with `-`, `_` and `+` read as spaces, using the same
+  prompt-firewall rules as page text. A body line that matches in a decoded
+  form is replaced with `[line withheld by the content screen]` and a notice;
+  under `NAB_YARA_ACTION=refuse` the fetch is refused. Text that is still
+  changing after eight rounds of decoding is treated as a match.
+  `NAB_YARA_BYPASS=1` skips it. The
+  MCP `fetch` tool reports what the screen changed in a new optional
+  `screen_notices` result field (one line each), so truncating or focusing the
+  markdown cannot hide it. The new public function
+  `nab::security::guard_server_url` screens a server-supplied URL or short
+  value (a final URL, `Location`, `Content-Location`, a `Link` target, a
+  header value, a title or heading): it returns a fixed placeholder when the
+  value, or any decoded form of it, matches a signature, and never carries the
+  body banner; the caller's own request URL
+  never goes through it. The new public method `ContentSnapshot::screened`
+  screens a stored diff baseline (an older nab saved it unscreened); a
+  baseline the screen refuses is reported and not diffed. Files saved unchanged
+  are not screened this way (they are only scanned as bytes).
 - nab no longer contacts Google or Mozilla to refresh the browser versions it
   presents. On a profile with no recent version cache, the first fetch of any
   command used to send two direct HTTPS requests (to
