@@ -670,32 +670,60 @@ pub(crate) async fn lookup_within(
     port: u16,
     deadline: std::time::Duration,
 ) -> std::io::Result<Vec<SocketAddr>> {
-    let work = async {
-        let permit = std::sync::Arc::clone(pool)
-            .acquire_owned()
-            .await
-            .map_err(|_| std::io::Error::other("the lookup pool is closed"))?;
-        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("nab-lookup".into())
-            .spawn(move || {
-                let answer = blocking_lookup(&host, port);
-                // A caller that gave up is gone: its answer is dropped.
-                let _ = answer_tx.send(answer);
-                drop(permit);
-            })?;
-        answer_rx
-            .await
-            .map_err(|_| std::io::Error::other("the lookup ended without an answer"))?
+    // A single absolute deadline spans the wait for a permit and the lookup.
+    // An answer that lands after it is refused even when the timer has not
+    // fired yet.
+    let until = tokio::time::Instant::now() + deadline;
+    let late = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("lookup timed out after {deadline:?}"),
+        )
     };
-    tokio::time::timeout(deadline, work)
+    let attempt = async {
+        let slot = take_permit(pool).await?;
+        if tokio::time::Instant::now() >= until {
+            return Err(late());
+        }
+        let found = start_lookup(slot, host, port)?
+            .await
+            .map_err(|_| std::io::Error::other("the lookup thread sent no answer"))?;
+        if tokio::time::Instant::now() >= until {
+            return Err(late());
+        }
+        found
+    };
+    tokio::time::timeout_at(until, attempt)
         .await
-        .unwrap_or_else(|_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("lookup timed out after {deadline:?}"),
-            ))
-        })
+        .unwrap_or_else(|_| Err(late()))
+}
+
+/// One permit of `pool`, or an error when the pool has been closed.
+async fn take_permit(
+    pool: &std::sync::Arc<tokio::sync::Semaphore>,
+) -> std::io::Result<tokio::sync::OwnedSemaphorePermit> {
+    let owned = pool.clone();
+    owned
+        .acquire_owned()
+        .await
+        .map_err(|_| std::io::Error::other("no lookup permit can be had: the pool is closed"))
+}
+
+/// Runs the lookup on a detached thread that keeps `slot` until it ends, and
+/// returns where the answer will arrive. Dropping the receiver drops the
+/// answer; the thread still finishes and frees its slot.
+fn start_lookup(
+    slot: tokio::sync::OwnedSemaphorePermit,
+    host: String,
+    port: u16,
+) -> std::io::Result<tokio::sync::oneshot::Receiver<std::io::Result<Vec<SocketAddr>>>> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let worker = std::thread::Builder::new().name("nab-dns".to_owned());
+    worker.spawn(move || {
+        let _ = send.send(blocking_lookup(&host, port));
+        drop(slot);
+    })?;
+    Ok(receive)
 }
 
 /// [`resolve_and_validate_with_policy`] for async code: the name is looked up
@@ -713,6 +741,11 @@ pub(crate) async fn resolve_and_validate_within(
     policy: &SsrfPolicy,
     deadline: std::time::Duration,
 ) -> Result<SocketAddr, NabError> {
+    // An address needs no lookup, so it takes no permit and no thread.
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        validate_ip_with_policy(ip, policy)?;
+        return Ok(SocketAddr::new(ip, port));
+    }
     let answer = lookup_within(pool, host.to_owned(), port, deadline).await;
     resolve_and_validate_with(host, port, policy, |_, _| answer)
 }
@@ -1010,9 +1043,7 @@ pub const RENDER_PAGE_LOCKDOWN: &str = "window.open = () => null; \
 /// Returns [`NabError::SsrfBlocked`] for a disallowed scheme, a denied address,
 /// or a name with at least one denied answer.
 pub(crate) fn validate_browser_request(url: &Url, policy: &SsrfPolicy) -> Result<(), NabError> {
-    browser_request_with_resolver(url, policy, |name, port| {
-        (name, port).to_socket_addrs().map(Iterator::collect)
-    })
+    browser_request_with_resolver(url, policy, blocking_lookup)
 }
 
 /// [`validate_browser_request`] with the DNS lookup passed in, so tests can

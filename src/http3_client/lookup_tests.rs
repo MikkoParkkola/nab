@@ -20,15 +20,23 @@ async fn an_http3_lookup_does_not_stall_the_runtime() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let started = gate.started();
         tokio::time::sleep(Duration::from_millis(20)).await;
         let still_waiting = !gate.finished();
         gate.release();
-        still_waiting
+        (started, still_waiting)
     };
-    let (result, still_waiting) = tokio::join!(fetch, meanwhile);
+    let (result, (started, still_waiting)) = tokio::join!(fetch, meanwhile);
+    assert!(started, "the lookup never started");
     assert!(
         still_waiting,
         "the lookup had ended before another task ran"
     );
-    assert!(result.is_err(), "a private answer must be refused");
+    let Err(error) = result else {
+        panic!("a private answer must be refused");
+    };
+    assert!(
+        format!("{error:#}").contains("are in denied ranges"),
+        "refused for another reason: {error:#}"
+    );
 }

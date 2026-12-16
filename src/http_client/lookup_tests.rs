@@ -37,18 +37,26 @@ async fn a_slow_lookup_does_not_stall_the_runtime() {
     let request = client.request_safe("http://slow-lookup.test/", SafeRequestOptions::default());
     let meanwhile = async {
         until_started(&gate).await;
+        let started = gate.started();
         // Another task on this runtime gets its turn while the lookup waits.
         tokio::time::sleep(Duration::from_millis(20)).await;
         let still_waiting = !gate.finished();
         gate.release();
-        still_waiting
+        (started, still_waiting)
     };
-    let (result, still_waiting) = tokio::join!(request, meanwhile);
+    let (result, (started, still_waiting)) = tokio::join!(request, meanwhile);
+    assert!(started, "the lookup never started");
     assert!(
         still_waiting,
         "the lookup had ended before another task ran"
     );
-    assert!(result.is_err(), "a private answer must be refused");
+    let Err(error) = result else {
+        panic!("a private answer must be refused");
+    };
+    assert!(
+        format!("{error:#}").contains("are in denied ranges"),
+        "refused for another reason: {error:#}"
+    );
 }
 
 /// A lookup that outlasts its deadline ends the wait and is refused.
