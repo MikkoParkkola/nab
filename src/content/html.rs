@@ -230,6 +230,7 @@ where
 /// The HTML pipeline: the markdown, and the headings it kept with their
 /// section emptied (see [`emptied_sections`]). The headings are only computed
 /// when the markdown came from this HTML, not from an SPA candidate or Jina.
+/// Code blocks are recovered one by one (see [`md_blocks::restore_code_blocks`]).
 fn convert_html_with_sources<S, F>(
     html: &str,
     url: Option<&str>,
@@ -241,32 +242,11 @@ where
     S: Fn(&str) -> Option<spa_extract::SpaCandidate>,
     F: Fn(&str) -> Option<String>,
 {
-    match convert_html_once(html, url, options, &spa_extractor, &jina_fetcher) {
-        Some(done) => done,
-        // A code placeholder could not be decoded: convert again with the
-        // stock `<pre>` handling, so no code is ever dropped.
-        None => md_blocks::with_stock_pre(|| {
-            convert_html_once(html, url, options, &spa_extractor, &jina_fetcher).unwrap_or_default()
-        }),
-    }
-}
-
-/// One pass of the pipeline. `None` when a code placeholder was damaged on the
-/// way (see [`md_blocks::restore_code_blocks`]).
-fn convert_html_once<S, F>(
-    html: &str,
-    url: Option<&str>,
-    options: HtmlConversionOptions,
-    spa_extractor: &S,
-    jina_fetcher: &F,
-) -> Option<(String, Vec<String>)>
-where
-    S: Fn(&str) -> Option<spa_extract::SpaCandidate>,
-    F: Fn(&str) -> Option<String>,
-{
-    // The converter's marker characters never come from the page.
-    let html = md_blocks::without_marker_chars(html);
-    let html = html.as_ref();
+    let spa_extractor = &spa_extractor;
+    let jina_fetcher = &jina_fetcher;
+    // The page is used as it is for SPA data, thin-content checks and the
+    // summary: hydration JSON may hold text that merely looks like a character
+    // reference. Only the conversion to markdown reads sanitised HTML.
     // One table of code blocks per attempt; it is gone when the attempt ends.
     let _scope = md_blocks::Scope::enter();
     // Try SPA data extraction first (Next.js, Nuxt, etc.)
@@ -285,7 +265,7 @@ where
         if spa.source == spa_extract::SpaSource::Framework
             && !is_thin_content(html.len(), spa.text.len())
         {
-            return Some((spa.text.clone(), Vec::new()));
+            return (spa.text.clone(), Vec::new());
         }
 
         tracing::debug!(
@@ -298,30 +278,40 @@ where
 
     // Pre-strip noise before readability to prevent non-article content
     // from dominating the scoring.
-    let cleaned_html = strip_page_noise(html);
+    // The converter's marker characters never come from the page.
+    let cleaned_html = strip_page_noise(&md_blocks::without_marker_chars(html));
     // The readability crate deletes whitespace-only text nodes, also inside
     // `<pre>`; the readability extractor collapses each code block to one
     // text node first (see `readability::extract_article`).
     // Try readability extraction with real URL (or fallback placeholder)
     let effective_url = url.unwrap_or("https://example.com");
+    // Each candidate is cleaned while its code is still placeholders, so the
+    // sizes below measure the text the reader would get.
+    let readability_start = md_blocks::block_count();
     let readability =
         readability::extract_article_marked(&cleaned_html, effective_url).map(|article| {
             (
-                readability::article_to_markdown_raw(&article),
+                clean_markdown_noise(&readability::article_to_markdown_raw(&article)),
                 article.source,
             )
         });
 
     // Direct html2md on cleaned HTML (preserves tables, lists, etc.)
-    let direct_md = html_to_markdown_raw(&cleaned_html);
+    let direct_start = md_blocks::block_count();
+    let direct_md = clean_markdown_noise(&html_to_markdown_raw(&cleaned_html));
+    // Each conversion owns the code blocks it stashed; only the picked one's
+    // blocks are restored below.
+    let readability_blocks = readability_start..direct_start;
+    let direct_blocks = direct_start..md_blocks::block_count();
     // Sizes are measured on the markdown as it will be, code included.
-    let direct_len = md_blocks::restored_len(&direct_md);
-    let direct_exceeds_budget = exceeds_token_budget(&direct_md, options.max_output_tokens);
+    let direct_len = md_blocks::restored_text(&direct_md, &direct_blocks).len();
+    let direct_exceeds_budget =
+        exceeds_token_budget(&direct_md, direct_blocks.clone(), options.max_output_tokens);
     let prefer_readability = options.force_readability || direct_exceeds_budget;
 
     let readability_len = readability
         .as_ref()
-        .map(|(md, _)| md_blocks::restored_len(md));
+        .map(|(md, _)| md_blocks::restored_text(md, &readability_blocks).len());
     let readability_source = readability.as_ref().map(|(_, source)| *source);
     let pick = pick_html_result_for_page(
         html,
@@ -344,14 +334,14 @@ where
         spa_len = spa_candidate.as_ref().map(|spa| spa.text.len()),
         "html selection"
     );
-    let markdown = match (pick, readability) {
-        (HtmlPick::Readability, Some((r_md, _))) => r_md,
-        _ => direct_md,
+    let (markdown, owned) = match (pick, readability) {
+        (HtmlPick::Readability, Some((r_md, _))) => (r_md, readability_blocks),
+        _ => (direct_md, direct_blocks),
     };
 
     // Post-process: strip markdown noise from html2md output, then put the
     // code blocks back; from here on the markdown is the text the reader gets.
-    let markdown = clean_and_restore(&markdown)?;
+    let markdown = md_blocks::restore_code_blocks(&markdown, owned);
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -374,7 +364,7 @@ where
 
         // Opt-in fallback: Jina reader can render JS-heavy pages.
         if let Some(jina_md) = jina_recovery(&options, url, jina_fetcher) {
-            return Some((jina_md, Vec::new()));
+            return (jina_md, Vec::new());
         }
 
         // Remote fallback either wasn't enabled, had no URL, or failed.
@@ -395,7 +385,7 @@ where
     } else {
         emptied_sections(&cleaned_html, &markdown)
     };
-    Some((markdown, emptied))
+    (markdown, emptied)
 }
 
 /// Let an SPA candidate replace the HTML result when it should.
@@ -505,7 +495,9 @@ fn pick_html_result(selection: HtmlSelection) -> HtmlPick {
         return HtmlPick::Direct;
     };
     if len < MIN_READABILITY_LEN {
-        return if len > selection.direct_len {
+        // An explicit preference holds for any non-empty article: cleaning
+        // can cut a real article below the automatic minimum.
+        return if len > selection.direct_len || (selection.prefer_readability && len > 0) {
             HtmlPick::Readability
         } else {
             HtmlPick::Direct
@@ -1330,12 +1322,15 @@ fn join_split_links(md: &str) -> String {
 
 /// Whether `markdown` (code blocks still tokens) is over the output token
 /// budget once its code is restored; `None` or 0 means no budget.
-fn exceeds_token_budget(markdown: &str, max_tokens: Option<usize>) -> bool {
+fn exceeds_token_budget(
+    markdown: &str,
+    owned: std::ops::Range<usize>,
+    max_tokens: Option<usize>,
+) -> bool {
     let Some(max_tokens) = max_tokens.filter(|max| *max > 0) else {
         return false;
     };
-    let text = md_blocks::restore_code_blocks(markdown);
-    let tokens = budget::estimate_tokens(text.as_deref().unwrap_or(markdown));
+    let tokens = budget::estimate_tokens(&md_blocks::restored_text(markdown, &owned));
     if tokens > max_tokens {
         tracing::debug!(
             direct_tokens = tokens,
@@ -1344,19 +1339,6 @@ fn exceeds_token_budget(markdown: &str, max_tokens: Option<usize>) -> bool {
         );
     }
     tokens > max_tokens
-}
-
-/// Strip markdown noise from html2md output (code blocks still tokens), then
-/// restore the code blocks. `None` when a clean-up removed a token or a token
-/// cannot be restored: code would be lost, so the caller converts again with
-/// the stock `<pre>` handling.
-fn clean_and_restore(markdown: &str) -> Option<String> {
-    let emitted = md_blocks::token_count(markdown);
-    let cleaned = clean_markdown_noise(markdown);
-    if md_blocks::token_count(&cleaned) != emitted {
-        return None;
-    }
-    md_blocks::restore_code_blocks(&cleaned)
 }
 
 /// Strip common markdown noise produced by html2md.
@@ -1373,38 +1355,7 @@ fn clean_and_restore(markdown: &str) -> Option<String> {
 fn clean_markdown_noise(md: &str) -> String {
     join_split_links(md)
         .lines()
-        .map(|line| {
-            let mut cleaned = line.to_string();
-
-            // Remove inline base64 data URIs: ![alt](data:...) or ![](data:...)
-            while let Some(start) = cleaned.find("![") {
-                // Find the matching ](data:
-                let after_bang = &cleaned[start + 2..];
-                if let Some(paren) = after_bang.find("](data:") {
-                    // Find the closing )
-                    let data_start = start + 2 + paren + 2; // past ](
-                    if let Some(close) = cleaned[data_start..].find(')') {
-                        let end = data_start + close + 1;
-                        cleaned = format!("{}{}", &cleaned[..start], &cleaned[end..]);
-                        continue;
-                    }
-                }
-                break;
-            }
-
-            // Remove empty link artefacts: [](url) — no link text, just icon wrappers
-            while let Some(start) = cleaned.find("[](") {
-                if let Some(close) = cleaned[start + 3..].find(')') {
-                    let end = start + 3 + close + 1;
-                    let replacement = &cleaned[end..];
-                    cleaned = format!("{}{}", cleaned[..start].trim_end(), replacement);
-                    continue;
-                }
-                break;
-            }
-
-            cleaned
-        })
+        .map(clean_line)
         .filter(|l| {
             let trimmed = l.trim();
             // Drop lines that are entirely base64 data or became empty after cleaning
@@ -1414,6 +1365,41 @@ fn clean_markdown_noise(md: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// One line without its base64 data images and empty links, in one pass:
+/// kept spans are copied to the output once, each removal moves the cursor on.
+fn clean_line(line: &str) -> String {
+    // Inline base64 data URIs: ![alt](data:...) or ![](data:...)
+    let mut without_data = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("![") {
+        let Some(paren) = rest[start + 2..].find("](data:") else {
+            break;
+        };
+        let data_start = start + 2 + paren + 2; // past ](
+        let Some(close) = rest[data_start..].find(')') else {
+            break;
+        };
+        without_data.push_str(&rest[..start]);
+        rest = &rest[data_start + close + 1..];
+    }
+    without_data.push_str(rest);
+
+    // Empty link artefacts: [](url), no link text, just icon wrappers. The
+    // space in front of a removed one goes with it.
+    let mut cleaned = String::with_capacity(without_data.len());
+    let mut rest = without_data.as_str();
+    while let Some(start) = rest.find("[](") {
+        let Some(close) = rest[start + 3..].find(')') else {
+            break;
+        };
+        cleaned.push_str(&rest[..start]);
+        cleaned.truncate(cleaned.trim_end().len());
+        rest = &rest[start + 3 + close + 1..];
+    }
+    cleaned.push_str(rest);
+    cleaned
 }
 
 /// Recover a thin page through the Jina reader. Only when the options allow it
@@ -1978,9 +1964,7 @@ pub(crate) fn handlers() -> Handlers {
     for tag in ["script", "style"] {
         custom.insert(tag.into(), Box::new(|| Dropped));
     }
-    if !md_blocks::stock_pre() {
-        custom.insert("pre".into(), Box::new(|| md_blocks::CodeBlock));
-    }
+    custom.insert("pre".into(), Box::new(|| md_blocks::CodeBlock));
     for (tag, level) in [("h3", 3), ("h4", 4), ("h5", 5), ("h6", 6)] {
         custom.insert(tag.into(), Box::new(move || md_blocks::Heading { level }));
     }
@@ -4728,6 +4712,60 @@ mod tests {
         assert_eq!(pick_html_result_for_page(plain, sel), HtmlPick::Direct);
     }
 
+    /// MIK-11406: an explicit readability preference holds for any non-empty
+    /// article, also one that cleaning cut below the automatic minimum.
+    #[test]
+    fn a_preferred_article_cut_below_the_minimum_still_wins() {
+        let mut sel = selection(10, 5_000, ArticleSource::Generic);
+        sel.prefer_readability = true;
+        assert_eq!(pick_html_result(sel), HtmlPick::Readability);
+        // An article cleaned down to nothing has nothing to prefer.
+        sel.readability_len = Some(0);
+        assert_eq!(pick_html_result(sel), HtmlPick::Direct);
+    }
+
+    /// MIK-11406: the cleaner makes one pass per line. A line dense with
+    /// artefacts used to be copied once per removal, so four times the
+    /// artefacts took sixteen times as long. No absolute time is asserted
+    /// (a loaded machine would flake): only that growth stays near linear.
+    #[test]
+    fn a_line_of_artefacts_is_cleaned_in_one_pass() {
+        fn best_of_three(count: usize) -> std::time::Duration {
+            let line = format!(
+                "keep {} text ![](data:image/png;base64,AAAA) end",
+                "[](x)".repeat(count)
+            );
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let cleaned = clean_markdown_noise(&line);
+                    let took = started.elapsed();
+                    assert_eq!(cleaned, "keep text  end");
+                    took
+                })
+                .min()
+                .expect("three runs")
+        }
+        let small = best_of_three(25_000);
+        let large = best_of_three(100_000);
+        // Linear is about 4x, the old loop about 16x; 10x is the line, with
+        // a floor so a very fast small run cannot fail it by noise.
+        assert!(
+            large < small * 10 + std::time::Duration::from_millis(50),
+            "25k took {small:?}, 100k took {large:?}"
+        );
+    }
+
+    /// MIK-11406, a decision on record: the cleaner no longer re-scans the
+    /// seam where a removal joins two parts. A `!` before a removed data
+    /// image and a `[](data:` after it used to join into a second data image
+    /// and vanish; now the second one is removed as an empty link and the
+    /// `!` stays.
+    #[test]
+    fn removal_seams_are_not_rescanned() {
+        assert_eq!(clean_markdown_noise("!![](data:a)[](data:b)"), "!");
+    }
+
     #[test]
     fn near_empty_readability_still_falls_back_to_direct() {
         // Unchanged rule: under 50 bytes and shorter than direct.
@@ -4966,6 +5004,30 @@ mod emptied_section_tests {
             |_| spa.cloned(),
             |_| jina.map(str::to_string),
         )
+    }
+
+    /// MIK-11406: SPA data is read from the page as it is. Hydration JSON may
+    /// hold text that only looks like a numeric character reference, and the
+    /// marker scrubbing must not rewrite it.
+    #[test]
+    fn spa_extraction_sees_the_original_html() {
+        let html = format!(
+            "<html><body><script id=\"__NEXT_DATA__\" type=\"application/json\">{{\"note\":\"literal &#64976a text\"}}</script>{}</body></html>",
+            paragraphs()
+        );
+        let seen = std::cell::RefCell::new(String::new());
+        let (markdown, _) = convert_html_with_sources(
+            &html,
+            None,
+            HtmlConversionOptions::default(),
+            |page: &str| {
+                *seen.borrow_mut() = page.to_string();
+                None
+            },
+            |_: &str| None,
+        );
+        assert!(seen.borrow().contains("literal &#64976a text"), "scrubbed");
+        assert!(!markdown.contains('\u{FDD0}'), "{markdown:?}");
     }
 
     fn paragraphs() -> String {
