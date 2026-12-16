@@ -32,14 +32,50 @@ fn screened_json(value: &serde_json::Value) -> Result<serde_json::Value> {
                 .map(screened_json)
                 .collect::<Result<Vec<_>>>()?,
         ),
-        Value::Object(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(key, field)| Ok((shown(key)?, screened_json(field)?)))
-                .collect::<Result<serde_json::Map<_, _>>>()?,
-        ),
+        Value::Object(fields) => Value::Object(screened_object(fields)?),
         other => other.clone(),
     })
+}
+
+/// The placeholder a withheld key is printed under.
+const WITHHELD_KEY: &str = "[withheld by the content screen]";
+
+/// An object with its keys and values screened. A key the screen leaves alone
+/// keeps its name. A withheld key is printed under a placeholder that no kept
+/// key and no earlier placeholder uses (the plain one, then a numbered one), so
+/// no field is lost to a name collision.
+fn screened_object(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let mut checked = Vec::with_capacity(fields.len());
+    for (key, field) in fields {
+        checked.push((key, shown(key)?, field));
+    }
+    let kept: std::collections::HashSet<&str> = checked
+        .iter()
+        .filter(|(key, shown_key, _)| key.as_str() == shown_key)
+        .map(|(key, _, _)| key.as_str())
+        .collect();
+    let mut out = serde_json::Map::with_capacity(fields.len());
+    let mut next = 1_usize;
+    for (key, shown_key, field) in &checked {
+        let name = if key.as_str() == shown_key {
+            shown_key.clone()
+        } else {
+            loop {
+                let candidate = match next {
+                    1 => WITHHELD_KEY.to_owned(),
+                    n => format!("[withheld by the content screen {n}]"),
+                };
+                next += 1;
+                if !kept.contains(candidate.as_str()) && !out.contains_key(&candidate) {
+                    break candidate;
+                }
+            }
+        };
+        out.insert(name, screened_json(field)?);
+    }
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -314,7 +350,7 @@ fn try_javascript_extraction_blocking(
         cfg.url
     ))?;
 
-    let scripts_executed = execute_inline_scripts(html, &js_engine, cfg.show_console);
+    let scripts_executed = execute_inline_scripts(html, &js_engine, cfg.show_console)?;
     diag!("✅ Executed {scripts_executed} inline scripts");
 
     if cfg.wait_ms > 0 {
@@ -337,8 +373,10 @@ fn try_javascript_extraction_blocking(
     Ok(())
 }
 
-/// Execute all inline (non-src) scripts and return the count of successful executions.
-fn execute_inline_scripts(html: &str, js_engine: &JsEngine, show_console: bool) -> usize {
+/// Execute all inline (non-src) scripts and return the count of successful
+/// executions. A script that fails is not fatal; a content-screen refusal of
+/// its error message (refuse policy) is, and ends the run.
+fn execute_inline_scripts(html: &str, js_engine: &JsEngine, show_console: bool) -> Result<usize> {
     let document = Html::parse_document(html);
     let mut scripts_executed = 0;
 
@@ -358,11 +396,9 @@ fn execute_inline_scripts(html: &str, js_engine: &JsEngine, show_console: bool) 
 
         if let Err(e) = js_engine.eval(&script_content) {
             if show_console {
-                // The engine's message can quote the page's script; this
-                // function cannot fail the run, so a refusal prints the
-                // placeholder.
-                let message = shown(&e.to_string())
-                    .unwrap_or_else(|_| "[withheld by the content screen]".to_owned());
+                // The engine's message can quote the page's script, so it is
+                // screened; a refusal propagates and ends the run.
+                let message = shown(&e.to_string())?;
                 diag!("⚠️  Script execution error: {message}");
             }
         } else {
@@ -370,7 +406,7 @@ fn execute_inline_scripts(html: &str, js_engine: &JsEngine, show_console: bool) 
         }
     }
 
-    scripts_executed
+    Ok(scripts_executed)
 }
 
 /// Check well-known SPA global variables via `JSON.stringify`.
