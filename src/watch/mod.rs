@@ -166,7 +166,9 @@ impl WatchManager {
         // nothing names yet. A failed save ends the registration.
         // ponytail: the lock wait (<= 5 s) blocks this task's thread; spawn_blocking if it matters.
         let mut table = self.watches.write().await;
-        let mut txn = self.store.begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
+        let mut txn = self
+            .store
+            .begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
         let id = txn.fresh_id(
             || generate_id(url, opts.selector.as_deref()),
             |candidate| table.contains_key(candidate),
@@ -215,7 +217,9 @@ impl WatchManager {
         if !table.contains_key(id) {
             anyhow::bail!("watch '{id}' not found");
         }
-        let mut txn = self.store.begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
+        let mut txn = self
+            .store
+            .begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
         // The file goes first: a failed delete leaves the watch registered.
         txn.delete(id).context("delete watch file")?;
         let watch = table.remove(id).expect("checked above");
@@ -256,7 +260,16 @@ impl WatchManager {
     pub async fn render_resource(&self, id: &WatchId) -> Option<String> {
         let watch = self.get(id).await?;
         let snap = watch.snapshots.first()?;
-        let body = storage::load_snapshot_body(&self.snapshot_dir, &snap.sha256)?;
+        // A shared transaction, so no collection runs between the read and the
+        // hash check; a missing or corrupt body renders nothing.
+        let txn = self
+            .store
+            .begin_shared(&mut store::Budget::new(store::LOCK_BUDGET))
+            .ok()?;
+        let store::Body::Found(body) = txn.body(&snap.sha256) else {
+            return None;
+        };
+        drop(txn);
         let text = String::from_utf8_lossy(&body).into_owned();
 
         Some(format!(
@@ -338,7 +351,7 @@ impl WatchManager {
             // The one write and settle the public helpers use too: a poll that
             // is not saved is not recorded (the next poll sees the page as
             // changed again) and its robots warning is reported again.
-            let saved = polled.write(&self.storage_dir, &self.snapshot_dir);
+            let saved = polled.write(&self.store);
             let (result, saved) = polled.settle(saved);
             if saved {
                 table.insert(id, result.updated_watch);

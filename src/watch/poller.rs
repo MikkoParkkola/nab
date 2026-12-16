@@ -69,7 +69,7 @@ pub async fn poll_batch(
     bounded_in_order(due, MAX_CONCURRENT_POLLS, |watch| {
         poll_pending(watch, snapshot_dir)
     })
-    .map(|polled| polled.persist(storage_dir, snapshot_dir))
+    .map(|polled| polled.persist(storage_dir))
     .collect()
     .await
 }
@@ -120,19 +120,25 @@ impl Polled {
         Self::outcome(previous, result, body, Marker::Clear)
     }
 
-    /// Writes the snapshot body, then the watch, stopping at the first failure.
+    /// Writes the snapshot body, then the watch, in one store transaction, and
+    /// only when the stored watch still has the version the poll started from.
     /// The one write routine of the manager and the public helpers.
-    pub(super) fn write(
-        &mut self,
-        storage_dir: &std::path::Path,
-        snapshot_dir: &std::path::Path,
-    ) -> anyhow::Result<()> {
-        super::storage::save_poll(
-            storage_dir,
-            snapshot_dir,
-            &self.result.updated_watch,
-            self.body.take(),
-        )
+    pub(super) fn write(&mut self, store: &super::store::Store) -> anyhow::Result<()> {
+        let mut budget = super::store::Budget::new(super::store::LOCK_BUDGET);
+        let mut txn = store.begin(&mut budget)?;
+        let body = self.body.take();
+        let body = body
+            .as_ref()
+            .map(|(hash, bytes)| (hash.as_str(), bytes.as_slice()));
+        match txn.commit(&self.previous.version, &self.result.updated_watch, body)? {
+            super::store::Commit::Saved(stored) => {
+                self.result.updated_watch = stored;
+                Ok(())
+            }
+            super::store::Commit::Dropped => {
+                anyhow::bail!("the watch was removed or replaced while it was polled")
+            }
+        }
     }
 
     /// The poll after its write. A saved poll moves the robots marker and keeps
@@ -175,12 +181,8 @@ impl Polled {
     }
 
     /// Writes and settles in one step, as the public helpers do.
-    fn persist(
-        mut self,
-        storage_dir: &std::path::Path,
-        snapshot_dir: &std::path::Path,
-    ) -> PollResult {
-        let saved = self.write(storage_dir, snapshot_dir);
+    fn persist(mut self, storage_dir: &std::path::Path) -> PollResult {
+        let saved = self.write(&super::store::Store::new(storage_dir.to_path_buf()));
         self.settle(saved).0
     }
 }
@@ -241,9 +243,7 @@ pub async fn poll_one(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> PollResult {
-    poll_pending(watch, snapshot_dir)
-        .await
-        .persist(storage_dir, snapshot_dir)
+    poll_pending(watch, snapshot_dir).await.persist(storage_dir)
 }
 
 /// [`poll_one`] without the writes. Only `snapshot_dir` is read, for the
