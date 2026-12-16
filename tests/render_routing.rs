@@ -141,6 +141,28 @@ fn nab_browser_with_a_proxy_variable_refuses_before_the_browser() {
     assert!(!cdp.connected(), "the browser endpoint was contacted");
 }
 
+/// `nab login --browser` drives the caller's own Chrome, which does not follow
+/// a proxy variable: it refuses before Chrome's port (9222, hardcoded) is
+/// touched. Only in a build with the `browser` feature.
+#[cfg(feature = "browser")]
+#[test]
+fn login_with_the_browser_and_a_proxy_variable_refuses_before_chrome() {
+    let dom = DomEndpoint::watch();
+    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .args([
+            "login",
+            "--browser",
+            "--cookies",
+            "none",
+            "http://93.184.216.34/",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(refusal_text("HTTPS_PROXY")));
+    dom.assert_untouched();
+}
+
 #[test]
 fn render_without_a_proxy_still_reaches_the_browser() {
     let cdp = FakeCdp::start();
