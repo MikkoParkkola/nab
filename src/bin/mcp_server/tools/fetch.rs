@@ -542,19 +542,7 @@ impl FetchTool {
                 diagnostics.download_note.as_deref(),
             );
             let (diff_output, had_diff) = apply_diff(&self.url, &snapshot_text);
-            // What is shown of the diff goes through the budget like any text.
-            // The page's counts do not describe the diff, so a cut diff says
-            // so in its own line, in front of it where nothing can swallow it.
-            let shown_diff = truncate_to_budget(&diff_output, max_tok);
-            output.push('\n');
-            if shown_diff.truncated {
-                let _ = writeln!(
-                    output,
-                    "[diff truncated: shown {} of {} tokens]\n",
-                    shown_diff.shown_tokens, shown_diff.total_tokens
-                );
-            }
-            output.push_str(&shown_diff.markdown);
+            push_budgeted_diff(&mut output, &diff_output, max_tok);
             had_diff
         } else {
             if self.body {
@@ -652,6 +640,22 @@ pub(crate) fn screen_headings_counted(headings: &[String]) -> (Vec<String>, usiz
         }
     }
     (kept, changed)
+}
+
+/// Add the diff to the text block, through the token budget like any text.
+/// The page's counts do not describe the diff, so a cut diff says so in its
+/// own line, in front of it where nothing can swallow it.
+fn push_budgeted_diff(output: &mut String, diff_output: &str, max_tokens: Option<usize>) {
+    let shown = truncate_to_budget(diff_output, max_tokens);
+    output.push('\n');
+    if shown.truncated {
+        let _ = writeln!(
+            output,
+            "[diff truncated: shown {} of {} tokens]\n",
+            shown.shown_tokens, shown.total_tokens
+        );
+    }
+    output.push_str(&shown.markdown);
 }
 
 /// Load previous snapshot, compute diff, save new snapshot.
@@ -774,6 +778,32 @@ pub(crate) fn apply_diff_with_screen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A diff that the budget cuts says so in its own line, in front of it.
+    /// `apply_diff` fixes its snapshot store at `SnapshotStore::new()` (a
+    /// directory under the user's home), so the shown part is tested on its
+    /// own, with no snapshot written.
+    #[test]
+    fn a_cut_diff_says_so_in_front_of_itself_and_an_uncut_one_does_not() {
+        let diff = format!(
+            "Changed since last fetch:\n\n{}",
+            "- a removed line\n\n".repeat(200)
+        );
+
+        let mut cut = String::from("header");
+        push_budgeted_diff(&mut cut, &diff, Some(40));
+        assert!(cut.starts_with("header\n[diff truncated: shown "), "{cut}");
+        let (line, rest) = cut
+            .split_once("\n\n")
+            .expect("a notice, a blank line, the diff");
+        assert!(line.ends_with(" tokens]"), "{line}");
+        assert!(rest.starts_with("Changed since last fetch:"), "{rest}");
+        assert!(rest.len() <= 40 * 4, "{} bytes", rest.len());
+
+        let mut whole = String::new();
+        push_budgeted_diff(&mut whole, "No changes since last fetch", Some(40));
+        assert_eq!(whole, "\nNo changes since last fetch");
+    }
 
     fn tool(extra: serde_json::Value) -> FetchTool {
         let mut spec = serde_json::json!({ "url": "https://example.com/" });

@@ -523,6 +523,20 @@ impl<'a> Definitions<'a> {
     }
 }
 
+/// The text of a heading block as the parser reads it: no `#` markers, no
+/// setext underline, no emphasis or link markup, a line break as a space.
+fn heading_text(heading: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser};
+
+    Parser::new_ext(heading, Options::empty())
+        .filter_map(|event| match event {
+            Event::Text(t) | Event::Code(t) => Some(t.to_string()),
+            Event::SoftBreak | Event::HardBreak => Some(" ".to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A heading shown as plain text when it does not fit whole: the leading `#`
 /// markers go, the text is cut to a char boundary *before* escaping, and every
 /// markdown punctuation character is backslash-escaped so the line can never
@@ -530,7 +544,8 @@ impl<'a> Definitions<'a> {
 ///
 /// Returns `None` when nothing of the title fits.
 fn title_cut(heading: &str, max_bytes: usize) -> Option<String> {
-    let text = heading.trim_start().trim_start_matches('#').trim();
+    let plain = heading_text(heading);
+    let text = plain.trim();
     let mut out = String::new();
     for c in text.chars() {
         let escape = c.is_ascii_punctuation();
@@ -1435,6 +1450,31 @@ mod tests {
             "{:?}",
             result.markdown
         );
+    }
+
+    /// MIK-11379 seat finding N: a title that does not fit is shown as the
+    /// parser's text, so a setext underline, `#` markers and emphasis marks
+    /// never appear as escaped text, and punctuation is escaped.
+    #[test]
+    fn a_title_cut_takes_the_parsers_text_not_the_markup() {
+        assert_eq!(
+            title_cut("Long setext title words\n=======", 100).as_deref(),
+            Some("Long setext title words")
+        );
+        assert_eq!(
+            title_cut("# A **bold** [link](https://x.example/y) title", 100).as_deref(),
+            Some("A bold link title")
+        );
+        assert_eq!(
+            title_cut("## Wait: really? (yes)", 100).as_deref(),
+            Some("Wait\\: really\\? \\(yes\\)")
+        );
+        // Cut before escaping, within the room: 6 bytes hold `Setext`.
+        assert_eq!(
+            title_cut("Setext title\n=====", 6).as_deref(),
+            Some("Setext")
+        );
+        assert_eq!(title_cut("# Title", 0), None);
     }
 
     #[test]
