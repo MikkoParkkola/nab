@@ -474,26 +474,9 @@ impl FetchTool {
             let _ = writeln!(output, "⚠️ {warning}");
         }
 
-        // Unified post-processing pipeline: diff → focus → budget
-        let has_diff = if self.diff {
-            // The stored baseline carries the cap note, so a later diff knows
-            // this snapshot came from an incomplete download.
-            let snapshot_text = nab::http_client::prefix_truncation_note(
-                markdown.clone(),
-                diagnostics.download_note.as_deref(),
-            );
-            let (diff_output, had_diff) = apply_diff(&self.url, &snapshot_text);
-            output.push('\n');
-            output.push_str(&diff_output);
-            had_diff
-        } else {
-            if self.body {
-                let truncated = truncate_markdown(&markdown, 4000);
-                let _ = write!(output, "\n{truncated}");
-            }
-            false
-        };
-
+        // Unified post-processing pipeline: focus → budget → diff → structured.
+        // The budget runs first so nothing the result carries (the text block,
+        // the diff, the structured body) is an uncapped copy of the page.
         // Focus: keep only sections relevant to the query (BM25 scoring).
         // Diff markers are automatically exempt from filtering.
         let (processed_markdown, omitted_sections, total_sections) =
@@ -505,7 +488,7 @@ impl FetchTool {
                     focus_result.total_sections,
                 )
             } else {
-                (markdown, 0, 0)
+                (markdown.clone(), 0, 0)
             };
 
         // Budget: structure-aware truncation with priority scoring.
@@ -514,6 +497,27 @@ impl FetchTool {
             .map(|t| usize::try_from(t).unwrap_or(usize::MAX))
             .map(max_tokens_with_output_headroom);
         let budget_result = truncate_to_budget(&processed_markdown, max_tok);
+
+        let has_diff = if self.diff {
+            // The stored baseline is the whole page, so a later comparison
+            // sees every block, and it carries the cap note, so a later diff
+            // knows this snapshot came from an incomplete download.
+            let snapshot_text = nab::http_client::prefix_truncation_note(
+                markdown.clone(),
+                diagnostics.download_note.as_deref(),
+            );
+            let (diff_output, had_diff) = apply_diff(&self.url, &snapshot_text);
+            // What is shown of the diff goes through the budget like any text.
+            output.push('\n');
+            output.push_str(&truncate_to_budget(&diff_output, max_tok).markdown);
+            had_diff
+        } else {
+            if self.body {
+                let truncated = truncate_markdown(&budget_result.markdown, 4000);
+                let _ = write!(output, "\n{truncated}");
+            }
+            false
+        };
 
         let structured = build_fetch_structured_v2(&FetchStructuredParams {
             url: &self.url,
@@ -526,6 +530,7 @@ impl FetchTool {
             total_sections,
             truncated: budget_result.truncated,
             full_tokens: budget_result.total_tokens,
+            shown_tokens: budget_result.shown_tokens,
             response_class: diagnostics.response_class,
             response_confidence: diagnostics.response_confidence,
             response_reason: diagnostics.response_reason,
