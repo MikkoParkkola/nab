@@ -4466,14 +4466,9 @@ mod tests {
 
     /// One plain GET of `url` on `client`, every host name of it served by `addr`.
     async fn chain_get(client: &AcceleratedClient, addr: SocketAddr, url: &str) -> Result<()> {
-        let to_fixture = move |_: &Url| Ok(addr);
+        let pin = pin_all(addr);
         client
-            .request_safe_with_validators(
-                url,
-                SafeRequestOptions::default(),
-                to_fixture,
-                to_fixture,
-            )
+            .request_safe_with_validators(url, SafeRequestOptions::default(), pin.clone(), pin)
             .await
             .map(|_| ())
     }
@@ -4507,46 +4502,60 @@ mod tests {
         }
     }
 
-    /// What a request carried in its Cookie header, lower-cased.
-    fn cookie_of(request: &str) -> String {
-        request
+    /// Every `name=value` pair the request sent, from all of its Cookie header
+    /// fields, lower-cased and sorted.
+    fn cookie_pairs(request: &str) -> Vec<String> {
+        let mut pairs: Vec<String> = request
             .lines()
-            .find_map(|line| {
+            .filter_map(|line| {
                 line.to_ascii_lowercase()
                     .strip_prefix("cookie:")
-                    .map(|v| v.trim().to_owned())
+                    .map(str::to_owned)
             })
-            .unwrap_or_default()
+            .flat_map(|fields| {
+                fields
+                    .split(';')
+                    .map(|pair| pair.trim().to_owned())
+                    .filter(|pair| !pair.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        pairs.sort();
+        pairs
     }
 
     /// MIK-11408.JAR.3: a robots.txt request made beside a redirect chain has a
     /// jar of its own. The chain's cookies are not sent to it, and its cookies
-    /// are not sent on the chain.
+    /// are not sent on the chain, whether they were set before the chain's jar
+    /// was made (`r`) or while the chain was running (`s`).
     #[tokio::test]
     async fn a_robots_request_and_a_redirect_chain_do_not_share_cookies() {
-        // (host, request line, cookie header) of every request, in arrival order.
-        let log = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        // (host, request line, cookie pairs) of every request, in arrival order.
+        type Seen = Vec<(String, String, Vec<String>)>;
+        let log = Arc::new(Mutex::new(Seen::new()));
         let log_of_server = Arc::clone(&log);
-        let (base, server) = spawn_test_server(5, move |request| {
+        let (base, server) = spawn_test_server(6, move |request| {
             let host = host_of(&request);
             let line = request.lines().next().unwrap_or_default().to_owned();
-            log_of_server
-                .lock()
-                .unwrap()
-                .push((host.clone(), line.clone(), cookie_of(&request)));
+            log_of_server.lock().unwrap().push((
+                host.clone(),
+                line.clone(),
+                cookie_pairs(&request),
+            ));
+            let site = "Domain=site.test; Path=/";
             if line.starts_with("GET /robots.txt ") && host.starts_with("a.site.test") {
-                // The robots request gets a cookie of its own, for the whole site.
-                TestResponse::redirect_setting_cookie(
-                    "/robots-a.txt",
-                    "r=1; Domain=site.test; Path=/",
-                )
-            } else if line.starts_with("GET /robots") {
+                TestResponse::redirect_setting_cookie("/robots-a.txt", &format!("r=1; {site}"))
+            } else if line.starts_with("GET /robots.txt ") {
+                // The sibling host's robots request sets a cookie of its own
+                // while the page chain is running.
+                TestResponse::redirect_setting_cookie("/robots-b.txt", &format!("s=1; {site}"))
+            } else if line.starts_with("GET /robots-") {
                 TestResponse::ok("User-agent: *\nAllow: /\n", "text/plain")
             } else if line.starts_with("GET /start ") {
                 let port = host.split(':').nth(1).unwrap_or("0");
                 TestResponse::redirect_setting_cookie(
                     &format!("http://b.site.test:{port}/page"),
-                    "c=1; Domain=site.test; Path=/",
+                    &format!("c=1; {site}"),
                 )
             } else {
                 TestResponse::ok("done", "text/plain")
@@ -4560,39 +4569,56 @@ mod tests {
             addr,
             asked: Mutex::new(Vec::new()),
         };
-        let to_fixture = move |_: &Url| Ok(addr);
+        let pin = pin_all(addr);
         client
             .request_safe_gated(
                 &format!("http://a.site.test:{}/start", addr.port()),
                 SafeRequestOptions::default(),
-                to_fixture,
-                to_fixture,
+                pin.clone(),
+                pin,
                 &gate,
                 ReadBody::Always,
             )
             .await
             .expect("the page chain finished");
-        server.await.expect("the fixture server finished");
+        // A robots request that never came would leave the server waiting:
+        // bound the wait and show what did arrive.
+        let finished = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert!(
+            finished.is_ok(),
+            "the fixture server never saw all its requests: {:?}",
+            log.lock().unwrap()
+        );
         let log = log.lock().unwrap();
-        let cookie_on = |line: &str, host: &str| {
+        let pairs_on = |line: &str, host: &str| {
             log.iter()
                 .find(|(h, l, _)| h.starts_with(host) && l.starts_with(line))
                 .unwrap_or_else(|| panic!("no request {line} on {host}: {log:?}"))
                 .2
                 .clone()
         };
-        // The robots request keeps its own cookie through its own redirect ...
-        assert!(cookie_on("GET /robots-a.txt ", "a.site.test").contains("r=1"));
-        // ... which the page chain never sends,
-        assert!(!cookie_on("GET /start ", "a.site.test").contains("r=1"));
-        assert!(!cookie_on("GET /page ", "b.site.test").contains("r=1"));
-        // the page chain's cookie reaches its own next hop ...
-        assert!(cookie_on("GET /page ", "b.site.test").contains("c=1"));
-        // ... and not the robots request made after it, on the sibling host.
+        // Each robots request carries its own cookies and no others ...
         assert!(
-            !cookie_on("GET /robots.txt ", "b.site.test").contains("c=1"),
-            "the chain's cookie reached a robots request: {log:?}"
+            pairs_on("GET /robots.txt ", "a.site.test").is_empty(),
+            "{log:?}"
         );
+        assert_eq!(
+            pairs_on("GET /robots-a.txt ", "a.site.test"),
+            ["r=1"],
+            "{log:?}"
+        );
+        assert!(
+            pairs_on("GET /robots.txt ", "b.site.test").is_empty(),
+            "{log:?}"
+        );
+        assert_eq!(
+            pairs_on("GET /robots-b.txt ", "b.site.test"),
+            ["s=1"],
+            "{log:?}"
+        );
+        // ... and the page chain carries its own and no others.
+        assert!(pairs_on("GET /start ", "a.site.test").is_empty(), "{log:?}");
+        assert_eq!(pairs_on("GET /page ", "b.site.test"), ["c=1"], "{log:?}");
     }
 
     /// The same host name on another port is another service.
