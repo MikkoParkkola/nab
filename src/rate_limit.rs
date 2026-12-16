@@ -125,6 +125,63 @@ impl DomainRateLimiter {
 mod tests {
     use super::*;
 
+    /// A waiter that is cancelled (a request dropped, a timeout) must leave no
+    /// charge on its domain: the next one is admitted one interval after the
+    /// last admission that really happened, not two.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_waiter_does_not_delay_the_next_one_beyond_one_interval() {
+        let limiter = DomainRateLimiter::new(Duration::from_millis(100));
+        let start = tokio::time::Instant::now();
+        limiter.wait("cancel.test").await;
+        // Gives up after 10 ms, while it is still waiting for its slot.
+        let gave_up =
+            tokio::time::timeout(Duration::from_millis(10), limiter.wait("cancel.test")).await;
+        assert!(
+            gave_up.is_err(),
+            "the second waiter should still be waiting"
+        );
+        limiter.wait("cancel.test").await;
+        let waited = tokio::time::Instant::now() - start;
+        assert!(waited >= Duration::from_millis(100), "no pace: {waited:?}");
+        assert!(
+            waited <= Duration::from_millis(110),
+            "the cancelled waiter's slot was still charged: {waited:?}"
+        );
+    }
+
+    /// When the runtime wakes the waiters late, each admission is still an
+    /// interval after the previous real one.
+    #[tokio::test(start_paused = true)]
+    async fn waiters_that_wake_late_are_still_an_interval_apart() {
+        let limiter = std::sync::Arc::new(DomainRateLimiter::new(Duration::from_millis(100)));
+        limiter.wait("late.test").await;
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let limiter = std::sync::Arc::clone(&limiter);
+                tokio::spawn(async move {
+                    limiter.wait("late.test").await;
+                    tokio::time::Instant::now()
+                })
+            })
+            .collect();
+        // Let the three start waiting, then jump the clock far past all their
+        // slots at once: a late wake-up.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut released = Vec::new();
+        for handle in handles {
+            released.push(handle.await.unwrap());
+        }
+        released.sort();
+        for pair in released.windows(2) {
+            assert!(
+                pair[1] - pair[0] >= Duration::from_millis(100),
+                "two late waiters released together: {:?}",
+                pair[1] - pair[0]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_long_run_does_not_remember_every_domain() {
         let limiter = DomainRateLimiter::new(Duration::ZERO);
