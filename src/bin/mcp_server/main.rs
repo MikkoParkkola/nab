@@ -38,6 +38,9 @@ mod typed_login_tests;
 mod ask;
 #[cfg(nab_sdk_patch)]
 mod rev2026;
+// The skills belong to the 2026 path, so they compile where it does: the
+// packaged crate has no patched SDK and no use for them.
+#[cfg(nab_sdk_patch)]
 mod skills;
 
 fn install_revision(watch: &Arc<WatchManager>) {
