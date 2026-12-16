@@ -263,3 +263,24 @@ fn an_uncommitted_robots_outcome_marks_nothing() {
         second.result.event
     );
 }
+
+/// Two overlapping polls of one watch both saw the marker unset: only the one
+/// that sets it reports the warning.
+#[test]
+fn only_one_of_two_overlapping_robots_outcomes_reports() {
+    let url = "https://x.test/private";
+    let w = watch("robots55");
+
+    let first = handle_robots_skip(w.clone(), url, Reason::Disallowed);
+    let second = handle_robots_skip(w.clone(), url, Reason::Disallowed);
+    let (first, _) = first.settle(Ok(()));
+    let (second, _) = second.settle(Ok(()));
+    forget_watch(&w.id);
+
+    assert!(matches!(first.event, WatchEvent::Error { .. }));
+    assert!(
+        matches!(second.event, WatchEvent::Checked { .. }),
+        "reported twice: {:?}",
+        second.event
+    );
+}

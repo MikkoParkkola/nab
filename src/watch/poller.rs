@@ -53,8 +53,11 @@ pub struct PollResult {
 
 /// Poll all watches in `due` in parallel (capped at [`MAX_CONCURRENT_POLLS`]).
 ///
-/// Returns one `PollResult` per watch, each already saved to disk. The
-/// manager uses [`pending_results`] instead and saves a result itself,
+/// Returns one `PollResult` per watch, in the order of `due`. Each poll is
+/// saved to disk; when a save fails, that result carries an `Error` event and
+/// the watch as it was given (no new snapshot, no new validators), so
+/// `updated_watch` advances the watch's state only for a poll that was saved.
+/// The manager uses [`pending_results`] instead and saves a result itself,
 /// only for a watch still registered.
 pub async fn poll_batch(
     due: Vec<Watch>,
@@ -142,10 +145,19 @@ impl Polled {
             Ok(()) => {
                 match self.marker {
                     Marker::Set => {
-                        DISALLOWED
+                        // Two overlapping polls of one watch can both have
+                        // seen the marker unset; only the one that sets it
+                        // reports the warning, the other is a quiet check.
+                        let newly_set = DISALLOWED
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(self.result.id.clone());
+                        if !newly_set {
+                            self.result.event = WatchEvent::Checked {
+                                id: self.result.id.clone(),
+                                changed: false,
+                            };
+                        }
                     }
                     Marker::Clear => forget_watch(&self.result.id),
                 }
