@@ -1689,6 +1689,36 @@ impl AcceleratedClient {
         &self.client
     }
 
+    /// The client a request that carries a credential goes on: the credential
+    /// POST's own redirect-free twin, on this client's network path, cookie
+    /// store and TLS. For a named session `url` is first approved under the
+    /// SSRF policy; a direct connection is then pinned to the approved
+    /// address (a request a proxy carries is approved, not pinned: the proxy
+    /// resolves the host itself).
+    ///
+    /// `Ok(None)` means this client cannot carry a credential: it was made
+    /// from reqwest clients the caller supplied, whose redirect policy and
+    /// default headers are unknown, so the caller sends without one.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the SSRF policy refuses `url`; the caller must not send
+    /// the request on another route.
+    pub(crate) fn credential_client(&self, url: &Url) -> Result<Option<Client>> {
+        let SecretTwin::Built(post) = &self.secret_twin else {
+            return Ok(None);
+        };
+        match post.approve(url)? {
+            Some(addr) => {
+                let host = url
+                    .host_str()
+                    .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
+                post.client(Some((host, addr))).map(Some)
+            }
+            None => post.client(None).map(Some),
+        }
+    }
+
     /// The redirect-free client for one hop of [`Self::request_safe`], pinned
     /// to the address the SSRF check approved. A named session's client has
     /// no transport spec of its own: its hop client is the session's twin
@@ -4626,6 +4656,163 @@ mod tests {
             "another site got the cookie: {}",
             seen[2]
         );
+    }
+
+    /// One plain GET of `url` on `client`, every host name of it served by `addr`.
+    async fn chain_get(client: &AcceleratedClient, addr: SocketAddr, url: &str) -> Result<()> {
+        let pin = pin_all(addr);
+        client
+            .request_safe_with_validators(url, SafeRequestOptions::default(), pin.clone(), pin)
+            .await
+            .map(|_| ())
+    }
+
+    /// A hop gate that asks for `/robots.txt` of each new host the way the
+    /// robots gate does: a request of its own on the same client.
+    struct RobotsLikeGate<'a> {
+        client: &'a AcceleratedClient,
+        addr: SocketAddr,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl HopGate for RobotsLikeGate<'_> {
+        fn admit<'a>(&'a self, url: &'a Url) -> futures::future::BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let host = url.host_str().unwrap_or_default().to_owned();
+                let first_visit = {
+                    let mut asked = self.asked.lock().unwrap();
+                    let new = !asked.contains(&host);
+                    if new {
+                        asked.push(host.clone());
+                    }
+                    new
+                };
+                if first_visit {
+                    let robots = format!("http://{host}:{}/robots.txt", self.addr.port());
+                    chain_get(self.client, self.addr, &robots).await?;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// Every `name=value` pair the request sent, from all of its Cookie header
+    /// fields, lower-cased and sorted.
+    fn cookie_pairs(request: &str) -> Vec<String> {
+        let mut pairs: Vec<String> = request
+            .lines()
+            .filter_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("cookie:")
+                    .map(str::to_owned)
+            })
+            .flat_map(|fields| {
+                fields
+                    .split(';')
+                    .map(|pair| pair.trim().to_owned())
+                    .filter(|pair| !pair.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    /// MIK-11408.JAR.3: a robots.txt request made beside a redirect chain has a
+    /// jar of its own. The chain's cookies are not sent to it, and its cookies
+    /// are not sent on the chain, whether they were set before the chain's jar
+    /// was made (`r`) or while the chain was running (`s`).
+    #[tokio::test]
+    async fn a_robots_request_and_a_redirect_chain_do_not_share_cookies() {
+        // (host, request line, cookie pairs) of every request, in arrival order.
+        type Seen = Vec<(String, String, Vec<String>)>;
+        let log = Arc::new(Mutex::new(Seen::new()));
+        let log_of_server = Arc::clone(&log);
+        let (base, server) = spawn_test_server(6, move |request| {
+            let host = host_of(&request);
+            let line = request.lines().next().unwrap_or_default().to_owned();
+            log_of_server.lock().unwrap().push((
+                host.clone(),
+                line.clone(),
+                cookie_pairs(&request),
+            ));
+            let site = "Domain=site.test; Path=/";
+            if line.starts_with("GET /robots.txt ") && host.starts_with("a.site.test") {
+                TestResponse::redirect_setting_cookie("/robots-a.txt", &format!("r=1; {site}"))
+            } else if line.starts_with("GET /robots.txt ") {
+                // The sibling host's robots request sets a cookie of its own
+                // while the page chain is running.
+                TestResponse::redirect_setting_cookie("/robots-b.txt", &format!("s=1; {site}"))
+            } else if line.starts_with("GET /robots-") {
+                TestResponse::ok("User-agent: *\nAllow: /\n", "text/plain")
+            } else if line.starts_with("GET /start ") {
+                let port = host.split(':').nth(1).unwrap_or("0");
+                TestResponse::redirect_setting_cookie(
+                    &format!("http://b.site.test:{port}/page"),
+                    &format!("c=1; {site}"),
+                )
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let client = chain_client(&[addr_of(&base)]);
+        let addr = addr_of(&base);
+        let gate = RobotsLikeGate {
+            client: &client,
+            addr,
+            asked: Mutex::new(Vec::new()),
+        };
+        let pin = pin_all(addr);
+        client
+            .request_safe_gated(
+                &format!("http://a.site.test:{}/start", addr.port()),
+                SafeRequestOptions::default(),
+                pin.clone(),
+                pin,
+                &gate,
+                ReadBody::Always,
+            )
+            .await
+            .expect("the page chain finished");
+        // A robots request that never came would leave the server waiting:
+        // bound the wait and show what did arrive.
+        let finished = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert!(
+            finished.is_ok(),
+            "the fixture server never saw all its requests: {:?}",
+            log.lock().unwrap()
+        );
+        let log = log.lock().unwrap();
+        let pairs_on = |line: &str, host: &str| {
+            log.iter()
+                .find(|(h, l, _)| h.starts_with(host) && l.starts_with(line))
+                .unwrap_or_else(|| panic!("no request {line} on {host}: {log:?}"))
+                .2
+                .clone()
+        };
+        // Each robots request carries its own cookies and no others ...
+        assert!(
+            pairs_on("GET /robots.txt ", "a.site.test").is_empty(),
+            "{log:?}"
+        );
+        assert_eq!(
+            pairs_on("GET /robots-a.txt ", "a.site.test"),
+            ["r=1"],
+            "{log:?}"
+        );
+        assert!(
+            pairs_on("GET /robots.txt ", "b.site.test").is_empty(),
+            "{log:?}"
+        );
+        assert_eq!(
+            pairs_on("GET /robots-b.txt ", "b.site.test"),
+            ["s=1"],
+            "{log:?}"
+        );
+        // ... and the page chain carries its own and no others.
+        assert!(pairs_on("GET /start ", "a.site.test").is_empty(), "{log:?}");
+        assert_eq!(pairs_on("GET /page ", "b.site.test"), ["c=1"], "{log:?}");
     }
 
     /// The same host name on another port is another service.
