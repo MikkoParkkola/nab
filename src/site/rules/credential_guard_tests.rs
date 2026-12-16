@@ -15,12 +15,14 @@ fn url_of(port: u16, path: &str) -> String {
 }
 
 /// A named session that approves only the first server: `/start` redirects to
-/// `/hop` on that server (approved), and `/hop` redirects to the metadata
-/// address. The session's approval must refuse that later hop; nothing is
-/// sent to it, and the credential is nowhere in the error.
+/// `/step` and `/step` to `/hop` on that server (loopback, so only the
+/// session's own approval admits them: a generic policy refuses both), and
+/// `/hop` redirects to the metadata address. The session's approval must admit
+/// the later hop `/hop` and refuse the metadata address; nothing is sent to it
+/// and the credential is nowhere in the error.
 #[tokio::test]
 async fn a_later_hop_of_the_continuation_is_approved_by_the_session_too() {
-    let (port, seen) = serve(302, "/hop".to_string());
+    let (port, seen) = serve(302, "/step".to_string());
     let first = url_of(port, "start");
     let entry = crate::session::build_transient_entry(None, Some(&first)).unwrap();
     let allowed = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -33,9 +35,14 @@ async fn a_later_hop_of_the_continuation_is_approved_by_the_session_too() {
     assert!(text.contains("SSRF blocked"), "{text}");
     assert!(!text.contains(KEY), "{text}");
     let sent = heads(&seen);
-    assert!(
-        sent.iter().any(|h| h.starts_with("GET /hop ")),
-        "the approved hop was not followed: {sent:?}"
+    let order: Vec<&str> = sent
+        .iter()
+        .filter_map(|h| h.split_whitespace().nth(1))
+        .collect();
+    assert_eq!(
+        order,
+        ["/start", "/step", "/hop"],
+        "the session-approved later hop was not reached: {sent:?}"
     );
     assert!(
         sent.iter()

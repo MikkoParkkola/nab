@@ -833,7 +833,11 @@ impl ApiRuleProvider {
             return Err(anyhow::Error::new(StatusError(status))
                 .context(format!("HTTP error for '{origin}'")));
         }
-        Ok(String::from_utf8_lossy(&response.body).into_owned())
+        // A body cut at the size cap (or a partial answer) is not a result.
+        if let Some(note) = response.cap_note() {
+            bail!("the redirect target at {origin} gave an incomplete answer: {note}");
+        }
+        Ok(response.text_lossy())
     }
 
     /// A GET to `url` for this rule, used by the primary request, every

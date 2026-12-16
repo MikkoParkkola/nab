@@ -34,7 +34,8 @@ impl Drop for Heads {
 /// A local server. `/start` answers `status` with `Location: target`;
 /// `/empty` answers an empty JSON object; `/boom` answers 500; every other
 /// path answers `{"title":"done","items":[{"title":"x"}]}`. Each request head
-/// is recorded; `/hop` answers 302 to the link-local metadata address. The
+/// is recorded; `/step` answers 302 to `/hop` on the same server, and `/hop`
+/// answers 302 to the link-local metadata address. The
 /// thread ends when the returned [`Heads`] is dropped.
 pub(super) fn serve(status: u16, target: String) -> (u16, Heads) {
     use std::io::{Read, Write};
@@ -68,7 +69,10 @@ pub(super) fn serve(status: u16, target: String) -> (u16, Heads) {
                 r#"{"title":"done","items":[{"title":"x"}]}"#
             };
             record.lock().unwrap().push(head);
-            let reply = if hop {
+            let reply = if head.starts_with("GET /step ") {
+                // A first hop that stays on this server.
+                "HTTP/1.1 302 Moved\r\nLocation: /hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+            } else if hop {
                 // A second hop, to an address no policy admits.
                 "HTTP/1.1 302 Moved\r\nLocation: http://169.254.169.254/hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
             } else if redirect {

@@ -231,10 +231,11 @@ async fn readme_get(
         .await
         .map_err(|error| crate::http_client::redirect_failure(error, &origin))
         .context("Failed to fetch README from GitHub API")?;
-    Ok((
-        reply.status.as_u16(),
-        String::from_utf8_lossy(&reply.body).into_owned(),
-    ))
+    // A body cut at the size cap (or a partial answer) is not a README.
+    if let Some(note) = reply.cap_note() {
+        bail!("the README redirect target at {origin} gave an incomplete answer: {note}");
+    }
+    Ok((reply.status.as_u16(), reply.text_lossy()))
 }
 
 /// The status and body of a README answer.
