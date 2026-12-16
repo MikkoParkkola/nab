@@ -278,6 +278,7 @@ impl NabHook {
 fn discover() -> Value {
     json!({
         "supportedVersions": [V2026, V2025],
+        "serverInfo": json_value(&crate::implementation()),
         "capabilities": {
             "tools": {},
             "prompts": {},
