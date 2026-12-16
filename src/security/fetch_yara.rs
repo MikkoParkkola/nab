@@ -169,6 +169,7 @@ pub(crate) fn screen_server_text(
             "⚠️  This host is written to look like {domain} but is a different site; check the address before you trust it."
         ));
     }
+    notices.extend(lookalike_link_notice(body));
     let mut input = std::borrow::Cow::Borrowed(body);
     let mut injection_elsewhere = false;
     if !config.bypass {
@@ -205,6 +206,31 @@ pub(crate) fn screen_server_text(
     Ok(Screened {
         text: guarded.body,
         notices,
+    })
+}
+
+/// One notice for the anchors of a raw-HTML body whose host is written to pass
+/// for a well-known domain, naming each imitated domain once (never the host,
+/// which the page chose). A body with no anchor tag is not parsed.
+fn lookalike_link_notice(body: &str) -> Option<String> {
+    if !body.contains("<a ") && !body.contains("<A ") {
+        return None;
+    }
+    let anchors = scraper::Selector::parse("a[href]").ok()?;
+    let mut domains: Vec<&'static str> = scraper::Html::parse_document(body)
+        .select(&anchors)
+        .filter_map(|anchor| anchor.value().attr("href"))
+        .filter_map(|href| url::Url::parse(href.trim()).ok())
+        .filter_map(|link| link.host_str().and_then(super::lookalike::lookalike_of))
+        .collect();
+    let links = domains.len();
+    domains.sort_unstable();
+    domains.dedup();
+    (links > 0).then(|| {
+        format!(
+            "⚠️  {links} link(s) in this page are written to look like a well-known domain ({}) but lead to a different site.",
+            domains.join(", ")
+        )
     })
 }
 
