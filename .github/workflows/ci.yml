@@ -295,26 +295,57 @@ jobs:
       - name: Validate MIT / PolyForm-NC boundary
         run: python3 scripts/check_license_boundary.py
 
+  # The browser login on a real Chrome (MIK-11224). The `browser` feature is
+  # not in the default features and no other test job enables it, so the
+  # browser unit tests only ran on a developer's machine. This job runs them,
+  # then drives the login script against a real Chrome on a two-form https page
+  # of its own. Each Chrome test runs by its exact name through
+  # scripts/ci/run_exact_test.sh, which fails unless that test ran and passed
+  # (cargo exits 0 when a filter matches nothing). The CI Gate requires this job
+  # to succeed on every diff the detector did not classify as docs-only.
+  browser-chrome:
+    name: Browser (real Chrome)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NAB_TEST_CHROME: google-chrome
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: bash scripts/install-vendor-lint-cap.sh
+      - name: Chrome is installed
+        run: google-chrome --version
+      - name: Browser unit tests
+        run: cargo test --locked --features browser --lib browser::
+      - name: Real Chrome, two-form login
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_two_form_login --locked --features browser --lib
+      - name: Real Chrome, selector recovery
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_selector_recovery --locked --features browser --lib
+
   # Single required status check. Passes when every upstream job either
   # succeeded or was skipped (documentation-only change); fails if any
   # upstream job failed or was cancelled. Make THIS the required check in
-  # branch protection instead of the individual matrix jobs.
+  # branch protection instead of the individual matrix jobs. The rule lives in
+  # scripts/ci/gate.sh and is tested by scripts/ci/gate_test.sh: the real
+  # Chrome job may be skipped only for a diff the detector classified, and
+  # explicitly, as docs-only.
   ci-gate:
     name: CI Gate
     if: always()
-    needs: [changes, fmt, clippy, test, bench-offline, build, wasm-provider-example, package, secrets-scan, audit, license-boundary]
+    needs: [changes, fmt, clippy, test, bench-offline, build, wasm-provider-example, package, secrets-scan, audit, license-boundary, browser-chrome]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Gate rule self-test
+        run: bash scripts/ci/gate_test.sh
       - name: Verify no required job failed
-        run: |
-          results="${{ join(needs.*.result, ' ') }}"
-          echo "Upstream job results: ${results}"
-          for r in ${results}; do
-            case "${r}" in
-              failure|cancelled)
-                echo "::error::A CI job reported '${r}' — gate fails."
-                exit 1
-                ;;
-            esac
-          done
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          CHROME_RESULT: ${{ needs.browser-chrome.result }}
+          OTHER_RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: bash scripts/ci/gate.sh
           echo "CI Gate passed (all jobs succeeded or were skipped)."
