@@ -1366,24 +1366,9 @@ fn fetch_custom_header() {
 
 #[test]
 fn fetch_max_body_truncates() {
-    if !net_tests_enabled() {
-        return;
-    }
-
-    nab()
-        .args([
-            "fetch",
-            "--body",
-            "--max-body",
-            "50",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("more bytes]"));
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--body", "--max-body", "50"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("more bytes]"), "{stdout}");
 }
 
 #[test]
