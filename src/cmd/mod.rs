@@ -36,7 +36,7 @@ pub use context::cmd_context;
 pub use cookies::cmd_cookies_export;
 pub use doctor::cmd_doctor;
 pub use export_rules::{cmd_export_rules, cmd_list_rules};
-pub use fetch::{FetchConfig, cmd_fetch};
+pub use fetch::{FetchConfig, cmd_fetch, proxy_env_var, proxy_setting};
 pub use fingerprint::cmd_fingerprint;
 pub use linkedin::{ArchiveKindArg, LinkedinExportConfig, cmd_linkedin_export};
 pub use login::{LoginConfig, cmd_login};

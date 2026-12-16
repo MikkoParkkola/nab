@@ -37,6 +37,9 @@ pub struct BrowserConfig {
     pub reject_challenge: bool,
     /// Run the AI Labyrinth bot-trap detector on the rendered page.
     pub detect_labyrinth: bool,
+    /// The proxy, Tor or proxy-variable setting in force, if any. Chrome would
+    /// not honour it, so the render refuses instead of connecting directly.
+    pub proxy_setting: Option<String>,
 }
 
 /// Basic-auth credentials from 1Password for the page URL. Only called when
@@ -70,6 +73,7 @@ fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
 }
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
+    super::fetch::browser_guard(cfg.proxy_setting.as_deref())?;
     let started = Instant::now();
     let cdp_url = resolve_cdp_url(cfg.cdp_url.as_deref())?;
     let headers = load_header_overrides(&cfg.headers_env)?;

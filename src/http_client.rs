@@ -704,6 +704,24 @@ impl AcceleratedClient {
             redirects,
             route,
             TransportMode::Http2Adaptive,
+            None,
+        )
+    }
+
+    /// [`Self::new_guarded`] for a client that is not a browser: it says
+    /// `user_agent` on every request and every redirect hop.
+    pub(crate) fn new_guarded_as(
+        policy: SsrfPolicy,
+        redirects: Redirects,
+        route: &Route,
+        user_agent: &'static str,
+    ) -> Result<Self> {
+        Self::with_guard(
+            SsrfGuard::new(policy, route),
+            redirects,
+            route,
+            TransportMode::Http2Adaptive,
+            Some(user_agent),
         )
     }
 
@@ -719,6 +737,7 @@ impl AcceleratedClient {
             redirects,
             route,
             TransportMode::Http1Only,
+            None,
         )
     }
 
@@ -766,17 +785,29 @@ impl AcceleratedClient {
             redirects,
             &Route::Direct,
             TransportMode::Http2Adaptive,
+            None,
         )
     }
 
+    /// `user_agent`, when given, is the client's own User-Agent in place of a
+    /// browser profile's, so it stays on every redirect hop (a hop that
+    /// leaves the origin sends none of the caller's request headers).
     fn with_guard(
         guard: SsrfGuard,
         redirects: Redirects,
         route: &Route,
         transport: TransportMode,
+        user_agent: Option<&'static str>,
     ) -> Result<Self> {
         let profile = random_profile();
-        let mut spec = TransportSpec::new(profile.to_headers(), transport).guarded(guard);
+        let mut headers = profile.to_headers();
+        if let Some(user_agent) = user_agent {
+            headers.insert(
+                reqwest::header::USER_AGENT,
+                reqwest::header::HeaderValue::from_static(user_agent),
+            );
+        }
+        let mut spec = TransportSpec::new(headers, transport).guarded(guard);
         match route {
             // Straight to the destination, whatever the environment says.
             Route::Direct => spec.no_proxy = true,
@@ -1112,17 +1143,35 @@ impl AcceleratedClient {
         url: &str,
         options: SafeRequestOptions,
     ) -> Result<SafeFetchResponse> {
+        self.request_safe_with_gate(url, options, &NoGate, ReadBody::Always)
+            .await
+    }
+
+    /// [`Self::request_safe`] with a gate on every hop and a say in whether the
+    /// final body is read, validated under `options.ssrf_policy` all the same.
+    pub(crate) async fn request_safe_with_gate(
+        &self,
+        url: &str,
+        options: SafeRequestOptions,
+        gate: &dyn HopGate,
+        read_body: ReadBody,
+    ) -> Result<SafeFetchResponse> {
         let initial_policy = options.ssrf_policy.clone();
         let redirect_policy = options.ssrf_policy.clone();
-        self.request_safe_with_validators(
+        self.request_safe_gated(
             url,
             options,
-            move |u: &Url| ssrf::validate_url_with_policy(u, &initial_policy),
-            move |u: &Url| validate_redirect_target_and_pin_with_policy(u, &redirect_policy),
+            move |u: &Url| self.validate_first_url(u, &initial_policy),
+            move |u: &Url| self.validate_redirect_hop(u, &redirect_policy),
+            gate,
+            read_body,
         )
         .await
     }
 
+    /// [`Self::request_safe_gated`] with no gate and the caller's validators
+    /// (tests inject their own).
+    #[cfg(test)]
     async fn request_safe_with_validators<V, R>(
         &self,
         url: &str,
@@ -1144,9 +1193,36 @@ impl AcceleratedClient {
         .await
     }
 
-    /// [`Self::request_safe_with_validators`] with the one-line notice about
-    /// dropped headers written to `notice_out` (stderr in production), once,
-    /// when the request ends, whether it succeeded or failed.
+    /// The redirect loop of [`Self::request_safe`]: every hop is validated,
+    /// then admitted by `gate`, then sent. `read_body` says whether the final
+    /// body is read. The one-line notice about dropped headers goes to stderr.
+    pub(crate) async fn request_safe_gated<V, R>(
+        &self,
+        url: &str,
+        options: SafeRequestOptions,
+        validate_url: V,
+        validate_redirect_target: R,
+        gate: &dyn HopGate,
+        read_body: ReadBody,
+    ) -> Result<SafeFetchResponse>
+    where
+        V: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
+        R: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
+    {
+        self.request_safe_noticed(
+            url,
+            options,
+            validate_url,
+            validate_redirect_target,
+            HopRules { gate, read_body },
+            &mut std::io::stderr(),
+        )
+        .await
+    }
+
+    /// [`Self::request_safe_noticed`] with no gate and the whole body read
+    /// (tests that only care about the headers).
+    #[cfg(test)]
     async fn request_safe_to<V, R, W>(
         &self,
         url: &str,
@@ -1160,13 +1236,42 @@ impl AcceleratedClient {
         R: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
         W: std::io::Write,
     {
+        self.request_safe_noticed(
+            url,
+            options,
+            validate_url,
+            validate_redirect_target,
+            HopRules::open(),
+            notice_out,
+        )
+        .await
+    }
+
+    /// [`Self::request_safe_hops`] with the one-line notice about dropped
+    /// headers written to `notice_out`, once, when the request ends, whether
+    /// it succeeded or failed.
+    async fn request_safe_noticed<V, R, W>(
+        &self,
+        url: &str,
+        options: SafeRequestOptions,
+        validate_url: V,
+        validate_redirect_target: R,
+        rules: HopRules<'_>,
+        notice_out: &mut W,
+    ) -> Result<SafeFetchResponse>
+    where
+        V: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
+        R: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
+        W: std::io::Write,
+    {
         let mut dropped = Vec::new();
         let result = self
-            .request_safe_hops(
+            .request_safe_hops_with(
                 url,
                 options,
                 validate_url,
                 validate_redirect_target,
+                rules,
                 &mut dropped,
             )
             .await;
@@ -1177,14 +1282,40 @@ impl AcceleratedClient {
         result
     }
 
-    /// The redirect loop behind [`Self::request_safe`]. `dropped` collects, per
-    /// cross-origin hop, the caller headers that were not sent on.
+    /// [`Self::request_safe_hops_with`] with no gate and the whole body read.
+    #[cfg(test)]
     async fn request_safe_hops<V, R>(
         &self,
         url: &str,
         options: SafeRequestOptions,
         validate_url: V,
         validate_redirect_target: R,
+        dropped: &mut Vec<DroppedHeaders>,
+    ) -> Result<SafeFetchResponse>
+    where
+        V: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
+        R: Fn(&Url) -> std::result::Result<SocketAddr, crate::error::NabError>,
+    {
+        self.request_safe_hops_with(
+            url,
+            options,
+            validate_url,
+            validate_redirect_target,
+            HopRules::open(),
+            dropped,
+        )
+        .await
+    }
+
+    /// The redirect loop behind [`Self::request_safe`]. `dropped` collects, per
+    /// cross-origin hop, the caller headers that were not sent on.
+    async fn request_safe_hops_with<V, R>(
+        &self,
+        url: &str,
+        options: SafeRequestOptions,
+        validate_url: V,
+        validate_redirect_target: R,
+        rules: HopRules<'_>,
         dropped: &mut Vec<DroppedHeaders>,
     ) -> Result<SafeFetchResponse>
     where
@@ -1199,6 +1330,7 @@ impl AcceleratedClient {
         // Validate initial URL against SSRF deny list
         let mut pinned_addr = validate_url(&current_url)?;
         debug!(pinned = %pinned_addr, "SSRF validation passed for {current_url}");
+        rules.gate.admit(&current_url).await?;
 
         let mut redirect_count = 0u32;
         let mut method = options.method.clone();
@@ -1254,9 +1386,12 @@ impl AcceleratedClient {
             .flatten();
             if let Some(location) = location {
                 // Resolve relative redirect against current URL
-                let next_url = current_url
-                    .join(location)
-                    .map_err(|e| anyhow::anyhow!("Invalid redirect URL '{location}': {e}"))?;
+                let next_url = current_url.join(location).map_err(|e| {
+                    anyhow::Error::new(BadLocation {
+                        location: location.to_string(),
+                    })
+                    .context(format!("Invalid redirect URL '{location}': {e}"))
+                })?;
 
                 if self.callers_hop_client && !same_origin(&current_url, &next_url) {
                     // The caller's own hop client may carry default headers nab
@@ -1273,13 +1408,18 @@ impl AcceleratedClient {
                 } else {
                     redirect_count += 1;
                     if redirect_count > config.max_redirects {
-                        bail!(
+                        return Err(anyhow::Error::new(TooManyRedirects {
+                            limit: config.max_redirects,
+                        })
+                        .context(format!(
                             "Too many redirects ({redirect_count} > {}): started at {url}",
                             config.max_redirects
-                        );
+                        )));
                     }
-                    // Validate redirect target against SSRF deny list
+                    // Validate redirect target against SSRF deny list, then
+                    // let the gate admit the hop
                     pinned_addr = validate_redirect_target(&next_url)?;
+                    rules.gate.admit(&next_url).await?;
                     debug!("Redirect hop {redirect_count}: {current_url} -> {next_url}");
                     // A hop that leaves the origin sends none of the caller's
                     // headers on (a 307/308 body keeps only the ones describing it).
@@ -1319,7 +1459,12 @@ impl AcceleratedClient {
                 .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("<binary>").to_string()))
                 .collect();
 
-            let (body, truncated) = read_body_capped(response, config.max_body_size).await?;
+            // Read body with size cap, unless the status alone decides what
+            // the caller does and a stalled body must not change it.
+            let (body, truncated) = match rules.read_body {
+                ReadBody::UnlessStatus(skip) if skip(status) => (Bytes::new(), false),
+                _ => read_body_capped(response, config.max_body_size).await?,
+            };
 
             return Ok(SafeFetchResponse {
                 status,
@@ -1332,6 +1477,41 @@ impl AcceleratedClient {
                 redirect_count,
             });
         }
+    }
+
+    /// The guard of a client that goes through Tor, which resolves names
+    /// remotely: nothing here may look a name up for it.
+    fn tor_guard(&self) -> Option<&SsrfGuard> {
+        self.safe_client_config
+            .as_ref()
+            .and_then(|spec| spec.guard.as_ref())
+            .filter(|guard| matches!(guard.names, NameCheck::LiteralsOnly))
+    }
+
+    /// Vet the first URL of a request: the address it will connect to (the
+    /// one the connection is pinned to). Through Tor only the scheme and an
+    /// IP-literal host are checked, and no name is resolved here.
+    pub(crate) fn validate_first_url(
+        &self,
+        url: &Url,
+        policy: &SsrfPolicy,
+    ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+        if self.tor_guard().is_some() {
+            return literals_only(url, policy);
+        }
+        ssrf::validate_url_with_policy(url, policy)
+    }
+
+    /// Vet a redirect target the same way.
+    pub(crate) fn validate_redirect_hop(
+        &self,
+        url: &Url,
+        policy: &SsrfPolicy,
+    ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+        if self.tor_guard().is_some() {
+            return literals_only(url, policy);
+        }
+        validate_redirect_target_and_pin_with_policy(url, policy)
     }
 
     /// Get the underlying reqwest client
@@ -1478,6 +1658,20 @@ pub(crate) fn connect_context(
     }
 }
 
+/// The check of a URL a Tor client sends: its scheme and, for an IP-literal
+/// host, its address. The name of any other host is Tor's to resolve, and the
+/// connection is not pinned, so the address returned is a placeholder.
+fn literals_only(
+    url: &Url,
+    policy: &SsrfPolicy,
+) -> std::result::Result<SocketAddr, crate::error::NabError> {
+    check_redirect_hop(url, policy, false)?;
+    Ok(SocketAddr::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        url.port_or_known_default().unwrap_or(80),
+    ))
+}
+
 pub(crate) fn validate_redirect_target_and_pin_with_policy(
     url: &Url,
     policy: &SsrfPolicy,
@@ -1519,6 +1713,65 @@ pub(crate) fn strip_cross_origin_redirect_headers(headers: &mut HeaderMap, from:
     headers.remove(PROXY_AUTHORIZATION);
     headers.remove(ORIGIN);
     headers.remove(REFERER);
+}
+
+/// A check run on each hop's URL, after that hop's SSRF validation and before
+/// the hop is sent (MIK-9896: robots.txt and pacing on the automated paths).
+/// An `Err` ends the request and reaches the caller as it is, so a typed
+/// error can be told apart from a transport or SSRF failure.
+pub(crate) trait HopGate: Send + Sync {
+    fn admit<'a>(&'a self, url: &'a Url) -> futures::future::BoxFuture<'a, Result<()>>;
+}
+
+/// The gate that admits every hop.
+pub(crate) struct NoGate;
+
+impl HopGate for NoGate {
+    fn admit<'a>(&'a self, _url: &'a Url) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+/// Whether the body of the final response is read.
+#[derive(Clone, Copy)]
+pub(crate) enum ReadBody {
+    Always,
+    /// Not when the status alone decides the caller's result: a stalled
+    /// body behind such a status must not change it.
+    UnlessStatus(fn(StatusCode) -> bool),
+}
+
+/// What a request's redirect loop does at each hop and at the end: the gate
+/// that admits a hop, and whether the final body is read.
+#[derive(Clone, Copy)]
+struct HopRules<'a> {
+    gate: &'a dyn HopGate,
+    read_body: ReadBody,
+}
+
+impl HopRules<'static> {
+    /// Every hop admitted, the whole body read.
+    #[cfg(test)]
+    fn open() -> Self {
+        Self {
+            gate: &NoGate,
+            read_body: ReadBody::Always,
+        }
+    }
+}
+
+/// More redirects than the request allowed.
+#[derive(Debug, thiserror::Error)]
+#[error("Too many redirects (more than {limit})")]
+pub(crate) struct TooManyRedirects {
+    pub limit: u32,
+}
+
+/// A redirect whose `Location` cannot be resolved against the current URL.
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid redirect URL '{location}'")]
+pub(crate) struct BadLocation {
+    pub location: String,
 }
 
 /// The caller headers one cross-origin redirect hop did not send on.
@@ -3261,6 +3514,272 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("SSRF"), "Error should mention SSRF: {err}");
+    }
+
+    // ─── MIK-9896: the per-hop gate, typed errors, the body rule ─────────
+
+    /// A gate that records each hop URL it is asked about and refuses every
+    /// hop after the first `allow` ones.
+    struct RecordingGate {
+        seen: Mutex<Vec<String>>,
+        allow: usize,
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("gate refused {0}")]
+    struct Refused(String);
+
+    impl RecordingGate {
+        fn new(allow: usize) -> Self {
+            Self {
+                seen: Mutex::new(Vec::new()),
+                allow,
+            }
+        }
+
+        fn urls(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl HopGate for RecordingGate {
+        fn admit<'a>(&'a self, url: &'a Url) -> futures::future::BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(url.to_string());
+                if seen.len() > self.allow {
+                    Err(anyhow::Error::new(Refused(url.to_string())))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    async fn gated(
+        url: &str,
+        options: SafeRequestOptions,
+        gate: &dyn HopGate,
+        read_body: ReadBody,
+    ) -> Result<SafeFetchResponse> {
+        let client = AcceleratedClient::new().unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            client.request_safe_gated(
+                url,
+                options,
+                loopback_url_allowed_for_tests,
+                loopback_redirect_allowed_for_tests,
+                gate,
+                read_body,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after 3 s")))
+    }
+
+    #[test]
+    fn a_tor_client_vets_a_name_without_resolving_it_here() {
+        let policy = SsrfPolicy::deny_all();
+        let client =
+            AcceleratedClient::new_guarded(policy.clone(), Redirects::NoFollow, &Route::Tor)
+                .unwrap();
+        // Tor resolves names remotely: a name nothing here resolves is not
+        // refused for that, and no lookup leaves this machine.
+        let name = Url::parse("http://never-resolves-here.invalid/x").unwrap();
+        assert!(client.validate_first_url(&name, &policy).is_ok());
+        assert!(client.validate_redirect_hop(&name, &policy).is_ok());
+        // A literal address is still checked.
+        let literal = Url::parse("http://127.0.0.1/").unwrap();
+        assert!(client.validate_first_url(&literal, &policy).is_err());
+        assert!(client.validate_redirect_hop(&literal, &policy).is_err());
+    }
+
+    #[tokio::test]
+    async fn request_safe_through_tor_is_not_refused_for_a_name_it_cannot_resolve_here() {
+        // The path of `nab fetch --tor`: the name is Tor's to resolve, so the
+        // request gets as far as the proxy (nothing listens there in the
+        // test) and does not fail on a lookup made here.
+        let policy = SsrfPolicy::deny_all();
+        let client =
+            AcceleratedClient::new_guarded(policy.clone(), Redirects::NoFollow, &Route::Tor)
+                .unwrap();
+        let sent = tokio::time::timeout(
+            Duration::from_secs(20),
+            client.request_safe(
+                "http://never-resolves-here.invalid/",
+                SafeRequestOptions {
+                    ssrf_policy: policy,
+                    ..SafeRequestOptions::default()
+                },
+            ),
+        )
+        .await
+        .expect("the request timed out");
+        if let Err(error) = sent {
+            let text = format!("{error:#}");
+            assert!(!text.contains("DNS resolution"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hop_gate_is_asked_about_each_hop_before_it_is_sent() {
+        let (base, server) = spawn_test_server(2, |request| {
+            if request.starts_with("GET /start ") {
+                TestResponse::redirect("/final")
+            } else {
+                TestResponse::ok("done", "text/plain")
+            }
+        })
+        .await;
+        let gate = RecordingGate::new(usize::MAX);
+        let response = gated(
+            &format!("{base}/start"),
+            SafeRequestOptions::default(),
+            &gate,
+            ReadBody::Always,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.text_lossy(), "done");
+        assert_eq!(
+            gate.urls(),
+            vec![format!("{base}/start"), format!("{base}/final")]
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hop_the_gate_refuses_is_never_requested_and_its_error_arrives_typed() {
+        // One request expected: the refused hop must not be sent.
+        let (base, server) = spawn_test_server(1, |_| TestResponse::redirect("/final")).await;
+        let gate = RecordingGate::new(1);
+        let error = gated(
+            &format!("{base}/start"),
+            SafeRequestOptions::default(),
+            &gate,
+            ReadBody::Always,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error:#}");
+        assert_eq!(gate.urls().len(), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hop_that_ssrf_validation_refuses_never_reaches_the_gate() {
+        let (base, server) = spawn_test_server(1, |_| TestResponse::redirect("/final")).await;
+        let gate = RecordingGate::new(usize::MAX);
+        let client = AcceleratedClient::new().unwrap();
+        let result = client
+            .request_safe_gated(
+                &format!("{base}/start"),
+                SafeRequestOptions::default(),
+                loopback_url_allowed_for_tests,
+                |_: &Url| Err(NabError::SsrfBlocked("no".into())),
+                &gate,
+                ReadBody::Always,
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(gate.urls(), vec![format!("{base}/start")]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn too_many_redirects_is_a_typed_error() {
+        let (base, server) = spawn_test_server(2, |request| {
+            if request.starts_with("GET /a ") {
+                TestResponse::redirect("/b")
+            } else {
+                TestResponse::redirect("/c")
+            }
+        })
+        .await;
+        let options = SafeRequestOptions {
+            config: SafeFetchConfig {
+                max_redirects: 1,
+                ..SafeFetchConfig::default()
+            },
+            ..SafeRequestOptions::default()
+        };
+        let error = gated(
+            &format!("{base}/a"),
+            options,
+            &RecordingGate::new(usize::MAX),
+            ReadBody::Always,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.downcast_ref::<TooManyRedirects>().is_some(),
+            "{error:#}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_location_is_a_typed_error() {
+        let (base, server) = spawn_test_server(1, |_| TestResponse::redirect("http://")).await;
+        let error = gated(
+            &format!("{base}/a"),
+            SafeRequestOptions::default(),
+            &RecordingGate::new(usize::MAX),
+            ReadBody::Always,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.downcast_ref::<BadLocation>().is_some(), "{error:#}");
+        server.await.unwrap();
+    }
+
+    /// A server that sends a status line and headers, five body bytes of a
+    /// hundred, and then goes quiet.
+    async fn stalled_body_server(status_line: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 1024];
+            let _ = stream.read(&mut buffer).await;
+            let head = format!("{status_line}\r\nContent-Length: 100\r\n\r\nhello");
+            let _ = stream.write_all(head.as_bytes()).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn the_body_is_not_read_when_the_status_alone_decides() {
+        let base = stalled_body_server("HTTP/1.1 404 Not Found").await;
+        let response = gated(
+            &format!("{base}/robots.txt"),
+            SafeRequestOptions::default(),
+            &RecordingGate::new(usize::MAX),
+            ReadBody::UnlessStatus(|status| status.is_client_error()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status.as_u16(), 404);
+        assert!(response.body.is_empty());
+        assert!(!response.truncated);
+    }
+
+    #[tokio::test]
+    async fn the_body_is_read_when_the_rule_does_not_apply_to_the_status() {
+        let (base, server) =
+            spawn_test_server(1, |_| TestResponse::ok("hello", "text/plain")).await;
+        let response = gated(
+            &format!("{base}/robots.txt"),
+            SafeRequestOptions::default(),
+            &RecordingGate::new(usize::MAX),
+            ReadBody::UnlessStatus(|status| status.is_client_error()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.text_lossy(), "hello");
+        server.await.unwrap();
     }
 
     #[tokio::test]

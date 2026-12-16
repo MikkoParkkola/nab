@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use reqwest::StatusCode;
+use reqwest::header::{HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, USER_AGENT};
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
@@ -15,6 +16,18 @@ use tracing::{info, warn};
 use super::diff::{diff_summary, extract_content, sha256_hex};
 use super::storage::{prune_snapshots, save_snapshot_body, save_watch};
 use super::types::{Watch, WatchEvent, WatchId, WatchSnapshot};
+use crate::error::NabError;
+use crate::http_client::{
+    AcceleratedClient, Redirects, Route, SafeFetchConfig, SafeFetchResponse, SafeRequestOptions,
+};
+use crate::robots::{Checked, Reason, RobotsCache, fetch_checked, no_pace};
+use crate::ssrf::SsrfPolicy;
+
+/// Most redirects a poll follows.
+const MAX_REDIRECTS: u32 = 5;
+
+/// Most redirects the registration fetch follows.
+const REGISTRATION_REDIRECTS: u32 = 10;
 
 /// Maximum concurrency for parallel polls.
 const MAX_CONCURRENT_POLLS: usize = 8;
@@ -82,18 +95,75 @@ pub async fn poll_one(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> PollResult {
-    let client = build_watch_client();
-    let result = fetch_with_conditional_get(&client, &watch).await;
+    let result = match watch_client() {
+        Ok(client) => fetch_with_conditional_get(&client, &watch).await,
+        Err(e) => Err(e),
+    };
 
     match result {
         Err(e) => handle_fetch_error(watch, format!("{e:#}"), storage_dir),
+        Ok(FetchOutcome::Skipped { url, reason }) => {
+            handle_robots_skip(watch, &url, reason, storage_dir)
+        }
         Ok(FetchOutcome::NotModified) => handle_not_modified(watch, storage_dir),
+        Ok(FetchOutcome::Incomplete(reason)) => handle_fetch_error(watch, reason, storage_dir),
         Ok(FetchOutcome::Backoff { status }) => handle_backoff(watch, status, storage_dir),
         Ok(FetchOutcome::Body {
             body,
             etag,
             last_modified,
         }) => handle_body(watch, &body, etag, last_modified, storage_dir, snapshot_dir),
+    }
+}
+
+/// Forget the disallowed marker of a watch: it ended up somewhere else (any
+/// outcome but a disallowed skip) or no longer exists.
+pub(super) fn forget_watch(id: &WatchId) {
+    DISALLOWED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(id);
+}
+
+/// A poll robots.txt kept from requesting `url`. Not an error: no error
+/// count, no back-off. The first disallowed poll is reported as an event;
+/// the polls after it, while still disallowed, are quiet checks. An
+/// unreachable robots.txt is reported every time, as it may clear.
+fn handle_robots_skip(
+    mut watch: Watch,
+    url: &str,
+    reason: Reason,
+    storage_dir: &std::path::Path,
+) -> PollResult {
+    watch.last_check_at = Some(OffsetDateTime::now_utc());
+    let _ = save_watch(storage_dir, &watch);
+    let first = match reason {
+        Reason::Disallowed => DISALLOWED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(watch.id.clone()),
+        // Reported every time, and it ends a run of disallowed polls.
+        Reason::Unreachable => {
+            forget_watch(&watch.id);
+            true
+        }
+    };
+    let event = if first {
+        warn!(id = %watch.id, url = %url, "robots.txt: {}", reason.describe());
+        WatchEvent::Error {
+            id: watch.id.clone(),
+            error: format!("{url}: {} (nab-watch)", reason.describe()),
+        }
+    } else {
+        WatchEvent::Checked {
+            id: watch.id.clone(),
+            changed: false,
+        }
+    };
+    PollResult {
+        id: watch.id.clone(),
+        event,
+        updated_watch: watch,
     }
 }
 
@@ -105,6 +175,14 @@ enum FetchOutcome {
     Backoff {
         status: u16,
     },
+    /// robots.txt keeps this poll from requesting `url` (the watch's URL or a
+    /// redirect target).
+    Skipped {
+        url: String,
+        reason: Reason,
+    },
+    /// The response is not the whole page (cut at the size cap, or a 206).
+    Incomplete(String),
     Body {
         body: bytes::Bytes,
         etag: Option<String>,
@@ -112,58 +190,145 @@ enum FetchOutcome {
     },
 }
 
-async fn fetch_with_conditional_get(
-    client: &reqwest::Client,
-    watch: &Watch,
-) -> anyhow::Result<FetchOutcome> {
-    // Refused up front with the SSRF message; the client's resolver and
-    // redirect check cover every connection after it (MIK-11358).
-    watch_guard().check_url_str(&watch.url)?;
-    let mut req = client.get(&watch.url);
+/// The robots.txt token the watcher goes by.
+const ROBOTS_AGENT: &str = "nab-watch";
 
-    if let Some(etag) = &watch.last_etag {
-        req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+/// How long a watched site's robots.txt is kept: the poll interval is
+/// usually far shorter, and the site's own caching hint is at most a day
+/// (RFC 9309 2.4). An unreachable one is asked again at the next poll.
+const ROBOTS_TTL: Duration = Duration::from_hours(24);
+
+static ROBOTS: std::sync::LazyLock<RobotsCache> =
+    std::sync::LazyLock::new(|| RobotsCache::new(ROBOTS_TTL, Duration::ZERO));
+
+/// Watches whose last poll was skipped as disallowed: only the first of a run
+/// of such polls is reported as an event. In memory; a restart reports once
+/// more.
+static DISALLOWED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<WatchId>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The options of a request for a watch: its own User-Agent and the SSRF
+/// policy of the environment (MIK-11358). Redirects are `request_safe`'s,
+/// vetted hop by hop.
+fn watch_options(max_redirects: u32) -> SafeRequestOptions {
+    let mut headers = HeaderMap::new();
+    headers.insert(USER_AGENT, HeaderValue::from_static(WATCH_USER_AGENT));
+    SafeRequestOptions {
+        headers,
+        config: SafeFetchConfig {
+            max_redirects,
+            prefer_markdown: false,
+            ..SafeFetchConfig::default()
+        },
+        ssrf_policy: SsrfPolicy::from_env(),
+        ..SafeRequestOptions::default()
     }
-    if let Some(lm) = &watch.last_last_modified {
-        req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
-    }
-
-    let resp = req.send().await.context("HTTP request failed")?;
-    let status = resp.status();
-
-    if status == StatusCode::NOT_MODIFIED {
-        return Ok(FetchOutcome::NotModified);
-    }
-
-    if matches!(status.as_u16(), 429 | 503) {
-        return Ok(FetchOutcome::Backoff {
-            status: status.as_u16(),
-        });
-    }
-
-    if !status.is_success() {
-        anyhow::bail!("HTTP {status}");
-    }
-
-    let etag = header_str(resp.headers(), reqwest::header::ETAG);
-    let last_modified = header_str(resp.headers(), reqwest::header::LAST_MODIFIED);
-    let body = resp.bytes().await.context("read body")?;
-
-    Ok(FetchOutcome::Body {
-        body,
-        etag,
-        last_modified,
-    })
 }
 
-fn header_str(
-    headers: &reqwest::header::HeaderMap,
-    name: reqwest::header::HeaderName,
-) -> Option<String> {
+/// Why a response is not the whole page, if it is not: cut at the body size
+/// cap, or a 206 Partial Content. Such a body is never a snapshot, and its
+/// validators would not match the whole page.
+pub(super) fn incomplete_reason(response: &SafeFetchResponse) -> Option<String> {
+    if response.truncated {
+        return Some(format!(
+            "response larger than the {} MiB size cap: not taken as a snapshot",
+            crate::ssrf::DEFAULT_MAX_BODY_SIZE / (1024 * 1024)
+        ));
+    }
+    response
+        .cap_note()
+        .map(|note| format!("the response is not the whole page ({note}): not taken as a snapshot"))
+}
+
+/// Runs `work` under one deadline: a watch request with all its hops,
+/// robots.txt requests included, ends at `limit`.
+async fn within<T>(
+    limit: Duration,
+    work: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out after {limit:?}")))
+}
+
+/// The time one watch request may take in all, redirects and robots.txt
+/// requests included. Each robots.txt lookup is already bounded at 10 s on
+/// its own, so this only catches a runaway chain: it is set well above what
+/// a few slow answers add up to, and a redirect chain of slow but answering
+/// servers is no failed poll.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
+
+/// A response header's value, by name. A value that was not text (the
+/// `<binary>` placeholder of the response type) is no value: it is never
+/// stored as a validator.
+pub(super) fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
     headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned)
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+        .filter(|value| value != "<binary>")
+}
+
+/// The statuses that decide a poll by themselves: every one but a success
+/// (not modified, the two that back the watch off, and the errors). Their body
+/// is not read, so a stalled or large one cannot turn them into a failed poll.
+fn status_alone_decides(status: StatusCode) -> bool {
+    !status.is_success()
+}
+
+async fn fetch_with_conditional_get(
+    client: &AcceleratedClient,
+    watch: &Watch,
+) -> anyhow::Result<FetchOutcome> {
+    let mut options = watch_options(MAX_REDIRECTS);
+    for (name, validator) in [
+        (IF_NONE_MATCH, &watch.last_etag),
+        (IF_MODIFIED_SINCE, &watch.last_last_modified),
+    ] {
+        // A validator an older build stored from a non-text header is no
+        // validator.
+        if let Some(value) = validator.as_deref().filter(|value| *value != "<binary>") {
+            options.headers.insert(name, HeaderValue::from_str(value)?);
+        }
+    }
+    let checked = within(
+        REQUEST_DEADLINE,
+        fetch_checked(
+            client,
+            &ROBOTS,
+            ROBOTS_AGENT,
+            &watch.url,
+            options,
+            &no_pace,
+            Some(status_alone_decides),
+        ),
+    )
+    .await
+    .context("HTTP request failed")?;
+    let response = match checked {
+        Checked::Fetched(response) => response,
+        Checked::Skipped { url, reason } => return Ok(FetchOutcome::Skipped { url, reason }),
+    };
+
+    match response.status {
+        StatusCode::NOT_MODIFIED => Ok(FetchOutcome::NotModified),
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+            Ok(FetchOutcome::Backoff {
+                status: response.status.as_u16(),
+            })
+        }
+        status if !status.is_success() => anyhow::bail!("HTTP {status}"),
+        // A body that is not the whole page is never a snapshot, never a
+        // source of validators.
+        _ if incomplete_reason(&response).is_some() => Ok(FetchOutcome::Incomplete(
+            incomplete_reason(&response).unwrap_or_default(),
+        )),
+        _ => Ok(FetchOutcome::Body {
+            etag: header_value(&response.headers, "etag"),
+            last_modified: header_value(&response.headers, "last-modified"),
+            body: response.body,
+        }),
+    }
 }
 
 // ─── Outcome handlers ─────────────────────────────────────────────────────────
@@ -173,6 +338,7 @@ fn handle_fetch_error(
     error: String,
     storage_dir: &std::path::Path,
 ) -> PollResult {
+    forget_watch(&watch.id);
     watch.consecutive_errors += 1;
     watch.last_check_at = Some(OffsetDateTime::now_utc());
 
@@ -201,6 +367,7 @@ fn handle_fetch_error(
 }
 
 fn handle_not_modified(mut watch: Watch, storage_dir: &std::path::Path) -> PollResult {
+    forget_watch(&watch.id);
     info!(id = %watch.id, url = %watch.url, "304 Not Modified");
     watch.consecutive_errors = 0;
     watch.last_check_at = Some(OffsetDateTime::now_utc());
@@ -218,6 +385,7 @@ fn handle_not_modified(mut watch: Watch, storage_dir: &std::path::Path) -> PollR
 }
 
 fn handle_backoff(mut watch: Watch, status: u16, storage_dir: &std::path::Path) -> PollResult {
+    forget_watch(&watch.id);
     let old_interval = watch.interval_secs;
     let new_interval = (old_interval * 2).clamp(MIN_INTERVAL_SECS, MAX_BACKOFF_SECS);
     watch.interval_secs = new_interval;
@@ -252,6 +420,7 @@ fn handle_body(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> PollResult {
+    forget_watch(&watch.id);
     let now = OffsetDateTime::now_utc();
     watch.consecutive_errors = 0;
     watch.last_check_at = Some(now);
@@ -324,28 +493,52 @@ fn handle_body(
 
 // ─── HTTP client ──────────────────────────────────────────────────────────────
 
-/// The watch client, guarded (MIK-11358): a watched URL is registered by a
-/// user or an agent and fetched on a schedule, so every connection and
-/// redirect hop is vetted under the environment's SSRF policy.
-fn build_watch_client() -> reqwest::Client {
-    watch_guard()
-        .guarded(
-            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-                .user_agent(WATCH_USER_AGENT)
-                .timeout(Duration::from_secs(30))
-                .connect_timeout(Duration::from_secs(10)),
-            5,
-        )
-        .build()
-        .expect("watch client builder should not fail with these settings")
+/// The client of a watch request, guarded under the environment's SSRF
+/// policy (MIK-11358). It does not follow redirects: `request_safe` does,
+/// vetting each hop, with the target's robots.txt asked first.
+fn watch_client() -> anyhow::Result<AcceleratedClient> {
+    // The watcher's own User-Agent is the client's, so it survives a hop to
+    // another origin, which drops the request's own headers.
+    AcceleratedClient::new_guarded_as(
+        SsrfPolicy::from_env(),
+        Redirects::NoFollow,
+        &Route::Environment,
+        WATCH_USER_AGENT,
+    )
 }
 
-/// The guard every watch fetch uses.
-pub(super) fn watch_guard() -> crate::http_client::SsrfGuard {
-    crate::http_client::SsrfGuard::new(
-        crate::ssrf::SsrfPolicy::from_env(),
-        &crate::http_client::Route::Environment,
+/// The GET that seeds a new watch, under the same checks as a poll. A URL (or
+/// redirect target) robots.txt keeps the watcher from is refused, with the
+/// reason.
+pub(super) async fn registration_get(url: &str) -> anyhow::Result<SafeFetchResponse> {
+    let client = watch_client()?;
+    let options = watch_options(REGISTRATION_REDIRECTS);
+    // An SSRF refusal stays the message of the error; any other failure is
+    // named as the initial fetch's.
+    let checked = within(
+        REQUEST_DEADLINE,
+        fetch_checked(&client, &ROBOTS, ROBOTS_AGENT, url, options, &no_pace, None),
     )
+    .await
+    .map_err(|error| {
+        if error.is::<NabError>() {
+            error
+        } else {
+            error.context("initial fetch failed")
+        }
+    })?;
+    match checked {
+        Checked::Fetched(response) => Ok(response),
+        Checked::Skipped {
+            url: target,
+            reason: Reason::Disallowed,
+        } => anyhow::bail!(
+            "{target} is disallowed by robots.txt for {ROBOTS_AGENT}; not registering"
+        ),
+        Checked::Skipped { url: target, .. } => anyhow::bail!(
+            "robots.txt for {target} could not be fetched, so it is not registered; try again later"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -355,6 +548,20 @@ mod tests {
     use tempfile::TempDir;
     use time::OffsetDateTime;
 
+    #[test]
+    fn no_status_but_a_success_reads_its_body() {
+        for code in [304_u16, 404, 410, 429, 500, 503] {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert!(status_alone_decides(status), "{code}: its body is not read");
+        }
+        for code in [200_u16, 204] {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert!(
+                !status_alone_decides(status),
+                "{code}: the body is the page"
+            );
+        }
+    }
     fn tmp_watch(id: &str, url: &str) -> (Watch, TempDir, TempDir) {
         let storage = tempfile::tempdir().unwrap();
         let snaps = tempfile::tempdir().unwrap();
@@ -373,6 +580,160 @@ mod tests {
             options: WatchOptions::default(),
         };
         (watch, storage, snaps)
+    }
+
+    #[test]
+    fn a_response_that_is_not_the_whole_page_is_not_taken() {
+        let response =
+            |status: u16, truncated: bool, headers: Vec<(String, String)>| SafeFetchResponse {
+                status: StatusCode::from_u16(status).unwrap(),
+                version: reqwest::Version::HTTP_11,
+                url: url::Url::parse("https://x.test/").unwrap(),
+                content_type: "text/html".into(),
+                headers,
+                body: bytes::Bytes::from_static(b"x"),
+                truncated,
+                redirect_count: 0,
+            };
+        assert!(incomplete_reason(&response(200, false, vec![])).is_none());
+        let cut = incomplete_reason(&response(200, true, vec![])).unwrap();
+        assert!(cut.contains("larger than"), "{cut}");
+        let range = vec![("content-range".to_owned(), "bytes 0-0/10".to_owned())];
+        assert!(incomplete_reason(&response(206, false, range)).is_some());
+        assert!(incomplete_reason(&response(206, false, vec![])).is_some());
+    }
+
+    #[tokio::test]
+    async fn one_deadline_covers_the_whole_request() {
+        let started = std::time::Instant::now();
+        let error = within(Duration::from_millis(50), async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            Ok(1)
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_non_text_validator_is_not_stored() {
+        let headers = vec![
+            ("etag".to_owned(), "<binary>".to_owned()),
+            ("last-modified".to_owned(), "Tue".to_owned()),
+        ];
+        assert_eq!(header_value(&headers, "etag"), None);
+        assert_eq!(
+            header_value(&headers, "last-modified"),
+            Some("Tue".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_disallowed_poll_is_reported_once_and_then_quiet() {
+        let url = "https://x.test/private";
+        let (watch, storage, _snaps) = tmp_watch("robots01", url);
+        let first = handle_robots_skip(watch, url, Reason::Disallowed, storage.path());
+        match &first.event {
+            WatchEvent::Error { error, .. } => {
+                assert!(error.contains("robots.txt"), "{error}");
+                assert!(error.contains(url), "the report names the URL: {error}");
+            }
+            other => panic!("expected an error event, got {other:?}"),
+        }
+        // A skip is not a failure: no error count, no back-off, a check on record.
+        assert_eq!(first.updated_watch.consecutive_errors, 0);
+        assert_eq!(first.updated_watch.interval_secs, 3600);
+        assert!(first.updated_watch.last_check_at.is_some());
+
+        let second =
+            handle_robots_skip(first.updated_watch, url, Reason::Disallowed, storage.path());
+        assert!(
+            matches!(second.event, WatchEvent::Checked { changed: false, .. }),
+            "{:?}",
+            second.event
+        );
+    }
+
+    #[test]
+    fn an_unreachable_robots_txt_is_reported_every_time() {
+        let url = "https://x.test/page";
+        let (watch, storage, _snaps) = tmp_watch("robots02", url);
+        let first = handle_robots_skip(watch, url, Reason::Unreachable, storage.path());
+        let second = handle_robots_skip(
+            first.updated_watch,
+            url,
+            Reason::Unreachable,
+            storage.path(),
+        );
+        for event in [&first.event, &second.event] {
+            match event {
+                WatchEvent::Error { error, .. } => {
+                    assert!(error.contains("unreachable"), "{error}");
+                }
+                other => panic!("expected an error event, got {other:?}"),
+            }
+        }
+        assert_eq!(second.updated_watch.consecutive_errors, 0);
+    }
+
+    #[test]
+    fn a_failed_poll_clears_the_disallowed_marker() {
+        let url = "https://x.test/private";
+        let (watch, storage, _snaps) = tmp_watch("robots03", url);
+        let first = handle_robots_skip(watch, url, Reason::Disallowed, storage.path());
+        assert!(matches!(first.event, WatchEvent::Error { .. }));
+        let failed = handle_fetch_error(first.updated_watch, "boom".into(), storage.path());
+        let again = handle_robots_skip(
+            failed.updated_watch,
+            url,
+            Reason::Disallowed,
+            storage.path(),
+        );
+        assert!(
+            matches!(again.event, WatchEvent::Error { .. }),
+            "reported anew after an outcome that was not a disallowed skip: {:?}",
+            again.event
+        );
+    }
+
+    #[test]
+    fn an_unreachable_skip_clears_the_disallowed_marker() {
+        let url = "https://x.test/private";
+        let (watch, storage, _snaps) = tmp_watch("robots04", url);
+        let first = handle_robots_skip(watch, url, Reason::Disallowed, storage.path());
+        let outage = handle_robots_skip(
+            first.updated_watch,
+            url,
+            Reason::Unreachable,
+            storage.path(),
+        );
+        let again = handle_robots_skip(
+            outage.updated_watch,
+            url,
+            Reason::Disallowed,
+            storage.path(),
+        );
+        assert!(
+            matches!(again.event, WatchEvent::Error { .. }),
+            "{:?}",
+            again.event
+        );
+    }
+
+    #[test]
+    fn a_deleted_watch_leaves_no_marker_behind() {
+        let url = "https://x.test/private";
+        let (watch, storage, _snaps) = tmp_watch("robots05", url);
+        let first = handle_robots_skip(watch, url, Reason::Disallowed, storage.path());
+        forget_watch(&first.updated_watch.id);
+        let again =
+            handle_robots_skip(first.updated_watch, url, Reason::Disallowed, storage.path());
+        assert!(
+            matches!(again.event, WatchEvent::Error { .. }),
+            "{:?}",
+            again.event
+        );
     }
 
     #[test]
