@@ -1963,8 +1963,8 @@ fn html_to_markdown_raw(html: &str) -> String {
 }
 
 /// Push `line` unless it is a blank line that would lead the text or follow
-/// another blank line.
-fn push_collapsed<'a>(lines: &mut Vec<&'a str>, line: &'a str) {
+/// another blank line. The one place that collapses runs of blank lines.
+pub(crate) fn push_collapsed<'a>(lines: &mut Vec<&'a str>, line: &'a str) {
     if line.is_empty() && lines.last().is_none_or(|last| last.is_empty()) {
         return;
     }

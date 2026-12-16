@@ -189,10 +189,7 @@ pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
     // its rows together.
     let mut lines: Vec<&str> = Vec::new();
     for line in md.lines().map(super::md_blocks::trim_line) {
-        if line.is_empty() && lines.last().is_none_or(|last| last.is_empty()) {
-            continue;
-        }
-        lines.push(line);
+        crate::content::html::push_collapsed(&mut lines, line);
     }
     let md_result = lines.join("\n").trim_end().to_string();
 

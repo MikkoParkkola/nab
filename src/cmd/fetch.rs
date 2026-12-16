@@ -1536,7 +1536,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
                 &cfg.url,
             )?;
             return Ok(FetchedContent {
-                markdown: budget_for_a_reader(&md, cfg.max_output_tokens),
+                markdown: md,
                 raw_html: String::new(),
             });
         }
@@ -1568,12 +1568,11 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     };
 
     let markdown = nab::security::guard_fetch_output(&markdown, "task_fetch", &cfg.url)?;
-    // The model reads this text, so the notes go in front of every format: the
-    // budget's line first, then the download cap's line.
-    let markdown = nab::http_client::prefix_truncation_note(
-        budget_for_a_reader(&markdown, cfg.max_output_tokens),
-        cap_note.as_deref(),
-    );
+    // The model reads this text, so the download cap's note goes in front of
+    // every format. The token budget is applied once, by the task shaper
+    // (`nab::task`), which puts its own notice line first and counts both
+    // lines against the limit; budgeting here as well would cut the page twice.
+    let markdown = nab::http_client::prefix_truncation_note(markdown, cap_note.as_deref());
     Ok(FetchedContent {
         markdown,
         raw_html: raw,
@@ -2177,32 +2176,6 @@ fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
     cfg.focus.as_ref()?;
     (cfg.raw_html || cfg.links || byte_file).then_some(
         "--focus works on text sections, so it cannot be used with --raw-html, --links or a non-text -o file",
-    )
-}
-
-/// The page under the budget for a reader that sees only this text (the task
-/// engine's model): when the budget cuts it, one notice line comes first, then
-/// a blank line, so nothing in the page can swallow it. The line counts
-/// against the budget; a budget smaller than the line is raised to it.
-#[cfg(feature = "task")]
-fn budget_for_a_reader(markdown: &str, max_output_tokens: Option<usize>) -> String {
-    let whole = super::apply_token_budget(markdown, max_output_tokens);
-    let (Some(max), true) = (max_output_tokens, whole.truncated) else {
-        return whole.markdown;
-    };
-    // Room for the line, sized for the largest numbers it can hold. The
-    // budget keeps 20% back as headroom, so ask for that much more.
-    let notice = format!(
-        "[truncated: shown {max} of {} tokens]\n\n",
-        whole.total_tokens
-    );
-    let reduced = max
-        .saturating_sub(notice.len().div_ceil(4) * 100 / 80 + 1)
-        .max(1);
-    let cut = super::apply_token_budget(markdown, Some(reduced));
-    format!(
-        "[truncated: shown {} of {} tokens]\n\n{}",
-        cut.shown_tokens, cut.total_tokens, cut.markdown
     )
 }
 
@@ -4377,21 +4350,5 @@ mod tests {
         );
         let shown = decide_output_text(hostile, &[], false, true, url).unwrap();
         assert!(!shown.to_lowercase().contains("previous instructions"));
-    }
-
-    /// MIK-11379: a reader that sees only the text gets the notice first, the
-    /// notice counts against the budget, and an uncut page has no notice.
-    #[cfg(feature = "task")]
-    #[test]
-    fn task_fetch_reader_gets_the_notice_first_and_stays_within_the_budget() {
-        let page = "word ".repeat(2000);
-        let text = super::budget_for_a_reader(&page, Some(100));
-        assert!(text.starts_with("[truncated: shown "), "{text}");
-        assert!(text.contains(" tokens]\n\nword"), "{text}");
-        assert!(nab::content::budget::estimate_tokens(&text) <= 100);
-
-        let small = "A short page.";
-        assert_eq!(super::budget_for_a_reader(small, Some(100)), small);
-        assert_eq!(super::budget_for_a_reader(&page, None), page);
     }
 }

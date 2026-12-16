@@ -1040,6 +1040,22 @@ mod tests {
         );
     }
 
+    /// MIK-11379: the shaper's notice comes first and the fetcher's download
+    /// cap note second, and the whole observation, both lines included, fits
+    /// the budget.
+    #[test]
+    fn shape_api_response_puts_its_notice_before_the_cap_note_and_fits() {
+        let cap_note = "[The download stopped at the size cap.]";
+        let body = format!("{cap_note}\n\n{}", "word ".repeat(30_000));
+
+        let shaped = shape_api_response(&body, None);
+
+        assert!(shaped.starts_with("[truncated: shown "), "{shaped}");
+        let after = shaped.split_once("\n\n").expect("a notice and a body").1;
+        assert!(after.starts_with(cap_note), "{after}");
+        assert!(crate::content::budget::estimate_tokens(&shaped) <= API_RESPONSE_TOKEN_BUDGET);
+    }
+
     #[test]
     fn shape_api_response_passes_small_bodies_through() {
         // Short responses are returned verbatim (no extract_query, under budget).

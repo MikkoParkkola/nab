@@ -1245,6 +1245,10 @@ mod tests {
         for budget in 20..=80 {
             let result = truncate_to_budget(doc, Some(budget));
             assert!(
+                result.markdown.contains("# Title"),
+                "the title fits and is missing at budget {budget}"
+            );
+            assert!(
                 only_source_blocks_or_a_paragraph_prefix(doc, &result.markdown),
                 "a block was cut at budget {budget}:\n{}",
                 result.markdown
@@ -1259,7 +1263,9 @@ mod tests {
         let source = parse_blocks(doc);
         parse_blocks(out).iter().all(|b| {
             source.iter().any(|s| {
-                s.text == b.text || (s.kind == BlockKind::Paragraph && s.text.starts_with(&b.text))
+                s.kind == b.kind
+                    && (s.text == b.text
+                        || (s.kind == BlockKind::Paragraph && s.text.starts_with(&b.text)))
             })
         })
     }
@@ -1272,6 +1278,10 @@ mod tests {
 
         for budget in 10..=80 {
             let result = truncate_to_budget(doc, Some(budget));
+            assert!(
+                result.markdown.contains("# Title"),
+                "the title fits and is missing at budget {budget}"
+            );
             assert!(
                 only_source_blocks_or_a_paragraph_prefix(doc, &result.markdown),
                 "a block was cut at budget {budget}:\n{}",
