@@ -3,7 +3,7 @@
 use std::fmt::Write as FmtWrite;
 use std::time::{Duration, Instant};
 
-use nab::robots::{Checked, RobotsCache, fetch_checked, no_pace};
+use nab::robots::{Checked, RobotsCache, fetch_checked};
 use nab::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent, schema_utils::CallToolError};
@@ -13,6 +13,16 @@ use crate::structured::{BATCH_PREVIEW_LIMIT, build_structured, truncate_markdown
 
 /// The most redirects one URL follows (reqwest's default).
 const MAX_REDIRECTS: u32 = 10;
+
+/// Paces every request of a batch (robots.txt lookups and redirect hops
+/// included) per domain, against the whole process: the watch poller shares
+/// this pacer, so a batch and a poll do not hit one origin together. No pacing
+/// logic lives here (the pacer reads the host in lower case without a trailing
+/// dot), so this copy of the watch poller's callback cannot drift from it.
+fn paced(hop: &url::Url) -> futures::future::BoxFuture<'static, ()> {
+    let domain = hop.host_str().unwrap_or_default().to_owned();
+    Box::pin(async move { nab::rate_limit::shared_domain_pacer().wait(&domain).await })
+}
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
 
@@ -68,7 +78,7 @@ impl FetchBatchTool {
                     // dropped while the slower ones are still running.
                     let fetch_start = Instant::now();
                     let result =
-                        fetch_checked(client, robots, "nab", &url, options, &no_pace, None).await;
+                        fetch_checked(client, robots, "nab", &url, options, &paced, None).await;
                     render(&url, result, fetch_start.elapsed())
                 }
             })
