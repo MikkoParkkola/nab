@@ -111,11 +111,14 @@ fn found_object(reply: &serde_json::Value) -> Result<Option<String>> {
         .map(str::to_owned))
 }
 
-/// The script that looks `selector` up in the document.
+/// The script that looks `selector` up in the document. A selector the page
+/// rejects (one that is not CSS) would throw and end the whole lookup: it
+/// reads as "no such control" here, so the next selector is tried. Only a
+/// failure of the evaluation itself is an error.
 #[cfg(feature = "browser")]
 fn find_expression(selector: &str) -> Result<String> {
     Ok(format!(
-        "document.querySelector({})",
+        "(() => {{ try {{ return document.querySelector({}); }} catch (_) {{ return null; }} }})()",
         serde_json::to_string(selector)?
     ))
 }
@@ -142,7 +145,12 @@ impl FetchControl for chromiumoxide::Page {
 /// would pause for ever with nobody to settle them.
 #[cfg(feature = "browser")]
 async fn release_tab<P: FetchControl>(page: &P, confined: bool) {
-    let _ = (page, confined);
+    // A confined login's context is disposed with the connection; only a tab
+    // of the user's own browser outlives it. A failure to turn interception
+    // off has nowhere to go: the login itself already succeeded.
+    if !confined {
+        let _ = page.disable_fetch().await;
+    }
 }
 
 /// Which cookies a finished login returns.
@@ -160,8 +168,11 @@ enum CookieScope {
 /// user's own session and returns the page the tab ended on, as it always did.
 #[cfg(any(feature = "browser", test))]
 fn cookie_scope(has_credential: bool) -> CookieScope {
-    let _ = has_credential;
-    CookieScope::LoginUrl
+    if has_credential {
+        CookieScope::LoginUrl
+    } else {
+        CookieScope::CurrentPage
+    }
 }
 
 /// Whether a refused navigation or request ends the login: a top-level
@@ -546,7 +557,12 @@ impl BrowserLogin {
         // From here the tab is closed on any error, which also ends the Fetch
         // guard's listener.
         match self.finish_login(&page, &guard, url, credential).await {
-            Ok(cookies) => Ok(cookies),
+            Ok(cookies) => {
+                // The tab may outlive the listener that settles its paused
+                // requests: leave it without interception.
+                release_tab(&page, confined.is_some()).await;
+                Ok(cookies)
+            }
             Err(err) => {
                 let _ = page.close().await;
                 Err(explain_failure(&guard, err))
@@ -582,9 +598,15 @@ impl BrowserLogin {
             tokio::time::sleep(Duration::from_mins(1)).await;
         }
 
-        // Extract cookies after successful login: Chrome's own answer for the
-        // login URL, so another host's cookies never ride along.
-        let cookies = self.login_cookies(page, url).await?;
+        // Extract cookies after successful login. A credentialed login ran in
+        // a context confined to the login origin: Chrome's own answer for the
+        // login URL, so another host's cookies never ride along. Without
+        // credentials the user's own session is kept and the page the tab
+        // ended on is read, as before.
+        let cookies = match cookie_scope(credential.is_some()) {
+            CookieScope::LoginUrl => self.login_cookies(page, url).await?,
+            CookieScope::CurrentPage => self.extract_cookies(page).await?,
+        };
         // A navigation refused during form submission or the CAPTCHA wait
         // fails the login rather than returning its cookies.
         guard.ensure_clean()?;
@@ -804,28 +826,18 @@ const PASSWORD_SELECTORS: [&str; 3] = [
 ];
 
 #[cfg(feature = "browser")]
-const SUBMIT_SELECTORS: [&str; 5] = [
+const SUBMIT_SELECTORS: [&str; 3] = [
     "button[type='submit']",
     "input[type='submit']",
-    "button:has-text('Sign in')",
-    "button:has-text('Log in')",
-    "button:has-text('Login')",
+    // A button with no `type` attribute submits its form.
+    "form button:not([type])",
 ];
 
 /// How a form would submit itself natively, as the browser would read it from
 /// the selected control: the effective action, method and target.
 #[cfg(any(feature = "browser", test))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 struct Submission {
-    action: String,
-    method: String,
-    target: String,
-}
-
-/// What the page reports for the selected control's native submission.
-#[cfg(feature = "browser")]
-#[derive(serde::Deserialize)]
-struct SubmissionJs {
     action: String,
     method: String,
     target: String,
@@ -1111,15 +1123,8 @@ impl LoginPage for LivePage<'_> {
             .as_ref()
             .and_then(serde_json::Value::as_str)
             .context("the form's submission was unreadable")?;
-        serde_json::from_str::<Option<SubmissionJs>>(text)
+        serde_json::from_str::<Option<Submission>>(text)
             .context("the form's submission was malformed")
-            .map(|read| {
-                read.map(|s| Submission {
-                    action: s.action,
-                    method: s.method,
-                    target: s.target,
-                })
-            })
     }
 
     async fn write_selected(&self, text: &str, origin: &str) -> Result<()> {
