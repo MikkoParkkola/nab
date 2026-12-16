@@ -524,9 +524,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // leaves no half-written output or updated baseline behind. Only the copy
     // that is shown is screened (at the point it is shown); the WAF, OCR and
     // conversion decisions keep using the value the server sent.
-    // Only the Content-Type this format shows: JSON, or a file destination
-    // (the saved-file line); headers only with `--headers`.
-    let shows_content_type = matches!(cfg.format, OutputFormat::Json) || cfg.output_file.is_some();
+    // Only the Content-Type this output prints; headers only with `--headers`.
+    let shows_content_type = content_type_is_printed(
+        cfg.format,
+        file_destination.is_some(),
+        body_class(&content_type, &body_bytes) == BodyClass::Text,
+    );
     decide_output_text(
         &content_type,
         &response_headers,
@@ -896,6 +899,22 @@ fn extraction_exit_error(
 /// so a header the output never shows is not screened (and cannot refuse).
 fn headers_are_printed(show_headers: bool, format: OutputFormat) -> bool {
     show_headers && matches!(format, OutputFormat::Full)
+}
+
+/// Whether the output shows the response's Content-Type: the JSON document
+/// always does; a file destination shows it in the saved-file line (full
+/// format) or in the refusal of a text body, so the content screen judges it
+/// exactly there and nowhere it stays unseen.
+fn content_type_is_printed(
+    format: OutputFormat,
+    file_destination: bool,
+    body_is_text: bool,
+) -> bool {
+    match format {
+        OutputFormat::Json => true,
+        OutputFormat::Full => file_destination,
+        OutputFormat::Compact => file_destination && body_is_text,
+    }
 }
 
 /// The server's own text the output will show, decided up front: the screened
