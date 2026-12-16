@@ -542,6 +542,9 @@ pub(super) async fn registration_get(url: &str) -> anyhow::Result<SafeFetchRespo
 }
 
 #[cfg(test)]
+mod persist_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::watch::types::WatchOptions;

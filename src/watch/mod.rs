@@ -28,6 +28,8 @@ pub mod poller;
 pub mod storage;
 pub mod types;
 
+#[cfg(test)]
+mod registration_tests;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,6 +40,7 @@ use time::OffsetDateTime;
 use tokio::sync::{RwLock, broadcast};
 use tracing::info;
 
+use crate::http_client::SafeFetchResponse;
 pub use types::{
     AddOptions, DiffKind, NotifyOn, Watch, WatchEvent, WatchId, WatchOptions, WatchSnapshot,
 };
@@ -118,7 +121,20 @@ impl WatchManager {
     ///
     /// Does an initial fetch to seed the first snapshot.  Returns the new watch
     /// id on success.
-    pub async fn add(&self, url: &str, mut opts: AddOptions) -> Result<WatchId> {
+    pub async fn add(&self, url: &str, opts: AddOptions) -> Result<WatchId> {
+        self.add_with(url, opts, |target| async move {
+            poller::registration_get(&target).await
+        })
+        .await
+    }
+
+    /// [`Self::add`] with the registration GET passed in, so a test can count
+    /// and script the requests.
+    async fn add_with<G, F>(&self, url: &str, mut opts: AddOptions, get: G) -> Result<WatchId>
+    where
+        G: Fn(String) -> F,
+        F: std::future::Future<Output = Result<SafeFetchResponse>>,
+    {
         // Validate URL
         url::Url::parse(url).with_context(|| format!("invalid URL: {url}"))?;
 
@@ -131,7 +147,7 @@ impl WatchManager {
 
         // Initial fetch to seed the first snapshot.
         let (etag, last_modified, snapshot) =
-            initial_fetch(url, opts.selector.as_deref(), &opts.options).await?;
+            initial_fetch(url, opts.selector.as_deref(), &opts.options, &get).await?;
 
         let now = OffsetDateTime::now_utc();
         let watch = Watch {
@@ -152,7 +168,7 @@ impl WatchManager {
         // Save snapshot body.
         if let Some(snap) = watch.snapshots.first() {
             let content =
-                load_initial_content(url, watch.selector.as_deref(), &watch.options).await;
+                load_initial_content(url, watch.selector.as_deref(), &watch.options, &get).await;
             if let Ok(c) = content {
                 let _ = storage::save_snapshot_body(&self.snapshot_dir, &snap.sha256, c.as_bytes());
             }
@@ -322,12 +338,17 @@ fn generate_id(url: &str, selector: Option<&str>) -> WatchId {
 
 // ─── Initial fetch ────────────────────────────────────────────────────────────
 
-async fn initial_fetch(
+async fn initial_fetch<G, F>(
     url: &str,
     selector: Option<&str>,
     options: &WatchOptions,
-) -> Result<(Option<String>, Option<String>, Option<WatchSnapshot>)> {
-    let resp = poller::registration_get(url).await?;
+    get: &G,
+) -> Result<(Option<String>, Option<String>, Option<WatchSnapshot>)>
+where
+    G: Fn(String) -> F,
+    F: std::future::Future<Output = Result<SafeFetchResponse>>,
+{
+    let resp = get(url.to_owned()).await?;
 
     if !resp.status.is_success() {
         bail!("initial fetch returned HTTP {}", resp.status);
@@ -354,12 +375,17 @@ async fn initial_fetch(
     Ok((etag, last_modified, Some(snap)))
 }
 
-async fn load_initial_content(
+async fn load_initial_content<G, F>(
     url: &str,
     selector: Option<&str>,
     options: &WatchOptions,
-) -> Result<String> {
-    let response = poller::registration_get(url).await?;
+    get: &G,
+) -> Result<String>
+where
+    G: Fn(String) -> F,
+    F: std::future::Future<Output = Result<SafeFetchResponse>>,
+{
+    let response = get(url.to_owned()).await?;
     if let Some(reason) = poller::incomplete_reason(&response) {
         bail!("initial fetch: {reason}");
     }
