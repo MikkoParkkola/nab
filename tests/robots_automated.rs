@@ -65,6 +65,8 @@ struct Shared {
     hits: Mutex<Vec<String>>,
     /// The raw request text of each request, in arrival order.
     requests: Mutex<Vec<String>>,
+    /// When each request arrived.
+    arrivals: Mutex<Vec<std::time::Instant>>,
     gauge: Option<Arc<Gauge>>,
 }
 
@@ -101,6 +103,7 @@ impl Site {
             routes: Mutex::new(table),
             hits: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
+            arrivals: Mutex::new(Vec::new()),
             gauge,
         });
         let served = Arc::clone(&shared);
@@ -126,6 +129,21 @@ impl Site {
             .iter()
             .filter(|p| *p == path)
             .count()
+    }
+
+    /// How many requests this site has seen.
+    fn seen(&self) -> usize {
+        self.shared.arrivals.lock().unwrap().len()
+    }
+
+    /// The time between each request after the first `skip` ones and the one
+    /// before it (robots.txt and pages alike), shortest first.
+    fn gaps_after(&self, skip: usize) -> Vec<std::time::Duration> {
+        let mut arrivals = self.shared.arrivals.lock().unwrap()[skip..].to_vec();
+        arrivals.sort();
+        let mut gaps: Vec<_> = arrivals.windows(2).map(|w| w[1] - w[0]).collect();
+        gaps.sort();
+        gaps
     }
 
     /// The request line (`GET /x HTTP/1.1`) of every request for `path`.
@@ -177,6 +195,11 @@ fn answer(mut stream: std::net::TcpStream, shared: &Shared) {
     let path = text.split_whitespace().nth(1).unwrap_or("/").to_string();
     shared.hits.lock().unwrap().push(path.clone());
     shared.requests.lock().unwrap().push(text);
+    shared
+        .arrivals
+        .lock()
+        .unwrap()
+        .push(std::time::Instant::now());
     if let Some(gauge) = &shared.gauge {
         use std::sync::atomic::Ordering::SeqCst;
         let now = gauge.now.fetch_add(1, SeqCst) + 1;
@@ -594,6 +617,49 @@ mod watch {
             watch["snapshots"].as_array().map(Vec::len),
             Some(2),
             "the changed page was not recorded: {watch}"
+        );
+    }
+
+    #[test]
+    fn watches_on_one_origin_are_polled_a_pace_apart() {
+        net_only!();
+        let site = Site::start(vec![
+            ("/robots.txt", robots("")),
+            ("/a", page("a")),
+            ("/b", page("b")),
+            ("/c", page("c")),
+        ]);
+        let home = Home::new(&site);
+        for path in ["/a", "/b", "/c"] {
+            assert!(registered(&home.add(&site.url(path))));
+        }
+        // The registrations are not paced; only what the server's poll sends
+        // is looked at.
+        let before = site.seen();
+        let pages_before: usize = ["/a", "/b", "/c"].iter().map(|p| site.count(p)).sum();
+        // The 1 s interval must have passed for the watches to be due.
+        thread::sleep(Duration::from_millis(1400));
+        let _server = Reaped(
+            home.command(env!("CARGO_BIN_EXE_nab-mcp"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn nab-mcp"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while Instant::now() < deadline {
+            let pages: usize = ["/a", "/b", "/c"].iter().map(|p| site.count(p)).sum();
+            if pages >= pages_before + 3 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        let gaps = site.gaps_after(before);
+        assert!(gaps.len() >= 3, "the poll sent too little: {gaps:?}");
+        assert!(
+            gaps[0] >= Duration::from_millis(120),
+            "requests together: {gaps:?}"
         );
     }
 
@@ -1074,6 +1140,12 @@ mod mcp {
     /// Runs `nab-mcp` over stdio, calls `fetch_batch` on `urls` with `allow`
     /// (one private address) on the SSRF allowlist, and returns the tool result.
     fn fetch_batch(urls: &[String], allow: &str) -> Value {
+        fetch_batches(&[urls.to_vec()], allow).remove(0)
+    }
+
+    /// As [`fetch_batch`], with every batch sent before any answer is read,
+    /// so the calls overlap in one server process.
+    fn fetch_batches(batches: &[Vec<String>], allow: &str) -> Vec<Value> {
         let home = tempfile::tempdir().unwrap();
         let mut server = Command::new(env!("CARGO_BIN_EXE_nab-mcp"));
         for name in [
@@ -1114,7 +1186,12 @@ mod mcp {
             writeln!(stdin, "{message}").unwrap();
             stdin.flush().unwrap();
         };
+        // An answer for another id is kept for its own `reply`.
+        let early = std::cell::RefCell::new(HashMap::<i64, Value>::new());
         let reply = |id: i64| -> Value {
+            if let Some(value) = early.borrow_mut().remove(&id) {
+                return value;
+            }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             loop {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1125,6 +1202,9 @@ mod mcp {
                 if value["id"] == json!(id) {
                     return value;
                 }
+                if let Some(other) = value["id"].as_i64() {
+                    early.borrow_mut().insert(other, value);
+                }
             }
         };
         send(
@@ -1134,12 +1214,15 @@ mod mcp {
         );
         let _ = reply(1);
         send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
-        send(
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-            "name":"fetch_batch","arguments":{"urls":urls}}}),
-        );
-        let answer = reply(2);
-        answer["result"].clone()
+        for (index, urls) in batches.iter().enumerate() {
+            send(
+                json!({"jsonrpc":"2.0","id":2 + index as i64,"method":"tools/call","params":{
+                "name":"fetch_batch","arguments":{"urls":urls}}}),
+            );
+        }
+        (0..batches.len())
+            .map(|index| reply(2 + index as i64)["result"].clone())
+            .collect()
     }
 
     /// The structured `results` entry for `url`.
@@ -1159,6 +1242,48 @@ mod mcp {
         }
         let ip = routed_private_ip().expect("NAB_NET_TESTS needs a routed private IPv4 address");
         Some((Site::start_on(&ip.to_string(), routes), ip.to_string()))
+    }
+
+    /// The pace one origin is owed between two requests (200 ms), less what
+    /// scheduling and the network take off a measured gap.
+    const PACE_FLOOR: std::time::Duration = std::time::Duration::from_millis(120);
+
+    #[test]
+    fn a_batch_to_one_origin_goes_out_a_pace_apart() {
+        let Some((site, ip)) = private_site(vec![
+            ("/robots.txt", robots("")),
+            ("/a", page("a")),
+            ("/b", page("b")),
+            ("/c", page("c")),
+            ("/d", page("d")),
+        ]) else {
+            return;
+        };
+        let urls: Vec<String> = ["/a", "/b", "/c", "/d"].map(|p| site.url(p)).to_vec();
+        let _ = fetch_batch(&urls, &ip);
+        let gaps = site.gaps_after(0);
+        assert_eq!(gaps.len(), 4, "robots.txt and four pages: {gaps:?}");
+        assert!(gaps[0] >= PACE_FLOOR, "two requests together: {gaps:?}");
+    }
+
+    #[test]
+    fn two_overlapping_batches_on_one_origin_are_paced_against_each_other() {
+        let Some((site, ip)) = private_site(vec![
+            ("/robots.txt", robots("")),
+            ("/a", page("a")),
+            ("/b", page("b")),
+            ("/c", page("c")),
+            ("/d", page("d")),
+        ]) else {
+            return;
+        };
+        let first = ["/a", "/b"].map(|p| site.url(p)).to_vec();
+        let second = ["/c", "/d"].map(|p| site.url(p)).to_vec();
+        let _ = fetch_batches(&[first, second], &ip);
+        // Each batch asks for robots.txt once: six requests in all.
+        let gaps = site.gaps_after(0);
+        assert_eq!(gaps.len(), 5, "two robots.txt and four pages: {gaps:?}");
+        assert!(gaps[0] >= PACE_FLOOR, "two requests together: {gaps:?}");
     }
 
     #[test]
