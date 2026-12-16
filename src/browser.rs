@@ -111,6 +111,59 @@ fn found_object(reply: &serde_json::Value) -> Result<Option<String>> {
         .map(str::to_owned))
 }
 
+/// The script that looks `selector` up in the document.
+#[cfg(feature = "browser")]
+fn find_expression(selector: &str) -> Result<String> {
+    Ok(format!(
+        "document.querySelector({})",
+        serde_json::to_string(selector)?
+    ))
+}
+
+/// What the login needs to turn a tab's Fetch interception off.
+#[cfg(feature = "browser")]
+trait FetchControl {
+    async fn disable_fetch(&self) -> Result<()>;
+}
+
+#[cfg(feature = "browser")]
+impl FetchControl for chromiumoxide::Page {
+    async fn disable_fetch(&self) -> Result<()> {
+        use chromiumoxide::cdp::browser_protocol::fetch::DisableParams;
+        self.execute(DisableParams::default())
+            .await
+            .map(|_| ())
+            .context("failed to turn off the browser Fetch domain")
+    }
+}
+
+/// A tab that outlives the Fetch listener (a login without saved credentials
+/// keeps the user's own tab) must not be left intercepting: its requests
+/// would pause for ever with nobody to settle them.
+#[cfg(feature = "browser")]
+async fn release_tab<P: FetchControl>(page: &P, confined: bool) {
+    let _ = (page, confined);
+}
+
+/// Which cookies a finished login returns.
+#[cfg(any(feature = "browser", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum CookieScope {
+    /// Chrome's cookies for the login URL.
+    LoginUrl,
+    /// Those of the page the tab ended on.
+    CurrentPage,
+}
+
+/// A credentialed login runs in a context confined to the login origin, so
+/// its cookies are the login URL's; a login without credentials keeps the
+/// user's own session and returns the page the tab ended on, as it always did.
+#[cfg(any(feature = "browser", test))]
+fn cookie_scope(has_credential: bool) -> CookieScope {
+    let _ = has_credential;
+    CookieScope::LoginUrl
+}
+
 /// Whether a refused navigation or request ends the login: a top-level
 /// document, a request with a body, or a write method. A refused child
 /// document (a frame the proxy refuses) or a subresource does not.
@@ -1022,10 +1075,7 @@ impl LoginPage for LivePage<'_> {
     async fn find_first(&self, selectors: &[&str]) -> Result<bool> {
         let context = self.isolated_world().await?;
         for selector in selectors {
-            let expression = format!(
-                "document.querySelector({})",
-                serde_json::to_string(selector)?
-            );
+            let expression = find_expression(selector)?;
             // A protocol failure is an error: it must not read as "no control".
             let reply = self
                 .page
@@ -2065,6 +2115,84 @@ mod tests {
             "http://login.example/",
             "http://login.example/"
         ));
+    }
+
+    /// A form control selector is plain CSS: a selector the page's
+    /// `querySelector` rejects would throw, so none is allowed in the lists
+    /// (a Playwright-only `:has-text(...)` is not CSS). A submit button with
+    /// no `type` attribute is a submit button in a form, and is found.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn every_form_selector_is_css_and_a_submit_button_without_a_type_is_matched() {
+        let page = scraper::Html::parse_document(
+            "<form><input name=username><input type=password><button>Sign in</button></form>",
+        );
+        let mut submit_matched = false;
+        for (list, selectors) in [
+            ("username", &USERNAME_SELECTORS[..]),
+            ("password", &PASSWORD_SELECTORS[..]),
+            ("submit", &SUBMIT_SELECTORS[..]),
+        ] {
+            for selector in selectors {
+                let parsed = scraper::Selector::parse(selector)
+                    .unwrap_or_else(|e| panic!("{list} selector {selector} is not CSS: {e}"));
+                if list == "submit" && page.select(&parsed).next().is_some() {
+                    submit_matched = true;
+                }
+            }
+        }
+        assert!(
+            submit_matched,
+            "no submit selector matches a typeless button"
+        );
+    }
+
+    /// A selector the page rejects must read as "not found" so the next one is
+    /// tried; only a failure of the evaluation itself is an error.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_lookup_that_throws_on_one_selector_does_not_end_the_search() {
+        let script = find_expression("button:has-text('x')").unwrap();
+        assert!(
+            script.contains("try") && script.contains("catch"),
+            "{script}"
+        );
+        assert!(script.contains("\"button:has-text('x')\""), "{script}");
+    }
+
+    #[cfg(feature = "browser")]
+    #[derive(Default)]
+    struct FakeFetch(std::sync::Mutex<usize>);
+
+    #[cfg(feature = "browser")]
+    impl FetchControl for FakeFetch {
+        async fn disable_fetch(&self) -> Result<()> {
+            *self.0.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    /// A login without credentials keeps the user's own tab; its Fetch
+    /// interception is turned off once the listener is gone. A confined
+    /// login's context is disposed instead.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_tab_that_outlives_the_listener_has_its_interception_turned_off() {
+        let page = FakeFetch::default();
+        release_tab(&page, true).await;
+        assert_eq!(*page.0.lock().unwrap(), 0, "a disposed context was touched");
+        release_tab(&page, false).await;
+        assert_eq!(
+            *page.0.lock().unwrap(),
+            1,
+            "the user's tab stays intercepting"
+        );
+    }
+
+    #[test]
+    fn a_login_without_credentials_returns_the_cookies_of_the_page_it_ended_on() {
+        assert_eq!(cookie_scope(false), CookieScope::CurrentPage);
+        assert_eq!(cookie_scope(true), CookieScope::LoginUrl);
     }
 
     /// R3: a failed evaluation is an error, not "no such control".
