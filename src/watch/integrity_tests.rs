@@ -10,6 +10,7 @@ use time::OffsetDateTime;
 use super::WatchManager;
 use super::poller::{PollResult, Polled};
 use super::storage;
+use super::store::Store;
 use super::types::{Watch, WatchEvent, WatchOptions, WatchSnapshot};
 
 fn watch(id: &str, url: &str) -> Watch {
@@ -25,6 +26,7 @@ fn watch(id: &str, url: &str) -> Watch {
         last_last_modified: None,
         snapshots: vec![],
         consecutive_errors: 0,
+        version: format!("v-{url}"),
         options: WatchOptions::default(),
     }
 }
@@ -61,14 +63,13 @@ fn manager(dir: &tempfile::TempDir) -> Arc<WatchManager> {
 #[test]
 fn a_stale_poll_does_not_recreate_a_watch_another_manager_removed() {
     let dir = tempfile::tempdir().unwrap();
-    let snaps = dir.path().join("snapshots");
     let w = watch("stale001", "https://x.test/a");
     storage::save_watch(dir.path(), &w).unwrap();
     // The poll started while the watch existed; another manager then removed it.
     let mut poll = poll_of(&w, "h1");
     storage::delete_watch(dir.path(), &w.id).unwrap();
 
-    let _ = poll.write(dir.path(), &snaps);
+    let _ = poll.write(&Store::new(dir.path().to_owned()));
 
     assert!(
         storage::load_watch(dir.path(), &w.id).is_none(),
@@ -79,7 +80,6 @@ fn a_stale_poll_does_not_recreate_a_watch_another_manager_removed() {
 #[test]
 fn a_poll_of_a_replaced_watch_does_not_overwrite_the_new_one() {
     let dir = tempfile::tempdir().unwrap();
-    let snaps = dir.path().join("snapshots");
     let old = watch("same0001", "https://x.test/old");
     storage::save_watch(dir.path(), &old).unwrap();
     let mut poll = poll_of(&old, "h2");
@@ -88,7 +88,7 @@ fn a_poll_of_a_replaced_watch_does_not_overwrite_the_new_one() {
     let new = watch("same0001", "https://x.test/new");
     storage::save_watch(dir.path(), &new).unwrap();
 
-    let _ = poll.write(dir.path(), &snaps);
+    let _ = poll.write(&Store::new(dir.path().to_owned()));
 
     let stored = storage::load_watch(dir.path(), &new.id).expect("the new watch");
     assert_eq!(

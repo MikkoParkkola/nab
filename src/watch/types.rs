@@ -43,7 +43,7 @@ pub struct Watch {
     /// the same id, changes it, so a stale poll result is recognised. Files
     /// from before the token existed load with an empty one.
     #[serde(default)]
-    pub version: String,
+    pub(crate) version: String,
     /// Configuration options.
     pub options: WatchOptions,
 }
