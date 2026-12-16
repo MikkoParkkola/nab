@@ -194,6 +194,12 @@ fn fetch_output_schema() -> ToolOutputSchema {
         "download_note".into(),
         string_prop("Warning that the download stopped at the size cap and the content is incomplete; present only then"),
     );
+    let mut screen_notices = schema_prop(
+        "array",
+        "What the content screen changed (for example a withheld body line), one line each; present only when it changed something",
+    );
+    screen_notices.insert("items".into(), serde_json::json!({"type": "string"}));
+    props.insert("screen_notices".into(), screen_notices);
     ToolOutputSchema::new(
         vec![
             "url".into(),
@@ -215,7 +221,10 @@ fn fetch_batch_output_schema() -> ToolOutputSchema {
     item_props.insert("url".into(), string_prop("The fetched URL"));
     item_props.insert(
         "status".into(),
-        nullable_prop("integer", "HTTP status code, or null on error"),
+        nullable_prop(
+            "integer",
+            "HTTP status code, or null on error or when the URL was skipped (see `skipped`)",
+        ),
     );
     item_props.insert(
         "content".into(),
@@ -224,6 +233,20 @@ fn fetch_batch_output_schema() -> ToolOutputSchema {
     item_props.insert(
         "timing_ms".into(),
         number_prop("Per-URL round-trip time in milliseconds"),
+    );
+    item_props.insert(
+        "skipped".into(),
+        string_prop(
+            "Why the URL was not requested: `robots.txt` (disallowed) or `robots.txt unreachable`; present only then",
+        ),
+    );
+    item_props.insert(
+        "truncated".into(),
+        bool_prop("true when the body was cut at the size cap; present only then"),
+    );
+    item_props.insert(
+        "note".into(),
+        string_prop("Why the content is not the whole page (cut at the size cap, or a partial 206); present only then"),
     );
 
     let mut results_items = serde_json::Map::new();

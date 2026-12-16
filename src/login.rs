@@ -1514,28 +1514,63 @@ mod tests {
         listener: tokio::net::TcpListener,
         routes: Vec<(&'static str, String)>,
     ) -> tokio::task::JoinHandle<(Vec<String>, Vec<String>)> {
-        use tokio::io::AsyncWriteExt;
-
         tokio::spawn(async move {
             let mut seen = Vec::new();
             let mut bodies = Vec::new();
             let wait = std::time::Duration::from_millis(500);
             while let Ok(Ok((mut socket, _))) = tokio::time::timeout(wait, listener.accept()).await
             {
-                let (head, body) = crate::tls::tests::read_request(&mut socket, wait).await;
-                let mut line = head.lines().next().unwrap_or_default().split(' ');
-                let (method, path) = (
-                    line.next().unwrap_or_default(),
-                    line.next().unwrap_or_default(),
-                );
-                seen.push(format!("{method} {path}"));
-                bodies.push(body);
-                if let Some((_, reply)) = routes.iter().find(|(p, _)| *p == path) {
-                    let _ = socket.write_all(reply.as_bytes()).await;
+                answer(&mut socket, &routes, &mut seen, &mut bodies).await;
+            }
+            (seen, bodies)
+        })
+    }
+
+    /// [`serve_with`] that keeps accepting until `stop` fires (or is dropped)
+    /// instead of after an idle gap, for flows that leave this server for a
+    /// slow hop (a TLS handshake) and come back.
+    fn serve_until(
+        listener: tokio::net::TcpListener,
+        routes: Vec<(&'static str, String)>,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<(Vec<String>, Vec<String>)> {
+        tokio::spawn(async move {
+            let mut seen = Vec::new();
+            let mut bodies = Vec::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((mut socket, _)) = accepted else { break };
+                        answer(&mut socket, &routes, &mut seen, &mut bodies).await;
+                    }
+                    _ = &mut stop => break,
                 }
             }
             (seen, bodies)
         })
+    }
+
+    /// Reads one request from `socket`, records it, and writes the route's reply.
+    async fn answer(
+        socket: &mut tokio::net::TcpStream,
+        routes: &[(&'static str, String)],
+        seen: &mut Vec<String>,
+        bodies: &mut Vec<String>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let wait = std::time::Duration::from_millis(500);
+        let (head, body) = crate::tls::tests::read_request(socket, wait).await;
+        let mut line = head.lines().next().unwrap_or_default().split(' ');
+        let (method, path) = (
+            line.next().unwrap_or_default(),
+            line.next().unwrap_or_default(),
+        );
+        seen.push(format!("{method} {path}"));
+        bodies.push(body);
+        if let Some((_, reply)) = routes.iter().find(|(p, _)| *p == path) {
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
     }
 
     fn flow_for(url: &str) -> LoginFlow {
@@ -2091,13 +2126,15 @@ mod tests {
         let (https_port, builder, https_server) =
             crate::tls::tests::https_login_server(redirect("302 Found", &back)).await;
         let hop = format!("https://localhost:{https_port}/hop");
-        let plain_server = serve_with(
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let plain_server = serve_until(
             listener,
             vec![
                 ("/login", redirect("302 Found", &hop)),
                 ("/form", page(LOGIN_FORM)),
                 ("/session", page("<p>Welcome</p>")),
             ],
+            stopped,
         );
         let url = format!("http://127.0.0.1:{port}/login");
         let client = AcceleratedClient::from_test_builder(builder).unwrap();
@@ -2106,10 +2143,43 @@ mod tests {
 
         let (https_head, _) = https_server.await.unwrap();
         assert!(https_head.starts_with("GET /hop "), "{https_head}");
+        // The login has finished: no further request is coming.
+        let _ = stop.send(());
         let (seen, _) = plain_server.await.unwrap();
         assert_eq!(seen, ["GET /login", "GET /form"]);
         let message = result.expect_err("no password over HTTP").to_string();
         assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn mik11391_a_slow_https_hop_still_reaches_the_form_page() {
+        // The HTTPS hop holds its redirect for longer than the plain fixture's
+        // 500 ms idle window, as a TLS handshake under load does.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let back = format!("http://127.0.0.1:{port}/form");
+        let delay = std::time::Duration::from_millis(700);
+        let (https_port, builder, https_server) =
+            crate::tls::tests::https_login_server_after(delay, redirect("302 Found", &back)).await;
+        let hop = format!("https://localhost:{https_port}/hop");
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let plain_server = serve_until(
+            listener,
+            vec![
+                ("/login", redirect("302 Found", &hop)),
+                ("/form", page(LOGIN_FORM)),
+            ],
+            stopped,
+        );
+        let url = format!("http://127.0.0.1:{port}/login");
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+
+        let result = flow_using(&url, client, None).login(&url).await;
+
+        https_server.await.unwrap();
+        let _ = stop.send(());
+        let (seen, _) = plain_server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "GET /form"], "{:?}", result.err());
     }
 
     #[tokio::test]

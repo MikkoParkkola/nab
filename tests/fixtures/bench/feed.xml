@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed>
+  <entry id="1"><title>BENCH-XML-MARKER first entry</title><summary>Keeps its angle brackets as text</summary></entry>
+  <entry id="2"><title>Second entry</title></entry>
+</feed>
