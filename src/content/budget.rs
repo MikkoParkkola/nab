@@ -1246,6 +1246,21 @@ mod tests {
             );
         }
     }
+
+    /// MIK-11379: `[id]: /aaa... extra` is a paragraph, but its prefix
+    /// `[id]: /aaa...` is a link reference definition. A cut must never turn
+    /// one block kind into another, so that prefix is refused.
+    #[test]
+    fn a_cut_never_turns_a_paragraph_into_a_definition() {
+        let url = format!("/{}", "a".repeat(70));
+        let text = format!("[id]: {url} extra and some more words after it");
+        let definition = format!("[id]: {url}");
+
+        let cut = split_prefix(&text, 20);
+
+        assert_ne!(cut.as_deref(), Some(definition.as_str()), "{cut:?}");
+    }
+
     #[test]
     fn structured_document_under_budget_is_byte_identical() {
         // GIVEN: every block kind the fill pass could otherwise touch, all of it

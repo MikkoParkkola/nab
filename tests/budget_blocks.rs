@@ -41,17 +41,15 @@ fn converted_paragraphs_stay_separate_blocks_the_budget_can_cut() {
     );
 }
 
-/// The first paragraph has no exemption from the budget.
+/// The first paragraph has no exemption from the budget. The output text
+/// itself is measured: `shown_tokens` alone would not show an overshoot.
 #[test]
 fn an_over_budget_first_paragraph_is_cut() {
     let md = format!("# Title\n\n{}\n\nSecond paragraph.", "word ".repeat(2_000));
     let result = truncate_to_budget(&md, Some(50));
     assert!(result.truncated);
-    assert!(
-        result.shown_tokens <= 50,
-        "kept {} tokens against a budget of 50",
-        result.shown_tokens
-    );
+    let real = nab::content::budget::estimate_tokens(&result.markdown);
+    assert!(real <= 50, "the output holds {real} tokens against 50");
 }
 
 /// The readability rebuild must not put a blank line between table rows.
@@ -67,22 +65,5 @@ fn a_readability_table_stays_one_table() {
     assert!(
         !md.contains("|\n\n|"),
         "blank line inside the table: {md:?}"
-    );
-}
-
-/// A cut that would turn a paragraph into a link reference definition is
-/// refused: `[id]: /wrong extra...` is a paragraph, `[id]: /wrong` is not.
-#[test]
-fn a_cut_never_turns_a_paragraph_into_a_definition() {
-    let md = format!("# T\n\nIntro.\n\n[id]: /wrong extra{}", "z".repeat(400));
-    let result = truncate_to_budget(&md, Some(24));
-    assert!(result.truncated);
-    assert!(
-        !result
-            .markdown
-            .lines()
-            .any(|l| l.trim_end() == "[id]: /wrong"),
-        "{:?}",
-        result.markdown
     );
 }
