@@ -15,7 +15,7 @@ use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
 #[cfg(unix)]
-use std::process::Command as StdCommand;
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1092,17 +1092,25 @@ fn example_url() -> String {
     format!("{PROXY_TEST_ORIGIN}/example")
 }
 
-/// Runs `nab fetch` with `extra` options on `response` (a complete HTTP
-/// response) served through the test proxy, asserts it exited 0 and returns
-/// what it wrote. The shared shape of the basic fetch tests: they read a local
-/// fixture and need no network.
-fn fetch_fixture(response: String, extra: &[&str]) -> std::process::Output {
-    let (proxy_url, proxy_result) = spawn_test_proxy(response, |_| {});
+/// Runs `nab fetch` with `extra` options on `url`, answered with `response` (a
+/// complete HTTP response) by the test proxy, asserts it exited 0 and returns
+/// what it wrote. `inspect_request` sees the request the proxy received. The
+/// one runner of the local-fixture fetch tests: they need no network.
+fn run_fixture<F>(
+    url: &str,
+    response: String,
+    extra: &[&str],
+    inspect_request: F,
+) -> std::process::Output
+where
+    F: FnOnce(&str) + Send + 'static,
+{
+    let (proxy_url, proxy_result) = spawn_test_proxy(response, inspect_request);
     let output = nab()
         .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
         .arg(&proxy_url)
         .args(extra)
-        .arg(example_url())
+        .arg(url)
         .timeout(PROXY_COMMAND_TIMEOUT)
         .assert()
         .success()
@@ -1110,6 +1118,11 @@ fn fetch_fixture(response: String, extra: &[&str]) -> std::process::Output {
         .clone();
     wait_for_test_proxy(&proxy_result);
     output
+}
+
+/// [`run_fixture`] on the example page's URL.
+fn fetch_fixture(response: String, extra: &[&str]) -> std::process::Output {
+    run_fixture(&example_url(), response, extra, |_| {})
 }
 
 #[test]
@@ -1137,12 +1150,14 @@ fn fetch_compact_format() {
 #[test]
 fn fetch_json_format() {
     let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--format", "json"]);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains(r#""status":200"#), "{stdout}");
-    assert!(
-        stdout.contains(&format!(r#""url":"{}""#, example_url())),
-        "{stdout}"
-    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not JSON ({e}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(json["status"], 200, "{json}");
+    assert_eq!(json["url"], example_url(), "{json}");
 }
 
 #[test]
@@ -1228,26 +1243,13 @@ const RELATIVE_ENTRY: &str = "[About us](/about)";
 /// Runs `nab fetch` on the links fixture with `extra` options and returns its
 /// stdout lines.
 fn fetch_links_fixture(extra: &[&str]) -> Vec<String> {
-    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(LINKS_FIXTURE), |_| {});
-    let output = nab()
-        .args([
-            "fetch",
-            "--cookies",
-            "none",
-            "--no-save",
-            "--proxy",
-            &proxy_url,
-        ])
-        .args(extra)
-        .arg(format!("{PROXY_TEST_ORIGIN}/links"))
-        .timeout(PROXY_COMMAND_TIMEOUT)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    wait_for_test_proxy(&proxy_result);
-    String::from_utf8_lossy(&output)
+    let output = run_fixture(
+        &format!("{PROXY_TEST_ORIGIN}/links"),
+        html_response(LINKS_FIXTURE),
+        extra,
+        |_| {},
+    );
+    String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::to_owned)
         .collect()
@@ -1317,7 +1319,17 @@ fn fetch_custom_method_head() {
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         EXAMPLE_PAGE.len()
     );
-    let out = fetch_fixture(response, &["-X", "HEAD", "--format", "compact"]);
+    let out = run_fixture(
+        &example_url(),
+        response,
+        &["-X", "HEAD", "--format", "compact"],
+        |request| {
+            assert!(
+                request.starts_with(&format!("HEAD {PROXY_TEST_ORIGIN}/example HTTP/1.1\r\n")),
+                "the proxy did not get a HEAD request: {request}"
+            );
+        },
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     // HEAD returns 200 with 0 bytes body
     assert!(
@@ -1534,26 +1546,35 @@ fn fetch_post_with_data() {
 #[cfg(unix)]
 #[test]
 fn fetch_piped_to_head_exits_without_broken_pipe_panic() {
-    // The page is served through the test proxy; its full-format output is
-    // longer than the five lines `head` keeps, so the pipe closes early.
-    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(EXAMPLE_PAGE), |_| {});
+    // The reader of nab's stdout (what `head` is in a pipeline) goes away
+    // before the proxy answers, so nab's first write to its output finds a
+    // closed pipe whatever the size of the page. The test is the reader: it
+    // closes the only read end, then lets the proxy answer.
+    let (closed_sender, closed_receiver) = mpsc::channel::<()>();
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(EXAMPLE_PAGE), move |_| {
+        let _ = closed_receiver.recv_timeout(PROXY_ACCEPT_TIMEOUT);
+    });
     let profile = tempfile::tempdir().expect("profile dir");
-    let mut shell = StdCommand::new("sh");
-    common::use_profile(&mut shell, profile.path());
-    let output = shell
-        .arg("-c")
-        .arg(r#""$1" fetch --cookies none --no-save --proxy "$2" "$3" | head -n 5 > /dev/null"#)
-        .arg("sh")
-        .arg(env!("CARGO_BIN_EXE_nab"))
+    let mut command = StdCommand::new(env!("CARGO_BIN_EXE_nab"));
+    common::use_profile(&mut command, profile.path());
+    let mut child = command
+        .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
         .arg(&proxy_url)
         .arg(example_url())
-        .output()
-        .expect("shell pipeline should execute");
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("nab should start");
+    drop(child.stdout.take());
+    closed_sender.send(()).expect("the proxy is waiting");
+    // nab's own status: a failing nab must not pass behind a pipeline's last
+    // command.
+    let output = child.wait_with_output().expect("nab should finish");
     wait_for_test_proxy(&proxy_result);
 
     assert!(
         output.status.success(),
-        "pipeline should exit successfully: {:?}",
+        "nab should exit successfully on a closed stdout: {:?}",
         output.status
     );
 
