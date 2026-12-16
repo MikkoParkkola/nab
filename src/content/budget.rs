@@ -74,20 +74,24 @@ enum Priority {
 /// A parsed structural unit of a markdown document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BlockKind {
-    /// ATX heading (`# … ######`).  Field is the heading level (1–6).
+    /// ATX or setext heading.  Field is the heading level (1–6).
     Heading(u8),
-    /// Fenced code block (` ``` ` or `~~~`).
+    /// Fenced or indented code block: kept whole or dropped whole.
     CodeBlock,
-    /// GFM table (starts with `|`).
+    /// GFM table.
     Table,
     /// Blockquote (`> …`).
     Blockquote,
-    /// Horizontal rule (`---`, `***`, `___`).
+    /// Thematic break (`---`, `***`, `___`).
     HorizontalRule,
-    /// Ordered or unordered list item.
+    /// A whole list, nested items included.
     ListItem,
     /// Regular prose paragraph.
     Paragraph,
+    /// YAML front matter at the top of the document.
+    FrontMatter,
+    /// A raw HTML block: kept whole or dropped whole.
+    Html,
 }
 
 /// A single contiguous markdown block.
@@ -209,142 +213,55 @@ pub fn truncate_to_budget(markdown: &str, max_tokens: Option<usize>) -> BudgetRe
 
 // ── Block parser ──────────────────────────────────────────────────────────────
 
-/// Parse `markdown` into a flat list of structural blocks.
+/// Parse `markdown` into the blocks CommonMark finds at its top level.
 ///
-/// Each blank-line-separated chunk is classified into its [`BlockKind`].
-/// Fenced code blocks are accumulated until the closing fence regardless of
-/// blank lines, so they always arrive as a single [`Block`].
+/// Each block is the verbatim source slice of one top-level element: a whole
+/// list is one block, so ranges never overlap. Reference definitions are
+/// not elements, so they fall in the gaps between blocks and are left out.
 fn parse_blocks(markdown: &str) -> Vec<Block> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    let options = Options::ENABLE_TABLES | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     let mut blocks = Vec::new();
-    let mut doc_order = 0usize;
-    let mut lines = markdown.lines().peekable();
-    let mut pending: Vec<&str> = Vec::new();
-
-    while let Some(line) = lines.next() {
-        if is_fence_start(line) {
-            // Flush any pending paragraph first.
-            flush_pending(&mut pending, &mut blocks, &mut doc_order);
-
-            let mut code_lines = vec![line];
-            let fence_char = line.trim_start().chars().next().unwrap_or('`');
-            for l in lines.by_ref() {
-                code_lines.push(l);
-                if is_fence_end(l, fence_char) {
-                    break;
+    let mut depth = 0usize;
+    for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
+        let kind = match event {
+            Event::Start(tag) => {
+                depth += 1;
+                if depth > 1 {
+                    continue;
+                }
+                match tag {
+                    Tag::Heading { level, .. } => BlockKind::Heading(level as u8),
+                    Tag::CodeBlock(_) => BlockKind::CodeBlock,
+                    Tag::Table(_) => BlockKind::Table,
+                    Tag::BlockQuote(_) => BlockKind::Blockquote,
+                    Tag::List(_) => BlockKind::ListItem,
+                    Tag::MetadataBlock(_) => BlockKind::FrontMatter,
+                    Tag::HtmlBlock => BlockKind::Html,
+                    _ => BlockKind::Paragraph,
                 }
             }
-            let text = code_lines.join("\n");
-            blocks.push(Block {
-                text,
-                kind: BlockKind::CodeBlock,
-                doc_order,
-            });
-            doc_order += 1;
-        } else if line.trim().is_empty() {
-            // Blank line: flush pending chunk as a block.
-            flush_pending(&mut pending, &mut blocks, &mut doc_order);
-        } else {
-            pending.push(line);
+            Event::End(_) => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            Event::Rule if depth == 0 => BlockKind::HorizontalRule,
+            _ => continue,
+        };
+        let text = markdown[range].trim_end_matches(['\n', '\r']);
+        if text.trim().is_empty() {
+            continue;
         }
+        blocks.push(Block {
+            text: text.to_string(),
+            kind,
+            doc_order: blocks.len(),
+        });
     }
-    // Flush any trailing content.
-    flush_pending(&mut pending, &mut blocks, &mut doc_order);
     blocks
 }
 
-/// Flush `pending` lines into a single classified block and clear the buffer.
-fn flush_pending(pending: &mut Vec<&str>, blocks: &mut Vec<Block>, doc_order: &mut usize) {
-    if pending.is_empty() {
-        return;
-    }
-    let text = pending.join("\n");
-    let kind = classify_block(&text);
-    blocks.push(Block {
-        text,
-        kind,
-        doc_order: *doc_order,
-    });
-    *doc_order += 1;
-    pending.clear();
-}
-
-/// Classify a non-empty, non-code-block chunk of lines into a [`BlockKind`].
-fn classify_block(text: &str) -> BlockKind {
-    let first = text.lines().next().unwrap_or("");
-
-    if let Some(level) = heading_level(first) {
-        return BlockKind::Heading(level);
-    }
-    if first.starts_with('|') {
-        return BlockKind::Table;
-    }
-    if first.starts_with('>') {
-        return BlockKind::Blockquote;
-    }
-    if is_horizontal_rule(first) {
-        return BlockKind::HorizontalRule;
-    }
-    if is_list_item(first) {
-        return BlockKind::ListItem;
-    }
-    BlockKind::Paragraph
-}
-
-// ── Block classification helpers ──────────────────────────────────────────────
-
-fn heading_level(line: &str) -> Option<u8> {
-    let trimmed = line.trim_start();
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if hashes == 0 || hashes > 6 {
-        return None;
-    }
-    // Must be followed by a space or end of line.
-    let rest = &trimmed[hashes..];
-    if rest.is_empty() || rest.starts_with(' ') {
-        // SAFETY: hashes is in 1..=6, always fits in u8.
-        #[allow(clippy::cast_possible_truncation)]
-        Some(hashes as u8)
-    } else {
-        None
-    }
-}
-
-fn is_fence_start(line: &str) -> bool {
-    let t = line.trim_start();
-    (t.starts_with("```") || t.starts_with("~~~")) && t.len() >= 3
-}
-
-fn is_fence_end(line: &str, fence_char: char) -> bool {
-    let t = line.trim_start();
-    match fence_char {
-        '`' => t.starts_with("```"),
-        '~' => t.starts_with("~~~"),
-        _ => false,
-    }
-}
-
-fn is_horizontal_rule(line: &str) -> bool {
-    let t = line.trim();
-    if t.len() < 3 {
-        return false;
-    }
-    let all_same = |ch: char| t.chars().all(|c| c == ch || c == ' ');
-    all_same('-') || all_same('*') || all_same('_')
-}
-
-fn is_list_item(line: &str) -> bool {
-    let t = line.trim_start();
-    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
-        return true;
-    }
-    // Ordered list: digits followed by `. ` or `) `.
-    let digits: String = t.chars().take_while(char::is_ascii_digit).collect();
-    if !digits.is_empty() {
-        let rest = &t[digits.len()..];
-        return rest.starts_with(". ") || rest.starts_with(") ");
-    }
-    false
-}
 
 // ── Priority assignment ───────────────────────────────────────────────────────
 

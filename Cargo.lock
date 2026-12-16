@@ -3143,6 +3143,7 @@ dependencies = [
  "objc2-vision",
  "pdfium-render",
  "predicates",
+ "pulldown-cmark",
  "quinn",
  "rand 0.10.5",
  "rcgen",
@@ -4043,6 +4044,17 @@ checksum = "6f42ea446cab60335f76979ec15e12619a2165b5ae2c12166bef27d283a9fadf"
 dependencies = [
  "idna",
  "psl-types",
+]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
 ]
 
 [[package]]
