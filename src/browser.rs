@@ -2171,9 +2171,10 @@ mod tests {
 
     #[cfg(feature = "browser")]
     impl FetchControl for FakeFetch {
-        async fn disable_fetch(&self) -> Result<()> {
+        // The fake never awaits: it answers at once with a ready future.
+        fn disable_fetch(&self) -> impl std::future::Future<Output = Result<()>> {
             *self.0.lock().unwrap() += 1;
-            Ok(())
+            std::future::ready(Ok(()))
         }
     }
 
