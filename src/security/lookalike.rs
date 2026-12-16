@@ -184,9 +184,12 @@ const CONFUSABLE: &[(char, char)] = &[
 #[must_use]
 pub(crate) fn lookalike_of(host: &str) -> Option<&'static str> {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let (unicode, decoded) = idna::domain_to_unicode(&host);
-    // No IDN label: an ASCII host is never a homograph.
-    if decoded.is_err() || unicode == host {
+    // Only the registered domain can pass for a listed one; a subdomain label
+    // with a character the table does not know must not hide it.
+    let own = crate::util::registered_domain(&host)?;
+    let (unicode, decoded) = idna::domain_to_unicode(&own);
+    // No IDN label: an ASCII domain is never a homograph.
+    if decoded.is_err() || unicode == own {
         return None;
     }
     let skeleton: String = unicode
@@ -202,11 +205,7 @@ pub(crate) fn lookalike_of(host: &str) -> Option<&'static str> {
     if skeleton == unicode || !skeleton.is_ascii() {
         return None;
     }
-    let own = crate::util::registered_domain(&host)?;
     let imitated = crate::util::registered_domain(&skeleton)?;
-    if own == imitated {
-        return None;
-    }
     WELL_KNOWN
         .iter()
         .find(|domain| **domain == imitated)
