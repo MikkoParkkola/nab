@@ -208,6 +208,16 @@ fn remedy_text_is_the_lib_constant_and_leads_with_the_action() {
     );
 }
 
+/// The article render reads cookies only from a Chromium-family store, so the
+/// remedy names the browsers that work and the flags to retry with.
+#[test]
+fn remedy_names_the_browsers_the_article_render_reads() {
+    let remedy = nab::url_class::X_ARTICLE_REMEDY;
+    for wanted in ["Chrome", "Brave", "--cookies chrome", "--cookies brave"] {
+        assert!(remedy.contains(wanted), "{wanted} missing: {remedy}");
+    }
+}
+
 // ── Tests that use the real renderer: only without the browser feature ────
 
 #[cfg(not(feature = "browser"))]
