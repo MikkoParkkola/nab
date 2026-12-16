@@ -622,6 +622,23 @@ enum Admission {
     Refused,
 }
 
+/// The admitted record for a commit: same loader id, same URL without the
+/// fragment, and Chrome accepted its resume. The one lookup the SET rule and
+/// the status read share.
+fn admitted_record<'a>(
+    documents: &'a [DocumentRecord],
+    loader: &str,
+    url: &str,
+) -> Option<&'a DocumentRecord> {
+    let bare = |url: &str| url.split('#').next().unwrap_or_default().to_string();
+    if loader.is_empty() {
+        return None;
+    }
+    documents.iter().find(|doc| {
+        doc.state == Admission::Admitted && doc.loader == loader && bare(&doc.url) == bare(url)
+    })
+}
+
 /// The SET rule: every main-frame commit must carry a loader id with an
 /// admitted record whose URL (without the fragment) is the commit's. One
 /// unadmitted commit fails the render, whatever commits after it, so a
@@ -631,15 +648,8 @@ enum Admission {
 /// pause from a pending, refused or mismatched one; `None` when all were
 /// admitted.
 fn unadmitted_commit(commits: &[(String, String)], documents: &[DocumentRecord]) -> Option<String> {
-    let bare = |url: &str| url.split('#').next().unwrap_or_default().to_string();
     commits.iter().find_map(|(loader, url)| {
-        let admitted = !loader.is_empty()
-            && documents.iter().any(|doc| {
-                doc.state == Admission::Admitted
-                    && doc.loader == *loader
-                    && bare(&doc.url) == bare(url)
-            });
-        (!admitted).then(|| {
+        (admitted_record(documents, loader, url).is_none()).then(|| {
             let records: Vec<String> = documents
                 .iter()
                 .filter(|doc| doc.loader == *loader)
@@ -661,15 +671,9 @@ fn unadmitted_commit(commits: &[(String, String)], documents: &[DocumentRecord])
 /// paused response the document hook admitted for that commit's loader and URL.
 /// 0 when there is no such record: an unknown status, never a guess.
 fn committed_status(commits: &[(String, String)], documents: &[DocumentRecord]) -> u16 {
-    let bare = |url: &str| url.split('#').next().unwrap_or_default().to_string();
-    let Some((loader, url)) = commits.last() else {
-        return 0;
-    };
-    documents
-        .iter()
-        .find(|doc| {
-            doc.state == Admission::Admitted && doc.loader == *loader && bare(&doc.url) == bare(url)
-        })
+    commits
+        .last()
+        .and_then(|(loader, url)| admitted_record(documents, loader, url))
         .map_or(0, |doc| doc.status)
 }
 
