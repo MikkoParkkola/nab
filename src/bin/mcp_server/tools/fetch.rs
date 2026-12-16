@@ -839,6 +839,73 @@ mod tests {
         assert!(!plain.contains_key("screen_notices"), "{plain:?}");
     }
 
+    /// MIK-8749 AC1, link list: the conversion's notice about lookalike links
+    /// reaches `screen_notices`, next to what the screen says.
+    #[test]
+    fn a_conversion_notice_is_reported_in_the_screen_notices() {
+        let diagnostics = FetchDiagnosticMetadata {
+            page_notices: vec!["These links look like apple.com".to_owned()],
+            ..FetchDiagnosticMetadata::default()
+        };
+        let structured = tool(serde_json::json!({}))
+            .finish_fetch(
+                String::new(),
+                "Plain page.",
+                200,
+                "text/html",
+                1.0,
+                &diagnostics,
+            )
+            .expect("a result")
+            .structured_content
+            .expect("structured content");
+        let notices = structured["screen_notices"]
+            .as_array()
+            .expect("screen_notices");
+        assert_eq!(notices.len(), 1, "{structured:?}");
+        assert_eq!(notices[0], "These links look like apple.com");
+    }
+
+    /// MIK-8749 AC1, through the real fetch path: a loopback page with an
+    /// anchor to a lookalike host (the server is reached with the per-call
+    /// private-address opt-out) gives a structured notice naming the domain.
+    #[tokio::test]
+    async fn a_fetched_page_with_a_lookalike_link_reports_it() {
+        let body = r#"<html><body><p>Hello there, reader.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 2048];
+                let _ = stream.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        let fetch: FetchTool = serde_json::from_value(serde_json::json!({
+            "url": format!("http://{addr}/"),
+            "allow_private_ips": true,
+        }))
+        .expect("fetch arguments");
+        let result = fetch.run().await.expect("a result");
+        server.abort();
+        let structured = result.structured_content.expect("structured content");
+        let notices = structured["screen_notices"]
+            .as_array()
+            .expect("screen_notices");
+        let text = notices
+            .iter()
+            .filter_map(|n| n.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("apple.com"), "{structured:?}");
+        assert!(!text.contains("xn--"), "{text}");
+    }
+
     /// MIK-8749 round 7: a heading the screen shortens is counted as changed,
     /// compared heading by heading, not as left out of the list.
     #[test]
