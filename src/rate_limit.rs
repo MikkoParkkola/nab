@@ -25,9 +25,29 @@
 //! ```
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
+
+/// The minimum time between two requests to one domain for the automated
+/// callers that share [`shared_domain_pacer`]: the same 200 ms `nab fetch
+/// --batch` uses.
+const SHARED_PACE: Duration = Duration::from_millis(200);
+
+/// The most domains the limiter remembers before it drops the ones whose
+/// interval has already passed (they constrain nothing).
+const REMEMBERED_DOMAINS: usize = 1024;
+
+/// The one pacer every long-running automated caller in this process shares:
+/// the MCP `fetch_batch` tool and the watch poller (the `nab-mcp` server runs
+/// both, so separate pacers would let a batch and a poll hit one origin
+/// together). `nab fetch --batch` keeps its own per-run limiter.
+pub fn shared_domain_pacer() -> &'static DomainRateLimiter {
+    static PACER: LazyLock<DomainRateLimiter> =
+        LazyLock::new(|| DomainRateLimiter::new(SHARED_PACE));
+    &PACER
+}
 
 /// A rate limiter that enforces a minimum interval between requests to the
 /// same domain.
@@ -59,6 +79,11 @@ impl DomainRateLimiter {
         let sleep_duration = {
             let mut map = self.last_request.lock().await;
             let now = Instant::now();
+            // A domain whose interval has passed constrains nothing: a
+            // process-wide limiter does not keep every domain it ever saw.
+            if map.len() >= REMEMBERED_DOMAINS {
+                map.retain(|_, last| *last + self.min_interval > now);
+            }
 
             if let Some(last) = map.get(domain) {
                 let elapsed = now.duration_since(*last);
@@ -86,6 +111,24 @@ impl DomainRateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_long_run_does_not_remember_every_domain() {
+        let limiter = DomainRateLimiter::new(Duration::ZERO);
+        for n in 0..(REMEMBERED_DOMAINS * 3) {
+            limiter.wait(&format!("host{n}.test")).await;
+        }
+        assert!(limiter.last_request.lock().await.len() <= REMEMBERED_DOMAINS);
+    }
+
+    #[tokio::test]
+    async fn the_shared_pacer_is_one_pacer_and_paces_a_domain() {
+        assert!(std::ptr::eq(shared_domain_pacer(), shared_domain_pacer()));
+        let start = Instant::now();
+        shared_domain_pacer().wait("shared-pacer.test").await;
+        shared_domain_pacer().wait("shared-pacer.test").await;
+        assert!(start.elapsed() >= Duration::from_millis(150));
+    }
 
     #[tokio::test]
     async fn first_request_proceeds_immediately() {
