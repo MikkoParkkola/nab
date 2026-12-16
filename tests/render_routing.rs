@@ -57,6 +57,33 @@ fn clean_command(cdp: &str) -> common::Nab {
 }
 
 #[test]
+fn the_refusal_tells_the_user_to_keep_the_routing_setting_never_to_drop_it() {
+    let cdp = FakeCdp::start();
+    for (setting, args) in [
+        ("--proxy", vec!["--proxy", "http://127.0.0.1:9"]),
+        ("--tor", vec!["--tor"]),
+    ] {
+        let output = clean_command(&cdp.url())
+            .args(["fetch", "--render", "--cookies", "none"])
+            .args(&args)
+            .arg("http://93.184.216.34/")
+            .output()
+            .expect("run nab");
+        let text = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(!output.status.success(), "{text}");
+        // The advice keeps the setting: the user repeats the command with
+        // only the browser option removed.
+        assert!(
+            text.contains(&format!("{setting} stays in it")),
+            "{setting}: {text}"
+        );
+        // And it never offers a command without it.
+        assert!(!text.contains("plain `nab fetch"), "{text}");
+        assert!(!text.contains("goes through it"), "{text}");
+    }
+}
+
+#[test]
 fn render_with_a_proxy_flag_refuses_before_the_browser() {
     let cdp = FakeCdp::start();
     clean_command(&cdp.url())

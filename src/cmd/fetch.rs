@@ -954,7 +954,7 @@ pub fn proxy_env_var() -> Option<&'static str> {
 pub fn browser_guard(setting: Option<&str>) -> Result<()> {
     match setting {
         Some(setting) => Err(anyhow::anyhow!(
-            "the browser render cannot honour {setting}: a browser connects to the site on its own and would show your address. To keep {setting}, run without the browser option (a plain `nab fetch <url>` goes through it); to use the browser, drop {setting}"
+            "the browser render cannot honour {setting}: a browser connects to the site on its own and would show your address. To keep {setting}, repeat your command with only the browser option removed ({setting} stays in it); to use the browser, drop {setting}"
         )),
         None => Ok(()),
     }
