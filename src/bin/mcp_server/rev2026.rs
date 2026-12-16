@@ -24,6 +24,7 @@ use nab::watch::WatchManager;
 
 use crate::ask::{self, Ask};
 use crate::completion;
+use crate::skills;
 
 const PROTO: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -156,6 +157,8 @@ impl NabHook {
             "tools/list" => ok_bytes(&id, &stamp(Self::tools(), Some("public"))),
             "prompts/list" => ok_bytes(&id, &stamp(Self::prompts(), Some("public"))),
             "resources/list" => ok_bytes(&id, &stamp(self.resources().await, Some("private"))),
+            "skills/list" => ok_bytes(&id, &stamp(skills::list_result(), Some("public"))),
+            "skills/get" => Self::skill(&id, &params),
             "tools/call" => self.call(&id, &params, message).await,
             "prompts/get" => Self::prompt(&id, &params),
             "resources/read" => self.read(&id, &params).await,
@@ -227,10 +230,31 @@ impl NabHook {
         }
     }
 
+    /// `skills/get`: the entry for a skill nab serves, `-32602` for any other URI
+    /// (and for params without one), as the Skills extension requires.
+    fn skill(id: &Value, params: &Value) -> Vec<u8> {
+        let uri = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match skills::get_result(uri) {
+            Some(result) => ok_bytes(id, &stamp(result, None)),
+            None => invalid_params(id, format!("Unknown skill: '{uri}'")),
+        }
+    }
+
     async fn read(&self, id: &Value, params: &Value) -> Vec<u8> {
         let Ok(parsed) = serde_json::from_value::<ReadResourceRequestParams>(params.clone()) else {
             return error_bytes(id);
         };
+        if let Some(result) = skills::read_result(&parsed.uri) {
+            return ok_bytes(id, &stamp(result, Some("public")));
+        }
+        // The Skills extension answers an unknown skill with -32602, the code
+        // it names for an unknown resource; other schemes keep their answer.
+        if skills::is_skill_uri(&parsed.uri) {
+            return invalid_params(id, format!("Unknown skill resource: '{}'", parsed.uri));
+        }
         let scope = if parsed.uri.starts_with("nab://watch/") {
             "private"
         } else {
@@ -254,11 +278,13 @@ impl NabHook {
 fn discover() -> Value {
     json!({
         "supportedVersions": [V2026, V2025],
+        "serverInfo": json_value(&crate::implementation()),
         "capabilities": {
             "tools": {},
             "prompts": {},
             "resources": {},
-            "completions": {}
+            "completions": {},
+            "extensions": { (skills::EXTENSION): {} }
         }
     })
 }
@@ -291,6 +317,11 @@ fn error_bytes(id: &Value) -> Vec<u8> {
 
 fn named_error(id: &Value, message: String) -> Vec<u8> {
     let error = RpcError::method_not_found().with_message(message);
+    encode(&json!({"jsonrpc": "2.0", "id": id, "error": error}))
+}
+
+fn invalid_params(id: &Value, message: String) -> Vec<u8> {
+    let error = RpcError::invalid_params().with_message(message);
     encode(&json!({"jsonrpc": "2.0", "id": id, "error": error}))
 }
 
@@ -352,4 +383,110 @@ fn sampling_advertised(message: &Value) -> bool {
         .and_then(|meta| meta.get(CAPS))
         .and_then(|caps| caps.get("sampling"))
         .is_some()
+}
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+    use crate::skills::{EXTENSION, SKILL_MD, SKILL_URI};
+
+    /// A dispatcher over a throwaway watch store, so nothing touches the home dir.
+    fn hook() -> (NabHook, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let watch = WatchManager::with_storage_dir(dir.path().to_path_buf()).expect("watch store");
+        (
+            NabHook {
+                watch: Arc::new(watch),
+            },
+            dir,
+        )
+    }
+
+    async fn ask(method: &str, params: Value) -> Value {
+        let (hook, _dir) = hook();
+        let message = json!({
+            "jsonrpc": "2.0", "id": 7, "method": method,
+            "params": merge(params)
+        });
+        let bytes = hook.dispatch(&message).await;
+        serde_json::from_slice(&bytes).expect("a JSON-RPC answer")
+    }
+
+    fn merge(mut params: Value) -> Value {
+        params["_meta"] = json!({ PROTO: V2026 });
+        params
+    }
+
+    #[tokio::test]
+    async fn discover_declares_the_skills_extension_and_resources() {
+        let answer = ask("server/discover", json!({})).await;
+        let caps = &answer["result"]["capabilities"];
+        assert_eq!(caps["extensions"][EXTENSION], json!({}), "{answer}");
+        assert!(
+            caps.get("resources").is_some(),
+            "the spec requires resources"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_names_the_server_the_way_initialize_does() {
+        let answer = ask("server/discover", json!({})).await;
+        let info = &answer["result"]["serverInfo"];
+        assert_eq!(info["name"], "nab", "{answer}");
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            *info,
+            serde_json::to_value(crate::implementation()).unwrap(),
+            "one source for both revisions"
+        );
+    }
+
+    #[tokio::test]
+    async fn skills_list_is_stamped_like_the_other_lists() {
+        let answer = ask("skills/list", json!({})).await;
+        let result = &answer["result"];
+        assert_eq!(result["resultType"], "complete", "{answer}");
+        assert_eq!(result["cacheScope"], "public");
+        assert_eq!(result["ttlMs"], 0);
+        assert_eq!(result["skills"], json!([crate::skills::entry()]));
+        assert_eq!(result["skills"][0]["uri"], SKILL_URI);
+    }
+
+    #[tokio::test]
+    async fn skills_get_answers_for_the_skill_and_refuses_anything_else() {
+        let answer = ask("skills/get", json!({ "uri": SKILL_URI })).await;
+        assert_eq!(answer["result"]["resultType"], "complete", "{answer}");
+        assert_eq!(answer["result"]["skill"], crate::skills::entry());
+        for uri in [
+            "skill://nab/other.md",
+            "skill://nope/SKILL.md",
+            "nab://status",
+        ] {
+            let refused = ask("skills/get", json!({ "uri": uri })).await;
+            assert_eq!(refused["error"]["code"], -32602, "{uri}: {refused}");
+        }
+        let missing = ask("skills/get", json!({})).await;
+        assert_eq!(missing["error"]["code"], -32602, "{missing}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_skill_uri_reads_as_invalid_params() {
+        for uri in ["skill://nab/other.md", "skill://nope/SKILL.md", "skill://"] {
+            let answer = ask("resources/read", json!({ "uri": uri })).await;
+            assert_eq!(answer["error"]["code"], -32602, "{uri}: {answer}");
+        }
+        // Another scheme keeps the answer it always had.
+        let other = ask("resources/read", json!({ "uri": "nab://nope" })).await;
+        assert_eq!(other["error"]["code"], -32601, "{other}");
+    }
+
+    #[tokio::test]
+    async fn resources_read_returns_the_exact_skill_bytes() {
+        let answer = ask("resources/read", json!({ "uri": SKILL_URI })).await;
+        let item = &answer["result"]["contents"][0];
+        assert_eq!(item["uri"], SKILL_URI, "{answer}");
+        assert_eq!(item["mimeType"], "text/markdown");
+        assert_eq!(item["text"], SKILL_MD);
+        assert_eq!(answer["result"]["cacheScope"], "public");
+    }
 }

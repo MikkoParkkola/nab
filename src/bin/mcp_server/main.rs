@@ -38,12 +38,34 @@ mod typed_login_tests;
 mod ask;
 #[cfg(nab_sdk_patch)]
 mod rev2026;
+// The skills belong to the 2026 path, so they compile where it does: the
+// packaged crate has no patched SDK and no use for them.
+#[cfg(nab_sdk_patch)]
+mod skills;
 
 fn install_revision(watch: &Arc<WatchManager>) {
     #[cfg(nab_sdk_patch)]
     rev2026::install(Arc::clone(watch));
     #[cfg(not(nab_sdk_patch))]
     let _ = watch;
+}
+
+/// Who this server is, as both revisions report it: `initialize` (2025-11-25)
+/// answers with it and `server/discover` (2026-07-28) carries it as
+/// `serverInfo`, from this one function so the two cannot drift.
+pub(crate) fn implementation() -> Implementation {
+    Implementation {
+        name: "nab".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        title: Some("nab Microfetch".into()),
+        description: Some(
+            "Token-optimized web fetcher with HTTP/3, browser fingerprinting, \
+             and 1Password integration."
+                .into(),
+        ),
+        icons: server_icons(),
+        website_url: None,
+    }
 }
 
 use std::collections::{BTreeMap, HashSet};
@@ -1398,18 +1420,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(InMemoryTaskStore::<ClientJsonrpcRequest, ResultFromServer>::new(None));
 
     let server_details = InitializeResult {
-        server_info: Implementation {
-            name: "nab".into(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            title: Some("nab Microfetch".into()),
-            description: Some(
-                "Token-optimized web fetcher with HTTP/3, browser fingerprinting, \
-                 and 1Password integration."
-                    .into(),
-            ),
-            icons: server_icons(),
-            website_url: None,
-        },
+        server_info: implementation(),
         capabilities: ServerCapabilities {
             // list_changed: Some(true) advertises that tools/prompts lists can
             // change at runtime; we use notify_tool_list_changed() when dynamic
