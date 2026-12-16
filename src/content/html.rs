@@ -667,14 +667,48 @@ fn mount_element_state(document: &scraper::Html) -> MountState {
         .expect("static mount selector");
     let mut state = MountState::Absent;
     for element in document.select(&mounts) {
-        // Readable text is the evidence: a spinner or a skeleton is a child
-        // element too, and the page behind it is still empty.
-        if element.text().any(|text| !text.trim().is_empty()) {
+        // Readable text is the evidence, the same text a reader of the body
+        // sees: a spinner or a skeleton is a child element too, script, style,
+        // template and noscript text is not shown, and "Loading…" says the
+        // page is not there yet.
+        if visible_segments(element).any(|text| !is_loading_placeholder(text)) {
             return MountState::Populated;
         }
         state = MountState::Empty;
     }
     state
+}
+
+/// Whether a piece of mount text only says the page is still on its way.
+fn is_loading_placeholder(text: &str) -> bool {
+    const PLACEHOLDERS: [&str; 6] = [
+        "loading",
+        "loading content",
+        "loading page",
+        "please wait",
+        "one moment",
+        "just a moment",
+    ];
+    let lower = text.to_lowercase();
+    let bare = lower.trim_end_matches(['.', '…', ' ']);
+    PLACEHOLDERS.contains(&bare)
+}
+
+/// The text segments of an element a reader sees: trimmed, non-empty, and not
+/// inside script, style, template or noscript.
+fn visible_segments(element: scraper::ElementRef<'_>) -> impl Iterator<Item = &str> {
+    element
+        .descendants()
+        .filter_map(|node| node.value().as_text().map(|text| (node, text)))
+        .filter(|(node, _)| {
+            !node.ancestors().any(|ancestor| {
+                ancestor.value().as_element().is_some_and(|element| {
+                    matches!(element.name(), "script" | "style" | "template" | "noscript")
+                })
+            })
+        })
+        .map(|(_, text)| text.trim())
+        .filter(|text| !text.is_empty())
 }
 
 /// Characters of text the page body shows: script, style, template and
@@ -684,16 +718,8 @@ fn body_text_chars(document: &scraper::Html) -> usize {
     let Some(body) = document.select(&body).next() else {
         return 0;
     };
-    body.descendants()
-        .filter_map(|node| node.value().as_text().map(|text| (node, text)))
-        .filter(|(node, _)| {
-            !node.ancestors().any(|ancestor| {
-                ancestor.value().as_element().is_some_and(|element| {
-                    matches!(element.name(), "script" | "style" | "template" | "noscript")
-                })
-            })
-        })
-        .map(|(_, text)| text.trim().chars().count())
+    visible_segments(body)
+        .map(|text| text.chars().count())
         .sum()
 }
 
