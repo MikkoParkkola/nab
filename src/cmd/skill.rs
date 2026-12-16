@@ -10,13 +10,10 @@
 //! judgment. It is written when absent, left alone when identical, reported
 //! when it differs, and replaced only when the user passes `--force`. No
 //! backup files, no marker, nothing moved or deleted.
-//!
-//! RED stub (MIK-11110): installs and plans nothing.
-#![allow(dead_code)] // RED stub: the fix uses every item
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 /// The skill file, embedded at build time.
 const SKILL_MD: &[u8] = include_bytes!("../../plugin/skills/nab/SKILL.md");
@@ -42,13 +39,39 @@ impl Outcome {
 
     /// The line the skill step prints.
     pub(crate) fn line(&self) -> String {
-        String::new()
+        match self {
+            Self::Written { path } => format!("Installed the nab skill: {}", path.display()),
+            Self::UpToDate { path } => {
+                format!("The nab skill is up to date: {}", path.display())
+            }
+            Self::Differs { path } => differs_line(path),
+            Self::Replaced { path } => format!("Replaced the nab skill: {}", path.display()),
+        }
     }
 
     /// The line a dry run prints: the same facts, in the conditional.
     pub(crate) fn would_line(&self) -> String {
-        String::new()
+        match self {
+            Self::Written { path } => format!("Would install the nab skill: {}", path.display()),
+            Self::UpToDate { path } => format!(
+                "The nab skill is up to date: {} (would not change)",
+                path.display()
+            ),
+            Self::Differs { path } => differs_line(path),
+            Self::Replaced { path } => format!("Would replace the nab skill: {}", path.display()),
+        }
     }
+}
+
+/// An existing file that is not this version's skill is left alone: say so, and
+/// the two ways forward.
+fn differs_line(path: &Path) -> String {
+    format!(
+        "The nab skill differs from this version and was not replaced: {} \
+         (an older copy, or your edits). Run again with --force to replace it, \
+         or move the file away first.",
+        path.display()
+    )
 }
 
 /// The steps of a write in order, so a test can fail between them.
@@ -60,7 +83,102 @@ pub(crate) enum Step {
     RenameOver,
 }
 
+/// Refuse a link (looked at without following it) or anything that is not the
+/// expected kind; `Ok(false)` when the path does not exist.
+fn exists_plainly(path: &Path, want_dir: bool) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "{} is a symlink; refusing to write through it",
+                path.display()
+            )
+        }
+        Ok(meta) if meta.is_dir() != want_dir => bail!(
+            "{} is not a {}",
+            path.display(),
+            if want_dir { "folder" } else { "regular file" }
+        ),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
+    }
+}
+
+/// What the skill folder holds, every component from the home directory down
+/// checked without following links.
+struct Found {
+    folder: PathBuf,
+    folder_exists: bool,
+    skill: PathBuf,
+    current: Option<Vec<u8>>,
+}
+
+fn inspect(home: &Path) -> Result<Found> {
+    let mut folder = home.to_path_buf();
+    let mut folder_exists = true;
+    for part in [".claude", "skills", "nab"] {
+        folder.push(part);
+        if folder_exists {
+            folder_exists = exists_plainly(&folder, true)?;
+        }
+    }
+    let skill = folder.join("SKILL.md");
+    let mut current = None;
+    if folder_exists && exists_plainly(&skill, false)? {
+        current = Some(
+            std::fs::read(&skill).with_context(|| format!("cannot read {}", skill.display()))?,
+        );
+    }
+    Ok(Found {
+        folder,
+        folder_exists,
+        skill,
+        current,
+    })
+}
+
+/// What happens to the file found: absent is written, identical is current, a
+/// different one is replaced only on request.
+fn outcome(found: &Found, bytes: &[u8], force: bool) -> Outcome {
+    let path = found.skill.clone();
+    match &found.current {
+        None => Outcome::Written { path },
+        Some(current) if current == bytes => Outcome::UpToDate { path },
+        Some(_) if force => Outcome::Replaced { path },
+        Some(_) => Outcome::Differs { path },
+    }
+}
+
+/// Make the missing folders, one level at a time.
+fn create_folders(home: &Path) -> Result<()> {
+    let mut folder = home.to_path_buf();
+    for part in [".claude", "skills", "nab"] {
+        folder.push(part);
+        if !exists_plainly(&folder, true)? {
+            std::fs::create_dir(&folder)
+                .with_context(|| format!("cannot create {}", folder.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The new bytes in a temporary file next to the skill, synced; the file
+/// removes itself if a later step fails.
+fn synced_temp(folder: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write as _;
+    let mut temp = tempfile::NamedTempFile::new_in(folder)
+        .with_context(|| format!("cannot write in {}", folder.display()))?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    Ok(temp)
+}
+
 /// Install `bytes` below `home`; `force` replaces a differing file.
+///
+/// Absent: written. Identical: nothing to do. Different: untouched unless
+/// `force`. A write goes through a synced temporary file and a rename, so the
+/// old file stays whole if anything fails. A change made by another process
+/// between the checks and the rename is not guarded against.
 pub(crate) fn install_into(home: &Path, bytes: &[u8], force: bool) -> Result<Outcome> {
     install_steps(home, bytes, force, &mut |_| Ok(()))
 }
@@ -72,20 +190,49 @@ pub(crate) fn install_steps(
     force: bool,
     hook: &mut dyn FnMut(Step) -> Result<()>,
 ) -> Result<Outcome> {
-    let _ = (home, bytes, force, hook);
-    bail!("not implemented")
+    let found = inspect(home)?;
+    let done = outcome(&found, bytes, force);
+    if matches!(done, Outcome::Written { .. } | Outcome::Replaced { .. }) {
+        if !found.folder_exists {
+            create_folders(home)?;
+        }
+        hook(Step::WriteTemp)?;
+        let temp = synced_temp(&found.folder, bytes)?;
+        hook(Step::RenameOver)?;
+        temp.persist(&found.skill)
+            .map_err(|error| error.error)
+            .with_context(|| format!("cannot write {}", found.skill.display()))?;
+    }
+    Ok(done)
 }
 
 /// What [`install_into`] would do, with every link refusal it would make.
 pub(crate) fn plan_into(home: &Path, bytes: &[u8], force: bool) -> Result<Outcome> {
-    let _ = (home, bytes, force);
-    bail!("not implemented")
+    let found = inspect(home)?;
+    Ok(outcome(&found, bytes, force))
 }
 
-/// The skill step of `nab mcp install --client claude-code`.
+/// The skill step of `nab mcp install --client claude-code`: its own line. The
+/// target is always `~/.claude/skills/nab`; `dry_run` prints the plan and writes
+/// nothing; `force` replaces a differing file. A differing file left in place
+/// makes a real run end with an error, so a script can tell.
 pub(crate) fn install_for_claude_code(dry_run: bool, force: bool) -> Result<()> {
-    let _ = (dry_run, force, SKILL_MD);
-    bail!("not implemented")
+    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("cannot resolve home directory"))?;
+    let done = if dry_run {
+        plan_into(&home, SKILL_MD, force)?
+    } else {
+        install_into(&home, SKILL_MD, force)?
+    };
+    let line = if dry_run {
+        done.would_line()
+    } else {
+        done.line()
+    };
+    super::output::write_stdout_line(&format!("skill: {line}"))?;
+    if done.is_failure() && !dry_run {
+        bail!("the nab skill differs and was not replaced");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
