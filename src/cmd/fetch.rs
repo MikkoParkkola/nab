@@ -1438,15 +1438,17 @@ const CLASS_RENDER_LEAD: &str = "If this page needs JavaScript or a sign-in to s
 /// short page replaces a long "loading" message.
 fn render_recovered(page: &super::browser::RenderedPage, plain: &str) -> bool {
     let text = page.markdown.trim();
-    // Status 0 is a browser that did not report one.
-    if text.is_empty() || text == plain.trim() || page.status >= 400 {
+    // Status 0 is an unknown status, which is no evidence of a good page.
+    if text.is_empty() || text == plain.trim() || !(200..400).contains(&page.status) {
         return false;
     }
     let rendered = PageFacts {
-        status: if page.status == 0 { 200 } else { page.status },
+        status: page.status,
         raw_text: &page.html,
         content_type: Some("text/html"),
-        html_len: page.html.len(),
+        // The rendered DOM keeps its scripts, so its byte size says nothing of
+        // how much of it is readable: the extracted text is the measure.
+        html_len: page.markdown.len(),
         markdown: &page.markdown,
         quality: page.quality.as_ref(),
     };

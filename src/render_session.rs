@@ -512,9 +512,7 @@ async fn drive_render(
 
 /// Script that snapshots the shown document for the render.
 const DOM_SNAPSHOT: &str = "(() => { const el = document.documentElement; \
-    const nav = performance.getEntriesByType('navigation')[0]; \
-    return { url: location.href, title: document.title || '', html: el ? el.outerHTML : '', \
-    status: (nav && nav.responseStatus) || 0 }; })()";
+    return { url: location.href, title: document.title || '', html: el ? el.outerHTML : '' }; })()";
 
 /// Reads the shown document's DOM, then makes sure every document the main
 /// frame showed meanwhile was admitted too and that nothing was denied or
@@ -537,7 +535,12 @@ async fn read_committed_dom(
         }
         refuse_denied_main_frame(client, &options.url, proxy)?;
         if client.commits.len() == seen {
-            return read;
+            // The status comes from the paused response the document hook
+            // admitted for this commit, not from anything the page can report.
+            return read.map(|mut dom| {
+                dom.status = committed_status(&client.commits, &client.documents);
+                dom
+            });
         }
         seen = client.commits.len();
     }
@@ -657,12 +660,17 @@ fn unadmitted_commit(commits: &[(String, String)], documents: &[DocumentRecord])
 /// The HTTP status of the document the main frame last committed, from the
 /// paused response the document hook admitted for that commit's loader and URL.
 /// 0 when there is no such record: an unknown status, never a guess.
-///
-/// RED stub (MIK-6331): always unknown.
-#[allow(dead_code)] // RED stub: wired in by the fix
 fn committed_status(commits: &[(String, String)], documents: &[DocumentRecord]) -> u16 {
-    let _ = (commits, documents);
-    0
+    let bare = |url: &str| url.split('#').next().unwrap_or_default().to_string();
+    let Some((loader, url)) = commits.last() else {
+        return 0;
+    };
+    documents
+        .iter()
+        .find(|doc| {
+            doc.state == Admission::Admitted && doc.loader == *loader && bare(&doc.url) == bare(url)
+        })
+        .map_or(0, |doc| doc.status)
 }
 
 /// How long the browser gets to show its traffic really reaches the proxy.
@@ -779,8 +787,8 @@ struct RenderedDom {
     url: String,
     title: String,
     html: String,
-    /// The main document's HTTP status as the browser's navigation timing
-    /// reports it; 0 when the browser does not say.
+    /// The main document's HTTP status, filled in from the document hook's
+    /// record of the committed response; 0 when there is none.
     #[serde(default)]
     status: u16,
 }
