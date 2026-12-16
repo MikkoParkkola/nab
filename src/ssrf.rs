@@ -652,6 +652,60 @@ pub(crate) mod test_lookup {
         delay: Duration,
         answers: Vec<std::net::IpAddr>,
         lookups: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Option<Gate>,
+    }
+
+    /// Flags a test flips and reads around a lookup that waits for it.
+    #[derive(Clone, Default)]
+    pub(crate) struct Gate {
+        flags: Arc<[std::sync::atomic::AtomicBool; 3]>,
+    }
+
+    impl Gate {
+        const STARTED: usize = 0;
+        const FINISHED: usize = 1;
+        const RELEASED: usize = 2;
+
+        fn flag(&self, which: usize) -> bool {
+            self.flags[which].load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(crate) fn started(&self) -> bool {
+            self.flag(Self::STARTED)
+        }
+
+        pub(crate) fn finished(&self) -> bool {
+            self.flag(Self::FINISHED)
+        }
+
+        pub(crate) fn release(&self) {
+            self.flags[Self::RELEASED].store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Called on the lookup's thread: waits for [`Self::release`], and
+        /// gives up after 3 s so that a failing test cannot hang.
+        fn wait_for_release(&self) {
+            self.flags[Self::STARTED].store(true, std::sync::atomic::Ordering::SeqCst);
+            let give_up = std::time::Instant::now() + Duration::from_secs(3);
+            while !self.flag(Self::RELEASED) && std::time::Instant::now() < give_up {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.flags[Self::FINISHED].store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Registers `host` with a lookup that waits at a [`Gate`] for the test,
+    /// then answers `answers`.
+    pub(crate) fn register_gated(host: &str, answers: Vec<std::net::IpAddr>) -> Gate {
+        let gate = Gate::default();
+        let entry = Entry {
+            delay: Duration::ZERO,
+            answers,
+            lookups: Arc::default(),
+            gate: Some(gate.clone()),
+        };
+        TABLE.lock().unwrap().insert(host.to_owned(), entry);
+        gate
     }
 
     static TABLE: std::sync::LazyLock<Mutex<HashMap<String, Entry>>> =
@@ -671,23 +725,28 @@ pub(crate) mod test_lookup {
                 delay,
                 answers,
                 lookups: Arc::clone(&lookups),
+                gate: None,
             },
         );
         lookups
     }
 
     pub(super) fn answer(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
-        let (delay, answers, lookups) = {
+        let (delay, answers, lookups, gate) = {
             let table = TABLE.lock().unwrap();
             let entry = table.get(host)?;
             (
                 entry.delay,
                 entry.answers.clone(),
                 Arc::clone(&entry.lookups),
+                entry.gate.clone(),
             )
         };
         lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::thread::sleep(delay);
+        if let Some(gate) = gate {
+            gate.wait_for_release();
+        }
         Some(
             answers
                 .into_iter()
