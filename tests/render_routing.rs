@@ -169,13 +169,13 @@ fn nab_browser_with_a_proxy_variable_refuses_before_the_browser() {
 }
 
 /// `nab login --browser` drives the caller's own Chrome, which does not follow
-/// a proxy variable: it refuses before Chrome's port (9222, hardcoded) is
-/// touched. Only in a build with the `browser` feature.
+/// a proxy variable: it refuses before Chrome's debugging port (here the
+/// test's own endpoint) is touched. Only in a build with the `browser` feature.
 #[cfg(feature = "browser")]
 #[test]
 fn login_with_the_browser_and_a_proxy_variable_refuses_before_chrome() {
     let dom = DomEndpoint::watch();
-    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+    dom_command(&dom)
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .args([
             "login",
@@ -215,47 +215,121 @@ fn refusal_text(setting: &str) -> String {
     format!("the browser render cannot honour {setting}")
 }
 
-/// The endpoint the DOM renderer (`--render-dom`, an X Article) connects to:
-/// Chrome's debugging port, 9222, which the renderer hardcodes. One test at a
-/// time holds it (`LOCK`), and a test that cannot get the port fails: a check
-/// that is skipped when the port is taken would pass without checking.
+/// A stand-in for the browser the DOM render (`--render-dom`, and an X
+/// Article link) talks to. It sits on a port the kernel picks, and each run is
+/// pointed at it with `NAB_BROWSER_CDP_PORT` (see [`dom_command`]); so no test
+/// needs Chrome's usual 9222, which another run, a real Chrome or a sibling
+/// test could hold.
 struct DomEndpoint {
-    listener: TcpListener,
-    _lock: std::sync::MutexGuard<'static, ()>,
+    cdp: FakeCdp,
 }
-
-static DOM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl DomEndpoint {
     fn watch() -> Self {
-        let lock = DOM_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let listener = TcpListener::bind("127.0.0.1:9222").expect(
-            "port 9222 is held by another process, most likely a Chrome started with \
-             --remote-debugging-port=9222 (or another run of these tests). The DOM \
-             renderer always connects to that port, so these tests need it free: quit \
-             that Chrome, or run them on a machine without one",
-        );
-        listener.set_nonblocking(true).expect("nonblocking");
         Self {
-            listener,
-            _lock: lock,
+            cdp: FakeCdp::start(),
         }
     }
 
-    fn assert_untouched(&self) {
-        assert!(
-            self.listener.accept().is_err(),
-            "the DOM renderer's port was contacted"
-        );
+    fn port(&self) -> u16 {
+        self.cdp.listener.local_addr().expect("address").port()
     }
+
+    /// Fails, naming the peer, if anything connected to the endpoint.
+    fn assert_untouched(&self) {
+        if let Ok((_, peer)) = self.cdp.listener.accept() {
+            panic!("a client connected to the DOM endpoint: {peer}");
+        }
+    }
+}
+
+/// A run whose DOM render finds `dom` rather than Chrome's usual 9222.
+fn dom_command(dom: &DomEndpoint) -> common::Nab {
+    let mut command = clean_command("ws://127.0.0.1:9/devtools/browser/none");
+    command.env("NAB_BROWSER_CDP_PORT", dom.port().to_string());
+    command
+}
+
+/// A stand-in for the browser that answers its first connection with an HTTP
+/// error at once, so a run ends quickly; the flag tells whether anything
+/// connected.
+#[cfg(feature = "browser")]
+fn answering_endpoint() -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let hit = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = std::sync::Arc::clone(&hit);
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            seen.store(true, Ordering::SeqCst);
+            let _ = stream.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    (port, hit)
+}
+
+/// A `--render-dom` run with `NAB_BROWSER_CDP_PORT` set to `port` (an
+/// `OsStr`, so a value that is not text can be tried), against a made-up
+/// page: it fails, and `stderr` says why.
+#[cfg(feature = "browser")]
+fn render_dom_run(port: &std::ffi::OsStr) -> std::process::Output {
+    let mut run = clean_command("ws://127.0.0.1:9/devtools/browser/none");
+    run.env("NAB_BROWSER_CDP_PORT", port);
+    run.arg("fetch").arg("--render-dom");
+    run.args(["--cookies", "none"]).arg("http://93.184.216.34/");
+    run.timeout(Duration::from_secs(8))
+        .output()
+        .expect("run nab")
+}
+
+/// With the `browser` feature, `--render-dom` connects to the endpoint that
+/// `NAB_BROWSER_CDP_PORT` names, not to 9222.
+#[cfg(feature = "browser")]
+#[test]
+fn render_dom_connects_to_the_port_named_by_nab_browser_cdp_port() {
+    let (port, hit) = answering_endpoint();
+    let output = render_dom_run(std::ffi::OsStr::new(&port.to_string()));
+    assert!(!output.status.success());
+    assert!(
+        hit.load(std::sync::atomic::Ordering::SeqCst),
+        "the run did not connect to the named port"
+    );
+}
+
+/// A value that is not a port number is refused and named, never replaced by
+/// 9222: a run told to use one port must not quietly use another.
+#[cfg(feature = "browser")]
+#[test]
+fn render_dom_refuses_a_malformed_nab_browser_cdp_port() {
+    for bad in ["", "  ", "0", "70000", "abc"] {
+        let output = render_dom_run(std::ffi::OsStr::new(bad));
+        let text = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(!output.status.success(), "{bad:?}: {text}");
+        assert!(text.contains("NAB_BROWSER_CDP_PORT"), "{bad:?}: {text}");
+    }
+}
+
+/// The same for a value that is not text at all.
+#[cfg(all(feature = "browser", unix))]
+#[test]
+fn render_dom_refuses_a_nab_browser_cdp_port_that_is_not_text() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let output = render_dom_run(std::ffi::OsStr::from_bytes(&[0xff, 0xfe]));
+    let text = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("NAB_BROWSER_CDP_PORT"), "{text}");
 }
 
 #[test]
 fn render_dom_with_a_proxy_flag_refuses_before_the_browser() {
     let dom = DomEndpoint::watch();
-    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+    dom_command(&dom)
         .args([
             "fetch",
             "--render-dom",
@@ -274,7 +348,7 @@ fn render_dom_with_a_proxy_flag_refuses_before_the_browser() {
 #[test]
 fn render_dom_with_tor_refuses_before_the_browser() {
     let dom = DomEndpoint::watch();
-    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+    dom_command(&dom)
         .args([
             "fetch",
             "--render-dom",
@@ -292,7 +366,7 @@ fn render_dom_with_tor_refuses_before_the_browser() {
 #[test]
 fn render_dom_with_a_proxy_variable_refuses_before_the_browser() {
     let dom = DomEndpoint::watch();
-    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+    dom_command(&dom)
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .args([
             "fetch",
@@ -358,7 +432,7 @@ impl FakeProxy {
 fn an_x_article_with_a_proxy_goes_through_the_proxy_not_the_browser() {
     let dom = DomEndpoint::watch();
     let proxy = FakeProxy::start();
-    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+    dom_command(&dom)
         .args([
             "fetch",
             "--cookies",
@@ -382,7 +456,7 @@ fn an_x_article_with_a_proxy_goes_through_the_proxy_not_the_browser() {
 fn an_x_article_with_a_proxy_variable_goes_through_the_proxy_not_the_browser() {
     let dom = DomEndpoint::watch();
     let proxy = FakeProxy::start();
-    clean_command("ws://127.0.0.1:9/devtools/browser/none")
+    dom_command(&dom)
         .env("HTTPS_PROXY", proxy.url())
         .args([
             "fetch",
