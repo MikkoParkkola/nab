@@ -614,9 +614,7 @@ pub fn looks_like_js_shell(html: &str, markdown: &str) -> bool {
     const MAX_SHELL_HTML_BYTES: usize = 20_000;
     /// Visible body text above this is a page a reader can read as served.
     const MAX_SHELL_BODY_CHARS: usize = 40;
-    if html.len() >= MAX_SHELL_HTML_BYTES
-        || markdown.trim().chars().count() >= MAX_SHELL_MARKDOWN_CHARS
-    {
+    if markdown.trim().chars().count() >= MAX_SHELL_MARKDOWN_CHARS {
         return false;
     }
     let document = scraper::Html::parse_document(html);
@@ -640,8 +638,13 @@ pub fn looks_like_js_shell(html: &str, markdown: &str) -> bool {
         // holds no readable text either: it may just be a widget slot.
         MountState::Empty => body_text_chars(&document) < MAX_SHELL_BODY_CHARS,
         // No mount element named: a module script alone counts only when the
-        // body holds no readable text of its own.
-        MountState::Absent => has_module && body_text_chars(&document) < MAX_SHELL_BODY_CHARS,
+        // body holds no readable text of its own, and only on a small page (a
+        // big one with no mount element is more likely content than a shell).
+        MountState::Absent => {
+            has_module
+                && html.len() < MAX_SHELL_HTML_BYTES
+                && body_text_chars(&document) < MAX_SHELL_BODY_CHARS
+        }
     }
 }
 
@@ -668,10 +671,12 @@ fn mount_element_state(document: &scraper::Html) -> MountState {
     let mut state = MountState::Absent;
     for element in document.select(&mounts) {
         // Readable text is the evidence, the same text a reader of the body
-        // sees: a spinner or a skeleton is a child element too, script, style,
-        // template and noscript text is not shown, and "Loading…" says the
-        // page is not there yet.
-        if visible_segments(element).any(|text| !is_loading_placeholder(text)) {
+        // sees: a spinner or a skeleton is a child element too, and hidden,
+        // script, style, template and noscript text is not shown. The mount's
+        // combined text is judged, so "Loading" and "…" in two spans are one
+        // placeholder.
+        let combined = visible_segments(element).collect::<Vec<_>>().join(" ");
+        if !combined.is_empty() && !is_loading_placeholder(&combined) {
             return MountState::Populated;
         }
         state = MountState::Empty;
@@ -679,7 +684,7 @@ fn mount_element_state(document: &scraper::Html) -> MountState {
     state
 }
 
-/// Whether a piece of mount text only says the page is still on its way.
+/// Whether text only says the page is still on its way.
 fn is_loading_placeholder(text: &str) -> bool {
     const PLACEHOLDERS: [&str; 6] = [
         "loading",
@@ -690,12 +695,14 @@ fn is_loading_placeholder(text: &str) -> bool {
         "just a moment",
     ];
     let lower = text.to_lowercase();
-    let bare = lower.trim_end_matches(['.', '…', ' ']);
+    let squeezed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bare = squeezed.trim_end_matches(|c: char| matches!(c, '.' | '…' | ' '));
     PLACEHOLDERS.contains(&bare)
 }
 
 /// The text segments of an element a reader sees: trimmed, non-empty, and not
-/// inside script, style, template or noscript.
+/// inside script, style, template, noscript, an element with the `hidden`
+/// attribute or a closed `<dialog>`.
 fn visible_segments(element: scraper::ElementRef<'_>) -> impl Iterator<Item = &str> {
     element
         .descendants()
@@ -704,6 +711,8 @@ fn visible_segments(element: scraper::ElementRef<'_>) -> impl Iterator<Item = &s
             !node.ancestors().any(|ancestor| {
                 ancestor.value().as_element().is_some_and(|element| {
                     matches!(element.name(), "script" | "style" | "template" | "noscript")
+                        || element.attr("hidden").is_some()
+                        || (element.name() == "dialog" && element.attr("open").is_none())
                 })
             })
         })
