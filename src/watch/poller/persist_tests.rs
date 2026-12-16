@@ -161,3 +161,34 @@ async fn a_failed_save_lets_the_robots_warning_be_reported_again() {
         again.result.event
     );
 }
+
+/// Guard: polls run at most `limit` at a time and each result is yielded as it
+/// completes, so a caller that applies one result before asking for the next
+/// holds no more than `limit` changed bodies.
+#[tokio::test]
+async fn bounded_runs_at_most_the_limit_at_a_time() {
+    use futures::StreamExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let running = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let (live, highest) = (Arc::clone(&running), Arc::clone(&peak));
+    let stream = bounded((0..40_u32).collect(), 4, move |n| {
+        let (live, highest) = (Arc::clone(&live), Arc::clone(&highest));
+        async move {
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            highest.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            live.fetch_sub(1, Ordering::SeqCst);
+            n
+        }
+    });
+    let mut stream = std::pin::pin!(stream);
+    let mut yielded = 0;
+    while stream.next().await.is_some() {
+        yielded += 1;
+    }
+    assert_eq!(yielded, 40);
+    assert!(peak.load(Ordering::SeqCst) <= 4, "more than 4 ran at once");
+}

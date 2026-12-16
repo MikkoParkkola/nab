@@ -3,18 +3,17 @@
 //! `poll_one` fetches a single watch URL with conditional-GET headers,
 //! compares the body hash to the previous snapshot, and updates state accordingly.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
+use futures::StreamExt as _;
 use reqwest::StatusCode;
 use reqwest::header::{HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, USER_AGENT};
 use time::OffsetDateTime;
-use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use super::diff::{diff_summary, extract_content, sha256_hex};
-use super::storage::{prune_snapshots, save_snapshot_body, save_watch};
+use super::storage::prune_snapshots;
 use super::types::{Watch, WatchEvent, WatchId, WatchSnapshot};
 use crate::error::NabError;
 use crate::http_client::{
@@ -55,18 +54,17 @@ pub struct PollResult {
 /// Poll all watches in `due` in parallel (capped at [`MAX_CONCURRENT_POLLS`]).
 ///
 /// Returns one `PollResult` per watch, each already saved to disk. The
-/// manager uses [`poll_batch_pending`] instead and saves a result itself,
+/// manager uses [`pending_results`] instead and saves a result itself,
 /// only for a watch still registered.
 pub async fn poll_batch(
     due: Vec<Watch>,
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> Vec<PollResult> {
-    poll_batch_pending(due, snapshot_dir)
-        .await
-        .into_iter()
+    pending_results(due, snapshot_dir)
         .map(|polled| polled.persist(storage_dir, snapshot_dir))
         .collect()
+        .await
 }
 
 /// A poll's outcome with the writes it owes: nothing is on disk yet.
@@ -81,40 +79,51 @@ impl Polled {
         Self { result, body: None }
     }
 
-    /// Writes the snapshot body and the watch file, as a poll did before the
-    /// manager took this over.
+    /// Writes the snapshot body and the watch file through the one routine the
+    /// manager uses too. It stops at the first failed write: the event then
+    /// says the poll was not saved, and the "already reported" marker is
+    /// forgotten so a robots warning is reported next time.
     fn persist(self, storage_dir: &std::path::Path, snapshot_dir: &std::path::Path) -> PollResult {
-        if let Some((hash, body)) = &self.body
-            && let Err(e) = save_snapshot_body(snapshot_dir, hash, body)
+        let Self { mut result, body } = self;
+        if let Err(error) =
+            super::storage::save_poll(storage_dir, snapshot_dir, &result.updated_watch, body)
         {
-            warn!(id = %self.result.id, error = %e, "Failed to save snapshot body");
+            forget_watch(&result.id);
+            result.event = WatchEvent::Error {
+                id: result.id.clone(),
+                error: format!("could not save the poll: {error:#}"),
+            };
         }
-        let _ = save_watch(storage_dir, &self.result.updated_watch);
-        self.result
+        result
     }
 }
 
-/// [`poll_batch`] without the writes: the results say what to save.
-pub(super) async fn poll_batch_pending(
+/// The poll results as they complete, at most [`MAX_CONCURRENT_POLLS`] polls
+/// in flight, so a caller that applies each result before asking for the next
+/// holds no more than that many changed bodies at once. Nothing is written.
+pub(super) fn pending_results<'a>(
     due: Vec<Watch>,
-    snapshot_dir: &std::path::Path,
-) -> Vec<Polled> {
-    let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_POLLS));
-    let snapshot_dir = snapshot_dir.to_owned();
+    snapshot_dir: &'a std::path::Path,
+) -> impl futures::Stream<Item = Polled> + 'a {
+    bounded(due, MAX_CONCURRENT_POLLS, move |watch| {
+        poll_pending(watch, snapshot_dir)
+    })
+}
 
-    let futures: Vec<_> = due
-        .into_iter()
-        .map(|watch| {
-            let sem = Arc::clone(&sem);
-            let snapshot_dir = snapshot_dir.clone();
-            async move {
-                let _permit = sem.acquire().await.expect("semaphore not closed");
-                poll_pending(watch, &snapshot_dir).await
-            }
-        })
-        .collect();
-
-    futures::future::join_all(futures).await
+/// `work` on every item, at most `limit` at a time, each output yielded as it
+/// completes.
+fn bounded<T, F, Fut>(
+    items: Vec<T>,
+    limit: usize,
+    work: F,
+) -> impl futures::Stream<Item = Fut::Output>
+where
+    F: FnMut(T) -> Fut,
+    Fut: std::future::Future,
+{
+    futures::stream::iter(items)
+        .map(work)
+        .buffer_unordered(limit)
 }
 
 /// Poll a single watch URL.

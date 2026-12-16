@@ -39,6 +39,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use futures::StreamExt as _;
 use time::OffsetDateTime;
 use tokio::sync::{RwLock, broadcast};
 use tracing::info;
@@ -155,8 +156,10 @@ impl WatchManager {
         // One response seeds everything: validators, hash and stored body.
         let (etag, last_modified, snapshot, content) =
             initial_fetch(url, opts.selector.as_deref(), &opts.options, &get).await?;
-        // The body is saved first, and a failure ends the registration: a
-        // watch is never registered with a snapshot it has no body for.
+        // From the body's save to the watch's insert the table stays held, so a
+        // snapshot collection (`remove`) never sees a body nothing names yet.
+        // A failed save ends the registration: no watch without its body.
+        let mut table = self.watches.write().await;
         storage::save_snapshot_body(&self.snapshot_dir, &snapshot.sha256, content.as_bytes())
             .context("save the first snapshot")?;
 
@@ -178,10 +181,8 @@ impl WatchManager {
 
         storage::save_watch(&self.storage_dir, &watch).context("persist new watch")?;
 
-        {
-            let mut table = self.watches.write().await;
-            table.insert(id.clone(), watch);
-        }
+        table.insert(id.clone(), watch);
+        drop(table);
 
         let _ = self.event_tx.send(WatchEvent::Added(id.clone()));
         Ok(id)
@@ -192,20 +193,25 @@ impl WatchManager {
     /// The watch file is deleted from disk.  Orphan snapshot files are
     /// garbage-collected.
     pub async fn remove(&self, id: &WatchId) -> Result<()> {
-        let watch = {
-            let mut table = self.watches.write().await;
-            table
-                .remove(id)
-                .ok_or_else(|| anyhow::anyhow!("watch '{id}' not found"))?
-        };
+        // One table lock covers the removal, the file delete and the snapshot
+        // collection: no registration or poll can put a body on disk between
+        // counting what is referenced and deleting what is not.
+        let mut table = self.watches.write().await;
+        let watch = table
+            .remove(id)
+            .ok_or_else(|| anyhow::anyhow!("watch '{id}' not found"))?;
 
         storage::delete_watch(&self.storage_dir, id).context("delete watch file")?;
         // A deleted watch leaves no "already reported" marker behind.
         poller::forget_watch(id);
 
-        // GC snapshot files no longer referenced by any watch.
-        let still_referenced = self.all_snapshot_hashes().await;
+        // Snapshot files no watch names any more go.
+        let still_referenced: HashSet<String> = table
+            .values()
+            .flat_map(|w| w.snapshots.iter().map(|s| s.sha256.clone()))
+            .collect();
         storage::gc_snapshots(&self.snapshot_dir, &still_referenced);
+        drop(table);
 
         let _ = self.event_tx.send(WatchEvent::Removed(id.clone()));
         info!(%id, url = %watch.url, "Watch removed");
@@ -278,6 +284,9 @@ impl WatchManager {
 
     /// Poll all watches that are currently due.
     pub async fn poll_due(&self) {
+        // One cycle at a time: a second caller waits for the first instead of
+        // polling the same watches from the same starting state.
+        let _cycle = self.poll_cycle.lock().await;
         let due: Vec<Watch> = {
             let table = self.watches.read().await;
             table.values().filter(|w| w.is_due()).cloned().collect()
@@ -289,8 +298,12 @@ impl WatchManager {
 
         info!("Polling {} due watches", due.len());
 
-        let results = poller::poll_batch_pending(due, &self.snapshot_dir).await;
-        self.apply_results(results).await;
+        // Each result is applied as it completes, so no more than the poll
+        // concurrency of changed bodies is held at a time.
+        let mut results = std::pin::pin!(poller::pending_results(due, &self.snapshot_dir));
+        while let Some(polled) = results.next().await {
+            self.apply_results(vec![polled]).await;
+        }
     }
 
     /// Write the results of a poll back to the table and to disk, under the
@@ -305,40 +318,30 @@ impl WatchManager {
                 poller::forget_watch(&result.id);
                 continue;
             }
-            let event = match self.save_poll(&result.updated_watch, body) {
+            let saved = storage::save_poll(
+                &self.storage_dir,
+                &self.snapshot_dir,
+                &result.updated_watch,
+                body,
+            );
+            let event = match saved {
                 Ok(()) => {
                     table.insert(result.id.clone(), result.updated_watch);
                     result.event
                 }
                 // Not saved, so not recorded: the next poll sees the page as
-                // changed again and tries once more.
-                Err(error) => WatchEvent::Error {
-                    id: result.id.clone(),
-                    error: format!("could not save the poll: {error:#}"),
-                },
+                // changed again and tries once more. A robots warning this
+                // poll raised is reported again then.
+                Err(error) => {
+                    poller::forget_watch(&result.id);
+                    WatchEvent::Error {
+                        id: result.id.clone(),
+                        error: format!("could not save the poll: {error:#}"),
+                    }
+                }
             };
             let _ = self.event_tx.send(event);
         }
-    }
-
-    /// Saves a poll's new snapshot body, if any, then the watch.
-    fn save_poll(&self, watch: &Watch, body: Option<(String, Vec<u8>)>) -> Result<()> {
-        if let Some((hash, bytes)) = body {
-            storage::save_snapshot_body(&self.snapshot_dir, &hash, &bytes)
-                .context("save the snapshot body")?;
-        }
-        storage::save_watch(&self.storage_dir, watch).context("save the watch")
-    }
-
-    // ─── Helpers ──────────────────────────────────────────────────────────────
-
-    async fn all_snapshot_hashes(&self) -> HashSet<String> {
-        self.watches
-            .read()
-            .await
-            .values()
-            .flat_map(|w| w.snapshots.iter().map(|s| s.sha256.clone()))
-            .collect()
     }
 }
 
