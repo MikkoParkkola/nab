@@ -198,6 +198,12 @@ fn fetch_output_schema() -> ToolOutputSchema {
         "download_note".into(),
         string_prop("Warning that the download stopped at the size cap and the content is incomplete; present only then"),
     );
+    let mut screen_notices = schema_prop(
+        "array",
+        "What the content screen changed (for example a withheld body line), one line each; present only when it changed something",
+    );
+    screen_notices.insert("items".into(), serde_json::json!({"type": "string"}));
+    props.insert("screen_notices".into(), screen_notices);
     ToolOutputSchema::new(
         vec![
             "url".into(),
