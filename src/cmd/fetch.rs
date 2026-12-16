@@ -2129,7 +2129,8 @@ fn header_lines(headers: &[(String, String)], url: &str) -> Result<Vec<String>> 
 }
 
 /// The headings extraction dropped, as the page wrote them, after the content
-/// screen: a heading the screen refuses is left out.
+/// screen: a heading the screen refuses is left out. Keep in step with
+/// `screen_headings_counted` in the MCP server's `tools/fetch.rs`.
 fn screened_headings(headings: &[String]) -> Vec<String> {
     headings
         .iter()

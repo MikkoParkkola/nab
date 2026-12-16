@@ -585,7 +585,8 @@ pub(crate) fn screen_content_type(
 
 /// The headings extraction dropped, after the content screen (a heading the
 /// screen refuses is left out), with a count of those the screen changed or
-/// removed, compared one by one.
+/// removed, compared one by one. Keep in step with `screened_headings` in the
+/// CLI's `cmd/fetch.rs`.
 pub(crate) fn screen_headings_counted(headings: &[String]) -> (Vec<String>, usize) {
     let mut kept = Vec::new();
     let mut changed = 0;
