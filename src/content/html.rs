@@ -495,7 +495,9 @@ fn pick_html_result(selection: HtmlSelection) -> HtmlPick {
         return HtmlPick::Direct;
     };
     if len < MIN_READABILITY_LEN {
-        return if len > selection.direct_len {
+        // An explicit preference holds for any non-empty article: cleaning
+        // can cut a real article below the automatic minimum.
+        return if len > selection.direct_len || (selection.prefer_readability && len > 0) {
             HtmlPick::Readability
         } else {
             HtmlPick::Direct
@@ -1118,38 +1120,7 @@ fn exceeds_token_budget(
 fn clean_markdown_noise(md: &str) -> String {
     join_split_links(md)
         .lines()
-        .map(|line| {
-            let mut cleaned = line.to_string();
-
-            // Remove inline base64 data URIs: ![alt](data:...) or ![](data:...)
-            while let Some(start) = cleaned.find("![") {
-                // Find the matching ](data:
-                let after_bang = &cleaned[start + 2..];
-                if let Some(paren) = after_bang.find("](data:") {
-                    // Find the closing )
-                    let data_start = start + 2 + paren + 2; // past ](
-                    if let Some(close) = cleaned[data_start..].find(')') {
-                        let end = data_start + close + 1;
-                        cleaned = format!("{}{}", &cleaned[..start], &cleaned[end..]);
-                        continue;
-                    }
-                }
-                break;
-            }
-
-            // Remove empty link artefacts: [](url) — no link text, just icon wrappers
-            while let Some(start) = cleaned.find("[](") {
-                if let Some(close) = cleaned[start + 3..].find(')') {
-                    let end = start + 3 + close + 1;
-                    let replacement = &cleaned[end..];
-                    cleaned = format!("{}{}", cleaned[..start].trim_end(), replacement);
-                    continue;
-                }
-                break;
-            }
-
-            cleaned
-        })
+        .map(clean_line)
         .filter(|l| {
             let trimmed = l.trim();
             // Drop lines that are entirely base64 data or became empty after cleaning
@@ -1159,6 +1130,41 @@ fn clean_markdown_noise(md: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// One line without its base64 data images and empty links, in one pass:
+/// kept spans are copied to the output once, each removal moves the cursor on.
+fn clean_line(line: &str) -> String {
+    // Inline base64 data URIs: ![alt](data:...) or ![](data:...)
+    let mut without_data = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("![") {
+        let Some(paren) = rest[start + 2..].find("](data:") else {
+            break;
+        };
+        let data_start = start + 2 + paren + 2; // past ](
+        let Some(close) = rest[data_start..].find(')') else {
+            break;
+        };
+        without_data.push_str(&rest[..start]);
+        rest = &rest[data_start + close + 1..];
+    }
+    without_data.push_str(rest);
+
+    // Empty link artefacts: [](url), no link text, just icon wrappers. The
+    // space in front of a removed one goes with it.
+    let mut cleaned = String::with_capacity(without_data.len());
+    let mut rest = without_data.as_str();
+    while let Some(start) = rest.find("[](") {
+        let Some(close) = rest[start + 3..].find(')') else {
+            break;
+        };
+        cleaned.push_str(&rest[..start]);
+        cleaned.truncate(cleaned.trim_end().len());
+        rest = &rest[start + 3 + close + 1..];
+    }
+    cleaned.push_str(rest);
+    cleaned
 }
 
 /// Recover a thin page through the Jina reader. Only when the options allow it

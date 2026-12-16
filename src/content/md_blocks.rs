@@ -117,8 +117,11 @@ fn strip_references(html: &str) -> Option<String> {
         // The semicolon belongs to the reference.
         last = whole.end() + usize::from(rest.starts_with(';'));
     }
+    if !found {
+        return None;
+    }
     out.push_str(&html[last..]);
-    found.then_some(out)
+    Some(out)
 }
 
 fn stash(lang: String, text: String) -> usize {
