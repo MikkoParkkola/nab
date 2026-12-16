@@ -69,6 +69,7 @@ struct Slots {
 }
 
 impl Slots {
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.next_free.len()
     }
