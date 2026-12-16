@@ -1094,6 +1094,10 @@ const PROXY_ENV_VARS: [&str; 6] = [
 ];
 
 /// The first proxy environment variable that is set to something.
+///
+/// A copy of `proxy_env_var` in `src/http_client.rs`: the CLI and the library
+/// are separate crates and no public item carries it across. Edit both
+/// together.
 pub fn proxy_env_var() -> Option<&'static str> {
     PROXY_ENV_VARS
         .into_iter()

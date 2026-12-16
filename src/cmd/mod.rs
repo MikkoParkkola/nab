@@ -96,6 +96,10 @@ pub fn resolve_cookie_source(browser: &str) -> nab::CookieSource {
 /// An X Article is filled in by the logged-in page, so a response that came
 /// from one (a link that only redirects there) is the empty shell: refuse it
 /// with the remedy, naming where a redirect landed.
+///
+/// A copy of `refuse_article_landing` in `src/bin/mcp_server/helpers.rs`: the
+/// CLI and the MCP server are separate crates and no public item carries it
+/// across. Edit both together.
 pub(crate) fn refuse_article_landing(requested: &str, final_url: &str) -> anyhow::Result<()> {
     if !nab::url_class::is_x_article_url(final_url) {
         return Ok(());
