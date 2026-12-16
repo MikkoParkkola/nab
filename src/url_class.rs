@@ -154,9 +154,32 @@ async fn render_x_article(
     canonical: &str,
     cookie_browser: Option<&str>,
 ) -> anyhow::Result<(String, usize)> {
+    render_x_article_with(
+        canonical,
+        cookie_browser,
+        crate::http_client::proxy_env_var(),
+        || crate::BrowserLogin::connect(None),
+    )
+    .await
+}
+
+/// [`render_x_article`] with the proxy variable found in the environment and
+/// the way Chrome is reached passed in, so a test sees what the render does
+/// when there is no Chrome, whatever the machine has on its debugging port.
+#[cfg(feature = "browser")]
+async fn render_x_article_with<C, Fut>(
+    canonical: &str,
+    cookie_browser: Option<&str>,
+    proxy_variable: Option<&str>,
+    connect: C,
+) -> anyhow::Result<(String, usize)>
+where
+    C: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<crate::BrowserLogin>>,
+{
     let _one_tab = X_ARTICLE_RENDER.lock().await;
     // Before any cookie is read or Chrome is reached.
-    refuse_proxy(crate::http_client::proxy_env_var())?;
+    refuse_proxy(proxy_variable)?;
     let domain = Url::parse(canonical)?
         .host_str()
         .unwrap_or("x.com")
@@ -172,7 +195,7 @@ async fn render_x_article(
         None => Vec::new(),
     };
     let cookies = crate::browser::cookies_from_store(canonical, &stored);
-    let browser = crate::BrowserLogin::connect(None).await.map_err(|e| {
+    let browser = connect().await.map_err(|e| {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
     let html = browser
@@ -340,23 +363,22 @@ mod tests {
         assert!(check_article_dom(both).is_err());
     }
 
-    /// With the browser feature and nothing on Chrome's debug port, the call
-    /// fails with the Chrome message and no markdown. A machine that does have
-    /// Chrome listening there is skipped, so the test never drives a real tab.
+    /// With the browser feature and no Chrome to reach, the call fails with the
+    /// Chrome message and no markdown. The way Chrome is reached is passed in
+    /// and fails by itself, so what the machine has on the debugging port, or
+    /// in `NAB_BROWSER_CDP_PORT`, cannot change the result.
     #[cfg(feature = "browser")]
     #[tokio::test]
     async fn chrome_absent_fails_with_the_chrome_message() {
-        if std::net::TcpStream::connect(("127.0.0.1", 9222)).is_ok() {
-            return;
-        }
-        let err = x_article_markdown("https://x.com/i/article/5", None)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("needs Chrome on --remote-debugging-port=9222"),
-            "{err}"
-        );
+        let err = render_x_article_with("https://x.com/i/article/5", None, None, || async {
+            Err(anyhow::anyhow!("connection refused"))
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("needs Chrome"), "{err}");
+        assert!(err.contains("NAB_BROWSER_CDP_PORT"), "{err}");
+        assert!(err.contains("connection refused"), "{err}");
     }
 
     const ARTICLE_HTML: &str = r#"<main><h1>Title</h1><div data-testid="twitterArticleRichTextView"><p>The refund window is thirty days.</p></div></main>"#;
