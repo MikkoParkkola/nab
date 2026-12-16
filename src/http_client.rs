@@ -1807,20 +1807,35 @@ impl HopRules<'_> {
 }
 
 /// How long one name lookup may take: past it the name is refused.
-const LOOKUP_DEADLINE: Duration = Duration::from_secs(10);
+const LOOKUP_DEADLINE: Duration = ssrf::LOOKUP_DEADLINE;
 
 /// The answer of the one name lookup a hop's check is about to use. The
-/// lookup runs on the blocking pool under [`LOOKUP_DEADLINE`], so a slow
-/// resolver neither stalls the runtime nor outlasts the caller's deadline;
-/// the SSRF check then runs on this very answer and the connection is pinned
-/// to the address that check approved: one lookup per hop, and the checked
-/// address is the dialled one.
-#[derive(Default)]
+/// lookup runs on its own thread under a permit of a process-wide pool and
+/// [`LOOKUP_DEADLINE`] (see [`ssrf::lookup_within`]), so a slow or dead
+/// resolver neither stalls the runtime nor outlasts the caller's deadline nor
+/// piles up threads; the SSRF check then runs on this very answer and the
+/// connection is pinned to the address that check approved: one lookup per
+/// hop, and the checked address is the dialled one.
 struct PreLookup {
+    pool: Arc<tokio::sync::Semaphore>,
     slot: std::sync::Mutex<Option<(String, u16, std::io::Result<Vec<SocketAddr>>)>>,
 }
 
+impl Default for PreLookup {
+    fn default() -> Self {
+        Self::with_pool(Arc::clone(ssrf::lookup_pool()))
+    }
+}
+
 impl PreLookup {
+    /// A lookup that draws its permits from `pool` (tests use their own).
+    fn with_pool(pool: Arc<tokio::sync::Semaphore>) -> Self {
+        Self {
+            pool,
+            slot: std::sync::Mutex::new(None),
+        }
+    }
+
     async fn prepare(&self, url: &Url) {
         self.prepare_within(url, LOOKUP_DEADLINE).await;
     }
@@ -1836,28 +1851,16 @@ impl PreLookup {
         }
         let port = url.port_or_known_default().unwrap_or(443);
         let host = name.to_owned();
-        let asked = host.clone();
-        let found = tokio::time::timeout(
-            deadline,
-            tokio::task::spawn_blocking(move || ssrf::blocking_lookup(&asked, port)),
-        )
-        .await;
-        let answer = match found {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(joined)) => Err(std::io::Error::other(joined.to_string())),
-            Err(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("lookup timed out after {deadline:?}"),
-            )),
-        };
+        let answer = ssrf::lookup_within(&self.pool, host.clone(), port, deadline).await;
         *self
             .slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((host, port, answer));
     }
 
-    /// The lookup a check asks for: the answer prepared for this name, or, for
-    /// a name nothing prepared, the blocking lookup (still a correct check).
+    /// The lookup a check asks for: the answer prepared for this name. A name
+    /// nothing prepared is refused: the check never falls back to a lookup on
+    /// the runtime thread.
     fn take(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
         let mut slot = self
             .slot
@@ -1869,8 +1872,9 @@ impl PreLookup {
             }
             other => {
                 *slot = other;
-                drop(slot);
-                ssrf::blocking_lookup(host, port)
+                Err(std::io::Error::other(format!(
+                    "no lookup was prepared for {host}:{port}"
+                )))
             }
         }
     }

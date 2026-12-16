@@ -638,6 +638,84 @@ pub(crate) fn blocking_lookup(host: &str, port: u16) -> std::io::Result<Vec<Sock
     Ok(format!("{host}:{port}").to_socket_addrs()?.collect())
 }
 
+/// How many name lookups may be in flight at once, process-wide. A lookup
+/// cannot be cancelled once started, so a dead resolver ties up at most this
+/// many threads; a request that cannot get a permit in time is refused.
+const LOOKUP_PERMITS: usize = 8;
+
+/// How long one name lookup may take, permit wait included: past it the name
+/// is refused.
+pub(crate) const LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The permits of the process-wide lookup pool.
+pub(crate) fn lookup_pool() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static POOL: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(LOOKUP_PERMITS))
+        });
+    &POOL
+}
+
+/// [`blocking_lookup`] off the async runtime, within `deadline`.
+///
+/// The lookup runs on its own detached thread, which owns one permit of
+/// `pool` until the lookup ends, not until the caller gives up: a timed-out
+/// lookup keeps its slot, and no thread starts without a permit. The thread is
+/// not a runtime task, so it never holds up runtime shutdown. A timeout, a
+/// missing permit in time or a lookup that ends without an answer is an
+/// error: the name is refused.
+pub(crate) async fn lookup_within(
+    pool: &std::sync::Arc<tokio::sync::Semaphore>,
+    host: String,
+    port: u16,
+    deadline: std::time::Duration,
+) -> std::io::Result<Vec<SocketAddr>> {
+    let work = async {
+        let permit = std::sync::Arc::clone(pool)
+            .acquire_owned()
+            .await
+            .map_err(|_| std::io::Error::other("the lookup pool is closed"))?;
+        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("nab-lookup".into())
+            .spawn(move || {
+                let answer = blocking_lookup(&host, port);
+                // A caller that gave up is gone: its answer is dropped.
+                let _ = answer_tx.send(answer);
+                drop(permit);
+            })?;
+        answer_rx
+            .await
+            .map_err(|_| std::io::Error::other("the lookup ended without an answer"))?
+    };
+    tokio::time::timeout(deadline, work)
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("lookup timed out after {deadline:?}"),
+            ))
+        })
+}
+
+/// [`resolve_and_validate_with_policy`] for async code: the name is looked up
+/// by [`lookup_within`] and the answer checked is the answer returned.
+///
+/// # Errors
+///
+/// As [`resolve_and_validate_with_policy`], and when the lookup misses its
+/// deadline.
+pub(crate) async fn resolve_and_validate_within(
+    pool: &std::sync::Arc<tokio::sync::Semaphore>,
+    host: &str,
+    port: u16,
+    policy: &SsrfPolicy,
+    deadline: std::time::Duration,
+) -> Result<SocketAddr, NabError> {
+    let answer = lookup_within(pool, host.to_owned(), port, deadline).await;
+    resolve_and_validate_with(host, port, policy, |_, _| answer)
+}
+
 /// Test seam for [`blocking_lookup`]: a name registered here is answered
 /// after a delay (a slow resolver) and its lookups are counted. Names are
 /// unique per test, so parallel tests do not see each other's.
@@ -652,6 +730,44 @@ pub(crate) mod test_lookup {
         delay: Duration,
         answers: Vec<std::net::IpAddr>,
         lookups: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Option<Gate>,
+    }
+
+    /// A lookup held until the test lets it go: it says when it has started
+    /// and when it has ended. A lookup nobody releases ends after 3 s, so a
+    /// failing test cannot hang.
+    #[derive(Clone, Default)]
+    pub(crate) struct Gate {
+        started: Arc<std::sync::atomic::AtomicBool>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+        released: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl Gate {
+        pub(crate) fn started(&self) -> bool {
+            self.started.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(crate) fn finished(&self) -> bool {
+            self.finished.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(crate) fn release(&self) {
+            *self.released.0.lock().unwrap() = true;
+            self.released.1.notify_all();
+        }
+
+        fn hold(&self) {
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let guard = self.released.0.lock().unwrap();
+            let _ = self
+                .released
+                .1
+                .wait_timeout_while(guard, Duration::from_secs(3), |released| !*released);
+            self.finished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     static TABLE: std::sync::LazyLock<Mutex<HashMap<String, Entry>>> =
@@ -671,23 +787,44 @@ pub(crate) mod test_lookup {
                 delay,
                 answers,
                 lookups: Arc::clone(&lookups),
+                gate: None,
             },
         );
         lookups
     }
 
+    /// Registers `host` with a lookup that waits at its [`Gate`] until the
+    /// test releases it, then answers `answers`.
+    pub(crate) fn register_gated(host: &str, answers: Vec<std::net::IpAddr>) -> Gate {
+        let gate = Gate::default();
+        TABLE.lock().unwrap().insert(
+            host.to_owned(),
+            Entry {
+                delay: Duration::ZERO,
+                answers,
+                lookups: Arc::default(),
+                gate: Some(gate.clone()),
+            },
+        );
+        gate
+    }
+
     pub(super) fn answer(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
-        let (delay, answers, lookups) = {
+        let (delay, answers, lookups, gate) = {
             let table = TABLE.lock().unwrap();
             let entry = table.get(host)?;
             (
                 entry.delay,
                 entry.answers.clone(),
                 Arc::clone(&entry.lookups),
+                entry.gate.clone(),
             )
         };
         lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::thread::sleep(delay);
+        if let Some(gate) = gate {
+            gate.hold();
+        }
         Some(
             answers
                 .into_iter()
