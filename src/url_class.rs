@@ -209,7 +209,7 @@ where
     Ok((html, cookies.len()))
 }
 
-/// Whether the browser's cookie store keeps each cookie's own HttpOnly, Secure,
+/// Whether the browser's cookie store keeps each cookie's own `HttpOnly`, Secure,
 /// domain and path, so an import can keep them. Only the Chromium family's
 /// store does; the other stores give names and values only.
 #[cfg(any(feature = "browser", test))]

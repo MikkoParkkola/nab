@@ -753,9 +753,10 @@ pub fn cookies_for_host<S: std::hash::BuildHasher>(
 
 /// The cookies of a browser's own store whose domain applies to the host of
 /// `target_url`, as injectable cookies. Each keeps what the browser stored it
-/// with: its domain and path, HttpOnly and Secure. Selection is by domain only;
+/// with: its domain and path, `HttpOnly` and Secure. Selection is by domain only;
 /// a cookie's own path is kept and left for Chrome to enforce. A cookie for
 /// another site is not taken.
+#[cfg(feature = "browser")]
 #[must_use]
 pub(crate) fn cookies_from_store(
     target_url: &str,
@@ -1024,8 +1025,9 @@ mod tests {
     }
 
     /// MIK-5688: a cookie read from the browser's own store keeps the attributes
-    /// the browser stored it with (HttpOnly, Secure, domain, path), and a cookie
+    /// the browser stored it with (`HttpOnly`, Secure, domain, path), and a cookie
     /// for another site is not taken at all.
+    #[cfg(feature = "browser")]
     #[test]
     fn cookies_from_store_keep_each_cookies_own_attributes() {
         use crate::auth::cookies::storage_state::{PlaywrightCookie, SameSite};
