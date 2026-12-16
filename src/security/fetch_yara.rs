@@ -168,12 +168,6 @@ pub(crate) fn screen_server_text(
                 return Err(refusal(whole.matches));
             }
             Some(withhold_lines(body, &engine)?)
-        } else if config.action == FetchGuardAction::Redact && !whole.shadowed_rules.is_empty() {
-            // A rule that fires as written also fires in a decoded view: the
-            // raw policy handles the written place, so find the lines where it
-            // fires only when decoded. (Under the refuse policy the written
-            // match already refuses the body.)
-            withhold_shadowed_lines(body, &engine, &whole.shadowed_rules)?
         } else {
             None
         };
@@ -203,16 +197,12 @@ pub(crate) fn screen_server_text(
     })
 }
 
-/// What decoding adds to a text: matches found only in its decoded views
-/// (their rule is silent on the text as written), whether decoding settled,
-/// and the rules a decoded view matched that the text as written also matches.
-/// Matches present as written stay with the original policy; the shadowed
-/// rules say where a decoded occurrence could hide behind a written one, since
-/// the match ranges of a view are offsets in the view and cannot be compared
-/// with the text's own.
+/// What decoding adds to a text: the matches its decoded views show once the
+/// text's own matches are erased from it, and whether decoding settled.
+/// Whatever a view still matches is an occurrence the original policy has not
+/// handled, wherever it sits.
 struct NewInViews {
     matches: Vec<SignatureMatch>,
-    shadowed_rules: Vec<String>,
     settled: bool,
 }
 
@@ -227,17 +217,17 @@ fn new_in_views(
     engine: &crate::security::yara_engine::YaraEngine,
 ) -> Result<NewInViews> {
     let raw = engine.scan(text.as_bytes())?.matches;
-    let views = view_matches(text, engine)?;
-    let (shadowed, fresh): (Vec<_>, Vec<_>) = views
-        .matches
-        .into_iter()
-        .partition(|m| raw.iter().any(|r| r.rule_id == m.rule_id));
-    let mut shadowed_rules: Vec<String> = shadowed.into_iter().map(|m| m.rule_id).collect();
-    shadowed_rules.sort_unstable();
-    shadowed_rules.dedup();
+    // The ranges are offsets in `text`, so they can be erased from it, which
+    // they could not be compared with a view's. A text the rules do not match
+    // is read as it is.
+    let handled: Vec<std::ops::Range<usize>> = raw
+        .iter()
+        .flat_map(|signature| signature.ranges.iter().cloned())
+        .collect();
+    let residual = erase_ranges(text, &handled);
+    let views = view_matches(&residual, engine)?;
     Ok(NewInViews {
-        matches: fresh,
-        shadowed_rules,
+        matches: views.matches,
         settled: views.settled,
     })
 }
@@ -245,10 +235,31 @@ fn new_in_views(
 /// `text` with every byte inside `ranges` overwritten by a space of the same
 /// byte length, newlines kept, so offsets and line structure stay those of
 /// `text`. A range edge inside a character is moved out to the character's
-/// edges. RED stub: returns the text as it is.
-#[cfg(test)]
-fn erase_ranges(text: &str, _ranges: &[std::ops::Range<usize>]) -> String {
-    text.to_owned()
+/// edges, and a range past the end is cut at the end.
+fn erase_ranges(text: &str, ranges: &[std::ops::Range<usize>]) -> String {
+    let mut erased = vec![false; text.len()];
+    for range in ranges {
+        let mut start = range.start.min(text.len());
+        let mut end = range.end.min(text.len());
+        while !text.is_char_boundary(start) {
+            start -= 1;
+        }
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
+        if start < end {
+            erased[start..end].fill(true);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    for (at, ch) in text.char_indices() {
+        if erased[at] && ch != '\n' {
+            out.push_str(&" ".repeat(ch.len_utf8()));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// What the line screen did to a body.
@@ -309,38 +320,6 @@ fn withhold_lines(
         lines: withheld,
         whole_body: false,
     })
-}
-
-/// For a body whose decoded views match only rules that the text as written
-/// also matches (`shadowed`): replaces each line in which one of those rules
-/// fires only in a decoded view. The written occurrence keeps the raw policy; a
-/// line holding only an encoded one would otherwise pass it. Lines alone are
-/// judged, so the cost is the size of the page in scans, paid only by a page
-/// that has the same rule both ways. `None` when no line is such a line.
-fn withhold_shadowed_lines(
-    body: &str,
-    engine: &crate::security::yara_engine::YaraEngine,
-    shadowed: &[String],
-) -> Result<Option<Withholding>> {
-    let mut out = String::with_capacity(body.len());
-    let mut withheld = 0;
-    for line in body.split_inclusive('\n') {
-        let fresh = new_in_views(line, engine)?;
-        if fresh.matches.iter().any(|m| shadowed.contains(&m.rule_id)) {
-            withheld += 1;
-            out.push_str(LINE_WITHHELD);
-            if line.ends_with('\n') {
-                out.push('\n');
-            }
-        } else {
-            out.push_str(line);
-        }
-    }
-    Ok((withheld > 0).then_some(Withholding {
-        text: out,
-        lines: withheld,
-        whole_body: false,
-    }))
 }
 
 /// Scan bytes that are about to be written to a file unchanged.
@@ -665,7 +644,7 @@ mod layer1_tests {
         assert_eq!(erase_ranges("a\u{e9}b", &[2..3]), "a  b");
         assert_eq!(erase_ranges("abcd", &[2..99]), "ab  ");
         assert_eq!(erase_ranges("abcd", &[4..9]), "abcd");
-        assert_eq!(erase_ranges("abcd", &[0..2, 1..3]), "    ");
+        assert_eq!(erase_ranges("abcd", &[0..2, 1..3]), "   d");
         assert_eq!(erase_ranges("abcd", &[]), "abcd");
     }
 }
