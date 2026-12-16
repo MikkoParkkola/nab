@@ -4328,7 +4328,7 @@ mod tests {
     /// notice counts against the budget, and an uncut page has no notice.
     #[cfg(feature = "task")]
     #[test]
-    fn a_reader_gets_the_notice_first_and_stays_within_the_budget() {
+    fn task_fetch_reader_gets_the_notice_first_and_stays_within_the_budget() {
         let page = "word ".repeat(2000);
         let text = super::budget_for_a_reader(&page, Some(100));
         assert!(text.starts_with("[truncated: shown "), "{text}");
