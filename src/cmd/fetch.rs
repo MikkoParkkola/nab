@@ -2000,7 +2000,7 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
                 "   Time: {:.2}ms",
                 resp.elapsed.as_secs_f64() * 1000.0
             ))?;
-            if cfg.show_headers {
+            if headers_are_printed(cfg.show_headers, cfg.format) {
                 write_stdout_line("\n📋 Headers:")?;
                 for line in header_lines(resp.response_headers, &cfg.url)? {
                     write_stdout_line(&format!("   {line}"))?;

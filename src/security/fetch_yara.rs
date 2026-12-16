@@ -163,18 +163,31 @@ pub(crate) fn screen_server_text(
     if !config.bypass {
         let engine = crate::security::yara_engine::YaraEngine::default();
         let whole = new_in_views(body, &engine)?;
-        if whole.is_new() {
+        let withholding = if whole.is_new() {
             if config.action == FetchGuardAction::Refuse {
                 return Err(refusal(whole.matches));
             }
-            let (text, withheld) = withhold_lines(body, &engine)?;
-            tracing::warn!(surface, withheld, "decoded-view screen withheld body text");
-            notices.push(format!(
-                "⚠️  content screen withheld {withheld} line(s) that spell an instruction in an encoded form"
-            ));
-            input = std::borrow::Cow::Owned(text);
+            Some(withhold_lines(body, &engine)?)
+        } else if config.action == FetchGuardAction::Redact && !whole.shadowed_rules.is_empty() {
+            // A rule that fires as written also fires in a decoded view: the
+            // raw policy handles the written place, so find the lines where it
+            // fires only when decoded. (Under the refuse policy the written
+            // match already refuses the body.)
+            withhold_shadowed_lines(body, &engine, &whole.shadowed_rules)?
+        } else {
+            None
+        };
+        if let Some(withholding) = withholding {
+            tracing::warn!(
+                surface,
+                withheld = withholding.lines,
+                whole_body = withholding.whole_body,
+                "decoded-view screen withheld body text"
+            );
+            notices.push(withholding.notice());
             // A withheld line counts as an injection for the whole page.
             injection_elsewhere = true;
+            input = std::borrow::Cow::Owned(withholding.text);
         }
     }
     let guarded =
@@ -191,10 +204,15 @@ pub(crate) fn screen_server_text(
 }
 
 /// What decoding adds to a text: matches found only in its decoded views
-/// (their rule is silent on the text as written), and whether decoding
-/// settled. Matches present as written stay with the original policy.
+/// (their rule is silent on the text as written), whether decoding settled,
+/// and the rules a decoded view matched that the text as written also matches.
+/// Matches present as written stay with the original policy; the shadowed
+/// rules say where a decoded occurrence could hide behind a written one, since
+/// the match ranges of a view are offsets in the view and cannot be compared
+/// with the text's own.
 struct NewInViews {
     matches: Vec<SignatureMatch>,
+    shadowed_rules: Vec<String>,
     settled: bool,
 }
 
@@ -210,25 +228,53 @@ fn new_in_views(
 ) -> Result<NewInViews> {
     let raw = engine.scan(text.as_bytes())?.matches;
     let views = view_matches(text, engine)?;
-    let matches = views
+    let (shadowed, fresh): (Vec<_>, Vec<_>) = views
         .matches
         .into_iter()
-        .filter(|m| !raw.iter().any(|r| r.rule_id == m.rule_id))
-        .collect();
+        .partition(|m| raw.iter().any(|r| r.rule_id == m.rule_id));
+    let mut shadowed_rules: Vec<String> = shadowed.into_iter().map(|m| m.rule_id).collect();
+    shadowed_rules.sort_unstable();
+    shadowed_rules.dedup();
     Ok(NewInViews {
-        matches,
+        matches: fresh,
+        shadowed_rules,
         settled: views.settled,
     })
 }
 
+/// What the line screen did to a body.
+struct Withholding {
+    text: String,
+    /// Lines replaced by the placeholder, or, when `whole_body`, the lines the
+    /// body had.
+    lines: usize,
+    /// No single line explained the match, so the whole body was replaced.
+    whole_body: bool,
+}
+
+impl Withholding {
+    fn notice(&self) -> String {
+        if self.whole_body {
+            format!(
+                "⚠️  content screen withheld the whole body ({} line(s)): an instruction spelled in an encoded form could not be isolated to single lines",
+                self.lines
+            )
+        } else {
+            format!(
+                "⚠️  content screen withheld {} line(s) that spell an instruction in an encoded form",
+                self.lines
+            )
+        }
+    }
+}
+
 /// Replaces each line that decoding makes match (or that never settles) with
 /// the placeholder. When the result still has a match that only decoding
-/// shows, because the payload spans lines, the whole body goes. Returns the
-/// text and how many lines were replaced.
+/// shows, because the payload spans lines, the whole body goes.
 fn withhold_lines(
     body: &str,
     engine: &crate::security::yara_engine::YaraEngine,
-) -> Result<(String, usize)> {
+) -> Result<Withholding> {
     let mut out = String::with_capacity(body.len());
     let mut withheld = 0;
     for line in body.split_inclusive('\n') {
@@ -243,9 +289,49 @@ fn withhold_lines(
         }
     }
     if withheld == 0 || new_in_views(&out, engine)?.is_new() {
-        return Ok((format!("{LINE_WITHHELD}\n"), 1));
+        return Ok(Withholding {
+            text: format!("{LINE_WITHHELD}\n"),
+            lines: body.lines().count(),
+            whole_body: true,
+        });
     }
-    Ok((out, withheld))
+    Ok(Withholding {
+        text: out,
+        lines: withheld,
+        whole_body: false,
+    })
+}
+
+/// For a body whose decoded views match only rules that the text as written
+/// also matches (`shadowed`): replaces each line in which one of those rules
+/// fires only in a decoded view. The written occurrence keeps the raw policy; a
+/// line holding only an encoded one would otherwise pass it. Lines alone are
+/// judged, so the cost is the size of the page in scans, paid only by a page
+/// that has the same rule both ways. `None` when no line is such a line.
+fn withhold_shadowed_lines(
+    body: &str,
+    engine: &crate::security::yara_engine::YaraEngine,
+    shadowed: &[String],
+) -> Result<Option<Withholding>> {
+    let mut out = String::with_capacity(body.len());
+    let mut withheld = 0;
+    for line in body.split_inclusive('\n') {
+        let fresh = new_in_views(line, engine)?;
+        if fresh.matches.iter().any(|m| shadowed.contains(&m.rule_id)) {
+            withheld += 1;
+            out.push_str(LINE_WITHHELD);
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    Ok((withheld > 0).then_some(Withholding {
+        text: out,
+        lines: withheld,
+        whole_body: false,
+    }))
 }
 
 /// Scan bytes that are about to be written to a file unchanged.
