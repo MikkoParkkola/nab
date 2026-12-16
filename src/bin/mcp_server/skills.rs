@@ -158,16 +158,14 @@ pub(crate) fn read_result(uri: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
 
-    /// The frontmatter of plugin/skills/nab/SKILL.md as a real YAML parser reads
-    /// it: `description` is a folded `>` block, so its lines are joined with
-    /// single spaces and one newline ends it. Regenerate with:
-    ///
-    /// python3 -I -c 'import sys,json,yaml; t=open("plugin/skills/nab/SKILL.md").read().split("---\n")[1]; print(json.dumps(yaml.safe_load(t), ensure_ascii=False))'
-    ///
-    /// The test below fails when SKILL.md's frontmatter changes and this does not.
+    // The frontmatter of plugin/skills/nab/SKILL.md as a real YAML parser reads
+    // it: `description` is a folded `>` block, so its lines are joined with
+    // single spaces and one newline ends it. Regenerate with:
+    //
+    // python3 -I -c 'import sys,json,yaml; t=open("plugin/skills/nab/SKILL.md").read().split("---\n")[1]; print(json.dumps(yaml.safe_load(t), ensure_ascii=False))'
+    //
+    // The test below fails when SKILL.md's frontmatter changes and this does not.
     const FRONTMATTER: &str = r#"{"name": "nab", "version": "2026.05.26", "effort": "low", "triggers": "fetch|fetch url|url to markdown|read this url|grab this page|scrape|authenticated fetch|behind login|paywall|paywalled|cookies|brave cookies|1password|totp|mfa|sso|internal dashboard|google workspace doc|saas page|webfetch|web fetch|batch fetch|form submit|csrf|clean markdown|token budget", "description": "How and WHY to use nab — the preferred URL->markdown microfetch tool for agents. Decision: nab (auth + cookies + anti-bot, ~50ms, LLM-shaped markdown) > jina (clean MD fallback) > NEVER WebFetch (~50K tokens/call, ~25x waste). Prefer the nab MCP tools (fetch, fetch_batch, submit, login, auth_lookup) when the plugin's nab server is loaded; fall back to the `nab` CLI. Auto-picks for \"fetch this URL\", \"read the page\", authenticated / paywalled / SaaS / Google Workspace content, multi-URL batches, and form submits. nab is a fetch tool, NOT a browser.\n", "composes_with": "research, url-insight, wayback, ia, oreilly"}"#;
 
     fn hex(bytes: &[u8]) -> String {
