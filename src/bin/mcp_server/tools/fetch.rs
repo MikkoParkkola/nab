@@ -33,6 +33,9 @@ struct FetchDiagnosticMetadata {
     thin_content_detected: bool,
     /// Headings extraction kept with their whole section dropped (MIK-9504).
     emptied_sections: Vec<String>,
+    /// Notes the conversion made about the page (links written to look like a
+    /// well-known domain); shown with the screen's notices.
+    page_notices: Vec<String>,
     /// Warning text when the download cap discarded part of the response body.
     download_note: Option<String>,
 }
@@ -314,6 +317,7 @@ impl FetchTool {
                 conversion.quality.as_ref(),
             );
             diagnostics.emptied_sections = conversion.emptied_sections;
+            diagnostics.page_notices = conversion.notices;
             diagnostics.download_note = download_note;
 
             if let Some(pages) = conversion.page_count {
@@ -429,6 +433,7 @@ impl FetchTool {
                 .as_ref()
                 .is_some_and(|q| q.confidence < 0.5);
             let mut emptied_sections = conversion.emptied_sections;
+            let page_notices = conversion.notices;
             let final_markdown = if content_type.contains("html")
                 && (conversion.markdown.len() < 800 || quality_is_low)
                 && body_bytes.len() > 5_000
@@ -460,6 +465,7 @@ impl FetchTool {
                 conversion.quality.as_ref(),
             );
             diagnostics.emptied_sections = emptied_sections;
+            diagnostics.page_notices = page_notices;
             diagnostics.download_note = download_note;
 
             (
