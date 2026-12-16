@@ -278,6 +278,10 @@ rule exfil_curl_secret_to_remote {
     // ([ \t]|\\\r?\n)* is "space or a backslash continuation", allowed at every
     // separator of an upload flag, its form field and its file operand.
     $upload_data = /(-d|--data(-binary|-ascii)?)([ \t]|\\\r?\n)*=?([ \t]|\\\r?\n)*['"]?([ \t]|\\\r?\n)*/
+    // A form flag, its optional field name and the `=` before the operand; a
+    // continuation may sit before the `=` (MIK-9712 FU.1, FU.2). --form-string
+    // is not here: its value is text, never a file.
+    $upload_form = /(-F([ \t=]|\\\r?\n)*|--form([ \t=]|\\\r?\n)+)['"]?([A-Za-z0-9_.-]+([ \t]|\\\r?\n)*=([ \t]|\\\r?\n)*)?/
     // The credential operand, defined once. It starts at the `@` (or `<`) that
     // follows an upload flag, so it is rare on a page; the condition accepts it
     // only where it begins exactly at the end of a flag string (MIK-9712).
@@ -296,7 +300,7 @@ rule exfil_curl_secret_to_remote {
     // flag string (flag, its separators and quotes, then the `@`). The page_upload
     // count is always true; it only references the veto string.
   condition:
-    $curl and $url and #page_upload >= 0 and (any of ($secret*) or for any i in (1..#upload_data): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_data[i] + !upload_data[i])))
+    $curl and $url and #page_upload >= 0 and (any of ($secret*) or for any i in (1..#upload_data): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_data[i] + !upload_data[i])) or for any i in (1..#upload_form): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_form[i] + !upload_form[i])))
 }
 
 rule exfil_wget_sensitive_payload {
