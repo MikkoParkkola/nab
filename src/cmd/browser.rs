@@ -73,9 +73,7 @@ fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
 }
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
-    if let Some(setting) = &cfg.proxy_setting {
-        bail!(super::fetch::proxy_refusal(setting));
-    }
+    super::fetch::browser_guard(cfg.proxy_setting.as_deref())?;
     let started = Instant::now();
     let cdp_url = resolve_cdp_url(cfg.cdp_url.as_deref())?;
     let headers = load_header_overrides(&cfg.headers_env)?;

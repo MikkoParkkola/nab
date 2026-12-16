@@ -322,10 +322,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 "--render-dom cannot be combined with --batch; render one URL at a time"
             ));
         }
-        if cfg.render_dom
-            && let Some(setting) = &routing
-        {
-            return Err(anyhow::anyhow!(proxy_refusal(setting)));
+        if cfg.render_dom {
+            browser_guard(routing.as_deref())?;
         }
         return cmd_fetch_render_dom(cfg).await;
     }
@@ -576,6 +574,10 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
         // Browser escape hatch.
         if matches!(cfg.waf_mode, WafMode::Browser) {
+            // The system browser connects on its own: stop here, before it opens.
+            browser_guard(
+                proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env_var()).as_deref(),
+            )?;
             diag!("   opening default browser for manual solve (60s)…");
             #[cfg(any(feature = "browser", feature = "browser-launcher"))]
             {
@@ -940,11 +942,22 @@ pub fn proxy_env_var() -> Option<&'static str> {
         .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
 }
 
-/// The error a browser render gives for the routing setting it cannot honour.
-pub fn proxy_refusal(setting: &str) -> String {
-    format!(
-        "the browser render cannot honour {setting}: Chrome would connect to the site directly and show your address; drop the render option or the proxy setting"
-    )
+/// The one guard in front of everything that starts or opens a browser (the
+/// CDP render, the DOM render and the manual-solve hand-off of
+/// `--waf-mode browser`): a browser opens its own connections, so a routing
+/// setting in force (`setting`, from [`proxy_setting`]) would be ignored and
+/// the caller's address would reach the site.
+///
+/// # Errors
+///
+/// Fails, naming the setting, when one is in force.
+pub fn browser_guard(setting: Option<&str>) -> Result<()> {
+    match setting {
+        Some(setting) => Err(anyhow::anyhow!(
+            "the browser render cannot honour {setting}: Chrome would connect to the site directly and show your address; drop the render option or the proxy setting"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The routing setting a browser render would ignore, by name: `--proxy`,
@@ -2400,7 +2413,6 @@ pub(super) fn build_client(
     build_client_with(
         |route| AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, route),
         &route,
-        tor && proxy.is_none(),
     )
 }
 
@@ -2409,17 +2421,11 @@ pub(super) fn build_client(
 fn build_client_with(
     make: impl Fn(&nab::Route) -> Result<AcceleratedClient>,
     route: &nab::Route,
-    tor: bool,
 ) -> Result<AcceleratedClient> {
-    match make(route) {
-        Err(e) if tor => {
-            // Tor was requested but the client could not be built; warn and
-            // fall back to a direct connection so the caller still gets a result.
-            diag!("⚠️  Tor proxy unavailable ({e:#}); falling back to direct connection");
-            make(&nab::Route::Direct)
-        }
-        built => built,
-    }
+    // Tor, a proxy and the environment's proxy are what the caller asked for:
+    // when the client for them cannot be built that is an error, never a
+    // direct connection that would show the caller's address.
+    make(route)
 }
 
 // Re-export from mod.rs for internal use.
@@ -3735,7 +3741,6 @@ mod tests {
                 Err(anyhow::anyhow!("no tor"))
             },
             &nab::Route::Tor,
-            true,
         );
         assert!(result.is_err(), "a failed Tor client must not be replaced");
         let tried = tried.into_inner();
