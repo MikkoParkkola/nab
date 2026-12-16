@@ -292,27 +292,6 @@ fn fetch_focus_with_raw_html_is_refused() {
         .stderr(predicate::str::contains("--focus"));
 }
 
-/// MIK-5688: without the `browser` feature an X Article fails before any
-/// request, with the one remedy that leads with the action.
-#[cfg(not(feature = "browser"))]
-#[test]
-fn fetch_x_article_without_the_browser_feature_names_the_remedy() {
-    nab()
-        .args([
-            "fetch",
-            "--cookies",
-            "none",
-            "--no-save",
-            "https://twitter.com/i/article/1234567890",
-        ])
-        .timeout(PROXY_COMMAND_TIMEOUT)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "Fetch one article at a time with `nab fetch <url>`",
-        ));
-}
-
 /// MIK-11312: a detected challenge whose page extracts to almost nothing ends
 /// in an error that names the challenge and the next step, not in the generic
 /// "near-zero content" error or the internal solver wording.
@@ -797,6 +776,7 @@ fn x_article_without_browser_feature_fails_fast_with_the_remedy() {
             .timeout(Duration::from_secs(60))
             .assert()
             .failure()
+            .stderr(predicate::str::contains(nab::url_class::X_ARTICLE_REMEDY))
             .stderr(predicate::str::contains("--features browser"))
             .stderr(predicate::str::contains("--remote-debugging-port"));
     }

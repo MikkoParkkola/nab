@@ -362,8 +362,11 @@ mod tests {
 
     #[test]
     fn the_login_wall_wins_over_an_article_element() {
-        let both = r#"<div data-testid="twitterArticleRichTextView">x</div><a data-testid="loginButton">Log in</a>"#;
-        assert!(check_article_dom(both).is_err());
+        // The article element holds a real body, so only the login wall can
+        // be the reason for the refusal.
+        let both = r#"<div data-testid="twitterArticleRichTextView"><p>The refund window is thirty days.</p></div><a data-testid="loginButton">Log in</a>"#;
+        let err = check_article_dom(both).unwrap_err().to_string();
+        assert!(err.contains("login wall"), "{err}");
     }
 
     /// With the browser feature and no Chrome to reach, the call fails with the
