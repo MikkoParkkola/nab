@@ -662,10 +662,13 @@ mod layer1_tests {
     /// that falls inside a character out to the character's edges.
     #[test]
     fn erasing_ranges_keeps_length_newlines_and_char_boundaries() {
-        assert_eq!(erase_ranges("ab\ncd", &[1..4]), "a \n d");
-        assert_eq!(erase_ranges("a\u{e9}b", &[2..3]), "a  b");
-        assert_eq!(erase_ranges("abcd", &[2..99]), "ab  ");
-        assert_eq!(erase_ranges("abcd", &[4..9]), "abcd");
+        let one = |text: &str, range: std::ops::Range<usize>| {
+            erase_ranges(text, std::slice::from_ref(&range))
+        };
+        assert_eq!(one("ab\ncd", 1..4), "a \n d");
+        assert_eq!(one("a\u{e9}b", 2..3), "a  b");
+        assert_eq!(one("abcd", 2..99), "ab  ");
+        assert_eq!(one("abcd", 4..9), "abcd");
         assert_eq!(erase_ranges("abcd", &[0..2, 1..3]), "   d");
         assert_eq!(erase_ranges("abcd", &[]), "abcd");
     }
