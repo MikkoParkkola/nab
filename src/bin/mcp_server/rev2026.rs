@@ -353,3 +353,85 @@ fn sampling_advertised(message: &Value) -> bool {
         .and_then(|caps| caps.get("sampling"))
         .is_some()
 }
+
+#[cfg(test)]
+mod skill_tests {
+    use super::*;
+    use crate::skills::{EXTENSION, SKILL_MD, SKILL_URI};
+
+    /// A dispatcher over a throwaway watch store, so nothing touches the home dir.
+    fn hook() -> (NabHook, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let watch = WatchManager::with_storage_dir(dir.path().to_path_buf()).expect("watch store");
+        (
+            NabHook {
+                watch: Arc::new(watch),
+            },
+            dir,
+        )
+    }
+
+    async fn ask(method: &str, params: Value) -> Value {
+        let (hook, _dir) = hook();
+        let message = json!({
+            "jsonrpc": "2.0", "id": 7, "method": method,
+            "params": merge(params)
+        });
+        let bytes = hook.dispatch(&message).await;
+        serde_json::from_slice(&bytes).expect("a JSON-RPC answer")
+    }
+
+    fn merge(mut params: Value) -> Value {
+        params["_meta"] = json!({ PROTO: V2026 });
+        params
+    }
+
+    #[tokio::test]
+    async fn discover_declares_the_skills_extension_and_resources() {
+        let answer = ask("server/discover", json!({})).await;
+        let caps = &answer["result"]["capabilities"];
+        assert_eq!(caps["extensions"][EXTENSION], json!({}), "{answer}");
+        assert!(
+            caps.get("resources").is_some(),
+            "the spec requires resources"
+        );
+    }
+
+    #[tokio::test]
+    async fn skills_list_is_stamped_like_the_other_lists() {
+        let answer = ask("skills/list", json!({})).await;
+        let result = &answer["result"];
+        assert_eq!(result["resultType"], "complete", "{answer}");
+        assert_eq!(result["cacheScope"], "public");
+        assert_eq!(result["ttlMs"], 0);
+        assert_eq!(result["skills"], json!([crate::skills::entry()]));
+        assert!(result["skills"][0]["uri"] == SKILL_URI);
+    }
+
+    #[tokio::test]
+    async fn skills_get_answers_for_the_skill_and_refuses_anything_else() {
+        let answer = ask("skills/get", json!({ "uri": SKILL_URI })).await;
+        assert_eq!(answer["result"]["resultType"], "complete", "{answer}");
+        assert_eq!(answer["result"]["skill"], crate::skills::entry());
+        for uri in [
+            "skill://nab/other.md",
+            "skill://nope/SKILL.md",
+            "nab://status",
+        ] {
+            let refused = ask("skills/get", json!({ "uri": uri })).await;
+            assert_eq!(refused["error"]["code"], -32602, "{uri}: {refused}");
+        }
+        let missing = ask("skills/get", json!({})).await;
+        assert_eq!(missing["error"]["code"], -32602, "{missing}");
+    }
+
+    #[tokio::test]
+    async fn resources_read_returns_the_exact_skill_bytes() {
+        let answer = ask("resources/read", json!({ "uri": SKILL_URI })).await;
+        let item = &answer["result"]["contents"][0];
+        assert_eq!(item["uri"], SKILL_URI, "{answer}");
+        assert_eq!(item["mimeType"], "text/markdown");
+        assert_eq!(item["text"], SKILL_MD);
+        assert_eq!(answer["result"]["cacheScope"], "public");
+    }
+}

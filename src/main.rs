@@ -694,6 +694,12 @@ enum Commands {
         action: ProviderAction,
     },
 
+    /// Install nab's skill for Claude Code
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+
     /// Monitor URLs for content changes (RSS for the entire web)
     Watch {
         #[command(subcommand)]
@@ -915,6 +921,17 @@ enum RulesAction {
     /// Embedded rules appear first (in definition order); user-only rules
     /// follow alphabetically.
     List,
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Write nab's skill to ~/.claude/skills/nab/SKILL.md
+    ///
+    /// The MCP server also serves the skill, which Claude Code loads in an
+    /// interactive session; this copy is for headless runs and for sessions
+    /// with a custom ANTHROPIC_BASE_URL, which do not load served skills. A
+    /// different SKILL.md already there is moved aside first, never overwritten.
+    Install,
 }
 
 #[derive(Subcommand)]
@@ -1412,6 +1429,11 @@ async fn run_cli() -> Result<()> {
                 }
                 RulesAction::List => {
                     cmd::cmd_list_rules()?;
+                }
+            },
+            Commands::Skill { action } => match action {
+                SkillAction::Install => {
+                    cmd::cmd_skill_install()?;
                 }
             },
             Commands::Provider { action } => match action {
