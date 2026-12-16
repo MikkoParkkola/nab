@@ -404,6 +404,20 @@ mod tests {
     }
 
     #[test]
+    fn readme_request_sends_the_token_only_to_https_api_github_com() {
+        let client = AcceleratedClient::new().unwrap();
+        for url in [
+            "http://api.github.com/repos/o/r/readme",
+            "https://api.github.com.evil.example/repos/o/r/readme",
+            "https://evil.example/api.github.com/readme",
+            "http://127.0.0.1:9/repos/o/r/readme",
+        ] {
+            let request = readme_request(&client, url, Some("t0k")).build().unwrap();
+            assert!(request.headers().get("authorization").is_none(), "{url}");
+        }
+    }
+
+    #[test]
     fn readme_request_without_a_token_stays_anonymous() {
         let request = built_readme_request(None);
         assert!(request.headers().get("authorization").is_none());

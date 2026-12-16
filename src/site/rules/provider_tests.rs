@@ -2504,3 +2504,92 @@ fn bluesky_reply_without_a_like_count_keeps_its_author_line() {
     let head = out[..at].rfind("**@").expect("an author line precedes it");
     assert!(out[head..at].starts_with("**@b.test** replied"), "{out}");
 }
+
+// ── credentials never follow a redirect ───────────────────────────────────
+
+const REDIRECT_TOKEN: &str = "tok-redirect-secret-123";
+
+/// Serve every request on a local port with a 302 to `location` (a path, or
+/// a full URL for another host); record each request head.
+async fn serve_redirect(location: String) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let head = read_request_head(&mut socket).await;
+            log.lock().unwrap().push(head);
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    (port, seen)
+}
+
+/// Run the rule's primary fetch against `http://127.0.0.1:{port}/api` with
+/// the token set; return the error text (the whole chain).
+async fn credentialed_fetch_error(port: u16) -> String {
+    // SAFETY: a variable only this test group reads, always set to one value.
+    unsafe { std::env::set_var("NAB_TEST_REDIRECT_TOKEN", REDIRECT_TOKEN) };
+    let p = make_provider(
+        r#"
+[site]
+name = "redirect-auth"
+patterns = ["^http://127\\.0\\.0\\.1"]
+
+[rewrite]
+from = "^(http://127\\.0\\.0\\.1:[0-9]+)/.*"
+to = "$1/api"
+
+[request]
+auth = "env:NAB_TEST_REDIRECT_TOKEN"
+
+[json]
+title = ".title"
+
+[template]
+format = "{title}"
+"#,
+    );
+    let url = format!("http://127.0.0.1:{port}/api");
+    let client = AcceleratedClient::new().unwrap();
+    let err = p
+        .fetch_body(&client, &url, &url, None)
+        .await
+        .expect_err("a redirect answer must not be read as the API body");
+    format!("{err:#}")
+}
+
+#[tokio::test]
+async fn a_same_host_redirect_is_not_followed_with_the_token() {
+    let (port, seen) = serve_redirect("/elsewhere".to_string()).await;
+    let msg = credentialed_fetch_error(port).await;
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        1,
+        "the redirect target was requested: {requests:?}"
+    );
+    assert!(!msg.contains(REDIRECT_TOKEN), "token in error: {msg}");
+}
+
+#[tokio::test]
+async fn a_cross_host_redirect_is_not_followed_with_the_token() {
+    let (other_port, other_seen) = serve_redirect("/".to_string()).await;
+    let (port, _) = serve_redirect(format!("http://127.0.0.1:{other_port}/stolen")).await;
+    let msg = credentialed_fetch_error(port).await;
+    let reached = other_seen.lock().unwrap().clone();
+    assert!(
+        reached.is_empty(),
+        "the other host was requested: {reached:?}"
+    );
+    assert!(!msg.contains(REDIRECT_TOKEN), "token in error: {msg}");
+}
