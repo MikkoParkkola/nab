@@ -150,13 +150,7 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
     let token = std::env::var("GITHUB_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());
-    let response = readme_get(client, &api_url, token.as_deref(), is_github_api_url).await?;
-    let status = response.status().as_u16();
-    let body = response
-        .text()
-        .await
-        .context("Failed to read README response body")?;
-
+    let (status, body) = readme_get(client, &api_url, token.as_deref(), is_github_api_url).await?;
     readme_from_response(status, &body)
 }
 
@@ -171,18 +165,19 @@ pub(crate) fn is_github_api_url(url: &url::Url) -> bool {
         && url.password().is_none()
 }
 
-/// One README GET. The token is carried only where `may_carry` says the URL
-/// may have it and the client is one nab built (see
-/// [`AcceleratedClient::credential_client`]), on a client that follows no
-/// redirect. A redirect answer is continued by hand to its `Location` through
-/// the ordinary client, with no token: the endpoint may need the token to
-/// issue the redirect, and repeating the original URL would then fail.
+/// One README GET: the status and body of the answer. The token is carried
+/// only where `may_carry` says the URL may have it and the client is one nab
+/// built (see [`AcceleratedClient::credential_client`]), on a client that
+/// follows no redirect. A redirect answer is continued through the client's
+/// guarded redirect path ([`AcceleratedClient::continue_redirect`]) to its
+/// `Location`, with no token: the endpoint may need the token to issue the
+/// redirect, and repeating the original URL would then fail.
 async fn readme_get(
     client: &AcceleratedClient,
     url: &str,
     token: Option<&str>,
     may_carry: fn(&url::Url) -> bool,
-) -> Result<reqwest::Response> {
+) -> Result<(u16, String)> {
     let credentialed = match token {
         Some(token) => match url::Url::parse(url).ok().filter(may_carry) {
             // A refusal (the SSRF policy) is an error, never a reason to try
@@ -192,43 +187,64 @@ async fn readme_get(
         },
         None => None,
     };
-    if let Some((token, http)) = credentialed {
-        let response = readme_builder(&http, url, Some(token))
-            .send()
-            .await
-            .context("Failed to fetch README from GitHub API")?;
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok());
-        let Some(next) = crate::ssrf::redirect_location(url, response.status().as_u16(), location)
-        else {
-            return Ok(response);
-        };
-        // A client built to follow no redirect keeps that choice: the
-        // redirect answer is the answer.
-        if !client.follows_redirects() {
-            return Ok(response);
-        }
-        // The hand-made hop gets the destination check a guarded or session
-        // client applies to any hop; errors name its origin only, since the
-        // query may hold a signature.
-        let target = url::Url::parse(&next)
-            .map_err(|_| anyhow::anyhow!("the redirect target is not a valid URL"))?;
-        client.check_hop_destination(&target)?;
-        let origin = crate::http_client::origin_label(&target);
-        return readme_builder(client.inner(), &next, None)
-            .send()
-            .await
-            .map_err(|error| anyhow::Error::new(error.without_url()))
-            .with_context(|| {
-                format!("Failed to fetch README from GitHub API (redirect target at {origin})")
-            });
-    }
-    readme_builder(client.inner(), url, None)
+    let Some((token, http)) = credentialed else {
+        return readme_reply(
+            readme_builder(client.inner(), url, None)
+                .send()
+                .await
+                .context("Failed to fetch README from GitHub API")?,
+        )
+        .await;
+    };
+    let response = readme_builder(&http, url, Some(token))
         .send()
         .await
-        .context("Failed to fetch README from GitHub API")
+        .context("Failed to fetch README from GitHub API")?;
+    let location = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok());
+    let Some(next) = crate::ssrf::redirect_location(url, response.status().as_u16(), location)
+    else {
+        return readme_reply(response).await;
+    };
+    // A client built to follow no redirect keeps that choice: the redirect
+    // answer is the answer.
+    if !client.follows_redirects() {
+        return readme_reply(response).await;
+    }
+    // Errors name the target's origin only: its query may hold a signature.
+    let target = url::Url::parse(&next)
+        .map_err(|_| anyhow::anyhow!("the redirect target is not a valid URL"))?;
+    let origin = crate::http_client::origin_label(&target);
+    let headers = readme_builder(client.inner(), &next, None)
+        .build()
+        .map_err(|error| anyhow::Error::new(error.without_url()))?
+        .headers()
+        .clone();
+    let reply = client
+        .continue_redirect(
+            &target,
+            headers,
+            crate::ssrf::DEFAULT_MAX_REDIRECTS.saturating_sub(1),
+        )
+        .await
+        .map_err(|error| crate::http_client::redirect_failure(error, &origin))
+        .context("Failed to fetch README from GitHub API")?;
+    Ok((
+        reply.status.as_u16(),
+        String::from_utf8_lossy(&reply.body).into_owned(),
+    ))
+}
+
+/// The status and body of a README answer.
+async fn readme_reply(response: reqwest::Response) -> Result<(u16, String)> {
+    let status = response.status().as_u16();
+    let body = response
+        .text()
+        .await
+        .context("Failed to read README response body")?;
+    Ok((status, body))
 }
 
 /// The README API request on `http`, with a bearer token when one is given
@@ -575,12 +591,12 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_continues_to_its_location_without_the_token() {
         let (port, seen) = serve_readme("/final".to_string());
-        let client = AcceleratedClient::new().unwrap();
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
         let url = format!("http://127.0.0.1:{port}/readme");
-        let response = readme_get(&client, &url, Some(SENTINEL), |_| true)
+        let (status, _body) = readme_get(&client, &url, Some(SENTINEL), |_| true)
             .await
             .unwrap();
-        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(status, 200);
         let heads = heads_of(&seen);
         assert_eq!(heads.len(), 2, "{heads:?}");
         assert!(heads[0].starts_with("GET /readme "), "{heads:?}");
@@ -593,7 +609,7 @@ mod tests {
     async fn a_cross_host_redirect_never_sees_the_token() {
         let (other_port, other_seen) = serve_readme("/unused".to_string());
         let (port, seen) = serve_readme(format!("http://127.0.0.1:{other_port}/final"));
-        let client = AcceleratedClient::new().unwrap();
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
         let url = format!("http://127.0.0.1:{port}/readme");
         readme_get(&client, &url, Some(SENTINEL), |_| true)
             .await
@@ -687,10 +703,10 @@ mod tests {
         let (port, seen) = serve_readme("/final".to_string());
         let client = AcceleratedClient::new_no_redirect().unwrap();
         let url = format!("http://127.0.0.1:{port}/readme");
-        let response = readme_get(&client, &url, Some(SENTINEL), |_| true)
+        let (status, _body) = readme_get(&client, &url, Some(SENTINEL), |_| true)
             .await
             .unwrap();
-        assert_eq!(response.status().as_u16(), 302);
+        assert_eq!(status, 302);
         let heads = heads_of(&seen);
         assert_eq!(heads.len(), 1, "the redirect was followed: {heads:?}");
     }
@@ -698,14 +714,20 @@ mod tests {
     #[tokio::test]
     async fn the_redirect_target_query_is_not_in_the_error() {
         // The target refuses the connection, so the follow-up fails.
-        let (port, _seen) =
+        let (port, seen) =
             serve_readme("http://127.0.0.1:1/final?sig=secret-sig-11411".to_string());
-        let client = AcceleratedClient::new().unwrap();
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
         let url = format!("http://127.0.0.1:{port}/readme");
         let err = readme_get(&client, &url, Some(SENTINEL), |_| true)
             .await
             .expect_err("the follow-up cannot connect");
         let text = format!("{err:#}");
+        // The failure is the follow-up's: the first request was answered.
+        assert_eq!(heads_of(&seen).len(), 1, "{text}");
+        assert!(
+            text.contains("redirect target at http://127.0.0.1:1"),
+            "{text}"
+        );
         assert!(!text.contains("secret-sig-11411"), "{text}");
     }
 

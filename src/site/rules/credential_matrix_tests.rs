@@ -187,7 +187,7 @@ async fn run(kind: Kind, source: Source, status: u16, cross_origin: bool) {
         Kind::Additional | Kind::Concurrent => "ok",
     };
     let url = format!("http://127.0.0.1:{port}/{first}");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let _ = rule(kind, source)
         .extract_with(&url, &client, None, None, matrix_auth(source), |_| true)
         .await;
@@ -286,7 +286,7 @@ async fn a_client_nab_did_not_build_is_refused_before_a_credential_is_sent() {
 async fn a_standard_client_rule_keeps_its_header_off_the_redirect_too() {
     let (port, seen) = serve(302, "/final".to_string());
     let url = format!("http://127.0.0.1:{port}/start");
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let _ = rule_with(Kind::Primary, Source::Literal, "client = \"standard\"")
         .extract_with(&url, &client, None, None, None, |_| true)
         .await;
@@ -304,7 +304,7 @@ async fn a_standard_client_rule_keeps_its_header_off_the_redirect_too() {
 #[tokio::test]
 async fn an_explicit_cookie_follows_a_same_origin_redirect_and_stops_at_another_origin() {
     let cookie = "sid=cookie-sentinel-11411";
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let (port, seen) = serve(302, "/final".to_string());
     let url = format!("http://127.0.0.1:{port}/start");
     let _ = rule(Kind::Primary, Source::Auth)
@@ -335,7 +335,7 @@ async fn an_explicit_cookie_follows_a_same_origin_redirect_and_stops_at_another_
 #[tokio::test]
 async fn a_cookie_beside_a_credential_follows_only_on_the_same_origin() {
     let cookie = "sid=cookie-sentinel-11411";
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let (port, seen) = serve(302, "/final".to_string());
     let url = format!("http://127.0.0.1:{port}/start");
     let _ = rule(Kind::Primary, Source::Literal)

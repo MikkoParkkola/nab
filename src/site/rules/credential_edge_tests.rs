@@ -19,7 +19,7 @@ fn url_of(port: u16, path: &str) -> String {
 #[tokio::test]
 async fn a_304_is_the_final_answer_and_nothing_is_followed() {
     let (port, seen) = serve(304, "/final".to_string());
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let _ = rule(Kind::Primary, Source::Literal)
         .extract_with(&url_of(port, "start"), &client, None, None, None, |_| true)
         .await;
@@ -31,7 +31,7 @@ async fn a_304_is_the_final_answer_and_nothing_is_followed() {
 #[tokio::test]
 async fn a_redirect_loop_ends_and_only_the_first_request_has_the_credential() {
     let (port, seen) = serve(302, "/start".to_string());
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let err = rule(Kind::Primary, Source::Literal)
         .extract_with(&url_of(port, "start"), &client, None, None, None, |_| true)
         .await
@@ -50,7 +50,7 @@ async fn an_explicit_cookie_does_not_cross_a_host_change() {
     for source in [Source::Auth, Source::Literal] {
         let (other_port, other_seen) = serve(200, String::new());
         let (port, seen) = serve(302, format!("http://localhost:{other_port}/final"));
-        let client = AcceleratedClient::new().unwrap();
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
         let _ = rule(Kind::Primary, source)
             .extract_with(
                 &url_of(port, "start"),
@@ -123,7 +123,7 @@ async fn a_client_that_follows_no_redirect_is_not_made_to_follow_one() {
 async fn the_redirect_target_query_is_not_in_the_error() {
     let target = format!("/boom?sig={SIGNED}");
     let (port, _seen) = serve(302, target);
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let err = rule(Kind::Primary, Source::Literal)
         .extract_with(&url_of(port, "start"), &client, None, None, None, |_| true)
         .await

@@ -65,6 +65,10 @@ pub struct AcceleratedClient {
     /// [`Redirects::NoFollow`]) keeps that choice for every request made on its
     /// behalf, including a hand-made continuation.
     follows_redirects: bool,
+    /// Test seam: the approval every hop of a credential continuation gets
+    /// instead of the SSRF policy's (a fixture's own loopback socket).
+    #[cfg(test)]
+    fixture_hops: Option<HopApprover>,
 }
 
 /// Whether a client may carry credentials. A client nab built, or a named
@@ -630,7 +634,28 @@ impl AcceleratedClient {
             secret_twin,
             callers_hop_client: false,
             follows_redirects: true,
+            #[cfg(test)]
+            fixture_hops: None,
         }
+    }
+
+    /// Test support: every hop of a credential continuation is approved and
+    /// pinned to the address its URL names (`localhost` is loopback), the way
+    /// a fixture on 127.0.0.1 needs.
+    #[cfg(test)]
+    pub(crate) fn admitting_fixture_hops(mut self) -> Self {
+        self.fixture_hops = Some(Arc::new(|url: &Url| {
+            let ip = match url.host() {
+                Some(url::Host::Ipv4(ip)) => std::net::IpAddr::V4(ip),
+                Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip),
+                _ => std::net::IpAddr::from([127, 0, 0, 1]),
+            };
+            Ok(SocketAddr::new(
+                ip,
+                url.port_or_known_default().unwrap_or(80),
+            ))
+        }));
+        self
     }
 
     /// This client with its follow-no-redirect choice recorded.
@@ -1165,19 +1190,29 @@ impl AcceleratedClient {
         let Some(spec) = self.safe_client_config.as_ref() else {
             return Ok(std::borrow::Cow::Borrowed(&self.client));
         };
-        let mut builder = spec.proxied(
+        let builder = Self::negotiating_builder(spec)?;
+        let (builder, policy) = match (spec.guard.as_ref(), self.follows_redirects) {
+            (guard, false) => (
+                guard.map_or(builder, |g| g.apply(builder)),
+                reqwest::redirect::Policy::none(),
+            ),
+            (Some(guard), true) => (guard.apply(builder), guard.redirect(5)),
+            (None, true) => (builder, reqwest::redirect::Policy::limited(5)),
+        };
+        let client = builder.redirect(policy).build()?;
+        Ok(std::borrow::Cow::Owned(client))
+    }
+
+    /// The builder both negotiating clients start from: ALPN, compression,
+    /// timeouts and the routing of the client's own transport.
+    fn negotiating_builder(spec: &TransportSpec) -> Result<reqwest::ClientBuilder> {
+        spec.proxied(
             crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
                 .gzip(true)
                 .brotli(true)
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30)),
-        )?;
-        builder = match spec.guard.as_ref() {
-            Some(guard) => guard.apply(builder).redirect(guard.redirect(5)),
-            None => builder.redirect(reqwest::redirect::Policy::limited(5)),
-        };
-        let client = builder.build()?;
-        Ok(std::borrow::Cow::Owned(client))
+        )
     }
 
     /// Rotate to a new random browser profile.
@@ -1717,6 +1752,8 @@ impl AcceleratedClient {
         let SecretTwin::Built(post) = &self.secret_twin else {
             return Ok(None);
         };
+        // The guard of a guarded client, on the first URL as on any hop.
+        self.check_url(url.as_str())?;
         match post.approve(url)? {
             Some(addr) => {
                 let host = url
@@ -1728,19 +1765,72 @@ impl AcceleratedClient {
         }
     }
 
-    /// Check the destination of a hand-made redirect hop the way a hop of
-    /// [`Self::request_safe`] is checked: the guard of a guarded client, and
-    /// the approval of a named session. Passes on a client that has neither.
+    /// Carry on a redirect that answered a credentialed request: `next` is
+    /// fetched through [`Self::request_safe`], the guarded redirect path, with
+    /// the caller's `headers` (the credential is not among them). Every hop,
+    /// the first included, is approved and pinned as a hop of any guarded
+    /// request is: by the approval of a named session, by the policy of a
+    /// guarded client, otherwise by the policy of the environment. At most
+    /// `max_redirects` further hops are followed.
     ///
     /// # Errors
     ///
-    /// Fails with the SSRF refusal for `url`.
-    pub(crate) fn check_hop_destination(&self, url: &Url) -> Result<()> {
-        self.check_url(url.as_str())?;
-        if let SecretTwin::Built(post) = &self.secret_twin {
-            post.approve(url)?;
+    /// Fails with the SSRF refusal of a hop, or when the request fails.
+    pub(crate) async fn continue_redirect(
+        &self,
+        next: &Url,
+        headers: HeaderMap,
+        max_redirects: u32,
+    ) -> Result<SafeFetchResponse> {
+        let guard_policy = self
+            .safe_client_config
+            .as_ref()
+            .and_then(|spec| spec.guard.as_ref())
+            .map(|guard| guard.policy.clone());
+        let options = SafeRequestOptions {
+            headers,
+            config: SafeFetchConfig {
+                max_redirects,
+                prefer_markdown: false,
+                ..SafeFetchConfig::default()
+            },
+            ssrf_policy: guard_policy.unwrap_or_else(SsrfPolicy::from_env),
+            ..SafeRequestOptions::default()
+        };
+        match self.hop_approver() {
+            Some(approve) => {
+                self.request_safe_noticed(
+                    next.as_str(),
+                    options,
+                    &*approve,
+                    &*approve,
+                    HopRules {
+                        gate: &NoGate,
+                        read_body: ReadBody::Always,
+                        lookup: None,
+                    },
+                    &mut std::io::stderr(),
+                )
+                .await
+            }
+            None => {
+                self.request_safe_with_gate(next.as_str(), options, &NoGate, ReadBody::Always)
+                    .await
+            }
         }
-        Ok(())
+    }
+
+    /// The approval of this client's own, when it has one: a named session's
+    /// (the one its credential POSTs get), or a fixture's in a test.
+    fn hop_approver(&self) -> Option<HopApprover> {
+        #[cfg(test)]
+        if let Some(approve) = &self.fixture_hops {
+            return Some(Arc::clone(approve));
+        }
+        match &self.secret_twin {
+            SecretTwin::Built(post) => post.guard.as_ref().map(|guard| Arc::clone(&guard.approve)),
+            SecretTwin::Opaque => None,
+        }
     }
 
     /// [`Self::credential_client`] for a rule that asks for HTTP version
@@ -1756,16 +1846,11 @@ impl AcceleratedClient {
         let Some(spec) = self.safe_client_config.as_ref() else {
             return self.credential_client(url);
         };
+        self.check_url(url.as_str())?;
         if let SecretTwin::Built(post) = &self.secret_twin {
             post.approve(url)?;
         }
-        let mut builder = spec.proxied(
-            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-                .gzip(true)
-                .brotli(true)
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30)),
-        )?;
+        let mut builder = Self::negotiating_builder(spec)?;
         if let Some(guard) = spec.guard.as_ref() {
             builder = guard.apply(builder);
         }
@@ -2148,6 +2233,26 @@ pub(crate) struct DroppedHeaders {
 /// can hold a signed token).
 pub(crate) fn origin_label(url: &Url) -> String {
     url.origin().ascii_serialization()
+}
+
+/// `error` from [`AcceleratedClient::continue_redirect`], for a message that
+/// names the target's `origin` only: the query of the target may hold a
+/// signature, and the causes of a failed request quote the URL. An SSRF
+/// refusal keeps its type.
+pub(crate) fn redirect_failure(error: anyhow::Error, origin: &str) -> anyhow::Error {
+    let refused = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<crate::error::NabError>(),
+            Some(crate::error::NabError::SsrfBlocked(_))
+        )
+    });
+    if refused {
+        return error;
+    }
+    if error.chain().any(|cause| cause.is::<TooManyRedirects>()) {
+        return anyhow::anyhow!("too many redirects after the redirect target at {origin}");
+    }
+    anyhow::anyhow!("request failed for the redirect target at {origin}")
 }
 
 /// On a hop that leaves the origin (any change of scheme, host or port), drop

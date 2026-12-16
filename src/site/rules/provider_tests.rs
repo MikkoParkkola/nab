@@ -2642,7 +2642,7 @@ async fn serve_redirect_then_ok() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<S
 #[tokio::test]
 async fn a_github_token_redirect_continues_to_its_location_without_the_token() {
     let (port, seen) = serve_redirect_then_ok().await;
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let body = credentialed_fetch(port, &client, true, |_| true)
         .await
         .expect("the follow-up reads the page");
@@ -2659,7 +2659,7 @@ async fn a_github_token_redirect_continues_to_its_location_without_the_token() {
 async fn a_cross_host_redirect_never_sees_the_github_token() {
     let (other_port, other_seen) = serve_redirect_then_ok().await;
     let (port, seen) = serve_redirect(format!("http://127.0.0.1:{other_port}/final")).await;
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let body = credentialed_fetch(port, &client, true, |_| true)
         .await
         .expect("the repeat follows to the other host");
@@ -2704,7 +2704,7 @@ async fn another_rules_auth_is_kept_off_the_redirect_too() {
     // Not a GITHUB_TOKEN source: sent on the first request on the credential
     // twin, and withheld from the follow-up to the redirect's Location (MIK-11411).
     let (port, seen) = serve_redirect_then_ok().await;
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     credentialed_fetch(port, &client, false, |_| true)
         .await
         .expect("the follow-up reads the page");

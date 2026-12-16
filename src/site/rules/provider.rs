@@ -705,10 +705,11 @@ impl ApiRuleProvider {
     /// GET `url` for this rule and return its body. A request that carries a
     /// credential (the rule's auth value, or a configured header off the
     /// harmless list) goes on the credential twin, which follows no redirect;
-    /// the redirect, if any, is then continued by hand to its `Location`
-    /// through the ordinary route with the credentials withheld. A client
-    /// that cannot give the twin refuses before anything is sent, naming the
-    /// rule, except for the optional GitHub token, which is simply left off.
+    /// the redirect, if any, is then continued through the client's guarded
+    /// redirect path with the credentials withheld (the harmless configured
+    /// headers go along). A client that cannot give the twin refuses before
+    /// anything is sent, naming the rule, except for the optional GitHub
+    /// token, which is simply left off.
     async fn send_rule_get(
         &self,
         client: &AcceleratedClient,
@@ -780,17 +781,19 @@ impl ApiRuleProvider {
         if !client.follows_redirects() {
             return text_of(response, url).await;
         }
-        self.continue_without_credentials(client, url, &next, original_url, accept, cookies)
+        self.continue_redirect(client, url, &next, original_url, accept, cookies)
             .await
     }
 
-    /// The hand-made hop after a credentialed request was redirected: `next`
-    /// is fetched through the ordinary route with the credentials withheld,
-    /// after the same destination check a guarded or session client applies
-    /// to any hop. An explicit cookie goes along only to the same origin (the
-    /// HTTP client drops it on any host, port or scheme change on later hops).
-    /// Errors name the target's origin only: its query may hold a signature.
-    async fn continue_without_credentials(
+    /// The request after a credentialed request was redirected: `next` goes
+    /// through the client's own guarded redirect path
+    /// ([`AcceleratedClient::continue_redirect`]), which approves and pins
+    /// every hop and counts the chain, with the credentials withheld. The
+    /// harmless configured headers go along; an explicit cookie goes only to
+    /// the same origin (the redirect path drops it on any later change of
+    /// host, port or scheme). Errors name the target's origin only: its query
+    /// may hold a signature.
+    async fn continue_redirect(
         &self,
         client: &AcceleratedClient,
         url: &str,
@@ -801,23 +804,36 @@ impl ApiRuleProvider {
     ) -> Result<String> {
         let target = url::Url::parse(next)
             .map_err(|_| anyhow::anyhow!("the redirect target is not a valid URL"))?;
-        client.check_hop_destination(&target)?;
         let origin = crate::http_client::origin_label(&target);
         let next_cookies = cookies.filter(|_| same_origin(url, next));
-        let request = self.rule_request(
-            client,
-            next,
-            original_url,
-            accept,
-            next_cookies,
-            Credentials::Withhold,
-        )?;
-        let response = request
-            .send()
+        let headers = self
+            .request_on(
+                client.inner(),
+                next,
+                original_url,
+                accept,
+                next_cookies,
+                Credentials::Withhold,
+            )
+            .build()
+            .map_err(|error| anyhow::Error::new(error.without_url()))?
+            .headers()
+            .clone();
+        // One hop is spent: the credentialed request's own.
+        let response = client
+            .continue_redirect(
+                &target,
+                headers,
+                crate::ssrf::DEFAULT_MAX_REDIRECTS.saturating_sub(1),
+            )
             .await
-            .map_err(|error| anyhow::Error::new(error.without_url()))
-            .with_context(|| format!("request failed for the redirect target at {origin}"))?;
-        text_of(response, &origin).await
+            .map_err(|error| crate::http_client::redirect_failure(error, &origin))?;
+        let status = response.status.as_u16();
+        if response.status.is_client_error() || response.status.is_server_error() {
+            return Err(anyhow::Error::new(StatusError(status))
+                .context(format!("HTTP error for '{origin}'")));
+        }
+        Ok(String::from_utf8_lossy(&response.body).into_owned())
     }
 
     /// A GET to `url` for this rule, used by the primary request, every
@@ -835,8 +851,8 @@ impl ApiRuleProvider {
     /// - auth is added by [`Self::send_rule_get`] to the primary request
     ///   alone. A resolved auth value or a configured header off the
     ///   harmless list never follows a redirect: such a request goes on the
-    ///   credential client and the redirect is continued without it
-    ///   (MIK-11411).
+    ///   credential client and the redirect is continued without it, though
+    ///   with the harmless configured headers (MIK-11411).
     fn rule_request(
         &self,
         client: &AcceleratedClient,
@@ -1003,11 +1019,25 @@ async fn send_for_text(request: reqwest::RequestBuilder, url: &str) -> Result<St
 async fn text_of(response: reqwest::Response, url: &str) -> Result<String> {
     response
         .error_for_status()
+        .map_err(reqwest::Error::without_url)
         .with_context(|| format!("HTTP error for '{url}'"))?
         .text()
         .await
         .with_context(|| format!("failed to read response body from '{url}'"))
 }
+
+/// An HTTP error status on the request after a redirect: the status, with
+/// no URL (the target's query may hold a signature).
+#[derive(Debug)]
+struct StatusError(u16);
+
+impl std::fmt::Display for StatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP status {}", self.0)
+    }
+}
+
+impl std::error::Error for StatusError {}
 
 /// HTTP status when `err` came from a 401, 403 or 429 answer to a rule fetch.
 ///
@@ -1015,9 +1045,13 @@ async fn text_of(response: reqwest::Response, url: &str) -> Result<String> {
 /// limiting; they get a named error instead of "content not found".
 fn refusal_status(err: &anyhow::Error) -> Option<u16> {
     err.chain()
-        .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
-        .and_then(reqwest::Error::status)
-        .map(|status| status.as_u16())
+        .find_map(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                .map(|status| status.as_u16())
+                .or_else(|| cause.downcast_ref::<StatusError>().map(|error| error.0))
+        })
         .filter(|status| matches!(status, 401 | 403 | 429))
 }
 

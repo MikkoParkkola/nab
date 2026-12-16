@@ -85,7 +85,7 @@ async fn an_uncredentialed_standard_rule_does_not_follow_on_a_no_follow_client()
 #[tokio::test]
 async fn a_refusal_status_on_the_continuation_is_kept_and_its_url_is_not() {
     let (port, _seen) = serve(302, "/boom?sig=secret-sig-11411".to_string());
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let err = rule(Kind::Primary, Source::Literal)
         .extract_with(&url_of(port, "start"), &client, None, None, None, |_| true)
         .await
@@ -95,4 +95,14 @@ async fn a_refusal_status_on_the_continuation_is_kept_and_its_url_is_not() {
         format!("{err:#}").contains("500"),
         "the status is gone: {err:#}"
     );
+}
+
+/// The status error of a continuation carries no URL and is still read as a
+/// site's refusal (401, 403, 429) and nothing else.
+#[test]
+fn a_status_error_without_a_url_is_still_read_as_a_refusal() {
+    for (status, refusal) in [(401, true), (403, true), (429, true), (500, false)] {
+        let err = anyhow::Error::new(StatusError(status)).context("HTTP error");
+        assert_eq!(refusal_status(&err).is_some(), refusal, "{status}");
+    }
 }
