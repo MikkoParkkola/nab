@@ -511,6 +511,27 @@ mod watch {
     }
 
     #[test]
+    fn the_watcher_user_agent_goes_on_to_the_other_origin_of_a_redirect() {
+        net_only!();
+        // Two sites on the same address with different ports are two origins.
+        let target = Site::start(vec![("/robots.txt", robots("")), ("/page", page("fine"))]);
+        let start = Site::start(vec![
+            ("/robots.txt", robots("")),
+            ("/go", Route::Redirect(target.url("/page"))),
+        ]);
+        let home = Home::new(&start);
+        assert!(registered(&home.add(&start.url("/go"))));
+
+        // The page request and the robots.txt request of the new origin both
+        // say who the watcher is: the redirect must not turn it into the
+        // browser identity nab uses elsewhere.
+        for path in ["/page", "/robots.txt"] {
+            let seen = target.last_headers(path);
+            assert!(seen.contains("user-agent: nab-watch/"), "{path}: {seen}");
+        }
+    }
+
+    #[test]
     fn an_unreachable_robots_txt_skips_the_poll_and_is_asked_again_next_time() {
         net_only!();
         let site = Site::start(vec![("/robots.txt", robots("")), ("/ok", page("fine"))]);
