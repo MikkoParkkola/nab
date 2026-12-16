@@ -36,6 +36,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use scraper::{Html, Selector};
 
+use super::credentialed::get_following;
 use super::{SiteContent, SiteMetadata, SiteProvider};
 use crate::content::html::html2md_parse;
 use crate::http_client::AcceleratedClient;
@@ -150,10 +151,13 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
     let token = std::env::var("GITHUB_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());
-    let response = readme_request(client, &api_url, token.as_deref())
-        .send()
-        .await
-        .context("Failed to fetch README from GitHub API")?;
+    let response = get_following(
+        &api_url,
+        |url| readme_request(client, url, token.as_deref()),
+        is_github_api_url,
+    )
+    .await
+    .context("Failed to fetch README from GitHub API")?;
     let status = response.status().as_u16();
     let body = response
         .text()
@@ -165,22 +169,23 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
 
 /// Whether `url` is `https://api.github.com` (default port): the only place
 /// the token goes, and the only redirect target that gets it re-sent.
-fn is_github_api_url(_url: &url::Url) -> bool {
-    false
+fn is_github_api_url(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("api.github.com")
+        && url.port_or_known_default() == Some(443)
 }
 
 /// The README API request; `token` is the optional `GITHUB_TOKEN`.
 ///
 /// The token goes only to `https://api.github.com`, and on a client that does
-/// not follow redirects: a redirect answer is an error here, so the token
-/// never reaches another URL. Anonymous requests follow redirects as usual.
+/// not follow redirects: [`get_following`] follows a redirect only to that
+/// same place. Anonymous requests follow redirects as usual.
 fn readme_request(
     client: &AcceleratedClient,
     api_url: &str,
     token: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    let to_github_api = url::Url::parse(api_url)
-        .is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some("api.github.com"));
+    let to_github_api = url::Url::parse(api_url).is_ok_and(|u| is_github_api_url(&u));
     let (http, token) = match token {
         Some(token) if to_github_api => (client.no_redirect_inner(), Some(token)),
         _ => (client.inner(), None),

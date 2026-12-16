@@ -16,6 +16,7 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use regex::Regex;
 
+use super::super::credentialed::get_following;
 use super::super::{ReaderRefused, SiteContent, SiteMetadata, SiteProvider};
 use super::config::{AuthConfig, ClientKind, FallbackType, JsonConfig, SiteRuleConfig};
 use super::helpers::{
@@ -587,21 +588,28 @@ impl ApiRuleProvider {
         cookies: Option<&str>,
     ) -> Result<String> {
         let accept = self.config.request.accept.as_deref();
-        let request = match self.resolve_auth() {
-            // A credential goes on a client that follows no redirect, so it
-            // is never re-sent to wherever the answer points.
-            Some((name, value)) => self
-                .request_on(
+        let Some((name, value)) = self.resolve_auth() else {
+            let request = self.rule_request(client, api_url, original_url, accept, cookies)?;
+            return send_for_text(request, api_url).await;
+        };
+        // A credential goes on a client that follows no redirect; a redirect
+        // is followed by hand, and only within the first URL's origin.
+        let response = get_following(
+            api_url,
+            |url| {
+                self.request_on(
                     client.no_redirect_inner(),
-                    api_url,
+                    url,
                     original_url,
                     accept,
                     cookies,
                 )
-                .header(name.as_str(), value.as_str()),
-            None => self.rule_request(client, api_url, original_url, accept, cookies)?,
-        };
-        send_for_text(request, api_url).await
+                .header(name.as_str(), value.as_str())
+            },
+            |next| same_origin(next.as_str(), api_url),
+        )
+        .await?;
+        text_of(response, api_url).await
     }
 
     /// A GET to `url` for this rule, used by the primary request, every
@@ -729,12 +737,12 @@ async fn send_for_text(request: reqwest::RequestBuilder, url: &str) -> Result<St
         .send()
         .await
         .with_context(|| format!("request failed for '{url}'"))?;
-    if response.status().is_redirection() {
-        bail!(
-            "'{url}' answered HTTP {} (a redirect); credentials are not re-sent to another URL",
-            response.status().as_u16()
-        );
-    }
+    text_of(response, url).await
+}
+
+/// The body of `response`; an HTTP error status is an error that keeps the
+/// status (see [`refusal_status`]).
+async fn text_of(response: reqwest::Response, url: &str) -> Result<String> {
     response
         .error_for_status()
         .with_context(|| format!("HTTP error for '{url}'"))?

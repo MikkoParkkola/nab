@@ -34,6 +34,7 @@
 //! # }
 //! ```
 
+mod credentialed;
 pub mod css_extractor;
 pub mod github;
 pub mod google;
