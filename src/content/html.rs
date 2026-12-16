@@ -5197,6 +5197,56 @@ mod emptied_section_tests {
     }
 
     #[test]
+    fn each_loading_message_is_judged_alone() {
+        let two = "<html><body><div id=\"root\"><div>Loading</div><div>Please wait</div></div></body></html>";
+        assert!(!mount_is_populated(two), "two placeholders, no content");
+        let mixed = "<html><body><div id=\"root\"><div>Loading</div><div>Your cart has 3 items</div></div></body></html>";
+        assert!(mount_is_populated(mixed), "one block is real content");
+    }
+
+    #[test]
+    fn a_large_static_page_with_an_empty_widget_mount_is_not_a_shell() {
+        let pad = "var chunk = 1;".repeat(2_000);
+        let html = format!(
+            "<html><head><script type=\"module\" src=\"/widget.js\"></script><script>{pad}</script></head><body><p>Open Monday to Friday.</p><div id=\"root\"></div></body></html>"
+        );
+        assert!(html.len() > 20_000);
+        assert!(
+            !looks_like_js_shell(&html, "Open Monday to Friday."),
+            "readable text outside the empty mount means a page, not a shell"
+        );
+    }
+
+    #[test]
+    fn closed_details_and_closed_dialogs_follow_the_extraction_rule() {
+        for (name, inner, populated) in [
+            (
+                "closed details",
+                "<details><p>Advisory text nobody sees.</p></details>",
+                false,
+            ),
+            (
+                "open details",
+                "<details open><p>Advisory text everyone sees.</p></details>",
+                true,
+            ),
+            (
+                "closed dialog",
+                "<dialog><p>Advisory text nobody sees.</p></dialog>",
+                false,
+            ),
+            (
+                "open dialog",
+                "<dialog open><p>Advisory text everyone sees.</p></dialog>",
+                true,
+            ),
+        ] {
+            let html = format!("<html><body><div id=\"root\">{inner}</div></body></html>");
+            assert_eq!(mount_is_populated(&html), populated, "{name}");
+        }
+    }
+
+    #[test]
     fn a_mount_holding_only_inert_or_placeholder_text_is_not_populated() {
         for (name, mount) in [
             (
