@@ -4,18 +4,16 @@
 //! file the MCP server serves (`nab-mcp`, Skills extension), so the installed
 //! copy is the served copy. Needed where a client does not load served skills
 //! (headless runs and sessions behind a custom `ANTHROPIC_BASE_URL`).
-//!
-//! RED stub (MIK-11110): installs nothing.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 
 /// The skill file, embedded at build time.
 const SKILL_MD: &[u8] = include_bytes!("../../plugin/skills/nab/SKILL.md");
 
 /// What an install did.
-#[allow(dead_code)] // RED stub: the variants are built by the fix
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Installed {
     /// The file did not exist and was written.
@@ -29,14 +27,97 @@ pub(crate) enum Installed {
 impl Installed {
     /// The one line `nab skill install` prints.
     pub(crate) fn line(&self) -> String {
-        String::new()
+        match self {
+            Self::Written { path } => format!("Installed the nab skill: {}", path.display()),
+            Self::Unchanged { path } => {
+                format!("The nab skill is already installed: {}", path.display())
+            }
+            Self::Replaced { path, moved_to } => format!(
+                "Installed the nab skill: {} (your different SKILL.md was moved to {})",
+                path.display(),
+                moved_to.display()
+            ),
+        }
     }
 }
 
+/// Refuse a symlink (checked without following it) or anything that is not the
+/// expected kind; `Ok(false)` when the path does not exist.
+fn exists_plainly(path: &Path, want_dir: bool) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!(
+                "{} is a symlink; refusing to write through it",
+                path.display()
+            )
+        }
+        Ok(meta) if meta.is_dir() != want_dir => bail!(
+            "{} is not a {}",
+            path.display(),
+            if want_dir { "folder" } else { "regular file" }
+        ),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
+    }
+}
+
+/// First 8 hex characters of the SHA-256 of `bytes`.
+fn short_hash(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for byte in Sha256::digest(bytes).iter().take(4) {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// Write `bytes` to `path` through a temporary file in the same folder and a
+/// rename, so a reader never sees half a file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let folder = path.parent().context("the skill file has no folder")?;
+    let mut temp = tempfile::NamedTempFile::new_in(folder)
+        .with_context(|| format!("cannot write in {}", folder.display()))?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    Ok(())
+}
+
 /// Install `bytes` as `<skills_dir>/nab/SKILL.md`.
+///
+/// Identical bytes change nothing. A different file is moved aside first, to
+/// `SKILL.md.replaced-<first 8 hex of its sha256>` in the same folder (the same
+/// content gives the same name, so repeats do not pile up), then the skill is
+/// written. A symlinked file or folder is refused.
 pub(crate) fn install_into(skills_dir: &Path, bytes: &[u8]) -> Result<Installed> {
-    let _ = (skills_dir, bytes);
-    bail!("not implemented")
+    let folder = skills_dir.join("nab");
+    let path = folder.join("SKILL.md");
+    if !exists_plainly(&folder, true)? {
+        std::fs::create_dir_all(&folder)
+            .with_context(|| format!("cannot create {}", folder.display()))?;
+    }
+    if !exists_plainly(&path, false)? {
+        write_atomic(&path, bytes)?;
+        return Ok(Installed::Written { path });
+    }
+    let current =
+        std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    if current == bytes {
+        return Ok(Installed::Unchanged { path });
+    }
+    let moved_to = folder.join(format!("SKILL.md.replaced-{}", short_hash(&current)));
+    if exists_plainly(&moved_to, false)? {
+        std::fs::remove_file(&moved_to)
+            .with_context(|| format!("cannot replace {}", moved_to.display()))?;
+    }
+    std::fs::rename(&path, &moved_to)
+        .with_context(|| format!("cannot move {} aside", path.display()))?;
+    write_atomic(&path, bytes)?;
+    Ok(Installed::Replaced { path, moved_to })
 }
 
 /// `nab skill install`: the target is always `~/.claude/skills/nab`.
