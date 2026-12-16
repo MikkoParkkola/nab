@@ -1196,6 +1196,7 @@ impl AcceleratedClient {
     /// The redirect loop of [`Self::request_safe`]: every hop is validated,
     /// then admitted by `gate`, then sent. `read_body` says whether the final
     /// body is read. The one-line notice about dropped headers goes to stderr.
+    #[cfg(test)]
     pub(crate) async fn request_safe_gated<V, R>(
         &self,
         url: &str,
@@ -1497,6 +1498,7 @@ impl AcceleratedClient {
     /// Vet the first URL of a request: the address it will connect to (the
     /// one the connection is pinned to). Through Tor only the scheme and an
     /// IP-literal host are checked, and no name is resolved here.
+    #[cfg(test)]
     pub(crate) fn validate_first_url(
         &self,
         url: &Url,
@@ -1505,8 +1507,8 @@ impl AcceleratedClient {
         self.validate_first_url_with(url, policy, None)
     }
 
-    /// [`Self::validate_first_url`] on the answer `lookup` prepared for the
-    /// name, when there is one.
+    /// Vets the first URL on the answer `lookup` prepared for the name, when
+    /// there is one.
     fn validate_first_url_with(
         &self,
         url: &Url,
@@ -1523,6 +1525,7 @@ impl AcceleratedClient {
     }
 
     /// Vet a redirect target the same way.
+    #[cfg(test)]
     pub(crate) fn validate_redirect_hop(
         &self,
         url: &Url,
@@ -1531,7 +1534,7 @@ impl AcceleratedClient {
         self.validate_redirect_hop_with(url, policy, None)
     }
 
-    /// [`Self::validate_redirect_hop`] on the answer `lookup` prepared.
+    /// Vets a redirect target on the answer `lookup` prepared.
     fn validate_redirect_hop_with(
         &self,
         url: &Url,
@@ -1816,9 +1819,12 @@ const LOOKUP_DEADLINE: Duration = ssrf::LOOKUP_DEADLINE;
 /// piles up threads; the SSRF check then runs on this very answer and the
 /// connection is pinned to the address that check approved: one lookup per
 /// hop, and the checked address is the dialled one.
+/// What a hop's lookup found: the name and port asked, and the answer.
+type Prepared = (String, u16, std::io::Result<Vec<SocketAddr>>);
+
 struct PreLookup {
     pool: Arc<tokio::sync::Semaphore>,
-    slot: std::sync::Mutex<Option<(String, u16, std::io::Result<Vec<SocketAddr>>)>>,
+    slot: std::sync::Mutex<Option<Prepared>>,
 }
 
 impl Default for PreLookup {
