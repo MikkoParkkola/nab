@@ -605,6 +605,7 @@ impl LoginFlow {
     async fn browser_login(&self, url: &str) -> Result<LoginResult> {
         use crate::browser::BrowserLogin;
 
+        ensure_https_for_replay(url)?;
         info!("Starting browser-based login for {}", url);
 
         // Connect to running Chrome instance
@@ -791,9 +792,14 @@ fn is_https(url: &str) -> bool {
 /// The browser's session cookies are replayed only to an https login URL:
 /// refused before the browser is touched.
 #[cfg(any(feature = "browser", test))]
-fn ensure_https_for_replay(_url: &str) -> Result<()> {
-    // Stub for the RED commit: today any scheme is accepted.
-    Ok(())
+fn ensure_https_for_replay(url: &str) -> Result<()> {
+    if is_https(url) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "Refusing to use the browser's session cookies: the login URL must be https, \
+         so the cookies are never sent over plain HTTP"
+    )
 }
 
 /// Where a secret-bearing form goes: the page the login started on, the

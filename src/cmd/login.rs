@@ -110,9 +110,11 @@ async fn attempt(
 }
 
 /// Fails with the login's own message unless the site accepted the login.
-fn ensure_login_succeeded(_result: &nab::LoginResult) -> Result<()> {
-    // Stub for the RED commit: today every result is reported as a success.
-    Ok(())
+fn ensure_login_succeeded(result: &nab::LoginResult) -> Result<()> {
+    if result.success {
+        return Ok(());
+    }
+    anyhow::bail!("{}", result.message)
 }
 
 /// Whether the login flow stopped because 1Password has no login saved for
