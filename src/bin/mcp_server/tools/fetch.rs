@@ -638,3 +638,56 @@ pub(crate) fn apply_diff_with_store(
     let has_diff = !output.starts_with("No changes") && !output.starts_with("First fetch");
     (output, has_diff)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool_with_budget(max_tokens: u64) -> FetchTool {
+        serde_json::from_value(serde_json::json!({
+            "url": "https://example.test/page",
+            "body": true,
+            "max_tokens": max_tokens,
+        }))
+        .expect("fetch tool arguments")
+    }
+
+    /// MIK-11379: with `max_tokens`, no field of the result carries more than
+    /// the budgeted text. The body preview used to come from the full page.
+    #[test]
+    fn a_budgeted_result_holds_no_uncapped_copy_of_the_page() {
+        let page: String = (0..60)
+            .map(|i| format!("Paragraph {i} {}\n\n", "alpha ".repeat(60)))
+            .collect();
+        let tool = tool_with_budget(100);
+
+        let result = tool
+            .finish_fetch(
+                String::new(),
+                &page,
+                200,
+                "text/html",
+                1.0,
+                &FetchDiagnosticMetadata::default(),
+            )
+            .expect("result");
+
+        let text: usize = result
+            .content
+            .iter()
+            .map(|block| match block {
+                rust_mcp_sdk::schema::ContentBlock::TextContent(t) => t.text.len(),
+                _ => 0,
+            })
+            .sum();
+        let structured = result.structured_content.as_ref().map_or(0, |map| {
+            serde_json::Value::Object(map.clone()).to_string().len()
+        });
+        // 100 tokens at four bytes each, plus a little room for the headers.
+        assert!(text <= 400 + 200, "text block holds {text} bytes");
+        assert!(
+            structured <= 400 + 1_500,
+            "structured holds {structured} bytes"
+        );
+    }
+}
