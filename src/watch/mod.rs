@@ -182,6 +182,8 @@ impl WatchManager {
         };
 
         storage::delete_watch(&self.storage_dir, id).context("delete watch file")?;
+        // A deleted watch leaves no "already reported" marker behind.
+        poller::forget_watch(id);
 
         // GC snapshot files no longer referenced by any watch.
         let still_referenced = self.all_snapshot_hashes().await;
@@ -270,11 +272,22 @@ impl WatchManager {
         info!("Polling {} due watches", due.len());
 
         let results = poller::poll_batch(due, &self.storage_dir, &self.snapshot_dir).await;
+        self.apply_results(results).await;
+    }
 
+    /// Write the results of a poll back to the table. A watch removed while
+    /// it was being polled is not brought back: the file its poll saved and
+    /// its disallowed marker go too.
+    async fn apply_results(&self, results: Vec<poller::PollResult>) {
         let mut table = self.watches.write().await;
         for result in results {
-            table.insert(result.id.clone(), result.updated_watch);
-            let _ = self.event_tx.send(result.event);
+            if table.contains_key(&result.id) {
+                table.insert(result.id.clone(), result.updated_watch);
+                let _ = self.event_tx.send(result.event);
+            } else {
+                let _ = storage::delete_watch(&self.storage_dir, &result.id);
+                poller::forget_watch(&result.id);
+            }
         }
     }
 
@@ -314,34 +327,18 @@ async fn initial_fetch(
     selector: Option<&str>,
     options: &WatchOptions,
 ) -> Result<(Option<String>, Option<String>, Option<WatchSnapshot>)> {
-    let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-        .user_agent(poller::WATCH_USER_AGENT)
-        .timeout(Duration::from_secs(30))
-        .build()?;
+    let resp = poller::registration_get(url).await?;
 
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .context("initial fetch failed")?;
-
-    if !resp.status().is_success() {
-        bail!("initial fetch returned HTTP {}", resp.status());
+    if !resp.status.is_success() {
+        bail!("initial fetch returned HTTP {}", resp.status);
+    }
+    if let Some(reason) = poller::incomplete_reason(&resp) {
+        bail!("initial fetch: {reason}");
     }
 
-    let etag = resp
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-
-    let last_modified = resp
-        .headers()
-        .get(reqwest::header::LAST_MODIFIED)
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-
-    let body = resp.bytes().await.context("read initial body")?;
+    let etag = poller::header_value(&resp.headers, "etag");
+    let last_modified = poller::header_value(&resp.headers, "last-modified");
+    let body = resp.body;
     let content = diff::extract_content(
         &String::from_utf8_lossy(&body),
         selector,
@@ -362,12 +359,11 @@ async fn load_initial_content(
     selector: Option<&str>,
     options: &WatchOptions,
 ) -> Result<String> {
-    let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-        .user_agent(poller::WATCH_USER_AGENT)
-        .timeout(Duration::from_secs(30))
-        .build()?;
-
-    let body = client.get(url).send().await?.bytes().await?;
+    let response = poller::registration_get(url).await?;
+    if let Some(reason) = poller::incomplete_reason(&response) {
+        bail!("initial fetch: {reason}");
+    }
+    let body = response.body;
 
     Ok(diff::extract_content(
         &String::from_utf8_lossy(&body),
@@ -387,6 +383,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mgr = Arc::new(WatchManager::with_storage_dir(dir.path().to_owned()).unwrap());
         (mgr, dir)
+    }
+
+    #[tokio::test]
+    async fn a_watch_removed_during_its_poll_is_not_brought_back() {
+        let (mgr, _dir) = manager_with_tmp();
+        let watch = Watch {
+            id: "gone0001".into(),
+            url: "https://x.test/p".into(),
+            selector: None,
+            interval_secs: 3600,
+            created_at: OffsetDateTime::now_utc(),
+            last_check_at: None,
+            last_change_at: None,
+            last_etag: None,
+            last_last_modified: None,
+            snapshots: vec![],
+            consecutive_errors: 0,
+            options: WatchOptions::default(),
+        };
+        // The poll's handler wrote the file; the watch left the table meanwhile.
+        storage::save_watch(&mgr.storage_dir, &watch).unwrap();
+        let result = poller::PollResult {
+            id: watch.id.clone(),
+            event: WatchEvent::Checked {
+                id: watch.id.clone(),
+                changed: false,
+            },
+            updated_watch: watch.clone(),
+        };
+        mgr.apply_results(vec![result]).await;
+        assert!(mgr.list().await.is_empty(), "the watch came back");
+        assert!(
+            storage::load_watch(&mgr.storage_dir, &watch.id).is_none(),
+            "its file came back"
+        );
     }
 
     #[test]

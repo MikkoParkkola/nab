@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><title>How the bench keeps tests honest - Bench Journal</title></head>
+<body>
+<header><nav><a href="/">Home</a> | <a href="/news">News</a> | <a href="/jobs">BENCH-NAV-ONLY careers</a></nav></header>
+<div class="layout">
+<article>
+<h1>How the bench keeps tests honest</h1>
+<p class="byline">By Bench Author</p>
+<p>BENCH-ARTICLE-MARKER: a regression test that talks to the live web fails for reasons that have nothing to do with the code under test, and the team learns to ignore red builds.</p>
+<p>A fixed set of synthetic pages, served from a local process, removes that noise. Each page carries one thing that only the right extractor can find, so a test that passes proves the extractor ran and not that a fallback happened to produce similar text.</p>
+<p>The second half of the idea is the proof of isolation: the whole suite runs in a network namespace that has a loopback interface and nothing else, so a request that tries to leave the machine cannot succeed and the test fails loudly.</p>
+<p>Taken together the two ideas turn a red test into a statement about the code and not about the weather on the internet, which is the only kind of red test worth reading carefully.</p>
+</article>
+<aside><h3>Related posts</h3><ul><li><a href="/a">BENCH-SIDEBAR-ONLY one</a></li><li><a href="/b">Two</a></li><li><a href="/c">Three</a></li></ul></aside>
+</div>
+<footer><p>Subscribe to the newsletter. All rights reserved.</p></footer>
+</body>
+</html>

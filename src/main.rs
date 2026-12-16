@@ -111,8 +111,9 @@ enum OverlayStyleArg {
 enum Commands {
     /// Fetch a URL (token-optimized output available)
     Fetch {
-        /// URL to fetch
-        url: String,
+        /// URL to fetch (not used with --batch)
+        #[arg(required_unless_present = "batch")]
+        url: Option<String>,
 
         /// Show response headers
         #[arg(short = 'H', long)]
@@ -157,6 +158,10 @@ enum Commands {
         /// Maximum output token envelope; returned markdown uses 80% for headroom
         #[arg(long)]
         max_output_tokens: Option<usize>,
+
+        /// Keep only the sections that match this query; the first section and any section that carries a diff marker always stay, and pages of three sections or fewer are shown whole
+        #[arg(long)]
+        focus: Option<String>,
 
         /// Add custom request headers (can be repeated: --add-header "Accept: application/json")
         #[arg(long = "add-header", action = clap::ArgAction::Append)]
@@ -211,9 +216,12 @@ enum Commands {
         ///
         /// X long-form Article URLs (`x.com/i/article/<id>`, and the same path on
         /// `twitter.com`) take this path automatically when their text is asked
-        /// for. Requires a build with the `browser` feature and a Chrome running
-        /// on `--remote-debugging-port=9222`; without the feature, fetching an
-        /// Article as text fails at once with that remedy.
+        /// for, unless a proxy, `--tor` or a proxy variable is set: the browser
+        /// would ignore it, so the article is then fetched like any page, and an
+        /// explicit `--render-dom` refuses. Requires a build with the `browser`
+        /// feature and a Chrome running on `--remote-debugging-port=9222`;
+        /// without the feature, a request that takes this path (no proxy set)
+        /// fails at once with that remedy.
         #[arg(long)]
         render_dom: bool,
 
@@ -248,7 +256,8 @@ enum Commands {
         /// Route through Tor (requires Tor daemon on localhost:9050).
         ///
         /// DNS resolution is also proxied (`socks5h://`) to prevent leaks.
-        /// Falls back to a direct connection with a warning if Tor is unavailable.
+        /// If the Tor client cannot be built, the fetch fails: it never falls
+        /// back to a direct connection.
         #[arg(long)]
         tor: bool,
 
@@ -274,6 +283,17 @@ enum Commands {
         #[arg(long)]
         no_transcribe: bool,
 
+        /// Do not separate speakers in a media transcript.
+        /// Speaker separation is on by default, so an interview comes out
+        /// attributed (speaker 1, speaker 2, ...). If the speaker model is
+        /// missing, nab prints a note and gives the transcript without
+        /// speakers. Expected speed on Apple Silicon: transcription about
+        /// 150x realtime (usually faster) and speaker separation about 120x
+        /// realtime, so a one-hour episode takes roughly 25 seconds to
+        /// transcribe and 30 more to separate speakers.
+        #[arg(long)]
+        no_diarize: bool,
+
         /// BCP-47 language hint for transcription (e.g. "fi", "en-US", "de").
         /// Defaults to auto-detection when omitted.
         #[arg(long)]
@@ -288,7 +308,9 @@ enum Commands {
         detect_labyrinth: bool,
 
         /// WAF challenge handling strategy: off, auto, replay, js, browser.
-        /// `auto` (default) detects WAF challenges and picks the best solver.
+        /// `auto` (default) detects a WAF challenge page that extracted to
+        /// almost nothing and renders it when a CDP endpoint is configured,
+        /// otherwise stops with the command to run next.
         #[arg(long, default_value = "auto")]
         waf_mode: String,
 
@@ -1055,6 +1077,7 @@ async fn run_cli() -> Result<()> {
                 max_body,
                 readability,
                 max_output_tokens,
+                focus,
                 add_headers,
                 auto_referer,
                 warmup_url,
@@ -1079,6 +1102,7 @@ async fn run_cli() -> Result<()> {
                 no_save,
                 no_ocr,
                 no_transcribe,
+                no_diarize,
                 language,
                 detect_labyrinth,
                 waf_mode,
@@ -1086,6 +1110,17 @@ async fn run_cli() -> Result<()> {
                 allow_private_ip,
                 ..
             } => {
+                // Clap requires a URL unless --batch is given. A URL together
+                // with --batch is ignored, as it always was, with a notice:
+                // scripts had to pass one before this release.
+                let url = match (url, &batch) {
+                    (Some(_), Some(_)) => {
+                        diag!("a URL with --batch is ignored; drop it");
+                        String::new()
+                    }
+                    (Some(url), None) => url,
+                    (None, _) => String::new(),
+                };
                 let ssrf_policy = nab::SsrfPolicy::from_env()
                     .with_allow_private(allow_private_ips)
                     .with_allowlist_entries(allow_private_ip.iter());
@@ -1101,6 +1136,7 @@ async fn run_cli() -> Result<()> {
                     links,
                     max_body,
                     max_output_tokens,
+                    focus,
                     custom_headers: add_headers,
                     auto_referer,
                     warmup_url,
@@ -1122,6 +1158,7 @@ async fn run_cli() -> Result<()> {
                     no_save,
                     no_ocr,
                     no_transcribe,
+                    no_diarize,
                     language,
                     detect_labyrinth,
                     waf_mode: waf_mode.parse().unwrap_or_default(),
@@ -1153,6 +1190,7 @@ async fn run_cli() -> Result<()> {
                     output_file: output,
                     max_body,
                     max_output_tokens,
+                    focus: None,
                     cdp_url,
                     headers_env,
                     wait_ms,
@@ -1162,6 +1200,10 @@ async fn run_cli() -> Result<()> {
                         force_readability: readability,
                         max_output_tokens,
                     },
+                    ssrf_policy: nab::SsrfPolicy::from_env(),
+                    reject_challenge: false,
+                    detect_labyrinth: false,
+                    proxy_setting: cmd::proxy_setting(None, false, cmd::proxy_env_var()),
                 };
                 cmd::cmd_browser(&cfg).await?;
             }

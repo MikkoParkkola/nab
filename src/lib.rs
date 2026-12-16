@@ -8,7 +8,9 @@
     clippy::cast_lossless,
     clippy::float_cmp
 )]
-// Test code may print with `eprintln!`; library code uses `diag!`.
+// Test code may print with `eprintln!`. Library code writes no diagnostics to
+// stderr; one that needs to defines a `diag!` (a `writeln!` to stderr whose
+// failed write is ignored), as the binaries do, since `eprintln!` panics then.
 #![cfg_attr(test, allow(clippy::disallowed_macros))]
 // Stdout belongs to the caller: library code does not use `println!`/`print!`
 // (they also panic when stdout cannot be written). Prompts go to stderr. The
@@ -37,19 +39,6 @@
 //!     Ok(())
 //! }
 //! ```
-
-/// Write a diagnostic line to stderr and ignore a failed write.
-///
-/// `eprintln!` panics when stderr cannot be written (a closed pipe, a full
-/// disk), which costs the command its output. A diagnostic is never worth that.
-/// Defined once per crate, unexported, so this adds no public API; `clippy.toml`
-/// bans `eprintln!` so the panicking form cannot come back.
-macro_rules! diag {
-    ($($arg:tt)*) => {{
-        use ::std::io::Write as _;
-        let _ = ::std::writeln!(::std::io::stderr(), $($arg)*);
-    }};
-}
 
 pub mod error;
 
@@ -91,6 +80,7 @@ pub mod render_proxy;
 /// command and the library's browser renders; used by nab itself only.
 #[doc(hidden)]
 pub mod render_session;
+pub mod robots;
 pub mod security;
 pub mod session;
 pub mod site;
@@ -134,12 +124,13 @@ pub use fingerprint::{
 };
 pub use form::{Form, parse_field_args};
 pub use http_client::{
-    AcceleratedClient, SafeFetchConfig, SafeFetchResponse, SafeRequestOptions, TOR_PROXY_URL,
+    AcceleratedClient, Redirects, Route, SafeFetchConfig, SafeFetchResponse, SafeRequestOptions,
+    TOR_PROXY_URL,
 };
 pub use http3_client::Http3Client;
 #[cfg(feature = "http3")]
 pub use http3_client::Http3Response;
-pub use login::{LoginFlow, LoginResult};
+pub use login::{LoginFlow, LoginResult, login_needs_saved_login};
 pub use mfa::{MfaHandler, MfaResult, MfaType, NotificationConfig, detect_mfa_type};
 pub use prefetch::{EarlyHintLink, EarlyHints, PrefetchManager, extract_link_hints};
 pub use session::{MAX_SESSIONS, SessionStore, get_session_dir};

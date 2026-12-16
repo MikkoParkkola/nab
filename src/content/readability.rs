@@ -17,7 +17,7 @@
 
 use std::sync::LazyLock;
 
-use scraper::{Html, Selector};
+use scraper::{ElementRef, Html, Selector};
 
 static H1_SELECTOR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("h1").expect("static h1 selector"));
@@ -96,6 +96,28 @@ pub enum ArticleSource {
 /// Returns `Some(Article)` if extraction succeeds, `None` if the page
 /// doesn't look like an article (e.g., homepage, search results).
 pub fn extract_article(html: &str, url: &str) -> Option<Article> {
+    let mut article = extract_article_marked(html, url)?;
+    // The markers belong to nab's own conversion; callers get plain text.
+    for text in [
+        &mut article.content_html,
+        &mut article.text_content,
+        &mut article.excerpt,
+    ] {
+        *text = super::md_blocks::strip_block_prefixes(text).into_owned();
+    }
+    Some(article)
+}
+
+/// [`extract_article`] with each code block's language marker still in front
+/// of its text, which the markdown conversion reads (the readability crate
+/// drops the class that carried the language).
+pub(crate) fn extract_article_marked(html: &str, url: &str) -> Option<Article> {
+    // The converter's marker characters never come from the page, and each
+    // code block becomes one text node: the readability crate deletes the
+    // whitespace-only text nodes inside `<pre>` otherwise.
+    let html = super::md_blocks::without_marker_chars(html);
+    let html = super::md_blocks::normalize_pre_blocks(&html);
+    let html = html.as_ref();
     if let Some(substack_result) = extract_substack_article(html) {
         tracing::debug!(
             "substack extraction: {} chars for {}",
@@ -143,10 +165,28 @@ pub fn extract_article(html: &str, url: &str) -> Option<Article> {
 /// Convert an extracted article into compact markdown.
 #[must_use]
 pub fn article_to_markdown(article: &Article) -> String {
-    let md = crate::content::html::html2md_parse(&article.content_html);
+    // Marker characters never come from the caller. nab's own pipeline keeps
+    // the markers `extract_article_marked` wrote and calls the raw converter.
+    let clean = Article {
+        title: article.title.clone(),
+        content_html: super::md_blocks::without_marker_chars(&article.content_html).into_owned(),
+        excerpt: article.excerpt.clone(),
+        text_content: article.text_content.clone(),
+        source: article.source,
+    };
+    super::md_blocks::restoring(|| article_to_markdown_raw(&clean))
+}
+
+/// [`article_to_markdown`] with code blocks still one-line placeholders: the
+/// trim and blank-line rebuild below would otherwise rewrite the code.
+pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
+    let first_block = super::md_blocks::block_count();
+    let md = crate::content::html::html2md_parse_raw(&article.content_html);
+    // The code this article stashed, counted even where a token got lost.
+    let owned = first_block..super::md_blocks::block_count();
     let lines: Vec<&str> = md
         .lines()
-        .map(str::trim)
+        .map(super::md_blocks::trim_line)
         .filter(|line| !line.is_empty())
         .collect();
     let md_result = lines.join("\n\n");
@@ -155,9 +195,12 @@ pub fn article_to_markdown(article: &Article) -> String {
     // article's plain text is significantly longer than the markdown output,
     // fall back to the plain text which preserves all content from the DOM.
     // Visible text only: `text_content` also holds script and style text,
-    // which the converter drops on purpose (MIK-9752).
+    // which the converter drops on purpose (MIK-9752). The plain text has no
+    // code blocks (it would flatten their lines), so an article that has one
+    // keeps the markdown. The markdown is measured with its code restored.
     let text = visible_text(&article.content_html);
-    if text.len() > md_result.len() + 100 {
+    let has_code = super::md_blocks::owned_count(&owned) > 0;
+    if !has_code && text.len() > super::md_blocks::restored_text(&md_result, &owned).len() + 100 {
         plain_text_to_markdown_blocks(&text)
     } else {
         md_result
@@ -341,6 +384,7 @@ fn strip_selected_noise(html: &str, selector: &Selector) -> String {
         document.select(selector).map(|el| el.id()).collect();
     crate::content::html::detach_nodes(&mut document, &excluded_ids);
     // The parser's serializer escapes text and attribute values (MIK-11329).
+    super::md_blocks::keep_pre_newlines(&mut document);
     document.root_element().inner_html()
 }
 
@@ -374,12 +418,11 @@ fn extract_with_readability_crate(html: &str, url: &str) -> Option<Article> {
         .trim()
         .to_string();
 
-    // For title, prefer h1 from extracted content over page title
-    let title = if let Some(h1_title) = extract_h1_from_html(&product.content) {
-        h1_title
-    } else {
-        product.title
-    };
+    // The one title resolver reads the page itself (the crate drops every h1
+    // from its content); then an h1 of the content, then the crate's title.
+    let title = heading_title(&Html::parse_document(html))
+        .or_else(|| extract_h1_from_html(&product.content))
+        .unwrap_or(product.title);
 
     Some(Article {
         title,
@@ -542,14 +585,124 @@ fn is_unlikely_candidate(element: &scraper::element_ref::ElementRef) -> bool {
         || combined.contains("comment")
 }
 
-/// Extract title from document (`<title>`, `<h1>`, or `OpenGraph`).
-fn extract_title(document: &Html) -> String {
-    // Try <h1> first
-    if let Some(h1) = document.select(&H1_SELECTOR).next() {
-        let title = h1.text().collect::<Vec<_>>().join(" ").trim().to_string();
-        if !title.is_empty() {
-            return title;
+/// Where a heading sits decides whether it can be the page title.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// Inside `article`, `main` or `role="main"`.
+    Article,
+    /// In navigation, an aside or a footer: never a title.
+    Chrome,
+    /// Anywhere else.
+    Other,
+}
+
+fn place_of(el: ElementRef<'_>) -> Place {
+    let mut in_article = false;
+    for ancestor in el.ancestors().filter_map(ElementRef::wrap) {
+        let name = ancestor.value().name();
+        if matches!(name, "nav" | "aside" | "footer") {
+            return Place::Chrome;
         }
+        in_article |=
+            matches!(name, "article" | "main") || ancestor.value().attr("role") == Some("main");
+    }
+    if in_article {
+        Place::Article
+    } else {
+        Place::Other
+    }
+}
+
+fn in_masthead(el: ElementRef<'_>) -> bool {
+    el.ancestors()
+        .filter_map(ElementRef::wrap)
+        .any(|a| a.value().name() == "header")
+}
+
+/// What a reader sees of `el`: permalink anchors left out, text nodes joined
+/// as they are (no space invented between neighbours), `<br>` as a space.
+fn shown_text(el: ElementRef<'_>) -> String {
+    let is_permalink = |a: &scraper::node::Element| {
+        a.name() == "a"
+            && a.classes()
+                .any(|c| matches!(c, "headerlink" | "anchor" | "permalink"))
+    };
+    let mut text = String::new();
+    for node in el.descendants() {
+        let hidden = node
+            .ancestors()
+            .filter_map(|a| a.value().as_element())
+            .any(is_permalink);
+        if hidden {
+            continue;
+        }
+        match node.value() {
+            scraper::Node::Text(chunk) => text.push_str(chunk),
+            scraper::Node::Element(e) if e.name() == "br" => text.push(' '),
+            _ => {}
+        }
+    }
+    normalize_whitespace(&text)
+}
+
+/// The text of a `<title>` before its first site-name separator.
+fn title_lead(document: &Html) -> Option<String> {
+    let full = shown_text(document.select(&TITLE_SELECTOR).next()?);
+    let cut = [" | ", " — ", " – ", " - ", " · "]
+        .iter()
+        .filter_map(|sep| full.find(sep))
+        .min();
+    Some(cut.map_or(full.clone(), |at| full[..at].to_string()))
+}
+
+/// The page's own title, as a heading: the one resolver for the article's
+/// `title` and for the `# Title` line nab puts on top of the markdown.
+/// Ranked, first match wins:
+/// 1. an `h1` inside the article (`article`, `main`, `role="main"`);
+/// 2. a heading of a `<header>` inside the article;
+/// 3. a `<header>` heading equal to the lead of the `<title>` tag, so site
+///    branding is not taken for the title;
+/// 4. any other `h1` that is outside navigation, asides, footers and headers.
+pub(crate) fn heading_title(document: &Html) -> Option<String> {
+    static HEADER_HEADING: LazyLock<Selector> = LazyLock::new(|| {
+        Selector::parse("header h1, header h2, header h3").expect("static header heading")
+    });
+    let non_empty = |el: ElementRef<'_>| Some(shown_text(el)).filter(|t| !t.is_empty());
+    let lead = title_lead(document);
+
+    let article_h1 = document
+        .select(&H1_SELECTOR)
+        .filter(|h| place_of(*h) == Place::Article)
+        .find_map(non_empty);
+    let article_header = || {
+        document
+            .select(&HEADER_HEADING)
+            .filter(|h| place_of(*h) == Place::Article)
+            .find_map(non_empty)
+    };
+    let branded_header = || {
+        document
+            .select(&HEADER_HEADING)
+            .filter(|h| place_of(*h) != Place::Chrome)
+            .filter_map(non_empty)
+            .find(|t| lead.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(t)))
+    };
+    let plain_h1 = || {
+        document
+            .select(&H1_SELECTOR)
+            .filter(|h| place_of(*h) == Place::Other && !in_masthead(*h))
+            .find_map(non_empty)
+    };
+    article_h1
+        .or_else(article_header)
+        .or_else(branded_header)
+        .or_else(plain_h1)
+}
+
+/// Extract title from document (a heading, `<title>`, or `OpenGraph`).
+fn extract_title(document: &Html) -> String {
+    if let Some(title) = heading_title(document) {
+        return title;
     }
 
     // Try <title>
@@ -619,6 +772,118 @@ mod tests {
             .next()
             .map(|p| p.text().collect::<String>());
         assert_eq!(pre_text.as_deref(), Some("<b>bold</b> & co"));
+    }
+
+    /// MIK-11333 review: one resolver for the title. The article's own `h1`
+    /// beats a masthead heading, a header heading may stand in when it repeats
+    /// the lead of the `<title>` tag, and text nodes join without a space.
+    #[test]
+    fn heading_title_ranks_the_articles_own_heading_first() {
+        let title_of = |html: &str| heading_title(&Html::parse_document(html));
+        assert_eq!(
+            title_of(
+                "<body><header><h1>Site</h1></header><main><h1>Real <span>T</span>itle</h1></main></body>"
+            )
+            .as_deref(),
+            Some("Real Title")
+        );
+        assert_eq!(
+            title_of(
+                "<head><title>Post | Site</title></head><body><header><h2>Site</h2></header><header><h2>Post</h2></header></body>"
+            )
+            .as_deref(),
+            Some("Post")
+        );
+        assert_eq!(
+            title_of("<body><nav><h1>Menu</h1></nav><div><h1>Plain</h1></div></body>").as_deref(),
+            Some("Plain")
+        );
+        assert_eq!(
+            title_of("<body><header><h1>Only masthead</h1></header></body>"),
+            None
+        );
+    }
+
+    /// MIK-11406: the public article converter takes no marker characters
+    /// from its caller; they would act as placeholders and move real code.
+    #[test]
+    fn article_to_markdown_ignores_marker_characters_in_the_article() {
+        let page = "<p>intro \u{FDD0}0\u{FDD1} text</p><pre>CODE = 1</pre><p>tail</p>";
+        let mut article = Article {
+            source: ArticleSource::Generic,
+            title: String::from("T"),
+            content_html: String::new(),
+            excerpt: String::new(),
+            text_content: String::new(),
+        };
+        article.content_html.push_str(page);
+        let markdown = article_to_markdown(&article);
+        assert!(
+            markdown.contains("intro \u{FFFD}0\u{FFFD} text"),
+            "{markdown:?}"
+        );
+        assert_eq!(markdown.matches("CODE = 1").count(), 1, "{markdown:?}");
+    }
+
+    /// MIK-11333 review: the language marker written in front of a code
+    /// block's text passes through the readability crate's parse and clean-up.
+    #[test]
+    fn a_code_language_survives_the_readability_crate() {
+        let words = "word ".repeat(60);
+        let html = format!(
+            "<html><body><article><h2>Heading</h2><p>{words}</p><pre><code class=\"language-rust\">fn a() {{\n    1\n}}\n</code></pre><p>{words}</p></article></body></html>"
+        );
+        let article = extract_article_marked(&html, "https://example.org/a").expect("article");
+        assert!(
+            article
+                .content_html
+                .contains("\u{FDD0}rust\u{FDD2}fn a() {\n    1\n}\n"),
+            "{}",
+            article.content_html
+        );
+    }
+
+    /// MIK-11333 review: an article that holds a code block never takes the
+    /// plain-text fallback, which would flatten the block's lines.
+    #[test]
+    fn an_article_with_code_keeps_its_fenced_block_in_the_markdown() {
+        let long_text = "word ".repeat(80);
+        let article = Article {
+            title: "T".into(),
+            content_html: format!(
+                "<p>{long_text}</p><pre><code class=\"language-rust\">fn a() {{\n    1\n}}\n</code></pre><p>{long_text}</p>"
+            ),
+            excerpt: String::new(),
+            text_content: String::new(),
+            source: ArticleSource::Generic,
+        };
+        let markdown = article_to_markdown(&article);
+        assert!(
+            markdown.contains("```rust\nfn a() {\n    1\n}\n```"),
+            "{markdown}"
+        );
+    }
+
+    /// MIK-11406: blank lines inside a code block are code, not separators.
+    /// The article rebuild drops empty lines and joins the rest with a blank
+    /// line; the fence interior must come out byte for byte.
+    #[test]
+    fn an_article_code_block_keeps_its_blank_lines_byte_for_byte() {
+        let long_text = "word ".repeat(80);
+        let article = Article {
+            title: "T".into(),
+            content_html: format!(
+                "<p>{long_text}</p><pre><code class=\"language-rust\">fn a() {{\n\n    1\n\n\n}}\n</code></pre><p>{long_text}</p>"
+            ),
+            excerpt: String::new(),
+            text_content: String::new(),
+            source: ArticleSource::Generic,
+        };
+        let markdown = article_to_markdown(&article);
+        assert!(
+            markdown.contains("```rust\nfn a() {\n\n    1\n\n\n}\n```"),
+            "{markdown}"
+        );
     }
 
     /// MIK-9752 review: indentation between elements is not text, so it

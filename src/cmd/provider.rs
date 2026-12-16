@@ -201,7 +201,15 @@ async fn install_from_url(url: &str, base_dir: &Path) -> Result<InstalledProvide
     let base_url = url.strip_suffix(".wasm").unwrap_or(url);
     let manifest_url = format!("{base_url}.manifest.toml");
 
-    let client = nab::tls::reqwest_builder(nab::tls::Alpn::Http1And2).build()?;
+    // Guarded (MIK-11358): the URL is the caller's, so a connection or redirect
+    // hop to a disallowed address is refused.
+    let guarded = nab::AcceleratedClient::new_guarded(
+        nab::SsrfPolicy::from_env(),
+        nab::Redirects::Follow,
+        &nab::Route::Environment,
+    )?;
+    guarded.check_url(&manifest_url)?;
+    let client = guarded.inner();
 
     let manifest_bytes = client
         .get(&manifest_url)

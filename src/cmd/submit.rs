@@ -1,7 +1,6 @@
 use anyhow::Result;
 
-use nab::AcceleratedClient;
-
+use super::fetch::build_client;
 use super::output::output_response;
 
 /// All parameters for a `nab submit` invocation.
@@ -15,10 +14,17 @@ pub struct SubmitConfig {
 pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     use nab::{Form, parse_field_args};
 
-    let client = AcceleratedClient::new()?;
+    // Every connection and redirect hop of this client is guarded, the form
+    // page's and the submit's; both URLs are refused up front with `nab
+    // fetch`'s message (MIK-11358). The opt-out is the environment's.
+    let client = build_client(false, None, false, &nab::SsrfPolicy::from_env())?;
+    client.check_url(&cfg.url)?;
 
     outln!("Fetching form page: {}", cfg.url);
-    let page_html = client.fetch_text(&cfg.url).await?;
+    let page_html = client
+        .fetch_text(&cfg.url)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:#}"))?;
 
     let mut forms = Form::parse_all(&page_html)?;
 
@@ -54,6 +60,8 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     form.merge_fields(&user_fields);
 
     let action_url = form.resolve_action(&cfg.url)?;
+    // The form's action comes from the page: refuse it here, before any POST.
+    client.check_url(&action_url)?;
     outln!("Submitting to: {action_url}");
 
     let form_data = form.encode_urlencoded();
@@ -73,9 +81,47 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
             .header("Content-Type", form.content_type())
             .body(form_data),
     };
-    let response = request.send().await?;
+    let response = request
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("{:#}", anyhow::Error::from(e)))?;
 
     output_response(response, cfg.show_headers).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(url: String) -> SubmitConfig {
+        SubmitConfig {
+            url,
+            field_args: Vec::new(),
+            csrf_from: None,
+            show_headers: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_form_page_on_loopback_is_refused_and_never_reached() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let error = cmd_submit(&config(format!("http://{addr}/form")))
+            .await
+            .expect_err("a loopback form page is refused");
+        assert!(format!("{error:#}").contains("denied range"), "{error:#}");
+        let reached =
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept()).await;
+        assert!(reached.is_err(), "the target was reached");
+    }
+
+    #[tokio::test]
+    async fn a_form_page_on_the_metadata_address_is_refused() {
+        let error = cmd_submit(&config("http://169.254.169.254/latest/".to_owned()))
+            .await
+            .expect_err("the metadata address is refused");
+        assert!(format!("{error:#}").contains("denied range"), "{error:#}");
+    }
 }

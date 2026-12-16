@@ -185,13 +185,22 @@ impl SiteProvider for GoogleWorkspaceProvider {
 
 /// Fetch a Google export URL and return the raw bytes.
 async fn fetch_export(export_url: &str, cookie_header: &str) -> Result<bytes::Bytes> {
-    let google_client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+    // Guarded like every nab client (MIK-11358): connections resolve through
+    // the SSRF policy and each redirect hop is checked.
+    let guard = crate::http_client::SsrfGuard::new(
+        crate::ssrf::SsrfPolicy::from_env(),
+        &crate::http_client::Route::Environment,
+    );
+    let builder = guard.apply(crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2));
+    let google_client = builder
         .gzip(true)
         .brotli(true)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             let url = attempt.url().to_string();
             if url.contains("accounts.google.com") || url.contains("/signin") {
                 attempt.stop()
+            } else if let Err(error) = guard.check_hop(attempt.url()) {
+                attempt.error(error)
             } else {
                 attempt.follow()
             }

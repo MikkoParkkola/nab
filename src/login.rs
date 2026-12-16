@@ -53,14 +53,14 @@ impl LoginFlow {
         self
     }
 
-    /// The preset login, else the best 1Password match for `url`.
+    /// The preset login, else the best exact-host 1Password match for `url`.
     fn resolve_login(&self, url: &str) -> Result<Option<SavedLogin>> {
         if let Some(ref login) = self.login {
             login.ensure_matched_for(url)?;
             return Ok(Some(login.clone()));
         }
         match self.one_password {
-            Some(ref op) => Ok(op.get_all_logins_for_url(url)?.into_iter().next()),
+            Some(ref op) => Ok(pick_login(op.get_all_logins_for_url(url)?)),
             None => Ok(None),
         }
     }
@@ -249,9 +249,7 @@ impl LoginFlow {
         if self.login.is_none() && self.one_password.is_none() {
             anyhow::bail!("1Password authentication required but not enabled");
         }
-        let login = self
-            .resolve_login(url)?
-            .context("No credentials found in 1Password for this URL")?;
+        let login = self.resolve_login(url)?.ok_or_else(no_saved_login)?;
         let credential = login.credential();
 
         info!("Found credential: {}", credential.title);
@@ -723,6 +721,31 @@ impl SecretTransport {
     }
 }
 
+/// The login flow found a form that needs a credential and 1Password has none
+/// saved for exactly this host.
+#[derive(Debug)]
+pub(crate) struct NoSavedLogin;
+
+impl std::fmt::Display for NoSavedLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No credentials found in 1Password for this URL")
+    }
+}
+
+impl std::error::Error for NoSavedLogin {}
+
+fn no_saved_login() -> anyhow::Error {
+    anyhow::Error::new(NoSavedLogin)
+}
+
+/// Whether `error` (or a cause) is the login flow's "no saved login for this host".
+#[must_use]
+pub fn login_needs_saved_login(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(<dyn std::error::Error>::is::<NoSavedLogin>)
+}
+
 fn is_https(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
 }
@@ -816,6 +839,13 @@ pub async fn login_with_password(
 
 mod secret_post;
 use secret_post::{fetch_login_page, post_secret};
+
+/// The login a lookup with no user confirmation may use: the first one saved
+/// for exactly the visited host. A parent-domain login reaches the flow only
+/// through [`LoginFlow::with_login`], after the caller asked the user.
+fn pick_login(logins: Vec<SavedLogin>) -> Option<SavedLogin> {
+    crate::auth::first_exact_login(logins)
+}
 
 /// Refuse to submit a password or OTP anywhere but the host the login started
 /// on, or over plain HTTP once the flow has used HTTPS: the credential was
@@ -926,6 +956,36 @@ mod tests {
     }
 
     #[test]
+    fn lookup_without_confirmation_never_picks_a_parent_domain_login() {
+        let login = |title: &str, check: HostCheck| {
+            let credential = Credential {
+                title: title.to_owned(),
+                username: None,
+                password: Some("secret".to_owned()),
+                url: None,
+                totp: None,
+                has_totp: false,
+                passkey_credential_id: None,
+            };
+            let host = host_of("https://gist.github.com").unwrap();
+            SavedLogin::new(credential, check, host, title.to_owned())
+        };
+        let parent = || HostCheck::Confirm {
+            saved_host: "github.com".to_owned(),
+            visited_host: "gist.github.com".to_owned(),
+        };
+        // Parent-only: nothing is used.
+        assert!(pick_login(vec![login("parent", parent())]).is_none());
+        // An exact row is used even when a parent row ranks ahead of it.
+        let chosen = pick_login(vec![
+            login("parent", parent()),
+            login("exact", HostCheck::Exact),
+        ])
+        .expect("exact login");
+        assert_eq!(chosen.credential().title, "exact");
+    }
+
+    #[test]
     fn credentials_are_only_submitted_to_the_login_host() {
         let login = "https://github.com/login";
         let check = |action| ensure_same_host(login, action, SecretTransport::of(login));
@@ -933,6 +993,30 @@ mod tests {
         assert!(check("https://evil.example/collect").is_err());
         assert!(check("https://api.github.com/session").is_err());
         assert!(check("http://github.com/session").is_err());
+    }
+
+    #[test]
+    fn the_flows_own_missing_login_error_is_recognised_through_context() {
+        // MIK-11345: the CLI asks about a parent-domain login only for this error.
+        let missing = no_saved_login();
+        assert!(login_needs_saved_login(&missing));
+        assert!(login_needs_saved_login(&missing.context("login failed")));
+        assert_eq!(
+            no_saved_login().to_string(),
+            "No credentials found in 1Password for this URL"
+        );
+        for other in [
+            "Failed to fetch the login page",
+            "1Password authentication required but not enabled",
+            "No credentials found in 1Password for this URL, said a page",
+        ] {
+            assert!(!login_needs_saved_login(&anyhow::anyhow!(other)), "{other}");
+        }
+        // An unrelated error whose text is exactly the missing-login message
+        // is not the flow's own error.
+        let lookalike = anyhow::anyhow!("No credentials found in 1Password for this URL");
+        assert!(!login_needs_saved_login(&lookalike));
+        assert!(!login_needs_saved_login(&lookalike.context("login failed")));
     }
 
     #[test]
@@ -1141,6 +1225,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_credential_post_that_cannot_connect_names_the_address_it_was_pinned_to() {
+        // A named session pins each approved hop to an address, so a refused
+        // connection can be blamed on it: the message says where nab went. The
+        // URL is an IP literal, never a DNS answer, so it is not blamed on a
+        // DNS filter. The connection must be direct: stand down under a proxy.
+        if crate::http_client::environment_proxies_loopback() {
+            return;
+        }
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let login = format!("http://{addr}/session");
+        let entry = crate::session::build_transient_entry(None, Some(&login)).unwrap();
+        let client = AcceleratedClient::from_test_session(&entry, addr).unwrap();
+        let mut target = SecretTarget {
+            login_url: &login,
+            action_url: login.clone(),
+            content_type: "application/x-www-form-urlencoded",
+            transport: SecretTransport::of(&login),
+        };
+        let error = post_secret(&client, &mut target, &[], "password=hunter2")
+            .await
+            .expect_err("nothing listens there");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&format!("connecting to {addr} failed")),
+            "{text}"
+        );
+        assert!(!text.contains("DNS filter"), "{text}");
+        // The password never appears in the message.
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    #[tokio::test]
     async fn the_otp_is_posted_into_its_field_and_a_repeat_challenge_fails() {
         let otp_page = r#"<form method="post" action="mfa">
             <input type="hidden" name="authenticity_token" value="t0k">
@@ -1319,32 +1437,124 @@ mod tests {
     }
 
     /// [`serve`] on a listener bound earlier, for routes that name its port.
+    /// It stops after an idle gap, so a flow that leaves this server and comes
+    /// back must not use it: that shape lives in [`HttpsHop`].
     fn serve_with(
         listener: tokio::net::TcpListener,
         routes: Vec<(&'static str, String)>,
     ) -> tokio::task::JoinHandle<(Vec<String>, Vec<String>)> {
-        use tokio::io::AsyncWriteExt;
-
         tokio::spawn(async move {
             let mut seen = Vec::new();
             let mut bodies = Vec::new();
             let wait = std::time::Duration::from_millis(500);
             while let Ok(Ok((mut socket, _))) = tokio::time::timeout(wait, listener.accept()).await
             {
-                let (head, body) = crate::tls::tests::read_request(&mut socket, wait).await;
-                let mut line = head.lines().next().unwrap_or_default().split(' ');
-                let (method, path) = (
-                    line.next().unwrap_or_default(),
-                    line.next().unwrap_or_default(),
-                );
-                seen.push(format!("{method} {path}"));
-                bodies.push(body);
-                if let Some((_, reply)) = routes.iter().find(|(p, _)| *p == path) {
-                    let _ = socket.write_all(reply.as_bytes()).await;
+                answer(&mut socket, &routes, &mut seen, &mut bodies).await;
+            }
+            (seen, bodies)
+        })
+    }
+
+    /// [`serve_with`] that keeps accepting until `stop` fires (or is dropped)
+    /// instead of after an idle gap. Only [`HttpsHop`] uses it.
+    fn serve_until(
+        listener: tokio::net::TcpListener,
+        routes: Vec<(&'static str, String)>,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) -> tokio::task::JoinHandle<(Vec<String>, Vec<String>)> {
+        tokio::spawn(async move {
+            let mut seen = Vec::new();
+            let mut bodies = Vec::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let Ok((mut socket, _)) = accepted else { break };
+                        answer(&mut socket, &routes, &mut seen, &mut bodies).await;
+                    }
+                    _ = &mut stop => break,
                 }
             }
             (seen, bodies)
         })
+    }
+
+    /// The shape "plain page, https hop, back to the plain page", once. It owns
+    /// both listeners and the plain server never stops on an idle gap, only
+    /// when the test calls [`HttpsHop::finish`]: a hop held for `delay` (a TLS
+    /// handshake on a loaded host) cannot make the return request go
+    /// unanswered. A test that needs this shape gets it only from here.
+    struct HttpsHop {
+        https_server: tokio::task::JoinHandle<(String, String)>,
+        plain_server: tokio::task::JoinHandle<(Vec<String>, Vec<String>)>,
+        stop: tokio::sync::oneshot::Sender<()>,
+    }
+
+    impl HttpsHop {
+        /// The login URL on the plain server, a client that trusts the https
+        /// server, and the fixture itself.
+        async fn start(delay: std::time::Duration) -> (String, AcceleratedClient, Self) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let back = format!("http://127.0.0.1:{port}/form");
+            let (https_port, builder, https_server) =
+                crate::tls::tests::https_login_server_after(delay, redirect("302 Found", &back))
+                    .await;
+            let hop = format!("https://localhost:{https_port}/hop");
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let plain_server = serve_until(
+                listener,
+                vec![
+                    ("/login", redirect("302 Found", &hop)),
+                    ("/form", page(LOGIN_FORM)),
+                    ("/session", page("<p>Welcome</p>")),
+                ],
+                stopped,
+            );
+            let url = format!("http://127.0.0.1:{port}/login");
+            let client = AcceleratedClient::from_test_builder(builder).unwrap();
+            let hop = Self {
+                https_server,
+                plain_server,
+                stop,
+            };
+            (url, client, hop)
+        }
+
+        /// Call after the login has finished: no further request is coming.
+        /// Asserts the https hop was reached, the plain server saw the login
+        /// page and the form page and nothing else, and no request body (a
+        /// password) reached the plain server.
+        async fn finish(self) {
+            let (https_head, _) = self.https_server.await.unwrap();
+            assert!(https_head.starts_with("GET /hop "), "{https_head}");
+            let _ = self.stop.send(());
+            let (seen, bodies) = self.plain_server.await.unwrap();
+            assert_eq!(seen, ["GET /login", "GET /form"]);
+            assert_eq!(bodies, ["", ""], "a body reached the plain server");
+        }
+    }
+
+    /// Reads one request from `socket`, records it, and writes the route's reply.
+    async fn answer(
+        socket: &mut tokio::net::TcpStream,
+        routes: &[(&'static str, String)],
+        seen: &mut Vec<String>,
+        bodies: &mut Vec<String>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let wait = std::time::Duration::from_millis(500);
+        let (head, body) = crate::tls::tests::read_request(socket, wait).await;
+        let mut line = head.lines().next().unwrap_or_default().split(' ');
+        let (method, path) = (
+            line.next().unwrap_or_default(),
+            line.next().unwrap_or_default(),
+        );
+        seen.push(format!("{method} {path}"));
+        bodies.push(body);
+        if let Some((_, reply)) = routes.iter().find(|(p, _)| *p == path) {
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
     }
 
     fn flow_for(url: &str) -> LoginFlow {
@@ -1894,31 +2104,25 @@ mod tests {
     async fn r2_an_https_hop_between_two_http_login_pages_keeps_the_password_on_https() {
         // http /login -> https /hop -> http /form: the form page and its
         // action are plain HTTP, but the flow passed through HTTPS.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let back = format!("http://127.0.0.1:{port}/form");
-        let (https_port, builder, https_server) =
-            crate::tls::tests::https_login_server(redirect("302 Found", &back)).await;
-        let hop = format!("https://localhost:{https_port}/hop");
-        let plain_server = serve_with(
-            listener,
-            vec![
-                ("/login", redirect("302 Found", &hop)),
-                ("/form", page(LOGIN_FORM)),
-                ("/session", page("<p>Welcome</p>")),
-            ],
-        );
-        let url = format!("http://127.0.0.1:{port}/login");
-        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+        let (url, client, hop) = HttpsHop::start(std::time::Duration::ZERO).await;
 
         let result = flow_using(&url, client, None).login(&url).await;
 
-        let (https_head, _) = https_server.await.unwrap();
-        assert!(https_head.starts_with("GET /hop "), "{https_head}");
-        let (seen, _) = plain_server.await.unwrap();
-        assert_eq!(seen, ["GET /login", "GET /form"]);
+        hop.finish().await;
         let message = result.expect_err("no password over HTTP").to_string();
         assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn mik11391_a_slow_https_hop_still_reaches_the_form_page() {
+        // The HTTPS hop holds its redirect for longer than the old plain
+        // fixture's 500 ms idle window, as a TLS handshake under load does.
+        let delay = std::time::Duration::from_millis(700);
+        let (url, client, hop) = HttpsHop::start(delay).await;
+
+        let _ = flow_using(&url, client, None).login(&url).await;
+
+        hop.finish().await;
     }
 
     #[tokio::test]
@@ -2006,33 +2210,28 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test]
-    async fn typed_g2_an_https_hop_between_two_http_pages_keeps_the_password_on_https() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let back = format!("http://127.0.0.1:{port}/form");
-        let (https_port, builder, https_server) =
-            crate::tls::tests::https_login_server(redirect("302 Found", &back)).await;
-        let hop = format!("https://localhost:{https_port}/hop");
-        let plain_server = serve_with(
-            listener,
-            vec![
-                ("/login", redirect("302 Found", &hop)),
-                ("/form", page(LOGIN_FORM)),
-                ("/session", page("<p>Welcome</p>")),
-            ],
-        );
-        let url = format!("http://127.0.0.1:{port}/login");
-        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+    /// A typed login through the shared http page, https hop, http page shape.
+    async fn typed_login_through_an_https_hop(delay: std::time::Duration) {
+        let (url, client, hop) = HttpsHop::start(delay).await;
 
         let result = login_with_password(client, &url, "me", "hunter2", None).await;
 
-        let (https_head, _) = https_server.await.unwrap();
-        assert!(https_head.starts_with("GET /hop "), "{https_head}");
-        let (seen, _) = plain_server.await.unwrap();
-        assert_eq!(seen, ["GET /login", "GET /form"]);
+        hop.finish().await;
         let message = result.expect_err("no password over HTTP").to_string();
         assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn typed_g2_an_https_hop_between_two_http_pages_keeps_the_password_on_https() {
+        typed_login_through_an_https_hop(std::time::Duration::ZERO).await;
+    }
+
+    /// MIK-11413: the hop outlasts the old plain fixture's 500 ms idle stop,
+    /// as a TLS handshake on a loaded host does. Deterministic: with the idle
+    /// stop in place the return request to /form is never answered.
+    #[tokio::test]
+    async fn mik11413_a_slow_https_hop_still_reaches_the_form_page_for_a_typed_login() {
+        typed_login_through_an_https_hop(std::time::Duration::from_millis(700)).await;
     }
 
     #[tokio::test]

@@ -625,6 +625,248 @@ pub fn validate_ip_with_policy(ip: IpAddr, policy: &SsrfPolicy) -> Result<(), Na
     Ok(())
 }
 
+/// The system lookup of `host`: a blocking `getaddrinfo`. Every name this
+/// module vets goes through here, so a test can stand in for the resolver
+/// (see [`test_lookup`]).
+pub(crate) fn blocking_lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    #[cfg(test)]
+    {
+        if let Some(answers) = test_lookup::answer(host, port) {
+            return Ok(answers);
+        }
+    }
+    Ok(format!("{host}:{port}").to_socket_addrs()?.collect())
+}
+
+/// How many name lookups may be in flight at once, process-wide. A lookup
+/// cannot be cancelled once started, so a dead resolver ties up at most this
+/// many threads; a request that cannot get a permit in time is refused.
+const LOOKUP_PERMITS: usize = 8;
+
+/// How long one name lookup may take, permit wait included: past it the name
+/// is refused.
+pub(crate) const LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The permits of the process-wide lookup pool.
+pub(crate) fn lookup_pool() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+    static POOL: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| {
+            std::sync::Arc::new(tokio::sync::Semaphore::new(LOOKUP_PERMITS))
+        });
+    &POOL
+}
+
+/// [`blocking_lookup`] off the async runtime, within `deadline`.
+///
+/// The lookup runs on its own detached thread, which owns one permit of
+/// `pool` until the lookup ends, not until the caller gives up: a timed-out
+/// lookup keeps its slot, and no thread starts without a permit. The thread is
+/// not a runtime task, so it never holds up runtime shutdown. A timeout, a
+/// missing permit in time or a lookup that ends without an answer is an
+/// error: the name is refused.
+pub(crate) async fn lookup_within(
+    pool: &std::sync::Arc<tokio::sync::Semaphore>,
+    host: String,
+    port: u16,
+    deadline: std::time::Duration,
+) -> std::io::Result<Vec<SocketAddr>> {
+    // A single absolute deadline spans the wait for a permit and the lookup.
+    // An answer that lands after it is refused even when the timer has not
+    // fired yet.
+    let until = tokio::time::Instant::now() + deadline;
+    let late = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("lookup timed out after {deadline:?}"),
+        )
+    };
+    let attempt = async {
+        let slot = take_permit(pool).await?;
+        if tokio::time::Instant::now() >= until {
+            return Err(late());
+        }
+        let found = start_lookup(slot, host, port)?
+            .await
+            .map_err(|_| std::io::Error::other("the lookup thread sent no answer"))?;
+        if tokio::time::Instant::now() >= until {
+            return Err(late());
+        }
+        found
+    };
+    tokio::time::timeout_at(until, attempt)
+        .await
+        .unwrap_or_else(|_| Err(late()))
+}
+
+/// One permit of `pool`, or an error when the pool has been closed.
+async fn take_permit(
+    pool: &std::sync::Arc<tokio::sync::Semaphore>,
+) -> std::io::Result<tokio::sync::OwnedSemaphorePermit> {
+    let owned = pool.clone();
+    owned
+        .acquire_owned()
+        .await
+        .map_err(|_| std::io::Error::other("no lookup permit can be had: the pool is closed"))
+}
+
+/// Runs the lookup on a detached thread that keeps `slot` until it ends, and
+/// returns where the answer will arrive. Dropping the receiver drops the
+/// answer; the thread still finishes and frees its slot.
+fn start_lookup(
+    slot: tokio::sync::OwnedSemaphorePermit,
+    host: String,
+    port: u16,
+) -> std::io::Result<tokio::sync::oneshot::Receiver<std::io::Result<Vec<SocketAddr>>>> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let worker = std::thread::Builder::new().name("nab-dns".to_owned());
+    worker.spawn(move || {
+        let _ = send.send(blocking_lookup(&host, port));
+        drop(slot);
+    })?;
+    Ok(receive)
+}
+
+/// [`resolve_and_validate_with_policy`] for async code: the name is looked up
+/// by [`lookup_within`] and the answer checked is the answer returned.
+///
+/// # Errors
+///
+/// As [`resolve_and_validate_with_policy`], and when the lookup misses its
+/// deadline.
+#[cfg(any(test, feature = "http3"))]
+pub(crate) async fn resolve_and_validate_within(
+    pool: &std::sync::Arc<tokio::sync::Semaphore>,
+    host: &str,
+    port: u16,
+    policy: &SsrfPolicy,
+    deadline: std::time::Duration,
+) -> Result<SocketAddr, NabError> {
+    // An address needs no lookup, so it takes no permit and no thread.
+    if let Some(checked) = literal_address(host, port, policy) {
+        return checked;
+    }
+    let answer = lookup_within(pool, host.to_owned(), port, deadline).await;
+    resolve_and_validate_with(host, port, policy, |_, _| answer)
+}
+
+/// Test seam for [`blocking_lookup`]: a name registered here is answered
+/// after a delay (a slow resolver) and its lookups are counted. Names are
+/// unique per test, so parallel tests do not see each other's.
+#[cfg(test)]
+pub(crate) mod test_lookup {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct Entry {
+        delay: Duration,
+        answers: Vec<std::net::IpAddr>,
+        lookups: Arc<std::sync::atomic::AtomicUsize>,
+        gate: Option<Gate>,
+    }
+
+    /// A lookup held until the test lets it go: it says when it has started
+    /// and when it has ended. A lookup nobody releases ends after 3 s, so a
+    /// failing test cannot hang.
+    #[derive(Clone, Default)]
+    pub(crate) struct Gate {
+        started: Arc<std::sync::atomic::AtomicBool>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+        released: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl Gate {
+        pub(crate) fn started(&self) -> bool {
+            self.started.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(crate) fn finished(&self) -> bool {
+            self.finished.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(crate) fn release(&self) {
+            *self.released.0.lock().unwrap() = true;
+            self.released.1.notify_all();
+        }
+
+        fn hold(&self) {
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let guard = self.released.0.lock().unwrap();
+            let _ = self
+                .released
+                .1
+                .wait_timeout_while(guard, Duration::from_secs(3), |released| !*released);
+            self.finished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    static TABLE: std::sync::LazyLock<Mutex<HashMap<String, Entry>>> =
+        std::sync::LazyLock::new(Default::default);
+
+    /// Registers `host`: its lookup sleeps `delay`, then answers `answers`.
+    /// Returns the counter of lookups made.
+    pub(crate) fn register(
+        host: &str,
+        delay: Duration,
+        answers: Vec<std::net::IpAddr>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        TABLE.lock().unwrap().insert(
+            host.to_owned(),
+            Entry {
+                delay,
+                answers,
+                lookups: Arc::clone(&lookups),
+                gate: None,
+            },
+        );
+        lookups
+    }
+
+    /// Registers `host` with a lookup that waits at its [`Gate`] until the
+    /// test releases it, then answers `answers`.
+    pub(crate) fn register_gated(host: &str, answers: Vec<std::net::IpAddr>) -> Gate {
+        let gate = Gate::default();
+        TABLE.lock().unwrap().insert(
+            host.to_owned(),
+            Entry {
+                delay: Duration::ZERO,
+                answers,
+                lookups: Arc::default(),
+                gate: Some(gate.clone()),
+            },
+        );
+        gate
+    }
+
+    pub(super) fn answer(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+        let (delay, answers, lookups, gate) = {
+            let table = TABLE.lock().unwrap();
+            let entry = table.get(host)?;
+            (
+                entry.delay,
+                entry.answers.clone(),
+                Arc::clone(&entry.lookups),
+                entry.gate.clone(),
+            )
+        };
+        lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(delay);
+        if let Some(gate) = gate {
+            gate.hold();
+        }
+        Some(
+            answers
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect(),
+        )
+    }
+}
+
 /// Resolves a hostname to IP addresses and validates each against the SSRF
 /// deny list (fully-locked-down default policy).
 ///
@@ -645,11 +887,20 @@ pub fn resolve_and_validate_with_policy(
     port: u16,
     policy: &SsrfPolicy,
 ) -> Result<SocketAddr, NabError> {
-    let addr_str = format!("{host}:{port}");
-    let addrs: Vec<SocketAddr> = addr_str
-        .to_socket_addrs()
-        .map_err(|e| NabError::SsrfBlocked(format!("DNS resolution failed for {host}: {e}")))?
-        .collect();
+    resolve_and_validate_with(host, port, policy, blocking_lookup)
+}
+
+/// [`resolve_and_validate_with_policy`] with the lookup passed in: the
+/// answers a caller already has (an async lookup it ran under a deadline)
+/// are the ones checked, so the checked addresses are the ones dialled.
+pub(crate) fn resolve_and_validate_with(
+    host: &str,
+    port: u16,
+    policy: &SsrfPolicy,
+    lookup: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+) -> Result<SocketAddr, NabError> {
+    let addrs = lookup(host, port)
+        .map_err(|e| NabError::SsrfBlocked(format!("DNS resolution failed for {host}: {e}")))?;
 
     if addrs.is_empty() {
         return Err(NabError::SsrfBlocked(format!(
@@ -692,26 +943,43 @@ pub fn validate_url(url: &Url) -> Result<SocketAddr, NabError> {
 /// Returns [`NabError::InvalidUrl`] when the URL has no host, [`NabError::SsrfBlocked`]
 /// when every candidate address is denied under `policy`.
 pub fn validate_url_with_policy(url: &Url, policy: &SsrfPolicy) -> Result<SocketAddr, NabError> {
+    validate_url_with_lookup(url, policy, blocking_lookup)
+}
+
+/// [`validate_url_with_policy`] with the name lookup passed in.
+pub(crate) fn validate_url_with_lookup(
+    url: &Url,
+    policy: &SsrfPolicy,
+    lookup: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+) -> Result<SocketAddr, NabError> {
     let host = url
         .host_str()
         .ok_or_else(|| NabError::InvalidUrl(format!("URL has no host: {url}")))?;
 
     let port = url.port_or_known_default().unwrap_or(443);
 
-    // Check if host is a raw IP address first (no DNS needed)
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        validate_ip_with_policy(ip, policy)?;
-        return Ok(SocketAddr::new(ip, port));
+    // A raw IP address, bare or in brackets (`[::ffff:127.0.0.1]`), needs no DNS.
+    if let Some(checked) = literal_address(host, port, policy) {
+        return checked;
     }
 
-    // Also check bracket-stripped IPv6 literals like [::ffff:127.0.0.1]
-    let stripped = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = stripped.parse::<IpAddr>() {
-        validate_ip_with_policy(ip, policy)?;
-        return Ok(SocketAddr::new(ip, port));
-    }
+    resolve_and_validate_with(host, port, policy, lookup)
+}
 
-    resolve_and_validate_with_policy(host, port, policy)
+/// The checked address of an IP-literal `host`, bare or in brackets; `None`
+/// for a name. The one place a literal is parsed and vetted, for the sync
+/// check and the async one.
+fn literal_address(
+    host: &str,
+    port: u16,
+    policy: &SsrfPolicy,
+) -> Option<Result<SocketAddr, NabError>> {
+    let ip: IpAddr = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .ok()?;
+    Some(validate_ip_with_policy(ip, policy).map(|()| SocketAddr::new(ip, port)))
 }
 
 /// Validates a redirect target URL against the SSRF deny list (fully-locked-down
@@ -782,9 +1050,7 @@ pub const RENDER_PAGE_LOCKDOWN: &str = "window.open = () => null; \
 /// Returns [`NabError::SsrfBlocked`] for a disallowed scheme, a denied address,
 /// or a name with at least one denied answer.
 pub(crate) fn validate_browser_request(url: &Url, policy: &SsrfPolicy) -> Result<(), NabError> {
-    browser_request_with_resolver(url, policy, |name, port| {
-        (name, port).to_socket_addrs().map(Iterator::collect)
-    })
+    browser_request_with_resolver(url, policy, blocking_lookup)
 }
 
 /// [`validate_browser_request`] with the DNS lookup passed in, so tests can
@@ -838,7 +1104,7 @@ pub fn validate_render_target(url: &Url, policy: &SsrfPolicy) -> Result<(), NabE
 }
 
 /// Fails unless every answer passes `policy`; an empty answer set fails too.
-fn check_every_answer(
+pub(crate) fn check_every_answer(
     name: &str,
     answers: &[SocketAddr],
     policy: &SsrfPolicy,

@@ -21,6 +21,7 @@ use scraper::Selector;
 use std::sync::LazyLock;
 
 use super::budget;
+use super::md_blocks;
 use super::quality;
 use super::readability;
 use super::spa_extract;
@@ -229,6 +230,7 @@ where
 /// The HTML pipeline: the markdown, and the headings it kept with their
 /// section emptied (see [`emptied_sections`]). The headings are only computed
 /// when the markdown came from this HTML, not from an SPA candidate or Jina.
+/// Code blocks are recovered one by one (see [`md_blocks::restore_code_blocks`]).
 fn convert_html_with_sources<S, F>(
     html: &str,
     url: Option<&str>,
@@ -240,6 +242,13 @@ where
     S: Fn(&str) -> Option<spa_extract::SpaCandidate>,
     F: Fn(&str) -> Option<String>,
 {
+    let spa_extractor = &spa_extractor;
+    let jina_fetcher = &jina_fetcher;
+    // The page is used as it is for SPA data, thin-content checks and the
+    // summary: hydration JSON may hold text that merely looks like a character
+    // reference. Only the conversion to markdown reads sanitised HTML.
+    // One table of code blocks per attempt; it is gone when the attempt ends.
+    let _scope = md_blocks::Scope::enter();
     // Try SPA data extraction first (Next.js, Nuxt, etc.)
     let spa_candidate = if options.allow_spa_extraction {
         // A blank SPA result, whatever extractor produced it, is a miss (see `render_with_origin`).
@@ -269,35 +278,47 @@ where
 
     // Pre-strip noise before readability to prevent non-article content
     // from dominating the scoring.
-    let cleaned_html = strip_page_noise(html);
-
+    // The converter's marker characters never come from the page.
+    let cleaned_html = strip_page_noise(&md_blocks::without_marker_chars(html));
+    // The readability crate deletes whitespace-only text nodes, also inside
+    // `<pre>`; the readability extractor collapses each code block to one
+    // text node first (see `readability::extract_article`).
     // Try readability extraction with real URL (or fallback placeholder)
     let effective_url = url.unwrap_or("https://example.com");
-    let readability = readability::extract_article(&cleaned_html, effective_url)
-        .map(|article| (readability::article_to_markdown(&article), article.source));
+    // Each candidate is cleaned while its code is still placeholders, so the
+    // sizes below measure the text the reader would get.
+    let readability_start = md_blocks::block_count();
+    let readability =
+        readability::extract_article_marked(&cleaned_html, effective_url).map(|article| {
+            (
+                clean_markdown_noise(&readability::article_to_markdown_raw(&article)),
+                article.source,
+            )
+        });
 
     // Direct html2md on cleaned HTML (preserves tables, lists, etc.)
-    let direct_md = html_to_markdown(&cleaned_html);
-    let direct_exceeds_budget = options.max_output_tokens.is_some_and(|max_tokens| {
-        max_tokens > 0 && budget::estimate_tokens(&direct_md) > max_tokens
-    });
-    if direct_exceeds_budget {
-        tracing::debug!(
-            direct_tokens = budget::estimate_tokens(&direct_md),
-            max_tokens = ?options.max_output_tokens,
-            "output token budget triggered readability preference"
-        );
-    }
+    let direct_start = md_blocks::block_count();
+    let direct_md = clean_markdown_noise(&html_to_markdown_raw(&cleaned_html));
+    // Each conversion owns the code blocks it stashed; only the picked one's
+    // blocks are restored below.
+    let readability_blocks = readability_start..direct_start;
+    let direct_blocks = direct_start..md_blocks::block_count();
+    // Sizes are measured on the markdown as it will be, code included.
+    let direct_len = md_blocks::restored_text(&direct_md, &direct_blocks).len();
+    let direct_exceeds_budget =
+        exceeds_token_budget(&direct_md, direct_blocks.clone(), options.max_output_tokens);
     let prefer_readability = options.force_readability || direct_exceeds_budget;
 
-    let readability_len = readability.as_ref().map(|(md, _)| md.len());
+    let readability_len = readability
+        .as_ref()
+        .map(|(md, _)| md_blocks::restored_text(md, &readability_blocks).len());
     let readability_source = readability.as_ref().map(|(_, source)| *source);
     let pick = pick_html_result_for_page(
         html,
         HtmlSelection {
             readability_len,
             readability_source,
-            direct_len: direct_md.len(),
+            direct_len,
             prefer_readability,
             nextjs_metadata_only: false,
         },
@@ -308,18 +329,19 @@ where
         pick = ?pick,
         readability_len,
         readability_source = ?readability_source,
-        direct_len = direct_md.len(),
+        direct_len,
         spa_source = ?spa_candidate.as_ref().map(|spa| spa.source),
         spa_len = spa_candidate.as_ref().map(|spa| spa.text.len()),
         "html selection"
     );
-    let markdown = match (pick, readability) {
-        (HtmlPick::Readability, Some((r_md, _))) => r_md,
-        _ => direct_md,
+    let (markdown, owned) = match (pick, readability) {
+        (HtmlPick::Readability, Some((r_md, _))) => (r_md, readability_blocks),
+        _ => (direct_md, direct_blocks),
     };
 
-    // Post-process: strip markdown noise from html2md output
-    let markdown = clean_markdown_noise(&markdown);
+    // Post-process: strip markdown noise from html2md output, then put the
+    // code blocks back; from here on the markdown is the text the reader gets.
+    let markdown = md_blocks::restore_code_blocks(&markdown, owned);
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
@@ -341,7 +363,7 @@ where
         );
 
         // Opt-in fallback: Jina reader can render JS-heavy pages.
-        if let Some(jina_md) = jina_recovery(&options, url, &jina_fetcher) {
+        if let Some(jina_md) = jina_recovery(&options, url, jina_fetcher) {
             return (jina_md, Vec::new());
         }
 
@@ -353,7 +375,11 @@ where
     // when structured extraction is allowed. After the thin check, so a
     // summary never hides that the body was not captured.
     let markdown = summary_if_empty(markdown, html, options.allow_spa_extraction);
-
+    let markdown = if replaced_by_spa {
+        markdown
+    } else {
+        with_page_title(markdown, &cleaned_html)
+    };
     let emptied = if replaced_by_spa {
         Vec::new()
     } else {
@@ -469,7 +495,9 @@ fn pick_html_result(selection: HtmlSelection) -> HtmlPick {
         return HtmlPick::Direct;
     };
     if len < MIN_READABILITY_LEN {
-        return if len > selection.direct_len {
+        // An explicit preference holds for any non-empty article: cleaning
+        // can cut a real article below the automatic minimum.
+        return if len > selection.direct_len || (selection.prefer_readability && len > 0) {
             HtmlPick::Readability
         } else {
             HtmlPick::Direct
@@ -848,6 +876,7 @@ fn rebuild_document_excluding(
     if !detach_nodes(&mut document, exclude) {
         return original_html.to_string();
     }
+    md_blocks::keep_pre_newlines(&mut document);
     document.html()
 }
 
@@ -927,7 +956,8 @@ pub fn strip_noise_sections(html: &str) -> String {
 /// fallback is always valid and cannot fail to parse.
 #[must_use]
 pub fn strip_comment_sections(html: &str) -> String {
-    let document = scraper::Html::parse_document(html);
+    let mut document = scraper::Html::parse_document(html);
+    md_blocks::keep_pre_newlines(&mut document);
 
     // We can't mutate the scraper DOM, so we serialize element HTML of everything
     // EXCEPT comment containers, then reconstruct a valid document.
@@ -1055,6 +1085,27 @@ fn join_split_links(md: &str) -> String {
     out
 }
 
+/// Whether `markdown` (code blocks still tokens) is over the output token
+/// budget once its code is restored; `None` or 0 means no budget.
+fn exceeds_token_budget(
+    markdown: &str,
+    owned: std::ops::Range<usize>,
+    max_tokens: Option<usize>,
+) -> bool {
+    let Some(max_tokens) = max_tokens.filter(|max| *max > 0) else {
+        return false;
+    };
+    let tokens = budget::estimate_tokens(&md_blocks::restored_text(markdown, &owned));
+    if tokens > max_tokens {
+        tracing::debug!(
+            direct_tokens = tokens,
+            max_tokens,
+            "output token budget triggered readability preference"
+        );
+    }
+    tokens > max_tokens
+}
+
 /// Strip common markdown noise produced by html2md.
 ///
 /// Removes artefacts that are technically valid markdown but carry no useful
@@ -1069,38 +1120,7 @@ fn join_split_links(md: &str) -> String {
 fn clean_markdown_noise(md: &str) -> String {
     join_split_links(md)
         .lines()
-        .map(|line| {
-            let mut cleaned = line.to_string();
-
-            // Remove inline base64 data URIs: ![alt](data:...) or ![](data:...)
-            while let Some(start) = cleaned.find("![") {
-                // Find the matching ](data:
-                let after_bang = &cleaned[start + 2..];
-                if let Some(paren) = after_bang.find("](data:") {
-                    // Find the closing )
-                    let data_start = start + 2 + paren + 2; // past ](
-                    if let Some(close) = cleaned[data_start..].find(')') {
-                        let end = data_start + close + 1;
-                        cleaned = format!("{}{}", &cleaned[..start], &cleaned[end..]);
-                        continue;
-                    }
-                }
-                break;
-            }
-
-            // Remove empty link artefacts: [](url) — no link text, just icon wrappers
-            while let Some(start) = cleaned.find("[](") {
-                if let Some(close) = cleaned[start + 3..].find(')') {
-                    let end = start + 3 + close + 1;
-                    let replacement = &cleaned[end..];
-                    cleaned = format!("{}{}", cleaned[..start].trim_end(), replacement);
-                    continue;
-                }
-                break;
-            }
-
-            cleaned
-        })
+        .map(clean_line)
         .filter(|l| {
             let trimmed = l.trim();
             // Drop lines that are entirely base64 data or became empty after cleaning
@@ -1110,6 +1130,41 @@ fn clean_markdown_noise(md: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// One line without its base64 data images and empty links, in one pass:
+/// kept spans are copied to the output once, each removal moves the cursor on.
+fn clean_line(line: &str) -> String {
+    // Inline base64 data URIs: ![alt](data:...) or ![](data:...)
+    let mut without_data = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("![") {
+        let Some(paren) = rest[start + 2..].find("](data:") else {
+            break;
+        };
+        let data_start = start + 2 + paren + 2; // past ](
+        let Some(close) = rest[data_start..].find(')') else {
+            break;
+        };
+        without_data.push_str(&rest[..start]);
+        rest = &rest[data_start + close + 1..];
+    }
+    without_data.push_str(rest);
+
+    // Empty link artefacts: [](url), no link text, just icon wrappers. The
+    // space in front of a removed one goes with it.
+    let mut cleaned = String::with_capacity(without_data.len());
+    let mut rest = without_data.as_str();
+    while let Some(start) = rest.find("[](") {
+        let Some(close) = rest[start + 3..].find(')') else {
+            break;
+        };
+        cleaned.push_str(&rest[..start]);
+        cleaned.truncate(cleaned.trim_end().len());
+        rest = &rest[start + 3 + close + 1..];
+    }
+    cleaned.push_str(rest);
+    cleaned
 }
 
 /// Recover a thin page through the Jina reader. Only when the options allow it
@@ -1641,6 +1696,7 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
         }));
         line.append_id(date);
     }
+    md_blocks::keep_pre_newlines(&mut document);
     std::borrow::Cow::Owned(document.html())
 }
 
@@ -1650,17 +1706,35 @@ fn strip_page_chrome(html: &str) -> std::borrow::Cow<'_, str> {
 /// in markdown for a reader. JSON-LD stays in the HTML for structured
 /// extraction, which reads it before conversion.
 pub(crate) fn html2md_parse(html: &str) -> String {
-    html2md::parse_html_custom(html, &handlers())
+    let html = md_blocks::without_marker_chars(html);
+    md_blocks::restoring(|| html2md_parse_raw(&html))
 }
 
-type Handlers = std::collections::HashMap<String, Box<dyn html2md::TagHandlerFactory>>;
+/// [`html2md_parse`] with each code block still a one-line placeholder, so the
+/// line-based clean-ups after it cannot trim, drop or merge the code. Callers
+/// run [`md_blocks::restore_code_blocks`] on their final markdown.
+pub(crate) fn html2md_parse_raw(html: &str) -> String {
+    md_blocks::reset_sibling_index();
+    let md = html2md::parse_html_custom(html, &handlers());
+    md_blocks::reset_sibling_index();
+    md
+}
+
+pub(crate) type Handlers = std::collections::HashMap<String, Box<dyn html2md::TagHandlerFactory>>;
 
 /// The tag handlers every conversion uses, including the cells of data tables.
-fn handlers() -> Handlers {
+pub(crate) fn handlers() -> Handlers {
     let mut custom: Handlers = std::collections::HashMap::new();
     custom.insert("img".into(), Box::new(|| MarkdownImage));
     for tag in ["script", "style"] {
         custom.insert(tag.into(), Box::new(|| Dropped));
+    }
+    custom.insert("pre".into(), Box::new(|| md_blocks::CodeBlock));
+    for (tag, level) in [("h3", 3), ("h4", 4), ("h5", 5), ("h6", 6)] {
+        custom.insert(tag.into(), Box::new(move || md_blocks::Heading { level }));
+    }
+    for tag in ["b", "strong", "i", "em"] {
+        custom.insert(tag.into(), Box::new(md_blocks::Emphasis::default));
     }
     custom.insert("table".into(), Box::new(TableOut::default));
     custom.insert("tr".into(), Box::new(|| RowEnd));
@@ -1861,16 +1935,50 @@ impl html2md::TagHandler for Dropped {
 /// common web boilerplate (cookie notices, navigation, privacy footers)
 /// and collapse excessive whitespace.
 pub fn html_to_markdown(html: &str) -> String {
-    let md = html2md_parse(html);
+    let html = md_blocks::without_marker_chars(html);
+    md_blocks::restoring(|| html_to_markdown_raw(&html))
+}
+
+/// [`html_to_markdown`] with code blocks still placeholders (see
+/// [`html2md_parse_raw`]); the pipeline restores them after its own clean-ups.
+fn html_to_markdown_raw(html: &str) -> String {
+    let md = html2md_parse_raw(html);
 
     let lines: Vec<&str> = md
         .lines()
-        .map(str::trim)
+        .map(md_blocks::trim_line)
         .filter(|l| !l.is_empty())
         .filter(|l| !is_boilerplate(l))
         .collect();
 
     lines.join("\n")
+}
+
+/// `markdown` with the page's own title as a `# ` heading on top, unless a
+/// heading with the same text is already there (MIK-11333). The readability
+/// crate deletes every `h1` and `header`, so the title often goes missing.
+fn with_page_title(markdown: String, cleaned_html: &str) -> String {
+    if markdown.trim().is_empty() {
+        return markdown;
+    }
+    let Some(title) = page_title(cleaned_html) else {
+        return markdown;
+    };
+    let key = heading_key(&normalize_heading(&strip_inline_markdown(&title)));
+    let no_sidebars = std::collections::HashSet::new();
+    if markdown_heading_sections(&markdown, &no_sidebars)
+        .iter()
+        .any(|(heading, _)| *heading == key)
+    {
+        return markdown;
+    }
+    format!("# {title}\n\n{markdown}")
+}
+
+/// The page's visible title, from the one resolver the extractor also uses
+/// ([`readability::heading_title`]).
+fn page_title(html: &str) -> Option<String> {
+    readability::heading_title(&scraper::Html::parse_document(html))
 }
 
 /// Returns `true` if a line looks like web boilerplate.
@@ -2074,19 +2182,33 @@ fn markdown_heading_sections(
     let is_rule =
         |line: &str| line.len() >= 3 && line.chars().all(|c| matches!(c, '-' | '*' | '_' | ' '));
     let mut sections: Vec<(String, bool)> = Vec::new();
-    let mut in_fence = false;
+    // The opening fence's character and length while inside a fence: only a
+    // fence of that character, at least as long, with nothing after it, ends it.
+    let mut open_fence: Option<(char, usize)> = None;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         i += 1;
-        if line.starts_with("```") || line.starts_with("~~~") {
-            in_fence = !in_fence;
+        let fence_char = line.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let fence_len = fence_char.map_or(0, |c| line.chars().take_while(|x| *x == c).count());
+        if let Some(c) = fence_char.filter(|_| fence_len >= 3) {
+            match open_fence {
+                None => open_fence = Some((c, fence_len)),
+                Some((open_c, open_len))
+                    if open_c == c
+                        && fence_len >= open_len
+                        && line.trim_start_matches(c).is_empty() =>
+                {
+                    open_fence = None;
+                }
+                Some(_) => {}
+            }
             if let Some(last) = sections.last_mut() {
                 last.1 = true;
             }
             continue;
         }
-        if !in_fence {
+        if open_fence.is_none() {
             let heading = atx_heading_text(line).map(|text| (text, 0)).or_else(|| {
                 if line.is_empty() || is_underline(line) || is_rule(line) {
                     return None;
@@ -3527,6 +3649,16 @@ mod tests {
     }
 
     #[test]
+    fn heading_scan_follows_the_opening_fence() {
+        // A shorter fence line inside a longer fence does not end it, so the
+        // `##` line inside is code, not a heading.
+        let md = "## A\n\ntext one\n\n````\n```\n## inside\n````\n\n## B\n\ntext two\n";
+        let sections = super::markdown_heading_sections(md, &std::collections::HashSet::new());
+        let names: Vec<&str> = sections.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["A", "B"]);
+    }
+
+    #[test]
     fn nested_excluded_nodes_are_dropped_once() {
         let html = "<html><body><p>keep</p><details><summary>s</summary><div><details><p>deep</p></details>outer-text</div></details><div><details><p>side</p></details></div></body></html>";
         let out = strip_hidden_sections(html);
@@ -4345,6 +4477,60 @@ mod tests {
         assert_eq!(pick_html_result_for_page(plain, sel), HtmlPick::Direct);
     }
 
+    /// MIK-11406: an explicit readability preference holds for any non-empty
+    /// article, also one that cleaning cut below the automatic minimum.
+    #[test]
+    fn a_preferred_article_cut_below_the_minimum_still_wins() {
+        let mut sel = selection(10, 5_000, ArticleSource::Generic);
+        sel.prefer_readability = true;
+        assert_eq!(pick_html_result(sel), HtmlPick::Readability);
+        // An article cleaned down to nothing has nothing to prefer.
+        sel.readability_len = Some(0);
+        assert_eq!(pick_html_result(sel), HtmlPick::Direct);
+    }
+
+    /// MIK-11406: the cleaner makes one pass per line. A line dense with
+    /// artefacts used to be copied once per removal, so four times the
+    /// artefacts took sixteen times as long. No absolute time is asserted
+    /// (a loaded machine would flake): only that growth stays near linear.
+    #[test]
+    fn a_line_of_artefacts_is_cleaned_in_one_pass() {
+        fn best_of_three(count: usize) -> std::time::Duration {
+            let line = format!(
+                "keep {} text ![](data:image/png;base64,AAAA) end",
+                "[](x)".repeat(count)
+            );
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    let cleaned = clean_markdown_noise(&line);
+                    let took = started.elapsed();
+                    assert_eq!(cleaned, "keep text  end");
+                    took
+                })
+                .min()
+                .expect("three runs")
+        }
+        let small = best_of_three(25_000);
+        let large = best_of_three(100_000);
+        // Linear is about 4x, the old loop about 16x; 10x is the line, with
+        // a floor so a very fast small run cannot fail it by noise.
+        assert!(
+            large < small * 10 + std::time::Duration::from_millis(50),
+            "25k took {small:?}, 100k took {large:?}"
+        );
+    }
+
+    /// MIK-11406, a decision on record: the cleaner no longer re-scans the
+    /// seam where a removal joins two parts. A `!` before a removed data
+    /// image and a `[](data:` after it used to join into a second data image
+    /// and vanish; now the second one is removed as an empty link and the
+    /// `!` stays.
+    #[test]
+    fn removal_seams_are_not_rescanned() {
+        assert_eq!(clean_markdown_noise("!![](data:a)[](data:b)"), "!");
+    }
+
     #[test]
     fn near_empty_readability_still_falls_back_to_direct() {
         // Unchanged rule: under 50 bytes and shorter than direct.
@@ -4580,6 +4766,30 @@ mod emptied_section_tests {
             |_| spa.cloned(),
             |_| jina.map(str::to_string),
         )
+    }
+
+    /// MIK-11406: SPA data is read from the page as it is. Hydration JSON may
+    /// hold text that only looks like a numeric character reference, and the
+    /// marker scrubbing must not rewrite it.
+    #[test]
+    fn spa_extraction_sees_the_original_html() {
+        let html = format!(
+            "<html><body><script id=\"__NEXT_DATA__\" type=\"application/json\">{{\"note\":\"literal &#64976a text\"}}</script>{}</body></html>",
+            paragraphs()
+        );
+        let seen = std::cell::RefCell::new(String::new());
+        let (markdown, _) = convert_html_with_sources(
+            &html,
+            None,
+            HtmlConversionOptions::default(),
+            |page: &str| {
+                *seen.borrow_mut() = page.to_string();
+                None
+            },
+            |_: &str| None,
+        );
+        assert!(seen.borrow().contains("literal &#64976a text"), "scrubbed");
+        assert!(!markdown.contains('\u{FDD0}'), "{markdown:?}");
     }
 
     fn paragraphs() -> String {
