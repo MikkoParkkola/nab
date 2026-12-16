@@ -278,3 +278,30 @@ fn a_failed_write_leaves_the_old_file_in_place() {
         assert_eq!(seen, want, "the order is write the temp file, then rename");
     }
 }
+
+/// A FIFO (or any other special file) at the skill path is refused by path;
+/// opening it would block, so the install runs on a thread with a deadline.
+#[cfg(unix)]
+#[test]
+fn a_special_file_at_the_skill_path_is_refused_not_opened() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(folder(home.path())).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(skill(home.path()))
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo");
+    let path = home.path().to_path_buf();
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(install_into(&path, NEW, true).map_err(|e| e.to_string()));
+    });
+    let result = answer
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the install returned instead of blocking on the FIFO");
+    let error = result.expect_err("a FIFO is not a regular file");
+    assert!(
+        error.contains(&skill(home.path()).display().to_string()),
+        "{error}"
+    );
+}

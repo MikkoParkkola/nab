@@ -451,6 +451,17 @@ mod skill_tests {
     }
 
     #[tokio::test]
+    async fn an_unknown_skill_uri_reads_as_invalid_params() {
+        for uri in ["skill://nab/other.md", "skill://nope/SKILL.md", "skill://"] {
+            let answer = ask("resources/read", json!({ "uri": uri })).await;
+            assert_eq!(answer["error"]["code"], -32602, "{uri}: {answer}");
+        }
+        // Another scheme keeps the answer it always had.
+        let other = ask("resources/read", json!({ "uri": "nab://nope" })).await;
+        assert_eq!(other["error"]["code"], -32601, "{other}");
+    }
+
+    #[tokio::test]
     async fn resources_read_returns_the_exact_skill_bytes() {
         let answer = ask("resources/read", json!({ "uri": SKILL_URI })).await;
         let item = &answer["result"]["contents"][0];

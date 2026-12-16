@@ -173,6 +173,13 @@ fn the_exit_status_for_every_config_and_skill_combination() {
                         "{case}: names the way forward: {said}"
                     );
                 }
+                if config == "broken" && not_replaced {
+                    assert!(said.contains("parse"), "{case}: the config error: {said}");
+                    assert!(
+                        said.contains("was not replaced"),
+                        "{case}: the skill error is not dropped: {said}"
+                    );
+                }
                 if config == "present" && !force {
                     assert!(said.contains("already installed"), "{case}: {said}");
                 }

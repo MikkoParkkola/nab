@@ -85,6 +85,15 @@ fn skill_over_stdio() -> Check {
         .as_ref()
         .ok_or("no answer for an unknown skill")?;
     check::jsonrpc_error(refused, &wire::id_num(), -32602)?;
+    let unread = exch(
+        &mut child,
+        &request("resources/read", &json!({ "uri": "skill://nab/other.md" })),
+    );
+    let refused = unread
+        .response
+        .as_ref()
+        .ok_or("no answer for an unknown skill read")?;
+    check::jsonrpc_error(refused, &wire::id_num(), -32602)?;
 
     let read = exch(
         &mut child,
@@ -195,6 +204,37 @@ fn no_extension_in_2025() -> Check {
         return Err(format!(
             "2025 capabilities: {}",
             check::short(&body["result"])
+        ));
+    }
+    // The skill is a 2026 feature: the same requests on a 2025 session find
+    // nothing (no list method, no such resource).
+    let list = exch(
+        &mut child,
+        &wire::call(
+            "skills/list",
+            &json!({}),
+            Some(wire::id_num()),
+            Field::Absent,
+            Caps::Absent,
+        ),
+    );
+    let answer = list.response.as_ref().ok_or("no answer to skills/list")?;
+    check::jsonrpc_error(answer, &wire::id_num(), -32601)?;
+    let read = exch(
+        &mut child,
+        &wire::resource(
+            "resources/read",
+            SKILL_URI,
+            wire::id_num(),
+            Field::Absent,
+            Caps::Absent,
+        ),
+    );
+    let answer = read.response.as_ref().ok_or("no answer to the read")?;
+    if answer.get("error").is_none() || answer.get("result").is_some() {
+        return Err(format!(
+            "a 2025 read served the skill: {}",
+            check::short(answer)
         ));
     }
     Ok(())

@@ -215,7 +215,33 @@ mod tests {
 
     #[test]
     fn the_reader_refuses_scalars_yaml_would_type_as_something_else() {
-        for value in ["1", "1.5", "true", "no", "null", "~", "0x1f"] {
+        for value in [
+            "1",
+            "1.5",
+            "true",
+            "no",
+            "null",
+            "~",
+            "0x1f",
+            "1_000",
+            "+1",
+            "-1",
+            ".5",
+            "1.",
+            "1e3",
+            "1E-3",
+            "0o17",
+            "0b101",
+            ".inf",
+            "-.inf",
+            ".NaN",
+            "1:30",
+            "2026-12-16",
+            "TRUE",
+            "Off",
+            "<<",
+            "=",
+        ] {
             let text = format!("---\nname: nab\nversion: {value}\n---\nbody\n");
             assert!(
                 frontmatter(&text).is_err(),
