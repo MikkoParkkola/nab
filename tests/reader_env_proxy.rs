@@ -12,7 +12,7 @@ mod common;
 use std::process::Command;
 use std::sync::Arc;
 
-use common::bench::{Bench, http_bytes_response};
+use common::bench::{Bench, PROXY_ENV_VARS, http_bytes_response};
 use nab::AcceleratedClient;
 use nab::site::SiteProvider;
 use nab::site::rules::config::SiteRuleConfig;
@@ -22,17 +22,6 @@ const TEST_NAME: &str = "standard_client_rule_honours_the_environment_proxy";
 
 /// Set in the child process only.
 const CHILD_MARKER: &str = "NAB_ENV_PROXY_CHILD";
-
-const PROXY_VARS: &[&str] = &[
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-];
 
 const RULE: &str = r#"
 [site]
@@ -89,7 +78,7 @@ fn standard_client_rule_honours_the_environment_proxy() {
 
     let mut child = Command::new(std::env::current_exe().unwrap());
     child.args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"]);
-    for var in PROXY_VARS {
+    for var in PROXY_ENV_VARS {
         child.env_remove(var);
     }
     child.env("HTTP_PROXY", bench.url()).env(CHILD_MARKER, "1");

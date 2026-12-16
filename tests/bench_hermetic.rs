@@ -21,7 +21,7 @@ use nab::site::SiteProvider;
 use nab::site::rules::config::SiteRuleConfig;
 use nab::site::rules::provider::ApiRuleProvider;
 
-use common::bench::{Bench, ORIGIN_HOST, Route};
+use common::bench::{Bench, ORIGIN_HOST, PROXY_ENV_VARS, Route};
 
 const FALLBACK_ONLY: &str = "BENCH-FALLBACK-ONLY";
 
@@ -269,16 +269,7 @@ fn mcp_fetch(bench: &Bench, path: &str) -> (String, String) {
     // Clears every inherited NAB_* setting and points the profile directories
     // at the seeded home; the proxy is set after, from the bench.
     common::use_profile(&mut command, home.path());
-    for var in [
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-    ] {
+    for var in PROXY_ENV_VARS {
         command.env_remove(var);
     }
     let mut child = command

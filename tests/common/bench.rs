@@ -30,6 +30,18 @@ pub const ORIGIN_HOST: &str = "93.184.216.34";
 /// [`ORIGIN_HOST`] as an `http` origin.
 pub const ORIGIN_URL: &str = "http://93.184.216.34";
 
+/// Every proxy variable a child must not inherit when a test sets its own.
+pub const PROXY_ENV_VARS: [&str; 8] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
 // A bound that only catches a hang: a gate host under load ran this suite about
 // 7x slower than usual (see PROXY_ACCEPT_TIMEOUT in cli_fetch.rs).
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
