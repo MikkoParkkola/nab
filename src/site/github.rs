@@ -165,13 +165,17 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
 fn readme_request(
     client: &AcceleratedClient,
     api_url: &str,
-    _token: Option<&str>,
+    token: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    client
+    let request = client
         .inner()
         .get(api_url)
         .header("User-Agent", "nab/0.5.0")
-        .header("Accept", "application/vnd.github.html+json")
+        .header("Accept", "application/vnd.github.html+json");
+    match token {
+        Some(token) => request.bearer_auth(token),
+        None => request,
+    }
 }
 
 /// Heading permalink anchors and their icons; they are not README text.

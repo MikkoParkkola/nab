@@ -50,6 +50,11 @@ jobs:
         # hung probe (and fails the job: no completion record).
         timeout-minutes: 30
         continue-on-error: true
+        env:
+          # Anonymous calls to api.github.com share the runner's IP rate
+          # limit (60 an hour) and answer HTTP 403 when it is used up; the
+          # github and github-issues readers send this token when it is set.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "$RUNNER_TEMP/reader-reports"
           status=0
