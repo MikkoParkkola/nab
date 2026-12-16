@@ -233,6 +233,18 @@ fn fetch_output_schema_advertises_optional_metadata_fields() {
     }
 }
 
+/// An entry that was cut at the size cap carries `truncated` and a `note`, and
+/// a null status can also mean a skipped URL: the schema says all three.
+#[test]
+fn the_batch_schema_names_a_cut_entry_and_a_skipped_one() {
+    let batch = serde_json::to_value(crate::fetch_batch_output_schema()).expect("batch schema");
+    let item = &batch["properties"]["results"]["items"]["properties"];
+    assert_eq!(item["truncated"]["type"], "boolean", "{item}");
+    assert_eq!(item["note"]["type"], "string", "{item}");
+    let status = item["status"]["description"].as_str().unwrap_or_default();
+    assert!(status.contains("skipped"), "{status}");
+}
+
 /// `nullable_prop` is the one spelling for a value that is a named type or
 /// JSON null. Both call sites must accept null and the named type, and reject
 /// a different JSON type.
