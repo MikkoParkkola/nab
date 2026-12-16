@@ -166,3 +166,46 @@ async fn the_async_resolve_returns_the_checked_address() {
     assert_eq!(addr, "93.184.216.34:443".parse().unwrap());
     assert_eq!(lookups.load(Ordering::SeqCst), 1, "lookups of the name");
 }
+
+/// RED: fails on the code it follows (an IP literal waits for a lookup permit,
+/// and with none free the wait ends in a timeout). A literal needs no lookup:
+/// it is checked directly.
+#[tokio::test]
+async fn an_ip_literal_is_checked_without_a_lookup_permit() {
+    let no_permits = Arc::new(tokio::sync::Semaphore::new(0));
+    let deadline = Duration::from_millis(50);
+    let public = ssrf::resolve_and_validate_within(
+        &no_permits,
+        "93.184.216.34",
+        443,
+        &SsrfPolicy::deny_all(),
+        deadline,
+    )
+    .await;
+    assert_eq!(public.unwrap(), "93.184.216.34:443".parse().unwrap());
+
+    let private = ssrf::resolve_and_validate_within(
+        &no_permits,
+        "10.1.2.3",
+        443,
+        &SsrfPolicy::deny_all(),
+        deadline,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        !private.to_string().contains("timed out"),
+        "a private literal is refused by the policy, not by a timeout: {private}"
+    );
+}
+
+/// RED: fails on the code it follows (the browser validator does its own
+/// system lookup, so the test resolver is not consulted and a name that only
+/// the test resolver knows is refused as unresolvable).
+#[test]
+fn the_browser_validator_looks_names_up_through_the_shared_lookup() {
+    ssrf::test_lookup::register("browser-lookup.test", Duration::ZERO, public());
+    let url = Url::parse("http://browser-lookup.test/").unwrap();
+    ssrf::validate_browser_request(&url, &SsrfPolicy::deny_all())
+        .expect("the shared lookup answered a public address");
+}
