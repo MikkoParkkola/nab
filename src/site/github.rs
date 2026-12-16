@@ -163,6 +163,12 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
     readme_from_response(status, &body)
 }
 
+/// Whether `url` is `https://api.github.com` (default port): the only place
+/// the token goes, and the only redirect target that gets it re-sent.
+fn is_github_api_url(_url: &url::Url) -> bool {
+    false
+}
+
 /// The README API request; `token` is the optional `GITHUB_TOKEN`.
 ///
 /// The token goes only to `https://api.github.com`, and on a client that does
@@ -425,6 +431,20 @@ mod tests {
         ] {
             let request = readme_request(&client, url, Some("t0k")).build().unwrap();
             assert!(request.headers().get("authorization").is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn only_https_api_github_com_gets_the_token_or_a_followed_redirect() {
+        for (url, expected) in [
+            ("https://api.github.com/repositories/1/readme", true),
+            ("https://api.github.com:8443/x", false),
+            ("http://api.github.com/x", false),
+            ("https://api.github.com.evil.example/x", false),
+            ("https://github.com/x", false),
+        ] {
+            let parsed = url::Url::parse(url).unwrap();
+            assert_eq!(is_github_api_url(&parsed), expected, "{url}");
         }
     }
 

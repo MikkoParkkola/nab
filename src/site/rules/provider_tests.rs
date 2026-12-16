@@ -2535,8 +2535,8 @@ async fn serve_redirect(location: String) -> (u16, std::sync::Arc<std::sync::Mut
 }
 
 /// Run the rule's primary fetch against `http://127.0.0.1:{port}/api` with
-/// the token set; return the error text (the whole chain).
-async fn credentialed_fetch_error(port: u16) -> String {
+/// the token set: the body, or the error text (the whole chain).
+async fn credentialed_fetch(port: u16) -> Result<String, String> {
     // SAFETY: a variable only this test group reads, always set to one value.
     unsafe { std::env::set_var("NAB_TEST_REDIRECT_TOKEN", REDIRECT_TOKEN) };
     let p = make_provider(
@@ -2561,23 +2561,73 @@ format = "{title}"
     );
     let url = format!("http://127.0.0.1:{port}/api");
     let client = AcceleratedClient::new().unwrap();
-    let err = p
-        .fetch_body(&client, &url, &url, None)
+    p.fetch_body(&client, &url, &url, None)
         .await
-        .expect_err("a redirect answer must not be read as the API body");
-    format!("{err:#}")
+        .map_err(|err| format!("{err:#}"))
+}
+
+async fn credentialed_fetch_error(port: u16) -> String {
+    credentialed_fetch(port)
+        .await
+        .expect_err("a cross-origin redirect must not be read as the API body")
+}
+
+/// `/api` answers 302 to `/final`; `/final` answers 200 with a JSON body.
+/// Every request head is recorded.
+async fn serve_redirect_then_ok() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let head = read_request_head(&mut socket).await;
+            let reply = if head.starts_with("GET /final ") {
+                let body = r#"{"title":"done"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            log.lock().unwrap().push(head);
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    (port, seen)
 }
 
 #[tokio::test]
-async fn a_same_host_redirect_is_not_followed_with_the_token() {
-    let (port, seen) = serve_redirect("/elsewhere".to_string()).await;
-    let msg = credentialed_fetch_error(port).await;
+async fn a_same_origin_redirect_is_followed_with_the_token() {
+    let (port, seen) = serve_redirect_then_ok().await;
+    let body = credentialed_fetch(port).await.expect("redirect followed");
+    assert!(body.contains("done"), "{body}");
     let requests = seen.lock().unwrap().clone();
-    assert_eq!(
-        requests.len(),
-        1,
-        "the redirect target was requested: {requests:?}"
-    );
+    let with_token = |head: &&String| head.contains(REDIRECT_TOKEN);
+    let finals: Vec<_> = requests
+        .iter()
+        .filter(|head| head.starts_with("GET /final "))
+        .collect();
+    assert_eq!(finals.len(), 1, "{requests:?}");
+    assert_eq!(finals.iter().filter(with_token).count(), 1, "{requests:?}");
+}
+
+#[tokio::test]
+async fn a_same_origin_redirect_loop_stops_after_three_hops() {
+    let (port, seen) = serve_redirect("/again".to_string()).await;
+    let msg = credentialed_fetch(port)
+        .await
+        .expect_err("a loop is an error");
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert!(msg.contains("too many redirects"), "{msg}");
     assert!(!msg.contains(REDIRECT_TOKEN), "token in error: {msg}");
 }
 
