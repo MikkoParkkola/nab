@@ -800,8 +800,9 @@ fn fetch_render_requires_configured_cdp_endpoint() {
 
 /// An X Article's body exists only after an authenticated render, so a build
 /// without the `browser` feature must say so up front instead of returning a
-/// thin page, and before any request: every request would go through the
-/// local listener passed as `--proxy`, which must see no connection.
+/// thin page. No proxy flag or variable is set: with one, the article is
+/// fetched through it instead (the CONNECT tests in `render_routing.rs`), and
+/// this fail-fast is the route without a proxy.
 #[cfg(not(feature = "browser"))]
 #[test]
 fn x_article_without_browser_feature_fails_fast_with_the_remedy() {
@@ -809,25 +810,24 @@ fn x_article_without_browser_feature_fails_fast_with_the_remedy() {
         "https://x.com/i/article/1234567890",
         "https://twitter.com/i/article/1234567890",
     ] {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
-        listener
-            .set_nonblocking(true)
-            .expect("make local listener nonblocking");
-        let proxy = format!(
-            "http://{}",
-            listener.local_addr().expect("listener address")
-        );
-        nab()
-            .args(["fetch", "--cookies", "none", "--proxy", &proxy, url])
+        let mut command = nab();
+        for name in [
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "https_proxy",
+            "http_proxy",
+            "all_proxy",
+        ] {
+            command.env_remove(name);
+        }
+        command
+            .args(["fetch", "--cookies", "none", "--no-save", url])
             .timeout(Duration::from_secs(60))
             .assert()
             .failure()
             .stderr(predicate::str::contains("--features browser"))
             .stderr(predicate::str::contains("--remote-debugging-port"));
-        assert!(
-            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
-            "a request left before the fail-fast for {url}"
-        );
     }
 }
 
@@ -1004,27 +1004,29 @@ fn a_url_with_batch_is_ignored_with_a_notice() {
 }
 
 /// `-o *.md` is text extraction too, so it fails fast like stdout, before
-/// any request to the site.
+/// any request to the site. No proxy is set (with one, the article is fetched
+/// through it).
 #[cfg(not(feature = "browser"))]
 #[test]
 fn x_article_to_a_markdown_file_fails_fast() {
     let dir = tempfile::tempdir().expect("temp dir");
     let file = dir.path().join("article.md");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local listener");
-    listener
-        .set_nonblocking(true)
-        .expect("make local listener nonblocking");
-    let proxy = format!(
-        "http://{}",
-        listener.local_addr().expect("listener address")
-    );
-    nab()
+    let mut command = nab();
+    for name in [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+    ] {
+        command.env_remove(name);
+    }
+    command
         .args([
             "fetch",
             "--cookies",
             "none",
-            "--proxy",
-            &proxy,
             "-o",
             file.to_str().expect("utf-8 path"),
             "https://x.com/i/article/1",
@@ -1033,10 +1035,6 @@ fn x_article_to_a_markdown_file_fails_fast() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("--features browser"));
-    assert!(
-        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
-        "a request left before the fail-fast"
-    );
     assert!(!file.exists(), "no file is written");
 }
 

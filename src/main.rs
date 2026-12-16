@@ -220,8 +220,8 @@ enum Commands {
         /// would ignore it, so the article is then fetched like any page, and an
         /// explicit `--render-dom` refuses. Requires a build with the `browser`
         /// feature and a Chrome running on `--remote-debugging-port=9222`;
-        /// without the feature, fetching an Article as text fails at once with
-        /// that remedy.
+        /// without the feature, a request that takes this path (no proxy set)
+        /// fails at once with that remedy.
         #[arg(long)]
         render_dom: bool,
 
@@ -256,7 +256,8 @@ enum Commands {
         /// Route through Tor (requires Tor daemon on localhost:9050).
         ///
         /// DNS resolution is also proxied (`socks5h://`) to prevent leaks.
-        /// Falls back to a direct connection with a warning if Tor is unavailable.
+        /// If the Tor client cannot be built, the fetch fails: it never falls
+        /// back to a direct connection.
         #[arg(long)]
         tor: bool,
 

@@ -205,7 +205,10 @@ impl DomEndpoint {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let listener = TcpListener::bind("127.0.0.1:9222").expect(
-            "port 9222 is in use (a Chrome with remote debugging?); the DOM tests need it free",
+            "port 9222 is held by another process, most likely a Chrome started with \
+             --remote-debugging-port=9222 (or another run of these tests). The DOM \
+             renderer always connects to that port, so these tests need it free: quit \
+             that Chrome, or run them on a machine without one",
         );
         listener.set_nonblocking(true).expect("nonblocking");
         Self {
@@ -307,8 +310,15 @@ impl FakeProxy {
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .expect("read timeout");
                 let mut buffer = [0_u8; 1024];
-                let read = stream.read(&mut buffer).unwrap_or(0);
-                let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let mut filled = 0;
+                // Up to the first newline, within 1 KiB and the 2 s read limit.
+                while filled < buffer.len() && !buffer[..filled].contains(&b'\n') {
+                    match stream.read(&mut buffer[filled..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => filled += read,
+                    }
+                }
+                let text = String::from_utf8_lossy(&buffer[..filled]).into_owned();
                 return text.lines().next().map(str::to_owned);
             }
             std::thread::sleep(Duration::from_millis(100));

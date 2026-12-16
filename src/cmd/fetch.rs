@@ -954,7 +954,7 @@ pub fn proxy_env_var() -> Option<&'static str> {
 pub fn browser_guard(setting: Option<&str>) -> Result<()> {
     match setting {
         Some(setting) => Err(anyhow::anyhow!(
-            "the browser render cannot honour {setting}: Chrome would connect to the site directly and show your address; drop the render option or the proxy setting"
+            "the browser render cannot honour {setting}: a browser connects to the site on its own and would show your address. To keep {setting}, run without the browser option (a plain `nab fetch <url>` goes through it); to use the browser, drop {setting}"
         )),
         None => Ok(()),
     }
@@ -2391,8 +2391,9 @@ const TOR_PROXY_URL: &str = nab::TOR_PROXY_URL;
 ///
 /// When `tor` is `true` the client is configured to route all traffic through
 /// the Tor SOCKS5 proxy at `127.0.0.1:9050`.  An explicit `proxy` value takes
-/// precedence over `tor` — they are mutually exclusive.  If Tor is unavailable
-/// a warning is emitted and the request proceeds without a proxy.
+/// precedence over `tor` — they are mutually exclusive.  If the client for the
+/// route cannot be built (Tor included) that is an error: there is never a
+/// fallback to a direct connection, which would show the caller's address.
 pub(super) fn build_client(
     no_redirect: bool,
     proxy: Option<&str>,
@@ -2404,28 +2405,26 @@ pub(super) fn build_client(
     } else {
         nab::Redirects::Follow
     };
+    build_client_via(
+        |route| AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, route),
+        proxy,
+        tor,
+    )
+}
+
+/// [`build_client`] with the client maker given, so the route it picks, and
+/// that a failed build is the end of it, can be tried with a maker that fails.
+fn build_client_via(
+    make: impl Fn(&nab::Route) -> Result<AcceleratedClient>,
+    proxy: Option<&str>,
+    tor: bool,
+) -> Result<AcceleratedClient> {
     let route = match proxy {
         Some(url) => nab::Route::Proxy(url.to_owned()),
         None if tor => nab::Route::Tor,
         None => nab::Route::Environment,
     };
-
-    build_client_with(
-        |route| AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, route),
-        &route,
-    )
-}
-
-/// [`build_client`] with the client maker given, so the Tor case can be tried
-/// with a maker that fails.
-fn build_client_with(
-    make: impl Fn(&nab::Route) -> Result<AcceleratedClient>,
-    route: &nab::Route,
-) -> Result<AcceleratedClient> {
-    // Tor, a proxy and the environment's proxy are what the caller asked for:
-    // when the client for them cannot be built that is an error, never a
-    // direct connection that would show the caller's address.
-    make(route)
+    make(&route)
 }
 
 // Re-export from mod.rs for internal use.
@@ -3733,21 +3732,19 @@ mod tests {
     }
 
     #[test]
-    fn a_tor_client_that_cannot_be_built_is_an_error_never_a_direct_connection() {
+    fn tor_makes_exactly_one_attempt_on_the_tor_route_and_returns_its_error() {
         let tried = std::cell::RefCell::new(Vec::new());
-        let result = super::build_client_with(
+        let result = super::build_client_via(
             |route| {
-                tried.borrow_mut().push(format!("{route:?}"));
+                tried.borrow_mut().push(route.clone());
                 Err(anyhow::anyhow!("no tor"))
             },
-            &nab::Route::Tor,
+            None,
+            true,
         );
-        assert!(result.is_err(), "a failed Tor client must not be replaced");
-        let tried = tried.into_inner();
-        assert!(
-            tried.iter().all(|route| route.contains("Tor")),
-            "a route other than Tor was tried: {tried:?}"
-        );
+        let error = result.err().expect("a failed Tor client is an error");
+        assert!(format!("{error:#}").contains("no tor"), "{error:#}");
+        assert_eq!(tried.into_inner(), vec![nab::Route::Tor]);
     }
 
     #[test]
