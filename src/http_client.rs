@@ -31,6 +31,9 @@ use url::Url;
 use crate::fingerprint::{BrowserProfile, random_profile};
 use crate::ssrf::{self, DEFAULT_MAX_BODY_SIZE, DEFAULT_MAX_REDIRECTS, SsrfPolicy};
 
+#[cfg(test)]
+mod lookup_tests;
+
 /// `SOCKS5h` proxy URL for the Tor anonymity network.
 ///
 /// The `socks5h` scheme routes DNS through the proxy, preventing leaks to the
@@ -1228,13 +1231,22 @@ impl AcceleratedClient {
     ) -> Result<SafeFetchResponse> {
         let initial_policy = options.ssrf_policy.clone();
         let redirect_policy = options.ssrf_policy.clone();
-        self.request_safe_gated(
+        // Each name is looked up off the runtime thread, under a deadline, and
+        // the check below runs on those very answers (none for Tor, which
+        // resolves nothing here).
+        let pre = PreLookup::default();
+        let lookup = self.tor_guard().is_none().then_some(&pre);
+        self.request_safe_noticed(
             url,
             options,
-            move |u: &Url| self.validate_first_url(u, &initial_policy),
-            move |u: &Url| self.validate_redirect_hop(u, &redirect_policy),
-            gate,
-            read_body,
+            move |u: &Url| self.validate_first_url_with(u, &initial_policy, lookup),
+            move |u: &Url| self.validate_redirect_hop_with(u, &redirect_policy, lookup),
+            HopRules {
+                gate,
+                read_body,
+                lookup,
+            },
+            &mut std::io::stderr(),
         )
         .await
     }
@@ -1266,6 +1278,7 @@ impl AcceleratedClient {
     /// The redirect loop of [`Self::request_safe`]: every hop is validated,
     /// then admitted by `gate`, then sent. `read_body` says whether the final
     /// body is read. The one-line notice about dropped headers goes to stderr.
+    #[cfg(test)]
     pub(crate) async fn request_safe_gated<V, R>(
         &self,
         url: &str,
@@ -1284,7 +1297,11 @@ impl AcceleratedClient {
             options,
             validate_url,
             validate_redirect_target,
-            HopRules { gate, read_body },
+            HopRules {
+                gate,
+                read_body,
+                lookup: None,
+            },
             &mut std::io::stderr(),
         )
         .await
@@ -1398,6 +1415,7 @@ impl AcceleratedClient {
             .map_err(|e| anyhow::anyhow!("Invalid URL '{url}': {e}"))?;
 
         // Validate initial URL against SSRF deny list
+        rules.prepare(&current_url).await;
         let mut pinned_addr = validate_url(&current_url)?;
         debug!(pinned = %pinned_addr, "SSRF validation passed for {current_url}");
         rules.gate.admit(&current_url).await?;
@@ -1520,6 +1538,7 @@ impl AcceleratedClient {
                     }
                     // Validate redirect target against SSRF deny list, then
                     // let the gate admit the hop
+                    rules.prepare(&next_url).await;
                     pinned_addr = validate_redirect_target(&next_url)?;
                     rules.gate.admit(&next_url).await?;
                     debug!("Redirect hop {redirect_count}: {current_url} -> {next_url}");
@@ -1596,27 +1615,58 @@ impl AcceleratedClient {
     /// Vet the first URL of a request: the address it will connect to (the
     /// one the connection is pinned to). Through Tor only the scheme and an
     /// IP-literal host are checked, and no name is resolved here.
+    #[cfg(test)]
     pub(crate) fn validate_first_url(
         &self,
         url: &Url,
         policy: &SsrfPolicy,
     ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+        self.validate_first_url_with(url, policy, None)
+    }
+
+    /// Vets the first URL on the answer `lookup` prepared for the name, when
+    /// there is one.
+    fn validate_first_url_with(
+        &self,
+        url: &Url,
+        policy: &SsrfPolicy,
+        lookup: Option<&PreLookup>,
+    ) -> std::result::Result<SocketAddr, crate::error::NabError> {
         if self.tor_guard().is_some() {
             return literals_only(url, policy);
         }
-        ssrf::validate_url_with_policy(url, policy)
+        match lookup {
+            Some(pre) => ssrf::validate_url_with_lookup(url, policy, |h, p| pre.take(h, p)),
+            None => ssrf::validate_url_with_policy(url, policy),
+        }
     }
 
     /// Vet a redirect target the same way.
+    #[cfg(test)]
     pub(crate) fn validate_redirect_hop(
         &self,
         url: &Url,
         policy: &SsrfPolicy,
     ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+        self.validate_redirect_hop_with(url, policy, None)
+    }
+
+    /// Vets a redirect target on the answer `lookup` prepared.
+    fn validate_redirect_hop_with(
+        &self,
+        url: &Url,
+        policy: &SsrfPolicy,
+        lookup: Option<&PreLookup>,
+    ) -> std::result::Result<SocketAddr, crate::error::NabError> {
         if self.tor_guard().is_some() {
             return literals_only(url, policy);
         }
-        validate_redirect_target_and_pin_with_policy(url, policy)
+        match lookup {
+            Some(pre) => {
+                validate_redirect_target_and_pin_with_lookup(url, policy, |h, p| pre.take(h, p))
+            }
+            None => validate_redirect_target_and_pin_with_policy(url, policy),
+        }
     }
 
     /// Get the underlying reqwest client
@@ -1782,6 +1832,16 @@ pub(crate) fn validate_redirect_target_and_pin_with_policy(
     url: &Url,
     policy: &SsrfPolicy,
 ) -> std::result::Result<SocketAddr, crate::error::NabError> {
+    validate_redirect_target_and_pin_with_lookup(url, policy, ssrf::blocking_lookup)
+}
+
+/// [`validate_redirect_target_and_pin_with_policy`] with the name lookup
+/// passed in.
+fn validate_redirect_target_and_pin_with_lookup(
+    url: &Url,
+    policy: &SsrfPolicy,
+    lookup: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+) -> std::result::Result<SocketAddr, crate::error::NabError> {
     match url.scheme() {
         "http" | "https" => {}
         scheme => {
@@ -1791,7 +1851,7 @@ pub(crate) fn validate_redirect_target_and_pin_with_policy(
         }
     }
 
-    ssrf::validate_url_with_policy(url, policy)
+    ssrf::validate_url_with_lookup(url, policy, lookup)
 }
 
 pub(crate) fn should_redirect_with_get(status: StatusCode, method: &Method) -> bool {
@@ -1853,6 +1913,95 @@ pub(crate) enum ReadBody {
 struct HopRules<'a> {
     gate: &'a dyn HopGate,
     read_body: ReadBody,
+    /// The lookups run ahead of each hop's check, when the request resolves
+    /// names here at all (not through Tor).
+    lookup: Option<&'a PreLookup>,
+}
+
+impl HopRules<'_> {
+    /// Looks the name of `url` up, if this request resolves names here.
+    async fn prepare(&self, url: &Url) {
+        if let Some(lookup) = self.lookup {
+            lookup.prepare(url).await;
+        }
+    }
+}
+
+/// How long one name lookup may take: past it the name is refused.
+const LOOKUP_DEADLINE: Duration = ssrf::LOOKUP_DEADLINE;
+
+/// The answer of the one name lookup a hop's check is about to use. The
+/// lookup runs on its own thread under a permit of a process-wide pool and
+/// [`LOOKUP_DEADLINE`] (see [`ssrf::lookup_within`]), so a slow or dead
+/// resolver neither stalls the runtime nor outlasts the caller's deadline nor
+/// piles up threads; the SSRF check then runs on this very answer and the
+/// connection is pinned to the address that check approved: one lookup per
+/// hop, and the checked address is the dialled one.
+/// What a hop's lookup found: the name and port asked, and the answer.
+type Prepared = (String, u16, std::io::Result<Vec<SocketAddr>>);
+
+struct PreLookup {
+    pool: Arc<tokio::sync::Semaphore>,
+    slot: std::sync::Mutex<Option<Prepared>>,
+}
+
+impl Default for PreLookup {
+    fn default() -> Self {
+        Self::with_pool(Arc::clone(ssrf::lookup_pool()))
+    }
+}
+
+impl PreLookup {
+    /// A lookup that draws its permits from `pool` (tests use their own).
+    fn with_pool(pool: Arc<tokio::sync::Semaphore>) -> Self {
+        Self {
+            pool,
+            slot: std::sync::Mutex::new(None),
+        }
+    }
+
+    async fn prepare(&self, url: &Url) {
+        self.prepare_within(url, LOOKUP_DEADLINE).await;
+    }
+
+    /// [`Self::prepare`] with the deadline passed in.
+    async fn prepare_within(&self, url: &Url, deadline: Duration) {
+        // An IP literal needs no lookup; a scheme the check refuses gets none.
+        let Some(url::Host::Domain(name)) = url.host() else {
+            return;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        let host = name.to_owned();
+        let answer = ssrf::lookup_within(&self.pool, host.clone(), port, deadline).await;
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((host, port, answer));
+    }
+
+    /// The lookup a check asks for: the answer prepared for this name. A name
+    /// nothing prepared is refused: the check never falls back to a lookup on
+    /// the runtime thread.
+    fn take(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match slot.take() {
+            Some((name, asked, answer)) if name.eq_ignore_ascii_case(host) && asked == port => {
+                answer
+            }
+            other => {
+                *slot = other;
+                Err(std::io::Error::other(format!(
+                    "no lookup was prepared for {host}:{port}"
+                )))
+            }
+        }
+    }
 }
 
 impl HopRules<'static> {
@@ -1862,6 +2011,7 @@ impl HopRules<'static> {
         Self {
             gate: &NoGate,
             read_body: ReadBody::Always,
+            lookup: None,
         }
     }
 }
