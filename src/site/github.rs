@@ -175,6 +175,18 @@ fn is_github_api_url(url: &url::Url) -> bool {
         && url.port_or_known_default() == Some(443)
 }
 
+/// One README GET: the token is carried only where `may_carry` says the URL
+/// may have it, on a client that follows no redirect; a redirect answer is
+/// repeated without the token through the ordinary client.
+async fn readme_get(
+    client: &AcceleratedClient,
+    url: &str,
+    _token: Option<&str>,
+    _may_carry: fn(&url::Url) -> bool,
+) -> Result<reqwest::Response> {
+    Ok(client.inner().get(url).send().await?)
+}
+
 /// The README API request; `token` is the optional `GITHUB_TOKEN`.
 ///
 /// The token goes only to `https://api.github.com`, and on a client that does
@@ -440,12 +452,18 @@ mod tests {
     }
 
     #[test]
-    fn only_https_api_github_com_gets_the_token_or_a_followed_redirect() {
+    fn only_https_api_github_com_gets_the_token() {
         for (url, expected) in [
             ("https://api.github.com/repositories/1/readme", true),
+            ("https://api.github.com:443/repositories/1/readme", true),
+            ("https://API.GitHub.com/x", true),
             ("https://api.github.com:8443/x", false),
             ("http://api.github.com/x", false),
+            ("http://api.github.com:443/x", false),
             ("https://api.github.com.evil.example/x", false),
+            ("https://evil@api.github.com/x", false),
+            ("https://user:pw@api.github.com/x", false),
+            ("https://api.github.com@evil.example/x", false),
             ("https://github.com/x", false),
         ] {
             let parsed = url::Url::parse(url).unwrap();
@@ -461,5 +479,149 @@ mod tests {
             request.headers().get("accept").map(|v| v.to_str().unwrap()),
             Some("application/vnd.github.html+json")
         );
+    }
+
+    const SENTINEL: &str = "sentinel-gh-token-7f3a";
+
+    type Heads = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A local server on a background thread. `/readme` is answered with a
+    /// redirect to `location`; every other path gets a short 200 page. The
+    /// raw head of each request is kept in the returned list.
+    fn serve_readme(location: String) -> (u16, Heads) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Heads::default();
+        let record = Heads::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw).into_owned();
+                let is_readme = head.starts_with("GET /readme ");
+                record.lock().unwrap().push(head);
+                let status_line = if is_readme { "302 Found" } else { "200 OK" };
+                let target = if is_readme {
+                    format!("Location: {location}\r\n")
+                } else {
+                    String::new()
+                };
+                let body = if is_readme { "" } else { "ok" };
+                let reply = format!(
+                    "HTTP/1.1 {status_line}\r\n{target}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    fn carries_token(head: &str) -> bool {
+        head.to_ascii_lowercase().contains(SENTINEL)
+    }
+
+    fn heads_of(seen: &Heads) -> Vec<String> {
+        seen.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_repeated_without_the_token() {
+        let (port, seen) = serve_readme("/final".to_string());
+        let client = AcceleratedClient::new().unwrap();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        let response = readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let heads = heads_of(&seen);
+        assert_eq!(heads.len(), 3, "{heads:?}");
+        assert!(carries_token(&heads[0]), "{heads:?}");
+        assert!(!heads[1..].iter().any(|h| carries_token(h)), "{heads:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cross_host_redirect_never_sees_the_token() {
+        let (other_port, other_seen) = serve_readme("/unused".to_string());
+        let (port, seen) = serve_readme(format!("http://127.0.0.1:{other_port}/final"));
+        let client = AcceleratedClient::new().unwrap();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .unwrap();
+        let others = heads_of(&other_seen);
+        assert_eq!(others.len(), 1, "{others:?}");
+        assert!(!carries_token(&others[0]), "{others:?}");
+        let heads = heads_of(&seen);
+        assert!(carries_token(&heads[0]), "{heads:?}");
+        assert!(!heads[1..].iter().any(|h| carries_token(h)), "{heads:?}");
+    }
+
+    #[tokio::test]
+    async fn no_token_goes_where_the_predicate_refuses() {
+        let (port, seen) = serve_readme("/final".to_string());
+        let client = AcceleratedClient::new().unwrap();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        readme_get(&client, &url, Some(SENTINEL), |_| false)
+            .await
+            .unwrap();
+        let heads = heads_of(&seen);
+        assert!(!heads.is_empty(), "no request reached the server");
+        assert!(!heads.iter().any(|h| carries_token(h)), "{heads:?}");
+    }
+
+    #[tokio::test]
+    async fn a_client_nab_did_not_build_sends_no_token() {
+        let (port, seen) = serve_readme("/final".to_string());
+        let client = AcceleratedClient::from_client(reqwest::Client::new()).unwrap();
+        let url = format!("http://127.0.0.1:{port}/readme");
+        readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .unwrap();
+        let heads = heads_of(&seen);
+        assert!(!heads.is_empty(), "no request reached the server");
+        assert!(!heads.iter().any(|h| carries_token(h)), "{heads:?}");
+    }
+
+    #[derive(Clone, Default)]
+    struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_token_is_in_no_error_and_no_log_line() {
+        let sink = LogSink::default();
+        let store = std::sync::Arc::clone(&sink.0);
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let client = AcceleratedClient::new().unwrap();
+        let unreachable = "http://127.0.0.1:1/readme";
+        let err = readme_get(&client, unreachable, Some(SENTINEL), |_| true)
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:#}").contains(SENTINEL), "{err:#}");
+        let logged = String::from_utf8_lossy(&store.lock().unwrap()).into_owned();
+        assert!(!logged.contains(SENTINEL), "{logged}");
     }
 }

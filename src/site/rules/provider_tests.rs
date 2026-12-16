@@ -2534,11 +2534,15 @@ async fn serve_redirect(location: String) -> (u16, std::sync::Arc<std::sync::Mut
     (port, seen)
 }
 
-/// Run the rule's primary fetch against `http://127.0.0.1:{port}/api` with
-/// the token set: the body, or the error text (the whole chain).
-async fn credentialed_fetch(port: u16) -> Result<String, String> {
-    // SAFETY: a variable only this test group reads, always set to one value.
-    unsafe { std::env::set_var("NAB_TEST_REDIRECT_TOKEN", REDIRECT_TOKEN) };
+/// The rule's primary fetch against `http://127.0.0.1:{port}/api`, with a
+/// resolved fixture credential (no environment): the body, or the error text
+/// (the whole chain).
+async fn credentialed_fetch(
+    port: u16,
+    client: &AcceleratedClient,
+    github_token: bool,
+    may_carry: fn(&url::Url) -> bool,
+) -> Result<String, String> {
     let p = make_provider(
         r#"
 [site]
@@ -2550,7 +2554,7 @@ from = "^(http://127\\.0\\.0\\.1:[0-9]+)/.*"
 to = "$1/api"
 
 [request]
-auth = "env:NAB_TEST_REDIRECT_TOKEN"
+auth = "env:GITHUB_TOKEN"
 
 [json]
 title = ".title"
@@ -2560,16 +2564,18 @@ format = "{title}"
 "#,
     );
     let url = format!("http://127.0.0.1:{port}/api");
-    let client = AcceleratedClient::new().unwrap();
-    p.fetch_body(&client, &url, &url, None)
+    let auth = ResolvedAuth {
+        name: "Authorization".to_string(),
+        value: format!("Bearer {REDIRECT_TOKEN}"),
+        github_token,
+    };
+    p.fetch_body_with(client, &url, &url, None, Some(auth), may_carry)
         .await
         .map_err(|err| format!("{err:#}"))
 }
 
-async fn credentialed_fetch_error(port: u16) -> String {
-    credentialed_fetch(port)
-        .await
-        .expect_err("a cross-origin redirect must not be read as the API body")
+fn has_token(head: &str) -> bool {
+    head.contains(REDIRECT_TOKEN)
 }
 
 /// `/api` answers 302 to `/final`; `/final` answers 200 with a JSON body.
@@ -2605,40 +2611,103 @@ async fn serve_redirect_then_ok() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<S
 }
 
 #[tokio::test]
-async fn a_same_origin_redirect_is_followed_with_the_token() {
+async fn a_github_token_redirect_is_repeated_without_the_token() {
     let (port, seen) = serve_redirect_then_ok().await;
-    let body = credentialed_fetch(port).await.expect("redirect followed");
+    let client = AcceleratedClient::new().unwrap();
+    let body = credentialed_fetch(port, &client, true, |_| true)
+        .await
+        .expect("the repeat reads the page");
     assert!(body.contains("done"), "{body}");
     let requests = seen.lock().unwrap().clone();
-    let finals: Vec<_> = requests
-        .iter()
-        .filter(|head| head.starts_with("GET /final "))
-        .collect();
-    assert_eq!(finals.len(), 1, "{requests:?}");
-    assert!(finals[0].contains(REDIRECT_TOKEN), "{requests:?}");
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert!(has_token(&requests[0]), "{requests:?}");
+    assert!(!requests[1..].iter().any(|r| has_token(r)), "{requests:?}");
 }
 
 #[tokio::test]
-async fn a_same_origin_redirect_loop_stops_after_three_hops() {
-    let (port, seen) = serve_redirect("/again".to_string()).await;
-    let msg = credentialed_fetch(port)
+async fn a_cross_host_redirect_never_sees_the_github_token() {
+    let (other_port, other_seen) = serve_redirect_then_ok().await;
+    let (port, seen) = serve_redirect(format!("http://127.0.0.1:{other_port}/final")).await;
+    let client = AcceleratedClient::new().unwrap();
+    let body = credentialed_fetch(port, &client, true, |_| true)
         .await
-        .expect_err("a loop is an error");
-    let requests = seen.lock().unwrap().clone();
-    assert_eq!(requests.len(), 4, "{requests:?}");
-    assert!(msg.contains("too many redirects"), "{msg}");
-    assert!(!msg.contains(REDIRECT_TOKEN), "token in error: {msg}");
+        .expect("the repeat follows to the other host");
+    assert!(body.contains("done"), "{body}");
+    let reached = other_seen.lock().unwrap().clone();
+    assert_eq!(reached.len(), 1, "{reached:?}");
+    assert!(!has_token(&reached[0]), "{reached:?}");
+    let first = seen.lock().unwrap().clone();
+    assert!(has_token(&first[0]), "{first:?}");
+    assert!(!first[1..].iter().any(|r| has_token(r)), "{first:?}");
 }
 
 #[tokio::test]
-async fn a_cross_host_redirect_is_not_followed_with_the_token() {
-    let (other_port, other_seen) = serve_redirect("/".to_string()).await;
-    let (port, _) = serve_redirect(format!("http://127.0.0.1:{other_port}/stolen")).await;
-    let msg = credentialed_fetch_error(port).await;
-    let reached = other_seen.lock().unwrap().clone();
-    assert!(
-        reached.is_empty(),
-        "the other host was requested: {reached:?}"
-    );
+async fn no_token_goes_where_the_predicate_refuses() {
+    let (port, seen) = serve_redirect_then_ok().await;
+    let client = AcceleratedClient::new().unwrap();
+    credentialed_fetch(port, &client, true, |_| false)
+        .await
+        .expect("an anonymous fetch still reads the page");
+    let requests = seen.lock().unwrap().clone();
+    assert!(!requests.is_empty(), "no request reached the server");
+    assert!(!requests.iter().any(|r| has_token(r)), "{requests:?}");
+}
+
+#[tokio::test]
+async fn a_client_nab_did_not_build_sends_no_github_token() {
+    let (port, seen) = serve_redirect_then_ok().await;
+    let client = AcceleratedClient::from_client(reqwest::Client::new()).unwrap();
+    credentialed_fetch(port, &client, true, |_| true)
+        .await
+        .expect("an anonymous fetch still reads the page");
+    let requests = seen.lock().unwrap().clone();
+    assert!(!requests.is_empty(), "no request reached the server");
+    assert!(!requests.iter().any(|r| has_token(r)), "{requests:?}");
+}
+
+#[tokio::test]
+async fn another_rules_auth_keeps_the_ordinary_route() {
+    // Not a GITHUB_TOKEN source: sent on the first request as before, and
+    // followed through the redirect by the ordinary client (MIK-11411 covers it).
+    let (port, seen) = serve_redirect_then_ok().await;
+    let client = AcceleratedClient::new().unwrap();
+    credentialed_fetch(port, &client, false, |_| true)
+        .await
+        .expect("the ordinary route reads the page");
+    let requests = seen.lock().unwrap().clone();
+    assert!(has_token(&requests[0]), "{requests:?}");
+}
+
+#[derive(Clone, Default)]
+struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_github_token_is_in_no_error_and_no_log_line() {
+    let sink = LogSink::default();
+    let store = std::sync::Arc::clone(&sink.0);
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let port = serve_status(500).await;
+    let client = AcceleratedClient::new().unwrap();
+    let msg = credentialed_fetch(port, &client, true, |_| true)
+        .await
+        .expect_err("a 500 is an error");
+    assert!(msg.contains("500"), "{msg}");
     assert!(!msg.contains(REDIRECT_TOKEN), "token in error: {msg}");
+    let logged = String::from_utf8_lossy(&store.lock().unwrap()).into_owned();
+    assert!(!logged.contains(REDIRECT_TOKEN), "token in log: {logged}");
 }

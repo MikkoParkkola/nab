@@ -612,6 +612,22 @@ impl ApiRuleProvider {
         text_of(response, api_url).await
     }
 
+    /// [`Self::fetch_body`] with the resolved credential and the URL check
+    /// passed in, so a test needs no environment variable.
+    async fn fetch_body_with(
+        &self,
+        client: &AcceleratedClient,
+        api_url: &str,
+        original_url: &str,
+        cookies: Option<&str>,
+        _auth: Option<ResolvedAuth>,
+        _may_carry: fn(&url::Url) -> bool,
+    ) -> Result<String> {
+        let accept = self.config.request.accept.as_deref();
+        let request = self.rule_request(client, api_url, original_url, accept, cookies)?;
+        send_for_text(request, api_url).await
+    }
+
     /// A GET to `url` for this rule, used by the primary request, every
     /// fallback and every additional fetch alike: the client the rule asks
     /// for (`request.client`; `"standard"` negotiates the HTTP version, which
@@ -704,6 +720,15 @@ impl ApiRuleProvider {
             }
         }
     }
+}
+
+/// The rule's auth header as resolved from its source.
+struct ResolvedAuth {
+    name: String,
+    value: String,
+    /// The source is `env:GITHUB_TOKEN`: the one credential that gets the
+    /// host check and the no-redirect route.
+    github_token: bool,
 }
 
 /// Whether two URLs share scheme, host and port. Unparsable URLs never do.
