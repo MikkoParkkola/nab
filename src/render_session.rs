@@ -502,22 +502,7 @@ async fn drive_render(
         )
         .await?;
     confirm_proxy_reachable(client, session_id, proxy).await?;
-    // Which cookies the page may see: the browser's own (then any extras), the
-    // caller's alone, or none. Only this render's context gets any of them.
-    let (copy_browser_cookies, caller_cookies): (bool, &[Value]) = match &options.cookie_source {
-        RenderCookies::BrowserDefault(extra) => (true, extra),
-        RenderCookies::Caller(own) => (false, own),
-        RenderCookies::NoCookies => (false, &[]),
-    };
-    if copy_browser_cookies {
-        copy_cookies(client, &options.url, context_id).await?;
-    }
-    if !caller_cookies.is_empty() {
-        // The count only is logged.
-        tracing::debug!("setting {} caller cookie(s)", caller_cookies.len());
-        let params = json!({ "cookies": caller_cookies, "browserContextId": context_id });
-        client.command("Storage.setCookies", params, None).await?;
-    }
+    install_cookies(client, options, context_id).await?;
     // Admission covers the target navigation on: the challenge's own
     // navigation is not the page.
     client.commits.clear();
@@ -734,6 +719,30 @@ async fn confirm_proxy_reachable(
     client
         .buffered_events
         .retain(|event| event["method"] != "Page.loadEventFired");
+    Ok(())
+}
+
+/// Puts the cookies the render's source allows into the render context: the
+/// browser's own (then any extras), the caller's alone, or none. Only this
+/// render's context gets any of them, and only a count reaches a log.
+async fn install_cookies(
+    client: &mut CdpClient,
+    options: &BrowserRenderOptions,
+    context_id: &str,
+) -> Result<()> {
+    let (copy_browser_cookies, caller_cookies): (bool, &[Value]) = match &options.cookie_source {
+        RenderCookies::BrowserDefault(extra) => (true, extra),
+        RenderCookies::Caller(own) => (false, own),
+        RenderCookies::NoCookies => (false, &[]),
+    };
+    if copy_browser_cookies {
+        copy_cookies(client, &options.url, context_id).await?;
+    }
+    if !caller_cookies.is_empty() {
+        tracing::debug!("setting {} caller cookie(s)", caller_cookies.len());
+        let params = json!({ "cookies": caller_cookies, "browserContextId": context_id });
+        client.command("Storage.setCookies", params, None).await?;
+    }
     Ok(())
 }
 
@@ -2534,11 +2543,11 @@ pub(crate) mod tests {
             );
             if expect_set {
                 // Exactly the caller's cookie, in this render's context only.
-                let set = index_where(&sent, "Storage.setCookies", |_| true)
+                let payload = index_where(&sent, "Storage.setCookies", |_| true)
                     .map(|i| sent[i]["params"].clone())
                     .unwrap_or_default();
-                assert_eq!(set["browserContextId"], "ctx-1", "{set}");
-                assert_eq!(set["cookies"], json!([caller]), "{set}");
+                assert_eq!(payload["browserContextId"], "ctx-1", "{payload}");
+                assert_eq!(payload["cookies"], json!([caller]), "{payload}");
             }
         }
     }
