@@ -239,7 +239,13 @@ async fn an_answer_ready_after_the_deadline_is_refused() {
     // arrives.
     std::thread::sleep(Duration::from_millis(100));
     gate.release();
-    std::thread::sleep(Duration::from_millis(100));
+    // The worker sends its answer, then returns its permit: waiting for the
+    // permit (bounded) means the answer is already waiting for the caller.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while pool.available_permits() == 0 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(pool.available_permits(), 1, "the worker never finished");
 
     let error = lookup.await.unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");

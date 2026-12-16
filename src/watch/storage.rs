@@ -71,6 +71,21 @@ pub fn save_snapshot_body(snapshot_dir: &Path, sha256: &str, body: &[u8]) -> Res
     atomic_write(&path, body)
 }
 
+/// A poll's two writes, in order, stopping at the first failure: the new
+/// snapshot body (when the page changed), then the watch that names it. One
+/// routine for the manager and for the public poll helpers.
+pub(super) fn save_poll(
+    storage_dir: &Path,
+    snapshot_dir: &Path,
+    watch: &Watch,
+    body: Option<(String, Vec<u8>)>,
+) -> Result<()> {
+    if let Some((hash, bytes)) = body {
+        save_snapshot_body(snapshot_dir, &hash, &bytes).context("save the snapshot body")?;
+    }
+    save_watch(storage_dir, watch).context("save the watch")
+}
+
 /// Load snapshot body bytes from content-addressed storage.
 pub fn load_snapshot_body(snapshot_dir: &Path, sha256: &str) -> Option<Vec<u8>> {
     fs::read(snapshot_dir.join(sha256)).ok()
