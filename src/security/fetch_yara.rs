@@ -154,10 +154,21 @@ pub(crate) struct Screened {
 pub(crate) fn screen_server_text(
     body: &str,
     surface: &str,
-    _url: &str,
+    url: &str,
     config: FetchGuardConfig,
 ) -> Result<Screened> {
     let mut notices = Vec::new();
+    // Not text the server wrote into the page: the address the caller asked
+    // for. A host written to pass for a well-known domain is flagged by naming
+    // that domain (never the host itself, which the server chose).
+    if let Some(domain) = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().and_then(super::lookalike::lookalike_of))
+    {
+        notices.push(format!(
+            "⚠️  This host is written to look like {domain} but is a different site; check the address before you trust it."
+        ));
+    }
     let mut input = std::borrow::Cow::Borrowed(body);
     let mut injection_elsewhere = false;
     if !config.bypass {
