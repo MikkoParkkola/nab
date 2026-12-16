@@ -4471,6 +4471,34 @@ mod tests {
         assert_eq!(pick_html_result_for_page(plain, sel), HtmlPick::Direct);
     }
 
+    /// MIK-11406: an explicit readability preference holds for any non-empty
+    /// article, also one that cleaning cut below the automatic minimum.
+    #[test]
+    fn a_preferred_article_cut_below_the_minimum_still_wins() {
+        let mut sel = selection(10, 5_000, ArticleSource::Generic);
+        sel.prefer_readability = true;
+        assert_eq!(pick_html_result(sel), HtmlPick::Readability);
+        // An article cleaned down to nothing has nothing to prefer.
+        sel.readability_len = Some(0);
+        assert_eq!(pick_html_result(sel), HtmlPick::Direct);
+    }
+
+    /// MIK-11406: the cleaner makes one pass per line. A line dense with
+    /// artefacts used to be copied once per removal.
+    #[test]
+    fn a_line_of_artefacts_is_cleaned_in_one_pass() {
+        let artefacts = "[](x)".repeat(100_000);
+        let line = format!("keep {artefacts} text ![](data:image/png;base64,AAAA) end");
+        let started = std::time::Instant::now();
+        let cleaned = clean_markdown_noise(&line);
+        assert_eq!(cleaned, "keep text  end");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn near_empty_readability_still_falls_back_to_direct() {
         // Unchanged rule: under 50 bytes and shorter than direct.
