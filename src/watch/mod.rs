@@ -36,7 +36,7 @@ mod integrity_tests;
 #[cfg(test)]
 mod registration_tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,7 +45,7 @@ use anyhow::{Context as _, Result, bail};
 use futures::StreamExt as _;
 use time::OffsetDateTime;
 use tokio::sync::{RwLock, broadcast};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::http_client::SafeFetchResponse;
 pub use types::{
@@ -73,6 +73,8 @@ pub struct WatchManager {
     storage_dir: PathBuf,
     /// Content-addressed snapshot body directory.
     snapshot_dir: PathBuf,
+    /// The one writer of the watch files and snapshot bodies.
+    store: store::Store,
     /// In-memory watch table (mirrors disk state).
     watches: Arc<RwLock<HashMap<WatchId, Watch>>>,
     /// Broadcast channel for watch events.
@@ -101,6 +103,7 @@ impl WatchManager {
         let (event_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
 
         let manager = Self {
+            store: store::Store::new(storage_dir.clone()),
             storage_dir,
             snapshot_dir,
             watches: Arc::new(RwLock::new(HashMap::new())),
@@ -153,18 +156,21 @@ impl WatchManager {
             opts.interval_secs = DEFAULT_INTERVAL_SECS;
         }
 
-        let id = generate_id(url, opts.selector.as_deref());
-        info!(%id, %url, "Adding watch");
+        info!(%url, "Adding watch");
 
         // One response seeds everything: validators, hash and stored body.
         let (etag, last_modified, snapshot, content) =
             initial_fetch(url, opts.selector.as_deref(), &opts.options, &get).await?;
-        // From the body's save to the watch's insert the table stays held, so a
-        // snapshot collection (`remove`) never sees a body nothing names yet.
-        // A failed save ends the registration: no watch without its body.
+        // The table stays held from the id draw to the insert, and the store
+        // transaction covers the body and the file, so no collection sees a body
+        // nothing names yet. A failed save ends the registration.
+        // ponytail: the lock wait (<= 5 s) blocks this task's thread; spawn_blocking if it matters.
         let mut table = self.watches.write().await;
-        storage::save_snapshot_body(&self.snapshot_dir, &snapshot.sha256, content.as_bytes())
-            .context("save the first snapshot")?;
+        let mut txn = self.store.begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
+        let id = txn.fresh_id(
+            || generate_id(url, opts.selector.as_deref()),
+            |candidate| table.contains_key(candidate),
+        );
 
         let now = OffsetDateTime::now_utc();
         let watch = Watch {
@@ -183,9 +189,14 @@ impl WatchManager {
             options: opts.options,
         };
 
-        storage::save_watch(&self.storage_dir, &watch).context("persist new watch")?;
+        let sha = watch.snapshots[0].sha256.clone();
+        let stored = txn
+            .create(&watch, Some((&sha, content.as_bytes())))
+            .context("persist new watch")?;
+        drop(txn);
 
-        table.insert(id.clone(), watch);
+        info!(%id, "Watch added");
+        table.insert(id.clone(), stored);
         drop(table);
 
         let _ = self.event_tx.send(WatchEvent::Added(id.clone()));
@@ -201,20 +212,22 @@ impl WatchManager {
         // collection: no registration or poll can put a body on disk between
         // counting what is referenced and deleting what is not.
         let mut table = self.watches.write().await;
-        let watch = table
-            .remove(id)
-            .ok_or_else(|| anyhow::anyhow!("watch '{id}' not found"))?;
-
-        storage::delete_watch(&self.storage_dir, id).context("delete watch file")?;
+        if !table.contains_key(id) {
+            anyhow::bail!("watch '{id}' not found");
+        }
+        let mut txn = self.store.begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
+        // The file goes first: a failed delete leaves the watch registered.
+        txn.delete(id).context("delete watch file")?;
+        let watch = table.remove(id).expect("checked above");
         // A deleted watch leaves no "already reported" marker behind.
         poller::forget_watch(id);
 
-        // Snapshot files no watch names any more go.
-        let still_referenced: HashSet<String> = table
-            .values()
-            .flat_map(|w| w.snapshots.iter().map(|s| s.sha256.clone()))
-            .collect();
-        storage::gc_snapshots(&self.snapshot_dir, &still_referenced);
+        // Snapshot files no watch names any more go; the watch itself is gone
+        // either way, so a blocked collection is logged, not returned.
+        if let Err(error) = txn.collect() {
+            warn!(%id, error = format!("{error:#}"), "snapshot collection after remove failed");
+        }
+        drop(txn);
         drop(table);
 
         let _ = self.event_tx.send(WatchEvent::Removed(id.clone()));
