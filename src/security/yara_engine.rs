@@ -234,7 +234,7 @@ impl YaraEngine {
             // yara-x says only "timeout"; say how long the scan was given, so a
             // slow machine knows what it hit.
             YaraEngineError::Scan(if matches!(err, yara_x::ScanError::Timeout) {
-                format!("scan exceeded {} s", limit.as_secs())
+                format!("scan timed out (limit {} s)", limit.as_secs())
             } else {
                 err.to_string()
             })
@@ -2033,6 +2033,9 @@ mod tests {
 
     /// MIK-11399: a scan that runs out of time must release nothing. The limit
     /// is zero here, so the outcome does not depend on how fast the host is.
+    /// Both zero-limit tests scan a body that hits a pattern atom (`COMMAND`):
+    /// the deadline is checked at the first atom hit, so a body with none would
+    /// skip that check.
     #[test]
     fn a_scan_that_times_out_is_an_error_not_a_clean_page() {
         let body = format!("benign line\n{COMMAND}\n");
@@ -2040,7 +2043,7 @@ mod tests {
             .scan_within(body.as_bytes(), Duration::ZERO)
             .expect_err("a zero limit must time out");
         assert!(
-            matches!(&err, YaraEngineError::Scan(why) if why == "scan exceeded 0 s"),
+            matches!(&err, YaraEngineError::Scan(why) if why == "scan timed out (limit 0 s)"),
             "{err:?}"
         );
     }
@@ -2055,7 +2058,7 @@ mod tests {
             };
             let result = guard_body_within(&body, config, Duration::ZERO);
             assert!(
-                matches!(&result, Err(YaraEngineError::Scan(why)) if why == "scan exceeded 0 s"),
+                matches!(&result, Err(YaraEngineError::Scan(why)) if why == "scan timed out (limit 0 s)"),
                 "{action:?}: {result:?}"
             );
         }
