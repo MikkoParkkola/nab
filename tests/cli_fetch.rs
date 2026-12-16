@@ -2643,7 +2643,9 @@ fn fetch_stderr_for(url: &str) -> String {
         .output()
         .expect("nab runs");
     wait_for_test_proxy(&proxy_result);
-    String::from_utf8_lossy(&output.stderr).into_owned()
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "the fetch failed: {stderr}");
+    stderr
 }
 
 /// MIK-8749 AC1: a fetch of a host written to look like a well-known domain

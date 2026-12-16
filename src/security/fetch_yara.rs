@@ -35,9 +35,10 @@ pub fn guard_fetch_output_with_config(
     Ok(screen_server_text(body, surface, url, *config)?.text)
 }
 
-/// Like [`guard_fetch_output`], also returning a one-line notice for stderr
-/// when the screen redacted part of the body (bytes received and kept, rules).
-/// A withheld line adds its own line to the notice.
+/// Like [`guard_fetch_output`], also returning the notices for stderr: one line
+/// per change the screen made (bytes received and kept with the rules, a
+/// withheld line, a lookalike host or link). A notice can stand alone: a
+/// lookalike is reported with the body unchanged.
 ///
 /// # Errors
 ///
@@ -746,6 +747,22 @@ mod layer1_tests {
         let page = r#"<a href="https://id.apple.com/">a</a> <a href="http://xn--bcher-kva.example/">b</a>"#;
         let screened = screen_server_text(page, "t", "https://example.org/", REDACT).unwrap();
         assert!(screened.notices.is_empty(), "{:?}", screened.notices);
+    }
+
+    /// The notice is exactly this sentence: it names the imitated domain and
+    /// nothing the server chose (host, path, query, link label).
+    #[test]
+    fn a_lookalike_notice_is_the_exact_sentence_with_no_server_text() {
+        let url = "https://xn--pple-43d.com/PATHMARK?q=QUERYMARK";
+        let page = "LABELMARK";
+        let screened = screen_server_text(page, "t", url, REDACT).unwrap();
+        assert_eq!(
+            screened.notices,
+            [
+                "⚠️  This host is written to look like apple.com but is a different site; check the address before you trust it."
+            ]
+        );
+        assert_eq!(screened.text, page);
     }
 
     /// A plain IDN, the real domain and a subdomain of it say nothing.
