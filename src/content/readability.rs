@@ -853,27 +853,6 @@ mod tests {
         );
     }
 
-    /// MIK-11406: the same rule on the stock `<pre>` retry, where the article
-    /// rebuild sees the code as ordinary lines.
-    #[test]
-    fn the_stock_retry_keeps_an_article_code_blocks_blank_lines() {
-        let long_text = "word ".repeat(80);
-        let article = Article {
-            title: "T".into(),
-            content_html: format!(
-                "<p>{long_text}</p><pre><code>let a = 1;\n\n    let b = 2;\n\n\nlet c = 3;\n</code></pre><p>{long_text}</p>"
-            ),
-            excerpt: String::new(),
-            text_content: String::new(),
-            source: ArticleSource::Generic,
-        };
-        let markdown = super::super::md_blocks::with_stock_pre(|| article_to_markdown(&article));
-        assert!(
-            markdown.contains("let a = 1;\n\n    let b = 2;\n\n\nlet c = 3;"),
-            "{markdown}"
-        );
-    }
-
     /// MIK-9752 review: indentation between elements is not text, so it
     /// cannot force the plain-text fallback that drops headings and links.
     #[test]

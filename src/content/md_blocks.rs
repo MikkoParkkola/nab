@@ -878,17 +878,51 @@ mod tests {
         assert!(!stock_pre(), "stock mode leaked out of the conversion");
     }
 
-    /// MIK-11406: the stock `<pre>` retry sends the code through the line
-    /// cleaners with no placeholder, so they must leave a fence interior
-    /// (blank lines and indentation) alone.
+    /// MIK-11406: a damaged token is recovered block by block, never by
+    /// converting the page again. A repeated token restores the code once.
     #[test]
-    fn the_stock_retry_keeps_the_blank_lines_of_a_code_block() {
-        let html = "<html><body><p>Intro text.</p><pre><code>let a = 1;\n\n    let b = 2;\n\n\nlet c = 3;\n</code></pre><p>Outro text.</p></body></html>";
-        let md = with_stock_pre(|| crate::content::html::html_to_markdown(html));
-        assert!(
-            md.contains("let a = 1;\n\n    let b = 2;\n\n\nlet c = 3;"),
-            "{md:?}"
+    fn a_repeated_token_restores_the_block_once() {
+        let out = restoring(|| {
+            let t = token(stash(String::new(), "x = 1".into()));
+            format!("intro\n\n{t}\n\n{t}\n\noutro")
+        });
+        assert_eq!(out.matches("x = 1").count(), 1, "{out:?}");
+        assert!(!out.contains([OPEN, CLOSE]), "{out:?}");
+        assert!(out.contains("intro") && out.contains("outro"), "{out:?}");
+    }
+
+    /// An unknown index or a half token holds no code: it is removed.
+    #[test]
+    fn an_unknown_token_is_removed_and_the_real_block_stays() {
+        let out = restoring(|| {
+            let t = token(stash(String::new(), "x = 1".into()));
+            format!("intro\n\n{t}\n\n{OPEN}9{CLOSE}\n\n{OPEN}oops\n\noutro")
+        });
+        assert_eq!(out.matches("x = 1").count(), 1, "{out:?}");
+        assert!(!out.contains([OPEN, CLOSE]), "{out:?}");
+        assert!(out.contains("intro") && out.contains("outro"), "{out:?}");
+    }
+
+    /// A stashed block whose token never reached the output is appended at
+    /// the end: the position is lost, the code is not.
+    #[test]
+    fn a_block_without_its_token_is_appended_at_the_end() {
+        let out = restoring(|| {
+            let kept = token(stash(String::new(), "first = 1".into()));
+            stash(String::new(), "second = 2".into());
+            format!("intro\n\n{kept}\n\noutro")
+        });
+        assert!(!out.contains([OPEN, CLOSE]), "{out:?}");
+        let (first, outro, second) = (
+            out.find("first = 1"),
+            out.find("outro"),
+            out.find("second = 2"),
         );
+        assert!(
+            first < outro && outro < second && second.is_some(),
+            "{out:?}"
+        );
+        assert!(out.trim_end().ends_with("```"), "{out:?}");
     }
 
     #[test]
