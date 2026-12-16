@@ -183,9 +183,7 @@ async fn readme_get(
     may_carry: fn(&url::Url) -> bool,
 ) -> Result<reqwest::Response> {
     let credentialed = token.and_then(|token| {
-        let parsed = url::Url::parse(url)
-            .ok()
-            .filter(|parsed| may_carry(parsed))?;
+        let parsed = url::Url::parse(url).ok().filter(may_carry)?;
         let http = client.credential_client(&parsed).ok()?;
         Some((token, http))
     });

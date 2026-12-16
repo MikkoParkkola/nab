@@ -664,7 +664,7 @@ impl ApiRuleProvider {
         let credential_client = (default_client && !own_host_header)
             .then(|| url::Url::parse(api_url).ok())
             .flatten()
-            .filter(|parsed| may_carry(parsed))
+            .filter(may_carry)
             .and_then(|parsed| client.credential_client(&parsed).ok());
         if let Some(http) = credential_client {
             let request =
