@@ -500,39 +500,52 @@ impl LoginFlow {
 
     /// Fallback: use the supplied cookies to access the target URL directly,
     /// on the same checked transport as the login page (see
-    /// [`Self::replay_cookies`], the one place a replay is judged).
+    /// [`Self::replay_session`], the one place a replay is judged). The
+    /// supplied cookies are already in the client's store
+    /// ([`Self::join_supplied_cookies`] ran when the flow started), together
+    /// with whatever the site rotated since: they are not seeded again.
     async fn cookie_auth_fallback(&self, url: &str) -> Result<LoginResult> {
         let cookies = self
             .cookie_header
             .as_deref()
             .context("No browser cookies available for fallback")?;
-        self.replay_cookies(url, cookies).await
+        ensure_cookie_pair(cookies)?;
+        self.replay_session(url).await
     }
 
-    /// The most of a replayed page that is read. A login page is small; a
-    /// larger one cannot be checked for a login form, and is not accepted.
-    const REPLAY_BODY_CAP: usize = 2 * 1024 * 1024;
-
-    /// Fetch `url` with `cookies` (a `Cookie:` header value) and judge the
-    /// page: the one replay of a session's cookies, for the cookie fallback
-    /// and the browser login alike.
-    ///
-    /// The cookies go into the client's store for `url` (`Secure` when `url`
-    /// is HTTPS, so plain HTTP never gets them), and the page is fetched on the
-    /// checked transport of the login ([`fetch_login_page`]): every hop is
-    /// approved under the client's own SSRF policy, and pinned to the approved
-    /// address unless a proxy carries the request (then the proxy resolves the
-    /// name and enforces the destination). A client nab did not build is
-    /// refused before anything is sent. The result is `success: false`, naming
-    /// the status, when the page is not a 2xx, is too large to check, ended on
-    /// another origin (the cookies did not go there, so it proves nothing), or
-    /// still shows a login form, CAPTCHA, MFA challenge or login URL.
+    /// Put the browser's `cookies` (a `Cookie:` header value) in the client's
+    /// store for `url`, then replay them ([`Self::replay_session`]). Seeded
+    /// here, once, because this is where the browser's cookies enter the
+    /// flow. Fails, before anything is sent, when the header holds no
+    /// `name=value` pair: nothing would be replayed, and a public page must not
+    /// pass for a login.
+    #[cfg(any(feature = "browser", test))]
     async fn replay_cookies(&self, url: &str, cookies: &str) -> Result<LoginResult> {
+        ensure_cookie_pair(cookies)?;
         self.client.ensure_can_submit_credentials()?;
         let start = url::Url::parse(url).context("Invalid login URL")?;
         self.client.add_cookies(cookies, &start);
+        self.replay_session(url).await
+    }
 
-        let (response, _) = fetch_login_page(&self.client, url).await?;
+    /// Fetch `url` with the session cookies already in the client's store and
+    /// judge the page: the one replay of a session, for the cookie fallback
+    /// and the browser login alike.
+    ///
+    /// The page is fetched on the checked transport of the login: every hop is
+    /// approved under the client's own SSRF policy, and pinned to the approved
+    /// address unless a proxy carries the request (then the proxy resolves the
+    /// name and enforces the destination). A client nab did not build is
+    /// refused before anything is sent. A redirect that leaves the origin of
+    /// `url` is not followed: the cookie rules look at hosts and paths, never
+    /// ports, so following it could send the session to another service. The
+    /// result is `success: false`, naming the status, when the page is not a
+    /// 2xx, cannot be read or is too large to check, the chain left the origin
+    /// (nothing was verified), or the page still shows a login form, CAPTCHA,
+    /// MFA challenge or a login path.
+    async fn replay_session(&self, url: &str) -> Result<LoginResult> {
+        self.client.ensure_can_submit_credentials()?;
+        let (response, left_origin) = fetch_replay_page(&self.client, url).await?;
         let final_url = response.url().to_string();
         let status = response.status();
         let rejected = |body: String, reason: &str| LoginResult {
@@ -543,11 +556,26 @@ impl LoginFlow {
         };
         // The status decides before the body is read: a stalled or huge error
         // body cannot change the answer.
-        if !status.is_success() {
+        if !status.is_success() && !left_origin {
             return Ok(rejected(String::new(), ""));
         }
-        let (bytes, truncated) =
-            crate::http_client::read_body_capped(response, Self::REPLAY_BODY_CAP).await?;
+        // A chain that left the origin was not followed: the cookies did not go
+        // there, so nothing was verified, whatever the page there says.
+        if left_origin {
+            return Ok(rejected(
+                String::new(),
+                ", and redirected to another origin, so the session was not verified",
+            ));
+        }
+        let Ok((bytes, truncated)) =
+            crate::http_client::read_body_capped(response, crate::ssrf::DEFAULT_MAX_BODY_SIZE)
+                .await
+        else {
+            return Ok(rejected(
+                String::new(),
+                ", and the page could not be read to the end",
+            ));
+        };
         let body = String::from_utf8_lossy(&bytes).into_owned();
         if truncated {
             return Ok(rejected(
@@ -555,24 +583,16 @@ impl LoginFlow {
                 ", and the page was too large to check for a login form",
             ));
         }
-        let ended = url::Url::parse(&final_url).context("Invalid final URL")?;
-        if !body_may_follow(&start, &ended) {
-            return Ok(rejected(
-                body,
-                ", but the page it ended on is on another origin, so the session was not verified",
-            ));
-        }
 
         // The same checks as a form login: a 2xx page that shows no login
         // form, CAPTCHA or MFA challenge, at a URL that is not a login page.
-        let lower_url = final_url.to_lowercase();
         let reason = if ensure_accepted(status, &body).is_err() {
             Some(", and showed the login form again")
         } else if Self::detect_captcha(&body).is_some() {
             Some(", and showed a CAPTCHA")
         } else if Self::detect_mfa_required(&body) {
             Some(", and asked for a second factor")
-        } else if lower_url.contains("login") || lower_url.contains("signin") {
+        } else if is_login_path(&final_url) {
             Some(", and the page it ended on is a login page")
         } else {
             None
@@ -605,7 +625,10 @@ impl LoginFlow {
     async fn browser_login(&self, url: &str) -> Result<LoginResult> {
         use crate::browser::BrowserLogin;
 
+        // Before the browser is touched: a login the replay cannot carry must
+        // not cost the user a login in Chrome.
         ensure_https_for_replay(url)?;
+        self.client.ensure_can_submit_credentials()?;
         info!("Starting browser-based login for {}", url);
 
         // Connect to running Chrome instance
@@ -785,6 +808,34 @@ pub fn login_needs_saved_login(error: &anyhow::Error) -> bool {
         .any(<dyn std::error::Error>::is::<NoSavedLogin>)
 }
 
+/// Fails unless the `Cookie:` header value holds at least one `name=value`
+/// pair: with none, nothing would be replayed.
+fn ensure_cookie_pair(cookies: &str) -> Result<()> {
+    let has_pair = cookies
+        .split(';')
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(name, _)| !name.trim().is_empty());
+    if has_pair {
+        return Ok(());
+    }
+    anyhow::bail!("No usable cookie to replay: the cookie header holds no name=value pair")
+}
+
+/// Whether a path segment of `url` is a login page: `login` or `signin`, or a
+/// name that starts with one (`login.php`). The host and the query do not
+/// count: `login.example` is a site, and `?next=/login` a parameter.
+fn is_login_path(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.path_segments().is_some_and(|mut segments| {
+        segments.any(|segment| {
+            let segment = segment.to_ascii_lowercase();
+            segment.starts_with("login") || segment.starts_with("signin")
+        })
+    })
+}
+
 fn is_https(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
 }
@@ -890,7 +941,7 @@ pub async fn login_with_password(
 }
 
 mod secret_post;
-use secret_post::{body_may_follow, fetch_login_page, post_secret};
+use secret_post::{fetch_login_page, fetch_replay_page, post_secret};
 
 /// The login a lookup with no user confirmation may use: the first one saved
 /// for exactly the visited host. A parent-domain login reaches the flow only
