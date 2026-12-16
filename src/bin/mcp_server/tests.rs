@@ -909,3 +909,73 @@ fn a_tor_client_that_cannot_be_built_is_an_error() {
         "{error}"
     );
 }
+
+/// A local origin that counts the connections it is dialled on.
+async fn counting_origin() -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&hits);
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    (addr, hits, task)
+}
+
+fn tor_fetch_tool(url: &str) -> crate::tools::FetchTool {
+    serde_json::from_value(serde_json::json!({
+        "url": url,
+        "tor": true,
+        "allow_private_ips": true,
+    }))
+    .expect("fetch arguments")
+}
+
+/// Selection: a `tor: true` call asks the Tor maker for its client, once, and
+/// makes no request on any other client. Pointing the tool at the unguarded
+/// client instead leaves the maker uncalled.
+#[tokio::test]
+async fn a_tor_fetch_gets_its_client_from_the_tor_maker_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let result = tor_fetch_tool("http://selection-test.invalid/")
+        .run_with(move |_policy| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::anyhow!("the Tor maker was asked"))
+        })
+        .await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "Tor client requests");
+    let error = result.expect_err("the maker's failure ends the call");
+    assert!(error.to_string().contains("the Tor maker was asked"));
+}
+
+/// No direct fallback: when the Tor client fails (a refused SOCKS connection),
+/// the call is an error and a reachable origin sees no connection.
+#[tokio::test]
+async fn a_refused_tor_client_never_falls_back_to_a_direct_request() {
+    use std::sync::atomic::Ordering;
+
+    let (addr, hits, origin) = counting_origin().await;
+    let result = tor_fetch_tool(&format!("http://{addr}/"))
+        .run_with(|_policy| Err(anyhow::anyhow!("socks connection refused")))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    origin.abort();
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "the origin was dialled");
+    let error = result
+        .expect_err("a refused Tor client is an error")
+        .to_string();
+    assert!(
+        error.contains("socks connection refused") && error.contains("no direct connection"),
+        "{error}"
+    );
+}

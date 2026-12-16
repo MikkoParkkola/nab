@@ -203,8 +203,21 @@ impl FetchTool {
             .with_allowlist_entries(self.allow_private_ip.iter())
     }
 
-    #[allow(clippy::too_many_lines)]
     pub async fn run(&self) -> Result<CallToolResult, CallToolError> {
+        self.run_with(|policy| {
+            AcceleratedClient::new_guarded(policy, nab::Redirects::Follow, &nab::Route::Tor)
+        })
+        .await
+    }
+
+    /// [`Self::run`] with the maker of the Tor client passed in: it is the
+    /// only way a `tor: true` call gets a client, so a test can see that the
+    /// tool asks for it, and what the call does when it fails.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn run_with(
+        &self,
+        make_tor_client: impl FnOnce(nab::SsrfPolicy) -> anyhow::Result<AcceleratedClient>,
+    ) -> Result<CallToolResult, CallToolError> {
         let url_host = url::Url::parse(&self.url)
             .ok()
             .and_then(|u| u.host_str().map(str::to_owned))
@@ -232,11 +245,7 @@ impl FetchTool {
             ));
         }
         let tor_client: Option<AcceleratedClient> = if self.tor {
-            Some(tor_client_or_error(AcceleratedClient::new_guarded(
-                self.ssrf_policy(),
-                nab::Redirects::Follow,
-                &nab::Route::Tor,
-            ))?)
+            Some(tor_client_or_error(make_tor_client(self.ssrf_policy()))?)
         } else {
             None
         };
