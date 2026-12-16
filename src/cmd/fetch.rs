@@ -3206,6 +3206,9 @@ mod tests {
     }
 
     fn json_with(cap_note: Option<&str>, content_type: &str) -> serde_json::Value {
+        // The up-front decision screens the value the JSON then prints.
+        let shown =
+            decide_output_text(content_type, &[], false, true, "https://example.test/").unwrap();
         let profile = nab::random_profile();
         let response = FetchResponse {
             profile: &profile,
@@ -3219,7 +3222,7 @@ mod tests {
             file_text: "first part of the file",
             raw_text: "first part of the file",
             content_type,
-            content_type_shown: Some(content_type),
+            content_type_shown: shown.as_deref(),
             quality: None,
             cap_note,
             file_output: FileOutput::Text,
