@@ -1214,11 +1214,15 @@ fn raw_html_prints_the_page_without_body_flag() {
     }
 }
 
+/// `--links` lists the links of the page and counts them. The page is a local
+/// fixture served through the bench proxy: the test used to read a live site
+/// and failed whenever that page changed its links (MIK-11409).
 #[test]
 fn fetch_links_flag() {
-    if !net_tests_enabled() {
-        return;
-    }
+    let page = "<html><head><title>Links</title></head><body><h1>Links</h1>\
+                <p>See <a href=\"https://links.test/domains/example\">the example page</a> \
+                and <a href=\"/about\">About us</a>.</p></body></html>";
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(page), |_| {});
 
     nab()
         .args([
@@ -1226,14 +1230,20 @@ fn fetch_links_flag() {
             "--links",
             "--cookies",
             "none",
-            "https://example.com",
+            "--no-save",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/links"),
         ])
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(PROXY_COMMAND_TIMEOUT)
         .assert()
         .success()
-        // example.com has a link to iana.org
-        .stdout(predicate::str::contains("iana.org"))
-        .stdout(predicate::str::contains("links)"));
+        .stdout(predicate::str::contains(
+            "[the example page](https://links.test/domains/example)",
+        ))
+        .stdout(predicate::str::contains("[About us]("))
+        .stdout(predicate::str::contains("(2 links)"));
+    wait_for_test_proxy(&proxy_result);
 }
 
 #[test]
