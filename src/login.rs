@@ -2073,6 +2073,33 @@ mod tests {
         assert!(result.success, "{}", result.message);
     }
 
+    /// A same-origin redirect over TLS deletes the only cookie, then a public
+    /// page answers: no request goes out without the session, so the page
+    /// never gets to declare a login.
+    #[tokio::test]
+    async fn a_redirect_that_deletes_the_only_cookie_is_followed_by_no_request() {
+        let hop = "HTTP/1.1 302 Found\r\nLocation: /next\r\n\
+                   Set-Cookie: sid=; Max-Age=0; Path=/; Secure\r\n\
+                   Content-Length: 0\r\nConnection: close\r\n\r\n";
+        let public = page("<p>A public page</p>");
+        let (port, builder, server) = crate::tls::tests::https_login_server_sequence(
+            std::time::Duration::ZERO,
+            vec![hop.to_owned(), public],
+        )
+        .await;
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+        let url = format!("https://localhost:{port}/home");
+
+        let result = flow_using(&url, client, None)
+            .replay_cookies(&url, "sid=abc")
+            .await
+            .unwrap();
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 1, "a cookieless request went out: {seen:?}");
+        assert!(!result.success, "{}", result.message);
+    }
+
     /// The site deleted the supplied cookie on the first request: nothing is
     /// left to replay, so no replay is sent and a public page cannot pass for
     /// a login.
