@@ -16,7 +16,6 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use regex::Regex;
 
-use super::super::credentialed::get_following;
 use super::super::{ReaderRefused, SiteContent, SiteMetadata, SiteProvider};
 use super::config::{AuthConfig, ClientKind, FallbackType, JsonConfig, SiteRuleConfig};
 use super::helpers::{
@@ -587,45 +586,63 @@ impl ApiRuleProvider {
         original_url: &str,
         cookies: Option<&str>,
     ) -> Result<String> {
-        let accept = self.config.request.accept.as_deref();
-        let Some((name, value)) = self.resolve_auth() else {
-            let request = self.rule_request(client, api_url, original_url, accept, cookies)?;
-            return send_for_text(request, api_url).await;
-        };
-        // A credential goes on a client that follows no redirect; a redirect
-        // is followed by hand, and only within the first URL's origin.
-        let response = get_following(
+        self.fetch_body_with(
+            client,
             api_url,
-            |url| {
-                self.request_on(
-                    client.no_redirect_inner(),
-                    url,
-                    original_url,
-                    accept,
-                    cookies,
-                )
-                .header(name.as_str(), value.as_str())
-            },
-            |next| same_origin(next.as_str(), api_url),
+            original_url,
+            cookies,
+            self.resolve_auth(),
+            crate::site::github::is_github_api_url,
         )
-        .await?;
-        text_of(response, api_url).await
+        .await
     }
 
     /// [`Self::fetch_body`] with the resolved credential and the URL check
     /// passed in, so a test needs no environment variable.
+    ///
+    /// Only `GITHUB_TOKEN` gets special handling: it is sent only when
+    /// `may_carry` accepts the final request URL and the client is one nab
+    /// built, on a client that follows no redirect; a redirect answer is
+    /// repeated without it through the ordinary route. Any other rule's auth
+    /// keeps the ordinary route (redirects included; see MIK-11411).
     async fn fetch_body_with(
         &self,
         client: &AcceleratedClient,
         api_url: &str,
         original_url: &str,
         cookies: Option<&str>,
-        _auth: Option<ResolvedAuth>,
-        _may_carry: fn(&url::Url) -> bool,
+        auth: Option<ResolvedAuth>,
+        may_carry: fn(&url::Url) -> bool,
     ) -> Result<String> {
         let accept = self.config.request.accept.as_deref();
-        let request = self.rule_request(client, api_url, original_url, accept, cookies)?;
-        send_for_text(request, api_url).await
+        let ordinary = || self.rule_request(client, api_url, original_url, accept, cookies);
+        let Some(auth) = auth else {
+            return send_for_text(ordinary()?, api_url).await;
+        };
+        if !auth.github_token {
+            let request = ordinary()?.header(auth.name.as_str(), auth.value.as_str());
+            return send_for_text(request, api_url).await;
+        }
+        let carries = url::Url::parse(api_url).is_ok_and(|parsed| may_carry(&parsed))
+            && client.ensure_can_submit_credentials().is_ok();
+        if carries {
+            let response = self
+                .request_on(
+                    client.no_redirect_inner(),
+                    api_url,
+                    original_url,
+                    accept,
+                    cookies,
+                )
+                .header(auth.name.as_str(), auth.value.as_str())
+                .send()
+                .await
+                .with_context(|| format!("request failed for '{api_url}'"))?;
+            if !response.status().is_redirection() {
+                return text_of(response, api_url).await;
+            }
+        }
+        send_for_text(ordinary()?, api_url).await
     }
 
     /// A GET to `url` for this rule, used by the primary request, every
@@ -689,16 +706,20 @@ impl ApiRuleProvider {
     /// Auth injection is best-effort: when `request.auth` is set but the
     /// referenced env var is absent, the request proceeds without the auth
     /// header (unauthenticated access — correct for public APIs such as GitHub).
-    fn resolve_auth(&self) -> Option<(String, String)> {
+    fn resolve_auth(&self) -> Option<ResolvedAuth> {
         let auth_str = self.config.request.auth.as_ref()?;
         match AuthConfig::parse(auth_str) {
             Ok(auth_cfg) => {
-                let resolved = auth_cfg.resolve();
-                if let Some((header_name, _)) = &resolved {
+                let resolved = auth_cfg.resolve().map(|(name, value)| ResolvedAuth {
+                    name,
+                    value,
+                    github_token: auth_cfg.env_var == "GITHUB_TOKEN",
+                });
+                if let Some(auth) = &resolved {
                     tracing::debug!(
                         "ApiRuleProvider '{}': injecting auth header '{}'",
                         self.config.site.name,
-                        header_name
+                        auth.name
                     );
                 } else {
                     tracing::debug!(

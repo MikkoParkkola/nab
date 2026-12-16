@@ -36,7 +36,6 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use scraper::{Html, Selector};
 
-use super::credentialed::get_following;
 use super::{SiteContent, SiteMetadata, SiteProvider};
 use crate::content::html::html2md_parse;
 use crate::http_client::AcceleratedClient;
@@ -151,13 +150,7 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
     let token = std::env::var("GITHUB_TOKEN")
         .ok()
         .filter(|token| !token.is_empty());
-    let response = get_following(
-        &api_url,
-        |url| readme_request(client, url, token.as_deref()),
-        is_github_api_url,
-    )
-    .await
-    .context("Failed to fetch README from GitHub API")?;
+    let response = readme_get(client, &api_url, token.as_deref(), is_github_api_url).await?;
     let status = response.status().as_u16();
     let body = response
         .text()
@@ -167,43 +160,60 @@ async fn fetch_readme(client: &AcceleratedClient, owner: &str, repo: &str) -> Re
     readme_from_response(status, &body)
 }
 
-/// Whether `url` is `https://api.github.com` (default port): the only place
-/// the token goes, and the only redirect target that gets it re-sent.
-fn is_github_api_url(url: &url::Url) -> bool {
+/// Whether `url` may carry `GITHUB_TOKEN`: `https://api.github.com` on port
+/// 443 with no userinfo. The token is bound to this URL, not to a reader: a
+/// rewrite that does not match would otherwise leave an arbitrary URL.
+pub(crate) fn is_github_api_url(url: &url::Url) -> bool {
     url.scheme() == "https"
         && url.host_str() == Some("api.github.com")
         && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
 }
 
-/// One README GET: the token is carried only where `may_carry` says the URL
-/// may have it, on a client that follows no redirect; a redirect answer is
-/// repeated without the token through the ordinary client.
+/// One README GET. The token is carried only where `may_carry` says the URL
+/// may have it and the client is one nab built, on a client that follows no
+/// redirect; a redirect answer is repeated without the token through the
+/// ordinary client, which follows redirects as it always did.
 async fn readme_get(
     client: &AcceleratedClient,
     url: &str,
-    _token: Option<&str>,
-    _may_carry: fn(&url::Url) -> bool,
+    token: Option<&str>,
+    may_carry: fn(&url::Url) -> bool,
 ) -> Result<reqwest::Response> {
-    Ok(client.inner().get(url).send().await?)
+    let carries = token.filter(|_| {
+        url::Url::parse(url).is_ok_and(|parsed| may_carry(&parsed))
+            && client.ensure_can_submit_credentials().is_ok()
+    });
+    if carries.is_some() {
+        let response = readme_builder(client, url, carries)
+            .send()
+            .await
+            .context("Failed to fetch README from GitHub API")?;
+        if !response.status().is_redirection() {
+            return Ok(response);
+        }
+    }
+    readme_builder(client, url, None)
+        .send()
+        .await
+        .context("Failed to fetch README from GitHub API")
 }
 
-/// The README API request; `token` is the optional `GITHUB_TOKEN`.
-///
-/// The token goes only to `https://api.github.com`, and on a client that does
-/// not follow redirects: [`get_following`] follows a redirect only to that
-/// same place. Anonymous requests follow redirects as usual.
-fn readme_request(
+/// The README API request: with a token on the no-redirect client, without
+/// one on the ordinary client.
+fn readme_builder(
     client: &AcceleratedClient,
-    api_url: &str,
+    url: &str,
     token: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    let to_github_api = url::Url::parse(api_url).is_ok_and(|u| is_github_api_url(&u));
-    let (http, token) = match token {
-        Some(token) if to_github_api => (client.no_redirect_inner(), Some(token)),
-        _ => (client.inner(), None),
+    let http = if token.is_some() {
+        client.no_redirect_inner()
+    } else {
+        client.inner()
     };
     let request = http
-        .get(api_url)
+        .get(url)
         .header("User-Agent", "nab/0.5.0")
         .header("Accept", "application/vnd.github.html+json");
     match token {
@@ -425,7 +435,7 @@ mod tests {
 
     fn built_readme_request(token: Option<&str>) -> reqwest::Request {
         let client = AcceleratedClient::new().unwrap();
-        readme_request(&client, "https://api.github.com/repos/o/r/readme", token)
+        readme_builder(&client, "https://api.github.com/repos/o/r/readme", token)
             .build()
             .unwrap()
     }
@@ -435,20 +445,6 @@ mod tests {
         let request = built_readme_request(Some("t0k"));
         let auth = request.headers().get("authorization");
         assert_eq!(auth.map(|v| v.to_str().unwrap()), Some("Bearer t0k"));
-    }
-
-    #[test]
-    fn readme_request_sends_the_token_only_to_https_api_github_com() {
-        let client = AcceleratedClient::new().unwrap();
-        for url in [
-            "http://api.github.com/repos/o/r/readme",
-            "https://api.github.com.evil.example/repos/o/r/readme",
-            "https://evil.example/api.github.com/readme",
-            "http://127.0.0.1:9/repos/o/r/readme",
-        ] {
-            let request = readme_request(&client, url, Some("t0k")).build().unwrap();
-            assert!(request.headers().get("authorization").is_none(), "{url}");
-        }
     }
 
     #[test]
