@@ -805,6 +805,7 @@ impl ApiRuleProvider {
         let target = url::Url::parse(next)
             .map_err(|_| anyhow::anyhow!("the redirect target is not a valid URL"))?;
         let origin = crate::http_client::origin_label(&target);
+        let from = url::Url::parse(url).with_context(|| format!("invalid URL '{url}'"))?;
         let next_cookies = cookies.filter(|_| same_origin(url, next));
         let headers = self
             .request_on(
@@ -822,6 +823,7 @@ impl ApiRuleProvider {
         // One hop is spent: the credentialed request's own.
         let response = client
             .continue_redirect(
+                &from,
                 &target,
                 headers,
                 crate::ssrf::DEFAULT_MAX_REDIRECTS.saturating_sub(1),
