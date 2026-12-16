@@ -154,9 +154,11 @@ impl ApiRuleProvider {
         api_url: &str,
         original_url: &str,
         cookies: Option<&str>,
+        auth: Option<ResolvedAuth>,
+        may_carry: fn(&url::Url) -> bool,
     ) -> Result<Option<HashMap<String, String>>> {
         let body = self
-            .fetch_body(client, api_url, original_url, cookies)
+            .fetch_body_with(client, api_url, original_url, cookies, auth, may_carry)
             .await?;
         let json = parse_response_json(&body, api_url)?;
         if let Some(path) = &self.config.request.success_path
@@ -577,26 +579,6 @@ impl ApiRuleProvider {
         }
     }
 
-    /// Fetch the raw response body from `api_url`, with the rule's `Accept`,
-    /// custom headers and auth.
-    async fn fetch_body(
-        &self,
-        client: &AcceleratedClient,
-        api_url: &str,
-        original_url: &str,
-        cookies: Option<&str>,
-    ) -> Result<String> {
-        self.fetch_body_with(
-            client,
-            api_url,
-            original_url,
-            cookies,
-            self.resolve_auth(),
-            crate::site::github::is_github_api_url,
-        )
-        .await
-    }
-
     /// The request that carries `auth` to `api_url` on `http`. The header
     /// value is marked sensitive, so it never shows in a debug rendering.
     fn credentialed_request(
@@ -872,6 +854,30 @@ impl SiteProvider for ApiRuleProvider {
         cookies: Option<&str>,
         prefetched_html: Option<&[u8]>,
     ) -> Result<SiteContent> {
+        self.extract_with(
+            url,
+            client,
+            cookies,
+            prefetched_html,
+            self.resolve_auth(),
+            crate::site::github::is_github_api_url,
+        )
+        .await
+    }
+}
+
+impl ApiRuleProvider {
+    /// [`SiteProvider::extract`] with the resolved credential and the URL
+    /// check passed in, so a test needs no environment variable.
+    async fn extract_with(
+        &self,
+        url: &str,
+        client: &AcceleratedClient,
+        cookies: Option<&str>,
+        prefetched_html: Option<&[u8]>,
+        auth: Option<ResolvedAuth>,
+        may_carry: fn(&url::Url) -> bool,
+    ) -> Result<SiteContent> {
         let api_url = self.rewrite_url(url);
         tracing::debug!(
             "ApiRuleProvider '{}': fetching {}",
@@ -887,7 +893,9 @@ impl SiteProvider for ApiRuleProvider {
 
         // Attempt primary JSON fetch; fall through to fallbacks on failure or
         // when the API returns a content-not-found envelope (success_path null).
-        let primary_result = self.try_primary_json(client, &api_url, url, cookies).await;
+        let primary_result = self
+            .try_primary_json(client, &api_url, url, cookies, auth, may_carry)
+            .await;
 
         // `Ok(None)` → API-level not-found; `Err` → HTTP/parse failure.
         // Both cases trigger fallback or a bail with a clear message.

@@ -2753,6 +2753,65 @@ async fn a_standard_client_rule_gets_no_github_token() {
     assert!(!requests.iter().any(|r| has_token(r)), "{requests:?}");
 }
 
+/// A GITHUB_TOKEN rule with an HTML fallback to the same site.
+fn auth_fallback_provider() -> ApiRuleProvider {
+    make_provider(
+        r#"
+[site]
+name = "auth-fallback"
+patterns = ["^http://127\\.0\\.0\\.1"]
+
+[rewrite]
+from = "^(http://127\\.0\\.0\\.1:[0-9]+)/.*"
+to = "$1/api"
+
+[request]
+auth = "env:GITHUB_TOKEN"
+accept = "application/json"
+
+[json]
+title = ".title"
+body = ".body"
+
+[template]
+format = "{title} {body}"
+
+[[fallback]]
+rewrite_from = "^(http://127\\.0\\.0\\.1:[0-9]+)/.*"
+rewrite_to = "$1/page"
+type = "html"
+
+[fallback.css]
+title = "h1"
+body = "article"
+"#,
+    )
+}
+
+#[tokio::test]
+async fn a_refused_credential_client_runs_no_fallback_and_sends_nothing() {
+    let (port, seen) = serve_api_else_status("{}", 200).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    // A named session's client approves its credential destinations under
+    // the SSRF policy, which refuses a loopback address.
+    let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
+    let client = AcceleratedClient::from_session(&entry).unwrap();
+    let err = auth_fallback_provider()
+        .extract_with(&url, &client, None, None, Some(fixture_auth(true)), |_| {
+            true
+        })
+        .await
+        .expect_err("a refused credential destination is an error");
+    let text = format!("{err:#}");
+    assert!(text.contains("SSRF blocked"), "{text}");
+    assert!(!text.contains(REDIRECT_TOKEN), "token in error: {text}");
+    let requests = seen.lock().unwrap().clone();
+    assert!(
+        requests.is_empty(),
+        "a request reached the server: {requests:?}"
+    );
+}
+
 #[test]
 fn the_credential_header_is_marked_sensitive() {
     let p = auth_provider("");

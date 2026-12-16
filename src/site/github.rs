@@ -608,6 +608,22 @@ mod tests {
         assert!(!heads.iter().any(|h| carries_token(h)), "{heads:?}");
     }
 
+    #[tokio::test]
+    async fn a_refused_credential_client_sends_nothing() {
+        let (port, seen) = serve_readme("/final".to_string());
+        let url = format!("http://127.0.0.1:{port}/readme");
+        let entry = crate::session::build_transient_entry(None, Some(&url)).unwrap();
+        let client = AcceleratedClient::from_session(&entry).unwrap();
+        let err = readme_get(&client, &url, Some(SENTINEL), |_| true)
+            .await
+            .expect_err("the approval refuses a loopback address");
+        let text = format!("{err:#}");
+        assert!(text.contains("SSRF blocked"), "{text}");
+        assert!(!text.contains(SENTINEL), "{text}");
+        let heads = heads_of(&seen);
+        assert!(heads.is_empty(), "a request reached the server: {heads:?}");
+    }
+
     #[derive(Clone, Default)]
     struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
