@@ -90,7 +90,8 @@ fn strip_references(html: &str) -> Option<String> {
     static REFERENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"(?i)&#(x0*fdd[0-2]|0*6497[678])").expect("static marker reference")
     });
-    let mut out = String::with_capacity(html.len());
+    // The output is allocated at the first real reference, not before.
+    let mut out = String::new();
     let mut last = 0;
     let mut found = false;
     for caps in REFERENCE.captures_iter(html) {
@@ -107,7 +108,10 @@ fn strip_references(html: &str) -> Option<String> {
         if digit_follows {
             continue;
         }
-        found = true;
+        if !found {
+            out.reserve(html.len());
+            found = true;
+        }
         out.push_str(&html[last..whole.start()]);
         out.push('\u{FFFD}');
         // The semicolon belongs to the reference.
@@ -453,7 +457,7 @@ thread_local! {
 }
 
 /// Language and text of table block `index`, when there is one.
-fn block_text(index: usize) -> Option<(String, String)> {
+fn stashed_block(index: usize) -> Option<(String, String)> {
     BLOCKS.with(|b| {
         let blocks = b.borrow();
         let block = blocks.get(index)?;
@@ -510,7 +514,7 @@ fn render(markdown: &str, owned: &std::ops::Range<usize>) -> (String, Recovery) 
     let mut rest = markdown;
     let mut done = vec![false; owned.end.saturating_sub(owned.start)];
     while let Some(start) = rest.find(OPEN) {
-        out.push_str(&rest[..start]);
+        push_clean(&mut out, &rest[..start], &mut stats);
         let after = &rest[start + OPEN.len_utf8()..];
         let Some((index, used)) = token_at(after) else {
             // A broken opener: only its own character goes.
@@ -526,7 +530,7 @@ fn render(markdown: &str, owned: &std::ops::Range<usize>) -> (String, Recovery) 
                 None
             }
             Some(slot) => {
-                let block = block_text(owned.start + slot);
+                let block = stashed_block(owned.start + slot);
                 if block.is_some() {
                     done[slot] = true;
                 }
@@ -557,18 +561,12 @@ fn render(markdown: &str, owned: &std::ops::Range<usize>) -> (String, Recovery) 
             out.push('\n');
         }
     }
-    out.push_str(rest);
-    // The other two marker characters are never page text either.
-    let before = out.len();
-    out.retain(|c| c != CLOSE && c != LANG_END);
-    if out.len() != before {
-        stats.stray += 1;
-    }
+    push_clean(&mut out, rest, &mut stats);
     for (slot, was_done) in done.iter().enumerate() {
         if *was_done {
             continue;
         }
-        let Some((lang, text)) = block_text(owned.start + slot) else {
+        let Some((lang, text)) = stashed_block(owned.start + slot) else {
             continue;
         };
         stats.appended += 1;
@@ -581,6 +579,18 @@ fn render(markdown: &str, owned: &std::ops::Range<usize>) -> (String, Recovery) 
         out.push('\n');
     }
     (out, stats)
+}
+
+/// Copy `text` to `out` without the closing and language marker characters:
+/// they are never page text, and dropping them here keeps a stray one from
+/// hiding the quote or list prefix in front of the next fence.
+fn push_clean(out: &mut String, text: &str, stats: &mut Recovery) {
+    if !text.contains([CLOSE, LANG_END]) {
+        out.push_str(text);
+        return;
+    }
+    stats.stray += 1;
+    out.extend(text.chars().filter(|c| *c != CLOSE && *c != LANG_END));
 }
 
 /// `block` with `prefix` in front of each line.
@@ -1025,6 +1035,18 @@ mod tests {
             "{out:?}"
         );
         assert!(out.lines().any(|l| l.starts_with("```")), "{out:?}");
+    }
+
+    /// A stray closing or language marker before a valid token must not hide
+    /// the quote prefix: the fence still gets it.
+    #[test]
+    fn a_stray_marker_before_a_token_keeps_the_quote_prefix() {
+        let out = restoring(|| {
+            let t = token(stash(String::new(), "x = 1".into()));
+            format!("> note\n> {CLOSE}{LANG_END}{t}\n> tail")
+        });
+        assert!(!out.contains([OPEN, CLOSE, LANG_END]), "{out:?}");
+        assert!(out.contains("> ```\n> x = 1\n> ```"), "{out:?}");
     }
 
     /// A token whose digits overflow names no block: all of it goes.

@@ -285,18 +285,20 @@ where
     // text node first (see `readability::extract_article`).
     // Try readability extraction with real URL (or fallback placeholder)
     let effective_url = url.unwrap_or("https://example.com");
+    // Each candidate is cleaned while its code is still placeholders, so the
+    // sizes below measure the text the reader would get.
     let readability_start = md_blocks::block_count();
     let readability =
         readability::extract_article_marked(&cleaned_html, effective_url).map(|article| {
             (
-                readability::article_to_markdown_raw(&article),
+                clean_markdown_noise(&readability::article_to_markdown_raw(&article)),
                 article.source,
             )
         });
 
     // Direct html2md on cleaned HTML (preserves tables, lists, etc.)
     let direct_start = md_blocks::block_count();
-    let direct_md = html_to_markdown_raw(&cleaned_html);
+    let direct_md = clean_markdown_noise(&html_to_markdown_raw(&cleaned_html));
     // Each conversion owns the code blocks it stashed; only the picked one's
     // blocks are restored below.
     let readability_blocks = readability_start..direct_start;
@@ -339,7 +341,7 @@ where
 
     // Post-process: strip markdown noise from html2md output, then put the
     // code blocks back; from here on the markdown is the text the reader gets.
-    let markdown = md_blocks::restore_code_blocks(&clean_markdown_noise(&markdown), owned);
+    let markdown = md_blocks::restore_code_blocks(&markdown, owned);
     let (markdown, small_pick_len, replaced_by_spa) = merge_spa_candidate(
         markdown,
         spa_candidate,
