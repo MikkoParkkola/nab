@@ -60,6 +60,11 @@ pub struct AcceleratedClient {
     /// Whether the client that carries each redirect hop is one the caller
     /// supplied (`from_clients*`): its default headers are invisible to nab.
     callers_hop_client: bool,
+    /// Whether the main client follows redirects. A client built to follow
+    /// none ([`Self::new_no_redirect`], a guarded client with
+    /// [`Redirects::NoFollow`]) keeps that choice for every request made on its
+    /// behalf, including a hand-made continuation.
+    follows_redirects: bool,
 }
 
 /// Whether a client may carry credentials. A client nab built, or a named
@@ -624,7 +629,20 @@ impl AcceleratedClient {
             cookies,
             secret_twin,
             callers_hop_client: false,
+            follows_redirects: true,
         }
+    }
+
+    /// This client with its follow-no-redirect choice recorded.
+    fn without_redirects(mut self) -> Self {
+        self.follows_redirects = false;
+        self
+    }
+
+    /// Whether the client follows redirects; `false` when it was built to
+    /// follow none.
+    pub(crate) fn follows_redirects(&self) -> bool {
+        self.follows_redirects
     }
 
     /// A client for a named session: its client, fingerprint and cookie
@@ -899,14 +917,18 @@ impl AcceleratedClient {
             Redirects::NoFollow => client.clone(),
         };
         let secret_twin = spec.secret_twin(&jar);
-        Ok(Self::from_parts(
+        let built = Self::from_parts(
             client,
             no_redirect_client,
             profile,
             Some(spec),
             Some(jar),
             secret_twin,
-        ))
+        );
+        Ok(match redirects {
+            Redirects::Follow => built,
+            Redirects::NoFollow => built.without_redirects(),
+        })
     }
 
     /// A client whose main client and redirect-checking twin share one
@@ -1098,7 +1120,8 @@ impl AcceleratedClient {
             Some(spec),
             Some(jar),
             secret_twin,
-        ))
+        )
+        .without_redirects())
     }
 
     /// Fetch a URL with all accelerations
@@ -1703,6 +1726,53 @@ impl AcceleratedClient {
             }
             None => post.client(None).map(Some),
         }
+    }
+
+    /// Check the destination of a hand-made redirect hop the way a hop of
+    /// [`Self::request_safe`] is checked: the guard of a guarded client, and
+    /// the approval of a named session. Passes on a client that has neither.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the SSRF refusal for `url`.
+    pub(crate) fn check_hop_destination(&self, url: &Url) -> Result<()> {
+        self.check_url(url.as_str())?;
+        if let SecretTwin::Built(post) = &self.secret_twin {
+            post.approve(url)?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::credential_client`] for a rule that asks for HTTP version
+    /// negotiation (`request.client = "standard"`): the same fresh ALPN
+    /// client as [`Self::negotiating_client`] but with no redirect, after the
+    /// same approval. A client with no transport spec of its own (a named
+    /// session, a caller-supplied client) answers as `credential_client` does.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the SSRF policy refuses `url`.
+    pub(crate) fn negotiating_credential_client(&self, url: &Url) -> Result<Option<Client>> {
+        let Some(spec) = self.safe_client_config.as_ref() else {
+            return self.credential_client(url);
+        };
+        if let SecretTwin::Built(post) = &self.secret_twin {
+            post.approve(url)?;
+        }
+        let mut builder = spec.proxied(
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                .gzip(true)
+                .brotli(true)
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30)),
+        )?;
+        if let Some(guard) = spec.guard.as_ref() {
+            builder = guard.apply(builder);
+        }
+        let client = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(Some(client))
     }
 
     /// The redirect-free client for one hop of [`Self::request_safe`], pinned

@@ -672,17 +672,36 @@ impl ApiRuleProvider {
                 .is_some_and(|url| may_carry(&url))
     }
 
+    /// The rule's configured headers that go on a request to `url`: one
+    /// selection for both the transport decision and the outbound request.
+    /// Sending: every configured header on the origin of the rule's own API,
+    /// and the User-Agent anywhere. Withheld (the request after a redirect):
+    /// only the harmless ones, on any origin.
+    fn configured_headers(
+        &self,
+        url: &str,
+        original_url: &str,
+        credentials: Credentials,
+    ) -> Vec<(&str, &str)> {
+        let on_primary_origin = same_origin(url, &self.rewrite_url(original_url));
+        self.config
+            .request
+            .headers
+            .iter()
+            .filter(|(key, _)| match credentials {
+                Credentials::Send => on_primary_origin || key.eq_ignore_ascii_case("user-agent"),
+                Credentials::Withhold => is_harmless_header(key),
+            })
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect()
+    }
+
     /// Whether a request to `url` would carry a configured header that is not
-    /// on the harmless list (a credential): it goes on the origin of the
-    /// rule's own API only.
+    /// on the harmless list (a credential).
     fn sends_configured_credential(&self, url: &str, original_url: &str) -> bool {
-        same_origin(url, &self.rewrite_url(original_url))
-            && self
-                .config
-                .request
-                .headers
-                .keys()
-                .any(|name| !is_harmless_header(name))
+        self.configured_headers(url, original_url, Credentials::Send)
+            .iter()
+            .any(|(name, _)| !is_harmless_header(name))
     }
 
     /// GET `url` for this rule and return its body. A request that carries a
@@ -715,8 +734,14 @@ impl ApiRuleProvider {
         }
         let parsed = url::Url::parse(url).with_context(|| format!("invalid URL '{url}'"))?;
         // A refusal (the SSRF policy) is an error, never a reason to try the
-        // same URL on another route.
-        let Some(twin) = client.credential_client(&parsed)? else {
+        // same URL on another route. A `standard` rule gets the negotiated
+        // transport it asks for, not the parent client's.
+        let twin = if matches!(self.config.request.client, ClientKind::Standard) {
+            client.negotiating_credential_client(&parsed)?
+        } else {
+            client.credential_client(&parsed)?
+        };
+        let Some(twin) = twin else {
             if configured || auth.is_some_and(|auth| !auth.github_token) {
                 bail!(
                     "rule '{}' sends credential header(s) that this client cannot keep off \
@@ -752,19 +777,49 @@ impl ApiRuleProvider {
         else {
             return text_of(response, url).await;
         };
-        // The follow-up never carries a credential. An explicit cookie goes
-        // along only to the same origin (the HTTP client drops it on any
-        // host, port or scheme change on later hops).
-        let next_cookies = cookies.filter(|_| same_origin(url, &next));
+        // A client built to follow no redirect keeps that choice: the
+        // redirect answer is the answer.
+        if !client.follows_redirects() {
+            return text_of(response, url).await;
+        }
+        self.continue_without_credentials(client, url, &next, original_url, accept, cookies)
+            .await
+    }
+
+    /// The hand-made hop after a credentialed request was redirected: `next`
+    /// is fetched through the ordinary route with the credentials withheld,
+    /// after the same destination check a guarded or session client applies
+    /// to any hop. An explicit cookie goes along only to the same origin (the
+    /// HTTP client drops it on any host, port or scheme change on later hops).
+    /// Errors name the target's origin only: its query may hold a signature.
+    async fn continue_without_credentials(
+        &self,
+        client: &AcceleratedClient,
+        url: &str,
+        next: &str,
+        original_url: &str,
+        accept: Option<&str>,
+        cookies: Option<&str>,
+    ) -> Result<String> {
+        let target = url::Url::parse(next)
+            .map_err(|_| anyhow::anyhow!("the redirect target is not a valid URL"))?;
+        client.check_hop_destination(&target)?;
+        let origin = crate::http_client::origin_label(&target);
+        let next_cookies = cookies.filter(|_| same_origin(url, next));
         let request = self.rule_request(
             client,
-            &next,
+            next,
             original_url,
             accept,
             next_cookies,
             Credentials::Withhold,
         )?;
-        send_for_text(request, &next).await
+        let response = request
+            .send()
+            .await
+            .map_err(|error| anyhow::Error::new(error.without_url()))
+            .with_context(|| format!("request failed for the redirect target at {origin}"))?;
+        text_of(response, &origin).await
     }
 
     /// A GET to `url` for this rule, used by the primary request, every
@@ -779,9 +834,11 @@ impl ApiRuleProvider {
     /// - custom headers are configured for the primary API and may carry
     ///   credentials, so only the User-Agent goes to another origin; the rest
     ///   go only to the primary API's origin;
-    /// - auth is added by [`Self::fetch_body_with`] to the primary request
-    ///   alone. Only `GITHUB_TOKEN` is kept off redirects there; any other
-    ///   rule's auth rides the ordinary route (MIK-11411).
+    /// - auth is added by [`Self::send_rule_get`] to the primary request
+    ///   alone. A resolved auth value or a configured header off the
+    ///   harmless list never follows a redirect: such a request goes on the
+    ///   credential client and the redirect is continued without it
+    ///   (MIK-11411).
     fn rule_request(
         &self,
         client: &AcceleratedClient,
@@ -812,12 +869,16 @@ impl ApiRuleProvider {
         if let Some(accept) = accept {
             request = request.header(reqwest::header::ACCEPT, accept);
         }
-        let on_primary_origin = same_origin(url, &self.rewrite_url(original_url));
-        for (key, value) in &self.config.request.headers {
-            let allowed = credentials == Credentials::Send || is_harmless_header(key);
-            if allowed && (on_primary_origin || key.eq_ignore_ascii_case("user-agent")) {
-                request = request.header(key.as_str(), value.as_str());
-            }
+        for (key, value) in self.configured_headers(url, original_url, credentials) {
+            request = match reqwest::header::HeaderValue::from_str(value) {
+                Ok(mut value) => {
+                    // A credential value never shows in a debug rendering.
+                    value.set_sensitive(!is_harmless_header(key));
+                    request.header(key, value)
+                }
+                // Left to the request builder to report, as before.
+                Err(_) => request.header(key, value),
+            };
         }
         if let Some(cookie_val) = cookies
             && same_site(url, original_url)

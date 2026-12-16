@@ -205,10 +205,25 @@ async fn readme_get(
         else {
             return Ok(response);
         };
+        // A client built to follow no redirect keeps that choice: the
+        // redirect answer is the answer.
+        if !client.follows_redirects() {
+            return Ok(response);
+        }
+        // The hand-made hop gets the destination check a guarded or session
+        // client applies to any hop; errors name its origin only, since the
+        // query may hold a signature.
+        let target = url::Url::parse(&next)
+            .map_err(|_| anyhow::anyhow!("the redirect target is not a valid URL"))?;
+        client.check_hop_destination(&target)?;
+        let origin = crate::http_client::origin_label(&target);
         return readme_builder(client.inner(), &next, None)
             .send()
             .await
-            .context("Failed to fetch README from GitHub API");
+            .map_err(|error| anyhow::Error::new(error.without_url()))
+            .with_context(|| {
+                format!("Failed to fetch README from GitHub API (redirect target at {origin})")
+            });
     }
     readme_builder(client.inner(), url, None)
         .send()
