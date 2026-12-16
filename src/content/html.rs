@@ -5027,3 +5027,140 @@ mod emptied_section_tests {
         assert_eq!(emptied, Vec::<String>::new());
     }
 }
+
+/// MIK-8749 AC1, link list: the notices of an HTML conversion name the
+/// well-known domains the page's links are written to imitate.
+#[cfg(test)]
+mod link_notice_tests {
+    use super::*;
+
+    /// The punycode host of `apple.com` with a Cyrillic first letter.
+    const APPLE_LOOKALIKE: &str = "xn--pple-43d.com";
+
+    fn notices(html: &str, url: Option<&str>) -> Vec<String> {
+        HtmlHandler
+            .to_markdown_with_url_and_options(
+                html.as_bytes(),
+                "text/html",
+                url,
+                HtmlConversionOptions::default(),
+            )
+            .expect("a conversion")
+            .notices
+    }
+
+    fn page(anchors: &str) -> String {
+        format!("<html><head></head><body><p>Hello.</p>{anchors}</body></html>")
+    }
+
+    #[test]
+    fn an_absolute_lookalike_link_names_the_real_domain() {
+        let html = page(&format!(
+            r#"<a href="http://{APPLE_LOOKALIKE}/login">Sign in</a>"#
+        ));
+        let found = notices(&html, Some("https://docs.invalid/page"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("apple.com"), "{found:?}");
+        assert!(
+            !found[0].contains("xn--"),
+            "the host is page text: {found:?}"
+        );
+    }
+
+    #[test]
+    fn a_scheme_relative_lookalike_link_is_found() {
+        let html = page(&format!(r#"<a href="//{APPLE_LOOKALIKE}/x">go</a>"#));
+        let found = notices(&html, Some("https://docs.invalid/page"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("apple.com"), "{found:?}");
+    }
+
+    #[test]
+    fn a_relative_link_takes_the_documents_host() {
+        let html = page(r#"<a href="/account">Account</a>"#);
+        let on_lookalike = format!("https://{APPLE_LOOKALIKE}/page");
+        let found = notices(&html, Some(&on_lookalike));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(notices(&html, Some("https://docs.invalid/page")).is_empty());
+    }
+
+    #[test]
+    fn a_base_element_decides_the_host_of_relative_links() {
+        let base = format!("<base href=\"https://{APPLE_LOOKALIKE}/\">");
+        let html = format!(
+            "<html><head>{base}</head><body><a href=\"/account\">Account</a></body></html>"
+        );
+        let found = notices(&html, Some("https://docs.invalid/page"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        // A scheme-relative base is resolved against the document, then used.
+        let html = format!(
+            "<html><head><base href=\"//{APPLE_LOOKALIKE}/\"></head><body><a href=\"/account\">A</a></body></html>"
+        );
+        let found = notices(&html, Some("https://docs.invalid/page"));
+        assert_eq!(found.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn a_base_that_is_not_http_is_ignored() {
+        for base in [
+            format!("ftp://{APPLE_LOOKALIKE}/"),
+            "javascript:void(0)".to_owned(),
+            "https://".to_owned(),
+        ] {
+            let html = format!(
+                "<html><head><base href=\"{base}\"></head><body><a href=\"/x\">x</a></body></html>"
+            );
+            let found = notices(&html, Some("https://docs.invalid/page"));
+            assert!(found.is_empty(), "{base}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_document_url_absolute_links_are_still_checked() {
+        let html = page(&format!(
+            r#"<a href="http://{APPLE_LOOKALIKE}/x">x</a><a href="/relative">y</a>"#
+        ));
+        assert_eq!(notices(&html, None).len(), 1);
+        assert!(notices(&page(r#"<a href="/relative">y</a>"#), None).is_empty());
+    }
+
+    /// Only the anchors the `--links` list prints count: a fragment-only or
+    /// `javascript:` href never makes a notice with no matching line.
+    #[test]
+    fn hrefs_the_link_list_omits_make_no_notice() {
+        let html = page(&format!(
+            r##"<a href="#{APPLE_LOOKALIKE}">a</a><a href="javascript:location='http://{APPLE_LOOKALIKE}/'">b</a>"##
+        ));
+        assert!(notices(&html, Some("https://docs.invalid/page")).is_empty());
+    }
+
+    #[test]
+    fn links_that_imitate_nothing_make_no_notice() {
+        for html in [
+            page(r#"<a href="http://xn--bcher-kva.example/">b</a>"#),
+            page(r#"<a href="https://apple.com/">real</a><a href="https://id.apple.com/">sub</a>"#),
+            page("<p>No anchors at all.</p>"),
+            page(&format!(
+                "<pre>&lt;a href=\"http://{APPLE_LOOKALIKE}/\"&gt;x&lt;/a&gt;</pre>"
+            )),
+        ] {
+            let found = notices(&html, Some("https://docs.invalid/page"));
+            assert!(found.is_empty(), "{html}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn one_notice_names_each_imitated_domain_once() {
+        let paypal = idna::domain_to_ascii("p\u{430}ypal.com").expect("a valid host");
+        let html = page(&format!(
+            r#"<a href="http://{APPLE_LOOKALIKE}/a">1</a><a href="https://{APPLE_LOOKALIKE}/b">2</a><a href="http://{paypal}/c">3</a>"#
+        ));
+        let found = notices(&html, Some("https://docs.invalid/page"));
+        assert_eq!(
+            found,
+            [
+                "These links are written to look like a well-known domain but lead to a different site: apple.com, paypal.com."
+            ]
+        );
+    }
+}
