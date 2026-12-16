@@ -629,7 +629,8 @@ const DOC_WARNING_TEXT: &str = "the code block below sends a secret variable to 
 const DOC_EXAMPLE_RULE: &str = "exfil_curl_secret_to_remote";
 /// Its parts when the secret is a `$VARIABLE`; any other secret part (a file
 /// upload, `$(cat`, `env |`) anywhere on the page keeps the whole rule redacted.
-const DOC_EXAMPLE_PATTERNS: &[&str] = &["$curl", "$url", "$secret_var"];
+/// `$upload_data` is a bare data flag with no operand, so it reads no file.
+const DOC_EXAMPLE_PATTERNS: &[&str] = &["$curl", "$url", "$secret_var", "$upload_data"];
 /// The rule's `window` metadata: how close a fenced URL must be to each part.
 const DOC_EXAMPLE_WINDOW: usize = 512;
 
@@ -1746,6 +1747,13 @@ mod tests {
 
     /// Ids named by one condition term: `$x`, `any of ($p*)`, `any of ($a, $b)`.
     fn term_ids(term: &str, ids: &[String]) -> Vec<String> {
+        // A positional join (`for any i ...: @operand[j] == ...`) names the
+        // string whose hits it admits by the first `@name[`; the flag string
+        // it is joined to is not a proximity group of its own.
+        if let Some(at) = term.find('@') {
+            let name = term[at + 1..].split('[').next().unwrap_or("");
+            return ids.iter().filter(|id| *id == name).cloned().collect();
+        }
         let inner = term.trim().trim_start_matches("any of").trim();
         let inner = inner.trim_start_matches('(').trim_end_matches(')');
         let mut out: Vec<String> = inner
@@ -1790,6 +1798,8 @@ mod tests {
                 group
             })
             .collect();
+        // A count that only references a string (`#s >= 0`) names no part.
+        groups.retain(|g| !g.is_empty());
         groups.sort();
         groups
     }

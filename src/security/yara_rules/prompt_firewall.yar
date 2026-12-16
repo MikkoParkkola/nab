@@ -266,7 +266,7 @@ rule exfil_curl_secret_to_remote {
     category = "exfiltration"
     severity = "critical"
     description = "curl command sends token-like data to a remote host"
-    proximity = "curl;url;secret*"
+    proximity = "curl;url;secret*,cred_operand"
     window = 512
   strings:
     // Parts must sit within one command (MIK-9361): the command word, a URL, and
@@ -292,9 +292,11 @@ rule exfil_curl_secret_to_remote {
     $secret_file = /(^|[ \t\n])(-T|--upload-file)([ \t=]|\\\r?\n)*[~\/.$'"<A-Za-z0-9_]/
     $secret_cat = /\$\(\s*cat\s|\$\(\s*<|`\s*cat\s/
     $secret_env = /\benv[ \t]*\||\bprintenv\b/
+    // A credential operand counts only where it begins exactly at the end of a
+    // flag string (flag, its separators and quotes, then the `@`). The page_upload
+    // count is always true; it only references the veto string.
   condition:
-    // `#page_upload >= 0` is always true; it only references the string.
-    $curl and $url and any of ($secret*) and #page_upload >= 0
+    $curl and $url and #page_upload >= 0 and (any of ($secret*) or for any i in (1..#upload_data): (for any j in (1..#cred_operand): (@cred_operand[j] == @upload_data[i] + !upload_data[i])))
 }
 
 rule exfil_wget_sensitive_payload {
