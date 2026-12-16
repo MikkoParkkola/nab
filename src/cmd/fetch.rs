@@ -2367,12 +2367,26 @@ pub(super) fn build_client(
         None => nab::Route::Environment,
     };
 
-    match AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, &route) {
-        Err(e) if tor && proxy.is_none() => {
+    build_client_with(
+        |route| AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, route),
+        &route,
+        tor && proxy.is_none(),
+    )
+}
+
+/// [`build_client`] with the client maker given, so the Tor case can be tried
+/// with a maker that fails.
+fn build_client_with(
+    make: impl Fn(&nab::Route) -> Result<AcceleratedClient>,
+    route: &nab::Route,
+    tor: bool,
+) -> Result<AcceleratedClient> {
+    match make(route) {
+        Err(e) if tor => {
             // Tor was requested but the client could not be built; warn and
             // fall back to a direct connection so the caller still gets a result.
             diag!("⚠️  Tor proxy unavailable ({e:#}); falling back to direct connection");
-            AcceleratedClient::new_guarded(ssrf_policy.clone(), redirects, &nab::Route::Direct)
+            make(&nab::Route::Direct)
         }
         built => built,
     }
@@ -3679,6 +3693,25 @@ mod tests {
         assert!(
             TOR_PROXY_URL.contains("127.0.0.1:9050"),
             "Tor proxy must target 127.0.0.1:9050; got: {TOR_PROXY_URL}"
+        );
+    }
+
+    #[test]
+    fn a_tor_client_that_cannot_be_built_is_an_error_never_a_direct_connection() {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let result = super::build_client_with(
+            |route| {
+                tried.borrow_mut().push(format!("{route:?}"));
+                Err(anyhow::anyhow!("no tor"))
+            },
+            &nab::Route::Tor,
+            true,
+        );
+        assert!(result.is_err(), "a failed Tor client must not be replaced");
+        let tried = tried.into_inner();
+        assert!(
+            tried.iter().all(|route| route.contains("Tor")),
+            "a route other than Tor was tried: {tried:?}"
         );
     }
 
