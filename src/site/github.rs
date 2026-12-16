@@ -619,6 +619,13 @@ mod tests {
             .expect_err("the approval refuses a loopback address");
         let text = format!("{err:#}");
         assert!(text.contains("SSRF blocked"), "{text}");
+        assert!(
+            err.chain().any(|cause| matches!(
+                cause.downcast_ref::<crate::error::NabError>(),
+                Some(crate::error::NabError::SsrfBlocked(_))
+            )),
+            "the typed SSRF refusal is missing from the chain: {text}"
+        );
         assert!(!text.contains(SENTINEL), "{text}");
         let heads = heads_of(&seen);
         assert!(heads.is_empty(), "a request reached the server: {heads:?}");

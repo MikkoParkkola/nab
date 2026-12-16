@@ -603,8 +603,9 @@ impl ApiRuleProvider {
             .header(auth.name.as_str(), value))
     }
 
-    /// [`Self::fetch_body`] with the resolved credential and the URL check
-    /// passed in, so a test needs no environment variable.
+    /// Fetch the raw response body from `api_url`, with the rule's `Accept`,
+    /// custom headers and the resolved credential `auth`; `may_carry` is the
+    /// URL check, passed in so a test needs no environment variable.
     ///
     /// The redirect guarantee applies to `GITHUB_TOKEN` only. It is sent when
     /// `may_carry` accepts the final request URL, the rule uses the default
@@ -907,8 +908,9 @@ impl ApiRuleProvider {
             .try_primary_json(client, &api_url, url, cookies, auth, may_carry)
             .await;
 
-        // `Ok(None)` → API-level not-found; `Err` → HTTP/parse failure.
-        // Both cases trigger fallback or a bail with a clear message.
+        // `Ok(None)` → API-level not-found; `Err` → HTTP/parse failure. An
+        // ordinary failure or a not-found triggers a fallback or a bail with a
+        // clear message; an SSRF refusal ends extraction (below).
         let mut refused: Option<u16> = None;
         let mut primary_error: Option<anyhow::Error> = None;
         let primary_fields: Option<HashMap<String, String>> = match primary_result {

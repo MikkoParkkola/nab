@@ -2804,11 +2804,38 @@ async fn a_refused_credential_client_runs_no_fallback_and_sends_nothing() {
         .expect_err("a refused credential destination is an error");
     let text = format!("{err:#}");
     assert!(text.contains("SSRF blocked"), "{text}");
+    assert!(
+        err.chain().any(|cause| matches!(
+            cause.downcast_ref::<crate::error::NabError>(),
+            Some(crate::error::NabError::SsrfBlocked(_))
+        )),
+        "the typed SSRF refusal is missing from the chain: {text}"
+    );
     assert!(!text.contains(REDIRECT_TOKEN), "token in error: {text}");
     let requests = seen.lock().unwrap().clone();
     assert!(
         requests.is_empty(),
         "a request reached the server: {requests:?}"
+    );
+}
+
+/// Positive control for the test above: with a client that is not refused, the
+/// same rule and server reach the configured fallback when the primary answer
+/// holds no fields. So the zero requests above come from the refusal.
+#[tokio::test]
+async fn an_ordinary_client_reaches_the_fallback_when_the_primary_is_empty() {
+    let (port, seen) = serve_api_else_status("{}", 200).await;
+    let url = format!("http://127.0.0.1:{port}/thread");
+    let client = AcceleratedClient::new().unwrap();
+    let _ = auth_fallback_provider()
+        .extract_with(&url, &client, None, None, Some(fixture_auth(true)), |_| {
+            true
+        })
+        .await;
+    let requests = seen.lock().unwrap().clone();
+    assert!(
+        requests.iter().any(|r| r.starts_with("/page")),
+        "the fallback was not requested: {requests:?}"
     );
 }
 
