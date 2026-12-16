@@ -770,6 +770,16 @@ struct ResolvedAuth {
     github_token: bool,
 }
 
+/// Whether `err` (or a cause) is the SSRF policy's refusal of a destination.
+fn is_ssrf_refusal(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<crate::error::NabError>(),
+            Some(crate::error::NabError::SsrfBlocked(_))
+        )
+    })
+}
+
 /// Whether two URLs share scheme, host and port. Unparsable URLs never do.
 fn same_origin(a: &str, b: &str) -> bool {
     match (url::Url::parse(a), url::Url::parse(b)) {
@@ -904,6 +914,11 @@ impl ApiRuleProvider {
         let primary_fields: Option<HashMap<String, String>> = match primary_result {
             Ok(opt) => opt,
             Err(e) => {
+                // The SSRF policy refused the destination of a credentialed
+                // request: no fallback may take the same URL on another route.
+                if is_ssrf_refusal(&e) {
+                    return Err(e);
+                }
                 tracing::debug!(
                     "ApiRuleProvider '{}': primary fetch failed: {e}",
                     self.config.site.name
