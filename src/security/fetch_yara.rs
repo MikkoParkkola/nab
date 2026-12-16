@@ -692,6 +692,36 @@ mod layer1_tests {
         );
     }
 
+    /// MIK-8749 AC1, link list: a page's anchors are read with the HTML
+    /// parser, and one notice names each imitated domain once.
+    #[test]
+    fn a_lookalike_link_in_a_page_adds_one_notice_naming_the_real_domain() {
+        let page = r#"<html><body>
+            <a href="http://xn--pple-43d.com/login">Sign in</a>
+            <a href="http://xn--pple-43d.com/again">again</a>
+            <a href="https://example.org/">fine</a>
+            <a href="/relative">relative</a>
+            <a>no href</a>
+        </body></html>"#;
+        let screened = screen_server_text(page, "t", "https://example.org/", REDACT).unwrap();
+        assert_eq!(screened.text, page);
+        let notice = screened.notices.join("\n");
+        assert!(notice.contains("apple.com"), "{notice}");
+        assert_eq!(notice.matches("apple.com").count(), 1, "{notice}");
+        assert!(
+            !notice.contains("xn--"),
+            "the host is server text: {notice}"
+        );
+    }
+
+    /// Links that imitate nothing say nothing.
+    #[test]
+    fn links_that_imitate_nothing_add_no_notice() {
+        let page = r#"<a href="https://id.apple.com/">a</a> <a href="http://xn--bcher-kva.example/">b</a>"#;
+        let screened = screen_server_text(page, "t", "https://example.org/", REDACT).unwrap();
+        assert!(screened.notices.is_empty(), "{:?}", screened.notices);
+    }
+
     /// A plain IDN, the real domain and a subdomain of it say nothing.
     #[test]
     fn a_url_that_imitates_nothing_adds_no_notice() {
