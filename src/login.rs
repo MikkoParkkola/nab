@@ -2136,7 +2136,10 @@ mod tests {
     #[cfg(feature = "browser")]
     #[tokio::test]
     async fn the_browser_login_refuses_an_unsupported_client_before_it_reaches_for_chrome() {
-        let opaque = AcceleratedClient::from_client(reqwest::Client::new()).unwrap();
+        let supplied = crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+            .build()
+            .unwrap();
+        let opaque = AcceleratedClient::from_client(supplied).unwrap();
         let url = "https://login.example.com/signin";
         let flow = flow_using(url, opaque, None).with_browser(true);
 
