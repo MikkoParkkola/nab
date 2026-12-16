@@ -835,9 +835,10 @@ mod tests {
     /// the budgeted text. The body preview used to come from the full page.
     #[test]
     fn a_budgeted_result_holds_no_uncapped_copy_of_the_page() {
-        let page: String = (0..60)
-            .map(|i| format!("Paragraph {i} {}\n\n", "alpha ".repeat(60)))
-            .collect();
+        let mut page = String::new();
+        for i in 0..60 {
+            let _ = write!(page, "Paragraph {i} {}\n\n", "alpha ".repeat(60));
+        }
         let request = serde_json::json!({ "body": true, "max_tokens": 100 });
 
         let result = tool(request)

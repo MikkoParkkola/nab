@@ -4,14 +4,17 @@
 //! cut at those blocks (the first heading and paragraph included), and a cut
 //! must never change what kind of block the kept text is.
 
+use std::fmt::Write as _;
+
 use nab::content::budget::truncate_to_budget;
 use nab::content::html::html_to_markdown;
 use nab::content::readability::{Article, ArticleSource, article_to_markdown};
 
 fn paragraph_page(count: usize) -> String {
-    let body: String = (0..count)
-        .map(|i| format!("<p>Paragraph {i} {}</p>", "alpha ".repeat(50)))
-        .collect();
+    let mut body = String::new();
+    for i in 0..count {
+        let _ = write!(body, "<p>Paragraph {i} {}</p>", "alpha ".repeat(50));
+    }
     format!("<html><body><article>{body}</article></body></html>")
 }
 
