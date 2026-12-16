@@ -252,8 +252,11 @@ async fn within<T>(
 }
 
 /// The time one watch request may take in all, redirects and robots.txt
-/// requests included.
-const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+/// requests included. Each robots.txt lookup is already bounded at 10 s on
+/// its own, so this only catches a runaway chain: it is set well above what
+/// a few slow answers add up to, and a redirect chain of slow but answering
+/// servers is no failed poll.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(120);
 
 /// A response header's value, by name. A value that was not text (the
 /// `<binary>` placeholder of the response type) is no value: it is never
@@ -266,14 +269,11 @@ pub(super) fn header_value(headers: &[(String, String)], name: &str) -> Option<S
         .filter(|value| value != "<binary>")
 }
 
-/// The statuses that decide a poll by themselves (not modified, and the two
-/// that back the watch off): their body is not read, so a stalled one cannot
-/// turn a back-off into a failed poll.
+/// The statuses that decide a poll by themselves: every one but a success
+/// (not modified, the two that back the watch off, and the errors). Their body
+/// is not read, so a stalled or large one cannot turn them into a failed poll.
 fn status_alone_decides(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::NOT_MODIFIED | StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-    )
+    !status.is_success()
 }
 
 async fn fetch_with_conditional_get(

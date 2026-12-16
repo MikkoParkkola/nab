@@ -111,6 +111,9 @@ fn render(
     let item = match result {
         Ok(Checked::Fetched(response)) => {
             let status = response.status.as_u16();
+            // Said in both formats, so a prefix is never taken for the page.
+            let note = response.cap_note();
+            let truncated = response.truncated;
             let body = response.text_lossy();
             let preview = truncate_markdown(&body, BATCH_PREVIEW_LIMIT);
             let _ = writeln!(
@@ -118,12 +121,22 @@ fn render(
                 "Status: {status} | {elapsed_ms:.0}ms | {} bytes\n{preview}\n",
                 body.len()
             );
-            serde_json::json!({
+            if let Some(note) = &note {
+                let _ = writeln!(text, "{note}\n");
+            }
+            let mut item = serde_json::json!({
                 "url": url,
                 "status": status,
                 "content": preview,
                 "timing_ms": elapsed_ms,
-            })
+            });
+            if truncated {
+                item["truncated"] = true.into();
+            }
+            if let Some(note) = note {
+                item["note"] = note.into();
+            }
+            item
         }
         Ok(Checked::Skipped {
             url: target,

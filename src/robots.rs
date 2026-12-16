@@ -25,6 +25,11 @@ use crate::ssrf::SsrfPolicy;
 /// The most origins a cache holds.
 const MAX_ORIGINS: usize = 4096;
 
+/// The most bytes of fetched robots.txt text a cache keeps: 32 MiB, 64 files
+/// of the 500 KiB cap, or thousands of ordinary ones. The parsed rules are of
+/// the same order as the text, so the worst case is some tens of MB.
+const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
 /// The most of a robots.txt that is read (RFC 9309 2.5: at least 500 KiB).
 pub const MAX_ROBOTS_BYTES: usize = 500 * 1024;
 
@@ -392,6 +397,11 @@ enum Slot {
     Ready {
         robots: Option<Arc<Robots>>,
         expires: Instant,
+        /// The length of the fetched text this answer was parsed from.
+        bytes: usize,
+        /// When it was stored: the oldest goes first when the byte budget is
+        /// passed.
+        stored: Instant,
     },
 }
 
@@ -425,8 +435,9 @@ struct LoadGuard<'a> {
 }
 
 impl LoadGuard<'_> {
-    /// Hand the answer to the waiters and keep it for `ttl`.
-    fn finish(mut self, robots: Option<Arc<Robots>>, ttl: Duration) {
+    /// Hand the answer to the waiters and keep it for `ttl`. `bytes` is the
+    /// length of the text it came from, counted against the cache's budget.
+    fn finish(mut self, robots: Option<Arc<Robots>>, ttl: Duration, bytes: usize) {
         self.finished = true;
         *self
             .cell
@@ -440,8 +451,11 @@ impl LoadGuard<'_> {
                 Slot::Ready {
                     robots,
                     expires: expiry(ttl),
+                    bytes,
+                    stored: Instant::now(),
                 },
             );
+            drop_oldest_over(&mut slots, self.cache.byte_budget);
         }
         drop(slots);
         self.cell.done.notify_waiters();
@@ -480,7 +494,7 @@ impl RobotsCache {
     /// [`Self::new`] holding at most `capacity` origins.
     #[must_use]
     pub(crate) fn with_capacity(ttl: Duration, unreachable_ttl: Duration, capacity: usize) -> Self {
-        Self::with_limits(ttl, unreachable_ttl, capacity, usize::MAX)
+        Self::with_limits(ttl, unreachable_ttl, capacity, MAX_CACHE_BYTES)
     }
 
     /// [`Self::with_capacity`] also holding at most `byte_budget` bytes of
@@ -541,7 +555,9 @@ impl RobotsCache {
             let step = {
                 let mut slots = self.lock();
                 match slots.get(&origin) {
-                    Some(Slot::Ready { robots, expires }) if Instant::now() < *expires => {
+                    Some(Slot::Ready {
+                        robots, expires, ..
+                    }) if Instant::now() < *expires => {
                         return verdict(robots.as_deref(), agent, &path);
                     }
                     Some(Slot::Loading(cell)) => {
@@ -586,8 +602,12 @@ impl RobotsCache {
                 }
             }
         };
+        let mut bytes = 0;
         let robots = match fetch(format!("{origin}/robots.txt")).await {
-            Fetched::Body(text) => Some(Arc::new(Robots::parse(&text))),
+            Fetched::Body(text) => {
+                bytes = text.len();
+                Some(Arc::new(Robots::parse(&text)))
+            }
             Fetched::Unavailable => Some(Arc::new(Robots::allow_all())),
             Fetched::Unreachable => None,
         };
@@ -597,8 +617,33 @@ impl RobotsCache {
             self.unreachable_ttl
         };
         let answer = verdict(robots.as_deref(), agent, &path);
-        guard.finish(robots, ttl);
+        guard.finish(robots, ttl, bytes);
         answer
+    }
+}
+
+/// Drop stored answers, oldest first, until the text they were parsed from
+/// fits `budget` bytes. Loading entries hold no text and stay.
+fn drop_oldest_over(slots: &mut HashMap<String, Slot>, budget: usize) {
+    let held = |slots: &HashMap<String, Slot>| -> usize {
+        slots
+            .values()
+            .map(|slot| match slot {
+                Slot::Ready { bytes, .. } => *bytes,
+                Slot::Loading(_) => 0,
+            })
+            .sum()
+    };
+    while held(slots) > budget {
+        let oldest = slots
+            .iter()
+            .filter_map(|(origin, slot)| match slot {
+                Slot::Ready { stored, bytes, .. } if *bytes > 0 => Some((*stored, origin.clone())),
+                _ => None,
+            })
+            .min();
+        let Some((_, origin)) = oldest else { break };
+        slots.remove(&origin);
     }
 }
 
@@ -637,11 +682,11 @@ fn make_room(slots: &mut HashMap<String, Slot>, capacity: usize) -> bool {
     }
 }
 
-/// Whether `path_and_query` is the robots.txt itself, which is always
-/// fetchable whatever the policy (compared in the normalised form).
+/// Whether `path_and_query` is exactly the robots.txt path, with no query,
+/// which is always fetchable whatever the policy (compared in the normalised
+/// form). A query makes it an ordinary URL.
 fn is_robots_txt(path_and_query: &str) -> bool {
-    let path = normalise_url_path(path_and_query);
-    path == "/robots.txt" || path.starts_with("/robots.txt?")
+    normalise_url_path(path_and_query) == "/robots.txt"
 }
 
 fn verdict(robots: Option<&Robots>, agent: &str, path: &str) -> Verdict {

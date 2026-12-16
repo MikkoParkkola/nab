@@ -290,11 +290,15 @@ fn response_entry(
 ) -> serde_json::Value {
     let elapsed = start.elapsed();
     let status = response.status.as_u16();
+    // A header value that was not text arrives as the `<binary>` placeholder:
+    // that is no media type.
     let content_type = response
         .headers
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .map_or("text/html", |(_, value)| value.as_str())
+        .map(|(_, value)| value.as_str())
+        .filter(|value| *value != "<binary>")
+        .unwrap_or("text/html")
         .to_string();
 
     // Said in the entry, so a prefix is never taken for the whole page: the
