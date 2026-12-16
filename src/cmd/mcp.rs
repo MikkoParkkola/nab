@@ -162,12 +162,38 @@ fn nab_mcp_binary() -> Result<String> {
 
 pub fn cmd_mcp_install(cfg: &InstallConfig) -> Result<()> {
     let client = McpClient::from_str(&cfg.client)?;
+    // The two parts are independent and each reports itself: a config that
+    // fails does not stop the skill step, and the skill step runs whether or
+    // not the entry was already there. Claude Code only (`~/.claude/skills` is
+    // its folder). `--force` keeps its meaning for the entry and, for the
+    // skill, means "replace a differing file"; it never overrides a link
+    // refusal. People who want the skill without an MCP entry keep the plugin.
+    let config = install_config(cfg, &client);
+    let skill = if matches!(client, McpClient::ClaudeCode) {
+        super::skill::install_for_claude_code(cfg.dry_run, cfg.force)
+    } else {
+        Ok(())
+    };
+    match (config, skill) {
+        (Ok(()), skill) => skill,
+        // Both failed: the skill's error is reported too, and the config's
+        // error ends the command, so neither is lost and the status is non-zero.
+        (Err(config), Err(skill)) => {
+            diag!("{skill:#}");
+            Err(config)
+        }
+        (Err(config), Ok(())) => Err(config),
+    }
+}
+
+/// The MCP server entry in the client's config file.
+fn install_config(cfg: &InstallConfig, client: &McpClient) -> Result<()> {
     let config_path = client.config_path()?;
     let binary = nab_mcp_binary()?;
 
     // Codex uses TOML, not JSON.
     if client.is_toml() {
-        return cmd_mcp_install_toml(&config_path, &binary, &client, cfg.force, cfg.dry_run);
+        return cmd_mcp_install_toml(&config_path, &binary, client, cfg.force, cfg.dry_run);
     }
 
     let key = client.mcp_config_key();

@@ -258,14 +258,16 @@ pub(crate) async fn recover_nextjs_chunks(
 
 // ─── Output formatting helpers ────────────────────────────────────────────────
 
-/// Write the response status/timing/header summary to `output`.
+/// Write the response status/timing/header summary to `output`. Header values
+/// are the server's own text, so each goes through the content screen; one the
+/// refuse policy refuses fails the call.
 pub(crate) fn write_response_summary(
     output: &mut String,
     status: reqwest::StatusCode,
     elapsed: std::time::Duration,
     show_headers: bool,
     response_headers: &[(String, String)],
-) {
+) -> Result<(), CallToolError> {
     output.push_str("\n📊 Response:\n");
     let _ = writeln!(output, "   Status: {status}");
     let _ = writeln!(output, "   Time: {:.2}ms", elapsed.as_secs_f64() * 1000.0);
@@ -273,9 +275,16 @@ pub(crate) fn write_response_summary(
     if show_headers {
         output.push_str("\n📋 Headers:\n");
         for (name, value) in response_headers {
+            // The name is the server's text as well, screened like the value
+            // (the CLI does the same with the same function).
+            let name = nab::security::guard_server_url(name, "mcp_header_name")
+                .map_err(|e| CallToolError::from_message(e.to_string()))?;
+            let value = nab::security::guard_server_url(value, "mcp_header")
+                .map_err(|e| CallToolError::from_message(e.to_string()))?;
             let _ = writeln!(output, "   {name}: {value}");
         }
     }
+    Ok(())
 }
 
 /// Write the body size line to `output`, plus the download-cap warning when
