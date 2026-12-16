@@ -1,10 +1,17 @@
 //! MIK-11423: the store across real processes. The test binary re-runs itself
 //! as a child (`child_main`, selected by `NAB_STORE_CHILD`); outside a child
-//! that test does nothing.
+//! that test returns at once.
+//!
+//! Every wait has a deadline. Parent and child signal through files in the
+//! store folder (no `.json` extension, so the store's scan ignores them); a
+//! child has no stdin or stdout, and its stderr is drained by the parent, so
+//! no print can block on a closed pipe and a hung child is killed, not awaited.
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::store::{Budget, Commit, Store};
 use super::types::{Watch, WatchOptions};
@@ -14,6 +21,10 @@ const ROLE: &str = "NAB_STORE_CHILD";
 const DIR: &str = "NAB_STORE_DIR";
 const ID: &str = "NAB_STORE_ID";
 const VERSION: &str = "NAB_STORE_VERSION";
+const TAG: &str = "NAB_STORE_TAG";
+
+/// Longest any wait on a child or a signal file may take.
+const DEADLINE: Duration = Duration::from_secs(10);
 
 fn watch(id: &str) -> Watch {
     Watch {
@@ -33,80 +44,132 @@ fn watch(id: &str) -> Watch {
 }
 
 fn budget() -> Budget {
-    Budget::new(Duration::from_secs(5))
+    Budget::new(DEADLINE)
 }
 
-/// Where a `commit` child leaves its result. Outside the store's own files
-/// (no `.json` extension), so the strict scan ignores it.
-fn outcome_file(dir: &std::path::Path, pid: u32) -> std::path::PathBuf {
-    dir.join(format!("outcome-{pid}.txt"))
+/// A signal file of one child: `ready`, `go` or `outcome`.
+fn signal(dir: &Path, tag: &str, name: &str) -> PathBuf {
+    dir.join(format!("sig-{tag}-{name}.txt"))
 }
 
-/// Start this test binary as a child running `role`, with stdin and stdout
-/// piped.
-fn spawn(role: &str, dir: &std::path::Path, id: &str, version: &str) -> Child {
-    Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "watch::store_child_tests::child_main",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(ROLE, role)
-        .env(DIR, dir)
-        .env(ID, id)
-        .env(VERSION, version)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn the child")
-}
-
-/// The first stdout line of the child that starts with `marker`.
-fn wait_for(child: &mut Child, marker: &str) -> String {
-    let out = child.stdout.take().expect("piped stdout");
-    let mut lines = BufReader::new(out).lines();
-    let found = loop {
-        let line = lines.next().expect("the child ended early").unwrap();
-        if let Some(rest) = line.strip_prefix(marker) {
-            break rest.to_owned();
+/// Poll for `path` until `DEADLINE`; false when it never appeared.
+fn appears(path: &Path) -> bool {
+    let end = Instant::now() + DEADLINE;
+    while Instant::now() < end {
+        if path.exists() {
+            return true;
         }
-    };
-    // Keep reading in the background so the child never blocks on a full pipe.
-    std::thread::spawn(move || lines.for_each(drop));
-    found
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
 }
 
-/// Tell a waiting child to go on.
-fn release(child: &mut Child) {
-    let stdin = child.stdin.as_mut().expect("piped stdin");
-    writeln!(stdin, "go").unwrap();
-    stdin.flush().unwrap();
+/// A running child with its stderr collected in the background.
+struct Kid {
+    child: Child,
+    stderr: Arc<Mutex<String>>,
+    tag: String,
+}
+
+impl Kid {
+    fn spawn(role: &str, dir: &Path, id: &str, version: &str, tag: &str) -> Self {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watch::store_child_tests::child_main",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ROLE, role)
+            .env(DIR, dir)
+            .env(ID, id)
+            .env(VERSION, version)
+            .env(TAG, tag)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the child");
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let mut pipe = child.stderr.take().expect("piped stderr");
+        let sink = Arc::clone(&stderr);
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = pipe.read_to_string(&mut text);
+            sink.lock().unwrap().push_str(&text);
+        });
+        Self {
+            child,
+            stderr,
+            tag: tag.to_owned(),
+        }
+    }
+
+    /// Kill the child and fail the test with what it said.
+    fn fail(&mut self, why: &str) -> ! {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        std::thread::sleep(Duration::from_millis(50));
+        let said = self.stderr.lock().unwrap().clone();
+        panic!("child {}: {why}; stderr:\n{said}", self.tag);
+    }
+
+    /// Wait until the child has written its `name` signal.
+    fn wait_for(&mut self, dir: &Path, name: &str) {
+        if !appears(&signal(dir, &self.tag, name)) {
+            self.fail(&format!("no '{name}' signal within the deadline"));
+        }
+    }
+
+    /// Let the child go on past its wait.
+    fn release(&self, dir: &Path) {
+        std::fs::write(signal(dir, &self.tag, "go"), "go").unwrap();
+    }
+
+    /// Wait for the child to exit; it must succeed.
+    fn finish(&mut self) {
+        let end = Instant::now() + DEADLINE;
+        loop {
+            match self.child.try_wait().unwrap() {
+                Some(status) if status.success() => return,
+                Some(status) => self.fail(&format!("exited with {status}")),
+                None if Instant::now() >= end => self.fail("did not finish within the deadline"),
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    /// Kill the child (a crash) and reap it.
+    fn kill(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
 }
 
 /// The child's side. Roles:
-/// - `hold`: take the store lock and keep it until killed.
-/// - `commit`: wait for "go", then commit a poll that started at VERSION.
+/// - `hold`: take the store lock, signal `ready`, keep it (at most 30 s).
+/// - `commit`: signal `ready`, wait for `go`, commit a poll that started at
+///   VERSION, write the result to `outcome`.
 /// - `add`: create 50 watches, each in its own transaction.
 #[test]
 fn child_main() {
     let Ok(role) = std::env::var(ROLE) else {
         return;
     };
-    let dir = std::path::PathBuf::from(std::env::var(DIR).unwrap());
+    let dir = PathBuf::from(std::env::var(DIR).unwrap());
     let id = std::env::var(ID).unwrap();
+    let tag = std::env::var(TAG).unwrap();
     let store = Store::new(dir.clone());
     match role.as_str() {
         "hold" => {
             let _txn = store.begin(&mut budget()).unwrap();
-            println!("held");
-            std::thread::sleep(Duration::from_secs(60));
+            std::fs::write(signal(&dir, &tag, "ready"), "ready").unwrap();
+            std::thread::sleep(Duration::from_secs(30));
         }
         "commit" => {
             let version = std::env::var(VERSION).unwrap();
-            println!("ready");
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line).unwrap();
+            std::fs::write(signal(&dir, &tag, "ready"), "ready").unwrap();
+            assert!(appears(&signal(&dir, &tag, "go")), "never released");
             let mut txn = store.begin(&mut budget()).unwrap();
             let mut next = watch(&id);
             next.consecutive_errors = 7;
@@ -114,31 +177,39 @@ fn child_main() {
                 Commit::Saved(_) => "saved",
                 Commit::Dropped => "dropped",
             };
-            std::fs::write(outcome_file(&dir, std::process::id()), outcome).unwrap();
+            std::fs::write(signal(&dir, &tag, "outcome"), outcome).unwrap();
         }
         "add" => {
             for n in 0..50 {
                 let mut txn = store.begin(&mut budget()).unwrap();
                 txn.create(&watch(&format!("{id}{n:03}")), None).unwrap();
             }
-            println!("added");
         }
         other => panic!("unknown child role {other}"),
     }
+}
+
+fn create_watch(dir: &Path, id: &str) -> String {
+    let store = Store::new(dir.to_path_buf());
+    let mut txn = store.begin(&mut budget()).unwrap();
+    txn.create(&watch(id), None).unwrap()
+}
+
+fn outcome(dir: &Path, kid: &Kid) -> String {
+    std::fs::read_to_string(signal(dir, &kid.tag, "outcome")).unwrap()
 }
 
 #[test]
 fn a_killed_lock_holder_frees_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path().to_path_buf());
-    let mut child = spawn("hold", dir.path(), "x", "");
-    wait_for(&mut child, "held");
+    let mut holder = Kid::spawn("hold", dir.path(), "x", "", "holder");
+    holder.wait_for(dir.path(), "ready");
 
     let busy = store.begin(&mut Budget::new(Duration::from_millis(150)));
     assert!(busy.is_err(), "the child holds the lock");
 
-    child.kill().unwrap();
-    child.wait().unwrap();
+    holder.kill();
     assert!(
         store.begin(&mut budget()).is_ok(),
         "the OS freed the lock with the process"
@@ -146,25 +217,39 @@ fn a_killed_lock_holder_frees_the_store() {
 }
 
 #[test]
+fn two_processes_adding_fifty_watches_each_lose_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Kid::spawn("add", dir.path(), "aaaaa", "", "a");
+    let mut b = Kid::spawn("add", dir.path(), "bbbbb", "", "b");
+    a.finish();
+    b.finish();
+
+    let store = Store::new(dir.path().to_path_buf());
+    let txn = store.begin(&mut budget()).unwrap();
+    assert_eq!(txn.watches().unwrap().len(), 100, "every watch is on disk");
+}
+
+#[test]
 fn two_pollers_from_one_version_finishing_in_reverse_order_save_only_one() {
     let dir = tempfile::tempdir().unwrap();
     let version = create_watch(dir.path(), "poll0001");
-    let mut first = spawn("commit", dir.path(), "poll0001", &version);
-    let mut second = spawn("commit", dir.path(), "poll0001", &version);
-    wait_for(&mut first, "ready");
-    wait_for(&mut second, "ready");
+    let mut first = Kid::spawn("commit", dir.path(), "poll0001", &version, "first");
+    let mut second = Kid::spawn("commit", dir.path(), "poll0001", &version, "second");
+    first.wait_for(dir.path(), "ready");
+    second.wait_for(dir.path(), "ready");
 
     // The poller that started first finishes last.
-    release(&mut second);
-    let second_pid = second.id();
-    second.wait().unwrap();
-    release(&mut first);
-    let first_pid = first.id();
-    first.wait().unwrap();
+    second.release(dir.path());
+    second.finish();
+    first.release(dir.path());
+    first.finish();
 
-    let saved = |pid| std::fs::read_to_string(outcome_file(dir.path(), pid)).unwrap();
-    assert_eq!(saved(second_pid), "saved", "the first to finish commits");
-    assert_eq!(saved(first_pid), "dropped", "the late one is stale");
+    assert_eq!(outcome(dir.path(), &second), "saved", "first to finish");
+    assert_eq!(
+        outcome(dir.path(), &first),
+        "dropped",
+        "the late one is stale"
+    );
     let store = Store::new(dir.path().to_path_buf());
     let txn = store.begin(&mut budget()).unwrap();
     assert_eq!(txn.watches().unwrap()[0].0.consecutive_errors, 7);
@@ -174,44 +259,21 @@ fn two_pollers_from_one_version_finishing_in_reverse_order_save_only_one() {
 fn a_watch_removed_while_a_poller_is_paused_stays_removed() {
     let dir = tempfile::tempdir().unwrap();
     let version = create_watch(dir.path(), "poll0002");
-    let mut poller = spawn("commit", dir.path(), "poll0002", &version);
-    wait_for(&mut poller, "ready");
+    let mut poller = Kid::spawn("commit", dir.path(), "poll0002", &version, "poller");
+    // The poller is seen paused (it has read its version) before the remove.
+    poller.wait_for(dir.path(), "ready");
 
-    // Another process removes the watch while the poll is in flight.
     {
         let store = Store::new(dir.path().to_path_buf());
         let mut txn = store.begin(&mut budget()).unwrap();
         txn.delete("poll0002").unwrap();
         txn.collect().unwrap();
     }
-    release(&mut poller);
-    let pid = poller.id();
-    poller.wait().unwrap();
+    poller.release(dir.path());
+    poller.finish();
 
-    let outcome = std::fs::read_to_string(outcome_file(dir.path(), pid)).unwrap();
-    assert_eq!(outcome, "dropped");
+    assert_eq!(outcome(dir.path(), &poller), "dropped");
     let store = Store::new(dir.path().to_path_buf());
     let txn = store.begin(&mut budget()).unwrap();
     assert!(txn.watches().unwrap().is_empty(), "the watch came back");
-}
-
-fn create_watch(dir: &std::path::Path, id: &str) -> String {
-    let store = Store::new(dir.to_path_buf());
-    let mut txn = store.begin(&mut budget()).unwrap();
-    txn.create(&watch(id), None).unwrap()
-}
-
-#[test]
-fn two_processes_adding_fifty_watches_each_lose_none() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut a = spawn("add", dir.path(), "aaaaa", "");
-    let mut b = spawn("add", dir.path(), "bbbbb", "");
-    wait_for(&mut a, "added");
-    wait_for(&mut b, "added");
-    a.wait().unwrap();
-    b.wait().unwrap();
-
-    let store = Store::new(dir.path().to_path_buf());
-    let txn = store.begin(&mut budget()).unwrap();
-    assert_eq!(txn.watches().unwrap().len(), 100, "every watch is on disk");
 }
