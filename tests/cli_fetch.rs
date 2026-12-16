@@ -436,6 +436,35 @@ fn fetch_challenge_is_not_rendered_when_a_proxy_is_set() {
     wait_for_test_proxy(&proxy_result);
 }
 
+/// MIK-11393: `--waf-mode browser` hands a challenge to the system browser,
+/// which connects on its own. With a proxy set the fetch stops at the
+/// challenge, names the setting and never opens a browser.
+#[test]
+fn fetch_waf_mode_browser_does_not_open_a_browser_when_a_proxy_is_set() {
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(&cloudflare_shell()), |_| {});
+
+    nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--waf-mode",
+            "browser",
+            "--proxy",
+            &proxy_url,
+            &format!("{PROXY_TEST_ORIGIN}/challenge"),
+        ])
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "the browser render cannot honour --proxy",
+        ))
+        .stderr(predicate::str::contains("opening default browser").not());
+    wait_for_test_proxy(&proxy_result);
+}
+
 /// MIK-11312: a proxy set through the environment blocks the automatic render
 /// as well: the render would ignore it and expose the caller's address.
 #[test]

@@ -167,32 +167,34 @@ fn refusal_text(setting: &str) -> String {
 }
 
 /// The endpoint the DOM renderer (`--render-dom`, an X Article) connects to:
-/// Chrome's debugging port on this machine. `None` when something else owns
-/// the port, in which case the connection check is skipped.
+/// Chrome's debugging port, 9222, which the renderer hardcodes. One test at a
+/// time holds it (`LOCK`), and a test that cannot get the port fails: a check
+/// that is skipped when the port is taken would pass without checking.
 struct DomEndpoint {
-    listener: Option<TcpListener>,
+    listener: TcpListener,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
+
+static DOM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl DomEndpoint {
     fn watch() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:9222").ok();
-        if let Some(listener) = &listener {
-            listener.set_nonblocking(true).expect("nonblocking");
+        let lock = DOM_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let listener = TcpListener::bind("127.0.0.1:9222").expect(
+            "port 9222 is in use (a Chrome with remote debugging?); the DOM tests need it free",
+        );
+        listener.set_nonblocking(true).expect("nonblocking");
+        Self {
+            listener,
+            _lock: lock,
         }
-        Self { listener }
     }
 
     fn assert_untouched(&self) {
-        let Some(listener) = &self.listener else {
-            // Said loudly so a pass that checked nothing about the port shows
-            // in the log. Written to the real stderr: the test harness hides
-            // `eprintln!` of a passing test.
-            use std::io::Write as _;
-            let _ = writeln!(std::io::stderr(), "SKIPPED 9222 check: port in use");
-            return;
-        };
         assert!(
-            listener.accept().is_err(),
+            self.listener.accept().is_err(),
             "the DOM renderer's port was contacted"
         );
     }
@@ -270,15 +272,26 @@ impl FakeProxy {
         format!("http://{}", self.listener.local_addr().expect("address"))
     }
 
-    fn was_used(&self) -> bool {
-        // The run has ended; give a late connection no more than this.
+    /// The first request line the run sent to the proxy (for an https URL
+    /// through an HTTP proxy, `CONNECT host:443 HTTP/1.1`), or `None` when
+    /// nothing came. The run has ended, so a late connection waits at most 2 s;
+    /// the read is bounded in size and time.
+    fn first_request_line(&self) -> Option<String> {
+        use std::io::Read as _;
         for _ in 0..20 {
-            if self.listener.accept().is_ok() {
-                return true;
+            if let Ok((mut stream, _)) = self.listener.accept() {
+                stream.set_nonblocking(false).expect("blocking");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("read timeout");
+                let mut buffer = [0_u8; 1024];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                return text.lines().next().map(str::to_owned);
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        false
+        None
     }
 }
 
@@ -299,7 +312,11 @@ fn an_x_article_with_a_proxy_goes_through_the_proxy_not_the_browser() {
         .assert()
         .failure();
     dom.assert_untouched();
-    assert!(proxy.was_used(), "the fetch did not go through the proxy");
+    let line = proxy.first_request_line().unwrap_or_default();
+    assert!(
+        line.starts_with("CONNECT x.com:443 "),
+        "proxy saw: {line:?}"
+    );
 }
 
 #[test]
@@ -318,7 +335,11 @@ fn an_x_article_with_a_proxy_variable_goes_through_the_proxy_not_the_browser() {
         .assert()
         .failure();
     dom.assert_untouched();
-    assert!(proxy.was_used(), "the fetch did not go through the proxy");
+    let line = proxy.first_request_line().unwrap_or_default();
+    assert!(
+        line.starts_with("CONNECT x.com:443 "),
+        "proxy saw: {line:?}"
+    );
 }
 
 #[test]
