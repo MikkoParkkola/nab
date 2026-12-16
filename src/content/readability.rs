@@ -171,7 +171,10 @@ pub fn article_to_markdown(article: &Article) -> String {
 /// [`article_to_markdown`] with code blocks still one-line placeholders: the
 /// trim and blank-line rebuild below would otherwise rewrite the code.
 pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
+    let first_block = super::md_blocks::block_count();
     let md = crate::content::html::html2md_parse_raw(&article.content_html);
+    // The code this article stashed, counted even where a token got lost.
+    let owned = first_block..super::md_blocks::block_count();
     let lines: Vec<&str> = md
         .lines()
         .map(super::md_blocks::trim_line)
@@ -187,8 +190,8 @@ pub(crate) fn article_to_markdown_raw(article: &Article) -> String {
     // code blocks (it would flatten their lines), so an article that has one
     // keeps the markdown. The markdown is measured with its code restored.
     let text = visible_text(&article.content_html);
-    let has_code = super::md_blocks::token_count(&md_result) > 0;
-    if !has_code && text.len() > super::md_blocks::restored_len(&md_result) + 100 {
+    let has_code = super::md_blocks::owned_count(&owned) > 0;
+    if !has_code && text.len() > super::md_blocks::restored_len(&md_result, owned) + 100 {
         plain_text_to_markdown_blocks(&text)
     } else {
         md_result
