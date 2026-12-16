@@ -1136,39 +1136,21 @@ fn fetch_compact_format() {
 
 #[test]
 fn fetch_json_format() {
-    if !net_tests_enabled() {
-        return;
-    }
-
-    nab()
-        .args([
-            "fetch",
-            "--format",
-            "json",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(r#""status":200"#))
-        .stdout(predicate::str::contains(r#""url":"https://example.com""#));
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--format", "json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(r#""status":200"#), "{stdout}");
+    assert!(
+        stdout.contains(&format!(r#""url":"{}""#, example_url())),
+        "{stdout}"
+    );
 }
 
 #[test]
 fn fetch_with_headers_flag() {
-    if !net_tests_enabled() {
-        return;
-    }
-
-    nab()
-        .args(["fetch", "-H", "--cookies", "none", "https://example.com"])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Headers:"))
-        .stdout(predicate::str::contains("content-type"));
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["-H"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Headers:"), "{stdout}");
+    assert!(stdout.contains("content-type"), "{stdout}");
 }
 
 #[test]
