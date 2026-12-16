@@ -833,13 +833,16 @@ async fn a_session_fetch_of_a_partial_206_below_the_cap_warns() {
 static TOR_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A SOCKS5 server on the Tor port that records the host of every CONNECT it
-/// is asked for and then refuses it.
-async fn spawn_socks_fixture() -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+/// is asked for, then refuses it, or, given an `origin`, tunnels it there.
+async fn spawn_socks_fixture(
+    origin: Option<std::net::SocketAddr>,
+) -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn serve(
         mut stream: tokio::net::TcpStream,
         hosts: Arc<Mutex<Vec<String>>>,
+        origin: Option<std::net::SocketAddr>,
     ) -> std::io::Result<()> {
         let mut head = [0_u8; 2];
         stream.read_exact(&mut head).await?;
@@ -863,9 +866,19 @@ async fn spawn_socks_fixture() -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHan
             }
             _ => "<other>".to_owned(),
         };
+        let mut port = [0_u8; 2];
+        stream.read_exact(&mut port).await?;
         hosts.lock().unwrap().push(host);
-        // General failure: the fixture never carries a request on.
-        stream.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await
+        let Some(origin) = origin else {
+            // General failure: the fixture carries nothing on.
+            return stream.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        };
+        // Whatever name was asked for, the tunnel ends at the test origin.
+        let mut upstream = tokio::net::TcpStream::connect(origin).await?;
+        stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        tokio::io::copy_bidirectional(&mut stream, &mut upstream)
+            .await
+            .map(|_| ())
     }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:9050")
@@ -875,7 +888,7 @@ async fn spawn_socks_fixture() -> (Arc<Mutex<Vec<String>>>, tokio::task::JoinHan
     let seen = Arc::clone(&hosts);
     let server = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let _ = serve(stream, Arc::clone(&seen)).await;
+            tokio::spawn(serve(stream, Arc::clone(&seen), origin));
         }
     });
     (hosts, server)
@@ -896,7 +909,7 @@ async fn run_fetch(args: serde_json::Value) -> Option<String> {
 #[tokio::test]
 async fn a_tor_fetch_hands_the_hostname_to_the_socks_server() {
     let _port = TOR_PORT.lock().await;
-    let (hosts, server) = spawn_socks_fixture().await;
+    let (hosts, server) = spawn_socks_fixture(None).await;
     let _ = run_fetch(serde_json::json!({
         "url": "http://tor-dns-test.invalid/",
         "tor": true,
@@ -914,7 +927,7 @@ async fn a_tor_fetch_hands_the_hostname_to_the_socks_server() {
 #[tokio::test]
 async fn a_tor_fetch_still_refuses_private_and_metadata_literals() {
     let _port = TOR_PORT.lock().await;
-    let (hosts, server) = spawn_socks_fixture().await;
+    let (hosts, server) = spawn_socks_fixture(None).await;
     for url in [
         "http://127.0.0.1/",
         "http://169.254.169.254/latest/meta-data/",
@@ -964,5 +977,81 @@ async fn a_tor_fetch_with_a_session_is_an_error_and_connects_to_nothing() {
     assert!(
         error.contains("tor") && error.contains("session"),
         "{error}"
+    );
+}
+
+/// An origin that redirects its first request to `http://redirect-target.invalid/`
+/// and answers every later one with a small page.
+async fn spawn_redirecting_origin() -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut served = 0_usize;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            let response: &[u8] = if served == 0 {
+                b"HTTP/1.1 302 Found\r\nLocation: http://redirect-target.invalid/\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\
+                  Connection: close\r\n\r\nok"
+            };
+            served += 1;
+            let _ = stream.write_all(response).await;
+        }
+    });
+    addr
+}
+
+/// RED: fails on main (both names are resolved locally and never reach SOCKS).
+#[tokio::test]
+async fn a_tor_fetch_hands_a_redirect_hostname_to_the_socks_server_too() {
+    let _port = TOR_PORT.lock().await;
+    let origin = spawn_redirecting_origin().await;
+    let (hosts, server) = spawn_socks_fixture(Some(origin)).await;
+    let error = run_fetch(serde_json::json!({
+        "url": "http://first-hop.invalid/",
+        "tor": true,
+    }))
+    .await;
+    server.abort();
+    let _ = server.await;
+    assert_eq!(
+        *hosts.lock().unwrap(),
+        vec![
+            "first-hop.invalid".to_owned(),
+            "redirect-target.invalid".to_owned()
+        ]
+    );
+    assert!(error.is_none(), "{error:?}");
+}
+
+/// RED: fails on main only in the sense that nothing reaches the SOCKS
+/// server; with the fix the refusal is the whole outcome.
+#[tokio::test]
+async fn a_refused_socks_connection_is_an_error_with_no_direct_request() {
+    let _port = TOR_PORT.lock().await;
+    let (hosts, server) = spawn_socks_fixture(None).await;
+    let error = run_fetch(serde_json::json!({
+        "url": "http://refused-test.invalid/",
+        "tor": true,
+    }))
+    .await;
+    server.abort();
+    let _ = server.await;
+    assert!(error.is_some(), "a refused Tor connection must be an error");
+    assert_eq!(
+        *hosts.lock().unwrap(),
+        vec!["refused-test.invalid".to_owned()],
+        "the one attempt went to SOCKS, none went direct"
     );
 }
