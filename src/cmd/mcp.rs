@@ -174,7 +174,16 @@ pub fn cmd_mcp_install(cfg: &InstallConfig) -> Result<()> {
     } else {
         Ok(())
     };
-    config.and(skill)
+    match (config, skill) {
+        (Ok(()), skill) => skill,
+        // Both failed: the skill's error is reported too, and the config's
+        // error ends the command, so neither is lost and the status is non-zero.
+        (Err(config), Err(skill)) => {
+            diag!("{skill:#}");
+            Err(config)
+        }
+        (Err(config), Ok(())) => Err(config),
+    }
 }
 
 /// The MCP server entry in the client's config file.

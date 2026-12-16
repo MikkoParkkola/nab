@@ -122,7 +122,14 @@ fn skill_over_stdio() -> Check {
 
 /// `nab mcp install --client claude-code` into a throwaway home writes a file
 /// whose sha256 is the digest `skills/list` advertises: the served copy and the
-/// installed copy are one file.
+/// installed copy are one file. Unix only: the Windows home lookup ignores the
+/// environment override, so there the command could touch the real home.
+#[cfg(not(unix))]
+fn installed_copy_has_the_advertised_digest(_resource: &Value) -> Check {
+    Ok(())
+}
+
+#[cfg(unix)]
 fn installed_copy_has_the_advertised_digest(resource: &Value) -> Check {
     let home = tempfile::tempdir().map_err(|error| error.to_string())?;
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_nab"))

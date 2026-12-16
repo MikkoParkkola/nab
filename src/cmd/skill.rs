@@ -84,7 +84,10 @@ pub(crate) enum Step {
 }
 
 /// Refuse a link (looked at without following it) or anything that is not the
-/// expected kind; `Ok(false)` when the path does not exist.
+/// expected kind, a folder or a regular file (a FIFO or device is refused, never
+/// opened); `Ok(false)` when the path does not exist. The check runs from the
+/// home directory down: the home directory itself is given by the system and
+/// may be a link by design, so it is not examined.
 fn exists_plainly(path: &Path, want_dir: bool) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -93,11 +96,19 @@ fn exists_plainly(path: &Path, want_dir: bool) -> Result<bool> {
                 path.display()
             )
         }
-        Ok(meta) if meta.is_dir() != want_dir => bail!(
-            "{} is not a {}",
-            path.display(),
-            if want_dir { "folder" } else { "regular file" }
-        ),
+        Ok(meta)
+            if !(if want_dir {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            }) =>
+        {
+            bail!(
+                "{} is not a {}",
+                path.display(),
+                if want_dir { "folder" } else { "regular file" }
+            )
+        }
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),

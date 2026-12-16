@@ -1,7 +1,8 @@
 //! The nab skill served over the MCP Skills extension (SEP-2640), revision
 //! `2026-07-28` only. One embedded file, one entry; the same bytes feed
-//! `skills/list`, `skills/get` and `resources/read`, and `nab skill install`
-//! embeds the same file, so the served copy and the installed copy cannot drift.
+//! `skills/list`, `skills/get` and `resources/read`, and `nab mcp install
+//! --client claude-code` embeds the same file, so the served copy and the
+//! installed copy cannot drift.
 //!
 //! The frontmatter is rendered to JSON by a small strict reader (no YAML crate):
 //! `key: value` plain scalars and one folded `>` block, the subset the skill
@@ -103,17 +104,50 @@ fn plain_scalar(line: &str, value: &str) -> Result<String, String> {
     if value.contains(": ") || value.contains(" #") || value.ends_with(':') {
         return bad("a colon or comment inside a plain value");
     }
-    let lower = value.to_ascii_lowercase();
-    let typed = matches!(
-        lower.as_str(),
-        "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~" | "y" | "n"
-    ) || value.parse::<f64>().is_ok()
-        || lower.starts_with("0x")
-        || lower.starts_with("0o");
-    if typed {
+    if yaml_non_string(value) {
         return bad("a value YAML would type as a number, boolean or null");
     }
     Ok(value.to_string())
+}
+
+/// Whether a YAML parser would not read this plain scalar as a string:
+/// booleans and null, numbers in any spelling (underscores, signs, dots,
+/// exponents, `0x`/`0o`/`0b`, infinity and not-a-number, sexagesimal), dates,
+/// and the merge and value keys. Refusing them keeps the reader's output equal
+/// to a real parse without a parser at runtime.
+fn yaml_non_string(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n" | "null" | "~" | "<<" | "="
+    ) || matches!(lower.as_str(), ".inf" | "-.inf" | "+.inf" | ".nan")
+    {
+        return true;
+    }
+    if ["0x", "0o", "0b"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return true;
+    }
+    let digits: String = lower.chars().filter(|c| *c != '_').collect();
+    if digits.parse::<f64>().is_ok() {
+        return true;
+    }
+    if digits.contains(':')
+        && digits
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | '-' | '+'))
+    {
+        return true;
+    }
+    let bytes = value.as_bytes();
+    bytes.len() >= 10
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
 }
 
 /// The skill entry: `uri`, `frontmatter` and `resources`.
@@ -146,6 +180,11 @@ pub(crate) fn list_result() -> Value {
 /// The `skills/get` result body for a URI, or `None` when nab serves no such skill.
 pub(crate) fn get_result(uri: &str) -> Option<Value> {
     (uri == SKILL_URI).then(|| json!({ "skill": entry() }))
+}
+
+/// Whether a URI is in the scheme nab serves skills under, found or not.
+pub(crate) fn is_skill_uri(uri: &str) -> bool {
+    uri.starts_with("skill://")
 }
 
 /// The `resources/read` result body for a skill file, or `None` for any other URI.

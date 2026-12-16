@@ -250,6 +250,11 @@ impl NabHook {
         if let Some(result) = skills::read_result(&parsed.uri) {
             return ok_bytes(id, &stamp(result, Some("public")));
         }
+        // The Skills extension answers an unknown skill with -32602, the code
+        // it names for an unknown resource; other schemes keep their answer.
+        if skills::is_skill_uri(&parsed.uri) {
+            return invalid_params(id, format!("Unknown skill resource: '{}'", parsed.uri));
+        }
         let scope = if parsed.uri.starts_with("nab://watch/") {
             "private"
         } else {

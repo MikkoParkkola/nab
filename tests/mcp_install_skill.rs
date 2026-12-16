@@ -4,6 +4,13 @@
 //!
 //! The skill is written when absent, up to date when identical, reported (and
 //! the exit status non-zero) when it differs, and replaced only with `--force`.
+//!
+//! Unix only: these cases point the child at a throwaway home through
+//! environment variables, and the Windows home lookup does not read them, so
+//! there they could touch the real Claude config. The installer's own unit
+//! tests take the home as an argument and run everywhere.
+
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
