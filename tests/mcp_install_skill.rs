@@ -108,6 +108,51 @@ fn other_clients_do_not_write_the_skill() {
     }
 }
 
+#[test]
+fn an_edited_skill_is_reported_not_installed_and_the_exit_status_says_so() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(
+        nab(home.path(), &["--client", "claude-code"])
+            .status
+            .success()
+    );
+    std::fs::write(skill(home.path()), b"my own skill").unwrap();
+    let again = nab(home.path(), &["--client", "claude-code"]);
+    assert!(!again.status.success(), "the skill was not installed");
+    let said = text(&again);
+    assert!(said.contains("not installed"), "{said}");
+    assert!(
+        said.contains(&skill(home.path()).display().to_string()),
+        "{said}"
+    );
+    assert!(
+        said.contains("already installed"),
+        "the config part reports itself: {said}"
+    );
+    assert_eq!(std::fs::read(skill(home.path())).unwrap(), b"my own skill");
+}
+
+#[test]
+fn a_file_not_written_by_nab_is_left_alone() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(skill(home.path()).parent().unwrap()).unwrap();
+    std::fs::write(skill(home.path()), b"somebody else's skill").unwrap();
+    let out = nab(home.path(), &["--client", "claude-code"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("not installed"), "{}", text(&out));
+    assert_eq!(
+        std::fs::read(skill(home.path())).unwrap(),
+        b"somebody else's skill"
+    );
+    assert!(
+        std::fs::read_dir(skill(home.path()).parent().unwrap())
+            .unwrap()
+            .count()
+            == 1,
+        "no marker, no backup"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn force_does_not_bypass_the_skill_refusals() {
