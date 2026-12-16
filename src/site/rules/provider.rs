@@ -154,9 +154,11 @@ impl ApiRuleProvider {
         api_url: &str,
         original_url: &str,
         cookies: Option<&str>,
+        auth: Option<ResolvedAuth>,
+        may_carry: fn(&url::Url) -> bool,
     ) -> Result<Option<HashMap<String, String>>> {
         let body = self
-            .fetch_body(client, api_url, original_url, cookies)
+            .fetch_body_with(client, api_url, original_url, cookies, auth, may_carry)
             .await?;
         let json = parse_response_json(&body, api_url)?;
         if let Some(path) = &self.config.request.success_path
@@ -577,19 +579,94 @@ impl ApiRuleProvider {
         }
     }
 
+    /// The request that carries `auth` to `api_url` on `http`. The header
+    /// value is marked sensitive, so it never shows in a debug rendering.
+    fn credentialed_request(
+        &self,
+        http: &reqwest::Client,
+        api_url: &str,
+        original_url: &str,
+        accept: Option<&str>,
+        cookies: Option<&str>,
+        auth: &ResolvedAuth,
+    ) -> Result<reqwest::RequestBuilder> {
+        let mut value = reqwest::header::HeaderValue::from_str(&auth.value)
+            .context("the auth value is not a valid header value")?;
+        value.set_sensitive(true);
+        tracing::debug!(
+            "ApiRuleProvider '{}': sending auth header '{}'",
+            self.config.site.name,
+            auth.name
+        );
+        Ok(self
+            .request_on(http, api_url, original_url, accept, cookies)
+            .header(auth.name.as_str(), value))
+    }
+
     /// Fetch the raw response body from `api_url`, with the rule's `Accept`,
-    /// custom headers and auth.
-    async fn fetch_body(
+    /// custom headers and the resolved credential `auth`; `may_carry` is the
+    /// URL check, passed in so a test needs no environment variable.
+    ///
+    /// The redirect guarantee applies to `GITHUB_TOKEN` only. It is sent when
+    /// `may_carry` accepts the final request URL, the rule uses the default
+    /// client (a `standard` rule goes anonymous), the rule sets no `Host`
+    /// header of its own, and the client is one nab built; it goes on a client
+    /// that follows no redirect, and a redirect answer is repeated without it
+    /// through the ordinary route. Any other rule's auth keeps the ordinary
+    /// route (redirects included; see MIK-11411).
+    async fn fetch_body_with(
         &self,
         client: &AcceleratedClient,
         api_url: &str,
         original_url: &str,
         cookies: Option<&str>,
+        auth: Option<ResolvedAuth>,
+        may_carry: fn(&url::Url) -> bool,
     ) -> Result<String> {
         let accept = self.config.request.accept.as_deref();
-        let request =
-            self.with_auth(self.rule_request(client, api_url, original_url, accept, cookies)?);
-        send_for_text(request, api_url).await
+        let ordinary = || self.rule_request(client, api_url, original_url, accept, cookies);
+        let Some(auth) = auth else {
+            return send_for_text(ordinary()?, api_url).await;
+        };
+        if !auth.github_token {
+            tracing::debug!(
+                "ApiRuleProvider '{}': sending auth header '{}'",
+                self.config.site.name,
+                auth.name
+            );
+            let request = ordinary()?.header(auth.name.as_str(), auth.value.as_str());
+            return send_for_text(request, api_url).await;
+        }
+        let default_client = matches!(self.config.request.client, ClientKind::Default);
+        let own_host_header = auth.name.eq_ignore_ascii_case("host")
+            || self
+                .config
+                .request
+                .headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("host"));
+        let credential_client = if default_client && !own_host_header {
+            match url::Url::parse(api_url).ok().filter(may_carry) {
+                // A refusal (the SSRF policy) is an error, never a reason to
+                // try the same URL on the ordinary route.
+                Some(parsed) => client.credential_client(&parsed)?,
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(http) = credential_client {
+            let request =
+                self.credentialed_request(&http, api_url, original_url, accept, cookies, &auth)?;
+            let response = request
+                .send()
+                .await
+                .with_context(|| format!("request failed for '{api_url}'"))?;
+            if !response.status().is_redirection() {
+                return text_of(response, api_url).await;
+            }
+        }
+        send_for_text(ordinary()?, api_url).await
     }
 
     /// A GET to `url` for this rule, used by the primary request, every
@@ -604,7 +681,9 @@ impl ApiRuleProvider {
     /// - custom headers are configured for the primary API and may carry
     ///   credentials, so only the User-Agent goes to another origin; the rest
     ///   go only to the primary API's origin;
-    /// - auth is added by [`Self::with_auth`] to the primary request alone.
+    /// - auth is added by [`Self::fetch_body_with`] to the primary request
+    ///   alone. Only `GITHUB_TOKEN` is kept off redirects there; any other
+    ///   rule's auth rides the ordinary route (MIK-11411).
     fn rule_request(
         &self,
         client: &AcceleratedClient,
@@ -613,10 +692,23 @@ impl ApiRuleProvider {
         accept: Option<&str>,
         cookies: Option<&str>,
     ) -> Result<reqwest::RequestBuilder> {
-        let mut request = match self.config.request.client {
-            ClientKind::Standard => client.negotiating_client()?.get(url),
-            ClientKind::Default => client.inner().get(url),
+        let http = match self.config.request.client {
+            ClientKind::Standard => client.negotiating_client()?,
+            ClientKind::Default => std::borrow::Cow::Borrowed(client.inner()),
         };
+        Ok(self.request_on(&http, url, original_url, accept, cookies))
+    }
+
+    /// [`Self::rule_request`] on a given `http` client.
+    fn request_on(
+        &self,
+        http: &reqwest::Client,
+        url: &str,
+        original_url: &str,
+        accept: Option<&str>,
+        cookies: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let mut request = http.get(url);
         if let Some(accept) = accept {
             request = request.header(reqwest::header::ACCEPT, accept);
         }
@@ -631,45 +723,62 @@ impl ApiRuleProvider {
         {
             request = request.header(reqwest::header::COOKIE, cookie_val);
         }
-        Ok(request)
+        request
     }
 
-    /// Add the rule's auth header to a primary request.
+    /// The rule's auth header (name, value) for a primary request.
     ///
     /// Auth injection is best-effort: when `request.auth` is set but the
     /// referenced env var is absent, the request proceeds without the auth
     /// header (unauthenticated access — correct for public APIs such as GitHub).
-    fn with_auth(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        if let Some(auth_str) = &self.config.request.auth {
-            match AuthConfig::parse(auth_str) {
-                Ok(auth_cfg) => {
-                    if let Some((header_name, header_value)) = auth_cfg.resolve() {
-                        tracing::debug!(
-                            "ApiRuleProvider '{}': injecting auth header '{}'",
-                            self.config.site.name,
-                            header_name
-                        );
-                        request = request.header(header_name.as_str(), header_value.as_str());
-                    } else {
-                        tracing::debug!(
-                            "ApiRuleProvider '{}': env var '{}' not set, proceeding without auth",
-                            self.config.site.name,
-                            auth_cfg.env_var
-                        );
-                    }
-                }
-                Err(e) => {
-                    // Config was already validated at parse time; this branch is
-                    // unreachable in practice but defensive against stale configs.
-                    tracing::warn!(
-                        "ApiRuleProvider '{}': invalid auth config ignored: {e}",
-                        self.config.site.name
+    fn resolve_auth(&self) -> Option<ResolvedAuth> {
+        let auth_str = self.config.request.auth.as_ref()?;
+        match AuthConfig::parse(auth_str) {
+            Ok(auth_cfg) => {
+                let resolved = auth_cfg.resolve().map(|(name, value)| ResolvedAuth {
+                    name,
+                    value,
+                    github_token: auth_cfg.env_var == "GITHUB_TOKEN",
+                });
+                if resolved.is_none() {
+                    tracing::debug!(
+                        "ApiRuleProvider '{}': env var '{}' not set, proceeding without auth",
+                        self.config.site.name,
+                        auth_cfg.env_var
                     );
                 }
+                resolved
+            }
+            Err(e) => {
+                // Config was already validated at parse time; this branch is
+                // unreachable in practice but defensive against stale configs.
+                tracing::warn!(
+                    "ApiRuleProvider '{}': invalid auth config ignored: {e}",
+                    self.config.site.name
+                );
+                None
             }
         }
-        request
     }
+}
+
+/// The rule's auth header as resolved from its source.
+struct ResolvedAuth {
+    name: String,
+    value: String,
+    /// The source is `env:GITHUB_TOKEN`: the one credential that gets the
+    /// host check and the no-redirect route.
+    github_token: bool,
+}
+
+/// Whether `err` (or a cause) is the SSRF policy's refusal of a destination.
+fn is_ssrf_refusal(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<crate::error::NabError>(),
+            Some(crate::error::NabError::SsrfBlocked(_))
+        )
+    })
 }
 
 /// Whether two URLs share scheme, host and port. Unparsable URLs never do.
@@ -699,10 +808,17 @@ fn same_site(a: &str, b: &str) -> bool {
 /// Send `request` and return its body; an HTTP error status is an error
 /// that keeps the status (see [`refusal_status`]).
 async fn send_for_text(request: reqwest::RequestBuilder, url: &str) -> Result<String> {
-    request
+    let response = request
         .send()
         .await
-        .with_context(|| format!("request failed for '{url}'"))?
+        .with_context(|| format!("request failed for '{url}'"))?;
+    text_of(response, url).await
+}
+
+/// The body of `response`; an HTTP error status is an error that keeps the
+/// status (see [`refusal_status`]).
+async fn text_of(response: reqwest::Response, url: &str) -> Result<String> {
+    response
         .error_for_status()
         .with_context(|| format!("HTTP error for '{url}'"))?
         .text()
@@ -749,6 +865,30 @@ impl SiteProvider for ApiRuleProvider {
         cookies: Option<&str>,
         prefetched_html: Option<&[u8]>,
     ) -> Result<SiteContent> {
+        self.extract_with(
+            url,
+            client,
+            cookies,
+            prefetched_html,
+            self.resolve_auth(),
+            crate::site::github::is_github_api_url,
+        )
+        .await
+    }
+}
+
+impl ApiRuleProvider {
+    /// [`SiteProvider::extract`] with the resolved credential and the URL
+    /// check passed in, so a test needs no environment variable.
+    async fn extract_with(
+        &self,
+        url: &str,
+        client: &AcceleratedClient,
+        cookies: Option<&str>,
+        prefetched_html: Option<&[u8]>,
+        auth: Option<ResolvedAuth>,
+        may_carry: fn(&url::Url) -> bool,
+    ) -> Result<SiteContent> {
         let api_url = self.rewrite_url(url);
         tracing::debug!(
             "ApiRuleProvider '{}': fetching {}",
@@ -764,15 +904,23 @@ impl SiteProvider for ApiRuleProvider {
 
         // Attempt primary JSON fetch; fall through to fallbacks on failure or
         // when the API returns a content-not-found envelope (success_path null).
-        let primary_result = self.try_primary_json(client, &api_url, url, cookies).await;
+        let primary_result = self
+            .try_primary_json(client, &api_url, url, cookies, auth, may_carry)
+            .await;
 
-        // `Ok(None)` → API-level not-found; `Err` → HTTP/parse failure.
-        // Both cases trigger fallback or a bail with a clear message.
+        // `Ok(None)` → API-level not-found; `Err` → HTTP/parse failure. An
+        // ordinary failure or a not-found triggers a fallback or a bail with a
+        // clear message; an SSRF refusal ends extraction (below).
         let mut refused: Option<u16> = None;
         let mut primary_error: Option<anyhow::Error> = None;
         let primary_fields: Option<HashMap<String, String>> = match primary_result {
             Ok(opt) => opt,
             Err(e) => {
+                // The SSRF policy refused the destination of a credentialed
+                // request: no fallback may take the same URL on another route.
+                if is_ssrf_refusal(&e) {
+                    return Err(e);
+                }
                 tracing::debug!(
                     "ApiRuleProvider '{}': primary fetch failed: {e}",
                     self.config.site.name
