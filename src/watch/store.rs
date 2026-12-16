@@ -47,8 +47,8 @@ pub(super) enum Body {
 /// What a commit did.
 #[derive(Debug)]
 pub(super) enum Commit {
-    /// Written; the watch as stored, with its new version.
-    Saved(Watch),
+    /// Written; the version token the file now carries.
+    Saved(String),
     /// The watch was deleted or replaced since the poll started: nothing written.
     Dropped,
 }
@@ -65,6 +65,16 @@ impl Store {
 
     pub(super) fn snapshot_dir(&self) -> PathBuf {
         self.dir.join("snapshots")
+    }
+
+    /// The token a watch's file carries now ("" when absent or unreadable),
+    /// read without the lock: a caller that starts a poll notes it, and the
+    /// commit later compares it under the lock.
+    pub(super) fn version_of(&self, id: &str) -> String {
+        read_watch(&watch_file(&self.dir, id))
+            .ok()
+            .flatten()
+            .map_or_else(String::new, |(_, version)| version)
     }
 
     /// Take the lock, waiting at most what `budget` has left. Once the budget is
@@ -155,7 +165,8 @@ impl Txn<'_> {
     }
 
     /// Write a new watch (and its first body); fails if `<id>.json` exists.
-    pub(super) fn create(&mut self, watch: &Watch, body: Option<(&str, &[u8])>) -> Result<Watch> {
+    /// Returns the version token the file now carries.
+    pub(super) fn create(&mut self, watch: &Watch, body: Option<(&str, &[u8])>) -> Result<String> {
         let path = watch_file(&self.store.dir, &watch.id);
         if path.exists() {
             bail!(
@@ -167,16 +178,20 @@ impl Txn<'_> {
             self.write_body(hash, bytes)
                 .context("save the first snapshot")?;
         }
-        let mut stored = watch.clone();
-        stored.version = new_version();
-        self.save(&stored)?;
-        Ok(stored)
+        self.save(watch)
     }
 
-    /// Write a watch file: serialize, then temp file, sync, rename.
-    fn save(&self, watch: &Watch) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(watch).context("serialize watch")?;
-        write_atomic(&watch_file(&self.store.dir, &watch.id), &bytes)
+    /// Write a watch file under a fresh version: serialize, then temp file,
+    /// sync, rename. Returns the version.
+    fn save(&self, watch: &Watch) -> Result<String> {
+        let version = new_version();
+        let bytes = serde_json::to_vec_pretty(&StoredRef {
+            version: &version,
+            watch,
+        })
+        .context("serialize watch")?;
+        write_atomic(&watch_file(&self.store.dir, &watch.id), &bytes)?;
+        Ok(version)
     }
 
     /// Commit a poll that started from `start_version`.
@@ -186,20 +201,17 @@ impl Txn<'_> {
         watch: &Watch,
         body: Option<(&str, &[u8])>,
     ) -> Result<Commit> {
-        let Some(stored) = read_watch(&watch_file(&self.store.dir, &watch.id))? else {
+        let Some((_, stored)) = read_watch(&watch_file(&self.store.dir, &watch.id))? else {
             return Ok(Commit::Dropped);
         };
-        if stored.version != start_version {
+        if stored != start_version {
             return Ok(Commit::Dropped);
         }
         if let Some((hash, bytes)) = body {
             self.write_body(hash, bytes)
                 .context("save the snapshot body")?;
         }
-        let mut next = watch.clone();
-        next.version = new_version();
-        self.save(&next).context("save the watch")?;
-        Ok(Commit::Saved(next))
+        Ok(Commit::Saved(self.save(watch).context("save the watch")?))
     }
 
     /// Delete a watch file.
@@ -214,7 +226,7 @@ impl Txn<'_> {
 
     /// Every watch file, strictly: any unreadable or unparsable file is an error
     /// naming it.
-    pub(super) fn watches(&self) -> Result<Vec<Watch>> {
+    pub(super) fn watches(&self) -> Result<Vec<Versioned>> {
         list_watches(&self.store.dir)
     }
 
@@ -224,7 +236,7 @@ impl Txn<'_> {
         let named: HashSet<String> = self
             .watches()?
             .into_iter()
-            .flat_map(|w| w.snapshots.into_iter().map(|s| s.sha256))
+            .flat_map(|(w, _)| w.snapshots.into_iter().map(|s| s.sha256))
             .collect();
         let dir = self.store.snapshot_dir();
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -263,18 +275,38 @@ pub(super) struct ReadTxn<'a> {
 }
 
 impl ReadTxn<'_> {
-    pub(super) fn watch(&self, id: &str) -> Option<Watch> {
+    pub(super) fn watch(&self, id: &str) -> Option<Versioned> {
         read_watch(&watch_file(&self.store.dir, id)).ok().flatten()
     }
 
     /// Every watch file, strictly (see [`Txn::watches`]).
-    pub(super) fn watches(&self) -> Result<Vec<Watch>> {
+    pub(super) fn watches(&self) -> Result<Vec<Versioned>> {
         list_watches(&self.store.dir)
     }
 
     pub(super) fn body(&self, hash: &str) -> Body {
         read_body(&self.store.snapshot_dir().join(hash))
     }
+}
+
+/// A watch with the version token its file carries.
+pub(super) type Versioned = (Watch, String);
+
+/// The on-disk form: the watch's own fields plus the token. Files written
+/// without a token load with an empty one; `Watch` itself is unchanged.
+#[derive(serde::Deserialize)]
+struct StoredWatch {
+    #[serde(default)]
+    version: String,
+    #[serde(flatten)]
+    watch: Watch,
+}
+
+#[derive(serde::Serialize)]
+struct StoredRef<'a> {
+    version: &'a str,
+    #[serde(flatten)]
+    watch: &'a Watch,
 }
 
 /// A fresh random version token: 128 random bits as hex.
@@ -304,19 +336,20 @@ fn read_body(path: &Path) -> Body {
 }
 
 /// Read one watch file: `None` when absent, an error naming it when unreadable.
-fn read_watch(path: &Path) -> Result<Option<Watch>> {
+/// A file without a token (written before the store existed) has version "".
+fn read_watch(path: &Path) -> Result<Option<Versioned>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let watch =
+    let stored: StoredWatch =
         serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
-    Ok(Some(watch))
+    Ok(Some((stored.watch, stored.version)))
 }
 
 /// Every `<id>.json` in `dir`, strictly.
-fn list_watches(dir: &Path) -> Result<Vec<Watch>> {
+fn list_watches(dir: &Path) -> Result<Vec<Versioned>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

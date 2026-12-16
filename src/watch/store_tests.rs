@@ -34,7 +34,6 @@ fn watch(id: &str, bodies: &[&[u8]]) -> Watch {
             })
             .collect(),
         consecutive_errors: 0,
-        version: String::new(),
         options: WatchOptions::default(),
     }
 }
@@ -53,7 +52,7 @@ fn create_stores_the_watch_with_a_version_and_never_replaces() {
     let (store, _dir) = store();
     let mut txn = store.begin(&mut budget()).expect("lock");
     let made = txn.create(&watch("aaaa0001", &[]), None).expect("creates");
-    assert!(!made.version.is_empty(), "a fresh token");
+    assert!(!made.is_empty(), "a fresh token");
     assert!(
         txn.create(&watch("aaaa0001", &[]), None).is_err(),
         "an existing id is never replaced"
@@ -65,27 +64,25 @@ fn create_stores_the_watch_with_a_version_and_never_replaces() {
 fn a_commit_from_the_current_version_saves_and_changes_the_version() {
     let (store, _dir) = store();
     let mut txn = store.begin(&mut budget()).unwrap();
-    let made = txn.create(&watch("aaaa0002", &[]), None).unwrap();
-    let mut next = made.clone();
+    let mut next = watch("aaaa0002", &[]);
+    let made = txn.create(&next, None).unwrap();
     next.consecutive_errors = 3;
-    let Commit::Saved(saved) = txn.commit(&made.version, &next, None).unwrap() else {
+    let Commit::Saved(saved) = txn.commit(&made, &next, None).unwrap() else {
         panic!("expected a save");
     };
-    assert_eq!(saved.consecutive_errors, 3);
-    assert_ne!(
-        saved.version, made.version,
-        "every commit draws a new token"
-    );
+    assert_eq!(txn.watches().unwrap()[0].0.consecutive_errors, 3);
+    assert_ne!(saved, made, "every commit draws a new token");
+    assert_eq!(txn.watches().unwrap()[0].1, saved);
 }
 
 #[test]
 fn a_commit_from_a_stale_version_is_dropped() {
     let (store, _dir) = store();
     let mut txn = store.begin(&mut budget()).unwrap();
-    let made = txn.create(&watch("aaaa0003", &[]), None).unwrap();
-    let winner = made.clone();
-    txn.commit(&made.version, &winner, None).unwrap();
-    let late = txn.commit(&made.version, &made, None).unwrap();
+    let w = watch("aaaa0003", &[]);
+    let made = txn.create(&w, None).unwrap();
+    txn.commit(&made, &w, None).unwrap();
+    let late = txn.commit(&made, &w, None).unwrap();
     assert!(
         matches!(late, Commit::Dropped),
         "the late poll started from an old version"
@@ -96,10 +93,11 @@ fn a_commit_from_a_stale_version_is_dropped() {
 fn a_commit_for_a_deleted_watch_recreates_nothing() {
     let (store, _dir) = store();
     let mut txn = store.begin(&mut budget()).unwrap();
-    let made = txn.create(&watch("aaaa0004", &[]), None).unwrap();
+    let w = watch("aaaa0004", &[]);
+    let made = txn.create(&w, None).unwrap();
     txn.delete("aaaa0004").unwrap();
     assert!(matches!(
-        txn.commit(&made.version, &made, None).unwrap(),
+        txn.commit(&made, &w, None).unwrap(),
         Commit::Dropped
     ));
     assert!(txn.watches().unwrap().is_empty(), "no file came back");
@@ -109,15 +107,13 @@ fn a_commit_for_a_deleted_watch_recreates_nothing() {
 fn a_watch_deleted_and_recreated_under_the_same_id_has_a_new_version() {
     let (store, _dir) = store();
     let mut txn = store.begin(&mut budget()).unwrap();
-    let old = txn.create(&watch("aaaa0005", &[]), None).unwrap();
+    let w = watch("aaaa0005", &[]);
+    let old = txn.create(&w, None).unwrap();
     txn.delete("aaaa0005").unwrap();
-    let replacement = txn.create(&watch("aaaa0005", &[]), None).unwrap();
-    assert_ne!(
-        old.version, replacement.version,
-        "a counter would repeat here"
-    );
+    let replacement = txn.create(&w, None).unwrap();
+    assert_ne!(old, replacement, "a counter would repeat here");
     assert!(matches!(
-        txn.commit(&old.version, &old, None).unwrap(),
+        txn.commit(&old, &w, None).unwrap(),
         Commit::Dropped
     ));
 }
@@ -195,6 +191,21 @@ fn collection_deletes_nothing_when_a_watch_file_cannot_be_read() {
         store.snapshot_dir().join(hash(orphan)).is_file(),
         "nothing was deleted"
     );
+}
+
+#[test]
+fn a_file_written_before_the_token_existed_loads_with_an_empty_version() {
+    let (store, dir) = store();
+    let old = watch("eeee0001", &[]);
+    std::fs::write(
+        dir.path().join("eeee0001.json"),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+    let read = store.begin_shared(&mut budget()).unwrap();
+    let (loaded, version) = read.watch("eeee0001").expect("loads");
+    assert_eq!(loaded.url, old.url);
+    assert_eq!(version, "", "no token yet");
 }
 
 #[test]

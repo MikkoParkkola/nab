@@ -13,7 +13,6 @@ fn watch(id: &str) -> Watch {
         options: WatchOptions::default(),
         snapshots: Vec::new(),
         consecutive_errors: 0,
-        version: String::new(),
         interval_secs: 7200,
         created_at: now,
         url: String::from("https://x.test/p"),

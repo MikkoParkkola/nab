@@ -67,7 +67,7 @@ pub async fn poll_batch(
     // In the order of `due`, whatever order the polls end in: a caller that
     // pairs a result with its watch by position gets the right one.
     bounded_in_order(due, MAX_CONCURRENT_POLLS, |watch| {
-        poll_pending(watch, snapshot_dir)
+        poll_noting_version(watch, storage_dir, snapshot_dir)
     })
     .map(|polled| polled.persist(storage_dir))
     .collect()
@@ -91,6 +91,10 @@ pub(super) struct Polled {
     pub(super) body: Option<(String, Vec<u8>)>,
     /// The watch as the poll was given it: what a failed save leaves in force.
     previous: Watch,
+    /// The version token of the watch's file when the poll started; after a
+    /// successful write, the one the write left. The manager keeps it beside
+    /// the watch.
+    pub(super) version: String,
     marker: Marker,
 }
 
@@ -105,6 +109,7 @@ impl Polled {
             result,
             body,
             previous,
+            version: String::new(),
             marker,
         }
     }
@@ -130,9 +135,9 @@ impl Polled {
         let body = body
             .as_ref()
             .map(|(hash, bytes)| (hash.as_str(), bytes.as_slice()));
-        match txn.commit(&self.previous.version, &self.result.updated_watch, body)? {
-            super::store::Commit::Saved(stored) => {
-                self.result.updated_watch = stored;
+        match txn.commit(&self.version, &self.result.updated_watch, body)? {
+            super::store::Commit::Saved(version) => {
+                self.version = version;
                 Ok(())
             }
             super::store::Commit::Dropped => {
@@ -243,7 +248,22 @@ pub async fn poll_one(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> PollResult {
-    poll_pending(watch, snapshot_dir).await.persist(storage_dir)
+    poll_noting_version(watch, storage_dir, snapshot_dir)
+        .await
+        .persist(storage_dir)
+}
+
+/// [`poll_pending`] for a caller that has no table: notes the version of the
+/// watch's file before the fetch, so the commit can tell a stale poll.
+async fn poll_noting_version(
+    watch: Watch,
+    storage_dir: &std::path::Path,
+    snapshot_dir: &std::path::Path,
+) -> Polled {
+    let version = super::store::Store::new(storage_dir.to_path_buf()).version_of(&watch.id);
+    let mut polled = poll_pending(watch, snapshot_dir).await;
+    polled.version = version;
+    polled
 }
 
 /// [`poll_one`] without the writes. Only `snapshot_dir` is read, for the
@@ -771,7 +791,6 @@ mod tests {
             last_last_modified: None,
             snapshots: vec![],
             consecutive_errors: 0,
-            version: String::new(),
             options: WatchOptions::default(),
         };
         (watch, storage, snaps)

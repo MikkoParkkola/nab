@@ -4,13 +4,14 @@
 //! main for the reason it names.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use time::OffsetDateTime;
 
 use super::WatchManager;
 use super::poller::{PollResult, Polled};
 use super::storage;
-use super::store::Store;
+use super::store::{Budget, Store};
 use super::types::{Watch, WatchEvent, WatchOptions, WatchSnapshot};
 
 fn watch(id: &str, url: &str) -> Watch {
@@ -26,7 +27,6 @@ fn watch(id: &str, url: &str) -> Watch {
         last_last_modified: None,
         snapshots: vec![],
         consecutive_errors: 0,
-        version: format!("v-{url}"),
         options: WatchOptions::default(),
     }
 }
@@ -39,11 +39,12 @@ fn snapshot(hash: &str) -> WatchSnapshot {
     }
 }
 
-/// A finished poll of `w` that owes a body under `hash`.
-fn poll_of(w: &Watch, hash: &str) -> Polled {
+/// A finished poll of `w` that owes a body under `hash`, started when the
+/// watch's file carried `version`.
+fn poll_of(w: &Watch, hash: &str, version: &str) -> Polled {
     let mut updated = w.clone();
     updated.snapshots = vec![snapshot(hash)];
-    Polled::new(
+    let mut polled = Polled::new(
         PollResult {
             id: w.id.clone(),
             event: WatchEvent::Checked {
@@ -53,7 +54,18 @@ fn poll_of(w: &Watch, hash: &str) -> Polled {
             updated_watch: updated,
         },
         Some((hash.to_owned(), b"page".to_vec())),
-    )
+    );
+    polled.version = version.to_owned();
+    polled
+}
+
+/// Write `w` through the store, as a manager would; returns its version.
+fn create(dir: &std::path::Path, w: &Watch) -> String {
+    let store = Store::new(dir.to_owned());
+    let mut txn = store
+        .begin(&mut Budget::new(Duration::from_secs(1)))
+        .unwrap();
+    txn.create(w, None).unwrap()
 }
 
 fn manager(dir: &tempfile::TempDir) -> Arc<WatchManager> {
@@ -64,9 +76,9 @@ fn manager(dir: &tempfile::TempDir) -> Arc<WatchManager> {
 fn a_stale_poll_does_not_recreate_a_watch_another_manager_removed() {
     let dir = tempfile::tempdir().unwrap();
     let w = watch("stale001", "https://x.test/a");
-    storage::save_watch(dir.path(), &w).unwrap();
+    let version = create(dir.path(), &w);
     // The poll started while the watch existed; another manager then removed it.
-    let mut poll = poll_of(&w, "h1");
+    let mut poll = poll_of(&w, "h1", &version);
     storage::delete_watch(dir.path(), &w.id).unwrap();
 
     let _ = poll.write(&Store::new(dir.path().to_owned()));
@@ -81,12 +93,12 @@ fn a_stale_poll_does_not_recreate_a_watch_another_manager_removed() {
 fn a_poll_of_a_replaced_watch_does_not_overwrite_the_new_one() {
     let dir = tempfile::tempdir().unwrap();
     let old = watch("same0001", "https://x.test/old");
-    storage::save_watch(dir.path(), &old).unwrap();
-    let mut poll = poll_of(&old, "h2");
+    let version = create(dir.path(), &old);
+    let mut poll = poll_of(&old, "h2", &version);
     // Deleted, then a new watch took the same id before the old poll finished.
     storage::delete_watch(dir.path(), &old.id).unwrap();
     let new = watch("same0001", "https://x.test/new");
-    storage::save_watch(dir.path(), &new).unwrap();
+    create(dir.path(), &new);
 
     let _ = poll.write(&Store::new(dir.path().to_owned()));
 
