@@ -5,7 +5,7 @@
 //! checked before it goes out. Each test names one way the earlier hand-made
 //! continuation fell short of that.
 
-use super::credential_matrix_tests::{KEY, Kind, Source, heads, rule, rule_with, serve};
+use super::credential_matrix_tests::{JAR, KEY, Kind, Source, heads, rule, rule_with, serve};
 use super::*;
 use crate::http_client::{Redirects, Route};
 use crate::ssrf::SsrfPolicy;
@@ -84,6 +84,63 @@ async fn an_uncredentialed_standard_rule_does_not_follow_on_a_no_follow_client()
         .await;
     let sent = heads(&seen);
     assert_eq!(sent.len(), 1, "the redirect was followed: {sent:?}");
+}
+
+/// A cookie the credentialed response sets goes on to the same-origin
+/// continuation (the old hand-made hop sent the client's jar), and not to
+/// another origin.
+#[tokio::test]
+async fn a_cookie_the_credentialed_response_sets_follows_only_on_the_same_origin() {
+    for source in [Source::Literal, Source::Auth] {
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+        let (port, seen) = serve(302, "/final".to_string());
+        let auth = super::credential_matrix_tests::matrix_auth(source);
+        let _ = rule(Kind::Primary, source)
+            .extract_with(&url_of(port, "start"), &client, None, None, auth, |_| true)
+            .await;
+        let sent = heads(&seen);
+        let follow = sent.iter().find(|h| h.starts_with("GET /final "));
+        assert!(
+            follow.is_some_and(|h| h.contains(JAR)),
+            "{source:?}: the continuation lost the cookie: {sent:?}"
+        );
+
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+        let (other_port, other_seen) = serve(200, String::new());
+        let (port, _) = serve(302, url_of(other_port, "final"));
+        let auth = super::credential_matrix_tests::matrix_auth(source);
+        let _ = rule(Kind::Primary, source)
+            .extract_with(&url_of(port, "start"), &client, None, None, auth, |_| true)
+            .await;
+        let reached = heads(&other_seen);
+        assert!(
+            !reached.is_empty(),
+            "{source:?}: the redirect was not followed"
+        );
+        assert!(
+            reached.iter().all(|h| !h.contains(JAR)),
+            "{source:?}: the cookie crossed origins: {reached:?}"
+        );
+    }
+}
+
+/// A named session's continuation is carried the same way.
+#[tokio::test]
+async fn a_session_continuation_carries_the_cookie_the_credentialed_response_set() {
+    let (port, seen) = serve(302, "/final".to_string());
+    let first = url_of(port, "start");
+    let entry = crate::session::build_transient_entry(None, Some(&first)).unwrap();
+    let allowed = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let client = AcceleratedClient::from_test_session(&entry, allowed).unwrap();
+    let _ = rule(Kind::Primary, Source::Literal)
+        .extract_with(&first, &client, None, None, None, |_| true)
+        .await;
+    let sent = heads(&seen);
+    let follow = sent.iter().find(|h| h.starts_with("GET /final "));
+    assert!(
+        follow.is_some_and(|h| h.contains(JAR)),
+        "the continuation lost the cookie: {sent:?}"
+    );
 }
 
 /// The status of a failed continuation stays inspectable (a 403 or 429 is a

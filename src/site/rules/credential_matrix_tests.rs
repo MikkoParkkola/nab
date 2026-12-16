@@ -14,6 +14,8 @@ use crate::site::rules::config::SiteRuleConfig;
 pub(super) const KEY: &str = "k-sentinel-11411";
 /// A harmless configured header's value: it must survive every follow-up.
 const VERSION: &str = "2022-11-28";
+/// The value of the cookie `/start` sets on its redirect answer.
+pub(super) const JAR: &str = "jar-sentinel-11411";
 const STATUSES: [u16; 5] = [301, 302, 303, 307, 308];
 
 /// What a fixture server has seen. Dropping it stops the server's thread.
@@ -31,7 +33,8 @@ impl Drop for Heads {
     }
 }
 
-/// A local server. `/start` answers `status` with `Location: target`;
+/// A local server. `/start` answers `status` with `Location: target` and sets
+/// the cookie `jar`;
 /// `/empty` answers an empty JSON object; `/boom` answers 500; every other
 /// path answers `{"title":"done","items":[{"title":"x"}]}`. Each request head
 /// is recorded; `/step` answers 302 to `/hop` on the same server, and `/hop`
@@ -77,7 +80,7 @@ pub(super) fn serve(status: u16, target: String) -> (u16, Heads) {
                 "HTTP/1.1 302 Moved\r\nLocation: http://169.254.169.254/hop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
             } else if redirect {
                 format!(
-                    "HTTP/1.1 {status} Moved\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 {status} Moved\r\nLocation: {target}\r\nSet-Cookie: jar={JAR}; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )
             } else if boom {
                 "HTTP/1.1 500 Boom\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
