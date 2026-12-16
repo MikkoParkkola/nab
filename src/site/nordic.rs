@@ -16,6 +16,7 @@ use scraper::{Html, Selector};
 use super::{SiteContent, SiteMetadata, SiteProvider};
 use crate::http_client::AcceleratedClient;
 use crate::stream::provider::{Access, SeriesInfo, StreamProvider};
+use crate::stream::providers::nrk::is_prf_id;
 use crate::stream::providers::{DrProvider, NrkProvider, SvtProvider, YleProvider};
 use crate::util::http_url_on_host;
 use crate::{SafeFetchConfig, SafeRequestOptions};
@@ -269,6 +270,9 @@ fn lookup(service: Service, url: &str) -> Lookup {
         (Service::Svt, ["video"]) => Lookup::Nothing,
         (Service::Svt, [_]) | (Service::Nrk, ["serie", _]) => Lookup::SeriesList,
         (Service::Nrk, ["program", _, ..]) => Lookup::NrkProgramme,
+        (Service::Nrk, ["serie", _, "sesong", _, "episode", id, ..]) if is_prf_id(id) => {
+            Lookup::NrkProgramme
+        }
         (Service::Yle, [_]) => Lookup::YleProgramme,
         _ => Lookup::Nothing,
     }
@@ -714,6 +718,20 @@ mod tests {
         assert_eq!(
             l(Service::Nrk, "https://tv.nrk.no/serie/dagsrevyen"),
             Lookup::SeriesList
+        );
+        assert_eq!(
+            l(
+                Service::Nrk,
+                "https://tv.nrk.no/serie/dagsrevyen/sesong/2024/episode/NNFA19121226"
+            ),
+            Lookup::NrkProgramme
+        );
+        assert_eq!(
+            l(
+                Service::Nrk,
+                "https://tv.nrk.no/serie/dagsrevyen/sesong/2024"
+            ),
+            Lookup::Nothing
         );
         assert_eq!(l(Service::Nrk, "https://tv.nrk.no/"), Lookup::Nothing);
         assert_eq!(

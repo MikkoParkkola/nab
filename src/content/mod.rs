@@ -30,6 +30,7 @@ pub mod focus;
 pub mod html;
 pub mod image;
 pub mod link_extract;
+mod md_blocks;
 pub mod media;
 pub mod ocr;
 #[cfg(feature = "pdf")]

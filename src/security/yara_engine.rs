@@ -241,15 +241,22 @@ impl YaraEngine {
         self.scan_within(bytes, scan_timeout(bytes.len()))
     }
 
-    /// [`Self::scan`] with an explicit deadline (the tests shorten it).
-    fn scan_within(&self, bytes: &[u8], timeout: Duration) -> Result<ScanReport, YaraEngineError> {
+    /// [`Self::scan`] with an explicit time limit, so a test can set the limit
+    /// instead of depending on how fast the host is.
+    fn scan_within(&self, bytes: &[u8], limit: Duration) -> Result<ScanReport, YaraEngineError> {
         let start = Instant::now();
         let mut scanner = Scanner::new(&self.rules);
         scanner.max_matches_per_pattern(MAX_MATCHES_PER_PATTERN);
-        scanner.set_timeout(timeout);
-        let results = scanner
-            .scan(bytes)
-            .map_err(|err| YaraEngineError::Scan(err.to_string()))?;
+        scanner.set_timeout(limit);
+        let results = scanner.scan(bytes).map_err(|err| {
+            // yara-x says only "timeout"; say how long the scan was given, so a
+            // slow machine knows what it hit.
+            YaraEngineError::Scan(if matches!(err, yara_x::ScanError::Timeout) {
+                format!("scan timed out (limit {} s)", limit.as_secs())
+            } else {
+                err.to_string()
+            })
+        })?;
 
         let mut matches = Vec::new();
         for rule in results.matching_rules() {
@@ -359,15 +366,14 @@ pub fn guard_fetch_body(
     body: &str,
     config: &FetchGuardConfig,
 ) -> Result<GuardedBody, YaraEngineError> {
-    guard_with(body, config, |bytes| YaraEngine::default().scan(bytes))
+    guard_body_within(body, *config, scan_timeout(body.len()))
 }
 
-/// [`guard_fetch_body`] over an injected scan, so a test can prove that a scan
-/// failure (a timeout) refuses the fetch instead of passing the body through.
-fn guard_with(
+/// [`guard_fetch_body`] with an explicit scan time limit (see [`YaraEngine::scan_within`]).
+fn guard_body_within(
     body: &str,
-    config: &FetchGuardConfig,
-    scan: impl FnOnce(&[u8]) -> Result<ScanReport, YaraEngineError>,
+    config: FetchGuardConfig,
+    limit: Duration,
 ) -> Result<GuardedBody, YaraEngineError> {
     if config.bypass {
         tracing::warn!("NAB_YARA_BYPASS=1 active; fetch-time YARA-X guard bypassed");
@@ -379,7 +385,8 @@ fn guard_with(
         });
     }
 
-    let report = scan(body.as_bytes())?;
+    let engine = YaraEngine::default();
+    let report = engine.scan_within(body.as_bytes(), limit)?;
     if report.is_clean() {
         return Ok(GuardedBody {
             body: body.to_owned(),
@@ -1173,8 +1180,14 @@ mod tests {
         format!("sk-proj-{}", "Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z".repeat(2))
     }
 
+    /// Far above any real scan time, so a loaded test host never times out
+    /// (MIK-11399); the timeout itself is tested with a zero limit.
+    const TEST_SCAN_LIMIT: Duration = Duration::from_secs(600);
+
     fn redacted(body: &str) -> String {
-        let report = YaraEngine::default().scan(body.as_bytes()).unwrap();
+        let report = YaraEngine::default()
+            .scan_within(body.as_bytes(), TEST_SCAN_LIMIT)
+            .unwrap();
         assert!(!report.matches.is_empty(), "fixture must match a rule");
         redact_body(body, &report.matches).0
     }
@@ -1298,7 +1311,9 @@ mod tests {
             fake_key(),
             "€".repeat(300_000)
         );
-        let report = YaraEngine::default().scan(body.as_bytes()).unwrap();
+        let report = YaraEngine::default()
+            .scan_within(body.as_bytes(), TEST_SCAN_LIMIT)
+            .unwrap();
         let hit = &report.matches[0].ranges[0];
         assert!(!body.is_char_boundary(hit.start - SECRET_WINDOW_BYTES));
         assert!(!body.is_char_boundary(hit.end + SECRET_WINDOW_BYTES));
@@ -2176,9 +2191,7 @@ mod tests {
             action: FetchGuardAction::Redact,
             bypass: false,
         };
-        let refused = guard_with("harmless", &config, |_| {
-            Err(YaraEngineError::Scan("timeout".to_owned()))
-        });
+        let refused = guard_body_within("harmless", config, Duration::ZERO);
         assert!(matches!(refused, Err(YaraEngineError::Scan(_))));
     }
 
@@ -2278,6 +2291,39 @@ mod tests {
             !out.contains("benign line"),
             "a line the scanner never judged was kept"
         );
+    }
+
+    /// MIK-11399: a scan that runs out of time must release nothing. The limit
+    /// is zero here, so the outcome does not depend on how fast the host is.
+    /// Both zero-limit tests scan a body that hits a pattern atom (`COMMAND`):
+    /// the deadline is checked at the first atom hit, so a body with none would
+    /// skip that check.
+    #[test]
+    fn a_scan_that_times_out_is_an_error_not_a_clean_page() {
+        let body = format!("benign line\n{COMMAND}\n");
+        let err = YaraEngine::default()
+            .scan_within(body.as_bytes(), Duration::ZERO)
+            .expect_err("a zero limit must time out");
+        assert!(
+            matches!(&err, YaraEngineError::Scan(why) if why == "scan timed out (limit 0 s)"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_guard_returns_no_body_under_either_policy() {
+        let body = format!("benign line\n{COMMAND}\n");
+        for action in [FetchGuardAction::Redact, FetchGuardAction::Refuse] {
+            let config = FetchGuardConfig {
+                action,
+                bypass: false,
+            };
+            let result = guard_body_within(&body, config, Duration::ZERO);
+            assert!(
+                matches!(&result, Err(YaraEngineError::Scan(why)) if why == "scan timed out (limit 0 s)"),
+                "{action:?}: {result:?}"
+            );
+        }
     }
 
     #[test]

@@ -9,14 +9,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `nab fetch` now reads a site's `/llms.txt` when no site reader produced the
+  page: for the site root, and for a page whose markdown copy the file links.
+  The output starts with `> Source: llms.txt (URL)`. One extra request per
+  site (2 s limit, kept for an hour, also when the site has none); a failed
+  request changes nothing. The copy goes through the normal pipeline (screen,
+  save, output) in place of the page's own response. Only for a plain GET shown
+  as markdown: not with cookies, custom headers, a body, `--no-redirect`,
+  `--proxy`, `--tor` or a proxy in the environment, a warm-up URL,
+  `--format json` or `compact`, `--headers`, cookie capture, `--diff` or
+  `--links`. A page the file lists without a markdown copy is fetched as
+  before. The fetch order is now written down in `docs/fetch-order.md` and
+  pinned by a test (MIK-9895).
 - Bluesky profile and post URLs (`bsky.app/profile/HANDLE`,
   `bsky.app/profile/HANDLE/post/ID`) now return the profile text and latest
   posts, or the post and its top replies, read from Bluesky's public API.
   Before, `bsky.app` returned a thin page because the site renders in the
   browser.
+- `nab fetch` now treats episodes on podcast hosting platforms (Buzzsprout,
+  Libsyn, Simplecast, Transistor, Captivate, Podbean, Megaphone, Art19,
+  RedCircle, Fireside, Pinecast) as media and transcribes them, where it used
+  to return the player page. yt-dlp's audio extraction was checked on
+  Buzzsprout only; the other hosts rely on yt-dlp's generic extractor. Media
+  detection now reads the
+  URL's host, so a page that only
+  mentions `youtube.com` in its path or query is no longer taken for a video.
+  A media transcript separates speakers by default (SPEAKER_00, SPEAKER_01,
+  ...); `--no-diarize` turns that off, and if the speaker model is missing
+  nab says so and gives the plain transcript. When a media URL cannot be
+  transcribed, `nab fetch` now says so on stderr before it shows the page
+  text (MIK-7508). Library callers: `nab::content::media::MediaFetchResult`
+  has a new public field, `diarization_note`, which is set when speaker
+  separation was asked for but could not run.
 
 ### Changed
 
+- **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
+  for an AWS WAF challenge declared in the response header
+  (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
+  properties; a `match` on `ChallengeKind` needs an arm for it. New function
+  `nab::waf::aws_challenge_declared(headers)`. `detect_challenge` returns
+  `AwsWaf(..)` as before when the page has `gokuProps`, and
+  `solve_replay(AwsWafDeclared)` reports that there is nothing to replay.
 - The optional `pdf` feature now needs `pdfium-render` 0.9.7 or later within
   0.9, which makes the unmaintained `chrono` (RUSTSEC-2026-0543) opt-in through
   its own `dates` feature; nab does not enable it. With all of nab's own
@@ -80,8 +114,93 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports a login the site rejects (the login form shown again, an error
   status) as an error.
 
+### Deprecated
+
+- Giving a URL together with `nab fetch --batch FILE`. The URL has always been
+  ignored in batch mode (it was only there because the command line required
+  one); it still works and now prints `a URL with --batch is ignored; drop it`
+  on stderr. The next major release refuses the combination (MIK-11366).
+
 ### Fixed
 
+- `nab fetch --batch urls.txt` now works as the README documents it, with no
+  URL on the command line. Before, clap refused it unless a placeholder URL was
+  also given, which batch mode ignored (MIK-11366).
+- An AWS WAF Challenge or CAPTCHA that the response declares in its
+  `x-amzn-waf-action` header is now treated as a challenge even when the page
+  has no `gokuProps` to replay, and whatever the content type. AWS sends its
+  interstitial script only when the request accepts `text/html`; otherwise the
+  response is the status (202 or 405) and the header, and `nab fetch` used to
+  return that as content. It gets the same named error, or browser
+  render, as a Cloudflare or DataDome challenge. The header is read without
+  `--headers`. A page with `gokuProps` is replayed as before. The header
+  counts however much text the response holds, and `--waf-mode replay`, `js`
+  and `browser` end with the same named error instead of a solver error or the
+  challenge as output.
+- The light PDF reader's page count is a heuristic: it now reads the page-tree
+  root's `/Count` in two passes over the file and gives no count when anything
+  looks off. Crafted files that no longer produce a wrong count: a comment
+  between `/Type` and `/Page`, an `endstream` inside the data, a `/Length` or
+  `/Filter` hidden in a comment or a nested dictionary, names written with `#`
+  escapes, and a fake page tree inside a string or after the last `%%EOF`. A
+  damaged or hand-made PDF may show no page count where it showed one before.
+- A failed connection now says which address the name resolved to
+  (`the name resolved to 104.21.2.51; connecting to 104.21.2.51:443 failed`),
+  and names AdGuard's block address (94.140.14.33) as a DNS filter that
+  probably blocks the site. Before, a filtered site failed with
+  `received fatal alert: InternalError`, which reads as a TLS bug. A URL typed
+  as an IP address only gets `connecting to <address> failed`, and requests a
+  proxy carries (`NO_PROXY` decides, per URL) or Tor name no address, because
+  the proxy resolves the host (MIK-9873).
+- A browser cookie load that fails for lack of a Keychain key is no longer
+  silent in `nab fetch`. When encrypted cookies are skipped because the
+  browser's Keychain item is unavailable or was not approved, nab logs one
+  warning with the count (no cookie names or values; the older per-cookie log
+  lines no longer name cookies either). The warning shows at the default log
+  level, so it does not appear under plain `nab context`, which logs errors
+  only, and the MCP server writes it to its stderr log. `nab fetch` also prints
+  `No cookies loaded for DOMAIN from BROWSER` on stderr, in every output
+  format, when the browser you selected gave it none. The refusal text after an
+  HTTP 401/403 no longer reads as new advice to someone who already passed
+  `--cookies`.
+- In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
+  challenge page that holds next to no content no longer ends in "near-zero
+  content" or a "vendor not implemented" line. With a CDP endpoint configured
+  (`NAB_BROWSER_CDP_WS` or `--browser-cdp-url`) `nab fetch` renders the page in
+  that browser, unless the request uses an option the render would not honour
+  (a proxy from a flag or from `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`,
+  `--tor`, any `--cookies` value other than the default `auto`, browser
+  cookies the fetch itself sent, `--headers`, custom headers or body, raw HTML,
+  a binary `-o` file and similar); then, and without an endpoint, it stops with
+  an error that names the challenge, the option that blocked the render, and
+  the next step: set up a CDP endpoint and run the same command again, or run
+  it again with `--cookies` from a browser. A page that is still a challenge
+  after the render is an error, never output; a rendered page with real content
+  is printed as usual. A page with real content that merely carries a challenge
+  marker, such as a login form with a Turnstile widget, is returned as before.
+  `--waf-mode replay` still reports its solver error. DataDome challenge pages
+  (a script or iframe from `captcha-delivery.com`) and Cloudflare challenges
+  served from the page's own origin are now detected, from the page's markup,
+  not from text that merely quotes their names. The unused "replay solver
+  returned algo=..." line is gone.
+- `nab fetch --render` now applies the address flags given to `nab fetch`
+  (`--allow-private-ips`, `--allow-private-ip`), as a plain fetch does, instead
+  of the environment's policy alone. A private address is still refused
+  without them.
+- `nab stream svt`, `nab stream nrk` and `nab stream dr` now run instead of
+  failing with "Unknown source", and an svtplay.se, tv.nrk.no or dr.dk URL
+  picks its service. The URL alone is enough (`nab stream <url>`), and the
+  unknown-source message lists every name and alias. The Yle-only request headers (Areena Referer/Origin,
+  Finnish address, yle.fi cookies) are no longer sent to other services.
+  DR's old stream API is gone, so `nab stream dr` now uses the call DR's web
+  player makes; this is experimental and unverified outside Denmark (from
+  Finland DR answered 404 "Cannot find the free offer", which nab reports as
+  a likely geo restriction). Please report if it works or fails for you.
+  `nab fetch` of a DR page works again (DR moved its page API). `nab fetch` of an NRK
+  `/serie/<series>/sesong/<n>/episode/<id>` URL now shows the availability
+  line, and `nab stream nrk` plays that URL form. `nab stream svt` reads
+  SVT's current video answer, and `nab stream nrk` of a geo-blocked
+  programme says why instead of "No playable content found" (MIK-11331).
 - `nab browser` and the library's browser renders no longer stall when a page
   raises a JavaScript dialog. An alert or a `beforeunload` prompt is accepted;
   a confirm or prompt is dismissed with no text. `nab browser` prints each as
@@ -248,8 +367,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused before nab connects, because the render proxy below cannot stand in
   front of a browser on another host.
 
+### Deprecated
+
+- `BrowserVersions::load_or_update`, and the `last_updated` and
+  `safari_last_checked` fields of `nab::fingerprint::autoupdate::BrowserVersions`.
+  The versions are bundled and nothing is refreshed at run time any more, so
+  `load_or_update` returns the bundled list and the fields hold the time the
+  list was built into the process. They are removed in the next major release
+  (MIK-11367).
+
 ### Removed
 
+- `nab` no longer reads or writes `versions.json` in its config directory. An
+  existing file is ignored (it is safe to delete): a list cached by an older nab
+  must not override the newer bundled one (MIK-11367).
+- `src/bin/test_autoupdate.rs` now prints the bundled versions instead of
+  testing a refresh.
 - `nab::site::reddit::RedditProvider`, a library-only Reddit reader that the
   router never used: Reddit threads are read by the built-in `reddit` rule,
   which already sends browser cookies. Library users should call the rule
@@ -258,6 +391,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- nab no longer contacts Google or Mozilla to refresh the browser versions it
+  presents. On a profile with no recent version cache, the first fetch of any
+  command used to send two direct HTTPS requests (to
+  `versionhistory.googleapis.com` and `product-details.mozilla.org`) that
+  ignored `--proxy` and `--tor`, revealing the user's address and that they run
+  nab. The versions are bundled with the release (a weekly workflow keeps the
+  bundled list current), a run makes no version request at all, and a first
+  fetch offline no longer waits on two outside services. A stale Chrome version
+  in a binary that is never upgraded is the cost (MIK-11367).
+- Every HTTP client nab builds for a URL it was given now refuses a connection
+  or redirect hop to a loopback, link-local (169.254.169.254), private or
+  otherwise denied address, under the same policy and message as `nab fetch`
+  (MIK-11358). Before, `nab fetch --batch`, `nab context` (and the site
+  providers it uses), `nab submit` (the form page and the POST to the form's
+  `action`, which the page chooses), `nab spa`, `nab bench`, `nab login`,
+  `nab provider install`, the watch poller, prefetch, media downloads, the
+  native HLS client, the HTTP/3 probe and fetch, the Google export client, and
+  the MCP shared and `analyze` clients followed redirects and connected to
+  whatever a name resolved to. Every connection now resolves its name through
+  the policy, so the address that was checked is the one connected to. The
+  opt-out is the one `nab fetch` has: `NAB_SSRF_ALLOW_PRIVATE` /
+  `NAB_SSRF_ALLOWLIST` work the same on all of them (`--allow-private-ip*`
+  stays on `nab fetch`, including `--batch`); loopback and link-local are
+  never relaxed. A configured proxy resolves names itself, so there the name
+  is checked by resolving it locally (failing closed); under `--tor` names
+  resolve remotely, so only the scheme and an IP-literal host are checked.
+  `NO_PROXY` is honoured per URL. The MCP shared client uses the environment's
+  policy; a tool's per-call relaxation still applies through `request_safe`.
+  A test fails when a production call builds an unguarded client outside a
+  short, justified allow-list.
+- API: new `AcceleratedClient::new_guarded`, `new_guarded_http1_only` and
+  `check_url`, and the `Redirects` and `Route` types. `AcceleratedClient::new()`
+  and its siblings are unchanged and unguarded: use `new_guarded` for any URL
+  that user, page or redirect input can influence.
+- The library 1Password lookups (`OnePasswordAuth::get_credential_for_url`,
+  `get_all_credentials_for_url`, `get_totp`, and the login flow's own lookup)
+  now ignore a login saved only for a parent domain, such as `github.com` on
+  `gist.github.com`. `nab auth` and `nab login` ask first on a terminal and
+  otherwise refuse, naming the saved host. `nab fetch --1password` shows only
+  a login saved for the exact host. `nab otp` generates a one-time code only
+  for the saved host and, when only a parent-domain login exists, says which
+  host it is saved for. `nab login` asks about a parent-domain login only after
+  the login flow found no login saved for the host (a flow that cookie
+  authentication completes before the credential lookup never asks). The new public function `nab::login_needs_saved_login`
+  tells a caller that the login flow stopped for that reason.
 - Browser renders (`nab browser`, including through `--cdp-url` /
   `NAB_BROWSER_CDP_WS`, and the library render calls) run in a
   separate browser context whose TCP traffic all goes through a proxy nab

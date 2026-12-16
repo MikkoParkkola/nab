@@ -80,7 +80,7 @@ fn fetch_help() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Fetch a URL"))
-        .stdout(predicate::str::contains("<URL>"))
+        .stdout(predicate::str::contains("[URL]"))
         .stdout(predicate::str::contains("--cookies"))
         .stdout(predicate::str::contains("--no-spa"))
         .stdout(predicate::str::contains("--remote-fallback"))
@@ -110,7 +110,7 @@ fn stream_help() {
         .success()
         .stdout(predicate::str::contains("Stream media"))
         .stdout(predicate::str::contains("<SOURCE>"))
-        .stdout(predicate::str::contains("<ID>"))
+        .stdout(predicate::str::contains("[ID]"))
         .stdout(predicate::str::contains("--quality"));
 }
 
