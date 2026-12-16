@@ -166,7 +166,10 @@ pub async fn output_response(response: reqwest::Response, show_headers: bool) ->
         write_stdout_line("\nResponse Headers:")?;
         for (key, value) in response.headers() {
             let line = format!("  {}: {}", key, value.to_str().unwrap_or("<binary>"));
-            write_stdout_line(&nab::security::guard_server_url(&line, "cli_submit_header")?)?;
+            write_stdout_line(&nab::security::guard_server_url(
+                &line,
+                "cli_submit_header",
+            )?)?;
         }
     }
 
