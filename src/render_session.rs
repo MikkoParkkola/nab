@@ -217,7 +217,8 @@ pub struct BrowserRenderResult {
     pub html: String,
     /// HTTP status of the main document, or 0 when the browser did not report it.
     pub status: u16,
-    /// One note per event worth telling the caller about: a JS dialog nab    /// answered (or could not), credentials the site rejected, a permission
+    /// One note per event worth telling the caller about: a JS dialog nab
+    /// answered (or could not), credentials the site rejected, a permission
     /// Chrome would not deny.
     pub notes: Vec<String>,
 }
@@ -601,6 +602,8 @@ struct DocumentRecord {
     loader: String,
     /// The paused response's request URL.
     url: String,
+    /// The paused response's HTTP status, as Chrome reported it to the hook.
+    status: u16,
     state: Admission,
 }
 
@@ -649,6 +652,17 @@ fn unadmitted_commit(commits: &[(String, String)], documents: &[DocumentRecord])
             )
         })
     })
+}
+
+/// The HTTP status of the document the main frame last committed, from the
+/// paused response the document hook admitted for that commit's loader and URL.
+/// 0 when there is no such record: an unknown status, never a guess.
+///
+/// RED stub (MIK-6331): always unknown.
+#[allow(dead_code)] // RED stub: wired in by the fix
+fn committed_status(commits: &[(String, String)], documents: &[DocumentRecord]) -> u16 {
+    let _ = (commits, documents);
+    0
 }
 
 /// How long the browser gets to show its traffic really reaches the proxy.
@@ -921,6 +935,10 @@ impl CdpClient {
                     .as_str()
                     .unwrap_or_default()
                     .to_string(),
+                status: params["responseStatusCode"]
+                    .as_u64()
+                    .and_then(|code| u16::try_from(code).ok())
+                    .unwrap_or(0),
                 state: if admissible {
                     Admission::Pending
                 } else {
@@ -2968,8 +2986,39 @@ pub(crate) mod tests {
         DocumentRecord {
             loader: loader.to_string(),
             url: url.to_string(),
+            status: 200,
             state,
         }
+    }
+
+    #[test]
+    fn the_rendered_status_is_the_admitted_record_of_the_last_commit() {
+        let page = "https://a.test/p";
+        let mut missing = record("W", page, Admission::Admitted);
+        missing.status = 404;
+        let commits = vec![("W".to_string(), format!("{page}#top"))];
+        assert_eq!(committed_status(&commits, &[missing]), 404);
+        let mut first = record("V", "https://a.test/start", Admission::Admitted);
+        first.status = 200;
+        let mut last = record("W", page, Admission::Admitted);
+        last.status = 503;
+        let commits = vec![
+            ("V".to_string(), "https://a.test/start".to_string()),
+            ("W".to_string(), page.to_string()),
+        ];
+        assert_eq!(
+            committed_status(&commits, &[first, last]),
+            503,
+            "the last commit decides"
+        );
+        let pending = record("W", page, Admission::Pending);
+        let commits = vec![("W".to_string(), page.to_string())];
+        assert_eq!(
+            committed_status(&commits, &[pending]),
+            0,
+            "unadmitted is unknown"
+        );
+        assert_eq!(committed_status(&[], &[]), 0, "no commit is unknown");
     }
 
     /// One SET rule row: the case, the main frame's commits as `(loader,

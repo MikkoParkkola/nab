@@ -5115,6 +5115,31 @@ mod emptied_section_tests {
     }
 
     #[test]
+    fn a_mount_holding_only_inert_or_placeholder_text_is_not_populated() {
+        for (name, mount) in [
+            (
+                "script text",
+                "<script>window.__DATA__ = {\"a\": 1};</script>",
+            ),
+            ("style text", "<style>.x { color: red }</style>"),
+            (
+                "noscript text",
+                "<noscript>You need to enable JavaScript to run this app.</noscript>",
+            ),
+            ("template text", "<template>hello there</template>"),
+            ("a loading word", "Loading…"),
+            ("a wait line", "<p>Please wait...</p>"),
+        ] {
+            let html = format!(
+                "<html><head><script src=\"/main.js\"></script></head><body><div id=\"root\">{mount}</div></body></html>"
+            );
+            assert!(!mount_is_populated(&html), "{name}: not readable content");
+        }
+        let real = "<html><body><div id=\"root\"><h1>Pricing</h1><p>Plans start at five euros a month.</p></div></body></html>";
+        assert!(mount_is_populated(real));
+    }
+
+    #[test]
     fn a_short_server_rendered_page_is_not_an_empty_shell_for_any_check() {
         let html = "<html><head><script src=\"/main.js\"></script></head><body><app-root><h1>Hello</h1><p>A short server rendered page.</p></app-root></body></html>";
         assert!(mount_is_populated(html));
