@@ -1510,6 +1510,8 @@ mod tests {
     }
 
     /// [`serve`] on a listener bound earlier, for routes that name its port.
+    /// It stops after an idle gap, so a flow that leaves this server and comes
+    /// back must not use it: that shape lives in [`HttpsHop`].
     fn serve_with(
         listener: tokio::net::TcpListener,
         routes: Vec<(&'static str, String)>,
@@ -1527,8 +1529,7 @@ mod tests {
     }
 
     /// [`serve_with`] that keeps accepting until `stop` fires (or is dropped)
-    /// instead of after an idle gap, for flows that leave this server for a
-    /// slow hop (a TLS handshake) and come back.
+    /// instead of after an idle gap. Only [`HttpsHop`] uses it.
     fn serve_until(
         listener: tokio::net::TcpListener,
         routes: Vec<(&'static str, String)>,
@@ -1548,6 +1549,62 @@ mod tests {
             }
             (seen, bodies)
         })
+    }
+
+    /// The shape "plain page, https hop, back to the plain page", once. It owns
+    /// both listeners and the plain server never stops on an idle gap, only
+    /// when the test calls [`HttpsHop::finish`]: a hop held for `delay` (a TLS
+    /// handshake on a loaded host) cannot make the return request go
+    /// unanswered. A test that needs this shape gets it only from here.
+    struct HttpsHop {
+        https_server: tokio::task::JoinHandle<(String, String)>,
+        plain_server: tokio::task::JoinHandle<(Vec<String>, Vec<String>)>,
+        stop: tokio::sync::oneshot::Sender<()>,
+    }
+
+    impl HttpsHop {
+        /// The login URL on the plain server, a client that trusts the https
+        /// server, and the fixture itself.
+        async fn start(delay: std::time::Duration) -> (String, AcceleratedClient, Self) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let back = format!("http://127.0.0.1:{port}/form");
+            let (https_port, builder, https_server) =
+                crate::tls::tests::https_login_server_after(delay, redirect("302 Found", &back))
+                    .await;
+            let hop = format!("https://localhost:{https_port}/hop");
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let plain_server = serve_until(
+                listener,
+                vec![
+                    ("/login", redirect("302 Found", &hop)),
+                    ("/form", page(LOGIN_FORM)),
+                    ("/session", page("<p>Welcome</p>")),
+                ],
+                stopped,
+            );
+            let url = format!("http://127.0.0.1:{port}/login");
+            let client = AcceleratedClient::from_test_builder(builder).unwrap();
+            let hop = Self {
+                https_server,
+                plain_server,
+                stop,
+            };
+            (url, client, hop)
+        }
+
+        /// Call after the login has finished: no further request is coming.
+        /// Asserts the https hop was reached, the plain server saw the login
+        /// page and the form page and nothing else, and no request body (a
+        /// password) reached the plain server.
+        async fn finish(self) {
+            let (https_head, _) = self.https_server.await.unwrap();
+            assert!(https_head.starts_with("GET /hop "), "{https_head}");
+            let _ = self.stop.send(());
+            let (seen, bodies) = self.plain_server.await.unwrap();
+            assert_eq!(seen, ["GET /login", "GET /form"]);
+            assert_eq!(bodies, ["", ""], "a body reached the plain server");
+        }
     }
 
     /// Reads one request from `socket`, records it, and writes the route's reply.
@@ -2120,66 +2177,25 @@ mod tests {
     async fn r2_an_https_hop_between_two_http_login_pages_keeps_the_password_on_https() {
         // http /login -> https /hop -> http /form: the form page and its
         // action are plain HTTP, but the flow passed through HTTPS.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let back = format!("http://127.0.0.1:{port}/form");
-        let (https_port, builder, https_server) =
-            crate::tls::tests::https_login_server(redirect("302 Found", &back)).await;
-        let hop = format!("https://localhost:{https_port}/hop");
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let plain_server = serve_until(
-            listener,
-            vec![
-                ("/login", redirect("302 Found", &hop)),
-                ("/form", page(LOGIN_FORM)),
-                ("/session", page("<p>Welcome</p>")),
-            ],
-            stopped,
-        );
-        let url = format!("http://127.0.0.1:{port}/login");
-        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+        let (url, client, hop) = HttpsHop::start(std::time::Duration::ZERO).await;
 
         let result = flow_using(&url, client, None).login(&url).await;
 
-        let (https_head, _) = https_server.await.unwrap();
-        assert!(https_head.starts_with("GET /hop "), "{https_head}");
-        // The login has finished: no further request is coming.
-        let _ = stop.send(());
-        let (seen, _) = plain_server.await.unwrap();
-        assert_eq!(seen, ["GET /login", "GET /form"]);
+        hop.finish().await;
         let message = result.expect_err("no password over HTTP").to_string();
         assert!(message.contains("over plain HTTP"), "{message}");
     }
 
     #[tokio::test]
     async fn mik11391_a_slow_https_hop_still_reaches_the_form_page() {
-        // The HTTPS hop holds its redirect for longer than the plain fixture's
-        // 500 ms idle window, as a TLS handshake under load does.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let back = format!("http://127.0.0.1:{port}/form");
+        // The HTTPS hop holds its redirect for longer than the old plain
+        // fixture's 500 ms idle window, as a TLS handshake under load does.
         let delay = std::time::Duration::from_millis(700);
-        let (https_port, builder, https_server) =
-            crate::tls::tests::https_login_server_after(delay, redirect("302 Found", &back)).await;
-        let hop = format!("https://localhost:{https_port}/hop");
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let plain_server = serve_until(
-            listener,
-            vec![
-                ("/login", redirect("302 Found", &hop)),
-                ("/form", page(LOGIN_FORM)),
-            ],
-            stopped,
-        );
-        let url = format!("http://127.0.0.1:{port}/login");
-        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+        let (url, client, hop) = HttpsHop::start(delay).await;
 
-        let result = flow_using(&url, client, None).login(&url).await;
+        let _ = flow_using(&url, client, None).login(&url).await;
 
-        https_server.await.unwrap();
-        let _ = stop.send(());
-        let (seen, _) = plain_server.await.unwrap();
-        assert_eq!(seen, ["GET /login", "GET /form"], "{:?}", result.err());
+        hop.finish().await;
     }
 
     #[tokio::test]
@@ -2267,33 +2283,28 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test]
-    async fn typed_g2_an_https_hop_between_two_http_pages_keeps_the_password_on_https() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let back = format!("http://127.0.0.1:{port}/form");
-        let (https_port, builder, https_server) =
-            crate::tls::tests::https_login_server(redirect("302 Found", &back)).await;
-        let hop = format!("https://localhost:{https_port}/hop");
-        let plain_server = serve_with(
-            listener,
-            vec![
-                ("/login", redirect("302 Found", &hop)),
-                ("/form", page(LOGIN_FORM)),
-                ("/session", page("<p>Welcome</p>")),
-            ],
-        );
-        let url = format!("http://127.0.0.1:{port}/login");
-        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+    /// A typed login through the shared http page, https hop, http page shape.
+    async fn typed_login_through_an_https_hop(delay: std::time::Duration) {
+        let (url, client, hop) = HttpsHop::start(delay).await;
 
         let result = login_with_password(client, &url, "me", "hunter2", None).await;
 
-        let (https_head, _) = https_server.await.unwrap();
-        assert!(https_head.starts_with("GET /hop "), "{https_head}");
-        let (seen, _) = plain_server.await.unwrap();
-        assert_eq!(seen, ["GET /login", "GET /form"]);
+        hop.finish().await;
         let message = result.expect_err("no password over HTTP").to_string();
         assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn typed_g2_an_https_hop_between_two_http_pages_keeps_the_password_on_https() {
+        typed_login_through_an_https_hop(std::time::Duration::ZERO).await;
+    }
+
+    /// MIK-11413: the hop outlasts the old plain fixture's 500 ms idle stop,
+    /// as a TLS handshake on a loaded host does. Deterministic: with the idle
+    /// stop in place the return request to /form is never answered.
+    #[tokio::test]
+    async fn mik11413_a_slow_https_hop_still_reaches_the_form_page_for_a_typed_login() {
+        typed_login_through_an_https_hop(std::time::Duration::from_millis(700)).await;
     }
 
     #[tokio::test]

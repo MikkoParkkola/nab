@@ -24,6 +24,8 @@ mod listen;
 mod method_cases;
 #[path = "mcp2026/net_cases.rs"]
 mod net_cases;
+#[path = "mcp2026/skill_cases.rs"]
+mod skill_cases;
 #[path = "mcp2026/stdio_cases.rs"]
 mod stdio_cases;
 #[path = "mcp2026/tool_cases.rs"]

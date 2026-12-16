@@ -28,16 +28,23 @@ pub mod poller;
 pub mod storage;
 pub mod types;
 
+#[cfg(test)]
+mod hardening_tests;
+#[cfg(test)]
+mod registration_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use futures::StreamExt as _;
 use time::OffsetDateTime;
 use tokio::sync::{RwLock, broadcast};
 use tracing::info;
 
+use crate::http_client::SafeFetchResponse;
 pub use types::{
     AddOptions, DiffKind, NotifyOn, Watch, WatchEvent, WatchId, WatchOptions, WatchSnapshot,
 };
@@ -67,6 +74,9 @@ pub struct WatchManager {
     watches: Arc<RwLock<HashMap<WatchId, Watch>>>,
     /// Broadcast channel for watch events.
     event_tx: broadcast::Sender<WatchEvent>,
+    /// Held across one poll cycle, so two callers of `poll_due` cannot poll
+    /// the same watch from the same starting state.
+    poll_cycle: tokio::sync::Mutex<()>,
 }
 
 impl WatchManager {
@@ -92,6 +102,7 @@ impl WatchManager {
             snapshot_dir,
             watches: Arc::new(RwLock::new(HashMap::new())),
             event_tx,
+            poll_cycle: tokio::sync::Mutex::new(()),
         };
 
         manager.load_from_disk();
@@ -118,7 +129,20 @@ impl WatchManager {
     ///
     /// Does an initial fetch to seed the first snapshot.  Returns the new watch
     /// id on success.
-    pub async fn add(&self, url: &str, mut opts: AddOptions) -> Result<WatchId> {
+    pub async fn add(&self, url: &str, opts: AddOptions) -> Result<WatchId> {
+        self.add_with(url, opts, |target| async move {
+            poller::registration_get(&target).await
+        })
+        .await
+    }
+
+    /// [`Self::add`] with the registration GET passed in, so a test can count
+    /// and script the requests.
+    async fn add_with<G, F>(&self, url: &str, mut opts: AddOptions, get: G) -> Result<WatchId>
+    where
+        G: Fn(String) -> F,
+        F: std::future::Future<Output = Result<SafeFetchResponse>>,
+    {
         // Validate URL
         url::Url::parse(url).with_context(|| format!("invalid URL: {url}"))?;
 
@@ -129,9 +153,15 @@ impl WatchManager {
         let id = generate_id(url, opts.selector.as_deref());
         info!(%id, %url, "Adding watch");
 
-        // Initial fetch to seed the first snapshot.
-        let (etag, last_modified, snapshot) =
-            initial_fetch(url, opts.selector.as_deref(), &opts.options).await?;
+        // One response seeds everything: validators, hash and stored body.
+        let (etag, last_modified, snapshot, content) =
+            initial_fetch(url, opts.selector.as_deref(), &opts.options, &get).await?;
+        // From the body's save to the watch's insert the table stays held, so a
+        // snapshot collection (`remove`) never sees a body nothing names yet.
+        // A failed save ends the registration: no watch without its body.
+        let mut table = self.watches.write().await;
+        storage::save_snapshot_body(&self.snapshot_dir, &snapshot.sha256, content.as_bytes())
+            .context("save the first snapshot")?;
 
         let now = OffsetDateTime::now_utc();
         let watch = Watch {
@@ -144,26 +174,15 @@ impl WatchManager {
             last_change_at: Some(now),
             last_etag: etag,
             last_last_modified: last_modified,
-            snapshots: snapshot.into_iter().collect(),
+            snapshots: vec![snapshot],
             consecutive_errors: 0,
             options: opts.options,
         };
 
-        // Save snapshot body.
-        if let Some(snap) = watch.snapshots.first() {
-            let content =
-                load_initial_content(url, watch.selector.as_deref(), &watch.options).await;
-            if let Ok(c) = content {
-                let _ = storage::save_snapshot_body(&self.snapshot_dir, &snap.sha256, c.as_bytes());
-            }
-        }
-
         storage::save_watch(&self.storage_dir, &watch).context("persist new watch")?;
 
-        {
-            let mut table = self.watches.write().await;
-            table.insert(id.clone(), watch);
-        }
+        table.insert(id.clone(), watch);
+        drop(table);
 
         let _ = self.event_tx.send(WatchEvent::Added(id.clone()));
         Ok(id)
@@ -174,20 +193,25 @@ impl WatchManager {
     /// The watch file is deleted from disk.  Orphan snapshot files are
     /// garbage-collected.
     pub async fn remove(&self, id: &WatchId) -> Result<()> {
-        let watch = {
-            let mut table = self.watches.write().await;
-            table
-                .remove(id)
-                .ok_or_else(|| anyhow::anyhow!("watch '{id}' not found"))?
-        };
+        // One table lock covers the removal, the file delete and the snapshot
+        // collection: no registration or poll can put a body on disk between
+        // counting what is referenced and deleting what is not.
+        let mut table = self.watches.write().await;
+        let watch = table
+            .remove(id)
+            .ok_or_else(|| anyhow::anyhow!("watch '{id}' not found"))?;
 
         storage::delete_watch(&self.storage_dir, id).context("delete watch file")?;
         // A deleted watch leaves no "already reported" marker behind.
         poller::forget_watch(id);
 
-        // GC snapshot files no longer referenced by any watch.
-        let still_referenced = self.all_snapshot_hashes().await;
+        // Snapshot files no watch names any more go.
+        let still_referenced: HashSet<String> = table
+            .values()
+            .flat_map(|w| w.snapshots.iter().map(|s| s.sha256.clone()))
+            .collect();
         storage::gc_snapshots(&self.snapshot_dir, &still_referenced);
+        drop(table);
 
         let _ = self.event_tx.send(WatchEvent::Removed(id.clone()));
         info!(%id, url = %watch.url, "Watch removed");
@@ -260,6 +284,9 @@ impl WatchManager {
 
     /// Poll all watches that are currently due.
     pub async fn poll_due(&self) {
+        // One cycle at a time: a second caller waits for the first instead of
+        // polling the same watches from the same starting state.
+        let _cycle = self.poll_cycle.lock().await;
         let due: Vec<Watch> = {
             let table = self.watches.read().await;
             table.values().filter(|w| w.is_due()).cloned().collect()
@@ -271,35 +298,36 @@ impl WatchManager {
 
         info!("Polling {} due watches", due.len());
 
-        let results = poller::poll_batch(due, &self.storage_dir, &self.snapshot_dir).await;
-        self.apply_results(results).await;
-    }
-
-    /// Write the results of a poll back to the table. A watch removed while
-    /// it was being polled is not brought back: the file its poll saved and
-    /// its disallowed marker go too.
-    async fn apply_results(&self, results: Vec<poller::PollResult>) {
-        let mut table = self.watches.write().await;
-        for result in results {
-            if table.contains_key(&result.id) {
-                table.insert(result.id.clone(), result.updated_watch);
-                let _ = self.event_tx.send(result.event);
-            } else {
-                let _ = storage::delete_watch(&self.storage_dir, &result.id);
-                poller::forget_watch(&result.id);
-            }
+        // Each result is applied as it completes, so no more than the poll
+        // concurrency of changed bodies is held at a time.
+        let mut results = std::pin::pin!(poller::pending_results(due, &self.snapshot_dir));
+        while let Some(polled) = results.next().await {
+            self.apply_results(vec![polled]).await;
         }
     }
 
-    // ─── Helpers ──────────────────────────────────────────────────────────────
-
-    async fn all_snapshot_hashes(&self) -> HashSet<String> {
-        self.watches
-            .read()
-            .await
-            .values()
-            .flat_map(|w| w.snapshots.iter().map(|s| s.sha256.clone()))
-            .collect()
+    /// Write the results of a poll back to the table and to disk, under the
+    /// table lock. A result for a watch that is no longer registered writes
+    /// nothing (no snapshot, no watch file), so a removed watch cannot come
+    /// back, in this process or after a restart.
+    async fn apply_results(&self, results: Vec<poller::Polled>) {
+        let mut table = self.watches.write().await;
+        for mut polled in results {
+            let id = polled.result.id.clone();
+            if !table.contains_key(&id) {
+                poller::forget_watch(&id);
+                continue;
+            }
+            // The one write and settle the public helpers use too: a poll that
+            // is not saved is not recorded (the next poll sees the page as
+            // changed again) and its robots warning is reported again.
+            let saved = polled.write(&self.storage_dir, &self.snapshot_dir);
+            let (result, saved) = polled.settle(saved);
+            if saved {
+                table.insert(id, result.updated_watch);
+            }
+            let _ = self.event_tx.send(result.event);
+        }
     }
 }
 
@@ -322,12 +350,17 @@ fn generate_id(url: &str, selector: Option<&str>) -> WatchId {
 
 // ─── Initial fetch ────────────────────────────────────────────────────────────
 
-async fn initial_fetch(
+async fn initial_fetch<G, F>(
     url: &str,
     selector: Option<&str>,
     options: &WatchOptions,
-) -> Result<(Option<String>, Option<String>, Option<WatchSnapshot>)> {
-    let resp = poller::registration_get(url).await?;
+    get: &G,
+) -> Result<(Option<String>, Option<String>, WatchSnapshot, String)>
+where
+    G: Fn(String) -> F,
+    F: std::future::Future<Output = Result<SafeFetchResponse>>,
+{
+    let resp = get(url.to_owned()).await?;
 
     if !resp.status.is_success() {
         bail!("initial fetch returned HTTP {}", resp.status);
@@ -351,25 +384,7 @@ async fn initial_fetch(
         size: body.len(),
     };
 
-    Ok((etag, last_modified, Some(snap)))
-}
-
-async fn load_initial_content(
-    url: &str,
-    selector: Option<&str>,
-    options: &WatchOptions,
-) -> Result<String> {
-    let response = poller::registration_get(url).await?;
-    if let Some(reason) = poller::incomplete_reason(&response) {
-        bail!("initial fetch: {reason}");
-    }
-    let body = response.body;
-
-    Ok(diff::extract_content(
-        &String::from_utf8_lossy(&body),
-        selector,
-        &options.diff_kind,
-    ))
+    Ok((etag, last_modified, snap, content))
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -402,21 +417,28 @@ mod tests {
             consecutive_errors: 0,
             options: WatchOptions::default(),
         };
-        // The poll's handler wrote the file; the watch left the table meanwhile.
-        storage::save_watch(&mgr.storage_dir, &watch).unwrap();
-        let result = poller::PollResult {
-            id: watch.id.clone(),
-            event: WatchEvent::Checked {
+        // The watch left the table while its poll ran. Its result owes a
+        // snapshot body; none of it may reach disk.
+        let result = poller::Polled::new(
+            poller::PollResult {
                 id: watch.id.clone(),
-                changed: false,
+                event: WatchEvent::Checked {
+                    id: watch.id.clone(),
+                    changed: false,
+                },
+                updated_watch: watch.clone(),
             },
-            updated_watch: watch.clone(),
-        };
+            Some(("abc123".to_owned(), b"page".to_vec())),
+        );
         mgr.apply_results(vec![result]).await;
         assert!(mgr.list().await.is_empty(), "the watch came back");
         assert!(
             storage::load_watch(&mgr.storage_dir, &watch.id).is_none(),
             "its file came back"
+        );
+        assert!(
+            storage::load_snapshot_body(&mgr.snapshot_dir, "abc123").is_none(),
+            "its snapshot came back"
         );
     }
 
