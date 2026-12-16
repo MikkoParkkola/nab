@@ -230,18 +230,16 @@ impl YaraEngine {
         let mut scanner = Scanner::new(&self.rules);
         scanner.max_matches_per_pattern(MAX_MATCHES_PER_PATTERN);
         scanner.set_timeout(limit);
-        let results = scanner
-            .scan(bytes)
-            .map_err(|err| {
-                let why = err.to_string();
-                // yara-x reports a timeout as the bare word; say how long the
-                // scan was given, so a slow machine knows what it hit.
-                YaraEngineError::Scan(if why == "timeout" {
-                    format!("scan exceeded {} s", limit.as_secs())
-                } else {
-                    why
-                })
-            })?;
+        let results = scanner.scan(bytes).map_err(|err| {
+            let why = err.to_string();
+            // yara-x reports a timeout as the bare word; say how long the
+            // scan was given, so a slow machine knows what it hit.
+            YaraEngineError::Scan(if why == "timeout" {
+                format!("scan exceeded {} s", limit.as_secs())
+            } else {
+                why
+            })
+        })?;
 
         let mut matches = Vec::new();
         for rule in results.matching_rules() {
