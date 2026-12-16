@@ -112,3 +112,52 @@ async fn a_removed_watchs_result_leaves_nothing_on_disk() {
         "table size, watch file left, snapshot files left"
     );
 }
+
+/// RED: fails on the code it follows (the public persist keeps writing the
+/// watch after the snapshot write failed, and returns the original event).
+#[test]
+fn a_failed_snapshot_write_stops_persist_with_an_error_event() {
+    let storage_dir = tempfile::tempdir().unwrap();
+    let blocked = tempfile::tempdir().unwrap();
+    // A file where the snapshot directory must be: nothing can be saved there.
+    let snapshots = blocked.path().join("snapshots");
+    std::fs::write(&snapshots, b"in the way").unwrap();
+    let w = watch("persist01");
+
+    let result = changed(w.clone(), &snapshots).persist(storage_dir.path(), &snapshots);
+
+    assert!(
+        matches!(result.event, WatchEvent::Error { .. }),
+        "{:?}",
+        result.event
+    );
+    assert!(
+        storage::load_watch(storage_dir.path(), &w.id).is_none(),
+        "the watch was written after its snapshot failed"
+    );
+}
+
+/// RED: fails on the code it follows (a failed save leaves the "already
+/// reported" marker set, so the robots warning is never reported again).
+#[tokio::test]
+async fn a_failed_save_lets_the_robots_warning_be_reported_again() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file where the storage directory must be: nothing can be saved.
+    let blocked = dir.path().join("watches");
+    std::fs::write(&blocked, b"in the way").unwrap();
+    let mgr = WatchManager::with_storage_dir(blocked).unwrap();
+    let w = watch("robots99");
+    mgr.watches.write().await.insert(w.id.clone(), w.clone());
+    let url = "https://x.test/private";
+
+    let first = handle_robots_skip(w.clone(), url, Reason::Disallowed);
+    assert!(matches!(first.result.event, WatchEvent::Error { .. }));
+    mgr.apply_results(vec![first]).await;
+
+    let again = handle_robots_skip(w, url, Reason::Disallowed);
+    assert!(
+        matches!(again.result.event, WatchEvent::Error { .. }),
+        "the warning was reported once and never again: {:?}",
+        again.result.event
+    );
+}

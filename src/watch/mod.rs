@@ -29,7 +29,10 @@ pub mod storage;
 pub mod types;
 
 #[cfg(test)]
+mod hardening_tests;
+#[cfg(test)]
 mod registration_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,6 +73,9 @@ pub struct WatchManager {
     watches: Arc<RwLock<HashMap<WatchId, Watch>>>,
     /// Broadcast channel for watch events.
     event_tx: broadcast::Sender<WatchEvent>,
+    /// Held across one poll cycle, so two callers of `poll_due` cannot poll
+    /// the same watch from the same starting state.
+    poll_cycle: tokio::sync::Mutex<()>,
 }
 
 impl WatchManager {
@@ -95,6 +101,7 @@ impl WatchManager {
             snapshot_dir,
             watches: Arc::new(RwLock::new(HashMap::new())),
             event_tx,
+            poll_cycle: tokio::sync::Mutex::new(()),
         };
 
         manager.load_from_disk();
