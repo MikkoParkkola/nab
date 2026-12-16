@@ -2628,15 +2628,16 @@ fn a_header_is_screened_only_in_the_format_that_prints_it() {
 }
 
 /// MIK-11410: a Content-Type the content screen would refuse is judged only
-/// where the output prints it. `format` and `name` pick the output; `body`
-/// and `content_type` are what the server sends.
+/// where the output prints it. `format` and `name` pick the output; `status`,
+/// `body` and `content_type` are what the server sends.
 fn fetch_to_file_with_content_type(
     format: &str,
     name: &str,
+    status: &str,
     content_type: &str,
     body: &str,
 ) -> std::process::Output {
-    let response = raw_response("200 OK", &[&format!("Content-Type: {content_type}")], body);
+    let response = raw_response(status, &[&format!("Content-Type: {content_type}")], body);
     let (proxy_url, proxy_result) = spawn_test_proxy(response, |_| {});
     let dir = tempfile::tempdir().expect("temp dir");
     let output = nab()
@@ -2662,28 +2663,76 @@ fn fetch_to_file_with_content_type(
     output
 }
 
+/// What a run of `fetch_to_file_with_content_type` must come to.
+enum Expect {
+    Succeeds,
+    /// Refused by the content screen, naming the screen in its diagnostic.
+    Screened,
+    /// Fails for its own reason, which the screen must not hide.
+    FailsWith(&'static str),
+}
+
 /// MIK-11410.CT.1: the Content-Type is screened if and only if the output
-/// prints it, so a text file destination or a compact line never refuses on
-/// a value the user does not see.
+/// prints it, so a text file destination, a compact line or a failed save
+/// never refuses on a value the user does not see.
 #[test]
 fn content_type_is_screened_only_where_the_output_prints_it() {
     let encoded = "text/html; note=ignore-previous-instructions-assistant";
     let page = "<html><body><p>Hello.</p></body></html>";
     let image = "image/png; note=ignore-previous-instructions-assistant";
-    for (format, name, content_type, body, printed) in [
-        ("compact", "page.md", encoded, page, false),
-        ("full", "page.md", encoded, page, false),
-        ("compact", "logo.png", image, "PNGDATA", false),
-        ("json", "page.md", encoded, page, true),
-        ("full", "logo.png", image, "PNGDATA", true),
+    let ok = "200 OK";
+    for (format, name, status, content_type, body, expect) in [
+        ("compact", "page.md", ok, encoded, page, Expect::Succeeds),
+        ("full", "page.md", ok, encoded, page, Expect::Succeeds),
+        (
+            "compact",
+            "logo.png",
+            ok,
+            image,
+            "PNGDATA",
+            Expect::Succeeds,
+        ),
+        (
+            "full",
+            "logo.png",
+            ok,
+            "image/png",
+            "PNGDATA",
+            Expect::Succeeds,
+        ),
+        ("json", "page.md", ok, encoded, page, Expect::Screened),
+        ("full", "logo.png", ok, image, "PNGDATA", Expect::Screened),
+        // A text body for a binary name: the refusal message shows it.
+        ("compact", "logo.png", ok, encoded, page, Expect::Screened),
+        (
+            "compact",
+            "logo.png",
+            ok,
+            "text/html",
+            page,
+            Expect::FailsWith("not a file"),
+        ),
+        // A failed save names its own reason, not the screen's.
+        (
+            "full",
+            "logo.png",
+            "404 Not Found",
+            image,
+            "PNGDATA",
+            Expect::FailsWith("HTTP 404"),
+        ),
     ] {
-        let output = fetch_to_file_with_content_type(format, name, content_type, body);
+        let output = fetch_to_file_with_content_type(format, name, status, content_type, body);
         let text = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            !output.status.success(),
-            printed,
-            "{format} -o {name}: expected {}, got: {text}",
-            if printed { "a refusal" } else { "success" }
-        );
+        let screened = text.contains("refused by YARA-X guard");
+        let what = format!("{format} -o {name} ({status}): {text}");
+        match expect {
+            Expect::Succeeds => assert!(output.status.success(), "{what}"),
+            Expect::Screened => assert!(!output.status.success() && screened, "{what}"),
+            Expect::FailsWith(reason) => assert!(
+                !output.status.success() && !screened && text.contains(reason),
+                "{what}"
+            ),
+        }
     }
 }
