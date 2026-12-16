@@ -556,68 +556,6 @@ mod tests {
         assert_eq!(estimate_tokens(""), 0);
     }
 
-    // ── heading_level ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn heading_level_detects_h1_through_h6() {
-        for level in 1u8..=6 {
-            let hashes = "#".repeat(level as usize);
-            let line = format!("{hashes} Heading {level}");
-            assert_eq!(heading_level(&line), Some(level), "level {level}");
-        }
-    }
-
-    #[test]
-    fn heading_level_rejects_no_space_after_hashes() {
-        assert_eq!(heading_level("#NoSpace"), None);
-    }
-
-    #[test]
-    fn heading_level_rejects_seven_hashes() {
-        assert_eq!(heading_level("####### Too deep"), None);
-    }
-
-    #[test]
-    fn heading_level_accepts_empty_heading() {
-        // `#` with nothing after is technically a heading.
-        assert_eq!(heading_level("#"), Some(1));
-    }
-
-    // ── is_horizontal_rule ────────────────────────────────────────────────────
-
-    #[test]
-    fn horizontal_rule_detected_for_dashes_stars_underscores() {
-        assert!(is_horizontal_rule("---"));
-        assert!(is_horizontal_rule("***"));
-        assert!(is_horizontal_rule("___"));
-        assert!(is_horizontal_rule("- - -"));
-    }
-
-    #[test]
-    fn horizontal_rule_rejects_short_lines() {
-        assert!(!is_horizontal_rule("--"));
-    }
-
-    // ── is_list_item ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn list_item_detected_for_unordered_markers() {
-        assert!(is_list_item("- item"));
-        assert!(is_list_item("* item"));
-        assert!(is_list_item("+ item"));
-    }
-
-    #[test]
-    fn list_item_detected_for_ordered_markers() {
-        assert!(is_list_item("1. item"));
-        assert!(is_list_item("42) item"));
-    }
-
-    #[test]
-    fn list_item_rejects_plain_text() {
-        assert!(!is_list_item("plain paragraph"));
-    }
-
     // ── parse_blocks ──────────────────────────────────────────────────────────
 
     #[test]
@@ -698,6 +636,53 @@ mod tests {
         assert_eq!(blocks[0].kind, BlockKind::CodeBlock);
     }
 
+    /// One block per top-level element, whatever the page's newlines look
+    /// like: the blocks of a page with no blank lines at all are found.
+    #[test]
+    fn parse_blocks_finds_blocks_without_blank_lines() {
+        let md = "# Title\nfirst paragraph\n- a\n- b\n> quote";
+        let kinds: Vec<_> = parse_blocks(md).into_iter().map(|b| b.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                BlockKind::Heading(1),
+                BlockKind::Paragraph,
+                BlockKind::ListItem,
+                BlockKind::Blockquote
+            ]
+        );
+    }
+
+    /// A whole list is one block with the exact source slice, nested items
+    /// and all, so block ranges never overlap.
+    #[test]
+    fn parse_blocks_takes_a_whole_list_as_one_slice() {
+        let md = "- one\n  - nested\n- two\n\nafter";
+        let blocks = parse_blocks(md);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text, "- one\n  - nested\n- two");
+        assert_eq!(blocks[1].text, "after");
+    }
+
+    /// Reference definitions are not blocks, and raw HTML and front matter
+    /// are atomic ones.
+    #[test]
+    fn parse_blocks_leaves_definitions_out_and_keeps_html_and_front_matter() {
+        let md = "---\ntitle: x\n---\n\n# T\n\n<div>raw</div>\n\n[id]: /target\n\nSee [it][id].";
+        let blocks = parse_blocks(md);
+        let kinds: Vec<_> = blocks.iter().map(|b| b.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                BlockKind::FrontMatter,
+                BlockKind::Heading(1),
+                BlockKind::Html,
+                BlockKind::Paragraph
+            ]
+        );
+        assert!(blocks.iter().all(|b| !b.text.contains("/target")));
+    }
+
     // ── assign_priorities ─────────────────────────────────────────────────────
 
     #[test]
@@ -776,31 +761,33 @@ mod tests {
         let result = truncate_to_budget(md, Some(5));
         // THEN: truncated
         assert!(result.truncated);
-        assert!(result.markdown.contains("Truncated"));
+        assert!(result.shown_tokens <= 5, "{}", result.shown_tokens);
+        assert!(result.shown_tokens < result.total_tokens);
     }
 
     #[test]
-    fn truncation_preserves_first_heading_always() {
-        // GIVEN: extremely tight budget
+    fn truncation_keeps_the_first_heading_when_it_fits() {
+        // GIVEN: an extremely tight budget that still holds the title
         let md = "# Title\n\n".repeat(10) + "Some text.";
         let result = truncate_to_budget(&md, Some(3));
-        // THEN: first heading (P0) must appear
+        // THEN: first heading must appear
         assert!(result.markdown.contains("# Title"));
     }
 
     #[test]
-    fn truncation_marker_shows_correct_token_counts() {
+    fn truncation_result_fields_report_the_cut() {
         let md = "# Title\n\nFirst paragraph.\n\n## Section\n\n".to_string() + &"Word ".repeat(500);
         let result = truncate_to_budget(&md, Some(50));
         assert!(result.truncated);
-        let expected_total = estimate_tokens(&md);
-        assert_eq!(result.total_tokens, expected_total);
+        assert_eq!(result.total_tokens, estimate_tokens(&md));
+        // The text carries no notice; the fields describe what it holds.
         assert!(
-            result
-                .markdown
-                .contains(&format!("of {expected_total} tokens")),
-            "marker must include total token count"
+            !result.markdown.contains("Truncated"),
+            "{}",
+            result.markdown
         );
+        assert_eq!(result.shown_tokens, estimate_tokens(&result.markdown));
+        assert!(result.shown_tokens <= 50);
     }
 
     #[test]
@@ -927,16 +914,11 @@ mod tests {
     }
 
     #[test]
-    fn truncation_includes_shown_token_count_in_marker() {
+    fn shown_tokens_counts_the_text_that_comes_back() {
         let md = "# Title\n\nFirst paragraph.\n\n".to_string() + &"word ".repeat(300);
         let result = truncate_to_budget(&md, Some(20));
         assert!(result.truncated);
-        assert!(
-            result
-                .markdown
-                .contains(&format!("showing {} of", result.shown_tokens)),
-            "marker must include shown token count"
-        );
+        assert_eq!(result.shown_tokens, estimate_tokens(&result.markdown));
     }
 
     /// Regression: a single oversized block must not strand most of the budget.
@@ -970,25 +952,12 @@ mod tests {
             result.shown_tokens,
             result.shown_tokens * 100 / budget
         );
-        let content = result
-            .markdown
-            .split("\n\n[Truncated:")
-            .next()
-            .expect("content before the footer");
         assert!(
-            estimate_tokens(content) <= budget,
-            "content {} exceeds budget {budget}",
-            estimate_tokens(content)
+            estimate_tokens(&result.markdown) <= budget,
+            "output {} exceeds budget {budget}",
+            estimate_tokens(&result.markdown)
         );
-        // The footer still renders after a spliced prefix, and the splice does
-        // not leave the document inside a code fence.
-        assert!(
-            result.markdown.ends_with(&format!(
-                "[Truncated: showing {} of {} tokens \u{2014} use max_tokens to adjust]",
-                result.shown_tokens, result.total_tokens
-            )),
-            "footer must terminate the output after a spliced prefix"
-        );
+        // The splice does not leave the document inside a code fence.
         assert_eq!(
             result.markdown.matches("```").count() % 2,
             0,
@@ -1078,7 +1047,7 @@ mod tests {
             "unbalanced HTML comment in output: {}",
             result.markdown
         );
-        assert!(result.markdown.contains("[Truncated:"));
+        assert!(result.truncated);
     }
 
     #[test]
@@ -1098,15 +1067,10 @@ mod tests {
         // tokens leaves the 49 separators unpaid for and the fill pass spends
         // them a second time.
         assert!(result.truncated, "fixture must exceed the budget");
-        let content = result
-            .markdown
-            .split("\n\n[Truncated:")
-            .next()
-            .expect("content before the footer");
         assert!(
-            estimate_tokens(content) <= budget,
-            "content {} exceeds budget {budget}",
-            estimate_tokens(content)
+            estimate_tokens(&result.markdown) <= budget,
+            "output {} exceeds budget {budget}",
+            estimate_tokens(&result.markdown)
         );
         // ...and reserving for them must not disable the fill outright: charging
         // a whole token per two-character join would strand a quarter of it.
@@ -1128,26 +1092,36 @@ mod tests {
         for budget in 20..=80 {
             let result = truncate_to_budget(doc, Some(budget));
             assert!(
-                !has_unterminated_fence(&result.markdown),
-                "unterminated fence at budget {budget}:\n{}",
+                only_source_blocks_or_a_paragraph_prefix(doc, &result.markdown),
+                "a block was cut at budget {budget}:\n{}",
                 result.markdown
             );
         }
     }
 
+    /// True when every block of `out` is a whole top-level block of `doc`, or
+    /// a prefix of one of its paragraphs: output is verbatim source blocks
+    /// plus at most one paragraph prefix.
+    fn only_source_blocks_or_a_paragraph_prefix(doc: &str, out: &str) -> bool {
+        let source = parse_blocks(doc);
+        parse_blocks(out).iter().all(|b| {
+            source.iter().any(|s| {
+                s.text == b.text || (s.kind == BlockKind::Paragraph && s.text.starts_with(&b.text))
+            })
+        })
+    }
+
     #[test]
     fn fill_never_cuts_inside_a_fence_nested_in_a_blockquote() {
-        // A blockquote is an eligible fill candidate, and this one carries a
-        // fenced code block, so a prefix cut anywhere in budgets 29..=49 lands
-        // between the opening and closing fence.
+        // A blockquote that carries a fenced code block is kept whole or
+        // dropped whole, at every budget.
         let doc = "# Title\n\nIntro paragraph of ordinary prose.\n\n> Quoting the docs:\n>\n> ```rust\n> fn main() {\n>     println!(\"hello world from the example\");\n>     println!(\"a second line of the example\");\n> }\n> ```\n>\n> ...and that is the whole example.\n";
 
-        for budget in 29..=49 {
+        for budget in 10..=80 {
             let result = truncate_to_budget(doc, Some(budget));
-            assert_eq!(
-                result.markdown.matches("```").count() % 2,
-                0,
-                "unbalanced fence at budget {budget}:\n{}",
+            assert!(
+                only_source_blocks_or_a_paragraph_prefix(doc, &result.markdown),
+                "a block was cut at budget {budget}:\n{}",
                 result.markdown
             );
         }
