@@ -1437,6 +1437,8 @@ mod tests {
     }
 
     /// [`serve`] on a listener bound earlier, for routes that name its port.
+    /// It stops after an idle gap, so a flow that leaves this server for a
+    /// slow hop (an https hop) and comes back must use [`serve_until`].
     fn serve_with(
         listener: tokio::net::TcpListener,
         routes: Vec<(&'static str, String)>,
@@ -2194,21 +2196,25 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test]
-    async fn typed_g2_an_https_hop_between_two_http_pages_keeps_the_password_on_https() {
+    /// A typed login that goes http page, https hop (held for `delay`), http
+    /// page again. The plain server stays up until the login is over, however
+    /// long the hop takes, so the return request is always answered.
+    async fn typed_login_through_an_https_hop(delay: std::time::Duration) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let back = format!("http://127.0.0.1:{port}/form");
         let (https_port, builder, https_server) =
-            crate::tls::tests::https_login_server(redirect("302 Found", &back)).await;
+            crate::tls::tests::https_login_server_after(delay, redirect("302 Found", &back)).await;
         let hop = format!("https://localhost:{https_port}/hop");
-        let plain_server = serve_with(
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let plain_server = serve_until(
             listener,
             vec![
                 ("/login", redirect("302 Found", &hop)),
                 ("/form", page(LOGIN_FORM)),
                 ("/session", page("<p>Welcome</p>")),
             ],
+            stopped,
         );
         let url = format!("http://127.0.0.1:{port}/login");
         let client = AcceleratedClient::from_test_builder(builder).unwrap();
@@ -2217,10 +2223,25 @@ mod tests {
 
         let (https_head, _) = https_server.await.unwrap();
         assert!(https_head.starts_with("GET /hop "), "{https_head}");
+        // The login is over: no further request is coming.
+        let _ = stop.send(());
         let (seen, _) = plain_server.await.unwrap();
         assert_eq!(seen, ["GET /login", "GET /form"]);
         let message = result.expect_err("no password over HTTP").to_string();
         assert!(message.contains("over plain HTTP"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn typed_g2_an_https_hop_between_two_http_pages_keeps_the_password_on_https() {
+        typed_login_through_an_https_hop(std::time::Duration::ZERO).await;
+    }
+
+    /// MIK-11413: the hop outlasts the old plain fixture's 500 ms idle stop,
+    /// as a TLS handshake on a loaded host does. Deterministic: with the idle
+    /// stop in place the return request to /form is never answered.
+    #[tokio::test]
+    async fn mik11413_a_slow_https_hop_still_reaches_the_form_page_for_a_typed_login() {
+        typed_login_through_an_https_hop(std::time::Duration::from_millis(700)).await;
     }
 
     #[tokio::test]
@@ -2446,5 +2467,25 @@ mod tests {
             </html>
         "#;
         assert!(LoginFlow::detect_spa(react_html));
+    }
+
+    /// MIK-11413 guard: a test that goes through an https hop and comes back
+    /// must not use the fixture that stops after an idle gap (a TLS handshake
+    /// under load outlasts it). The names are joined here so this test does
+    /// not match itself.
+    #[test]
+    fn mik11413_no_https_hop_test_uses_the_idle_stopping_server() {
+        let hop = ["https_login", "_server"].concat();
+        let idle = ["serve_", "with("].concat();
+        let attribute = ["#[tokio::", "test]"].concat();
+        let offenders: Vec<&str> = include_str!("login.rs")
+            .split(attribute.as_str())
+            .filter(|body| body.contains(&hop) && body.contains(&idle))
+            .filter_map(|body| body.split("fn ").nth(1)?.split('(').next())
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "use the stop-signal fixture for an https hop: {offenders:?}"
+        );
     }
 }
