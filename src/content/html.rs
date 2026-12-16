@@ -3058,6 +3058,27 @@ mod tests {
         assert!(out.contains("before") && out.contains("after"), "{out}");
     }
 
+    /// MIK-11379: the blank lines between blocks survive both converters, a
+    /// run of them collapses to one, and cleaning that empties a line does not
+    /// leave two blank lines behind.
+    #[test]
+    fn converters_keep_one_blank_line_between_blocks() {
+        let html = "<html><body><p>First block.</p><p>Second block.</p><ul><li>a</li><li>b</li></ul><p>Third block.</p></body></html>";
+        let direct = html_to_markdown(html);
+        assert!(
+            direct.contains("First block.\n\nSecond block."),
+            "{direct:?}"
+        );
+        assert!(!direct.contains("\n\n\n"), "{direct:?}");
+        assert!(
+            !direct.starts_with('\n') && !direct.ends_with('\n'),
+            "{direct:?}"
+        );
+
+        let noisy = "one\n\n\n![](data:image/png;base64,AAAA)\n\ntwo";
+        assert_eq!(clean_markdown_noise(noisy), "one\n\ntwo");
+    }
+
     #[test]
     fn a_split_link_inside_a_code_fence_is_left_alone() {
         let md = "```\n[\n](https://example.com/x)\n```";

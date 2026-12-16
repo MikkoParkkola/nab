@@ -1141,6 +1141,51 @@ mod tests {
         assert_ne!(cut.as_deref(), Some(definition.as_str()), "{cut:?}");
     }
 
+    /// Generated documents at every small budget: a cut output always fits
+    /// the budget (separators included) and nothing panics on multibyte text,
+    /// CRLF line ends or tab-indented code.
+    #[test]
+    fn generated_documents_always_fit_their_budget() {
+        let fragments = [
+            "# Heading ünïcode ✓",
+            "Plain paragraph with several words in it, 日本語 included.",
+            "- item one\n- item two\n  - nested item",
+            "1. first\n2. second",
+            "> a quoted line\n> and another",
+            "```rust\nfn main() {\n\n    println!(\"hi\");\n}\n```",
+            "| a | b |\n|---|---|\n| 1 | 2 |",
+            "<div>raw html</div>",
+            "[ref]: /somewhere \"Title\"",
+            "***",
+            "Line one\r\nline two\r\nline three",
+            "\tindented code\n\tmore code",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize
+        };
+        for _ in 0..60 {
+            let count = 3 + next() % 10;
+            let doc = (0..count)
+                .map(|_| fragments[next() % fragments.len()])
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            for budget in [1, 2, 5, 9, 20, 40] {
+                let result = truncate_to_budget(&doc, Some(budget));
+                if result.truncated {
+                    assert!(
+                        estimate_tokens(&result.markdown) <= budget,
+                        "budget {budget}, output {:?} from {doc:?}",
+                        result.markdown
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn structured_document_under_budget_is_byte_identical() {
         // GIVEN: every block kind the fill pass could otherwise touch, all of it
