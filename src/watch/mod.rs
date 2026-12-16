@@ -239,13 +239,48 @@ impl WatchManager {
         Ok(())
     }
 
+    /// Bring the table in line with the files, so a watch another process added,
+    /// removed or polled is seen. Costs one directory listing and one read per
+    /// watch. A scan that fails leaves the table as it was.
+    async fn refresh(&self) {
+        let mut table = self.watches.write().await;
+        let disk = match self
+            .store
+            .begin_shared(&mut store::Budget::new(store::LOCK_BUDGET))
+            .and_then(|txn| txn.watches())
+        {
+            Ok(disk) => disk,
+            Err(error) => {
+                warn!(
+                    error = format!("{error:#}"),
+                    "watch refresh failed; keeping the table"
+                );
+                return;
+            }
+        };
+        let ids: std::collections::HashSet<&str> = disk.iter().map(|w| w.id.as_str()).collect();
+        table.retain(|id, _| ids.contains(id.as_str()));
+        for watch in disk {
+            // The version is a random token: a different one means another
+            // writer has been here since the table's copy was read.
+            if table
+                .get(&watch.id)
+                .is_none_or(|have| have.version != watch.version)
+            {
+                table.insert(watch.id.clone(), watch);
+            }
+        }
+    }
+
     /// Return a snapshot of all registered watches.
     pub async fn list(&self) -> Vec<Watch> {
+        self.refresh().await;
         self.watches.read().await.values().cloned().collect()
     }
 
     /// Return a single watch by id, or `None` if not found.
     pub async fn get(&self, id: &WatchId) -> Option<Watch> {
+        self.refresh().await;
         self.watches.read().await.get(id).cloned()
     }
 
@@ -317,6 +352,7 @@ impl WatchManager {
         // One cycle at a time: a second caller waits for the first instead of
         // polling the same watches from the same starting state.
         let _cycle = self.poll_cycle.lock().await;
+        self.refresh().await;
         let due: Vec<Watch> = {
             let table = self.watches.read().await;
             table.values().filter(|w| w.is_due()).cloned().collect()

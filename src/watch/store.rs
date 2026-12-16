@@ -267,6 +267,11 @@ impl ReadTxn<'_> {
         read_watch(&watch_file(&self.store.dir, id)).ok().flatten()
     }
 
+    /// Every watch file, strictly (see [`Txn::watches`]).
+    pub(super) fn watches(&self) -> Result<Vec<Watch>> {
+        list_watches(&self.store.dir)
+    }
+
     pub(super) fn body(&self, hash: &str) -> Body {
         read_body(&self.store.snapshot_dir().join(hash))
     }
