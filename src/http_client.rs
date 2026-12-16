@@ -35,6 +35,9 @@ use crate::ssrf::{self, DEFAULT_MAX_BODY_SIZE, DEFAULT_MAX_REDIRECTS, SsrfPolicy
 /// local resolver that would reveal the destination to the ISP.
 pub const TOR_PROXY_URL: &str = "socks5h://127.0.0.1:9050";
 
+#[cfg(test)]
+mod tor_tests;
+
 /// HTTP client with all acceleration features
 pub struct AcceleratedClient {
     client: Client,
@@ -753,6 +756,23 @@ impl AcceleratedClient {
             guard,
             redirects,
             &Route::Direct,
+            TransportMode::Http2Adaptive,
+        )
+    }
+
+    /// Test support: the guarded Tor client ([`Route::Tor`]'s guard and
+    /// transport) with the SOCKS endpoint `socks_url` in place of
+    /// [`TOR_PROXY_URL`], so a fixture on an ephemeral port can stand in for Tor.
+    #[cfg(test)]
+    pub(crate) fn new_guarded_tor_at(
+        policy: SsrfPolicy,
+        redirects: Redirects,
+        socks_url: &str,
+    ) -> Result<Self> {
+        Self::with_guard(
+            SsrfGuard::new(policy, &Route::Tor),
+            redirects,
+            &Route::Proxy(socks_url.to_owned()),
             TransportMode::Http2Adaptive,
         )
     }
