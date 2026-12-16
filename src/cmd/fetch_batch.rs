@@ -525,4 +525,77 @@ mod tests {
         assert!(entry["error"].is_string(), "{entry}");
         assert!(untouched(&listener).await, "the target was reached");
     }
+
+    fn page_response(truncated: bool) -> SafeFetchResponse {
+        SafeFetchResponse {
+            status: reqwest::StatusCode::OK,
+            version: reqwest::Version::HTTP_11,
+            url: "http://page.test/".parse().expect("url"),
+            content_type: "text/html".to_owned(),
+            headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+            body: Bytes::from_static(b"<html><body><p>kept</p></body></html>"),
+            truncated,
+            redirect_count: 0,
+        }
+    }
+
+    #[test]
+    fn a_body_cut_at_the_cap_is_reported_as_cut() {
+        let entry = response_entry(
+            page_response(true),
+            "http://page.test/",
+            &params(),
+            Instant::now(),
+        );
+        assert_eq!(entry["truncated"], true, "{entry}");
+        let note = entry["note"].as_str().expect("the entry carries a note");
+        assert!(note.contains("TRUNCATED"), "{note}");
+
+        let whole = response_entry(
+            page_response(false),
+            "http://page.test/",
+            &params(),
+            Instant::now(),
+        );
+        assert!(whole.get("truncated").is_none(), "{whole}");
+        assert!(whole.get("note").is_none(), "{whole}");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_header_is_named_by_position_never_by_value() {
+        for header in ["Bad Name: topsecret", "X-Key: topsecret\u{7f}"] {
+            let mut bad = params();
+            bad.custom_headers = vec!["X-Ok: 1".to_owned(), header.to_owned()];
+            let error = prepare("http://93.184.216.34/", &bad)
+                .await
+                .err()
+                .expect("a malformed header is refused");
+            let text = format!("{error:#}");
+            assert!(!text.contains("topsecret"), "{text}");
+            assert!(text.contains("#2"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_custom_headers_all_go_and_a_browser_header_is_replaced() {
+        let mut many = params();
+        many.custom_headers = vec![
+            "X-Tag: a".to_owned(),
+            "X-Tag: b".to_owned(),
+            "User-Agent: mine".to_owned(),
+        ];
+        let (_client, options) = prepare("http://93.184.216.34/", &many)
+            .await
+            .expect("prepared");
+        let values = |name: &str| -> Vec<String> {
+            options
+                .headers
+                .get_all(name)
+                .iter()
+                .map(|value| value.to_str().expect("text").to_owned())
+                .collect()
+        };
+        assert_eq!(values("x-tag"), ["a", "b"]);
+        assert_eq!(values("user-agent"), ["mine"]);
+    }
 }

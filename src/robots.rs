@@ -1159,9 +1159,12 @@ mod tests {
 
     #[test]
     fn statuses_are_classified_the_way_rfc_9309_says() {
-        for status in [200, 204, 206] {
+        for status in [200, 204] {
             assert_eq!(classify_status(status), StatusClass::Body, "{status}");
         }
+        // A partial answer is not the whole policy: parsing it could allow
+        // what the rest of the file forbids.
+        assert_eq!(classify_status(206), StatusClass::Unreachable, "206");
         for status in [301, 302, 303, 307, 308] {
             assert_eq!(classify_status(status), StatusClass::Redirect, "{status}");
         }

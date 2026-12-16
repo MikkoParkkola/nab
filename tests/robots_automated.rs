@@ -25,7 +25,15 @@ enum Route {
     Redirect(String),
     /// A redirect with its own status (301, 303, 307, 308).
     RedirectWith(u16, String),
+    /// The request is read and never answered.
+    Stall,
+    /// A status and headers that promise a body, then silence.
+    StallBody(u16),
 }
+
+/// How long a stalled request is held: past every limit the code under test
+/// has, short enough that a leaked handler thread is soon gone.
+const STALL: std::time::Duration = std::time::Duration::from_secs(40);
 
 /// Requests in flight now and at most, across every site that shares it, and
 /// how long each request is held before it is answered.
@@ -189,6 +197,20 @@ fn answer(mut stream: std::net::TcpStream, shared: &Shared) {
             "HTTP/1.1 {status} X\r\nLocation: {location}\r\nContent-Length: 0\r\n\
              Connection: close\r\n\r\n"
         ),
+        Some(Route::Stall) => {
+            thread::sleep(STALL);
+            return;
+        }
+        Some(Route::StallBody(status)) => {
+            let head = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: text/html\r\nContent-Length: 1000\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.flush();
+            thread::sleep(STALL);
+            return;
+        }
         None => {
             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
         }
@@ -511,6 +533,42 @@ mod watch {
         let second = home.poll();
         assert_eq!(site.count("/ok"), pages + 1, "the next poll went ahead");
         assert_eq!(second["consecutive_errors"], 0);
+    }
+
+    #[test]
+    fn a_robots_txt_that_never_answers_skips_the_poll_and_is_not_an_error() {
+        net_only!();
+        let site = Site::start(vec![("/robots.txt", robots("")), ("/ok", page("fine"))]);
+        let home = Home::new(&site);
+        assert!(registered(&home.add(&site.url("/ok"))));
+        let pages = site.count("/ok");
+        site.set("/robots.txt", Route::Stall);
+
+        let watch = home.poll();
+        assert_eq!(site.count("/ok"), pages, "the page was requested");
+        assert_eq!(
+            watch["consecutive_errors"], 0,
+            "a stalled robots.txt is a skip, not an error: {watch}"
+        );
+    }
+
+    #[test]
+    fn a_503_with_a_stalled_body_backs_the_watch_off_at_once() {
+        net_only!();
+        let site = Site::start(vec![("/robots.txt", robots("")), ("/p", page("fine"))]);
+        let home = Home::new(&site);
+        assert!(registered(&home.add(&site.url("/p"))));
+        site.set("/p", Route::StallBody(503));
+
+        let watch = home.poll();
+        assert_eq!(
+            watch["consecutive_errors"], 0,
+            "the status decides: no body is waited for: {watch}"
+        );
+        assert!(
+            watch["interval_secs"].as_u64().unwrap_or(0) > 1,
+            "the interval did not back off: {watch}"
+        );
     }
 
     #[test]
