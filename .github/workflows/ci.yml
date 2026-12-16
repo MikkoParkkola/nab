@@ -348,4 +348,3 @@ jobs:
           CHROME_RESULT: ${{ needs.browser-chrome.result }}
           OTHER_RESULTS: ${{ join(needs.*.result, ' ') }}
         run: bash scripts/ci/gate.sh
-          echo "CI Gate passed (all jobs succeeded or were skipped)."
