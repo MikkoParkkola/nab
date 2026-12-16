@@ -1,0 +1,8 @@
+Bench release notes, plain text
+
+BENCH-PLAIN-MARKER: version 1.2.3 ships on Friday.
+
+  - the first item keeps its two-space indent
+  - the second item follows on the next line
+
+The last line has no trailing newline.

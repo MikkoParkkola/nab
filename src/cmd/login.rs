@@ -18,6 +18,14 @@ pub struct LoginConfig {
 }
 
 pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
+    // The browser login drives the caller's own Chrome, which a proxy variable
+    // does not route.
+    #[cfg(feature = "browser")]
+    if cfg.use_browser {
+        super::fetch::browser_guard(
+            super::fetch::proxy_setting(None, false, super::fetch::proxy_env_var()).as_deref(),
+        )?;
+    }
     if !cfg.use_1password {
         anyhow::bail!("Login requires 1Password integration. Use --1password flag.");
     }
