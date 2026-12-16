@@ -1288,31 +1288,18 @@ fn fetch_without_links_prints_no_link_listing() {
 
 #[test]
 fn fetch_output_to_file() {
-    if !net_tests_enabled() {
-        return;
-    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("nab_test_output.html");
 
-    let tmp = std::env::temp_dir().join("nab_test_output.html");
-    // Clean up from previous runs
-    let _ = fs::remove_file(&tmp);
-
-    nab()
-        .args([
-            "fetch",
-            "--output",
-            tmp.to_str().unwrap(),
-            "--raw-html",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Saved"));
+    let out = fetch_fixture(
+        html_response(EXAMPLE_PAGE),
+        &["--output", file.to_str().unwrap(), "--raw-html"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Saved"), "{stdout}");
 
     // Verify the file was created with content
-    let content = fs::read_to_string(&tmp).expect("output file should exist");
+    let content = fs::read_to_string(&file).expect("output file should exist");
     assert!(
         content.contains("Example Domain"),
         "saved file should contain page content"
@@ -1321,34 +1308,24 @@ fn fetch_output_to_file() {
         content.len() > 100,
         "saved file should have substantial content"
     );
-
-    // Clean up
-    let _ = fs::remove_file(&tmp);
 }
 
 #[test]
 fn fetch_custom_method_head() {
-    if !net_tests_enabled() {
-        return;
-    }
-
-    // HEAD request should succeed (no body)
-    nab()
-        .args([
-            "fetch",
-            "-X",
-            "HEAD",
-            "--format",
-            "compact",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        // HEAD returns 200 with 0 bytes body
-        .stdout(predicate::str::is_match(r"200 0B \d+").unwrap());
+    // A HEAD answer carries the headers of the page and no body.
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        EXAMPLE_PAGE.len()
+    );
+    let out = fetch_fixture(response, &["-X", "HEAD", "--format", "compact"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // HEAD returns 200 with 0 bytes body
+    assert!(
+        predicate::str::is_match(r"200 0B \d+")
+            .unwrap()
+            .eval(&stdout),
+        "{stdout}"
+    );
 }
 
 #[test]
