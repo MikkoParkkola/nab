@@ -2739,6 +2739,12 @@ fn content_type_is_screened_only_where_the_output_prints_it() {
 
 /// What `nab fetch <url>` wrote to stderr when the test proxy answers every
 /// request with a small page.
+///
+/// Not on Windows: the hermetic Windows job timed out waiting for the proxied
+/// request of a host-name URL (CI run 49889040934); the other tests there use
+/// the IP-literal origin. The host check itself is covered by the unit and MCP
+/// tests, which run everywhere.
+#[cfg(not(windows))]
 fn fetch_stderr_for(url: &str) -> String {
     let (proxy_url, proxy_result) = spawn_test_proxy(
         html_response("<html><body><p>Hello.</p></body></html>"),
@@ -2760,6 +2766,7 @@ fn fetch_stderr_for(url: &str) -> String {
 
 /// MIK-8749 AC1: a fetch of a host written to look like a well-known domain
 /// warns on stderr, naming the real domain; a plain IDN does not.
+#[cfg(not(windows))]
 #[test]
 fn fetch_warns_when_the_host_imitates_a_well_known_domain() {
     let warned = fetch_stderr_for("http://xn--pple-43d.com/login");
