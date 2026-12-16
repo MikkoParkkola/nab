@@ -519,22 +519,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // No-op for explicit `--cookies <browser>` and for non-challenge responses.
     let (status, version, set_cookies, content_type, response_headers, body_bytes, cap_note) =
         maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
-    // Decided before anything is printed, diffed or saved: the server's own
-    // text the output will show passes the content screen first, so a refusal
-    // leaves no half-written output or updated baseline behind. Only the copy
-    // that is shown is screened (at the point it is shown); the WAF, OCR and
-    // conversion decisions keep using the value the server sent.
-    // Only the Content-Type this format shows: JSON, or a file destination
-    // (the saved-file line); headers only with `--headers`.
-    let shows_content_type = matches!(cfg.format, OutputFormat::Json) || cfg.output_file.is_some();
-    decide_output_text(
-        &content_type,
-        &response_headers,
-        headers_are_printed(cfg.show_headers, cfg.format),
-        shows_content_type,
-        &cfg.url,
-    )?;
-
     let elapsed = start.elapsed();
     let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
     // Set when the body is not the whole representation: cut at the download
@@ -676,6 +660,27 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     if resolve_waf(waf, render).await? {
         return Ok(());
     }
+
+    // Decided before anything is printed, diffed or saved, once the response
+    // that will be emitted is the one in hand (a WAF render has replaced the
+    // fetch above): the server's own text the output will show passes the
+    // content screen first, so a refusal leaves no half-written output or
+    // updated baseline behind. Only the copy that is shown is screened (at the
+    // point it is shown); the WAF, OCR and conversion decisions keep using the
+    // value the server sent. Headers only with `--headers`.
+    let outcome = file_outcome(
+        file_destination.is_some(),
+        status,
+        body_class(&content_type, &body_bytes) == BodyClass::Text,
+        cap_note.as_deref(),
+    );
+    decide_output_text(
+        &content_type,
+        &response_headers,
+        headers_are_printed(cfg.show_headers, cfg.format),
+        content_type_is_printed(cfg.format, outcome),
+        &cfg.url,
+    )?;
 
     // Screened now (a refusing policy ends the fetch here), printed only once
     // the body has passed its own checks.
@@ -896,6 +901,56 @@ fn extraction_exit_error(
 /// so a header the output never shows is not screened (and cannot refuse).
 fn headers_are_printed(show_headers: bool, format: OutputFormat) -> bool {
     show_headers && matches!(format, OutputFormat::Full)
+}
+
+/// What an `-o FILE` destination does with the response, as far as the
+/// Content-Type is concerned. Mirrors the order of refusals in
+/// [`save_file_destination`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileOutcome {
+    /// No file destination: the text goes to the terminal.
+    NoFile,
+    /// An HTTP error or an incomplete download: no file, and the message
+    /// names no Content-Type.
+    NotWritten,
+    /// A text body for a binary name: refused, and the message shows the
+    /// Content-Type.
+    TextRefused,
+    /// The body saved unchanged, with the saved-file line.
+    BinarySaved,
+}
+
+fn file_outcome(
+    file_destination: bool,
+    status: reqwest::StatusCode,
+    body_is_text: bool,
+    cap_note: Option<&str>,
+) -> FileOutcome {
+    if !file_destination {
+        FileOutcome::NoFile
+    } else if !status.is_success() {
+        FileOutcome::NotWritten
+    } else if body_is_text {
+        FileOutcome::TextRefused
+    } else if cap_note.is_some() {
+        FileOutcome::NotWritten
+    } else {
+        FileOutcome::BinarySaved
+    }
+}
+
+/// Whether the output shows the response's Content-Type: the JSON document
+/// always does; a file destination shows it in the saved-file line (full
+/// format) or in the refusal of a text body, so the content screen judges it
+/// exactly there and nowhere it stays unseen.
+fn content_type_is_printed(format: OutputFormat, outcome: FileOutcome) -> bool {
+    match format {
+        OutputFormat::Json => true,
+        OutputFormat::Full => {
+            matches!(outcome, FileOutcome::TextRefused | FileOutcome::BinarySaved)
+        }
+        OutputFormat::Compact => outcome == FileOutcome::TextRefused,
+    }
 }
 
 /// The server's own text the output will show, decided up front: the screened
