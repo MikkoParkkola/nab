@@ -29,18 +29,20 @@ use crate::auth::Credential;
 const RENDER_SETTLE: Duration = Duration::from_millis(800);
 
 /// The remote debugging port a connect without an explicit port uses: the
-/// value of `NAB_BROWSER_CDP_PORT` (`var`), else Chrome's usual 9222. A value
-/// that is not a port number is an error, not a silent fallback: a run told to
-/// use one port must not quietly use another.
+/// value of `NAB_BROWSER_CDP_PORT` (`var`) when the variable is set, else
+/// Chrome's usual 9222. A value that is not a port number, blank included, is
+/// an error, not a silent fallback: a run told to use one port must not
+/// quietly use another.
 #[cfg(feature = "browser")]
 fn default_cdp_port(var: Option<&str>) -> Result<u16> {
-    let Some(text) = var.map(str::trim).filter(|text| !text.is_empty()) else {
+    let Some(raw) = var else {
         return Ok(9222);
     };
+    let text = raw.trim();
     text.parse::<u16>()
         .ok()
         .filter(|port| *port != 0)
-        .with_context(|| format!("NAB_BROWSER_CDP_PORT is not a port number (1-65535): {text}"))
+        .with_context(|| format!("NAB_BROWSER_CDP_PORT is not a port number (1-65535): {text:?}"))
 }
 
 /// How long the login page gets to finish loading.
@@ -92,7 +94,13 @@ impl BrowserLogin {
     pub async fn connect(port: Option<u16>) -> Result<Self> {
         let port = match port {
             Some(port) => port,
-            None => default_cdp_port(std::env::var("NAB_BROWSER_CDP_PORT").ok().as_deref())?,
+            None => match std::env::var("NAB_BROWSER_CDP_PORT") {
+                Ok(text) => default_cdp_port(Some(&text))?,
+                Err(std::env::VarError::NotPresent) => default_cdp_port(None)?,
+                Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!(
+                    "NAB_BROWSER_CDP_PORT is not a port number (1-65535): it is not text"
+                ),
+            },
         };
 
         debug!("Connecting to Chrome on port {}", port);
@@ -101,7 +109,7 @@ impl BrowserLogin {
             format!("http://localhost:{port}")
         )
         .await
-        .context("Failed to connect to Chrome. Make sure Chrome is running with --remote-debugging-port=9222")?;
+        .with_context(|| format!("Failed to connect to Chrome on port {port}. Make sure Chrome is running with --remote-debugging-port={port}"))?;
 
         // Spawn handler to process CDP events
         tokio::spawn(async move {

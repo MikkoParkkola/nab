@@ -26,7 +26,7 @@ cargo build --release --features pdf,browser
 ## Prerequisites
 
 1. **Chrome/Chromium** must be installed
-2. **Remote Debugging** must be enabled on port 9222
+2. **Remote Debugging** must be enabled, on port 9222 unless `NAB_BROWSER_CDP_PORT` names another port (then start Chrome with that port in `--remote-debugging-port=`)
 
 ### Start Chrome with Remote Debugging
 
@@ -52,7 +52,7 @@ nab login https://example.com/login --browser
 ```
 
 This will:
-1. Connect to Chrome on port 9222
+1. Connect to Chrome on port 9222 (or the port `NAB_BROWSER_CDP_PORT` names)
 2. Open the URL in a new browser tab
 3. Fill credentials from 1Password (if `--1password` is used)
 4. Wait 60 seconds if CAPTCHA is detected (for manual intervention)
