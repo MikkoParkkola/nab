@@ -1446,8 +1446,9 @@ fn render_recovered(page: &super::browser::RenderedPage, plain: &str) -> bool {
         status: page.status,
         raw_text: &page.html,
         content_type: Some("text/html"),
-        // The rendered DOM keeps its scripts, so its byte size says nothing of
-        // how much of it is readable: the extracted text is the measure.
+        // Deliberately not the DOM's byte size: a rendered DOM keeps its scripts,
+        // so the thin-content ratio would reject short readable pages. The shell
+        // check reads `raw_text` itself, so it does not depend on this length.
         html_len: page.markdown.len(),
         markdown: &page.markdown,
         quality: page.quality.as_ref(),
