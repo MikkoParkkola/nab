@@ -1832,8 +1832,8 @@ mod tests {
         assert!(result.message.contains("200"), "{}", result.message);
     }
 
-    /// A redirect to another origin drops the cookie, so the page it ends on
-    /// proves nothing about the session: not a login, and no cookie went there.
+    /// A redirect to another origin is not followed at all: the page it ends
+    /// on proves nothing about the session, and no request reaches it.
     #[tokio::test]
     async fn a_replay_that_ends_on_another_origin_is_not_a_login() {
         // Another origin: the same host on another port.
@@ -1844,8 +1844,8 @@ mod tests {
         let (result, _) = replayed(routes, "/home").await;
         let heads = other.await.unwrap();
         assert!(!result.success, "{}", result.message);
-        assert_eq!(heads.len(), 1, "{heads:?}");
-        assert!(sent_cookies(&heads[0]).is_empty(), "{}", heads[0]);
+        assert!(result.message.contains("302"), "{}", result.message);
+        assert!(heads.is_empty(), "the redirect was followed: {heads:?}");
     }
 
     /// A page larger than the cap cannot be checked for a login form: the
@@ -1880,10 +1880,7 @@ mod tests {
         let (result, _) = replayed(routes, "/home").await;
         let heads = other.await.unwrap();
         assert!(!result.success, "{}", result.message);
-        assert!(
-            heads.iter().all(|head| sent_cookies(head).is_empty()),
-            "a cookie reached the other port: {heads:?}"
-        );
+        assert!(heads.is_empty(), "the other port was contacted: {heads:?}");
     }
 
     /// Nothing usable to replay: no request is made, so a public page cannot
@@ -1972,7 +1969,8 @@ mod tests {
         let port = serve_raw(head.as_bytes().to_vec(), std::time::Duration::from_secs(20)).await;
         let url = format!("http://127.0.0.1:{port}/home");
         let client = AcceleratedClient::new_http1_only().unwrap();
-        let replay = flow_using(&url, client, None).replay_cookies(&url, "sid=abc");
+        let flow = flow_using(&url, client, None);
+        let replay = flow.replay_cookies(&url, "sid=abc");
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), replay)
             .await
             .expect("the replay waited for the error body")
@@ -2013,14 +2011,97 @@ mod tests {
         let client = AcceleratedClient::from_test_builder(builder).unwrap();
         let url = format!("https://localhost:{port}/home");
         let flow = flow_using(&url, client, None);
-        flow.client
-            .add_cookies("sid=abc", &url::Url::parse(&url).unwrap());
 
+        // The test does not seed the store: `replay_cookies` must.
         let result = flow.replay_cookies(&url, "sid=abc").await.unwrap();
 
         let (head, _) = server.await.unwrap();
         assert_eq!(sent_cookies(&head), ["sid=abc"], "{head}");
         assert!(result.success, "{}", result.message);
+    }
+
+    /// A same-origin redirect over TLS is followed and still carries the cookie.
+    #[tokio::test]
+    async fn a_replay_follows_a_same_origin_redirect_over_https_with_the_cookie() {
+        let hop = "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\
+                   Connection: close\r\n\r\n";
+        let ok = page("<p>Welcome back</p>");
+        let (port, builder, server) = crate::tls::tests::https_login_server_sequence(
+            std::time::Duration::ZERO,
+            vec![hop.to_owned(), ok],
+        )
+        .await;
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+        let url = format!("https://localhost:{port}/home");
+
+        let result = flow_using(&url, client, None)
+            .replay_cookies(&url, "sid=abc")
+            .await
+            .unwrap();
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        for (head, _) in &seen {
+            assert_eq!(sent_cookies(head), ["sid=abc"], "{head}");
+        }
+        assert!(result.success, "{}", result.message);
+    }
+
+    /// The site deleted the supplied cookie on the first request: nothing is
+    /// left to replay, so no replay is sent and a public page cannot pass for
+    /// a login.
+    #[tokio::test]
+    async fn a_public_page_after_the_site_deleted_the_cookie_is_not_a_login() {
+        let gone = page_setting_cookie("seed=; Max-Age=0; Path=/", "<p>A public page</p>");
+        let (port, server) = record_heads(vec![("/app", gone)]).await;
+        let url = format!("http://127.0.0.1:{port}/app");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(
+            heads.len(),
+            1,
+            "a replay went out without a cookie: {heads:?}"
+        );
+        assert!(!result.unwrap().success);
+    }
+
+    /// A header with no cookie pair never counts as a session: the flow makes
+    /// no replay, and the login page request carries no Cookie header.
+    #[tokio::test]
+    async fn a_header_with_no_cookie_pair_is_no_session_for_the_login_flow() {
+        let (port, server) = record_heads(vec![("/app", page("<p>No form</p>"))]).await;
+        let url = format!("http://127.0.0.1:{port}/app");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = flow_using(&url, client, Some("junk")).login(&url).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!(sent_cookies(&heads[0]).is_empty(), "{heads:?}");
+        assert!(result.is_err(), "no session and no form must not log in");
+    }
+
+    /// Through the login entry point: a client that cannot replay is refused
+    /// before any attempt to reach Chrome (the error is about the client, and
+    /// says nothing of a missing Chrome, which a later check would hit first).
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn the_browser_login_refuses_an_unsupported_client_before_it_reaches_for_chrome() {
+        let opaque = AcceleratedClient::from_client(reqwest::Client::new()).unwrap();
+        let url = "https://login.example.com/signin";
+        let flow = flow_using(url, opaque, None).with_browser(true);
+
+        let error = flow
+            .login(url)
+            .await
+            .expect_err("an opaque client cannot replay");
+
+        let text = format!("{error:#}");
+        assert!(text.contains("cannot submit credentials"), "{text}");
+        assert!(!text.contains("Chrome"), "{text}");
     }
 
     /// The capability check comes before the browser is started: an opaque
