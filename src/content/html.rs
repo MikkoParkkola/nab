@@ -635,8 +635,13 @@ pub fn looks_like_js_shell(html: &str, markdown: &str) -> bool {
     match mount_element_state(&document) {
         MountState::Populated => false,
         // An empty mount element is a shell only when the body beside it
-        // holds no readable text either: it may just be a widget slot.
-        MountState::Empty => body_text_chars(&document) < MAX_SHELL_BODY_CHARS,
+        // holds no readable text either: it may just be a widget slot. On a
+        // large document (an inline bundle inflates a rendered one) nothing
+        // readable may remain outside the mount.
+        MountState::Empty => {
+            body_text_chars(&document) < MAX_SHELL_BODY_CHARS
+                && (html.len() < MAX_SHELL_HTML_BYTES || !readable_text_outside_mounts(&document))
+        }
         // No mount element named: a module script alone counts only when the
         // body holds no readable text of its own, and only on a small page (a
         // big one with no mount element is more likely content than a shell).
@@ -672,11 +677,13 @@ fn mount_element_state(document: &scraper::Html) -> MountState {
     for element in document.select(&mounts) {
         // Readable text is the evidence, the same text a reader of the body
         // sees: a spinner or a skeleton is a child element too, and hidden,
-        // script, style, template and noscript text is not shown. The mount's
-        // combined text is judged, so "Loading" and "…" in two spans are one
-        // placeholder.
-        let combined = visible_segments(element).collect::<Vec<_>>().join(" ");
-        if !combined.is_empty() && !is_loading_placeholder(&combined) {
+        // script, style, template and noscript text is not shown. Each block
+        // of text is judged alone, so "Loading" and "…" in two spans are one
+        // placeholder and two loading messages are still no content.
+        if visible_blocks(element, false)
+            .iter()
+            .any(|block| !is_loading_placeholder(block))
+        {
             return MountState::Populated;
         }
         state = MountState::Empty;
@@ -684,8 +691,8 @@ fn mount_element_state(document: &scraper::Html) -> MountState {
     state
 }
 
-/// Whether text only says the page is still on its way.
-fn is_loading_placeholder(text: &str) -> bool {
+/// Whether a block of text only says the page is still on its way.
+fn is_loading_placeholder(block: &str) -> bool {
     const PLACEHOLDERS: [&str; 6] = [
         "loading",
         "loading content",
@@ -694,30 +701,119 @@ fn is_loading_placeholder(text: &str) -> bool {
         "one moment",
         "just a moment",
     ];
-    let lower = text.to_lowercase();
-    let squeezed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    let bare = squeezed.trim_end_matches(['.', '…', ' ']);
-    PLACEHOLDERS.contains(&bare)
+    let lower = collapse_whitespace(&block.to_lowercase());
+    PLACEHOLDERS.contains(&lower.trim_end_matches(['.', '…', ' ']))
 }
 
-/// The text segments of an element a reader sees: trimmed, non-empty, and not
-/// inside script, style, template, noscript, an element with the `hidden`
-/// attribute or a closed `<dialog>`.
-fn visible_segments(element: scraper::ElementRef<'_>) -> impl Iterator<Item = &str> {
-    element
-        .descendants()
-        .filter_map(|node| node.value().as_text().map(|text| (node, text)))
-        .filter(|(node, _)| {
-            !node.ancestors().any(|ancestor| {
-                ancestor.value().as_element().is_some_and(|element| {
-                    matches!(element.name(), "script" | "style" | "template" | "noscript")
-                        || element.attr("hidden").is_some()
-                        || (element.name() == "dialog" && element.attr("open").is_none())
-                })
-            })
-        })
-        .map(|(_, text)| text.trim())
+/// Whether an element the page may hide is closed: `<noscript>` always (a
+/// JavaScript-capable context), `<details>` and `<dialog>` unless `open`. The
+/// one rule for stripping them before extraction and for what counts as text a
+/// reader sees.
+fn is_closed_section(element: &scraper::node::Element) -> bool {
+    match element.name() {
+        "noscript" => true,
+        "details" | "dialog" => element.attr("open").is_none(),
+        _ => false,
+    }
+}
+
+/// Whether text inside this element is not shown to a reader.
+fn is_hidden_element(element: &scraper::node::Element) -> bool {
+    matches!(element.name(), "script" | "style" | "template")
+        || element.attr("hidden").is_some()
+        || is_closed_section(element)
+}
+
+/// Whether the element is a framework mount element (see [`MountState`]).
+fn is_mount_element(element: &scraper::node::Element) -> bool {
+    element.name() == "app-root"
+        || element
+            .attr("id")
+            .is_some_and(|id| matches!(id, "root" | "app" | "__next" | "__nuxt" | "svelte"))
+}
+
+/// Whether an element's text runs inline with its neighbours, so it does not
+/// start a new block of text.
+fn is_inline_element(name: &str) -> bool {
+    matches!(
+        name,
+        "a" | "abbr"
+            | "b"
+            | "bdi"
+            | "bdo"
+            | "cite"
+            | "code"
+            | "data"
+            | "del"
+            | "dfn"
+            | "em"
+            | "font"
+            | "i"
+            | "ins"
+            | "kbd"
+            | "mark"
+            | "q"
+            | "s"
+            | "samp"
+            | "small"
+            | "span"
+            | "strike"
+            | "strong"
+            | "sub"
+            | "sup"
+            | "time"
+            | "tt"
+            | "u"
+            | "var"
+    )
+}
+
+/// The blocks of text under an element that a reader sees, whitespace
+/// collapsed and empty ones dropped. Text under inline markup stays in its
+/// block with its whitespace, so a word or a phrase split across inline nodes
+/// is one piece; `outside_mounts` leaves out the framework mount elements.
+fn visible_blocks(element: scraper::ElementRef<'_>, outside_mounts: bool) -> Vec<String> {
+    let mut blocks: Vec<(ego_tree::NodeId, String)> = Vec::new();
+    for node in element.descendants() {
+        let Some(text) = node.value().as_text() else {
+            continue;
+        };
+        let element_of = |ancestor: ego_tree::NodeRef<'_, scraper::Node>| {
+            ancestor.value().as_element().map(|el| (ancestor.id(), el))
+        };
+        if node
+            .ancestors()
+            .filter_map(element_of)
+            .any(|(_, el)| is_hidden_element(el) || (outside_mounts && is_mount_element(el)))
+        {
+            continue;
+        }
+        let block = node
+            .ancestors()
+            .filter_map(element_of)
+            .find(|(_, el)| !is_inline_element(el.name()))
+            .map_or(element.id(), |(id, _)| id);
+        match blocks.last_mut() {
+            Some((last, joined)) if *last == block => joined.push_str(text),
+            _ => blocks.push((block, text.to_string())),
+        }
+    }
+    blocks
+        .into_iter()
+        .map(|(_, text)| collapse_whitespace(&text))
         .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// Whether the body shows readable text beside the mount elements that is more
+/// than a loading message.
+fn readable_text_outside_mounts(document: &scraper::Html) -> bool {
+    let body = scraper::Selector::parse("body").expect("static body selector");
+    document.select(&body).next().is_some_and(|body| {
+        visible_blocks(body, true)
+            .iter()
+            .any(|block| !is_loading_placeholder(block))
+    })
 }
 
 /// Characters of text the page body shows: script, style, template and
@@ -727,8 +823,9 @@ fn body_text_chars(document: &scraper::Html) -> usize {
     let Some(body) = document.select(&body).next() else {
         return 0;
     };
-    visible_segments(body)
-        .map(|text| text.chars().count())
+    visible_blocks(body, false)
+        .iter()
+        .map(|block| block.chars().count())
         .sum()
 }
 
@@ -842,15 +939,7 @@ pub fn strip_hidden_sections(html: &str) -> String {
     // Keep <details open>, <dialog open> — those are intentionally visible
     let hidden_ids: std::collections::HashSet<ego_tree::NodeId> = document
         .select(&HIDDEN_SECTION_SELECTOR)
-        .filter(|el| {
-            let name = el.value().name();
-            // noscript is always hidden in a JS-capable context
-            if name == "noscript" {
-                return true;
-            }
-            // details/dialog: remove only if NOT open
-            el.value().attr("open").is_none()
-        })
+        .filter(|el| is_closed_section(el.value()))
         .map(|el| el.id())
         .collect();
 
