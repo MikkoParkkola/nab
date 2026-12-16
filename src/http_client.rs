@@ -11,12 +11,14 @@
 //! - Configurable response body size cap (default 10 MB)
 //! - Cloudflare `text/markdown` support via `Accept` header
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use bytes::Bytes;
+use reqwest::cookie::CookieStore as _;
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap,
     ORIGIN, PROXY_AUTHORIZATION, REFERER,
@@ -545,25 +547,53 @@ fn new_jar() -> Arc<reqwest::cookie::Jar> {
 /// port, so one jar for the whole chain would hand a cookie set by `host:8443`
 /// to another service on `host:9000`.
 struct ChainJars {
-    jar: Arc<reqwest::cookie::Jar>,
+    jars: std::sync::Mutex<HashMap<(String, Option<u16>), Arc<reqwest::cookie::Jar>>>,
 }
 
 impl ChainJars {
     fn new() -> Self {
-        Self { jar: new_jar() }
+        Self {
+            jars: std::sync::Mutex::new(HashMap::new()),
+        }
     }
 
-    /// The jar for `url`'s scheme and port.
-    fn jar_for(&self, _url: &Url) -> Arc<reqwest::cookie::Jar> {
-        Arc::clone(&self.jar)
+    /// The jar for `url`'s scheme and port (a default port counts as itself).
+    fn jar_for(&self, url: &Url) -> Arc<reqwest::cookie::Jar> {
+        let key = (url.scheme().to_owned(), url.port_or_known_default());
+        let mut jars = self
+            .jars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(jars.entry(key).or_insert_with(new_jar))
     }
 }
 
 /// The `Cookie` header of one hop: the caller's own cookies, then the jar's
 /// (a server's update of a cookie wins over the caller's value of that name).
 /// `None` when there is nothing to send.
-fn compose_cookie_header(caller: Option<&str>, _jar: Option<&str>) -> Option<String> {
-    caller.map(str::to_owned)
+fn compose_cookie_header(caller: Option<&str>, jar: Option<&str>) -> Option<String> {
+    let pairs = |header: Option<&str>| -> Vec<String> {
+        header
+            .into_iter()
+            .flat_map(|header| header.split(';'))
+            .map(str::trim)
+            .filter(|pair| !pair.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let name = |pair: &str| {
+        pair.split_once('=')
+            .map_or(pair, |(name, _)| name)
+            .to_owned()
+    };
+    let mut merged = pairs(caller);
+    for pair in pairs(jar) {
+        match merged.iter().position(|kept| name(kept) == name(&pair)) {
+            Some(at) => merged[at] = pair,
+            None => merged.push(pair),
+        }
+    }
+    (!merged.is_empty()).then(|| merged.join("; "))
 }
 
 impl AcceleratedClient {
@@ -1350,16 +1380,43 @@ impl AcceleratedClient {
         let mut method = options.method.clone();
         let mut body = options.body.clone();
         let mut request_headers = options.headers.clone();
+        // The caller's own cookies travel with the chain while it stays on
+        // the origin it started on; the cookies a hop sets are kept per
+        // scheme and port for this one chain, whatever the caller sent.
+        let mut caller_cookie = request_headers
+            .get(COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let chain_jars = self.safe_client_config.is_some().then(ChainJars::new);
 
         loop {
+            let hop_jar = chain_jars.as_ref().map(|jars| jars.jar_for(&current_url));
             let (request_client, pinned) =
-                self.pinned_no_redirect_client(&current_url, pinned_addr)?;
+                self.pinned_no_redirect_client(&current_url, pinned_addr, hop_jar.clone())?;
             // The address a failed connection can be blamed on, when the
             // connection really goes to it.
             let resolved = pinned.then_some(pinned_addr);
+            let mut hop_headers = request_headers.clone();
+            if let Some(jar) = &hop_jar {
+                // reqwest adds jar cookies only when no Cookie header is set,
+                // so the hop's one header is composed here.
+                let from_jar = jar
+                    .cookies(&current_url)
+                    .and_then(|value| value.to_str().ok().map(str::to_owned));
+                match compose_cookie_header(caller_cookie.as_deref(), from_jar.as_deref())
+                    .and_then(|value| reqwest::header::HeaderValue::from_str(&value).ok())
+                {
+                    Some(value) => {
+                        hop_headers.insert(COOKIE, value);
+                    }
+                    None => {
+                        hop_headers.remove(COOKIE);
+                    }
+                }
+            }
             let mut request = request_client
                 .request(method.clone(), current_url.as_str())
-                .headers(request_headers.clone());
+                .headers(hop_headers);
 
             // Add Accept header preferring text/markdown (Cloudflare Markdown for Agents)
             if config.prefer_markdown && !request_headers.contains_key(ACCEPT) {
@@ -1438,6 +1495,9 @@ impl AcceleratedClient {
                     // A hop that leaves the origin sends none of the caller's
                     // headers on (a 307/308 body keeps only the ones describing it).
                     let resends_body = body.is_some() && !should_redirect_with_get(status, &method);
+                    if !same_origin(&current_url, &next_url) {
+                        caller_cookie = None;
+                    }
                     if let Some(hop) = drop_caller_headers_cross_origin(
                         &mut request_headers,
                         &current_url,
@@ -1549,6 +1609,7 @@ impl AcceleratedClient {
         &self,
         url: &Url,
         pinned_addr: SocketAddr,
+        jar: Option<Arc<reqwest::cookie::Jar>>,
     ) -> Result<(Client, bool)> {
         let host = url
             .host_str()
@@ -1557,7 +1618,7 @@ impl AcceleratedClient {
             (Some(config), _) => Ok((
                 config.build(
                     reqwest::redirect::Policy::none(),
-                    None,
+                    jar,
                     Some((host, pinned_addr)),
                 )?,
                 connection_is_pinned(
