@@ -872,8 +872,7 @@ async fn a_tor_fetch_with_a_session_is_an_error_and_connects_to_nothing() {
         "a direct connection was made"
     );
     let error = result
-        .err()
-        .expect("Tor with a session is an error")
+        .expect_err("Tor with a session is an error")
         .to_string()
         .to_lowercase();
     assert!(

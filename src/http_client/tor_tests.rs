@@ -86,7 +86,7 @@ async fn serve(
 
 /// An origin that answers its first request with a redirect to `location`
 /// and every later one with a small page.
-async fn origin_redirecting_to(location: &'static str) -> SocketAddr {
+async fn origin_redirecting_to(location: Option<&'static str>) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -100,15 +100,14 @@ async fn origin_redirecting_to(location: &'static str) -> SocketAddr {
                     Ok(n) => request.extend_from_slice(&buf[..n]),
                 }
             }
-            let response = if served == 0 {
-                format!(
+            let response = match location {
+                Some(location) if served == 0 => format!(
                     "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\
                      Connection: close\r\n\r\n"
-                )
-            } else {
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\
-                 Connection: close\r\n\r\nok"
-                    .to_owned()
+                ),
+                _ => "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\
+                      Connection: close\r\n\r\nok"
+                    .to_owned(),
             };
             served += 1;
             let _ = stream.write_all(response.as_bytes()).await;
@@ -135,7 +134,8 @@ async fn send(client: &AcceleratedClient, url: &str) -> Result<SafeFetchResponse
 /// fails for a `.invalid` name before anything reaches SOCKS).
 #[tokio::test]
 async fn a_tor_request_hands_the_hostname_to_the_socks_server() {
-    let origin = origin_redirecting_to("http://unused.invalid/").await;
+    // A page with no redirect: the one name asked for is the only one SOCKS sees.
+    let origin = origin_redirecting_to(None).await;
     let socks = Socks::start(Some(origin)).await;
     let _ = send(&tor_client(&socks), "http://tor-dns-test.invalid/").await;
     assert_eq!(socks.hosts(), vec!["tor-dns-test.invalid".to_owned()]);
@@ -144,7 +144,7 @@ async fn a_tor_request_hands_the_hostname_to_the_socks_server() {
 /// RED: fails on main (neither name reaches SOCKS).
 #[tokio::test]
 async fn a_tor_redirect_to_a_hostname_is_not_resolved_here_either() {
-    let origin = origin_redirecting_to("http://redirect-target.invalid/").await;
+    let origin = origin_redirecting_to(Some("http://redirect-target.invalid/")).await;
     let socks = Socks::start(Some(origin)).await;
     let response = send(&tor_client(&socks), "http://first-hop.invalid/").await;
     assert_eq!(
