@@ -571,6 +571,16 @@ impl CookieSource {
         interaction: KeychainInteraction,
     ) -> Result<Vec<ScopedCookie>> {
         let host = url.host_str().unwrap_or_default();
+        // Firefox and Safari have no native reader (a profiles directory, a
+        // binary cookie file): they go straight to Python, which the keychain
+        // gate can still forbid (it can read the Keychain a second time).
+        if matches!(self, CookieSource::Firefox | CookieSource::Safari) {
+            return if interaction == KeychainInteraction::Never {
+                Ok(Vec::new())
+            } else {
+                self.python_cookies(host)
+            };
+        }
         let native = self.scoped_native(url, interaction);
         let rows = match &native {
             Ok(read) => NativeRows::Read {
