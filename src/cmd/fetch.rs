@@ -1621,7 +1621,7 @@ fn class_wants_render(classification: &ResponseClassification, gate_is_whole_pag
     ]
     .into_iter()
     .any(|class| classification.has_class(class));
-    beyond_gate || gate_is_whole_page
+    beyond_gate
 }
 
 /// Decide the class-driven route for one fetch. `gate_is_whole_page` is whether
