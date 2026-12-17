@@ -7,11 +7,13 @@
 //! `#[ignore]`d for a plain `cargo test`; the CI job `browser-chrome` runs
 //! each by its exact name and fails when one did not run and pass.
 //!
-//! The page records what happens in it BEFORE the document is replaced by a
-//! successful submission: its own capture-phase listeners send each click and
-//! submit, with the decoy field's value at that moment, to the server as a GET
-//! with `fetch(..., {keepalive: true})`, which survives the navigation. The
-//! server log is the evidence; nothing is read from the page afterwards.
+//! The page records what happens in it BEFORE the document is replaced or the
+//! tab is closed: its own capture-phase listeners send each click, submit and
+//! input, with the decoy field's value at that moment, to the server as a GET
+//! made with a SYNCHRONOUS `XMLHttpRequest`, so the record is at the server
+//! before the handler returns (a `keepalive` fetch survives a navigation but is
+//! lost when a refused login closes the tab at once). The server log is the
+//! evidence; nothing is read from the page afterwards.
 
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -71,7 +73,12 @@ const note = (kind, id) => {
     decoy: document.getElementById('decoy-user').value
       + document.getElementById('trap').value,
   });
-  fetch('/evidence?' + q, { keepalive: true });
+  // A SYNCHRONOUS request: the record is at the server before the handler
+  // returns, so it exists even when the login is refused and the tab is closed
+  // a moment later (a keepalive fetch is lost to that teardown).
+  const request = new XMLHttpRequest();
+  request.open('GET', '/evidence?' + q, false);
+  try { request.send(); } catch (_) {}
 };
 document.addEventListener('click', (e) => {
   const button = e.target.closest('button');
@@ -164,7 +171,11 @@ const FORMLESS_PAGE: &str = r#"<!doctype html>
 <input type="password" name="password" id="a-pass">
 <button type="submit" id="a-go">Sign in</button>
 <script>
-const note = (kind, id) => fetch('/evidence?' + new URLSearchParams({ kind, id }), { keepalive: true });
+const note = (kind, id) => {
+  const request = new XMLHttpRequest();
+  request.open('GET', '/evidence?' + new URLSearchParams({ kind, id }), false);
+  try { request.send(); } catch (_) {}
+};
 document.addEventListener('click', (e) => {
   const button = e.target.closest('button');
   if (button) { note('click', button.id); }
