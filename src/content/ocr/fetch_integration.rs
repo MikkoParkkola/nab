@@ -251,10 +251,11 @@ impl FetchOcrEnricher {
 
     /// The pointer file for `url`. It is keyed by the image URL alone, not by
     /// who asks: the stored text is what the image said when this machine last
-    /// downloaded it. That is acceptable because `nab fetch` downloads page
-    /// images without the browser cookies it sends for the page (they go on the
-    /// page request only), so a cached text never holds content that only a
-    /// login would show, and the 24 hour limit bounds how stale it can be.
+    /// downloaded it, and it answers any caller for 24 hours. The enricher does
+    /// not check which client downloaded the image, so a caller must pass one
+    /// that sends no login: `nab fetch` downloads page images without the
+    /// browser cookies it sends for the page (they go on the page request
+    /// only), so today no login-only text reaches this cache.
     fn url_ref_path(&self, url: &str) -> PathBuf {
         self.cache_dir
             .join(format!("url-{}.ref", hex_sha256(url.as_bytes())))
@@ -942,6 +943,11 @@ mod tests {
     async fn a_fresh_url_ref_answers_a_fetch_made_with_a_different_client() {
         let r = rig("hello", false).await;
         let first = r.fetch().await;
+        assert_eq!(
+            first.get(&r.url).map(String::as_str),
+            Some("hello"),
+            "the first fetch gave no text, so the comparison below proves nothing"
+        );
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::COOKIE,

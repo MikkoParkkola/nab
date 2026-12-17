@@ -219,8 +219,14 @@ fn serve_start_redirecting_to(reply: Vec<u8>) -> u16 {
                 let _ = stream.write_all(
                     b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
-            } else {
+            } else if raw.starts_with(b"GET /final ") {
                 let _ = stream.write_all(&reply);
+            } else {
+                // Any other path is a different answer, so a client that asked
+                // for the wrong place cannot pass on the reply.
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
             }
         }
     });

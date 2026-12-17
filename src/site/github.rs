@@ -633,8 +633,14 @@ mod tests {
                     let _ = stream.write_all(
                         b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     );
-                } else {
+                } else if raw.starts_with(b"GET /final ") {
                     let _ = stream.write_all(&reply);
+                } else {
+                    // Any other path is a different answer, so a client that
+                    // asked for the wrong place cannot pass on the reply.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
                 }
             }
         });
@@ -665,6 +671,8 @@ mod tests {
             let port = serve_readme_redirecting_to(reply);
             let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
             let url = format!("http://127.0.0.1:{port}/readme");
+            // The token is load-bearing: without one the read takes the
+            // anonymous route, which has no size cap (MIK-11461).
             let err = readme_get(&client, &url, Some(SENTINEL), |_| true)
                 .await
                 .expect_err("an incomplete answer is not a README");

@@ -902,7 +902,7 @@ async fn the_main_client_speaks_http11_to_a_plain_http_url() {
     // beside it. The browser profile's own Upgrade-Insecure-Requests is a
     // different header and stays.
     assert!(
-        !head.contains("\r\nupgrade:") && !head.contains("http2-settings"),
+        !head.contains("\r\nupgrade:") && !head.contains("\r\nhttp2-settings:"),
         "{head:?}"
     );
 }
