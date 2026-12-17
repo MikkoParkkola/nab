@@ -1,8 +1,8 @@
 //! MIK-11445: the page diff's memory must not grow with old x new paragraphs.
 //!
-//! Its own test binary, with a counting global allocator, and one test only:
-//! the count is the whole process's, so a second test running beside it
-//! would be measured too.
+//! Its own binary, because the allocator counts for the whole process:
+//! tests running side by side would be counted together. The long
+//! measurement is `#[ignore]`d and runs alone with `--ignored`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -94,4 +94,93 @@ fn a_ten_thousand_paragraph_diff_stays_under_64_megabytes() {
         "the diff held {} MB above the two pages",
         extra / (1024 * 1024)
     );
+}
+
+/// What a log line printed while `f` ran said, joined.
+fn logged(f: impl FnOnce()) -> String {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Sink;
+        fn make_writer(&'a self) -> Sink {
+            self.clone()
+        }
+    }
+
+    let sink = Sink::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(sink.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    let bytes = sink.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+/// The new page of a measurement shape: `identical` paragraphs (only the
+/// text's whitespace differs, so the quick whole-page check does not answer),
+/// `scattered` edits (every hundredth paragraph changed), or `distinct`.
+fn new_page(shape: &str, count: usize) -> String {
+    match shape {
+        "identical" => format!("{} ", page("old", count)),
+        "scattered" => (0..count)
+            .map(|i| {
+                if i % 100 == 0 {
+                    format!("edited paragraph number {i}.")
+                } else {
+                    format!("old paragraph number {i}.")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => page("new", count),
+    }
+}
+
+/// Measurement for MIK-11445, not a check: one line per size and shape with
+/// the seconds, the peak megabytes above the two pages, and whether the
+/// changed middle was left unaligned. It sets the alignment bound and fills
+/// the PR's table. Run it alone, in a release build:
+/// `cargo test --release --test diff_memory -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, not a check; run it by hand in a release build"]
+fn measure_the_diff_at_three_sizes_and_three_shapes() {
+    for count in [1_000, 10_000, 20_000, 100_000] {
+        for shape in ["identical", "scattered", "distinct"] {
+            let old = ContentSnapshot::new(
+                "https://example.com/",
+                &page("old", count),
+                SystemTime::UNIX_EPOCH,
+            );
+            let new = ContentSnapshot::new(
+                "https://example.com/",
+                &new_page(shape, count),
+                SystemTime::UNIX_EPOCH,
+            );
+
+            let baseline = COUNTING.live.load(Ordering::SeqCst);
+            COUNTING.peak.store(baseline, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            let mut sections = 0;
+            let log = logged(|| sections = compute_diff(&old, &new).sections.len());
+            let seconds = started.elapsed().as_secs_f64();
+            let megabytes = (COUNTING.peak.load(Ordering::SeqCst) - baseline) / (1024 * 1024);
+            let coarse = log.contains("too large for an exact comparison");
+            println!(
+                "{count:>7} paragraphs  {shape:<9}  {seconds:>8.3} s  {megabytes:>5} MB  \
+                 sections {sections:>6}  coarse {coarse}"
+            );
+        }
+    }
 }
