@@ -85,6 +85,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`NAB_SSRF_ALLOW_PRIVATE=1`, or an entry in `NAB_SSRF_ALLOWLIST`). A site on a
   loopback or link-local address is refused with no opt-in, as it is for a
   fetch (MIK-11427).
+- A login request through a `socks4://` or `socks5://` proxy (the client
+  resolves the name and sends the address), whether the proxy is explicit or
+  comes from the environment, now goes to the address nab approved: the name is
+  looked up once and the proxy is asked for that address, where before the
+  connection looked the name up a second time. A direct connection was already
+  pinned to the approved address and is unchanged. A proxy that resolves names
+  itself (`http://`, `https://`, `socks5h://`, `socks4a://`) is unchanged: nab
+  checks the name but cannot see the address the proxy dials. Through Tor, nab
+  checks only the URL's scheme and an IP-literal host; Tor resolves names and
+  nab does not check them. The first request of a login no longer blocks the
+  runtime while its name is looked up. A rule that asks for HTTP version
+  negotiation (`request.client = "standard"`) is not part of this change; it
+  follows in its own (MIK-11415).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
