@@ -102,8 +102,8 @@ fn form_headers(csrf: &str, content_type: Option<&str>) -> Vec<(String, String)>
 
 /// Initiate an archive request. Server enqueues; returns immediately.
 ///
-/// Returns `Ok(())` on a 2xx or 3xx. Returns `Err` for 4xx/5xx with the
-/// response body preview attached.
+/// Returns `Ok(())` on a 2xx or 3xx. Returns `Err` for 4xx/5xx with the status
+/// and the size of the body (never its text).
 ///
 /// Body shape: defaults to JSON `{"archiveType": "FAST_FILE_ONLY"|"ARCHIVE"}`
 /// based on the SPA-bundle clues in `/psettings/member-data`. As of 2026-04-25
@@ -141,13 +141,13 @@ pub async fn request_archive(
         return Ok(());
     }
 
-    let preview: String = resp.body.chars().take(400).collect();
+    // Status and size only: a server's error body can echo a token or a URL.
     bail!(
-        "data-export request returned HTTP {} (body preview: {}). \
+        "data-export request returned HTTP {} ({} bytes of body). \
          Body shape may have rotated. Capture via Chrome DevTools and pass \
          via --body-override.",
         resp.status.as_u16(),
-        preview
+        resp.body.len()
     )
 }
 
@@ -240,11 +240,10 @@ pub async fn poll_archive_status(
     .context("data-export status GET failed")?;
 
     if !resp.status.is_success() {
-        let preview: String = resp.body.chars().take(400).collect();
         bail!(
-            "data-export status returned HTTP {} (body preview: {})",
+            "data-export status returned HTTP {} ({} bytes of body)",
             resp.status.as_u16(),
-            preview
+            resp.body.len()
         );
     }
 
