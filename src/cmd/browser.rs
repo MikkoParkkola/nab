@@ -9,7 +9,7 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 
 use nab::render_session::{BrowserRenderOptions, PAGE_LOAD_TIMEOUT, RENDER_TIMEOUT, render};
 
-use super::output::{output_body, write_stdout_line};
+use super::output::{compact_line, output_body, write_stdout_line};
 use crate::OutputFormat;
 
 const DEFAULT_CDP_ENV: &str = "NAB_BROWSER_CDP_WS";
@@ -279,11 +279,7 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
     let out_path = cfg.output_file.as_deref();
     match cfg.format {
         OutputFormat::Compact => {
-            write_stdout_line(&format!(
-                "200 {}B {:.0}ms",
-                resp.html_bytes,
-                resp.elapsed.as_secs_f64() * 1000.0
-            ))?;
+            write_stdout_line(&compact_line(200, resp.html_bytes, resp.elapsed))?;
             output_body(resp.markdown, out_path, false, cfg.max_body)?;
         }
         OutputFormat::Json => {

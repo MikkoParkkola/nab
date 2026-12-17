@@ -160,8 +160,9 @@ pub fn truncate_text(text: &str, max: usize) -> String {
     }
 }
 
-/// The first line `--format compact` prints: status, response bytes and
-/// elapsed milliseconds, as `nab fetch` prints it (`200 1234B 57ms`).
+/// The first line of `--format compact`: status, response bytes and elapsed
+/// milliseconds (`200 1234B 57ms`). `nab fetch`, `nab browser` and `nab submit`
+/// all print it through this one function.
 pub(super) fn compact_line(status: u16, body_len: usize, elapsed: Duration) -> String {
     format!(
         "{status} {body_len}B {:.0}ms",
@@ -525,10 +526,10 @@ mod submit_format_tests {
 
     use super::{compact_line, json_document};
 
-    /// The text `nab fetch -f compact` prints for the same numbers (the format
-    /// string at src/cmd/fetch.rs, `print_output`): the two must not drift.
+    /// The text the compact line has always had (`nab fetch` printed it before
+    /// the three commands shared this function).
     #[test]
-    fn the_compact_line_is_the_line_fetch_prints() {
+    fn the_compact_line_is_the_text_fetch_always_printed() {
         assert_eq!(
             compact_line(200, 1234, Duration::from_millis(57)),
             "200 1234B 57ms"
