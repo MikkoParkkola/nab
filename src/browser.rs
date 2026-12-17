@@ -2563,6 +2563,18 @@ mod tests {
         );
     }
 
+    /// What the fake page's fill was handed as the planned submission.
+    #[cfg(feature = "browser")]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum HandedOver {
+        /// The fill was never called.
+        Never,
+        /// The fill was called with no planned submission (a form-less login).
+        NoSubmission,
+        /// The fill was called with this planned submission.
+        Submission(Submission),
+    }
+
     /// A page whose URL follows a script, so a test can change the document
     /// between the plan and the fill.
     #[cfg(feature = "browser")]
@@ -2574,8 +2586,8 @@ mod tests {
         plan: FillPlan,
         /// The outcome the page-side fill answers.
         outcome: FillOutcome,
-        /// The `expected` submission the fill was handed.
-        expected: std::sync::Mutex<Option<Option<Submission>>>,
+        /// What the fill was handed.
+        expected: std::sync::Mutex<HandedOver>,
     }
 
     #[cfg(feature = "browser")]
@@ -2595,7 +2607,7 @@ mod tests {
                     }),
                 },
                 outcome: FillOutcome::Clicked,
-                expected: std::sync::Mutex::new(None),
+                expected: std::sync::Mutex::new(HandedOver::Never),
             }
         }
 
@@ -2651,7 +2663,10 @@ mod tests {
             expected: Option<&Submission>,
         ) -> impl std::future::Future<Output = Result<FillOutcome>> {
             self.events.lock().unwrap().push("fill");
-            *self.expected.lock().unwrap() = Some(expected.cloned());
+            *self.expected.lock().unwrap() = match expected {
+                Some(submission) => HandedOver::Submission(submission.clone()),
+                None => HandedOver::NoSubmission,
+            };
             std::future::ready(Ok(self.outcome))
         }
     }
@@ -2682,11 +2697,7 @@ mod tests {
         let expected = page.expected.lock().unwrap().clone();
         assert_eq!(
             expected,
-            Some(Some(native(
-                "https://login.example.com/session",
-                "post",
-                ""
-            )))
+            HandedOver::Submission(native("https://login.example.com/session", "post", ""))
         );
     }
 
