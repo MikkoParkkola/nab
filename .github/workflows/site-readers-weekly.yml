@@ -13,8 +13,11 @@ name: site-readers-weekly
 # Readers that need a login (LinkedIn, Google Workspace, Instagram) are not
 # checked here: the test prints them as manual checks.
 #
-# The token holds `contents: read` for checkout and `issues: write` for the
-# reports. Run it by hand with "Run workflow".
+# Two jobs, so the job that runs repository test code cannot write issues:
+# `probe` holds `contents: read` only and passes the GitHub readers a
+# GITHUB_TOKEN (anonymous calls from a shared runner IP hit the rate limit and
+# answer HTTP 403); `report` holds `issues: write` and turns the uploaded
+# reports into issues. Run it by hand with "Run workflow".
 
 on:
   schedule:
@@ -30,13 +33,14 @@ concurrency:
 permissions: {}
 
 jobs:
-  check:
+  probe:
     name: Live check of the no-login site readers
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
-      issues: write
+    outputs:
+      test_status: ${{ steps.check.outputs.test_status }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -46,21 +50,56 @@ jobs:
 
       - name: Check every no-login reader against its known page
         id: check
-        # Below the job's 45 minutes, so the issue step still runs after a
-        # hung probe (and fails the job: no completion record).
+        # Below the job's 45 minutes, so the report job still runs after a
+        # hung probe (and fails: no completion record).
         timeout-minutes: 30
         continue-on-error: true
+        env:
+          # Read-only here: this job holds `contents: read` and nothing else.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "$RUNNER_TEMP/reader-reports"
           status=0
           NAB_READER_REPORT_DIR="$RUNNER_TEMP/reader-reports" \
             cargo test --locked --test site_readers_live -- --ignored --nocapture || status=$?
           echo "test_status=$status" >> "$GITHUB_OUTPUT"
+          # The test's own `complete` record is an empty file. This one is not,
+          # so the artifact is never empty and a missing artifact means the
+          # probe step did not run at all.
+          echo "$status" > "$RUNNER_TEMP/reader-reports/test-status"
+
+      - name: Keep the reports for the report job
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reader-reports
+          path: ${{ runner.temp }}/reader-reports
+          if-no-files-found: ignore
+          retention-days: 7
+
+  report:
+    name: One issue per broken reader
+    needs: probe
+    # Runs after a failed or cancelled probe too: a probe that broke must not
+    # look like a quiet week.
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      # Fails when the artifact is missing (the probe never got as far as
+      # writing reports), so a broken probe cannot look green.
+      - name: Fetch the reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reader-reports
+          path: ${{ runner.temp }}/reader-reports
 
       - name: One issue per broken reader
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TEST_STATUS: ${{ steps.check.outputs.test_status }}
+          TEST_STATUS: ${{ needs.probe.outputs.test_status }}
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/reader-reports"
