@@ -480,4 +480,77 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), Duration::ZERO);
     }
+
+    /// A listener standing in for the proxy that counts the connections made
+    /// to it and closes each at once.
+    async fn counting_proxy() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy address");
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        (addr, seen)
+    }
+
+    /// A manager whose requests go through `proxy`, under the default policy.
+    fn manager_through(proxy: std::net::SocketAddr) -> PrefetchManager {
+        PrefetchManager {
+            warmed: Arc::new(RwLock::new(HashSet::new())),
+            client: AcceleratedClient::new_guarded(
+                crate::ssrf::SsrfPolicy::deny_all(),
+                crate::http_client::Redirects::Follow,
+                &crate::http_client::Route::Proxy(format!("http://{proxy}")),
+            )
+            .expect("guarded client"),
+        }
+    }
+
+    /// MIK-11415: the first URL of a preconnect is checked before anything is
+    /// sent. A host the SSRF policy denies reaches the proxy never, whether it
+    /// is an address literal or a name the (test) lookup answers with a
+    /// private address. RED before: the HEAD goes out through the client's
+    /// bare `inner()` request, which checks redirect hops only.
+    #[tokio::test]
+    async fn preconnect_refuses_a_denied_first_url_on_a_proxy_route() {
+        crate::ssrf::test_lookup::register(
+            "internal-prefetch.test",
+            Duration::ZERO,
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5))],
+        );
+        for host in [
+            "http://10.0.0.1/",
+            "http://[::1]/",
+            "internal-prefetch.test",
+        ] {
+            let (proxy, seen) = counting_proxy().await;
+            let manager = manager_through(proxy);
+            let result = manager.preconnect(host).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(result.is_err(), "{host}: refused");
+            assert_eq!(
+                seen.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{host}: nothing reached the proxy"
+            );
+            assert!(!manager.is_warmed(host).await, "{host}: not marked warmed");
+        }
+    }
+
+    /// GUARD (green before and after): a first URL the policy allows still
+    /// goes to the proxy.
+    #[tokio::test]
+    async fn preconnect_sends_an_allowed_first_url_to_the_proxy() {
+        let (proxy, seen) = counting_proxy().await;
+        let manager = manager_through(proxy);
+        let _ = manager.preconnect("http://93.184.216.34/").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }
