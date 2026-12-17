@@ -64,7 +64,14 @@ pub(crate) fn html_type_keeping_charset(content_type: &str) -> String {
 /// A header that does not parse names no charset. A label in single quotes
 /// loses them (they are ordinary characters to the parser).
 fn charset_label(content_type: &str) -> Option<String> {
-    let media_type: mime::Mime = content_type.parse().ok()?;
+    let Ok(media_type) = content_type.parse::<mime::Mime>() else {
+        return content_type.split(';').skip(1).find_map(|parameter| {
+            let (name, value) = parameter.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("charset")
+                .then(|| value.trim().to_owned())
+        });
+    };
     let label = media_type.get_param(mime::CHARSET)?;
     Some(label.as_str().trim_matches('\'').trim().to_owned())
 }
