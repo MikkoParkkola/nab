@@ -151,15 +151,17 @@ fn run_login(bench: &Bench, args: &[&str]) -> Output {
 
 #[test]
 fn submit_1password_is_refused_before_any_request() {
-    let bench = site(&Arc::default());
-    let output = run(&bench, &["submit", FORM_URL, "--1password"]);
-    assert!(!output.status.success(), "{output:?}");
-    assert_eq!(warnings(&output), 1, "{}", stderr_of(&output));
-    assert!(
-        bench.requests().is_empty(),
-        "a request was sent: {:?}",
-        bench.requests()
-    );
+    for flag in ["--1password", "--op"] {
+        let bench = site(&Arc::default());
+        let output = run(&bench, &["submit", FORM_URL, flag]);
+        assert!(!output.status.success(), "{flag}: {output:?}");
+        assert_eq!(warnings(&output), 1, "{flag}: {}", stderr_of(&output));
+        assert!(
+            bench.requests().is_empty(),
+            "{flag}: a request was sent: {:?}",
+            bench.requests()
+        );
+    }
 }
 
 #[test]
@@ -168,14 +170,7 @@ fn submit_cookies_with_a_browser_name_warns_once_and_still_submits() {
     let bench = site(&bodies);
     let output = run(
         &bench,
-        &[
-            "submit",
-            FORM_URL,
-            "--cookies",
-            "brave",
-            "--field",
-            "email=ada",
-        ],
+        &["submit", FORM_URL, "-c", "brave", "--field", "email=ada"],
     );
     assert!(output.status.success(), "{output:?}");
     assert_eq!(warnings(&output), 1, "{}", stderr_of(&output));
@@ -189,14 +184,7 @@ fn submit_format_other_than_full_warns_once_and_still_submits() {
     let bench = site(&bodies);
     let output = run(
         &bench,
-        &[
-            "submit",
-            FORM_URL,
-            "--cookies",
-            "none",
-            "--format",
-            "compact",
-        ],
+        &["submit", FORM_URL, "--cookies", "none", "-f", "compact"],
     );
     assert!(output.status.success(), "{output:?}");
     assert_eq!(warnings(&output), 1, "{}", stderr_of(&output));
@@ -219,19 +207,44 @@ fn submit_with_the_default_values_says_nothing() {
     }
 }
 
-#[test]
-fn login_headers_and_format_each_warn_once() {
+/// What `cmd_login` itself says when it stops (1Password is not on the PATH):
+/// the lines about 1Password, without the warnings in front of them.
+fn login_error(output: &Output) -> String {
+    stderr_of(output)
+        .lines()
+        .filter(|line| line.contains("1Password") || line.contains("op account add"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `login URL <option>` warns once, names the option, and then ends exactly
+/// where `login URL` ends: the same `cmd_login` error and the same exit code.
+fn login_option_warns_and_continues_unchanged(option: &[&str], named: &str) {
     let bench = site(&Arc::default());
-    let output = run_login(
-        &bench,
-        &["login", FORM_URL, "--headers", "--format", "json"],
-    );
-    let stderr = stderr_of(&output);
-    assert_eq!(warnings(&output), 2, "{stderr}");
+    let base = run_login(&bench, &["login", FORM_URL]);
+    let mut args = vec!["login", FORM_URL];
+    args.extend_from_slice(option);
+    let with = run_login(&bench, &args);
+    assert_eq!(warnings(&base), 0, "{}", stderr_of(&base));
+    assert_eq!(warnings(&with), 1, "{}", stderr_of(&with));
+    assert!(stderr_of(&with).contains(named), "{}", stderr_of(&with));
     assert!(
-        stderr.contains("--headers") && stderr.contains("--format"),
-        "{stderr}"
+        login_error(&base).contains("1Password CLI not available"),
+        "login was not entered: {}",
+        stderr_of(&base)
     );
+    assert_eq!(login_error(&with), login_error(&base), "{args:?}");
+    assert_eq!(with.status.code(), base.status.code(), "{args:?}");
+}
+
+#[test]
+fn login_headers_warns_once_and_continues_unchanged() {
+    login_option_warns_and_continues_unchanged(&["-H"], "--headers");
+}
+
+#[test]
+fn login_format_other_than_full_warns_once_and_continues_unchanged() {
+    login_option_warns_and_continues_unchanged(&["-f", "json"], "--format");
 }
 
 #[test]
@@ -239,4 +252,9 @@ fn login_with_the_default_values_says_nothing() {
     let bench = site(&Arc::default());
     let output = run_login(&bench, &["login", FORM_URL, "--format", "full"]);
     assert_eq!(warnings(&output), 0, "{}", stderr_of(&output));
+    assert!(
+        login_error(&output).contains("1Password CLI not available"),
+        "login was not entered: {}",
+        stderr_of(&output)
+    );
 }

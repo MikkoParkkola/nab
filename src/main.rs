@@ -605,7 +605,7 @@ enum Commands {
         #[arg(long)]
         csrf_from: Option<String>,
 
-        /// Use cookies from browser (auto, brave, chrome, firefox, safari, edge). Use 'none' to disable. (not supported yet: a browser name is ignored with a warning)
+        /// Not supported yet: no browser cookies are sent; auto and none are accepted silently, any other value warns.
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
@@ -1377,7 +1377,7 @@ async fn run_cli() -> Result<()> {
                     anyhow::bail!("--1password is {NOT_YET}");
                 }
                 if !matches!(cookies.to_ascii_lowercase().as_str(), "auto" | "none") {
-                    warn_not_yet(&format!("--cookies {cookies}"));
+                    warn_not_yet("--cookies");
                 }
                 if !matches!(format, OutputFormat::Full) {
                     warn_not_yet("--format");
