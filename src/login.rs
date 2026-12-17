@@ -994,27 +994,23 @@ fn ensure_same_host(login_url: &str, action_url: &str, transport: SecretTranspor
 /// puts in a form action or a redirect can hold a session token, and a log
 /// line must not carry it.
 fn bare_url(url: &str) -> String {
-    match url::Url::parse(url) {
-        Ok(mut parsed) => {
-            parsed.set_query(None);
-            parsed.set_fragment(None);
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            parsed.to_string()
-        }
-        // A relative action: its path, and for a `//host` one no user info.
-        Err(_) => {
-            let bare = url.split(['?', '#']).next().unwrap_or_default();
-            match bare.strip_prefix("//") {
-                Some(rest) => {
-                    let end = rest.find('/').unwrap_or(rest.len());
-                    let host = rest[..end].rsplit('@').next().unwrap_or_default();
-                    format!("//{host}{}", &rest[end..])
-                }
-                None => bare.to_owned(),
-            }
-        }
+    if let Ok(mut parsed) = url::Url::parse(url) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        parsed.set_username("").ok();
+        parsed.set_password(None).ok();
+        return parsed.into();
     }
+    // Not absolute (a relative or `//host` action): keep the path, and for
+    // `//host` drop what stands before an `@`.
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let Some(after_slashes) = path.strip_prefix("//") else {
+        return path.to_owned();
+    };
+    let slash = after_slashes.find('/').unwrap_or(after_slashes.len());
+    let (authority, rest) = after_slashes.split_at(slash);
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    format!("//{host}{rest}")
 }
 
 /// Extract origin (scheme + host) from URL for CSRF protection
