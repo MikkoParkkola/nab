@@ -114,7 +114,13 @@ async fn a_failed_file_delete_leaves_the_watch_registered() {
     let dir = tempfile::tempdir().unwrap();
     let mgr = manager(&dir);
     let w = watch("stuck001", "https://x.test/s");
-    mgr.watches.write().await.insert(w.id.clone(), w.clone());
+    mgr.watches.write().await.insert(
+        w.id.clone(),
+        super::Tracked {
+            watch: w.clone(),
+            version: String::new(),
+        },
+    );
     // A directory where the file should be: the delete cannot succeed.
     std::fs::create_dir(dir.path().join("stuck001.json")).unwrap();
 

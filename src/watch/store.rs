@@ -67,20 +67,35 @@ impl Store {
         self.dir.join("snapshots")
     }
 
-    /// The token of `watch`'s file, when the file still holds exactly `watch`.
-    /// One read gives both, so a caller's stale copy never takes a newer token.
-    pub(super) fn version_for(&self, watch: &Watch) -> Result<String> {
-        Ok(self.version_of(&watch.id))
+    /// Every readable watch file with its token, for a manager's start. A
+    /// file that cannot be read or parsed is skipped; the strict scan under
+    /// the lock names it when it matters.
+    pub(super) fn load_readable(&self) -> Vec<Versioned> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| is_watch_file(path))
+            .filter_map(|path| read_watch(&path).ok().flatten())
+            .collect()
     }
 
-    /// The token a watch's file carries now ("" when absent or unreadable),
-    /// read without the lock: a caller that starts a poll notes it, and the
-    /// commit later compares it under the lock.
-    pub(super) fn version_of(&self, id: &str) -> String {
-        read_watch(&watch_file(&self.dir, id))
-            .ok()
-            .flatten()
-            .map_or_else(String::new, |(_, version)| version)
+    /// The token of `watch`'s file, when the file still holds exactly `watch`.
+    /// One read gives both, so a caller's stale copy never takes a newer token.
+    /// Read without the lock: a caller that starts a poll notes the token, and
+    /// the commit later compares it under the lock.
+    pub(super) fn version_for(&self, watch: &Watch) -> Result<String> {
+        let path = watch_file(&self.dir, &watch.id);
+        let Some((stored, version)) = read_watch(&path)? else {
+            bail!("watch '{}' is not in the store (removed?)", watch.id);
+        };
+        let same = serde_json::to_value(&stored)? == serde_json::to_value(watch)?;
+        if !same {
+            bail!("watch '{}' changed since it was read", watch.id);
+        }
+        Ok(version)
     }
 
     /// Take the lock, waiting at most what `budget` has left. Once the budget is
@@ -314,6 +329,13 @@ struct StoredRef<'a> {
 /// A fresh random version token: 128 random bits as hex.
 pub(super) fn new_version() -> String {
     uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// A watch file is `<id>.json`, the extension in any case (as the base loader
+/// reads it).
+fn is_watch_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
 /// A body file name is the 64-hex SHA-256 of its bytes.

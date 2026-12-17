@@ -210,7 +210,6 @@ fn a_file_written_before_the_token_existed_loads_with_an_empty_version() {
         .remove(0);
     assert_eq!(loaded.url, old.url);
     assert_eq!(version, "", "no token yet");
-    assert_eq!(store.version_of("eeee0001"), "");
 }
 
 #[test]

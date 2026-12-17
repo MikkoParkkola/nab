@@ -73,8 +73,13 @@ async fn register(mgr: &WatchManager, w: &Watch) -> String {
         .unwrap()
         .create(w, None)
         .unwrap();
-    mgr.watches.write().await.insert(w.id.clone(), w.clone());
-    mgr.versions().insert(w.id.clone(), version.clone());
+    mgr.watches.write().await.insert(
+        w.id.clone(),
+        crate::watch::Tracked {
+            watch: w.clone(),
+            version: version.clone(),
+        },
+    );
     version
 }
 
@@ -162,7 +167,13 @@ async fn a_failed_save_lets_the_robots_warning_be_reported_again() {
     std::fs::write(&blocked, b"in the way").unwrap();
     let mgr = WatchManager::with_storage_dir(blocked).unwrap();
     let w = watch("robots99");
-    mgr.watches.write().await.insert(w.id.clone(), w.clone());
+    mgr.watches.write().await.insert(
+        w.id.clone(),
+        crate::watch::Tracked {
+            watch: w.clone(),
+            version: String::new(),
+        },
+    );
     let url = "https://x.test/private";
 
     let first = handle_robots_skip(w.clone(), url, Reason::Disallowed);
