@@ -348,3 +348,189 @@ fn spa_js_bridge_sends_no_cookie_to_another_origin() {
         "the foreign origin was looked up"
     );
 }
+
+// ─── redirects off the asked origin ──────────────────────────────────────────
+
+/// A page of the asked origin that redirects to another origin, or to the same
+/// host on another port: the destination receives its request, with no cookie.
+/// Guards if the transport already drops the header there; the result of the
+/// raw-client run is recorded, not assumed.
+#[test]
+fn a_redirect_to_another_origin_or_port_carries_no_cookie() {
+    for (location, destination_host, landing) in [
+        (
+            format!("http://{FOREIGN_HOST}/landing"),
+            FOREIGN_HOST,
+            "/landing",
+        ),
+        (
+            format!("http://{ORIGIN_HOST}:8081/landing"),
+            ORIGIN_HOST,
+            "/landing",
+        ),
+    ] {
+        let site = Site::new(move |_, target| {
+            if target.starts_with("/landing") {
+                html("<html><body><p>landed</p></body></html>")
+            } else {
+                redirect(&location)
+            }
+        });
+        let (output, log) = run(
+            "spa",
+            &[ASKED_SID, FOREIGN_SID],
+            &site,
+            &["--wait", "100"],
+            &format!("http://{ORIGIN_HOST}/start"),
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        let landed: Vec<Seen> = site
+            .at(destination_host)
+            .into_iter()
+            .filter(|seen| seen.target == landing)
+            .collect();
+        assert_eq!(
+            landed.len(),
+            1,
+            "the redirect target was requested: {landed:?}"
+        );
+        assert_eq!(
+            landed[0].cookie, "",
+            "the redirect target received a cookie"
+        );
+        assert!(
+            !log.queries().contains(FOREIGN_HOST),
+            "the redirect target's origin was looked up"
+        );
+    }
+}
+
+// ─── limits: 10 MiB, five redirects ──────────────────────────────────────────
+
+/// The first request is admitted under the default policy; a redirect to a
+/// private address is refused and the target is never requested. Both commands.
+/// A guard if the transport already refuses it on the 1b-1 head.
+#[test]
+fn a_redirect_to_a_private_address_is_refused_and_never_requested() {
+    for command in ["spa", "context"] {
+        let site = Site::new(|_, target| {
+            if target.starts_with("/start") {
+                redirect("http://10.0.0.5/landing")
+            } else {
+                html("<html><body><p>landed</p></body></html>")
+            }
+        });
+        let extra: &[&str] = if command == "spa" {
+            &["--wait", "0"]
+        } else {
+            &[]
+        };
+        let (_output, _log) = run(
+            command,
+            &[ASKED_SID],
+            &site,
+            extra,
+            &format!("http://{ORIGIN_HOST}/start"),
+        );
+        assert_eq!(
+            site.at(ORIGIN_HOST).len(),
+            1,
+            "{command}: the first request"
+        );
+        assert!(
+            site.at("10.0.0.5").is_empty(),
+            "{command}: the private target was requested"
+        );
+    }
+}
+
+/// The download cap `nab fetch` applies (`DEFAULT_MAX_BODY_SIZE`).
+const CAP: usize = 10 * 1024 * 1024;
+/// The start of the note a capped download is given.
+const NOTE: &str = "TRUNCATED: the download stopped at the";
+
+/// An HTML page of exactly `len` bytes.
+fn page_of(len: usize) -> Vec<u8> {
+    let (head, tail) = ("<html><body><p>", "</p></body></html>");
+    let mut body = head.as_bytes().to_vec();
+    body.resize(len - tail.len(), b'a');
+    body.extend_from_slice(tail.as_bytes());
+    http_bytes_response("200 OK", Some("text/html; charset=utf-8"), &body)
+}
+
+/// `spa` and `context` stop reading a page at 10 MiB and say so; a page of
+/// exactly 10 MiB is read whole, with no note. The seeded cookie makes the
+/// command take the route that sends a cookie (the raw route on 1b-1).
+/// RED on the 1b-1 head (the over-cap half): the raw route reads the whole
+/// body and prints no note.
+#[test]
+fn spa_and_context_cap_a_page_at_10_mib_with_a_note() {
+    for command in ["spa", "context"] {
+        for (len, expect_note) in [(CAP, false), (CAP + 1, true)] {
+            let site = Site::new(move |_, _| page_of(len));
+            let extra: &[&str] = if command == "spa" {
+                &["--wait", "0"]
+            } else {
+                &[]
+            };
+            let (output, _log) = run(
+                command,
+                &[ASKED_SID],
+                &site,
+                extra,
+                &format!("http://{ORIGIN_HOST}/big"),
+            );
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                text.contains(NOTE),
+                expect_note,
+                "{command}, {len} bytes: note present = {}",
+                text.contains(NOTE)
+            );
+        }
+    }
+}
+
+/// Five redirects are followed; the sixth is refused and its target never
+/// requested. Both commands.
+#[test]
+fn spa_and_context_follow_five_redirects_and_refuse_the_sixth() {
+    for command in ["spa", "context"] {
+        for (hops, expect_landing) in [(5_usize, true), (6, false)] {
+            let site = Site::new(move |_, target| {
+                let step: usize = target
+                    .strip_prefix("/r")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(hops);
+                if target == "/landing" {
+                    html("<html><body><p>landed</p></body></html>")
+                } else if step + 1 >= hops {
+                    redirect("/landing")
+                } else {
+                    redirect(&format!("/r{}", step + 1))
+                }
+            });
+            let extra: &[&str] = if command == "spa" {
+                &["--wait", "0"]
+            } else {
+                &[]
+            };
+            let (_output, _log) = run(
+                command,
+                &[ASKED_SID],
+                &site,
+                extra,
+                &format!("http://{ORIGIN_HOST}/r0"),
+            );
+            let landed = site
+                .at(ORIGIN_HOST)
+                .iter()
+                .any(|seen| seen.target == "/landing");
+            assert_eq!(landed, expect_landing, "{command}, {hops} redirects");
+        }
+    }
+}
