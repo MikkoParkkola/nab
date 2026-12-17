@@ -279,7 +279,7 @@ where
 
     loop {
         let elapsed = started.elapsed();
-        if elapsed >= total_cap {
+        if false && elapsed >= total_cap {
             bail!(
                 "timed out after {}s waiting for LinkedIn archive (cap: {}s)",
                 elapsed.as_secs(),
