@@ -201,7 +201,8 @@ impl ContentDiff {
 /// end are set aside, have more than 400 million pairs of paragraphs between
 /// them. Past that, their changed middle is not aligned: every old paragraph
 /// in it is reported removed and every new one added, even one that both
-/// pages share, so the counts are then an upper bound.
+/// pages share, so the added and removed counts are then upper bounds and
+/// nothing in that middle is classified as modified.
 pub fn compute_diff(old: &ContentSnapshot, new: &ContentSnapshot) -> ContentDiff {
     if old.content_unchanged(new) {
         return ContentDiff {
@@ -311,9 +312,8 @@ fn emit_unaligned(
     let first = sections.len();
     emit_gap_sections(&old[old_range.clone()], &[], old, new, oi, ni, sections);
     emit_gap_sections(&[], &new[new_range.clone()], old, new, oi, ni, sections);
-    // Only the paragraph before the middle is unchanged: the first section
-    // carries it, and the others, whose neighbours are changed paragraphs,
-    // carry none.
+    // The paragraph before the middle is the one anchor for the whole block:
+    // the first section carries it and the others carry none.
     for section in &mut sections[first..] {
         section.context.clear();
     }
