@@ -1361,11 +1361,10 @@ impl AcceleratedClient {
         Ok(response)
     }
 
-    /// Fetch and return body as string
+    /// Fetch and return body as string, refusing a body over the size cap
     pub async fn fetch_text(&self, url: &str) -> Result<String> {
         let response = self.fetch(url).await?;
-        let text = response.text().await?;
-        Ok(text)
+        read_text_capped(response).await
     }
 
     /// Get current browser profile
@@ -2926,22 +2925,44 @@ impl std::error::Error for BodyTooLarge {}
 
 /// The body of `response` under the size cap; a longer body is refused with
 /// [`BodyTooLarge`]. A read error carries no URL, which may hold a form's
-/// fields or a token.
-// MIK-11469 enabling step: reads the whole body, as before, until the fix.
-#[allow(dead_code)]
+/// fields or a token. The body is counted as it arrives: a body with no
+/// `Content-Length` that never ends is refused at the cap, not waited for.
 pub(crate) async fn read_bytes_capped(response: Response) -> Result<Bytes> {
-    Ok(response
-        .bytes()
+    let (body, truncated) = read_body_capped(response, DEFAULT_MAX_BODY_SIZE)
+        .await
+        .map_err(without_url)?;
+    if truncated {
+        return Err(BodyTooLarge {
+            cap: DEFAULT_MAX_BODY_SIZE,
+        }
+        .into());
+    }
+    Ok(body)
+}
+
+/// [`read_bytes_capped`] decoded as `Response::text` decoded it: by the
+/// charset of the `Content-Type`, UTF-8 when it names none. The headers are
+/// taken before the body is consumed: the decode needs them.
+pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = read_bytes_capped(response).await?;
+    let mut rebuilt = http::Response::new(body);
+    *rebuilt.status_mut() = status;
+    *rebuilt.headers_mut() = headers;
+    Ok(Response::from(rebuilt)
+        .text()
         .await
         .map_err(reqwest::Error::without_url)?)
 }
 
-/// [`read_bytes_capped`] decoded as `Response::text` decoded it: by the
-/// charset of the `Content-Type`, UTF-8 when it names none.
-// MIK-11469 enabling step: reads the whole body, as before, until the fix.
-#[allow(dead_code)]
-pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
-    Ok(response.text().await.map_err(reqwest::Error::without_url)?)
+/// `error` with the request URL taken out of a `reqwest::Error` at its head
+/// (the URL may hold a form's fields or a token); any other error unchanged.
+fn without_url(error: anyhow::Error) -> anyhow::Error {
+    match error.downcast::<reqwest::Error>() {
+        Ok(error) => error.without_url().into(),
+        Err(error) => error,
+    }
 }
 
 impl Default for AcceleratedClient {

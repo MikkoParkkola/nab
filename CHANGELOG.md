@@ -269,6 +269,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   message a redirected README already gave, naming the origin; it was returned
   as the README when no token was set. A README is read as UTF-8 on every
   route (MIK-11461).
+- `nab login`, the Next.js script recovery of a page, and the library's
+  `fetch_text` (and so the oEmbed, LessWrong, Hacker News and MCP
+  active-reading fetches that use it) now stop at the 10 MiB size cap that a
+  fetch applies. A login page or reply, or a text answer, larger than that is
+  an error that names the cap; the Next.js recovery treats it as a failed
+  read. Before, the whole body was read into memory. A body under the cap reads
+  as before, charset included (MIK-11469, first part).
 - A resolver that answers slowly or never no longer freezes the process during
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does

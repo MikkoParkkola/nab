@@ -8,7 +8,7 @@ use tracing::{debug, info, warn};
 
 use crate::auth::{Credential, HostCheck, OnePasswordAuth, OtpRetriever, SavedLogin, host_of};
 use crate::form::{Form, PasswordInput};
-use crate::http_client::AcceleratedClient;
+use crate::http_client::{AcceleratedClient, read_text_capped};
 use crate::js_engine::JsEngine;
 
 /// Login flow orchestrator
@@ -104,7 +104,7 @@ impl LoginFlow {
         let page = fetch_checked(&self.client, url, RedirectScope::AnyOrigin).await?;
         let (response, transport) = (page.response, page.transport);
         let page_url = response.url().to_string();
-        let page_html = response.text().await?;
+        let page_html = read_text_capped(response).await?;
 
         // Step 2: Detect CAPTCHA / SPA before form detection
         let captcha = Self::detect_captcha(&page_html);
@@ -276,7 +276,7 @@ impl LoginFlow {
 
         let mut final_url = response.url().to_string();
         let status = response.status();
-        let mut body = response.text().await?;
+        let mut body = read_text_capped(response).await?;
         ensure_accepted(status, &body)?;
 
         // Step 6: An MFA challenge comes first; whatever the URL says, a page
@@ -442,7 +442,7 @@ impl LoginFlow {
 
         let final_url = response.url().to_string();
         let status = response.status();
-        let body = response.text().await?;
+        let body = read_text_capped(response).await?;
         check_mfa_reply(status, &body)?;
         Ok((final_url, body))
     }
