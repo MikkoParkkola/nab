@@ -2717,7 +2717,7 @@ async fn another_rules_auth_is_kept_off_the_redirect_too() {
 #[tokio::test]
 async fn a_rule_that_sets_its_own_host_header_gets_no_github_token() {
     let (port, seen) = serve_redirect_then_ok().await;
-    let client = AcceleratedClient::new().unwrap();
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
     let p = auth_provider("headers = { \"Host\" = \"elsewhere.example\" }");
     credentialed_fetch_with(&p, port, &client, true, |_| true)
         .await

@@ -357,7 +357,8 @@ async fn a_cookie_beside_a_credential_follows_only_on_the_same_origin() {
     );
 
     let (other_port, other_seen) = serve(200, String::new());
-    let (port, _) = serve(302, format!("http://127.0.0.1:{other_port}/final"));
+    // Bound, not `_`: dropping the fixture stops its server.
+    let (port, _first) = serve(302, format!("http://127.0.0.1:{other_port}/final"));
     let url = format!("http://127.0.0.1:{port}/start");
     let _ = rule(Kind::Primary, Source::Literal)
         .extract_with(&url, &client, Some(cookie), None, None, |_| true)
