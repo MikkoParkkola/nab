@@ -125,39 +125,45 @@ pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
         diag!("🍪 Loading cookies for {domain}");
     }
 
-    let profile = client.profile().await;
     let start = Instant::now();
 
-    let response = if cookie_header.is_empty() {
-        client.fetch(&cfg.url).await?
-    } else {
-        client
-            .inner()
-            .get(&cfg.url)
-            .header("Cookie", &cookie_header)
-            .headers(profile.to_headers())
-            .send()
-            .await?
-    };
-
-    let html = response.text().await?;
+    // One checked GET: the policy on every hop, five redirects, 10 MiB.
+    let response = super::get_checked(&client, &cfg.url, &cookie_header).await?;
+    if let Some(note) = response.cap_note() {
+        diag!("⚠️  {note}");
+    }
+    let html = response.text_lossy();
     let elapsed = start.elapsed();
+
+    // The page is what the request landed on. When a redirect took it to another
+    // origin than the one the user asked for, nothing it names (an endpoint,
+    // a script's fetch) gets a cookie of the asked origin; relative endpoints
+    // and the script's base are the landing's own.
+    let landed_elsewhere = match url::Url::parse(&cfg.url) {
+        Ok(asked) => asked.origin() != response.url.origin(),
+        Err(_) => true,
+    };
+    let page_cfg = SpaConfig {
+        url: response.url.to_string(),
+        cookies: if landed_elsewhere {
+            "none".to_owned()
+        } else {
+            cfg.cookies.clone()
+        },
+        ..cfg.clone()
+    };
+    let page_cookie_header = if landed_elsewhere {
+        String::new()
+    } else {
+        cookie_header
+    };
 
     diag!("🕸️  Extracting SPA data from: {}", cfg.url);
 
     let mut found_data = false;
 
     // STEP 0: Try static API discovery first (fastest path ~50ms)
-    try_api_discovery(
-        &client,
-        &html,
-        &cookie_header,
-        &profile,
-        elapsed,
-        &mut found_data,
-        cfg,
-    )
-    .await?;
+    try_api_discovery(&client, &html, elapsed, &mut found_data, &page_cfg).await?;
 
     // STEP 1: Try embedded JSON extraction (fast path ~100ms)
     if !found_data {
@@ -170,7 +176,7 @@ pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
 
     // STEP 2: Fall back to full JavaScript execution
     if !found_data {
-        try_javascript_extraction(&html, &cookie_header, elapsed, cfg).await?;
+        try_javascript_extraction(&html, &page_cookie_header, elapsed, &page_cfg).await?;
     }
 
     Ok(())
@@ -180,8 +186,6 @@ pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
 async fn try_api_discovery(
     client: &AcceleratedClient,
     html: &str,
-    cookie_header: &str,
-    profile: &nab::fingerprint::BrowserProfile,
     elapsed: Duration,
     found_data: &mut bool,
     cfg: &SpaConfig,
@@ -239,7 +243,7 @@ async fn try_api_discovery(
             diag!("🌐 Trying endpoint: {shown_url}");
         }
 
-        let fetch_result = fetch_json_endpoint(client, &endpoint_url, cookie_header, profile).await;
+        let fetch_result = fetch_json_endpoint(client, &endpoint_url, cfg).await;
 
         if let Ok(data) = fetch_result {
             diag!(
@@ -264,26 +268,22 @@ fn score_discovered_endpoint(api_discovery: &ApiDiscovery, endpoint: &nab::ApiEn
     score
 }
 
-/// Fetch a single endpoint and parse its response as JSON.
+/// Fetch a single endpoint and parse its response as JSON. The cookie is
+/// looked up for this endpoint's own URL, and only when it is on the origin the
+/// user asked for; an endpoint the page names on another origin gets none.
 async fn fetch_json_endpoint(
     client: &AcceleratedClient,
     url: &str,
-    cookie_header: &str,
-    profile: &nab::fingerprint::BrowserProfile,
+    cfg: &SpaConfig,
 ) -> Result<serde_json::Value> {
-    let resp = if cookie_header.is_empty() {
-        client.fetch(url).await?
-    } else {
-        client
-            .inner()
-            .get(url)
-            .header("Cookie", cookie_header)
-            .headers(profile.to_headers())
-            .send()
-            .await?
-    };
+    let cookie_header = super::cookie_header_for_destination(&cfg.cookies, url, &cfg.url);
+    let resp = super::get_checked(client, url, &cookie_header).await?;
+    // A body cut at the cap is not JSON: say why, not only that it failed to parse.
+    if let Some(note) = resp.cap_note() {
+        diag!("⚠️  {note}");
+    }
 
-    let text = resp.text().await?;
+    let text = resp.text_lossy();
     let data = serde_json::from_str::<serde_json::Value>(&text)?;
 
     if data.is_object() || data.is_array() {
@@ -293,17 +293,12 @@ async fn fetch_json_endpoint(
     }
 }
 
-/// Resolve an endpoint path to an absolute URL, returning `None` for relative non-root paths.
+/// Resolve an endpoint to an absolute http(s) URL against the page's URL, as a
+/// browser would: absolute, root-relative, path-relative and scheme-relative
+/// forms all join; anything that does not (or is not http or https) is `None`.
 fn resolve_endpoint_url(endpoint: &str, page_url: &str) -> Option<String> {
-    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-        Some(endpoint.to_string())
-    } else if endpoint.starts_with('/') {
-        url::Url::parse(page_url)
-            .ok()
-            .map(|u| format!("{}{}", u.origin().unicode_serialization(), endpoint))
-    } else {
-        None
-    }
+    let joined = url::Url::parse(page_url).ok()?.join(endpoint).ok()?;
+    matches!(joined.scheme(), "http" | "https").then(|| joined.to_string())
 }
 
 /// Execute inline scripts in the page and probe known SPA globals.
@@ -326,6 +321,17 @@ async fn try_javascript_extraction(
     .context("JavaScript extraction task failed")?
 }
 
+/// The script that sets where the page "is". Both values are server-chosen (the
+/// landing URL of a redirect), so each goes in as a JSON string literal, never
+/// quoted by hand.
+fn page_location_script(url: &str, domain: &str) -> Result<String> {
+    Ok(format!(
+        "window.location.href = {}; window.location.hostname = {};",
+        serde_json::to_string(url)?,
+        serde_json::to_string(domain)?
+    ))
+}
+
 fn try_javascript_extraction_blocking(
     html: &str,
     cookie_header: &str,
@@ -336,9 +342,11 @@ fn try_javascript_extraction_blocking(
     let mut found_data = false;
 
     let domain = super::extract_domain(&cfg.url);
+    // The page's own URL, whole: relative requests of its scripts join to it,
+    // and the bridge's cookie goes to its origin only.
     let base_url = url::Url::parse(&cfg.url)
         .ok()
-        .map(|u| u.origin().unicode_serialization())
+        .map(|u| u.to_string())
         .unwrap_or_default();
 
     let js_engine = JsEngine::new()?;
@@ -353,10 +361,7 @@ fn try_javascript_extraction_blocking(
     inject_fetch_sync(js_engine.context(), fetch_client.clone())?;
 
     js_engine.set_global("__PAGE_URL__", &cfg.url)?;
-    js_engine.eval(&format!(
-        "window.location.href = '{}'; window.location.hostname = '{domain}';",
-        cfg.url
-    ))?;
+    js_engine.eval(&page_location_script(&cfg.url, &domain)?)?;
 
     let scripts_executed = execute_inline_scripts(html, &js_engine, cfg.show_console)?;
     diag!("✅ Executed {scripts_executed} inline scripts");
@@ -757,6 +762,41 @@ fn print_structure(value: &serde_json::Value, max_depth: usize, depth: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A landing URL with a quote and a backslash stays one string literal: it
+    /// cannot close the literal and run code, and it reads back as the URL.
+    #[test]
+    fn the_landing_url_goes_into_the_script_as_one_string_literal() {
+        let url = r"https://h.example/it's\a?x=');alert(1);//";
+        let script = page_location_script(url, "h.example").unwrap();
+        let literal = serde_json::to_string(url).unwrap();
+        assert_eq!(
+            script,
+            format!("window.location.href = {literal}; window.location.hostname = \"h.example\";")
+        );
+        // Read back, the literal is exactly the URL.
+        assert_eq!(serde_json::from_str::<String>(&literal).unwrap(), url);
+        assert!(!script.contains("href = 'https"), "{script}");
+    }
+
+    /// Endpoints join to the landing URL as a browser joins them.
+    #[test]
+    fn endpoints_resolve_against_the_whole_page_url() {
+        let page = "https://a.example/app/page?x=1";
+        for (endpoint, expected) in [
+            ("/api/x", Some("https://a.example/api/x")),
+            ("api/x", Some("https://a.example/app/api/x")),
+            ("//b.example/api/x", Some("https://b.example/api/x")),
+            ("https://c.example/a", Some("https://c.example/a")),
+            ("javascript:alert(1)", None),
+        ] {
+            assert_eq!(
+                resolve_endpoint_url(endpoint, page).as_deref(),
+                expected,
+                "{endpoint}"
+            );
+        }
+    }
 
     /// Clean data comes back unchanged, whatever its shape.
     #[test]

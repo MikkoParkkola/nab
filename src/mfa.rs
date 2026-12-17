@@ -560,6 +560,54 @@ mod tests {
         assert!(write_prompt(&mut Full, "example.com", "x", 1).is_err());
     }
 
+    const CHILD_MARK: &str = "NAB_MFA_PROMPT_CHILD";
+    const CHILD_TEST: &str = "mfa::tests::the_prompt_child_asks_for_a_code";
+
+    /// Runs only inside the child process of the test below: asks for a code
+    /// the way a login does, reading the answer from the child's stdin.
+    #[test]
+    fn the_prompt_child_asks_for_a_code() {
+        if std::env::var_os(CHILD_MARK).is_none() {
+            return;
+        }
+        let asked = MfaHandler::new().terminal_prompt("child.example", "Approve it");
+        assert_eq!(asked.expect("prompt").as_deref(), Some("123456"));
+    }
+
+    /// The 2FA prompt is for a person: it goes to stderr and never into
+    /// stdout, which carries the data (`nab ... | jq`).
+    #[test]
+    fn the_prompt_goes_to_stderr_never_stdout() {
+        use std::process::Stdio;
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .args([CHILD_TEST, "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD_MARK, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the test binary");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"123456\n")
+            .expect("answer the prompt");
+        let out = child.wait_with_output().expect("child output");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stdout}{stderr}");
+        assert!(
+            stderr.contains("2FA required for child.example"),
+            "{stderr}"
+        );
+        assert!(
+            !stdout.contains("2FA required"),
+            "prompt on stdout: {stdout}"
+        );
+        assert!(!stdout.contains("Approve it"), "prompt on stdout: {stdout}");
+    }
+
     #[test]
     fn passkey_lookup_matches_host_not_substring() {
         assert!(passkey_url_matches_domain(

@@ -18,8 +18,8 @@ use nab::content::snapshot_store::SnapshotStore;
 use nab::{AcceleratedClient, OnePasswordAuth, SafeFetchConfig, SafeRequestOptions};
 
 use super::output::{
-    BodyClass, Destination, body_class, destination_for, output_body, write_file_bytes,
-    write_stderr, write_stdout, write_stdout_line,
+    BodyClass, Destination, body_class, compact_line, destination_for, output_body,
+    write_file_bytes, write_stderr, write_stdout, write_stdout_line,
 };
 use crate::OutputFormat;
 
@@ -2616,11 +2616,10 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
 
     match cfg.format {
         OutputFormat::Compact => {
-            write_stdout_line(&format!(
-                "{} {}B {:.0}ms",
+            write_stdout_line(&compact_line(
                 resp.status.as_u16(),
                 resp.body_len,
-                resp.elapsed.as_secs_f64() * 1000.0
+                resp.elapsed,
             ))?;
             if let Some((path, bytes)) = saved {
                 write_stdout_line(&format!("💾 Saved {bytes} bytes to {}", path.display()))?;
