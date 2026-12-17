@@ -1015,14 +1015,39 @@ mod links_list_tests {
     }
 
     #[test]
-    fn a_destination_with_a_control_character_is_not_listed_and_a_label_is_clean_in_both_kinds() {
+    fn a_label_is_clean_and_a_destination_keeps_no_control_or_bidi_character_in_both_kinds() {
         let anchors = concat!(
             "<a href=\"/a\">two\nlines \u{202E}x</a>",
             "<a href=\"/b&#10;[forged](https://evil.invalid/)\">row</a>",
             "<a href=\"/c&#8238;d\">bidi</a>",
+            "<a href=\"/e&#27;[31m\">escape</a>",
         );
-        let expected = [pair("two lines x", "/a")];
+        // A line break in a destination is dropped, as a browser drops it, so
+        // the row stays one line; a bidi or escape character is not dropped,
+        // and that link is not listed.
+        let expected = [
+            pair("two lines x", "/a"),
+            pair("row", "/b[forged](https://evil.invalid/)"),
+        ];
         assert_eq!(extract_links(anchors, BodyKind::Html), expected);
         assert_eq!(markdown(&format!("<div>{anchors}</div>")), expected);
+    }
+
+    /// A destination is listed in the form a browser follows: tab, LF and CR
+    /// dropped anywhere, leading and trailing controls and spaces trimmed; two
+    /// spellings of one URL are one link.
+    #[test]
+    fn a_destination_is_listed_in_the_form_a_browser_follows() {
+        let anchors = concat!(
+            "<a href=\"&#10;http://x.test/a&#9;b\">one</a>",
+            "<a href=\"http://x.test/ab \">again</a>",
+            "<a href=\"  http://x.test/c\">two</a>",
+        );
+        let expected = [
+            pair("one", "http://x.test/ab"),
+            pair("two", "http://x.test/c"),
+        ];
+        assert_eq!(extract_links(anchors, BodyKind::Html), expected);
+        assert_eq!(markdown(anchors), expected);
     }
 }

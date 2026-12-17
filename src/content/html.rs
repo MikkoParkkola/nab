@@ -5771,6 +5771,19 @@ mod link_notice_tests {
         }
     }
 
+    /// A link a browser follows must not vanish from the warning: tab, LF and
+    /// CR inside an href and spaces around it are dropped before the host is
+    /// read, as the `--links` list prints it.
+    #[test]
+    fn an_href_hidden_by_whitespace_still_names_the_lookalike_host() {
+        let html = page(&format!(
+            r#"<a href="&#10;http://{}&#9;{}/login ">Sign in</a>"#,
+            &APPLE_LOOKALIKE[..4],
+            &APPLE_LOOKALIKE[4..]
+        ));
+        assert_eq!(notices(&html, Some("https://docs.invalid/page")).len(), 1);
+    }
+
     #[test]
     fn one_notice_names_each_imitated_domain_once() {
         let paypal = idna::domain_to_ascii("p\u{430}ypal.com").expect("a valid host");

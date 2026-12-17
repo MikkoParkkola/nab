@@ -392,7 +392,8 @@ fn an_html_list_leaves_out_script_links_a_browser_would_run() {
 }
 
 /// PR 618 review, both bodies: a label is one clean line (no line break, no
-/// bidirectional override) and a destination with a control character is not
+/// bidirectional override), a destination loses the line breaks and tabs a
+/// browser would drop, and one that still holds a bidirectional override is not
 /// listed, so a page cannot forge a row or reorder the text.
 #[test]
 fn an_html_list_prints_one_clean_line_per_link() {
@@ -400,6 +401,7 @@ fn an_html_list_prints_one_clean_line_per_link() {
         "<html><body><p>Some ordinary words for the extractor.</p>",
         "<a href=\"https://docs.invalid/a\">two\nlines \u{202E}evil</a>",
         r#"<a href="https://docs.invalid/b&#10;[forged](https://evil.invalid/)">row</a>"#,
+        r#"<a href="https://docs.invalid/c&#8238;d">bidi</a>"#,
         "</body></html>"
     );
     let (stdout, _) = fetch_page(page, &["--links"]);
@@ -408,8 +410,37 @@ fn an_html_list_prints_one_clean_line_per_link() {
         "{stdout}"
     );
     assert!(!stdout.contains('\u{202E}'), "{stdout}");
-    assert!(!stdout.contains("forged"), "{stdout}");
-    assert!(stdout.contains("(1 links)"), "{stdout}");
+    assert!(
+        stdout.contains("[row](https://docs.invalid/b[forged](https://evil.invalid/))"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.lines().any(|line| line.starts_with("[forged]")),
+        "a forged row: {stdout}"
+    );
+    assert!(stdout.contains("(2 links)"), "{stdout}");
+}
+
+/// A link a browser follows must not vanish from the list and the warning: an
+/// href with a leading line break and a tab inside, before a lookalike host, is
+/// listed in the form the browser follows, and warned about.
+#[test]
+fn a_link_hidden_by_whitespace_is_listed_and_warned_about() {
+    let page = concat!(
+        "<html><body><p>Some ordinary words for the extractor.</p>",
+        r#"<a href="&#10;http://xn--pple-&#9;43d.com/login">Sign in</a>"#,
+        "</body></html>"
+    );
+    let (stdout, stderr) = fetch_page(page, &["--links"]);
+    assert!(
+        stdout.contains("[Sign in](http://xn--pple-43d.com/login)") && stdout.contains("(1 links)"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("apple.com"), "no warning: {stderr}");
+    assert!(
+        !stderr.contains("xn--pple-43d"),
+        "the host was printed in the warning: {stderr}"
+    );
 }
 
 /// The same for the raw HTML a Markdown body carries.
