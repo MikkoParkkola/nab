@@ -112,7 +112,7 @@ pub async fn cmd_linkedin_export(_cfg: LinkedinExportConfig) -> Result<()> {
 pub async fn cmd_linkedin_export(cfg: LinkedinExportConfig) -> Result<()> {
     let browser = super::resolve_browser_name(&cfg.cookies);
     let cookies =
-        nab::util::resolve_cookie_header_for_domain("www.linkedin.com", browser.as_deref());
+        nab::util::resolve_cookie_header_for_url("https://www.linkedin.com/", browser.as_deref());
 
     if cookies.trim().is_empty() {
         bail!(
