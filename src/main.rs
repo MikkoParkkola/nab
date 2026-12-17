@@ -526,7 +526,7 @@ enum Commands {
         player: Option<String>,
     },
 
-    /// Analyze video with multimodal pipeline (transcription + vision)
+    /// Transcribe audio or video, with optional speaker diarization
     Analyze {
         /// Video file or URL to analyze
         video: String,
@@ -546,10 +546,6 @@ enum Commands {
         /// Output file (default: stdout)
         #[arg(long, short)]
         output: Option<PathBuf>,
-
-        /// Offload processing to DGX Spark
-        #[arg(long)]
-        dgx: bool,
 
         /// Claude API key for vision analysis (or `ANTHROPIC_API_KEY` env)
         #[arg(long)]
@@ -1326,7 +1322,6 @@ async fn run_cli() -> Result<()> {
                 diarize,
                 format,
                 output,
-                dgx,
                 api_key,
                 active_reading,
             } => {
@@ -1336,7 +1331,6 @@ async fn run_cli() -> Result<()> {
                     diarize,
                     format,
                     output,
-                    dgx,
                     api_key,
                     language: None,
                     active_reading,

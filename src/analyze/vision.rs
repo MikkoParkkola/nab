@@ -59,12 +59,11 @@ pub struct FaceAnalysis {
 /// Vision analyzer
 pub struct VisionAnalyzer {
     backend: VisionBackend,
-    dgx_host: Option<String>,
 }
 
 impl VisionAnalyzer {
-    pub fn new(backend: VisionBackend, dgx_host: Option<String>) -> Result<Self> {
-        Ok(Self { backend, dgx_host })
+    pub fn new(backend: VisionBackend) -> Result<Self> {
+        Ok(Self { backend })
     }
 
     /// Analyze multiple frames
@@ -93,11 +92,6 @@ impl VisionAnalyzer {
 
     /// Local analysis using Python models
     async fn analyze_local(&self, frame: &ExtractedFrame) -> Result<VisualAnalysis> {
-        // Use DGX if available
-        if let Some(host) = &self.dgx_host {
-            return self.analyze_remote(frame, host).await;
-        }
-
         let script = format!(
             r#"
 import json
@@ -187,123 +181,6 @@ print(json.dumps(result))
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(AnalysisError::Vision(format!(
                 "Local vision analysis failed: {stderr}"
-            )));
-        }
-
-        let analysis: VisualAnalysis = serde_json::from_slice(&output.stdout)?;
-        Ok(analysis)
-    }
-
-    /// Remote analysis on DGX Spark
-    async fn analyze_remote(&self, frame: &ExtractedFrame, host: &str) -> Result<VisualAnalysis> {
-        let remote_path = format!("/tmp/nab_frame_{}.jpg", std::process::id());
-
-        // Copy frame to DGX
-        let frame_str = frame.path.to_str().ok_or_else(|| {
-            AnalysisError::Vision("frame path contains non-UTF8 bytes".to_string())
-        })?;
-        let scp_status = Command::new("scp")
-            .args([frame_str, &format!("{host}:{remote_path}")])
-            .status()
-            .await?;
-
-        if !scp_status.success() {
-            return Err(AnalysisError::Vision(
-                "Failed to copy frame to DGX".to_string(),
-            ));
-        }
-
-        let script = format!(
-            r#"
-import json
-import cv2
-from deepface import DeepFace
-
-image_path = "{remote_path}"
-
-try:
-    faces = DeepFace.analyze(
-        image_path,
-        actions=['emotion'],
-        enforce_detection=False,
-        silent=True
-    )
-
-    if not isinstance(faces, list):
-        faces = [faces]
-
-    face_results = []
-    primary_emotion = None
-    primary_confidence = 0.0
-
-    for face in faces:
-        region = face.get("region", {{}})
-        emotions = face.get("emotion", {{}})
-
-        top_emotion = max(emotions, key=emotions.get)
-        confidence = emotions[top_emotion] / 100.0
-
-        if confidence > primary_confidence:
-            primary_emotion = top_emotion
-            primary_confidence = confidence
-
-        img = cv2.imread(image_path)
-        h, w = img.shape[:2]
-
-        bbox = [
-            region.get("x", 0) / w,
-            region.get("y", 0) / h,
-            region.get("w", 0) / w,
-            region.get("h", 0) / h,
-        ]
-
-        face_results.append({{
-            "bbox": bbox,
-            "emotion": {{
-                "primary": top_emotion,
-                "confidence": confidence,
-            }}
-        }})
-
-    result = {{
-        "timestamp": {timestamp},
-        "action": "present" if face_results else "none",
-        "emotion": {{
-            "primary": primary_emotion or "neutral",
-            "confidence": primary_confidence,
-        }} if primary_emotion else None,
-        "faces": face_results if face_results else None,
-    }}
-
-except Exception as e:
-    result = {{
-        "timestamp": {timestamp},
-        "action": "unknown",
-    }}
-
-print(json.dumps(result))
-"#,
-            remote_path = remote_path,
-            timestamp = frame.timestamp
-        );
-
-        let output = Command::new("ssh")
-            .args([host, "python3", "-c", &format!("'{script}'")])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
-
-        // Clean up
-        let _ = Command::new("ssh")
-            .args([host, "rm", "-f", &remote_path])
-            .status()
-            .await;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(AnalysisError::Vision(format!(
-                "Remote vision analysis failed: {stderr}"
             )));
         }
 

@@ -176,6 +176,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
 
+### Removed
+
+- **Breaking, library:** the remote diarization and frame-analysis route is gone.
+  `Diarizer::new` and `VisionAnalyzer::new` no longer take a host
+  (`Diarizer::new()`, `VisionAnalyzer::new(backend)`), and
+  `nab::analyze::PipelineConfig` has no `dgx_host` field. The remote code copied
+  media to a shared host with `scp` under a name built from nab's process id,
+  which another user of that host could guess, and its vision half could not work
+  (its script broke under the remote shell's quoting). Nothing in nab called it
+  (MIK-11454).
+- **Breaking, command line:** `nab analyze --dgx`. The flag was documented as
+  reserved and did nothing; it is now refused as an unknown argument, and the
+  `analyze` help and manual page no longer mention DGX offloading.
+
 ### Fixed
 
 - `nab submit --field` no longer has the short name `-f`. In `nab submit`, `-f`

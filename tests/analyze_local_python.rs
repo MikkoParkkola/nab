@@ -43,7 +43,7 @@ fn install_fake_python() {
 #[tokio::test]
 async fn local_diarization_runs_python_and_decodes_the_segments() {
     install_fake_python();
-    let diarizer = Diarizer::new(None).expect("diarizer");
+    let diarizer = Diarizer::new().expect("diarizer");
     let segments = diarizer
         .diarize(&PathBuf::from("audio.wav"))
         .await
@@ -57,7 +57,7 @@ async fn local_diarization_runs_python_and_decodes_the_segments() {
 #[tokio::test]
 async fn local_vision_runs_python_and_decodes_the_analysis() {
     install_fake_python();
-    let analyzer = VisionAnalyzer::new(VisionBackend::Local, None).expect("analyzer");
+    let analyzer = VisionAnalyzer::new(VisionBackend::Local).expect("analyzer");
     let frame = ExtractedFrame {
         path: PathBuf::from("frame.jpg"),
         timestamp: 2.5,
@@ -72,7 +72,7 @@ async fn local_vision_runs_python_and_decodes_the_analysis() {
 #[tokio::test]
 async fn local_diarization_with_a_speaker_count_decodes_the_segments() {
     install_fake_python();
-    let diarizer = Diarizer::new(None).expect("diarizer");
+    let diarizer = Diarizer::new().expect("diarizer");
     let segments = diarizer
         .diarize_with_speakers(&PathBuf::from("audio.wav"), 2)
         .await
