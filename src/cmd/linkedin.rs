@@ -535,26 +535,39 @@ mod tests {
         format!("JSESSIONID=\"ajax:{token}\"; li_at=a")
     }
 
-    fn pending() -> Result<ArchiveStatus> {
-        Ok(ArchiveStatus::Pending { message: None })
+    fn pending() -> ArchiveStatus {
+        ArchiveStatus::Pending { message: None }
     }
 
-    fn ready() -> Result<ArchiveStatus> {
-        Ok(ArchiveStatus::Ready {
+    fn ready() -> ArchiveStatus {
+        ArchiveStatus::Ready {
             download_url: ARCHIVE_URL.to_owned(),
-        })
+        }
     }
 
-    /// What one wait did: its answer and the (cookies, csrf, url) of every poll.
+    /// What one wait did: its answer, the (cookies, csrf, url) of every poll
+    /// and the (url, browser) of every cookie lookup.
     struct Waited {
         answer: Result<String>,
         polls: Vec<(String, String, String)>,
+        lookups: Vec<(String, Option<String>)>,
     }
 
     /// Runs the wait with the browser answering `lookups` in turn (then
     /// nothing) and the status page answering `script` in turn.
     async fn wait(cap: u64, lookups: &[String], script: Vec<Result<ArchiveStatus>>) -> Waited {
-        let lookups = std::cell::RefCell::new(std::collections::VecDeque::from(lookups.to_vec()));
+        wait_taking(cap, lookups, script, Duration::ZERO).await
+    }
+
+    /// [`wait`] with every poll taking `poll_takes` before it answers.
+    async fn wait_taking(
+        cap: u64,
+        lookups: &[String],
+        script: Vec<Result<ArchiveStatus>>,
+        poll_takes: Duration,
+    ) -> Waited {
+        let answers = std::cell::RefCell::new(std::collections::VecDeque::from(lookups.to_vec()));
+        let asked = std::cell::RefCell::new(Vec::new());
         let polls = std::cell::RefCell::new(Vec::new());
         let mut script = std::collections::VecDeque::from(script);
         let answer = tokio::time::timeout(
@@ -563,13 +576,19 @@ mod tests {
                 Some("chrome"),
                 STATUS_URL,
                 &quick(cap),
-                |_url: &str, _browser: Option<&str>| {
-                    lookups.borrow_mut().pop_front().unwrap_or_default()
+                |url: &str, browser: Option<&str>| {
+                    asked
+                        .borrow_mut()
+                        .push((url.to_owned(), browser.map(str::to_owned)));
+                    answers.borrow_mut().pop_front().unwrap_or_default()
                 },
                 |cookies, csrf, url| {
                     polls.borrow_mut().push((cookies, csrf, url));
                     let next = script.pop_front().expect("a poll the test scripted");
-                    async move { next }
+                    async move {
+                        tokio::time::sleep(poll_takes).await;
+                        next
+                    }
                 },
             ),
         )
@@ -578,27 +597,38 @@ mod tests {
         Waited {
             answer,
             polls: polls.into_inner(),
+            lookups: asked.into_inner(),
         }
     }
 
     #[tokio::test]
     async fn every_poll_takes_the_browsers_current_cookie_and_token() {
         let lookups = [session("one"), session("two")];
-        let waited = wait(60, &lookups, vec![pending(), ready()]).await;
+        let waited = wait(60, &lookups, vec![Ok(pending()), Ok(ready())]).await;
         assert_eq!(waited.answer.expect("ready"), ARCHIVE_URL);
         assert_eq!(waited.polls.len(), 2);
         assert!(waited.polls[0].0.contains("ajax:one") && waited.polls[0].1 == "ajax:one");
         assert!(waited.polls[1].0.contains("ajax:two") && waited.polls[1].1 == "ajax:two");
         assert!(waited.polls.iter().all(|poll| poll.2 == STATUS_URL));
+        // Each lookup is for the status page, in the browser the user named.
+        let want = (STATUS_URL.to_owned(), Some("chrome".to_owned()));
+        assert_eq!(waited.lookups, [want.clone(), want]);
     }
 
     #[tokio::test]
     async fn a_later_empty_lookup_keeps_the_last_good_pair() {
         let lookups = [session("one"), String::new(), "  ".to_owned()];
-        let waited = wait(60, &lookups, vec![pending(), pending(), ready()]).await;
+        let script = vec![Ok(pending()), Ok(pending()), Ok(ready())];
+        let waited = wait(60, &lookups, script).await;
         assert_eq!(waited.answer.expect("ready"), ARCHIVE_URL);
         assert_eq!(waited.polls.len(), 3);
-        assert!(waited.polls.iter().all(|poll| poll.1 == "ajax:one"));
+        // Every poll carries the cookie header and the token of the good lookup.
+        assert!(
+            waited
+                .polls
+                .iter()
+                .all(|poll| poll.0 == session("one") && poll.1 == "ajax:one")
+        );
     }
 
     #[tokio::test]
@@ -615,17 +645,44 @@ mod tests {
     #[tokio::test]
     async fn the_wait_goes_on_while_the_archive_is_pending() {
         let lookups = [session("a"), session("b"), session("c")];
-        let waited = wait(60, &lookups, vec![pending(), pending(), ready()]).await;
+        let script = vec![Ok(pending()), Ok(pending()), Ok(ready())];
+        let waited = wait(60, &lookups, script).await;
         assert_eq!(waited.answer.expect("ready"), ARCHIVE_URL);
         assert_eq!(waited.polls.len(), 3, "one poll per scripted answer");
     }
 
     #[tokio::test]
+    async fn a_failed_poll_ends_the_wait_after_that_poll() {
+        let lookups = [session("a"), session("b")];
+        let script = vec![
+            Err(anyhow::anyhow!("status returned HTTP 500")),
+            Ok(ready()),
+        ];
+        let waited = wait(60, &lookups, script).await;
+        let error = waited.answer.expect_err("the poll failed").to_string();
+        assert!(error.contains("HTTP 500"), "{error}");
+        assert_eq!(waited.polls.len(), 1, "no retry after a failed poll");
+    }
+
+    #[tokio::test]
     async fn the_total_cap_ends_the_wait() {
         let lookups = [session("a")];
-        let waited = wait(0, &lookups, vec![pending()]).await;
+        let waited = wait(0, &lookups, vec![Ok(pending())]).await;
         let error = waited.answer.expect_err("the cap passed").to_string();
         assert!(error.contains("timed out"), "{error}");
         assert!(waited.polls.is_empty(), "{:?}", waited.polls);
+    }
+
+    /// The cap is checked again before every poll, not once at the start: a
+    /// poll that runs past it ends the wait.
+    #[tokio::test]
+    async fn the_cap_is_rechecked_after_a_poll_that_runs_past_it() {
+        let lookups = [session("a"), session("b")];
+        let script = vec![Ok(pending()), Ok(ready())];
+        let takes = Duration::from_millis(1200);
+        let waited = wait_taking(1, &lookups, script, takes).await;
+        let error = waited.answer.expect_err("the cap passed").to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(waited.polls.len(), 1, "one poll, then the cap");
     }
 }
