@@ -188,10 +188,11 @@ pub fn output_body(
             // One anchor per printed destination, escaped, so the library's
             // one rule sees exactly what the list shows and nothing the
             // screen withheld.
-            let document: String = printed
-                .iter()
-                .map(|href| format!("<a href=\"{}\"></a>", escape_attribute(href)))
-                .collect();
+            use std::fmt::Write as _;
+            let document = printed.iter().fold(String::new(), |mut document, href| {
+                let _ = write!(document, "<a href=\"{}\"></a>", escape_attribute(href));
+                document
+            });
             lookalike_notices(&document, page_url);
         }
         for row in &rows {
