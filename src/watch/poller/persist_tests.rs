@@ -412,14 +412,51 @@ fn a_pruned_body_another_watch_names_stays() {
     let mut budget = crate::watch::store::Budget::new(std::time::Duration::from_secs(1));
     let mut txn = mgr.store.begin(&mut budget).unwrap();
     let version = txn.create(&w, None).unwrap();
-    txn.create(&other, None).unwrap();
+    let other_version = txn.create(&other, None).unwrap();
     drop(txn);
 
     commit_changed_poll(&mgr, &w, version);
-
     let snapshots = mgr.store.dir().join("snapshots");
     assert!(
         snapshots.join(&old_hash).exists(),
         "a body another watch names was collected"
+    );
+
+    // Once the last watch naming it prunes it too, the body goes.
+    commit_changed_poll(&mgr, &other, other_version);
+    assert!(
+        !snapshots.join(&old_hash).exists(),
+        "the body stayed after its last reference was pruned"
+    );
+}
+
+/// A collection that fails (here: a sibling watch file that cannot be read)
+/// never fails the poll: the poll's watch and new body are saved, and the
+/// pruned body is left for the next prune or removal.
+#[test]
+fn a_failed_collection_does_not_fail_the_poll() {
+    let (mgr, _dir) = manager();
+    let (w, old_hash) = watch_with_old_body(&mgr, "prune0004");
+    let mut budget = crate::watch::store::Budget::new(std::time::Duration::from_secs(1));
+    let version = mgr
+        .store
+        .begin(&mut budget)
+        .unwrap()
+        .create(&w, None)
+        .unwrap();
+    std::fs::write(mgr.store.dir().join("garbage1.json"), b"not json").unwrap();
+
+    commit_changed_poll(&mgr, &w, version);
+
+    let saved = storage::load_watch(mgr.store.dir(), &w.id).expect("the watch was saved");
+    assert_eq!(saved.snapshots.len(), 1, "the pruned list was not saved");
+    assert_ne!(
+        saved.snapshots[0].sha256, old_hash,
+        "the new snapshot is first"
+    );
+    let snapshots = mgr.store.dir().join("snapshots");
+    assert!(
+        snapshots.join(&saved.snapshots[0].sha256).exists(),
+        "the new body was not saved"
     );
 }
