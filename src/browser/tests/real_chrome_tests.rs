@@ -571,74 +571,102 @@ async fn real_chrome_fill_cases() {
     };
 
     plain_and_changing_cases(&site, &login).await;
-    submit_control_cases(&site, &login).await;
-    held_control_cases(&site, &login).await;
+    // The refusal cases are collected, so one run reports every failing case;
+    // they are printed before the last group runs (which asserts as it goes) and
+    // asserted once at the end.
+    let mut problems = submit_control_cases(&site, &login).await;
+    problems.extend(held_control_cases(&site, &login).await);
+    if !problems.is_empty() {
+        eprintln!("failing cases so far:\n{}", problems.join("\n"));
+    }
     leaking_cases(&site, &other, &login).await;
     drop(browser);
+    assert!(
+        problems.is_empty(),
+        "{} problem(s):\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
 }
 
-/// Which submit control the fill clicks: a control that stays disabled is
-/// refused whatever disables it, and the control chosen at the start is the one
-/// clicked even when a handler flips another control's state during the fill.
-async fn submit_control_cases<F, Fut>(site: &TwoFormSite, login: &F)
+/// One page whose login must be REFUSED with `text` (and the fields cleared),
+/// with no POST and no click. Answers what went wrong, empty when nothing did:
+/// the cases are collected and asserted once at the end, so one run reports
+/// every failing case instead of stopping at the first.
+async fn refused_case<F, Fut>(site: &TwoFormSite, login: &F, path: &str, text: &str) -> Vec<String>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<crate::browser::Cookie>, String>>,
 {
+    let outcome = login(path.to_owned()).await;
+    let requests = site.take_requests();
+    let mut problems = Vec::new();
+    match outcome {
+        Ok(cookies) => problems.push(format!(
+            "{path}: the login went through ({} cookies), a refusal was expected",
+            cookies.len()
+        )),
+        Err(error) if !(error.contains(text) && error.contains(CLEARED)) => {
+            problems.push(format!(
+                "{path}: expected \"{text}\" and \"{CLEARED}\": {error}"
+            ));
+        }
+        Err(_) => {}
+    }
+    if !posts_in(&requests).is_empty() {
+        problems.push(format!("{path}: a POST reached the site: {requests:#?}"));
+    }
+    if !ids_of_kind(&requests, "click").is_empty() {
+        problems.push(format!("{path}: a click was recorded: {requests:#?}"));
+    }
+    problems
+}
+
+/// Which submit control the fill clicks: a control that stays disabled is
+/// refused whatever disables it, a control that appears or a formaction that
+/// stops parsing is a changed submission, and the control chosen at the start is
+/// the one clicked even when a handler flips another control's state during the
+/// fill. Answers every problem found.
+async fn submit_control_cases<F, Fut>(site: &TwoFormSite, login: &F) -> Vec<String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<crate::browser::Cookie>, String>>,
+{
+    let mut problems = Vec::new();
     // A. The only submit control stays disabled by its own attribute (a-dead,
     // disabled through a fieldset, comes first in the form and ranks lower).
     // B. The only submit control is disabled through a fieldset.
     for path in ["/login-dead", "/login-dead-fieldset"] {
-        let error = login(path.to_owned())
-            .await
-            .expect_err("a permanently disabled submit control must be refused");
-        let requests = site.take_requests();
-        assert!(
-            error.contains(SUBMITTER_DISABLED) && error.contains(CLEARED),
-            "{path}: {error}"
-        );
-        assert!(posts_in(&requests).is_empty(), "{path}: {requests:#?}");
-        assert!(
-            ids_of_kind(&requests, "click").is_empty(),
-            "{path}: {requests:#?}"
-        );
+        problems.extend(refused_case(site, login, path, SUBMITTER_DISABLED).await);
     }
-
     // D. A submit control that appears during the fill and submits somewhere
     // else, and a chosen control whose formaction stops parsing: both are a
     // changed submission, so the fill stops and clears the fields (the second
     // used to leave the page function by an exception, fields still filled).
     for path in ["/login-appears", "/login-badaction"] {
-        let error = login(path.to_owned())
-            .await
-            .expect_err("a changed submission must be refused");
-        let requests = site.take_requests();
-        assert!(
-            error.contains(SUBMISSION_CHANGED) && error.contains(CLEARED),
-            "{path}: {error}"
-        );
-        assert!(posts_in(&requests).is_empty(), "{path}: {requests:#?}");
-        assert!(
-            ids_of_kind(&requests, "click").is_empty(),
-            "{path}: {requests:#?}"
-        );
+        problems.extend(refused_case(site, login, path, SUBMISSION_CHANGED).await);
     }
 
     // C. Staged validation: the username input disables "Sign in", the password
     // input enables it again, a second submit control stays enabled the whole
     // time. The login goes through with a click on "Sign in" only.
-    let cookies = login("/login-staged".to_owned())
-        .await
-        .unwrap_or_else(|e| panic!("/login-staged: {e}"));
+    let outcome = login("/login-staged".to_owned()).await;
     let requests = site.take_requests();
-    assert!(
-        cookies
-            .iter()
-            .any(|c| c.name == "sid" && c.value == site.sid),
-        "/login-staged"
-    );
-    assert_eq!(ids_of_kind(&requests, "click"), ["a-go"], "/login-staged");
-    assert_eq!(posts_in(&requests), ["POST /session-a"], "/login-staged");
+    match outcome {
+        Ok(cookies)
+            if cookies
+                .iter()
+                .any(|c| c.name == "sid" && c.value == site.sid) => {}
+        Ok(_) => problems.push("/login-staged: no session cookie came back".to_owned()),
+        Err(error) => problems.push(format!("/login-staged: the login failed: {error}")),
+    }
+    if ids_of_kind(&requests, "click") != ["a-go"] {
+        problems.push(format!("/login-staged: clicks {requests:#?}"));
+    }
+    if posts_in(&requests) != ["POST /session-a"] {
+        problems.push(format!("/login-staged: posts {requests:#?}"));
+    }
+    problems
 }
 
 /// Cases 1 to 4 of [`real_chrome_fill_cases`]: the plain page, and pages whose
@@ -736,27 +764,17 @@ where
 /// The submit control chosen at the start is held BY REFERENCE: a look-alike
 /// that replaces it, a control moved to another form, and (with no form) another
 /// matching control inserted before it are each a lost control, refused with the
-/// fields cleared, no click and no POST.
-async fn held_control_cases<F, Fut>(site: &TwoFormSite, login: &F)
+/// fields cleared, no click and no POST. Answers every problem found.
+async fn held_control_cases<F, Fut>(site: &TwoFormSite, login: &F) -> Vec<String>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<crate::browser::Cookie>, String>>,
 {
+    let mut problems = Vec::new();
     for path in ["/login-clone", "/login-retarget", "/login-formless-early"] {
-        let error = login(path.to_owned())
-            .await
-            .expect_err("a replaced or moved submit control must be refused");
-        let requests = site.take_requests();
-        assert!(
-            error.contains(SUBMITTER_GONE) && error.contains(CLEARED),
-            "{path}: {error}"
-        );
-        assert!(posts_in(&requests).is_empty(), "{path}: {requests:#?}");
-        assert!(
-            ids_of_kind(&requests, "click").is_empty(),
-            "{path}: {requests:#?}"
-        );
+        problems.extend(refused_case(site, login, path, SUBMITTER_GONE).await);
     }
+    problems
 }
 
 /// Cases 5 and 6 of [`real_chrome_fill_cases`]: a handler that submits to
