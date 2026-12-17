@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use nab::stream::StreamProvider;
 use nab::stream::providers::{DrProvider, NrkProvider, SvtProvider, YleProvider};
 
-use super::{resolve_browser_name, resolve_cookie_source};
+use super::resolve_browser_name;
 
 /// Configuration for the `nab stream` command.
 #[allow(clippy::struct_excessive_bools)] // 1:1 map of CLI boolean flags
@@ -168,24 +168,17 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         // Only Yle's cookies are read; they belong to yle.fi and never go to other hosts.
         if let Some(browser) = resolve_browser_name(&cfg.cookies) {
             diag!("🍪 Extracting cookies from {browser}...");
-            let cookie_source = resolve_cookie_source(&browser);
 
-            match cookie_source.get_cookies("yle.fi") {
-                Ok(cookie_map) if !cookie_map.is_empty() => {
-                    let cookie_str: String = cookie_map
-                        .iter()
-                        .map(|(k, v)| format!("{k}={v}"))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    headers.insert("Cookie".to_string(), cookie_str);
-                    diag!("   ✅ Found {} cookies for yle.fi", cookie_map.len());
-                }
-                Ok(_) => {
-                    diag!("   ⚠️  No cookies found for yle.fi. Are you logged in?");
-                }
-                Err(e) => {
-                    diag!("   ⚠️  Cookie extraction failed: {e}");
-                }
+            let cookie_str =
+                nab::util::resolve_cookie_header_for_url("https://yle.fi/", Some(browser.as_str()));
+            if cookie_str.is_empty() {
+                diag!("   ⚠️  No cookies found for yle.fi. Are you logged in?");
+            } else {
+                diag!(
+                    "   ✅ Found {} cookies for yle.fi",
+                    cookie_str.split("; ").count()
+                );
+                headers.insert("Cookie".to_string(), cookie_str);
             }
         }
     }
