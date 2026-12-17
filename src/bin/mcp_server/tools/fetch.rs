@@ -661,6 +661,21 @@ fn push_budgeted_diff(output: &mut String, diff_output: &str, max_tokens: Option
     output.push_str(&shown.markdown);
 }
 
+/// MIK-11434 RED scaffolding: the preview is still the 4,000-byte prefix.
+#[cfg(test)]
+fn pick_first_fetch_preview(markdown: &str, _budgeted: &str, _max: Option<usize>) -> String {
+    truncate_markdown(markdown, 4000)
+}
+
+/// MIK-11434 RED scaffolding: the diff text does not look at the budget yet.
+#[cfg(test)]
+fn changed_diff_text(diff: &nab::content::diff::ContentDiff, _max: Option<usize>) -> String {
+    format!(
+        "Changed since last fetch:\n\n{}",
+        format_diff_markdown(diff)
+    )
+}
+
 /// Add what `--diff` printed to the text block.
 fn push_diff_section(
     output: &mut String,
@@ -842,6 +857,46 @@ mod tests {
         let mut output = String::new();
         push_diff_section(&mut output, &first, false, Some(30));
         assert!(output.contains(&code), "{output}");
+    }
+
+    /// MIK-11434: the first response follows the budget and not the 4,000-byte
+    /// prefix; the prefix is only for a fetch with no budget.
+    #[test]
+    fn the_first_fetch_preview_is_the_budgeted_page_only_when_there_is_a_budget() {
+        let page = format!(
+            "{}\n\nTHE-LAST-PARAGRAPH",
+            "filler words go here. ".repeat(300)
+        );
+        assert!(page.len() > 4_000);
+        let with_budget = pick_first_fetch_preview(&page, &page, Some(5_000));
+        assert!(with_budget.contains("THE-LAST-PARAGRAPH"), "{with_budget}");
+        let without = pick_first_fetch_preview(&page, &page, None);
+        assert!(!without.contains("THE-LAST-PARAGRAPH"), "{without}");
+    }
+
+    /// MIK-11434: the page a diff stores must not depend on the budget, so the
+    /// converter is not given one in diff mode.
+    #[test]
+    fn a_diff_converts_the_page_without_the_budget() {
+        let diffing = tool(serde_json::json!({ "diff": true, "max_tokens": 100 }));
+        assert_eq!(diffing.html_options().max_output_tokens, None);
+        let plain = tool(serde_json::json!({ "max_tokens": 100 }));
+        assert_eq!(plain.html_options().max_output_tokens, Some(100));
+    }
+
+    /// MIK-11434: a diff too big even without its context is cut by the budget
+    /// and says so; it does not claim only the context was left out.
+    #[test]
+    fn a_diff_too_big_even_without_context_is_cut_and_says_so() {
+        let epoch = std::time::SystemTime::UNIX_EPOCH;
+        let old = ContentSnapshot::new("https://example.com/", "Intro.\n\nOld change.", epoch);
+        let new_text = format!("Intro.\n\n{}", "A much longer replacement. ".repeat(100));
+        let new = ContentSnapshot::new("https://example.com/", &new_text, epoch);
+        let text = changed_diff_text(&compute_diff(&old, &new), Some(40));
+        assert!(!text.contains("context left out"), "{text}");
+        let mut output = String::new();
+        push_diff_section(&mut output, &text, true, Some(40));
+        assert!(output.contains("[diff truncated: shown"), "{output}");
     }
 
     fn tool(extra: serde_json::Value) -> FetchTool {
