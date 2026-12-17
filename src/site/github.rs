@@ -611,6 +611,77 @@ mod tests {
         assert!(!carries_token(&heads[1]), "{heads:?}");
     }
 
+    /// MIK-11450 UPB.25 (PR 584): `/readme` redirects to `/final`, which answers
+    /// with exactly `reply` (a whole HTTP response). Returns the port.
+    fn serve_readme_redirecting_to(reply: Vec<u8>) -> u16 {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 512];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                if raw.starts_with(b"GET /readme ") {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else if raw.starts_with(b"GET /final ") {
+                    let _ = stream.write_all(&reply);
+                } else {
+                    // Any other path is a different answer, so a client that
+                    // asked for the wrong place cannot pass on the reply.
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+        port
+    }
+
+    /// The continuation of a README redirect refuses a partial answer (a 206
+    /// that does not prove it holds the whole page) and a body cut at the size
+    /// cap, with the cap note, instead of returning the incomplete text.
+    #[tokio::test]
+    async fn a_redirect_target_that_answers_partially_is_not_a_readme() {
+        let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+        let mut cut = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            cap + 1
+        )
+        .into_bytes();
+        cut.resize(cut.len() + cap + 1, b'x');
+        for (name, reply, note) in [
+            (
+                "a 206",
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    .to_vec(),
+                "PARTIAL",
+            ),
+            ("a body cut at the cap", cut, "TRUNCATED"),
+        ] {
+            let port = serve_readme_redirecting_to(reply);
+            let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+            let url = format!("http://127.0.0.1:{port}/readme");
+            // The token is load-bearing: without one the read takes the
+            // anonymous route, which has no size cap (MIK-11461).
+            let err = readme_get(&client, &url, Some(SENTINEL), |_| true)
+                .await
+                .expect_err("an incomplete answer is not a README");
+            let text = format!("{err:#}");
+            assert!(text.contains("incomplete answer"), "{name}: {text}");
+            assert!(text.contains(note), "{name}: {text}");
+        }
+    }
+
     #[tokio::test]
     async fn a_cross_host_redirect_never_sees_the_token() {
         let (other_port, other_seen) = serve_readme("/unused".to_string());
