@@ -2529,7 +2529,7 @@ impl SafeFetchResponse {
     /// of the `Content-Type` header (UTF-8 when neither says otherwise); a
     /// byte that does not decode becomes U+FFFD.
     pub fn text_lossy(&self) -> String {
-        crate::content::charset::decode_body(&self.body, &self.content_type).into_owned()
+        String::from_utf8_lossy(&self.body).into_owned()
     }
 
     /// Returns `true` if the Content-Type indicates markdown
