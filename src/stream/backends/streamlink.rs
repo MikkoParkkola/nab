@@ -411,6 +411,42 @@ mod tests {
         );
     }
 
+    /// MIK-11441 1b-3: streamlink gets no browser cookie in any form (the
+    /// `--http-cookies` option does not exist, and no tested cookie input is
+    /// shown to stay on one host), whatever the header's case; the other
+    /// headers stay. Exact argument lists, so a cookie option cannot return.
+    /// RED before: the Cookie entry and `--http-cookies chrome` are passed.
+    #[test]
+    fn build_args_carry_no_cookie_in_any_case() {
+        let backend = StreamlinkBackend {
+            streamlink_path: "streamlink".to_string(),
+            extra_args: vec![],
+        };
+        for name in ["Cookie", "cookie", "COOKIE"] {
+            let mut headers = HashMap::new();
+            headers.insert("Referer".to_string(), "https://areena.yle.fi".to_string());
+            headers.insert(name.to_string(), "sid=secret-11441".to_string());
+            let config = StreamConfig {
+                quality: StreamQuality::Best,
+                headers,
+                cookies: Some("chrome".to_string()),
+            };
+            let url = "https://example.com/master.m3u8";
+            let header = "Referer=https://areena.yle.fi";
+
+            assert_eq!(
+                backend.build_args_stdout(url, &config),
+                ["-O", "--http-header", header, url, "best"],
+                "{name}"
+            );
+            assert_eq!(
+                backend.build_args_file(url, &config, "out.ts", None),
+                ["-o", "out.ts", "-f", "--http-header", header, url, "best"],
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn test_build_args_stdout() {
         let backend = StreamlinkBackend {
