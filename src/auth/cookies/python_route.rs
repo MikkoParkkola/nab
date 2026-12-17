@@ -309,7 +309,7 @@ mod tests {
             cookie("h.test", "dup", "b"),
         ];
         let (merged, drops) = merge(python, &[], &sealed, &[], true);
-        assert!(merged.is_empty());
+        assert_eq!(merged.len(), 0, "nothing is merged");
         assert_eq!(
             drops,
             Drops {

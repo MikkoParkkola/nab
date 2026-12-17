@@ -477,7 +477,7 @@ mod tests {
             None,
             false,
         );
-        assert!(sealed.is_empty());
+        assert_eq!(sealed.len(), 0, "nothing is sealed");
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].host_key, ".github.com");
         assert_eq!(out[1].host_key, "api.github.com");

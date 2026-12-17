@@ -827,7 +827,7 @@ fn decrypt_rows_plaintext_passthrough() {
     // THEN: both cookies present, nothing sealed
     assert_eq!(value_of(&cookies, "a").as_deref(), Some("v1"));
     assert_eq!(value_of(&cookies, "b").as_deref(), Some("v2"));
-    assert!(sealed.is_empty());
+    assert_eq!(sealed.len(), 0, "nothing is sealed");
 }
 
 #[test]
