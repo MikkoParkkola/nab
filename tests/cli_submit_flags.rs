@@ -120,3 +120,141 @@ fn context_with_the_global_verbose_flag_logs_what_the_quiet_default_hides() {
         "{verbose:?}"
     );
 }
+
+// ── MIK-11437 S1: an option a command cannot honour yet is answered ─────────
+
+/// What every interim answer says.
+const NOT_YET: &str = "not supported by this command yet";
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn warnings(output: &Output) -> usize {
+    stderr_of(output).matches(NOT_YET).count()
+}
+
+/// `nab login` stops at once when 1Password is missing; with `op` off the PATH
+/// no test can reach a real vault.
+fn run_login(bench: &Bench, args: &[&str]) -> Output {
+    let empty = tempfile::tempdir().expect("an empty PATH directory");
+    let mut nab = common::nab();
+    for var in PROXY_ENV_VARS {
+        nab.env_remove(var);
+    }
+    nab.env("HTTP_PROXY", bench.url())
+        .env("PATH", empty.path())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn submit_1password_is_refused_before_any_request() {
+    for flag in ["--1password", "--op"] {
+        let bench = site(&Arc::default());
+        let output = run(&bench, &["submit", FORM_URL, flag]);
+        assert!(!output.status.success(), "{flag}: {output:?}");
+        assert_eq!(warnings(&output), 1, "{flag}: {}", stderr_of(&output));
+        assert!(
+            bench.requests().is_empty(),
+            "{flag}: a request was sent: {:?}",
+            bench.requests()
+        );
+    }
+}
+
+#[test]
+fn submit_cookies_with_a_browser_name_warns_once_and_still_submits() {
+    let bodies = Arc::default();
+    let bench = site(&bodies);
+    let output = run(
+        &bench,
+        &["submit", FORM_URL, "-c", "brave", "--field", "email=ada"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(warnings(&output), 1, "{}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("--cookies"), "{output:?}");
+    assert_eq!(bodies.lock().unwrap().len(), 1, "the form was not posted");
+}
+
+#[test]
+fn submit_format_other_than_full_warns_once_and_still_submits() {
+    let bodies = Arc::default();
+    let bench = site(&bodies);
+    let output = run(
+        &bench,
+        &["submit", FORM_URL, "--cookies", "none", "-f", "compact"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(warnings(&output), 1, "{}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("--format"), "{output:?}");
+    assert_eq!(bodies.lock().unwrap().len(), 1, "the form was not posted");
+}
+
+#[test]
+fn submit_with_the_default_values_says_nothing() {
+    for args in [
+        &["submit", FORM_URL][..],
+        &["submit", FORM_URL, "--cookies", "none", "--format", "full"],
+    ] {
+        let bodies = Arc::default();
+        let bench = site(&bodies);
+        let output = run(&bench, args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(warnings(&output), 0, "{args:?}: {}", stderr_of(&output));
+        assert_eq!(bodies.lock().unwrap().len(), 1, "{args:?}");
+    }
+}
+
+/// What `cmd_login` itself says when it stops (1Password is not on the PATH):
+/// the lines about 1Password, without the warnings in front of them.
+fn login_error(output: &Output) -> String {
+    stderr_of(output)
+        .lines()
+        .filter(|line| line.contains("1Password") || line.contains("op account add"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `login URL <option>` warns once, names the option, and then ends exactly
+/// where `login URL` ends: the same `cmd_login` error and the same exit code.
+fn login_option_warns_and_continues_unchanged(option: &[&str], named: &str) {
+    let bench = site(&Arc::default());
+    let base = run_login(&bench, &["login", FORM_URL]);
+    let mut args = vec!["login", FORM_URL];
+    args.extend_from_slice(option);
+    let with = run_login(&bench, &args);
+    assert_eq!(warnings(&base), 0, "{}", stderr_of(&base));
+    assert_eq!(warnings(&with), 1, "{}", stderr_of(&with));
+    assert!(stderr_of(&with).contains(named), "{}", stderr_of(&with));
+    assert!(
+        login_error(&base).contains("1Password CLI not available"),
+        "login was not entered: {}",
+        stderr_of(&base)
+    );
+    assert_eq!(login_error(&with), login_error(&base), "{args:?}");
+    assert_eq!(with.status.code(), base.status.code(), "{args:?}");
+}
+
+#[test]
+fn login_headers_warns_once_and_continues_unchanged() {
+    login_option_warns_and_continues_unchanged(&["-H"], "--headers");
+}
+
+#[test]
+fn login_format_other_than_full_warns_once_and_continues_unchanged() {
+    login_option_warns_and_continues_unchanged(&["-f", "json"], "--format");
+}
+
+#[test]
+fn login_with_the_default_values_says_nothing() {
+    let bench = site(&Arc::default());
+    let output = run_login(&bench, &["login", FORM_URL, "--format", "full"]);
+    assert_eq!(warnings(&output), 0, "{}", stderr_of(&output));
+    assert!(
+        login_error(&output).contains("1Password CLI not available"),
+        "login was not entered: {}",
+        stderr_of(&output)
+    );
+}

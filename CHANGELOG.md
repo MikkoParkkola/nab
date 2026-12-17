@@ -61,6 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `nab submit --1password` (alias `--op`) now fails with "not supported by
+  this command yet" before any request, where it used to be ignored.
+  `nab submit --cookies <browser>`, `nab submit --format compact` or `json`,
+  `nab login --headers` and `nab login --format compact` or `json` print one
+  warning on stderr that they have no effect yet, and the command runs as
+  before; their help text says so (MIK-11437).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -145,19 +151,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `nab annotate` no longer keeps its audio, transcript and subtitle work files
-  in a fixed, shared `nab_annotate` directory inside the temp directory, where
-  another local user on a shared Linux machine could read them or redirect them
-  with a planted directory or link. Each run now works in its own owner-only
-  directory with a random name inside the temp directory and removes it when it
-  ends, also when it fails or is cancelled (best effort: a failed removal is
-  logged, and a whisper output directory you name yourself in the extra
-  arguments is yours). A cancelled run now also stops its ffmpeg and whisper
-  processes. In the library,
-  `annotate::PipelineConfig::temp_dir` now names the parent of those per-run
-  directories (default: the temp directory itself); a directory you set is used
-  as given and never removed. Work files used to sit directly in `temp_dir` and
-  stayed behind after a failure (MIK-11452).
+- `nab submit --field` no longer has the short name `-f`. In `nab submit`, `-f`
+  is `--format`; the two clashed in the command definition. Use `--field` for
+  form fields. `nab context` no longer declares its own `-v/--verbose`: it takes
+  the global flag, so `nab context -v` shows the log lines that its default
+  hides and still prints the page (MIK-11436).
+- A site rule's configured credential headers (for example an `X-Api-Key`) and
+  its `auth` value are no longer sent again after a redirect. The redirect is
+  followed to its `Location` through nab's checked redirect path, without the
+  credentials. Every hop is checked under the SSRF policy, a named session's
+  own approval included, and a guarded client refuses a credentialed first
+  request to a refused address before anything is sent. `User-Agent`, `Accept`
+  and `X-GitHub-Api-Version` still go along. An explicit cookie, and a cookie
+  the credentialed response sets, follow a redirect to the same origin only.
+  A client you built from your own `reqwest` clients is refused for the rule
+  before anything is sent, and the error names the rule. An error from a
+  followed redirect names the target's origin only, and a 401, 403 or 429 from
+  it stays readable as a refusal. The hops that nab's redirect path logs name
+  the origin without the query string, which can hold a signature. The GitHub
+  README reader follows a renamed repository's redirect (MIK-11411).
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
   when a changed part of the new page has more paragraphs than the stored page
   has left (a page that grew, or was replaced by a longer one) (MIK-11442).
@@ -282,6 +294,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is missing or reports itself outdated. Apple Podcasts episode URLs work: nab
   looks the episode up in iTunes and downloads the audio itself (private
   addresses refused, size capped, plain audio formats only) (MIK-11314).
+- `nab annotate` no longer keeps its audio, transcript and subtitle work files
+  in a fixed, shared `nab_annotate` directory inside the temp directory, where
+  another local user on a shared Linux machine could read them or redirect them
+  with a planted directory or link. Each run now works in its own owner-only
+  directory with a random name inside the temp directory and removes it when it
+  ends, also when it fails or is cancelled (best effort: a failed removal is
+  logged, and a whisper output directory you name yourself in the extra
+  arguments is yours). A cancelled run now also stops its ffmpeg and whisper
+  processes. In the library,
+  `annotate::PipelineConfig::temp_dir` now names the parent of those per-run
+  directories (default: the temp directory itself); a directory you set is used
+  as given and never removed. Work files used to sit directly in `temp_dir` and
+  stayed behind after a failure (MIK-11452).
 - The MCP `login` tool no longer asks for a typed password in a form-mode
   elicitation, which the MCP specification forbids for secrets and which
   showed the password to the client. The username is still asked in a form;
