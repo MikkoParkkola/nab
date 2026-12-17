@@ -138,7 +138,8 @@ jobs:
           # job-local venv. NAB_REQUIRE_PDFIUM=1 turns a missing library into a
           # failure (the tests otherwise skip and pass), and the counted wrapper
           # fails a short count: --min is a floor below today's number of
-          # tests (22 integration tests, 8 lib tests).
+          # tests (22 integration tests; about 818 lib tests under content::,
+          # which includes the router test that needs pdfium).
           - name: pdf-feature
             os: ubuntu-latest
             command: >-
@@ -146,8 +147,8 @@ jobs:
               bash scripts/ci/run_counted_test.sh --min 18 --
               cargo test --locked --features pdf --test pdf_tests
               && NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
-              bash scripts/ci/run_counted_test.sh --min 6 --
-              cargo test --locked --features pdf --lib content::pdf
+              bash scripts/ci/run_counted_test.sh --min 650 --
+              cargo test --locked --features pdf --lib content::
             net_tests: "0"
             rustflags: -Dwarnings
     steps:
