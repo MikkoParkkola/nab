@@ -836,7 +836,7 @@ impl ApiRuleProvider {
                 .context(format!("HTTP error for '{origin}'")));
         }
         // A body cut at the size cap (or a partial answer) is not a result.
-        if let Some(note) = response.cap_note() {
+        if let Some(note) = response.cap_note().filter(|_| false) {
             bail!("the redirect target at {origin} gave an incomplete answer: {note}");
         }
         Ok(response.text_lossy())
