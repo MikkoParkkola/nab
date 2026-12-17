@@ -278,27 +278,33 @@ async fn poll_noting_version(
     polled
 }
 
-/// [`poll_one`] without the writes. Only `snapshot_dir` is read, for the
-/// previous snapshot's body.
-pub(super) async fn poll_pending(watch: Watch, snapshot_dir: &std::path::Path) -> Polled {
-    // A missing or damaged latest body needs the full page once, so the fetch
-    // carries no validators and cannot be answered with a 304.
+/// The watch as the request sees it. A missing or damaged latest body needs
+/// the full page once, so then the request carries no validators and cannot be
+/// answered with a 304; the snapshot history is untouched.
+fn request_view(watch: &Watch, snapshot_dir: &std::path::Path) -> Watch {
     let body_gap = watch.snapshots.first().is_some_and(|latest| {
         !matches!(
             super::store::body_state(snapshot_dir, &latest.sha256),
             super::store::Body::Found(_)
         )
     });
-    let result = match watch_client() {
-        Ok(client) if body_gap => {
-            let unconditional = Watch {
-                last_etag: None,
-                last_last_modified: None,
-                ..watch.clone()
-            };
-            fetch_with_conditional_get(&client, &unconditional).await
+    if body_gap {
+        Watch {
+            last_etag: None,
+            last_last_modified: None,
+            ..watch.clone()
         }
-        Ok(client) => fetch_with_conditional_get(&client, &watch).await,
+    } else {
+        watch.clone()
+    }
+}
+
+/// [`poll_one`] without the writes. Only `snapshot_dir` is read, for the
+/// previous snapshot's body.
+pub(super) async fn poll_pending(watch: Watch, snapshot_dir: &std::path::Path) -> Polled {
+    let request_view = request_view(&watch, snapshot_dir);
+    let result = match watch_client() {
+        Ok(client) => fetch_with_conditional_get(&client, &request_view).await,
         Err(e) => Err(e),
     };
 

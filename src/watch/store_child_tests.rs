@@ -107,8 +107,7 @@ impl Kid {
 
     /// Kill the child and fail the test with what it said.
     fn fail(&mut self, why: &str) -> ! {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill();
         std::thread::sleep(Duration::from_millis(50));
         let said = self.stderr.lock().unwrap().clone();
         panic!("child {}: {why}; stderr:\n{said}", self.tag);
@@ -141,8 +140,29 @@ impl Kid {
 
     /// Kill the child (a crash) and reap it.
     fn kill(&mut self) {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
+        let _ = self.child.kill();
+        self.reap();
+    }
+
+    /// Wait up to the deadline for the child to be gone; never blocks longer.
+    fn reap(&mut self) {
+        let end = Instant::now() + DEADLINE;
+        while Instant::now() < end {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// A test that fails with children running must not leave one holding the
+/// store lock: every child is killed when its handle goes.
+impl Drop for Kid {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            self.kill();
+        }
     }
 }
 

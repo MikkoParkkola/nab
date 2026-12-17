@@ -133,34 +133,43 @@ async fn a_removed_watchs_result_leaves_nothing_on_disk() {
     );
 }
 
-/// RED: fails on the code it follows (the public persist keeps writing the
-/// watch after the snapshot write failed, and returns the original event).
+/// The public persist stops at a failed body write: it reports an error event
+/// and leaves the stored watch as it was (no new snapshot named, nothing
+/// advanced). The watch is on disk at the version the poll started from, so
+/// the failure is the write, not the version check.
 #[test]
 fn a_failed_snapshot_write_stops_persist_with_an_error_event() {
     let storage_dir = tempfile::tempdir().unwrap();
     let blocked = tempfile::tempdir().unwrap();
-    // A file where the snapshot directory must be: nothing can be saved there.
+    // A file where the snapshot directory must be: no body can be saved there.
     let snapshots = blocked.path().join("snapshots");
     std::fs::write(&snapshots, b"in the way").unwrap();
     let w = watch("persist01");
-
-    let result = changed(w.clone(), &snapshots).persist(storage_dir.path(), &snapshots);
-
-    assert!(
-        matches!(result.event, WatchEvent::Error { .. }),
-        "{:?}",
-        result.event
+    let store = crate::watch::store::Store::with_snapshots(
+        storage_dir.path().to_path_buf(),
+        snapshots.clone(),
     );
+    let mut polled = changed(w.clone(), &snapshots);
+    polled.version = store.put(&w);
+
+    let result = polled.persist(storage_dir.path(), &snapshots);
+
+    let WatchEvent::Error { error, .. } = &result.event else {
+        panic!("expected an error event, got {:?}", result.event);
+    };
+    assert!(error.contains("snapshot"), "{error}");
+    let stored = storage::load_watch(storage_dir.path(), &w.id).expect("the watch is still there");
     assert!(
-        storage::load_watch(storage_dir.path(), &w.id).is_none(),
-        "the watch was written after its snapshot failed"
+        stored.snapshots.is_empty() && stored.last_check_at.is_none(),
+        "the watch advanced after its snapshot failed"
     );
 }
 
-/// RED: fails on the code it follows (a failed save leaves the "already
-/// reported" marker set, so the robots warning is never reported again).
+/// A save that fails at the store folder itself (a file where it must be) is
+/// not recorded: the "already reported" marker stays unset, so the robots
+/// warning is reported again. (The commit-time failures are the tests above.)
 #[tokio::test]
-async fn a_failed_save_lets_the_robots_warning_be_reported_again() {
+async fn a_save_that_cannot_open_the_store_lets_the_robots_warning_be_reported_again() {
     let dir = tempfile::tempdir().unwrap();
     // A file where the storage directory must be: nothing can be saved.
     let blocked = dir.path().join("watches");

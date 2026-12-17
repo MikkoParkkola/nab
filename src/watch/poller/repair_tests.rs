@@ -113,6 +113,34 @@ fn a_change_against_a_damaged_baseline_says_so_instead_of_diffing_it() {
     assert!(!summary.contains("GARBAGE"), "{summary}");
 }
 
+/// The request of a watch with stored validators: sent without them while the
+/// latest body is missing or damaged (so no 304 hides the gap), with them
+/// otherwise; the snapshot history is the same either way.
+#[test]
+fn the_request_drops_stored_validators_only_while_the_latest_body_is_unavailable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut w, hash) = watch_with_latest("repair005", dir.path());
+    w.last_etag = Some("\"v1\"".to_owned());
+    w.last_last_modified = Some("Wed, 21 Oct 2026 07:28:00 GMT".to_owned());
+
+    let missing = request_view(&w, dir.path());
+    assert!(missing.last_etag.is_none() && missing.last_last_modified.is_none());
+    assert_eq!(missing.snapshots.len(), w.snapshots.len());
+
+    std::fs::write(dir.path().join(&hash), b"damaged").unwrap();
+    assert!(request_view(&w, dir.path()).last_etag.is_none());
+
+    let content = crate::watch::diff::extract_content(
+        &String::from_utf8_lossy(&page()),
+        None,
+        &WatchOptions::default().diff_kind,
+    );
+    std::fs::write(dir.path().join(&hash), content.as_bytes()).unwrap();
+    let intact = request_view(&w, dir.path());
+    assert_eq!(intact.last_etag, w.last_etag);
+    assert_eq!(intact.last_last_modified, w.last_last_modified);
+}
+
 #[test]
 fn an_intact_latest_body_owes_nothing_and_logs_no_repair() {
     let dir = tempfile::tempdir().unwrap();
