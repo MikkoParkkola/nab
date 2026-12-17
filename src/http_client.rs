@@ -353,15 +353,6 @@ impl NameCheck {
     }
 }
 
-/// Whether an address nab approved is pinned on a client built from `guard`:
-/// only where no resolver vets the connection itself (a client-resolved SOCKS
-/// proxy). Where the guard installs its resolver, every answer is vetted at
-/// connect time and the client keeps its fallback to the host's other
-/// addresses.
-fn pin_replaces_resolver(guard: Option<&SsrfGuard>) -> bool {
-    guard.is_some_and(|guard| !guard.names.resolver_applies())
-}
-
 /// How an explicit proxy's URL says names are resolved: `socks4` and `socks5`
 /// leave it to the client (reqwest resolves the destination and sends the
 /// address), so the answer nab approved can be pinned; every other scheme, and
@@ -2102,11 +2093,12 @@ impl AcceleratedClient {
         if let Some(guard) = spec.guard.as_ref() {
             builder = guard.apply(builder);
         }
-        // A pinned address replaces the guard's resolver only where no
-        // resolver vets the connection (a client-resolved SOCKS proxy). On a
-        // direct route the resolver vets every answer and keeps the fallback
-        // to the other addresses of the host.
-        if let Some(addr) = pinned.filter(|_| pin_replaces_resolver(spec.guard.as_ref())) {
+        // The approved address is pinned on every route, resolver or not: a
+        // reqwest override is consulted before the resolver, so no exemption
+        // of the resolver can matter for a credential request. The cost is one
+        // address: no fallback to the host's other addresses (as for
+        // `credential_client`).
+        if let Some(addr) = pinned {
             let host = url
                 .host_str()
                 .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
@@ -6362,28 +6354,6 @@ mod tests {
             let guard = SsrfGuard::new(SsrfPolicy::deny_all(), &Route::Proxy(proxy.to_owned()));
             assert_eq!(guard.names.pins(&url), pins, "{proxy}: pins");
             assert!(guard.names.resolves_here(&url), "{proxy}: checked here");
-        }
-    }
-
-    /// MIK-11415 (PR 623 review): a credential request pins the approved
-    /// address on EVERY route. Where a resolver stays installed (a direct or
-    /// environment route) a destination whose name is exempt from its checks
-    /// (an environment proxy host's name) would otherwise connect to an
-    /// unvetted answer. The environment case cannot be run end to end (it
-    /// needs a process-wide proxy variable and a connectable approved
-    /// address, and the policy never approves loopback), so the rule is
-    /// asserted at the decision. RED before: a direct or environment route
-    /// is not pinned.
-    #[test]
-    fn a_pin_replaces_the_resolver_only_where_none_vets_the_connection() {
-        for route in [
-            Route::Direct,
-            Route::Environment,
-            Route::Proxy("socks5://127.0.0.1:1080".to_owned()),
-            Route::Proxy("socks4://127.0.0.1:1080".to_owned()),
-        ] {
-            let guard = SsrfGuard::new(SsrfPolicy::deny_all(), &route);
-            assert!(pin_replaces_resolver(Some(&guard)), "{route:?}");
         }
     }
 
