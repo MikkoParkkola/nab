@@ -118,3 +118,34 @@ fn submit_does_not_echo_a_csrf_token() {
         "the token preview was printed: {stdout}\n{stderr}"
     );
 }
+
+/// MIK-11450 UPB.23 (PR 600): a reply that ends before its stated length is a
+/// read error that names the form's destination and never the request URL,
+/// which holds the fields of a GET form.
+#[test]
+fn a_reply_cut_short_does_not_name_a_get_forms_fields() {
+    let secret = "field-value-11437";
+    let form = format!(
+        r#"<html><body><form method="get" action="/result"><input name="q" value="{secret}"></form></body></html>"#
+    );
+    let bench = Bench::with_handler(Arc::new(move |request: &str| {
+        let first_line = request.lines().next().unwrap_or_default();
+        if first_line.contains("/form ") {
+            return http_bytes_response("200 OK", Some("text/html"), form.as_bytes());
+        }
+        // Five thousand bytes promised, six sent, then the connection closes.
+        let promise = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n<html>";
+        promise.as_bytes().to_vec()
+    }));
+    let (stdout, stderr) = submit(&bench, &[]);
+    let said = format!("{stdout}{stderr}");
+    assert!(
+        said.contains("Submitting to:"),
+        "the submit never reached the destination: {said}"
+    );
+    assert!(
+        said.contains("reading the response"),
+        "the body read did not fail: {said}"
+    );
+    assert!(!said.contains(secret), "a field value was printed: {said}");
+}

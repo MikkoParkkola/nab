@@ -649,6 +649,15 @@ fn spa_and_context_cap_a_page_at_10_mib_with_a_note() {
                 expect_note,
                 "{case}: note on stderr"
             );
+            // The note names the bytes the command kept: the cap, not the
+            // byte beyond it (MIK-11450 UPB.22).
+            if expect_note {
+                assert!(
+                    stderr(&output).contains(&format!("{CAP}-byte cap")),
+                    "{case}: the note does not name the retained bytes: {}",
+                    stderr(&output)
+                );
+            }
         }
     }
 }
