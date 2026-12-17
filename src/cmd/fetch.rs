@@ -7,7 +7,6 @@ use anyhow::Result;
 use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, REFERER};
 use serde_json::json;
 
-use nab::content::budget::{max_tokens_with_output_headroom, truncate_to_budget};
 use nab::content::diff::ContentSnapshot;
 use nab::content::diff_format::format_diff_terminal;
 use nab::content::ocr::fetch_integration::{FetchOcrEnricher, markdown_has_image_reference};
@@ -744,6 +743,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             content_type_shown: content_type_shown.as_deref(),
             quality: None,
             cap_note: cap_note.as_deref(),
+            budget_cut: None,
             file_output: FileOutput::Withheld,
             browser_render: None,
         };
@@ -894,7 +894,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // The thin-content check at the end judges the page, not the token budget.
     let untruncated_text = body_text.clone();
     let stored_text = stored_markdown(cfg, &body_text);
-    let body_text = shown_markdown(cfg, &body_text);
+    let shown = shown_budgeted(cfg, &body_text);
+    let budget_cut = shown
+        .truncated
+        .then_some((shown.shown_tokens, shown.total_tokens));
+    let body_text = shown.markdown;
 
     // The note goes in front of rendered markdown only: the checks above judge
     // the page itself, JSON carries it as a field, and raw HTML or a link list
@@ -947,6 +951,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             content_type_shown: content_type_shown.as_deref(),
             quality: quality.as_ref(),
             cap_note: cap_note.as_deref(),
+            budget_cut,
             file_output: FileOutput::Text,
             browser_render,
         },
@@ -1993,7 +1998,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
                 &cfg.url,
             )?;
             return Ok(FetchedContent {
-                markdown: apply_output_token_budget(&md, cfg.max_output_tokens),
+                markdown: md,
                 raw_html: String::new(),
             });
         }
@@ -2030,11 +2035,11 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     };
 
     let markdown = nab::security::guard_fetch_output(&markdown, "task_fetch", &cfg.url)?;
-    // The model reads this text, so the note goes in front of every format.
-    let markdown = nab::http_client::prefix_truncation_note(
-        apply_output_token_budget(&markdown, cfg.max_output_tokens),
-        cap_note.as_deref(),
-    );
+    // The model reads this text, so the download cap's note goes in front of
+    // every format. The token budget is applied once, by the task shaper
+    // (`nab::task`), which puts its own notice line first and counts both
+    // lines against the limit; budgeting here as well would cut the page twice.
+    let markdown = nab::http_client::prefix_truncation_note(markdown, cap_note.as_deref());
     Ok(FetchedContent {
         markdown,
         raw_html: raw,
@@ -2111,6 +2116,12 @@ fn json_output(
     }
     if let Some(note) = resp.cap_note {
         output["truncated"] = serde_json::json!(note);
+    }
+    // The token budget cut the page. `truncated` already holds the download-cap
+    // note, so the budget has its own two fields.
+    if let Some((shown, total)) = resp.budget_cut {
+        output["shown_tokens"] = serde_json::json!(shown);
+        output["full_tokens"] = serde_json::json!(total);
     }
     // The status, size and timing above are the fetch's; this says the content
     // is the browser's render and what the browser saw.
@@ -2452,6 +2463,10 @@ struct FetchResponse<'a> {
     quality: Option<&'a nab::content::quality::QualityScore>,
     /// Set when the body stopped at the download cap.
     cap_note: Option<&'a str>,
+    /// Set when the token budget cut the page: tokens shown, tokens in the
+    /// whole page. The JSON output carries them as `shown_tokens` and
+    /// `full_tokens`.
+    budget_cut: Option<(usize, usize)>,
     /// What `-o` receives.
     file_output: FileOutput<'a>,
     /// Set when the content is the browser's render of the page, not the
@@ -2649,12 +2664,20 @@ fn stored_markdown(cfg: &FetchConfig, markdown: &str) -> String {
 }
 
 /// The page as shown: focused first, then budgeted. The one place `--focus`
-/// is applied to text on its way to the screen or a file.
+/// is applied to text on its way to the screen or a file. Says on stderr when
+/// the budget cut it.
 fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
-    apply_output_token_budget(
+    shown_budgeted(cfg, markdown).markdown
+}
+
+/// [`shown_markdown`] with the budget's counts, for the JSON output.
+fn shown_budgeted(cfg: &FetchConfig, markdown: &str) -> nab::content::budget::BudgetResult {
+    let result = super::apply_token_budget(
         &apply_focus(markdown, cfg.focus.as_deref()),
         cfg.max_output_tokens,
-    )
+    );
+    super::report_cut(&result, None);
+    result
 }
 
 /// Why `--focus` cannot be combined with this fetch, if it cannot: there are
@@ -2669,12 +2692,9 @@ fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
     )
 }
 
+/// The page under the budget, silently: stored text, which reports nothing.
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
-    let Some(max_tokens) = max_output_tokens else {
-        return markdown.to_string();
-    };
-    let content_budget = max_tokens_with_output_headroom(max_tokens);
-    truncate_to_budget(markdown, Some(content_budget)).markdown
+    super::apply_token_budget(markdown, max_output_tokens).markdown
 }
 
 /// Load the previous snapshot, compute diff, print it, then save new snapshot.
@@ -3779,6 +3799,7 @@ mod tests {
             content_type_shown: shown.as_deref(),
             quality: None,
             cap_note,
+            budget_cut: None,
             file_output: FileOutput::Text,
             browser_render,
         };
@@ -3806,6 +3827,7 @@ mod tests {
             content_type_shown: None,
             quality: None,
             cap_note: None,
+            budget_cut: None,
             file_output: FileOutput::Text,
             browser_render: None,
         };

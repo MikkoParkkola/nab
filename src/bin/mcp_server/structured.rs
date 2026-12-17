@@ -50,6 +50,9 @@ pub(crate) struct FetchStructuredParams<'a> {
     pub total_sections: usize,
     pub truncated: bool,
     pub full_tokens: usize,
+    /// Estimated tokens of the markdown that was returned, reported with
+    /// `full_tokens` when the output was cut.
+    pub shown_tokens: usize,
     pub response_class: Option<&'a str>,
     pub response_confidence: Option<f32>,
     pub response_reason: Option<&'a str>,
@@ -104,6 +107,10 @@ pub(crate) fn build_fetch_structured_v2(
         map.insert(
             "full_tokens".to_string(),
             serde_json::Value::Number(p.full_tokens.into()),
+        );
+        map.insert(
+            "shown_tokens".to_string(),
+            serde_json::Value::Number(p.shown_tokens.into()),
         );
     }
 

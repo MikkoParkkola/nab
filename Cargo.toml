@@ -145,6 +145,7 @@ idna = "1"                          # Unicode form of a host name, for the looka
 addr = "0.15"                       # eTLD+1 via Mozilla's public suffix list
 urlencoding = "2"                   # URL encoding for forms
 readability = { version = "0.3", default-features = false }  # Mozilla-style article extraction
+pulldown-cmark = { version = "0.13", default-features = false }  # CommonMark blocks for the token budget (MIK-11379)
 
 # OOXML parsing (Google Docs/Sheets/Slides export)
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
