@@ -34,6 +34,8 @@ mod tests;
 pub mod tools;
 #[cfg(test)]
 mod typed_login_tests;
+#[cfg(test)]
+mod x_article_tests;
 
 mod ask;
 #[cfg(nab_sdk_patch)]
@@ -189,6 +191,10 @@ fn fetch_output_schema() -> ToolOutputSchema {
     props.insert(
         "full_tokens".into(),
         integer_prop("Estimated token count before truncation when max_tokens was applied"),
+    );
+    props.insert(
+        "shown_tokens".into(),
+        integer_prop("Estimated token count of the returned content when max_tokens cut it"),
     );
     props.insert(
         "response_class".into(),
@@ -982,6 +988,9 @@ pub struct MicroFetchHandler {
     /// Set of watch resource URIs the client has subscribed to.
     /// Shared with the notification fanout task via `Arc`.
     subscribed_uris: Arc<Mutex<HashSet<String>>>,
+    /// Whether the connected client may use the operator's logged-in browser
+    /// session. Starts denied; only the stdio runtime opts in.
+    article_access: tools::fetch::ArticleAccess,
 }
 
 fn lock_subscribed_uris(
@@ -1072,13 +1081,14 @@ fn classify_run(error: CallToolError) -> ToolCallFailure {
 pub(crate) async fn run_named_tool(
     params: CallToolRequestParams,
     runtime: Option<Arc<dyn McpServer>>,
+    access: tools::fetch::ArticleAccess,
 ) -> Result<CallToolResult, ToolCallFailure> {
     let tool = match MicroFetchTools::try_from(params) {
         Ok(tool) => tool,
         Err(error) => return Err(classify_try_from(error)),
     };
     let outcome = match tool {
-        MicroFetchTools::FetchTool(tool) => tool.run().await,
+        MicroFetchTools::FetchTool(tool) => tool.run(access).await,
         MicroFetchTools::FetchBatchTool(tool) => tool.run().await,
         MicroFetchTools::SubmitTool(tool) => tool.run().await,
         MicroFetchTools::LoginTool(tool) => tool.run(runtime).await,
@@ -1173,7 +1183,7 @@ impl ServerHandler for MicroFetchHandler {
         params: CallToolRequestParams,
         runtime: Arc<dyn McpServer>,
     ) -> Result<CallToolResult, CallToolError> {
-        run_named_tool(params, Some(runtime))
+        run_named_tool(params, Some(runtime), self.article_access)
             .await
             .map_err(ToolCallFailure::into_error)
     }
@@ -1484,6 +1494,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let handler = MicroFetchHandler {
         watch_manager: Arc::clone(&watch_manager),
         subscribed_uris: Arc::clone(&subscribed_uris),
+        article_access: if cli.http.is_some() {
+            tools::fetch::ArticleAccess::Remote
+        } else {
+            tools::fetch::ArticleAccess::LocalStdio
+        },
     };
 
     // Choose transport: Streamable HTTP when --http is supplied, stdio otherwise.

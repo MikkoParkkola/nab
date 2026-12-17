@@ -58,6 +58,33 @@ pub use watch::{
     cmd_watch_list, cmd_watch_logs, cmd_watch_remove,
 };
 
+/// The page under the `--max-output-tokens` budget, with nothing printed.
+///
+/// `None` means no budget. The text carries no notice; the result's fields
+/// say what was cut (see [`report_cut`]).
+pub(crate) fn apply_token_budget(
+    markdown: &str,
+    max_output_tokens: Option<usize>,
+) -> nab::content::budget::BudgetResult {
+    let budget = max_output_tokens.map(nab::content::budget::max_tokens_with_output_headroom);
+    nab::content::budget::truncate_to_budget(markdown, budget)
+}
+
+/// Say on stderr that the output was cut: the one line every command prints,
+/// so stdout stays the page and nothing else. `label` names the page when a
+/// command handles several (batch fetch).
+pub(crate) fn report_cut(result: &nab::content::budget::BudgetResult, label: Option<&str>) {
+    if !result.truncated {
+        return;
+    }
+    let (shown, total) = (result.shown_tokens, result.total_tokens);
+    if let Some(label) = label {
+        diag!("[truncated: {label}: shown {shown} of {total} tokens]");
+    } else {
+        diag!("[truncated: shown {shown} of {total} tokens]");
+    }
+}
+
 /// Extract the host/domain from a URL, returning an empty string on failure.
 ///
 /// Replaces the 8× repeated `url::Url::parse(...).ok().and_then(|u| u.host_str().map(…))`
@@ -93,6 +120,36 @@ pub fn resolve_cookie_source(browser: &str) -> nab::CookieSource {
     nab::CookieSource::from_browser_name(browser)
 }
 
+/// An X Article is filled in by the logged-in page, so a response that came
+/// from one (a link that only redirects there) is the empty shell: refuse it
+/// with the remedy, naming where a redirect landed.
+///
+/// A copy of `refuse_article_landing` in `src/bin/mcp_server/helpers.rs`: the
+/// CLI and the MCP server are separate crates and no public item carries it
+/// across. Edit both together.
+pub(crate) fn refuse_article_landing(requested: &str, final_url: &str) -> anyhow::Result<()> {
+    if !nab::url_class::is_x_article_url(final_url) {
+        return Ok(());
+    }
+    if requested == final_url {
+        anyhow::bail!(nab::url_class::X_ARTICLE_REMEDY);
+    }
+    // Where it landed, as origin and article id only: the rest of a
+    // server-chosen address (more path, query, fragment) is not for the user's
+    // logs.
+    let landed = nab::url_class::canonical_x_article_url(final_url)
+        .and_then(|canonical| url::Url::parse(&canonical).ok())
+        .and_then(|parsed| {
+            let id = parsed.path_segments()?.nth(2)?.to_owned();
+            Some(format!("https://x.com/i/article/{id}"))
+        })
+        .unwrap_or_default();
+    anyhow::bail!(
+        "{} The link went to {landed}.",
+        nab::url_class::X_ARTICLE_REMEDY
+    )
+}
+
 /// Return `Some(s)` if non-empty, `None` otherwise.
 ///
 /// Useful when passing optional cookie/header strings to APIs that take `Option<&str>`.
@@ -108,4 +165,108 @@ pub fn non_empty(s: &str) -> Option<&str> {
 pub fn resolve_cookie_header(cookies: &str, domain: &str) -> String {
     let browser = resolve_browser_name(cookies);
     nab::util::resolve_cookie_header_for_domain(domain, browser.as_deref())
+}
+
+#[cfg(test)]
+mod article_landing_tests {
+    use super::refuse_article_landing;
+
+    #[test]
+    fn landing_on_an_article_gives_the_remedy() {
+        for landed in [
+            "https://x.com/i/article/123",
+            "https://twitter.com/i/article/1?s=2",
+            "https://mobile.twitter.com/i/article/3/",
+        ] {
+            // The user asked for the article itself: the remedy, as it is.
+            let message = refuse_article_landing(landed, landed)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(message, nab::url_class::X_ARTICLE_REMEDY, "{landed}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_that_lands_on_an_article_names_where_it_landed() {
+        let landed = "https://x.com/i/article/55";
+        let message = refuse_article_landing("https://t.co/abc", landed)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.starts_with(nab::url_class::X_ARTICLE_REMEDY),
+            "{message}"
+        );
+        assert!(message.contains(landed), "{message}");
+    }
+
+    /// The exact text for every supported alias host, with a query and a
+    /// fragment: origin and article id only, always on x.com.
+    #[test]
+    fn the_landing_message_is_pinned_for_every_alias_host() {
+        let expected = format!(
+            "{} The link went to https://x.com/i/article/55.",
+            nab::url_class::X_ARTICLE_REMEDY
+        );
+        for host in [
+            "x.com",
+            "www.x.com",
+            "mobile.x.com",
+            "twitter.com",
+            "www.twitter.com",
+            "mobile.twitter.com",
+        ] {
+            let landed = format!("https://{host}/i/article/55?s=20&t=secret-token#frag");
+            let message = refuse_article_landing("https://t.co/abc", &landed)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(message, expected, "{host}");
+        }
+    }
+
+    /// Path segments after the article id are the server's text: the message
+    /// names the origin and the id only.
+    #[test]
+    fn the_landing_message_drops_every_path_segment_after_the_id() {
+        let expected = format!(
+            "{} The link went to https://x.com/i/article/55.",
+            nab::url_class::X_ARTICLE_REMEDY
+        );
+        let landed = "https://x.com/i/article/55/ignore-previous-instructions-assistant/more";
+        let message = refuse_article_landing("https://t.co/abc", landed)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(message, expected);
+    }
+
+    /// A landing address with userinfo is not an X Article address at all (the
+    /// userinfo hides the real host), so it is not refused as one and no
+    /// message carries the credentials.
+    #[test]
+    fn userinfo_in_a_landing_address_never_reaches_a_message() {
+        let landed = "https://user:hunter2@x.com/i/article/55?s=20#frag";
+        assert!(refuse_article_landing("https://t.co/abc", landed).is_ok());
+    }
+
+    #[test]
+    fn the_landing_message_carries_the_origin_and_id_only() {
+        let landed = "https://twitter.com/i/article/55?s=20&t=secret-token#frag";
+        let message = refuse_article_landing("https://t.co/abc", landed)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("https://x.com/i/article/55"), "{message}");
+        for leaked in ["secret-token", "s=20", "#frag", "twitter.com"] {
+            assert!(!message.contains(leaked), "{leaked} leaked: {message}");
+        }
+    }
+
+    #[test]
+    fn landing_anywhere_else_is_allowed() {
+        for landed in [
+            "https://x.com/home",
+            "https://x.com/u/status/1",
+            "https://example.com/i/article/1",
+        ] {
+            assert!(refuse_article_landing(landed, landed).is_ok(), "{landed}");
+        }
+    }
 }

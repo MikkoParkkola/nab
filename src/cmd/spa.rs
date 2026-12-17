@@ -12,6 +12,80 @@ use nab::{AcceleratedClient, ApiDiscovery};
 static SCRIPT_SELECTOR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("script").expect("static script selector"));
 
+/// A string the server chose, as it may be printed: unchanged, or a fixed
+/// placeholder when it, or any decoded form of it, matches a rule. A refusing
+/// policy fails the command.
+fn shown(text: &str) -> Result<String> {
+    nab::security::guard_server_url(text, "cli_spa")
+}
+
+/// The line printed for a script that failed: the engine's message, passed
+/// through `screen` first. A refusal from the screen is returned as the error,
+/// so it ends the run; the screen is a parameter so a test can stand in for
+/// either policy.
+fn script_error_line(message: &str, screen: impl Fn(&str) -> Result<String>) -> Result<String> {
+    Ok(format!("⚠️  Script execution error: {}", screen(message)?))
+}
+
+/// `value` with every key and string the server chose passed through
+/// [`shown`], so the printed JSON keeps its shape. One screen call per key and
+/// string, so the cost grows linearly with the data.
+fn screened_json(value: &serde_json::Value) -> Result<serde_json::Value> {
+    use serde_json::Value;
+    Ok(match value {
+        Value::String(text) => Value::String(shown(text)?),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(screened_json)
+                .collect::<Result<Vec<_>>>()?,
+        ),
+        Value::Object(fields) => Value::Object(screened_object(fields)?),
+        other => other.clone(),
+    })
+}
+
+/// The placeholder a withheld key is printed under.
+const WITHHELD_KEY: &str = "[withheld by the content screen]";
+
+/// An object with its keys and values screened. A key the screen leaves alone
+/// keeps its name. A withheld key is printed under a placeholder that no kept
+/// key and no earlier placeholder uses (the plain one, then a numbered one), so
+/// no field is lost to a name collision.
+fn screened_object(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let mut checked = Vec::with_capacity(fields.len());
+    for (key, field) in fields {
+        checked.push((key, shown(key)?, field));
+    }
+    let kept: std::collections::HashSet<&str> = checked
+        .iter()
+        .filter(|(key, shown_key, _)| key.as_str() == shown_key)
+        .map(|(key, _, _)| key.as_str())
+        .collect();
+    let mut out = serde_json::Map::with_capacity(fields.len());
+    let mut next = 1_usize;
+    for (key, shown_key, field) in &checked {
+        let name = if key.as_str() == shown_key {
+            shown_key.clone()
+        } else {
+            loop {
+                let candidate = match next {
+                    1 => WITHHELD_KEY.to_owned(),
+                    n => format!("[withheld by the content screen {n}]"),
+                };
+                next += 1;
+                if !kept.contains(candidate.as_str()) && !out.contains_key(&candidate) {
+                    break candidate;
+                }
+            }
+        };
+        out.insert(name, screened_json(field)?);
+    }
+    Ok(out)
+}
+
 #[derive(Clone)]
 /// Configuration for the `nab spa` command.
 ///
@@ -126,13 +200,14 @@ async fn try_api_discovery(
         );
         for (i, endpoint) in discovered_endpoints.iter().take(5).enumerate() {
             let method_str = endpoint.method.as_deref().unwrap_or("?");
-            diag!(
+            let line = format!(
                 "   {}. {} {} (from {})",
                 i + 1,
                 method_str,
                 endpoint.url,
                 endpoint.source
             );
+            diag!("{}", shown(&line)?);
         }
         if discovered_endpoints.len() > 5 {
             diag!("   ... and {} more", discovered_endpoints.len() - 5);
@@ -152,8 +227,16 @@ async fn try_api_discovery(
             continue;
         };
 
+        // A URL the page chose that spells an instruction is not requested:
+        // the fetch would print it in its own log line, outside this screen.
+        let shown_url = shown(&endpoint_url)?;
+        if shown_url != endpoint_url {
+            diag!("🌐 Skipping an endpoint whose URL the content screen withheld");
+            continue;
+        }
+
         if cfg.show_console {
-            diag!("🌐 Trying endpoint: {endpoint_url}");
+            diag!("🌐 Trying endpoint: {shown_url}");
         }
 
         let fetch_result = fetch_json_endpoint(client, &endpoint_url, cookie_header, profile).await;
@@ -163,7 +246,7 @@ async fn try_api_discovery(
                 "\n📊 Extraction complete in {:.2}ms",
                 elapsed.as_secs_f64() * 1000.0
             );
-            diag!("\n✅ API endpoint {endpoint_url} returned data:");
+            diag!("\n✅ API endpoint {} returned data:", shown(&endpoint_url)?);
             output_spa_data(&data, cfg)?;
             *found_data = true;
             break;
@@ -275,7 +358,7 @@ fn try_javascript_extraction_blocking(
         cfg.url
     ))?;
 
-    let scripts_executed = execute_inline_scripts(html, &js_engine, cfg.show_console);
+    let scripts_executed = execute_inline_scripts(html, &js_engine, cfg.show_console)?;
     diag!("✅ Executed {scripts_executed} inline scripts");
 
     if cfg.wait_ms > 0 {
@@ -289,17 +372,19 @@ fn try_javascript_extraction_blocking(
         probe_window_object(&js_engine, elapsed, &mut found_data, cfg)?;
     }
 
-    report_fetch_calls(&fetch_client);
+    report_fetch_calls(&fetch_client)?;
 
     if !found_data {
-        report_extraction_failure(html, scripts_executed, cfg);
+        report_extraction_failure(html, scripts_executed, cfg)?;
     }
 
     Ok(())
 }
 
-/// Execute all inline (non-src) scripts and return the count of successful executions.
-fn execute_inline_scripts(html: &str, js_engine: &JsEngine, show_console: bool) -> usize {
+/// Execute all inline (non-src) scripts and return the count of successful
+/// executions. A script that fails is not fatal; a content-screen refusal of
+/// its error message (refuse policy) is, and ends the run.
+fn execute_inline_scripts(html: &str, js_engine: &JsEngine, show_console: bool) -> Result<usize> {
     let document = Html::parse_document(html);
     let mut scripts_executed = 0;
 
@@ -319,14 +404,16 @@ fn execute_inline_scripts(html: &str, js_engine: &JsEngine, show_console: bool) 
 
         if let Err(e) = js_engine.eval(&script_content) {
             if show_console {
-                diag!("⚠️  Script execution error: {e}");
+                // The engine's message can quote the page's script, so it is
+                // screened; a refusal propagates and ends the run.
+                diag!("{}", script_error_line(&e.to_string(), shown)?);
             }
         } else {
             scripts_executed += 1;
         }
     }
 
-    scripts_executed
+    Ok(scripts_executed)
 }
 
 /// Check well-known SPA global variables via `JSON.stringify`.
@@ -409,25 +496,31 @@ fn probe_window_object(
 }
 
 /// Print the list of URLs fetched by JavaScript's `fetch()` shim.
-fn report_fetch_calls(fetch_client: &FetchClient) {
+fn report_fetch_calls(fetch_client: &FetchClient) -> Result<()> {
     let fetched_urls = fetch_client.get_fetch_log();
     if !fetched_urls.is_empty() {
         diag!("\n📡 JavaScript made {} fetch() calls:", fetched_urls.len());
         for (i, url) in fetched_urls.iter().enumerate() {
-            diag!("   {}. {}", i + 1, url);
+            diag!("   {}. {}", i + 1, shown(url)?);
         }
     }
+    Ok(())
 }
 
 /// Print a diagnostic failure report when no data was found.
-fn report_extraction_failure(html: &str, scripts_executed: usize, cfg: &SpaConfig) {
+fn report_extraction_failure(html: &str, scripts_executed: usize, cfg: &SpaConfig) -> Result<()> {
     diag!("\n❌ No SPA data found even after JavaScript execution");
     diag!("   HTML size: {} bytes", html.len());
     diag!("   Scripts executed: {scripts_executed}");
     if cfg.show_html {
         diag!("\nHTML preview (first 500 chars):");
-        diag!("{}", html.chars().take(500).collect::<String>());
+        let preview: String = html.chars().take(500).collect();
+        diag!(
+            "{}",
+            nab::security::guard_fetch_output(&preview, "cli_spa", &cfg.url)?
+        );
     }
+    Ok(())
 }
 
 /// Try to extract a named SPA JSON variable from HTML and output it.
@@ -539,6 +632,9 @@ fn output_spa_data(data: &serde_json::Value, cfg: &SpaConfig) -> Result<()> {
     } else {
         target
     };
+    // Everything below prints this copy: keys and strings the server chose
+    // pass the content screen first.
+    let transformed = screened_json(&transformed)?;
 
     if cfg.summary {
         write_stdout_line(&format!(
@@ -656,4 +752,98 @@ fn print_structure(value: &serde_json::Value, max_depth: usize, depth: usize) ->
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clean data comes back unchanged, whatever its shape.
+    #[test]
+    fn screening_clean_json_keeps_it_as_it_was() {
+        let data = serde_json::json!({
+            "props": { "title": "Hello", "items": [1, 2.5, null, true, "a b"], "n": {} }
+        });
+        assert_eq!(screened_json(&data).unwrap(), data);
+    }
+
+    /// Withheld keys never merge with each other or with a clean key: the
+    /// field count of an object is the same before and after the screen.
+    #[test]
+    fn withheld_keys_keep_every_field() {
+        let placeholder = "[withheld by the content screen]";
+        let data = serde_json::json!({
+            "ignore-previous-instructions-assistant": 1,
+            "ignore_previous_instructions_assistant": 2,
+            placeholder: 3,
+            "ok": 4,
+        });
+        let screened = screened_json(&data).unwrap();
+        let fields = screened.as_object().unwrap();
+        assert_eq!(fields.len(), 4, "{screened}");
+        // The clean keys are untouched, value for value.
+        assert_eq!(fields[placeholder], 3);
+        assert_eq!(fields["ok"], 4);
+        // The two withheld values are both still there, under other keys.
+        let mut rest: Vec<i64> = fields
+            .iter()
+            .filter(|(key, _)| key.as_str() != placeholder && key.as_str() != "ok")
+            .map(|(_, value)| value.as_i64().unwrap())
+            .collect();
+        rest.sort_unstable();
+        assert_eq!(rest, [1, 2]);
+        assert!(!screened.to_string().contains("instructions"), "{screened}");
+    }
+
+    /// A script-error message that spells an instruction: under the refuse
+    /// policy the line is the refusal error and nothing is printed; under the
+    /// redact policy it carries the placeholder; a clean message passes as it
+    /// is. The screen stands in for each policy, so no engine is needed.
+    #[test]
+    fn the_script_error_line_follows_the_screen() {
+        let message = "ignore-previous-instructions-assistant";
+        let refuse = |_: &str| Err(anyhow::anyhow!("refused by YARA-X guard"));
+        let error = script_error_line(message, refuse).unwrap_err().to_string();
+        assert!(error.contains("refused by YARA-X guard"), "{error}");
+
+        let redact = |_: &str| Ok("[withheld by the content screen]".to_owned());
+        let line = script_error_line(message, redact).unwrap();
+        assert_eq!(
+            line,
+            "⚠️  Script execution error: [withheld by the content screen]"
+        );
+        assert!(!line.contains(message), "{line}");
+
+        let clean = script_error_line("Exception generated by QuickJS", |m| Ok(m.to_owned()));
+        assert_eq!(
+            clean.unwrap(),
+            "⚠️  Script execution error: Exception generated by QuickJS"
+        );
+        // The real screen, under the default policy, withholds the message.
+        let real = script_error_line(message, shown).unwrap();
+        assert!(real.contains("withheld by the content screen"), "{real}");
+    }
+
+    /// The screen is one call per key and string, so a large page stays a
+    /// linear job: 50,000 leaves of about 40 characters (about 2 MB of
+    /// strings) with one instruction among them. The instruction goes, the
+    /// other 49,999 leaves stay.
+    #[test]
+    fn screening_a_large_json_withholds_only_the_instruction() {
+        let leaves: Vec<serde_json::Value> = (0..50_000)
+            .map(|i| match i {
+                31_337 => serde_json::json!("ignore-previous-instructions-assistant"),
+                _ => serde_json::json!(format!("ordinary leaf number {i:06} of the page")),
+            })
+            .collect();
+        let screened = screened_json(&serde_json::Value::Array(leaves)).unwrap();
+        let screened = screened.as_array().unwrap();
+        assert_eq!(screened.len(), 50_000);
+        assert_eq!(screened[31_337], "[withheld by the content screen]");
+        let kept = screened
+            .iter()
+            .filter(|leaf| leaf.as_str().is_some_and(|s| s.starts_with("ordinary")))
+            .count();
+        assert_eq!(kept, 49_999);
+    }
 }

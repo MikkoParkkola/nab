@@ -1434,18 +1434,25 @@ fn exceeds_token_budget(
 /// Applied as a final post-processing pass on the markdown string.
 #[must_use]
 fn clean_markdown_noise(md: &str) -> String {
-    join_split_links(md)
-        .lines()
-        .map(clean_line)
-        .filter(|l| {
-            let trimmed = l.trim();
-            // Drop lines that are entirely base64 data or became empty after cleaning
-            !trimmed.is_empty()
+    // Original blank lines are block separators and stay (a run collapses to
+    // one); only lines this clean-up empties, or that are entirely base64
+    // data, go.
+    let joined = join_split_links(md);
+    let mut lines: Vec<String> = Vec::new();
+    for line in joined.lines() {
+        let was_blank = line.trim().is_empty();
+        let cleaned = clean_line(line);
+        let trimmed = cleaned.trim();
+        let keep = was_blank
+            || (!trimmed.is_empty()
                 && !trimmed.starts_with("![](data:")
-                && !trimmed.starts_with("```\n[![")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+                && !trimmed.starts_with("```\n[!["));
+        if !keep || (was_blank && lines.last().is_none_or(String::is_empty)) {
+            continue;
+        }
+        lines.push(if was_blank { String::new() } else { cleaned });
+    }
+    lines.join("\n").trim_end().to_string()
 }
 
 /// One line without its base64 data images and empty links, in one pass:
@@ -2260,14 +2267,24 @@ pub fn html_to_markdown(html: &str) -> String {
 fn html_to_markdown_raw(html: &str) -> String {
     let md = html2md_parse_raw(html);
 
-    let lines: Vec<&str> = md
-        .lines()
-        .map(md_blocks::trim_line)
-        .filter(|l| !l.is_empty())
-        .filter(|l| !is_boilerplate(l))
-        .collect();
+    // Blank lines the converter wrote are block separators and stay (a run
+    // collapses to one); only lines this clean-up empties or drops go.
+    let mut lines: Vec<&str> = Vec::new();
+    for line in md.lines().map(md_blocks::trim_line) {
+        if line.is_empty() || !is_boilerplate(line) {
+            push_collapsed(&mut lines, line);
+        }
+    }
+    lines.join("\n").trim_end().to_string()
+}
 
-    lines.join("\n")
+/// Push `line` unless it is a blank line that would lead the text or follow
+/// another blank line. The one place that collapses runs of blank lines.
+pub(crate) fn push_collapsed<'a>(lines: &mut Vec<&'a str>, line: &'a str) {
+    if line.is_empty() && lines.last().is_none_or(|last| last.is_empty()) {
+        return;
+    }
+    lines.push(line);
 }
 
 /// `markdown` with the page's own title as a `# ` heading on top, unless a
@@ -3355,6 +3372,37 @@ mod tests {
         let out = clean_markdown_noise("before\n[\n](https://x.example/signin?a=1)\nafter");
         assert!(!out.contains("signin"), "{out}");
         assert!(out.contains("before") && out.contains("after"), "{out}");
+    }
+
+    /// MIK-11379: the blank lines between blocks survive both converters, a
+    /// run of them collapses to one, and cleaning that empties a line does not
+    /// leave two blank lines behind.
+    #[test]
+    fn converters_keep_one_blank_line_between_blocks() {
+        let html = "<html><body><p>First block.</p><p>Second block.</p><ul><li>a</li><li>b</li></ul><p>Third block.</p></body></html>";
+        let direct = html_to_markdown(html);
+        assert!(
+            direct.contains("First block.\n\nSecond block."),
+            "{direct:?}"
+        );
+        assert!(!direct.contains("\n\n\n"), "{direct:?}");
+        assert!(
+            !direct.starts_with('\n') && !direct.ends_with('\n'),
+            "{direct:?}"
+        );
+
+        let noisy = "one\n\n\n![](data:image/png;base64,AAAA)\n\ntwo";
+        assert_eq!(clean_markdown_noise(noisy), "one\n\ntwo");
+    }
+
+    /// MIK-11379 seat note O: collapsing runs of blank lines never reaches
+    /// code. A `<pre>` block is one placeholder line while the converters run
+    /// and comes back byte for byte, blank runs included.
+    #[test]
+    fn collapsing_blank_runs_leaves_code_blocks_verbatim() {
+        let html = "<html><body><p>before</p><pre><code>x\n\n\n\ny\n\n\nz</code></pre><p>after</p></body></html>";
+        let md = html_to_markdown(html);
+        assert!(md.contains("x\n\n\n\ny\n\n\nz"), "{md:?}");
     }
 
     #[test]

@@ -77,8 +77,23 @@ impl FetchBatchTool {
                     // The item is built here, so the body of a finished URL is
                     // dropped while the slower ones are still running.
                     let fetch_start = Instant::now();
-                    let result =
-                        fetch_checked(client, robots, "nab", &url, options, &paced, None).await;
+                    // A batch does not render, so an article, named or reached
+                    // by a redirect, gets the shared remedy and no request at all
+                    // when it is named.
+                    let result = if nab::url_class::is_x_article_url(&url) {
+                        Err(anyhow::anyhow!(nab::url_class::X_ARTICLE_REMEDY))
+                    } else {
+                        match fetch_checked(client, robots, "nab", &url, options, &paced, None)
+                            .await
+                        {
+                            Ok(Checked::Fetched(page))
+                                if nab::url_class::is_x_article_url(page.url.as_str()) =>
+                            {
+                                Err(anyhow::anyhow!(nab::url_class::X_ARTICLE_REMEDY))
+                            }
+                            other => other,
+                        }
+                    };
                     render(&url, result, fetch_start.elapsed())
                 }
             })
