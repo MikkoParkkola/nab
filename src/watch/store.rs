@@ -390,10 +390,14 @@ fn list_watches(dir: &Path) -> Result<Vec<Versioned>> {
         let path = entry
             .with_context(|| format!("list {}", dir.display()))?
             .path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+        if !is_watch_file(&path) {
             continue;
         }
-        out.extend(read_watch(&path)?);
+        // Under the lock nothing else writes, so a listed entry that is not
+        // there to read (a link to nowhere) is a fault, not an absent watch.
+        let found = read_watch(&path)?
+            .with_context(|| format!("{} is listed but cannot be read", path.display()))?;
+        out.push(found);
     }
     Ok(out)
 }
