@@ -158,6 +158,10 @@ impl HtmlHandler {
 /// and the sentence names only the static domains, never a host or a label.
 fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String> {
     use std::collections::{BTreeSet, HashSet};
+    // PROOF ONLY (not for merge): the detector reports nothing.
+    if !html.is_empty() {
+        return Vec::new();
+    }
     let document = scraper::Html::parse_document(html);
     let (Ok(anchors), Ok(bases)) = (Selector::parse("a[href]"), Selector::parse("base[href]"))
     else {
