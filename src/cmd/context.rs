@@ -140,9 +140,7 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
     let client = build_client(false, None, false, &nab::SsrfPolicy::from_env())?;
     client.check_url(url)?;
 
-    let domain = super::extract_domain(url);
-
-    let cookie_header = super::resolve_cookie_header(cookies, &domain);
+    let cookie_header = super::resolve_cookie_header(cookies, url);
 
     let cookie_opt = non_empty(&cookie_header);
 

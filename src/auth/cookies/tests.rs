@@ -1052,3 +1052,49 @@ fn decrypt_rows_encrypted_with_correct_key_schema_v24() {
     // THEN: domain prefix stripped, actual value recovered
     assert_eq!(result["auth"], "real_cookie_value");
 }
+
+// ─── Scoped read: when the Python read may stand in (MIK-11441) ───────────────
+
+#[test]
+fn python_stands_in_only_for_an_empty_store_an_undecryptable_row_or_a_failed_read() {
+    use super::{NativeRows, python_may_stand_in};
+    let read = |seen, undecryptable| NativeRows::Read {
+        seen,
+        undecryptable,
+    };
+    // Rows, all readable: the native result stands, whether or not any
+    // cookie is eligible for the URL.
+    assert!(!python_may_stand_in(read(3, 0), true));
+    assert!(!python_may_stand_in(read(2, 0), true));
+    // No row for the host: the old fallback.
+    assert!(python_may_stand_in(read(0, 0), true));
+    // Rows, none decryptable (no key on this platform): the old fallback.
+    assert!(python_may_stand_in(read(2, 2), true));
+    // A mixed store (a plaintext row and an undecryptable one): Python stands in.
+    assert!(python_may_stand_in(read(2, 1), true));
+    // A failed native read: the old fallback.
+    assert!(python_may_stand_in(NativeRows::Failed, true));
+    // No fallback allowed (macOS Chrome, Brave, or keychain access never).
+    assert!(!python_may_stand_in(read(0, 0), false));
+    assert!(!python_may_stand_in(NativeRows::Failed, false));
+}
+
+#[test]
+fn scoped_decrypt_counts_the_rows_it_could_not_decrypt() {
+    let row = |name: &str, value: &str, blob: &[u8]| ScopedRow {
+        name: name.into(),
+        value: value.into(),
+        encrypted_bytes: blob.to_vec(),
+        host_key: ".example.com".into(),
+        path: "/".into(),
+        expires_utc: 0,
+        is_secure: false,
+        creation_utc: 1,
+    };
+    let rows = vec![row("plain", "v", &[]), row("sealed", "", b"v10abc")];
+    // No key: the plaintext row stays, the encrypted row is counted.
+    let (cookies, undecryptable) = decrypt_scoped_rows(rows, None, false);
+    assert_eq!(cookies.len(), 1);
+    assert_eq!(cookies[0].name, "plain");
+    assert_eq!(undecryptable, 1);
+}
