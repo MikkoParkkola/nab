@@ -3910,7 +3910,7 @@ mod tests {
         let new = ContentSnapshot::new("https://example.com/", &new_text, SystemTime::UNIX_EPOCH);
         let diff = nab::content::diff::compute_diff(&old, &new);
 
-        for budget in 6..=150 {
+        for budget in 1..=150 {
             let (text, used) = diff_within_budget(&diff, Some(budget));
             let allowance = nab::content::budget::max_tokens_with_output_headroom(budget);
             assert_eq!(

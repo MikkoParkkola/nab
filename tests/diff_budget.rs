@@ -176,8 +176,9 @@ fn a_large_diff_is_cut_to_the_budget_and_says_so() {
             !stderr.contains("context left out"),
             "{format}: dropping context cannot make this diff fit:\n{stderr}"
         );
-        // 80 tokens of four bytes each for the page excerpt and again for the
-        // diff, against a diff of about 40,000 bytes uncut.
+        // 80 tokens, four bytes each: in Full the diff and the page excerpt
+        // share that on stdout; with JSON the diff is on stderr and has it to
+        // itself. The diff is about 40,000 bytes uncut.
         let shown = if format == "json" {
             String::from_utf8_lossy(&second.stderr).into_owned()
         } else {
@@ -322,7 +323,7 @@ fn the_diff_and_the_page_excerpt_share_one_budget() {
         // What is written: the second run may exceed the first by timing
         // digits, not by a second budget's worth of text (1,200 bytes or more).
         assert!(
-            second.stdout.len() <= first.stdout.len() + 200,
+            second.stdout.len() <= first.stdout.len() + 100,
             "{format}: stdout grew from {} to {} bytes",
             first.stdout.len(),
             second.stdout.len()

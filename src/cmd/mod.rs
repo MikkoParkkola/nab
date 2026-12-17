@@ -315,7 +315,7 @@ mod remaining_budget_tests {
         );
         assert!(all_used.truncated, "an empty excerpt is still reported");
         assert_eq!(all_used.shown_tokens, 0);
-        assert!(all_used.markdown.is_empty());
+        assert_eq!(all_used.markdown, "");
     }
 
     #[test]
