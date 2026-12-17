@@ -123,6 +123,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A site rule's configured credential headers (for example an `X-Api-Key`) and
+  its `auth` value are no longer sent again after a redirect. The redirect is
+  followed to its `Location` through nab's checked redirect path, without the
+  credentials: every hop is checked under the SSRF policy and connected to the
+  address that check approved, a named session's own approval included, and a
+  guarded client refuses a credentialed first request to a refused address
+  before anything is sent. `User-Agent`, `Accept` and `X-GitHub-Api-Version`
+  still go along. An explicit cookie, and a cookie the credentialed response
+  sets, follow a redirect to the same origin only. A client you built from
+  your own `reqwest` clients cannot keep a credential off redirects, so the rule
+  is refused before it sends anything, naming the rule. An error from a
+  followed redirect names the target's origin only, a 401, 403 or 429 from it
+  stays readable as a refusal, and the hops that nab's redirect path logs name
+  the origin without the query string, which can hold a signature. The GitHub
+  README reader follows a renamed repository's redirect the same way
+  (MIK-11411).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`
