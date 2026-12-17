@@ -545,7 +545,7 @@ impl FetchTool {
                 conversion.quality.as_ref(),
             );
             diagnostics.emptied_sections = emptied_sections;
-            diagnostics.page_notices = page_notices;
+            let _ = page_notices;
             diagnostics.download_note = download_note;
 
             (
