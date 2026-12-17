@@ -269,7 +269,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every redirect hop. `nab linkedin export` takes the cookie and the CSRF token
   for each request it makes from that request's own URL, refuses a download URL
   that is not https or that the SSRF policy refuses, and sends no cookie to a
-  download URL on another origin than the status page (MIK-11441).
+  download URL on another origin than the status page. Its errors, and those of
+  the LinkedIn feed reader, report the status and the size of a failed response
+  and never its text, and the download URL appears only as scheme and host
+  (MIK-11441).
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
   content" or a "vendor not implemented" line. With a CDP endpoint configured

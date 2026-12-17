@@ -232,12 +232,12 @@ async fn fetch_member_share_feed(profile_urn: &str, cookies: &str, csrf: &str) -
             );
             return Ok(resp.body);
         }
-        let preview: String = resp.body.chars().take(160).collect();
+        // Status and size only: a failed response's text can echo a token or a URL.
         last_err = Some(format!(
-            "HTTP {} from {} (body[0..160]: {})",
+            "HTTP {} from {} ({} bytes of body)",
             resp.status.as_u16(),
             endpoint,
-            preview
+            resp.body.len()
         ));
         tracing::debug!(
             "Voyager candidate {} returned HTTP {}",
