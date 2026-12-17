@@ -307,6 +307,29 @@ impl Drop for TaskGuard {
     }
 }
 
+/// Refuse to run a browser login while the CDP transport logs at TRACE.
+///
+/// Mechanism (MIK-11431): chromiumoxide 0.9.1 logs every command it sends,
+/// parameters whole (conn.rs:94), and every message it receives (conn.rs:135),
+/// at TRACE on the target `chromiumoxide::conn`: the fill's credential, the
+/// form POST and the cookie read would all be written to the log. Any way of
+/// giving the page a value is such a command, and a log filter cannot be
+/// installed from here (the subscriber is the process's, and the log call
+/// runs on the connection's own task), so the login does not run while that
+/// target is enabled. nab's own binaries stay below TRACE (`cli_log_level`,
+/// `mcp_log_level`); an embedder that enables it gets this refusal.
+#[cfg(feature = "browser")]
+fn ensure_cdp_log_is_quiet() -> Result<()> {
+    if tracing::enabled!(target: "chromiumoxide::conn", tracing::Level::TRACE) {
+        anyhow::bail!(
+            "the browser login was refused: TRACE logging is on for chromiumoxide::conn, \
+             which would write the password and the cookies to the log; \
+             lower it (for example chromiumoxide::conn=debug) and retry"
+        );
+    }
+    Ok(())
+}
+
 /// A tab the login opened and may have to give up.
 #[cfg(feature = "browser")]
 trait TabClose: Send + 'static {
@@ -701,6 +724,8 @@ impl BrowserLogin {
     /// # Returns
     /// Cookies from the authenticated session
     pub async fn login(&self, url: &str, credential: Option<&Credential>) -> Result<Vec<Cookie>> {
+        // Before any command goes out: see the function.
+        ensure_cdp_log_is_quiet()?;
         // Saved credentials go only into an https login page: refuse before any
         // browser work.
         let Some(credential) = credential else {
