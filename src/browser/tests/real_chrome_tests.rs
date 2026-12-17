@@ -125,6 +125,26 @@ fn variant_page(path: &str, to: &str) -> Option<String> {
         "/login-dead" => PAGE.replace("<button id=\"a-go\">", "<button id=\"a-go\" disabled>"),
         // The only submit control of the form is disabled through a fieldset.
         "/login-dead-fieldset" => PAGE.replace("<button id=\"a-go\">Sign in</button>", ""),
+        // The chosen submit control is replaced by an identical clone (same id,
+        // same markup, a different object).
+        "/login-clone" => PAGE.replace(
+            "</body>",
+            &on_username_input(
+                "const g = document.getElementById('a-go'); g.replaceWith(g.cloneNode(true));",
+            ),
+        ),
+        // The chosen submit control is retargeted to the decoy form.
+        "/login-retarget" => PAGE.replace(
+            "</body>",
+            &on_username_input("document.getElementById('a-go').setAttribute('form', 'decoy');"),
+        ),
+        // A form-less login: another matching submit control is inserted before
+        // the chosen one.
+        "/login-formless-early" => FORMLESS_PAGE.replace(
+            "document.getElementById('a-pass').setAttribute('form', 'other')",
+            "document.getElementById('a-go').before(Object.assign(\
+             document.createElement('button'), { id: 'a-early', type: 'submit' }))",
+        ),
         // The form has no submit control at all; the typed username adds one whose
         // own formaction goes to another path.
         "/login-appears" => PAGE
@@ -511,6 +531,7 @@ fn posts_in(requests: &[Seen]) -> Vec<String> {
 const OWNER_CHANGED: &str = "left the form it was found in";
 const SUBMISSION_CHANGED: &str = "submission changed during the fill";
 const SUBMITTER_DISABLED: &str = "submit control is disabled";
+const SUBMITTER_GONE: &str = "submit control is gone";
 const CLEARED: &str = "fields cleared: yes";
 
 /// The fill on a page that changes under it, one case per page variant, on one
@@ -551,6 +572,7 @@ async fn real_chrome_fill_cases() {
 
     plain_and_changing_cases(&site, &login).await;
     submit_control_cases(&site, &login).await;
+    held_control_cases(&site, &login).await;
     leaking_cases(&site, &other, &login).await;
     drop(browser);
 }
@@ -709,6 +731,32 @@ where
         posts_in(&requests).is_empty(),
         "/login-action: {requests:#?}"
     );
+}
+
+/// The submit control chosen at the start is held BY REFERENCE: a look-alike
+/// that replaces it, a control moved to another form, and (with no form) another
+/// matching control inserted before it are each a lost control, refused with the
+/// fields cleared, no click and no POST.
+async fn held_control_cases<F, Fut>(site: &TwoFormSite, login: &F)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<crate::browser::Cookie>, String>>,
+{
+    for path in ["/login-clone", "/login-retarget", "/login-formless-early"] {
+        let error = login(path.to_owned())
+            .await
+            .expect_err("a replaced or moved submit control must be refused");
+        let requests = site.take_requests();
+        assert!(
+            error.contains(SUBMITTER_GONE) && error.contains(CLEARED),
+            "{path}: {error}"
+        );
+        assert!(posts_in(&requests).is_empty(), "{path}: {requests:#?}");
+        assert!(
+            ids_of_kind(&requests, "click").is_empty(),
+            "{path}: {requests:#?}"
+        );
+    }
 }
 
 /// Cases 5 and 6 of [`real_chrome_fill_cases`]: a handler that submits to
