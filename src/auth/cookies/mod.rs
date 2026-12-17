@@ -979,9 +979,7 @@ impl CredentialRetriever {
         // A new private directory (random name, owner only); the guard removes
         // it on every path out of here, and the copy is dropped right after the
         // query.
-        let copy_dir = tempfile::Builder::new()
-            .prefix("nab_logins_")
-            .tempdir()
+        let copy_dir = db::private_tempdir("nab_logins_")
             .context("Failed to create a private directory for the saved-logins copy")?;
         let temp_db = copy_dir.path().join("Login Data");
         std::fs::copy(&login_data_path, &temp_db)?;

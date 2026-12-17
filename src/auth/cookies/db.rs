@@ -14,6 +14,20 @@ use super::crypto::{SCHEMA_VERSION_WITH_DOMAIN_TAG, decrypt_cookie_value};
 
 // ─── DB interaction ───────────────────────────────────────────────────────────
 
+/// A new directory only the owner can enter, made with that mode (not chmod
+/// afterwards, which would leave a window): random name, created or refused.
+/// `tempfile` alone makes it 0777 minus the umask, normally listable by others.
+pub(super) fn private_tempdir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 /// Copy the browser cookie database into a new private directory (avoids
 /// locking issues): random name, owner-only, created or refused, never reused.
 /// The directory and the copy are removed when the returned guard drops, on
@@ -21,9 +35,7 @@ use super::crypto::{SCHEMA_VERSION_WITH_DOMAIN_TAG, decrypt_cookie_value};
 pub(super) fn copy_db_to_temp(
     cookie_path: &std::path::Path,
 ) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
-    let dir = tempfile::Builder::new()
-        .prefix("nab_cookies_")
-        .tempdir()
+    let dir = private_tempdir("nab_cookies_")
         .context("Failed to create a private directory for the cookie copy")?;
     let temp_db = dir.path().join("Cookies");
     std::fs::copy(cookie_path, &temp_db)?;
