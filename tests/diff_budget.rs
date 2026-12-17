@@ -218,6 +218,30 @@ fn snapshot_page(json: &str) -> String {
     value["text"].as_str().expect("snapshot text").to_owned()
 }
 
+/// A short article between two large blocks of page chrome. Whole-page
+/// extraction keeps the chrome; the article extractor, which a budget makes the
+/// converter prefer, does not. A page that is mostly article would come out the
+/// same either way and prove nothing.
+fn chrome_page() -> String {
+    let chrome = "Navigation Subscribe Comments Related ".repeat(200);
+    let article = "This article body is the useful content of the page. ".repeat(8);
+    format!(
+        "<html><body><nav>{chrome}</nav><main><article><h1>Budgeted Article</h1>\
+         <p>{article}</p></article></main><footer>{chrome}</footer></body></html>"
+    )
+}
+
+/// A proxy that serves [`chrome_page`] every time.
+fn chrome_bench() -> Bench {
+    Bench::with_handler(Arc::new(|_request: &str| {
+        http_bytes_response(
+            "200 OK",
+            Some("text/html; charset=utf-8"),
+            chrome_page().as_bytes(),
+        )
+    }))
+}
+
 /// MIK-11434: the page a diff stores is the same whatever the budget, so
 /// changing the budget between two runs is no change in the page.
 #[test]
@@ -229,18 +253,23 @@ fn the_stored_page_does_not_depend_on_the_budget() {
         vec!["--max-output-tokens", "300"],
     ] {
         let profile = TempDir::new().expect("profile directory");
-        let bench = steady_bench();
+        let bench = chrome_bench();
         let run = fetch_with(&profile, &bench.url(), &options);
         assert!(run.status.success(), "{options:?}: {run:?}");
         let stored = snapshot_texts(&profile.path().join(".nab").join("snapshots"));
         assert_eq!(stored.len(), 1, "{options:?}");
         pages.push(snapshot_page(&stored[0]));
     }
+    // The fixture must tell the two extractions apart, or this proves nothing.
+    assert!(
+        pages[0].contains("Navigation Subscribe"),
+        "the fixture no longer makes whole-page extraction keep the chrome"
+    );
     assert_eq!(pages[0], pages[1], "budget 100 stored another page");
     assert_eq!(pages[0], pages[2], "budget 300 stored another page");
 
     let profile = TempDir::new().expect("profile directory");
-    let bench = steady_bench();
+    let bench = chrome_bench();
     let first = fetch_with(&profile, &bench.url(), &["--max-output-tokens", "100"]);
     assert!(first.status.success(), "{first:?}");
     let second = fetch_with(&profile, &bench.url(), &["--max-output-tokens", "300"]);
