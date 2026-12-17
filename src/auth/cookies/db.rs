@@ -441,6 +441,45 @@ pub(super) fn parse_rich_cookie_rows(stdout: &str) -> Vec<RichCookieRow> {
 
 // ─── Decryption orchestration ────────────────────────────────────────────────
 
+/// What the one decrypt policy made of a row's stored value.
+enum Opened {
+    /// The plaintext value (a plain column, or a decrypted blob).
+    Value(String),
+    /// Nothing stored: the row carries no value to deliver.
+    Empty,
+    /// A blob that could not be opened (no key, or a failed decrypt).
+    Sealed,
+}
+
+/// The decrypt policy all three readers share: a plaintext `value` as-is; an
+/// empty one with no blob is empty; a blob needs `key` (counted in `keyless`
+/// when there is none) and loses its domain tag when the schema has one.
+fn open_value(
+    value: &str,
+    encrypted_bytes: &[u8],
+    key: Option<&[u8]>,
+    has_domain_tag: bool,
+    keyless: &mut usize,
+) -> Opened {
+    if !value.is_empty() {
+        return Opened::Value(value.to_owned());
+    }
+    if encrypted_bytes.is_empty() {
+        return Opened::Empty;
+    }
+    let Some(k) = key else {
+        *keyless += 1;
+        return Opened::Sealed;
+    };
+    match decrypt_cookie_value(encrypted_bytes, k, has_domain_tag) {
+        Ok(plain) => Opened::Value(plain),
+        Err(e) => {
+            warn!("A cookie failed to decrypt: {e}");
+            Opened::Sealed
+        }
+    }
+}
+
 /// Decrypt cookie rows into a map of `name -> plaintext value`.
 ///
 /// Rows with a plaintext `value` are returned as-is.
@@ -458,27 +497,14 @@ pub(super) fn decrypt_rows(
     let mut keyless = 0_usize;
 
     for row in rows {
-        if !row.value.is_empty() {
-            cookies.insert(row.name, row.value);
-            continue;
-        }
-
-        if row.encrypted_bytes.is_empty() {
-            continue;
-        }
-
-        let Some(k) = key else {
-            keyless += 1;
-            continue;
-        };
-
-        match decrypt_cookie_value(&row.encrypted_bytes, k, has_domain_tag) {
-            Ok(plain) => {
-                cookies.insert(row.name, plain);
-            }
-            Err(e) => {
-                warn!("A cookie failed to decrypt: {e}");
-            }
+        if let Opened::Value(value) = open_value(
+            &row.value,
+            &row.encrypted_bytes,
+            key,
+            has_domain_tag,
+            &mut keyless,
+        ) {
+            cookies.insert(row.name, value);
         }
     }
 
@@ -517,20 +543,13 @@ pub(super) fn decrypt_rich_rows(
     let mut cookies = Vec::with_capacity(rows.len());
     let mut keyless = 0_usize;
     for row in rows {
-        let value = if !row.value.is_empty() {
-            row.value
-        } else if row.encrypted_bytes.is_empty() {
-            continue;
-        } else if let Some(k) = key {
-            match decrypt_cookie_value(&row.encrypted_bytes, k, has_domain_tag) {
-                Ok(plain) => plain,
-                Err(e) => {
-                    warn!("A cookie failed to decrypt: {e}");
-                    continue;
-                }
-            }
-        } else {
-            keyless += 1;
+        let Opened::Value(value) = open_value(
+            &row.value,
+            &row.encrypted_bytes,
+            key,
+            has_domain_tag,
+            &mut keyless,
+        ) else {
             continue;
         };
 
@@ -567,26 +586,17 @@ pub(super) fn decrypt_scoped_rows(
     let mut sealed = Vec::new();
     let mut keyless = 0_usize;
     for row in rows {
-        let value = if !row.value.is_empty() {
-            Some(row.value.clone())
-        } else if row.encrypted_bytes.is_empty() {
-            continue;
-        } else if let Some(k) = key {
-            match decrypt_cookie_value(&row.encrypted_bytes, k, has_domain_tag) {
-                Ok(plain) => Some(plain),
-                Err(e) => {
-                    warn!("A cookie failed to decrypt: {e}");
-                    None
-                }
-            }
-        } else {
-            keyless += 1;
-            None
-        };
-        match value {
-            Some(value) => cookies.push(scoped_cookie(row, value)),
+        match open_value(
+            &row.value,
+            &row.encrypted_bytes,
+            key,
+            has_domain_tag,
+            &mut keyless,
+        ) {
+            Opened::Value(value) => cookies.push(scoped_cookie(row, value)),
             // Its scope is known, its value is not: the merge may recover it.
-            None => sealed.push(scoped_cookie(row, String::new())),
+            Opened::Sealed => sealed.push(scoped_cookie(row, String::new())),
+            Opened::Empty => {}
         }
     }
     warn_keyless_rows(keyless);

@@ -1101,3 +1101,90 @@ fn scoped_decrypt_counts_the_rows_it_could_not_decrypt() {
     assert!(sealed[0].value.is_empty());
     assert_eq!(sealed[0].host_key, ".example.com");
 }
+
+/// GUARD (SCOPE.7): the flat, rich and scoped readers share one decrypt policy.
+/// The same four stored values, with a key and without one, reach the same
+/// cookies in all three; the scoped reader also reports the rows it could not
+/// open, and they are exactly the ones the other two dropped.
+#[test]
+fn the_three_readers_share_one_decrypt_policy() {
+    let key = derive_cookie_key(b"one-policy").unwrap();
+    // (name, plaintext column, blob)
+    let stored: [(&str, &str, Vec<u8>); 4] = [
+        ("plain", "pv", vec![]),
+        ("sealed", "", encrypt_v10(b"ev", &key)),
+        ("broken", "", b"v10-not-a-cipher".to_vec()),
+        ("empty", "", vec![]),
+    ];
+    for key in [None, Some(key.as_slice())] {
+        let flat = decrypt_rows(
+            stored
+                .iter()
+                .map(|(n, v, b)| CookieRow {
+                    name: (*n).into(),
+                    value: (*v).into(),
+                    encrypted_bytes: b.clone(),
+                })
+                .collect(),
+            key,
+            false,
+        );
+        let rich = decrypt_rich_rows(
+            stored
+                .iter()
+                .map(|(n, v, b)| RichCookieRow {
+                    name: (*n).into(),
+                    value: (*v).into(),
+                    encrypted_bytes: b.clone(),
+                    host_key: ".example.com".into(),
+                    path: "/".into(),
+                    expires_utc: 0,
+                    is_httponly: false,
+                    is_secure: false,
+                    samesite: -1,
+                })
+                .collect(),
+            key,
+            false,
+        );
+        let (scoped, sealed) = decrypt_scoped_rows(
+            stored
+                .iter()
+                .map(|(n, v, b)| ScopedRow {
+                    name: (*n).into(),
+                    value: (*v).into(),
+                    encrypted_bytes: b.clone(),
+                    host_key: ".example.com".into(),
+                    path: "/".into(),
+                    expires_utc: 0,
+                    is_secure: false,
+                    creation_utc: 1,
+                })
+                .collect(),
+            key,
+            false,
+        );
+        let mut flat: Vec<(String, String)> = flat.into_iter().collect();
+        let mut rich: Vec<(String, String)> = rich.into_iter().map(|c| (c.name, c.value)).collect();
+        let mut scoped: Vec<(String, String)> =
+            scoped.into_iter().map(|c| (c.name, c.value)).collect();
+        flat.sort();
+        rich.sort();
+        scoped.sort();
+        assert_eq!(flat, rich, "flat and rich differ (key: {})", key.is_some());
+        assert_eq!(
+            flat,
+            scoped,
+            "flat and scoped differ (key: {})",
+            key.is_some()
+        );
+        let mut sealed: Vec<String> = sealed.into_iter().map(|c| c.name).collect();
+        sealed.sort();
+        let expected: &[&str] = if key.is_some() {
+            &["broken"]
+        } else {
+            &["broken", "sealed"]
+        };
+        assert_eq!(sealed, expected, "key: {}", key.is_some());
+    }
+}
