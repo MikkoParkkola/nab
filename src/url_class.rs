@@ -160,7 +160,7 @@ async fn render_x_article(
         canonical,
         cookie_browser,
         crate::http_client::proxy_env_var(),
-        || crate::BrowserLogin::connect(None),
+        || crate::BrowserLogin::connect(Some(9222)),
     )
     .await
 }
