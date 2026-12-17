@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 
 use crate::stream::StreamQuality;
 use crate::stream::backend::{
-    BackendType, ProgressCallback, StreamBackend, StreamConfig, StreamProgress,
+    BackendType, ProgressCallback, StreamBackend, StreamConfig, StreamProgress, is_cookie_header,
 };
 
 /// Streamlink-based streaming backend
@@ -70,16 +70,11 @@ impl StreamlinkBackend {
         // Output to stdout
         args.push("-O".to_string());
 
-        // Headers
-        for (key, value) in &config.headers {
+        // Headers, without any cookie (MIK-11441: no tested cookie input keeps
+        // it on the manifest host, and `--http-cookies` is not a streamlink option).
+        for (key, value) in config.headers.iter().filter(|(k, _)| !is_cookie_header(k)) {
             args.push("--http-header".to_string());
             args.push(format!("{key}={value}"));
-        }
-
-        // Cookies
-        if let Some(ref cookies) = config.cookies {
-            args.push("--http-cookies".to_string());
-            args.push(cookies.clone());
         }
 
         // Extra args
@@ -115,16 +110,10 @@ impl StreamlinkBackend {
             args.push(format!("{dur}s"));
         }
 
-        // Headers
-        for (key, value) in &config.headers {
+        // Headers, without any cookie (see build_args_stdout)
+        for (key, value) in config.headers.iter().filter(|(k, _)| !is_cookie_header(k)) {
             args.push("--http-header".to_string());
             args.push(format!("{key}={value}"));
-        }
-
-        // Cookies
-        if let Some(ref cookies) = config.cookies {
-            args.push("--http-cookies".to_string());
-            args.push(cookies.clone());
         }
 
         // Extra args
@@ -411,6 +400,42 @@ mod tests {
         );
     }
 
+    /// MIK-11441 1b-3: streamlink gets no browser cookie in any form (the
+    /// `--http-cookies` option does not exist, and no tested cookie input is
+    /// shown to stay on one host), whatever the header's case; the other
+    /// headers stay. Exact argument lists, so a cookie option cannot return.
+    /// RED before: the Cookie entry and `--http-cookies chrome` are passed.
+    #[test]
+    fn build_args_carry_no_cookie_in_any_case() {
+        let backend = StreamlinkBackend {
+            streamlink_path: "streamlink".to_string(),
+            extra_args: vec![],
+        };
+        for name in ["Cookie", "cookie", "COOKIE"] {
+            let mut headers = HashMap::new();
+            headers.insert("Referer".to_string(), "https://areena.yle.fi".to_string());
+            headers.insert(name.to_string(), "sid=secret-11441".to_string());
+            let config = StreamConfig {
+                quality: StreamQuality::Best,
+                headers,
+                cookies: Some("chrome".to_string()),
+            };
+            let url = "https://example.com/master.m3u8";
+            let header = "Referer=https://areena.yle.fi";
+
+            assert_eq!(
+                backend.build_args_stdout(url, &config),
+                ["-O", "--http-header", header, url, "best"],
+                "{name}"
+            );
+            assert_eq!(
+                backend.build_args_file(url, &config, "out.ts", None),
+                ["-o", "out.ts", "-f", "--http-header", header, url, "best"],
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn test_build_args_stdout() {
         let backend = StreamlinkBackend {
@@ -480,25 +505,6 @@ mod tests {
         // Check that --http-header appears
         let header_count = args.iter().filter(|a| *a == "--http-header").count();
         assert_eq!(header_count, 2);
-    }
-
-    #[test]
-    fn test_build_args_with_cookies() {
-        let backend = StreamlinkBackend {
-            streamlink_path: "streamlink".to_string(),
-            extra_args: vec![],
-        };
-
-        let config = StreamConfig {
-            quality: StreamQuality::Best,
-            headers: HashMap::new(),
-            cookies: Some("session=abc123".to_string()),
-        };
-
-        let args = backend.build_args_stdout("https://www.twitch.tv/example", &config);
-
-        assert!(args.contains(&"--http-cookies".to_string()));
-        assert!(args.contains(&"session=abc123".to_string()));
     }
 
     #[test]

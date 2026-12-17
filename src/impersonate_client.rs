@@ -401,6 +401,19 @@ mod tests {
         assert!(!needs_impersonation("https://github.com/user/repo"));
     }
 
+    // MIK-11450.UPB.2 (PR 544): what the off-domain hand-off sends is the
+    // navigation Accept and nothing else, so no caller header, cookie or
+    // credential crosses to another origin. Fails when `handoff_headers` gains
+    // a header (one-line revert: insert a COOKIE or AUTHORIZATION value there).
+    #[test]
+    fn the_off_domain_hand_off_carries_only_the_navigation_accept() {
+        let headers = handoff_headers();
+        assert_eq!(headers.len(), 1, "{headers:?}");
+        assert_eq!(headers[reqwest::header::ACCEPT], HANDOFF_ACCEPT);
+        assert!(!headers.contains_key(reqwest::header::COOKIE));
+        assert!(!headers.contains_key(reqwest::header::AUTHORIZATION));
+    }
+
     #[test]
     fn matches_the_parsed_host_not_a_substring() {
         assert!(!needs_impersonation(

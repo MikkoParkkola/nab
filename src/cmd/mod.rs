@@ -66,7 +66,19 @@ pub(crate) fn apply_token_budget(
     markdown: &str,
     max_output_tokens: Option<usize>,
 ) -> nab::content::budget::BudgetResult {
-    let budget = max_output_tokens.map(nab::content::budget::max_tokens_with_output_headroom);
+    apply_remaining_budget(markdown, max_output_tokens, 0)
+}
+
+/// The same under what is left of the budget once `used` tokens are taken by
+/// other output on the same stream (the diff next to the page excerpt). The
+/// output headroom comes off first, then `used`; nothing is left below zero.
+pub(crate) fn apply_remaining_budget(
+    markdown: &str,
+    max_output_tokens: Option<usize>,
+    used: usize,
+) -> nab::content::budget::BudgetResult {
+    let budget = max_output_tokens
+        .map(|max| nab::content::budget::max_tokens_with_output_headroom(max).saturating_sub(used));
     nab::content::budget::truncate_to_budget(markdown, budget)
 }
 
@@ -170,6 +182,58 @@ pub fn resolve_cookie_header(cookies: &str, url: &str) -> String {
     nab::util::resolve_cookie_header_for_url(url, browser.as_deref())
 }
 
+/// The `Cookie` header for a request to `url` when the user asked for
+/// `asked_url`: looked up only when both are the same origin (scheme, host and
+/// port). An origin a page, a server or a playlist names gets no lookup and no
+/// cookie; `url` itself is the one cookie scope the lookup judges.
+pub fn cookie_header_for_destination(cookies: &str, url: &str, asked_url: &str) -> String {
+    let same_origin = match (url::Url::parse(url), url::Url::parse(asked_url)) {
+        (Ok(destination), Ok(asked)) => destination.origin() == asked.origin(),
+        _ => false,
+    };
+    if same_origin {
+        resolve_cookie_header(cookies, url)
+    } else {
+        String::new()
+    }
+}
+
+/// One GET through `request_safe`: the client's browser headers and, when not
+/// empty, `cookie_header` (resolved for this very URL by the caller). Every hop
+/// is checked under the environment's SSRF policy, redirects stop at five and
+/// the body at 10 MiB; the response says when it was cut.
+///
+/// # Errors
+/// Fails when the policy refuses a hop, a redirect limit is passed, or the
+/// request fails.
+pub async fn get_checked(
+    client: &nab::AcceleratedClient,
+    url: &str,
+    cookie_header: &str,
+) -> anyhow::Result<nab::SafeFetchResponse> {
+    let mut headers = client.profile().await.to_headers();
+    if !cookie_header.is_empty() {
+        headers.insert(
+            reqwest::header::COOKIE,
+            reqwest::header::HeaderValue::from_str(cookie_header)?,
+        );
+    }
+    client
+        .request_safe(
+            url,
+            nab::SafeRequestOptions {
+                headers,
+                config: nab::SafeFetchConfig {
+                    prefer_markdown: false,
+                    ..nab::SafeFetchConfig::default()
+                },
+                ssrf_policy: nab::SsrfPolicy::from_env(),
+                ..nab::SafeRequestOptions::default()
+            },
+        )
+        .await
+}
+
 #[cfg(test)]
 mod article_landing_tests {
     use super::refuse_article_landing;
@@ -271,5 +335,46 @@ mod article_landing_tests {
         ] {
             assert!(refuse_article_landing(landed, landed).is_ok(), "{landed}");
         }
+    }
+}
+
+#[cfg(test)]
+mod remaining_budget_tests {
+    use super::apply_remaining_budget;
+
+    fn big_page() -> String {
+        (0..400)
+            .map(|i| format!("Paragraph {i} of a page much larger than the budget."))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// MIK-11434 step 2: 400 tokens are 320 after the output headroom; what
+    /// other output on the stream used comes off that.
+    #[test]
+    fn the_budget_left_is_what_other_output_did_not_use() {
+        let page = big_page();
+
+        let none_used = apply_remaining_budget(&page, Some(400), 0);
+        let some_used = apply_remaining_budget(&page, Some(400), 100);
+        let all_used = apply_remaining_budget(&page, Some(400), 400);
+
+        assert!(none_used.truncated && none_used.shown_tokens > 280);
+        assert!(
+            some_used.shown_tokens <= 220 && some_used.shown_tokens >= 190,
+            "{} tokens shown",
+            some_used.shown_tokens
+        );
+        assert!(all_used.truncated, "an empty excerpt is still reported");
+        assert_eq!(all_used.shown_tokens, 0);
+        assert_eq!(all_used.markdown, "");
+    }
+
+    #[test]
+    fn with_no_budget_the_page_is_whole() {
+        let page = big_page();
+        let result = apply_remaining_budget(&page, None, 100);
+        assert!(!result.truncated);
+        assert_eq!(result.markdown, page);
     }
 }

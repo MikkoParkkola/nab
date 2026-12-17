@@ -1,8 +1,11 @@
 //! The checked transport of a login: the login page GET and the credential
 //! POST. Both go on the client's own redirect-free twin, and every hop is
-//! followed and checked here, never by the HTTP client: for a named session
-//! each hop is approved under the SSRF policy and pinned to the approved
-//! address. A password or OTP goes only to the login host, over HTTPS once
+//! followed and checked here, never by the HTTP client: on a guarded client (a
+//! nab-built one, or a named session's) each hop is approved under the same
+//! SSRF policy as an ordinary request on it, and pinned to the approved
+//! address on the routes where nab resolves the name itself (not through a
+//! proxy that resolves it, nor Tor, which checks scheme and IP literals only).
+//! A password or OTP goes only to the login host, over HTTPS once
 //! any hop of the flow used HTTPS; a 307/308 sends it again only to the same
 //! origin (or from port 80 (http) to port 443 (https) on the same host), and
 //! a 301/302/303 turns the request into a GET without it.
@@ -210,7 +213,7 @@ impl<'a> HopClients<'a> {
     /// carries), so a connection failure can say where nab went. A client
     /// with no guard looks nothing up.
     async fn for_url(&mut self, url: &Url) -> Result<(Client, Option<SocketAddr>)> {
-        if self.post.is_guarded() {
+        if self.post.looks_names_up() {
             self.lookup.prepare(url).await;
         }
         let approved = self.post.approve_with(url, Some(&self.lookup))?;

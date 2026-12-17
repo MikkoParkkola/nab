@@ -526,12 +526,12 @@ enum Commands {
         player: Option<String>,
     },
 
-    /// Analyze video with multimodal pipeline (transcription + vision)
+    /// Transcribe audio or video, with optional speaker diarization
     Analyze {
         /// Video file or URL to analyze
         video: String,
 
-        /// Skip visual analysis, transcription only
+        /// Treat the input as audio: skip extracting the audio track
         #[arg(long)]
         audio_only: bool,
 
@@ -546,10 +546,6 @@ enum Commands {
         /// Output file (default: stdout)
         #[arg(long, short)]
         output: Option<PathBuf>,
-
-        /// Offload processing to DGX Spark
-        #[arg(long)]
-        dgx: bool,
 
         /// Claude API key for vision analysis (or `ANTHROPIC_API_KEY` env)
         #[arg(long)]
@@ -617,7 +613,7 @@ enum Commands {
         #[arg(short = 'H', long)]
         headers: bool,
 
-        /// Output format: full, compact, json (not supported yet: compact and json are ignored with a warning)
+        /// Output format: full, compact, json
         #[arg(short = 'f', long, default_value = "full")]
         format: OutputFormat,
     },
@@ -1326,7 +1322,6 @@ async fn run_cli() -> Result<()> {
                 diarize,
                 format,
                 output,
-                dgx,
                 api_key,
                 active_reading,
             } => {
@@ -1336,7 +1331,6 @@ async fn run_cli() -> Result<()> {
                     diarize,
                     format,
                     output,
-                    dgx,
                     api_key,
                     language: None,
                     active_reading,
@@ -1381,14 +1375,12 @@ async fn run_cli() -> Result<()> {
                 if !matches!(cookies.to_ascii_lowercase().as_str(), "auto" | "none") {
                     warn_not_yet("--cookies");
                 }
-                if !matches!(format, OutputFormat::Full) {
-                    warn_not_yet("--format");
-                }
                 cmd::cmd_submit(&cmd::SubmitConfig {
                     url,
                     field_args: fields,
                     csrf_from,
                     show_headers: headers,
+                    format,
                 })
                 .await?;
             }
