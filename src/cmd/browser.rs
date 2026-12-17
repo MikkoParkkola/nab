@@ -280,7 +280,7 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
     match cfg.format {
         OutputFormat::Compact => {
             write_stdout_line(&compact_line(200, resp.html_bytes, resp.elapsed))?;
-            output_body(resp.markdown, out_path, false, cfg.max_body, None)?;
+            output_body(resp.markdown, out_path, None, cfg.max_body, None)?;
         }
         OutputFormat::Json => {
             let mut output = json!({
@@ -324,7 +324,7 @@ fn print_browser_output(cfg: &BrowserConfig, resp: &BrowserResponse<'_>) -> Resu
                 resp.conversion_elapsed_ms
             ))?;
             write_stdout_line(&format!("\n📄 Body: {} bytes", resp.html_bytes))?;
-            output_body(resp.markdown, out_path, false, cfg.max_body, None)?;
+            output_body(resp.markdown, out_path, None, cfg.max_body, None)?;
         }
     }
     Ok(())
