@@ -6276,6 +6276,160 @@ mod tests {
         );
     }
 
+    /// MIK-11415 PROXY.4: a SOCKS proxy that leaves name resolution to the
+    /// client (socks4, socks5) is a route whose answer nab pins; every other
+    /// explicit proxy resolves the name itself, as before. RED before: every
+    /// explicit proxy is `ResolveHere`, which never pins.
+    #[test]
+    fn a_client_resolved_socks_proxy_is_pinned() {
+        let url = Url::parse("http://pin-class.test/").unwrap();
+        for (proxy, pins) in [
+            ("socks5://127.0.0.1:1080", true),
+            ("socks4://127.0.0.1:1080", true),
+            ("socks5h://127.0.0.1:1080", false),
+            ("socks4a://127.0.0.1:1080", false),
+            ("http://127.0.0.1:3128", false),
+            ("https://127.0.0.1:3128", false),
+            ("ftp://127.0.0.1:21", false),
+            ("not a url", false),
+        ] {
+            let guard = SsrfGuard::new(SsrfPolicy::deny_all(), &Route::Proxy(proxy.to_owned()));
+            assert_eq!(guard.names.pins(&url), pins, "{proxy}: pins");
+            assert_eq!(guard.names.resolves_here(&url), !pins, "{proxy}: here");
+        }
+    }
+
+    /// A proxy-carried name that does not resolve locally fails closed on the
+    /// credential path, as it always did. GUARD (green before).
+    #[tokio::test]
+    async fn a_credential_request_for_an_unresolvable_proxy_name_is_refused() {
+        crate::ssrf::test_lookup::register("no-answer.test", Duration::ZERO, Vec::new());
+        let client = AcceleratedClient::new_guarded(
+            SsrfPolicy::deny_all(),
+            Redirects::NoFollow,
+            &Route::Proxy("socks5h://127.0.0.1:1".to_owned()),
+        )
+        .unwrap();
+        let url = Url::parse("http://no-answer.test/login").unwrap();
+        assert!(client.credential_client(&url).await.is_err());
+    }
+
+    /// A SOCKS5 listener that records the destination the client asks for,
+    /// then refuses the connection. `None` when nothing connected.
+    async fn recording_socks_listener() -> (SocketAddr, JoinHandle<Option<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind socks");
+        let addr = listener.local_addr().expect("socks address");
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .ok()?
+                .ok()?;
+            let mut greeting = [0_u8; 3];
+            stream.read_exact(&mut greeting).await.ok()?;
+            stream.write_all(&[0x05, 0x00]).await.ok()?;
+            let mut head = [0_u8; 4];
+            stream.read_exact(&mut head).await.ok()?;
+            let host = match head[3] {
+                0x01 => {
+                    let mut ip = [0_u8; 4];
+                    stream.read_exact(&mut ip).await.ok()?;
+                    std::net::Ipv4Addr::from(ip).to_string()
+                }
+                0x03 => {
+                    let mut len = [0_u8; 1];
+                    stream.read_exact(&mut len).await.ok()?;
+                    let mut name = vec![0_u8; usize::from(len[0])];
+                    stream.read_exact(&mut name).await.ok()?;
+                    String::from_utf8(name).ok()?
+                }
+                _ => return None,
+            };
+            let mut port = [0_u8; 2];
+            stream.read_exact(&mut port).await.ok()?;
+            let _ = stream
+                .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            Some(format!("{host}:{}", u16::from_be_bytes(port)))
+        });
+        (addr, task)
+    }
+
+    /// MIK-11415 PROXY.4: a credential request through a client-resolved
+    /// SOCKS proxy (socks5) is pinned: the proxy is asked for the address nab
+    /// approved, and the name is looked up once. RED before: the credential
+    /// client is not pinned, so the connector looks the name up again.
+    #[tokio::test]
+    async fn a_credential_request_through_a_client_resolved_socks_proxy_is_pinned() {
+        let approved = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
+        let lookups =
+            crate::ssrf::test_lookup::register("pin-socks.test", Duration::ZERO, vec![approved]);
+        let (socks, seen) = recording_socks_listener().await;
+        let client = AcceleratedClient::new_guarded(
+            SsrfPolicy::deny_all(),
+            Redirects::NoFollow,
+            &Route::Proxy(format!("socks5://{socks}")),
+        )
+        .unwrap();
+        let url = Url::parse("http://pin-socks.test/login").unwrap();
+        let credential = client
+            .credential_client(&url)
+            .await
+            .unwrap()
+            .expect("a credential client");
+        let _ = credential.post(url.as_str()).body("x").send().await;
+        assert_eq!(seen.await.unwrap().as_deref(), Some("93.184.216.34:80"));
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// MIK-11415 PROXY.2 (credential path): the name of a first credential
+    /// request is looked up off the runtime thread. RED before: `check_url`
+    /// resolves a proxy-carried name on the runtime's only worker, so the
+    /// heartbeat does not advance while the lookup is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_credential_request_does_not_block_the_runtime_on_a_slow_lookup() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let approved = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
+        let gate = crate::ssrf::test_lookup::register_gated("slow-cred.test", vec![approved]);
+        let client = AcceleratedClient::new_guarded(
+            SsrfPolicy::deny_all(),
+            Redirects::NoFollow,
+            &Route::Proxy("socks5h://127.0.0.1:1".to_owned()),
+        )
+        .unwrap();
+        let url = Url::parse("http://slow-cred.test/login").unwrap();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let beat = {
+            let ticks = Arc::clone(&ticks);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ticks.fetch_add(1, SeqCst);
+                }
+            })
+        };
+        let call =
+            tokio::spawn(async move { client.credential_client(&url).await.map(|c| c.is_some()) });
+        let release = {
+            let (gate, ticks) = (gate.clone(), Arc::clone(&ticks));
+            std::thread::spawn(move || {
+                while !gate.started() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                let seen = ticks.load(SeqCst);
+                gate.release();
+                seen
+            })
+        };
+        let _ = call.await;
+        beat.abort();
+        let while_held = release.join().unwrap();
+        assert!(
+            while_held >= 10,
+            "the runtime stalled while the lookup was held: {while_held} heartbeats in 300 ms"
+        );
+    }
+
     #[tokio::test]
     async fn fetch_safe_returns_body() {
         let (base_url, server) = spawn_test_server(1, |request| {
