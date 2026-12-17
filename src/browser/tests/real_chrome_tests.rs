@@ -113,6 +113,25 @@ fn variant_page(path: &str, to: &str) -> Option<String> {
             ),
         // The submit button is disabled and nothing ever enables it.
         "/login-dead" => PAGE.replace("<button id=\"a-go\">", "<button id=\"a-go\" disabled>"),
+        // The only submit control of the form is disabled through a fieldset.
+        "/login-dead-fieldset" => PAGE.replace("<button id=\"a-go\">Sign in</button>", ""),
+        // Staged validation with a second, always enabled, submit control: the
+        // typed username disables "Sign in", the typed password enables it
+        // again. The control to click is the one chosen at the start.
+        "/login-staged" => PAGE
+            .replace(
+                "<button id=\"a-go\">Sign in</button>",
+                "<button id=\"a-go\">Sign in</button><button id=\"a-alt\">Other</button>",
+            )
+            .replace(
+                "</body>",
+                "<script>\
+                 document.getElementById('a-user').addEventListener('input', () => \
+                   { document.getElementById('a-go').disabled = true; });\
+                 document.getElementById('a-pass').addEventListener('input', () => \
+                   { document.getElementById('a-go').disabled = false; });\
+                 </script></body>",
+            ),
         // The submit button's own `formaction` changes to another path of the
         // same origin once the username has been typed.
         "/login-action" => PAGE.replace(
@@ -611,8 +630,53 @@ async fn real_chrome_fill_cases() {
     };
 
     plain_and_changing_cases(&site, &login).await;
+    submit_control_cases(&site, &login).await;
     leaking_cases(&site, &other, &login).await;
     drop(browser);
+}
+
+/// Which submit control the fill clicks: a control that stays disabled is
+/// refused whatever disables it, and the control chosen at the start is the one
+/// clicked even when a handler flips another control's state during the fill.
+async fn submit_control_cases<F, Fut>(site: &TwoFormSite, login: &F)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<crate::browser::Cookie>, String>>,
+{
+    // A. The only submit control stays disabled by its own attribute (a-dead,
+    // disabled through a fieldset, comes first in the form and ranks lower).
+    // B. The only submit control is disabled through a fieldset.
+    for path in ["/login-dead", "/login-dead-fieldset"] {
+        let error = login(path.to_owned())
+            .await
+            .expect_err("a permanently disabled submit control must be refused");
+        let requests = site.take_requests();
+        assert!(
+            error.contains(SUBMITTER_DISABLED) && error.contains(CLEARED),
+            "{path}: {error}"
+        );
+        assert!(posts_in(&requests).is_empty(), "{path}: {requests:#?}");
+        assert!(
+            ids_of_kind(&requests, "click").is_empty(),
+            "{path}: {requests:#?}"
+        );
+    }
+
+    // C. Staged validation: the username input disables "Sign in", the password
+    // input enables it again, a second submit control stays enabled the whole
+    // time. The login goes through with a click on "Sign in" only.
+    let cookies = login("/login-staged".to_owned())
+        .await
+        .unwrap_or_else(|e| panic!("/login-staged: {e}"));
+    let requests = site.take_requests();
+    assert!(
+        cookies
+            .iter()
+            .any(|c| c.name == "sid" && c.value == site.sid),
+        "/login-staged"
+    );
+    assert_eq!(ids_of_kind(&requests, "click"), ["a-go"], "/login-staged");
+    assert_eq!(posts_in(&requests), ["POST /session-a"], "/login-staged");
 }
 
 /// Cases 1 to 4 of [`real_chrome_fill_cases`]: the plain page, and pages whose
@@ -682,23 +746,6 @@ where
         "/login-enable"
     );
     assert_eq!(ids_of_kind(&requests, "click"), ["a-go"], "/login-enable");
-
-    // 3b. A submit control that stays disabled: the refusal stands, the fields
-    // are cleared, nothing is posted (the choice of submit control must not
-    // turn a genuinely disabled control into a click).
-    let error = login("/login-dead".to_owned())
-        .await
-        .expect_err("/login-dead must be refused");
-    let requests = site.take_requests();
-    assert!(
-        error.contains(SUBMITTER_DISABLED) && error.contains(CLEARED),
-        "/login-dead: {error}"
-    );
-    assert!(posts_in(&requests).is_empty(), "/login-dead: {requests:#?}");
-    assert!(
-        ids_of_kind(&requests, "click").is_empty(),
-        "/login-dead: {requests:#?}"
-    );
 
     // 4. The submit button's own formaction changes (same origin, another
     // path) once the username is typed: refused, cleared, nothing posted.

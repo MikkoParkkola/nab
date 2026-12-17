@@ -41,22 +41,39 @@ pub fn build_referer(url: &str) -> Option<String> {
 }
 
 /// Resolve a cookie header for a known domain from an optional browser name.
+///
+/// Answers for `https://<domain>/` only: a cookie scoped to another path, or
+/// to another scheme, is not in it. Use [`resolve_cookie_header_for_url`] with
+/// the URL being requested.
+#[deprecated(
+    note = "answers for https://<domain>/ only; use resolve_cookie_header_for_url \
+            with the URL being requested"
+)]
 #[must_use]
 pub fn resolve_cookie_header_for_domain(domain: &str, browser: Option<&str>) -> String {
+    resolve_cookie_header_for_url(&format!("https://{domain}/"), browser)
+}
+
+/// Resolve the cookie header a browser would send to `url`, from an optional
+/// browser name: only the cookies whose domain, path, `Secure` flag and
+/// expiry allow it. Empty when there is no browser, no cookie or a bad URL.
+///
+/// Limit (MIK-11441): the scope rules apply to what the native Chromium reader
+/// finds. When the Python fallback supplies the cookies (Firefox, Safari,
+/// Chromium where the native reader cannot read the keys), it returns name and
+/// value only, so those cookies carry the widest scope until the Python route
+/// reports their attributes.
+#[must_use]
+pub fn resolve_cookie_header_for_url(url: &str, browser: Option<&str>) -> String {
     let Some(browser) = browser else {
         return String::new();
     };
-
+    let Ok(url) = url::Url::parse(url) else {
+        return String::new();
+    };
     CookieSource::from_browser_name(browser)
-        .get_cookie_header(domain)
+        .header_for_url(&url)
         .unwrap_or_default()
-}
-
-/// Resolve a cookie header for a URL from an optional browser name.
-#[must_use]
-pub fn resolve_cookie_header_for_url(url: &str, browser: Option<&str>) -> String {
-    let domain = extract_domain(url);
-    resolve_cookie_header_for_domain(&domain, browser)
 }
 
 /// Attempt to recover article content from Next.js content chunks.
@@ -187,10 +204,7 @@ pub mod utc_rfc3339 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        build_referer, extract_domain, format_utc_seconds, resolve_cookie_header_for_domain,
-        resolve_cookie_header_for_url,
-    };
+    use super::{build_referer, extract_domain, format_utc_seconds, resolve_cookie_header_for_url};
 
     #[test]
     fn utc_rfc3339_reads_offsets_as_utc() {
@@ -269,10 +283,14 @@ mod tests {
 
     #[test]
     fn cookie_helpers_return_empty_string_when_browser_is_absent() {
-        assert_eq!(resolve_cookie_header_for_domain("example.com", None), "");
         assert_eq!(
             resolve_cookie_header_for_url("https://example.com/path", None),
             "",
+        );
+        // A URL that does not parse has no cookies, whatever the browser.
+        assert_eq!(
+            resolve_cookie_header_for_url("not a url", Some("chrome")),
+            ""
         );
     }
 }

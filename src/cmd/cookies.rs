@@ -87,7 +87,13 @@ fn cmd_cookies_export_netscape(domain: &str, browser: &str, output: Option<&Path
 
     diag!("🍪 Exporting cookies for '{domain}' from {browser_name}");
 
-    let cookies = source.get_cookies(domain)?;
+    // An export wants every cookie of the domain, with no URL: the rich read
+    // keeps each row (it is the Playwright export's read, not a request's).
+    let cookies: std::collections::HashMap<String, String> = source
+        .get_cookies_rich(domain)?
+        .into_iter()
+        .map(|cookie| (cookie.name, cookie.value))
+        .collect();
 
     if cookies.is_empty() {
         diag!("No cookies found for domain: {domain}");
