@@ -5,16 +5,17 @@
 #
 # `cargo test` exits 0 when a filter matches nothing, when a test returns early
 # on a missing prerequisite, and when a test is ignored. This wrapper closes
-# those gaps for a CI row that must really run its tests (MIK-11443):
+# those gaps for a CI row that must really run its tests (MIK-11443). Its only
+# options are the floor and the cargo arguments; every call is the feature's
+# own, so an ignored test in a counted call is always a failure.
 #
 #   1. It lists what the command selects (`-- --list`, then `-- --list
-#      --ignored`) and takes the difference: the tests that should run.
-#   2. It requires that count to be at least N, the literal floor in the
-#      workflow. A floor below today's count lets tests be added without an
-#      edit, and makes a renamed module or a removed feature gate fail instead
-#      of passing at zero.
-#   3. It runs the command and requires every harness it printed to report
-#      success, and the sum of the `passed` counts to equal the listed count.
+#      --ignored`). The listing must run; any ignored test fails the call.
+#   2. The listed count must be at least N, the literal floor in the workflow:
+#      today's count, so removing a test fails and adding one needs no edit. A
+#      floor below 1 is refused, and a zero-match selection fails the floor.
+#   3. It runs the command and requires it to exit 0 and the sum of the `passed`
+#      counts of its harness result lines to equal the listed count.
 #
 # The cargo arguments are given literally on the workflow line, so a reader
 # (and the feature checker of MIK-11443 S4) sees which features and targets the
@@ -22,7 +23,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: run_counted_test.sh --min N -- cargo test <arguments>" >&2
+  echo "usage: run_counted_test.sh --min N -- cargo test <arguments>   (N >= 1)" >&2
   exit 2
 }
 
@@ -31,58 +32,72 @@ min="${2:-}"
 case "${min}" in
   '' | *[!0-9]*) usage ;;
 esac
+[ "${min}" -ge 1 ] || usage
 shift 2
 [ "${1:-}" = "--" ] || usage
 shift
 [ "$#" -ge 2 ] || usage
 command=("$@")
 
-# Where the arguments for the test binary start: after an existing `--`, or at
-# a new one appended to the end.
+# The command with `harness_args` for the test binary: after an existing `--`,
+# or after a new one appended to the end. NUL-separated.
 with_harness_args() {
-  local extra=("$@") i
+  local i
   for i in "${!command[@]}"; do
     if [ "${command[$i]}" = "--" ]; then
-      printf '%s\0' "${command[@]}" "${extra[@]}"
+      printf '%s\0' "${command[@]}" "$@"
       return
     fi
   done
-  printf '%s\0' "${command[@]}" -- "${extra[@]}"
+  printf '%s\0' "${command[@]}" -- "$@"
 }
 
-run_listing() {
-  local args=()
+# list_to FILE HARNESS_ARGS...: run the listing into FILE; it must succeed (its
+# stderr stays visible, so a compile error is in the log).
+list_to() {
+  local file="$1" args=() word
+  shift
   while IFS= read -r -d '' word; do args+=("${word}"); done < <(with_harness_args "$@")
-  "${args[@]}" 2>/dev/null | grep -c ': test$' || true
+  if ! "${args[@]}" >"${file}"; then
+    echo "::error::the test listing failed: ${command[*]}" >&2
+    exit 1
+  fi
 }
 
-listed_all="$(run_listing --list --format terse)"
-listed_ignored="$(run_listing --list --format terse --ignored)"
-expected=$((listed_all - listed_ignored))
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
 
-if [ "${expected}" -lt "${min}" ]; then
-  echo "::error::the command selects ${expected} runnable test(s), fewer than the floor of ${min}: ${command[*]}" >&2
+list_to "${work}/all" --list --format terse
+list_to "${work}/ignored" --list --format terse --ignored
+listed="$(grep -c ': test$' "${work}/all" || true)"
+ignored="$(grep -c ': test$' "${work}/ignored" || true)"
+
+if [ "${ignored}" -ne 0 ]; then
+  echo "::error::${ignored} ignored test(s) in a counted selection: ${command[*]}" >&2
+  exit 1
+fi
+if [ "${listed}" -lt "${min}" ]; then
+  echo "::error::the command selects ${listed} test(s), fewer than the floor of ${min}: ${command[*]}" >&2
   exit 1
 fi
 
-log="$(mktemp)"
-trap 'rm -f "${log}"' EXIT
-"${command[@]}" 2>&1 | tee "${log}"
+set +e
+"${command[@]}" 2>&1 | tee "${work}/log"
+status="${PIPESTATUS[0]}"
+set -e
+if [ "${status}" -ne 0 ]; then
+  echo "::error::test command failed (exit ${status}): ${command[*]}" >&2
+  exit 1
+fi
 
 passed=0
-failed_lines=0
 while IFS= read -r line; do
   n="${line#*ok. }"
   passed=$((passed + ${n%% passed*}))
-done < <(grep -E '^test result: ok\. [0-9]+ passed' "${log}" || true)
-failed_lines="$(grep -cE '^test result: FAILED' "${log}" || true)"
+done < <(grep -E '^test result: ok\. [0-9]+ passed' "${work}/log" || true)
 
-if [ "${failed_lines}" -ne 0 ]; then
-  echo "::error::a test harness reported FAILED: ${command[*]}" >&2
+if [ "${passed}" -ne "${listed}" ]; then
+  echo "::error::${passed} test(s) passed but ${listed} were selected to run: ${command[*]}" >&2
   exit 1
 fi
-if [ "${passed}" -ne "${expected}" ]; then
-  echo "::error::${passed} test(s) passed but ${expected} were selected to run: ${command[*]}" >&2
-  exit 1
-fi
-echo "counted: ${passed} passed of ${expected} selected (floor ${min})"
+echo "counted: ${passed} passed of ${listed} selected, ${ignored} ignored (floor ${min})"

@@ -1,9 +1,10 @@
 //! Integration tests for PDF-to-markdown extraction (`nab::content::pdf`).
 //!
 //! All tests are gated on the `pdf` feature flag, which requires pdfium at
-//! runtime. When pdfium is unavailable the tests skip gracefully rather than
-//! failing the suite — this allows CI without the native library installed to
-//! still run the rest of the tests.
+//! runtime. When pdfium is unavailable a local run skips the tests that need it
+//! rather than failing the suite; a run with `NAB_REQUIRE_PDFIUM` set (the CI
+//! row sets it) fails them instead, so a missing library cannot pass for a
+//! green run.
 //!
 //! # PDF fixture generation
 //!
