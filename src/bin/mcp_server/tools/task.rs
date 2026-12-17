@@ -75,12 +75,16 @@ impl TaskFetcher for McpFetcher {
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         // The result of this fetcher is a bare string for the library's
         // `TaskFetcher`; the conversion's notes about the page go to the
-        // server's log instead of the client (MIK-11459).
-        for notice in &conversion.notices {
-            tracing::warn!("page notice: {}", crate::structured::clean_notice(notice));
-        }
+        // server's log instead of the client (MIK-11459), after the output
+        // guard so a rejected page's text never reaches the log.
         let screened =
             nab::security::guard_fetch_output(&conversion.markdown, "mcp_task_api", &req.url)?;
+        for notice in &conversion.notices {
+            let clean = crate::structured::clean_notice(notice);
+            if !clean.is_empty() {
+                tracing::warn!("page notice for {}: {clean}", req.url);
+            }
+        }
         Ok(nab::http_client::prefix_truncation_note(
             screened,
             resp.cap_note().as_deref(),
