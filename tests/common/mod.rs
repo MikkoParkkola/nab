@@ -12,6 +12,38 @@ use tempfile::TempDir;
 
 pub mod bench;
 
+/// Puts `contents` at `path` as an executable file (a stand-in for a tool).
+///
+/// A short-lived `sh` does the writing and the chmod, so this process never
+/// holds a write descriptor for the file. Written here, the descriptor could
+/// be copied by a fork on another test thread, and running the file before
+/// that child had exec'd would fail with ETXTBSY ("Text file busy", MIK-11465,
+/// MIK-11296). The pdftotext stubs in `src/content/pdf_light.rs` use the same
+/// method through their own copy, since a unit-test module cannot include this
+/// file; `tests/analyze_local_python.rs` is the only test in its binary and has
+/// no other thread to fork.
+#[cfg(unix)]
+pub fn write_executable(path: &Path, contents: &str) {
+    use std::io::Write as _;
+
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("start sh to write the stand-in");
+    writer
+        .stdin
+        .take()
+        .expect("sh stdin")
+        .write_all(contents.as_bytes())
+        .expect("send the stand-in to sh");
+    assert!(
+        writer.wait().expect("wait for sh").success(),
+        "could not write {path:?}"
+    );
+}
+
 pub fn net_tests_enabled() -> bool {
     net_tests_enabled_for(std::env::var_os("NAB_NET_TESTS").as_deref())
 }
