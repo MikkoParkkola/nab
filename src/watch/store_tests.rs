@@ -368,6 +368,69 @@ fn collection_reports_a_snapshot_folder_it_cannot_list() {
     assert!(error.to_string().contains("list"), "{error}");
 }
 
+/// The watch's file is whatever the folder holds (`<id>.json` in any case of
+/// the extension): commit, replace and delete act on that file and never on a
+/// rebuilt lower-case name.
+#[test]
+fn writes_and_deletes_act_on_the_file_the_folder_holds() {
+    let (store, dir) = store();
+    let w = watch("kkkk0001", &[]);
+    let version = store.put(&w);
+    std::fs::rename(
+        dir.path().join("kkkk0001.json"),
+        dir.path().join("kkkk0001.JSON"),
+    )
+    .unwrap();
+
+    let mut txn = store.begin(&mut budget()).unwrap();
+    let mut next = w.clone();
+    next.consecutive_errors = 4;
+    let Commit::Saved(_) = txn.commit(&version, &next, None).unwrap() else {
+        panic!("the commit of a .JSON file was dropped");
+    };
+    let names = |dir: &std::path::Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.to_ascii_lowercase().ends_with(".json"))
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        names(dir.path()),
+        ["kkkk0001.JSON"],
+        "a second file appeared"
+    );
+    assert_eq!(txn.watches().unwrap()[0].0.consecutive_errors, 4);
+
+    assert!(txn.contains("kkkk0001"));
+    txn.delete("kkkk0001").unwrap();
+    assert!(
+        names(dir.path()).is_empty(),
+        "the .JSON file was not deleted"
+    );
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[test]
+fn two_files_for_one_watch_that_differ_only_by_extension_case_are_an_error() {
+    let (store, dir) = store();
+    let w = watch("kkkk0002", &[]);
+    store.put(&w);
+    std::fs::copy(
+        dir.path().join("kkkk0002.json"),
+        dir.path().join("kkkk0002.JSON"),
+    )
+    .unwrap();
+
+    let mut txn = store.begin(&mut budget()).unwrap();
+    let error = txn.watches().expect_err("an ambiguous watch");
+    assert!(error.to_string().contains("kkkk0002"), "{error}");
+    assert!(txn.collect().is_err(), "collection must not run past it");
+}
+
 #[test]
 fn a_second_writer_waits_then_fails_busy_after_the_budget() {
     let (store, dir) = store();
