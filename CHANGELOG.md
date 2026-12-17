@@ -679,7 +679,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   port, and only plain HTTP on port 80 to HTTPS on port 443 may change scheme.
   The browser login also refuses a form that would submit natively as a GET,
   to another origin, or into a new or named tab; a form page served from
-  another port of the login host is refused as well.
+  another port of the login host is refused as well. If the login page's own
+  script switches the form to a GET at submission, the credentials can enter a
+  URL of the login origin (and so that server's logs): nab's request check
+  looks at scheme, host and port, not at the method or the path.
 - Fetched text is now screened for instructions written in an encoded form.
   The whole text is scanned as written and again as a reader would see it
   after decoding percent-encoding, HTML character references and `\u`
