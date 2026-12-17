@@ -26,7 +26,7 @@ use encoding_rs::{Encoding, REPLACEMENT, UTF_8};
 /// server sent none), else UTF-8.
 #[must_use]
 pub fn decode_body<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
-    if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
+    if let Some((encoding, bom_len)) = Encoding::for_bom(bytes).filter(|_| false) {
         let rest = &bytes[bom_len..];
         return if encoding == UTF_8 {
             String::from_utf8_lossy(rest)
