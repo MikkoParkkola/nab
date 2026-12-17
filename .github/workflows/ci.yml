@@ -88,6 +88,8 @@ jobs:
       - run: cargo clippy --locked --features bench-offline --test bench_hermetic -- -D warnings
       # Opt-in features outside default; browser,task are the ones verified to build and test on ubuntu-latest (--all-features not verified).
       - run: cargo clippy --locked --all-targets --features browser,task -- -D warnings
+      # pdf is built and, since MIK-11443, tested; its code was never linted.
+      - run: cargo clippy --locked --all-targets --features pdf -- -D warnings
 
   test:
     name: Test (${{ matrix.name }})
@@ -131,12 +133,45 @@ jobs:
             command: cargo test --locked --features task --test mcp_2026 --test robots_automated
             net_tests: "1"
             rustflags: -Dwarnings
+          # The pdf feature's tests (MIK-11443). They need the pdfium library,
+          # installed by the step below from a hash-pinned wheel into a
+          # job-local venv. NAB_REQUIRE_PDFIUM=1 turns a missing library into a
+          # failure (the tests otherwise skip and pass), and the counted wrapper
+          # fails a short count: --min is a floor below today's number of
+          # tests (22 integration tests, 8 lib tests).
+          - name: pdf-feature
+            os: ubuntu-latest
+            command: >-
+              NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
+              bash scripts/ci/run_counted_test.sh --min 18 --
+              cargo test --locked --features pdf --test pdf_tests
+              && NAB_REQUIRE_PDFIUM=1 LD_LIBRARY_PATH="${PDFIUM_LIB_DIR}"
+              bash scripts/ci/run_counted_test.sh --min 6 --
+              cargo test --locked --features pdf --lib content::pdf
+            net_tests: "0"
+            rustflags: -Dwarnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: bash scripts/install-vendor-lint-cap.sh
         if: runner.os != 'Windows'
+      - name: Counted-run wrapper self-test
+        if: matrix.name == 'pdf-feature'
+        run: bash scripts/ci/run_counted_test_test.sh
+      # The pdfium library for the pdf-feature row only. pip checks the hash of
+      # the wheel (scripts/ci/pypdfium2-requirements.txt) and installs nothing
+      # but that wheel, into a venv under RUNNER_TEMP: nothing lands on a
+      # release path. The row's command puts the library directory on
+      # LD_LIBRARY_PATH for its own cargo calls only.
+      - name: pdfium library (pdf-feature row)
+        if: matrix.name == 'pdf-feature'
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/pdfium-venv"
+          "${RUNNER_TEMP}/pdfium-venv/bin/python" -m pip install --require-hashes --no-deps -r scripts/ci/pypdfium2-requirements.txt
+          lib_dir="$("${RUNNER_TEMP}/pdfium-venv/bin/python" -c 'import os, pypdfium2_raw; print(os.path.dirname(pypdfium2_raw.__file__))')"
+          test -f "${lib_dir}/libpdfium.so"
+          echo "PDFIUM_LIB_DIR=${lib_dir}" >> "${GITHUB_ENV}"
       - run: ${{ matrix.command }}
         env:
           NAB_NET_TESTS: ${{ matrix.net_tests }}

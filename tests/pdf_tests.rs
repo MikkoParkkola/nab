@@ -219,9 +219,16 @@ fn pdfium_available() -> bool {
 // ── Helper macro for skipping when pdfium is absent ──────────────────────────
 
 /// Evaluate `$expr` and return from the test with a message when pdfium is absent.
+///
+/// With `NAB_REQUIRE_PDFIUM` set (the CI row sets it) an absent library fails
+/// the test instead: a row that cannot load pdfium must not pass by skipping.
 macro_rules! require_pdfium {
     () => {
         if !pdfium_available() {
+            assert!(
+                std::env::var_os("NAB_REQUIRE_PDFIUM").is_none(),
+                "pdfium is required here (NAB_REQUIRE_PDFIUM is set) but the library is not installed"
+            );
             eprintln!("SKIP: pdfium library not installed — install via `pip3 install pypdfium2`");
             return;
         }
