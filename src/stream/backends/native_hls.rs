@@ -656,6 +656,22 @@ mod tests {
         assert!(!ScopedHeaders::new("not a url", &with).carries_cookie());
     }
 
+    /// HLS is the extension of the URL's last path segment, in any case: an
+    /// upper-case `.M3U8` is handled, `.m3u8` in a query or a directory name
+    /// is not. RED before: a case-sensitive substring test.
+    #[test]
+    fn can_handle_reads_the_path_extension() {
+        let backend = NativeHlsBackend::new().unwrap();
+        for (url, expect) in [
+            ("https://h.test/v/index.m3u8", true),
+            ("https://h.test/v/index.M3U8?x=.mpd", true),
+            ("https://h.test/v/a.mpd?x=.m3u8", false),
+            ("https://h.test/v.m3u8/seg.ts", false),
+        ] {
+            assert_eq!(backend.can_handle(url, false), expect, "{url}");
+        }
+    }
+
     #[test]
     fn test_resolve_url_relative() {
         assert_eq!(

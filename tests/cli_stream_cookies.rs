@@ -223,7 +223,13 @@ fn media_playlist(segments: &[&str]) -> String {
 fn playlist_site(segments: &[&str]) -> Site {
     let playlist = media_playlist(segments);
     Site::new(move |_, target| {
-        if target.ends_with(".m3u8") {
+        // The path before any query: the manifest is answered whatever its query.
+        if target
+            .split('?')
+            .next()
+            .unwrap_or(target)
+            .ends_with(".m3u8")
+        {
             ok("application/vnd.apple.mpegurl", &playlist)
         } else if target == "/v/to-same.ts" {
             redirect(&format!("http://{YLE_HOST}/v/landed-same.ts"))
@@ -268,7 +274,13 @@ fn native_sends_the_cookie_only_to_the_manifest_origin() {
         hits[0].cookie.clone()
     };
     let port = format!("{YLE_HOST}:8080");
-    assert_eq!(cookie_at(YLE_HOST, "/v/index.m3u8"), SECRET, "manifest");
+    // Native reads the manifest twice (master check, then the media playlist).
+    let manifest = site.at(YLE_HOST, "/v/index.m3u8");
+    assert!(!manifest.is_empty(), "manifest was not requested");
+    assert!(
+        manifest.iter().all(|seen| seen.cookie == SECRET),
+        "manifest: {manifest:?}"
+    );
     assert_eq!(cookie_at(YLE_HOST, "/v/s-same.ts"), SECRET, "same origin");
     assert_eq!(
         cookie_at(YLE_HOST, "/v/to-same.ts"),
@@ -312,8 +324,9 @@ fn an_hls_url_with_mpd_in_its_query_stays_native() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(!stderr(&output).contains("DASH"), "{}", stderr(&output));
     let hits = site.at(YLE_HOST, "/v/index.m3u8?ref=a.mpd");
-    assert_eq!(hits.len(), 1, "{hits:?}");
-    assert_eq!(hits[0].cookie, SECRET);
+    assert!(!hits.is_empty(), "the manifest was not requested");
+    assert!(hits.iter().all(|seen| seen.cookie == SECRET), "{hits:?}");
+    assert_eq!(site.at(YLE_HOST, "/v/s1.ts").len(), 1, "the segment");
 }
 
 /// With ffmpeg chosen the cookie would be discarded, so the browser profile is
@@ -330,11 +343,7 @@ fn choosing_ffmpeg_reads_no_cookie() {
         "{}",
         stderr(&output)
     );
-    assert!(
-        !log.queries().contains(YLE_HOST),
-        "the profile was read: {}",
-        log.queries()
-    );
+    assert_eq!(log.queries(), "", "the profile was read");
 }
 
 /// A manifest on a host the provider does not name gets no lookup and no

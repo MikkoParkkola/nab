@@ -853,6 +853,24 @@ mod tests {
         }
     }
 
+    /// DASH is the extension of the URL's last path segment, in any case: not
+    /// `.mpd` in a query, an authority, or a directory name. RED before: the
+    /// whole URL string went to the filesystem path parser.
+    #[test]
+    fn dash_is_the_last_path_segments_extension() {
+        for (url, expect) in [
+            ("https://h.test/v/a.mpd", true),
+            ("https://h.test/v/A.MPD?x=1", true),
+            ("https://h.test/v/index.m3u8?x=.mpd", false),
+            ("https://h.test/v/index.M3U8?ref=a.mpd#b.mpd", false),
+            ("http://host.mpd", false),
+            ("https://h.test/v/a.mpd/", false),
+            ("https://h.test/a.mpd/b.ts", false),
+        ] {
+            assert_eq!(super::is_dash_manifest(url), expect, "{url}");
+        }
+    }
+
     /// MIK-11441 1b-3: a cookie is looked up only for a manifest on a host the
     /// provider names (host test, not substring), and the notices point a
     /// logged-in HLS user to the native backend but not a DASH user.
