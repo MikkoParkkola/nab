@@ -747,6 +747,7 @@ fn trace_fetch_classification(
 }
 
 /// Testable variant: same logic as [`apply_diff`] but uses an explicit store.
+#[cfg(test)]
 pub(crate) fn apply_diff_with_store(
     store: &SnapshotStore,
     url: &str,
