@@ -124,8 +124,23 @@ fn fresh_id_redraws_while_the_id_is_taken_on_disk_or_in_the_table() {
     let mut txn = store.begin(&mut budget()).unwrap();
     txn.create(&watch("bbbb0001", &[]), None).unwrap();
     let mut draws = ["bbbb0001", "bbbb0002", "bbbb0003"].into_iter();
-    let id = txn.fresh_id(|| draws.next().unwrap().to_string(), |id| id == "bbbb0002");
+    let id = txn
+        .fresh_id(|| draws.next().unwrap().to_string(), |id| id == "bbbb0002")
+        .unwrap();
     assert_eq!(id, "bbbb0003");
+}
+
+#[test]
+fn an_id_source_that_only_draws_taken_ids_is_an_error() {
+    let (store, _dir) = store();
+    let mut txn = store.begin(&mut budget()).unwrap();
+    txn.create(&watch("bbbb0009", &[]), None).unwrap();
+    let error = txn
+        .fresh_id(|| "bbbb0009".to_string(), |_| false)
+        .expect_err("no free id");
+    assert!(error.to_string().contains("free watch id"), "{error}");
+    // An id taken only in the table is refused too, not returned unchecked.
+    assert!(txn.fresh_id(|| "bbbb0010".to_string(), |_| true).is_err());
 }
 
 #[test]
@@ -321,6 +336,45 @@ fn a_store_with_its_own_snapshot_folder_keeps_bodies_there() {
         "the default folder was used"
     );
     assert_eq!(store.snapshot_dir(), elsewhere.path());
+}
+
+#[test]
+fn collection_removes_old_temp_files_and_keeps_fresh_ones() {
+    let (store, dir) = store();
+    std::fs::create_dir_all(store.snapshot_dir()).unwrap();
+    let token = "0123456789abcdef0123456789abcdef";
+    let old_watch = dir.path().join(format!("jjjj0001.{token}.tmp"));
+    let old_body = store
+        .snapshot_dir()
+        .join(format!("{}.{token}.tmp", hash(b"x")));
+    let fresh = dir.path().join(format!("jjjj0002.{token}.tmp"));
+    for path in [&old_watch, &old_body, &fresh] {
+        std::fs::write(path, b"half a write").unwrap();
+    }
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    for path in [&old_watch, &old_body] {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(long_ago).unwrap();
+    }
+
+    let mut txn = store.begin(&mut budget()).unwrap();
+    assert_eq!(txn.collect().unwrap(), 2);
+    drop(txn);
+
+    assert!(
+        !old_watch.exists() && !old_body.exists(),
+        "old temp files stay"
+    );
+    assert!(fresh.exists(), "a recent temp file may be a live write");
+}
+
+#[test]
+fn collection_reports_a_snapshot_folder_it_cannot_list() {
+    let (store, dir) = store();
+    std::fs::write(dir.path().join("snapshots"), b"a file, not a folder").unwrap();
+    let mut txn = store.begin(&mut budget()).unwrap();
+    let error = txn.collect().expect_err("not a folder");
+    assert!(error.to_string().contains("list"), "{error}");
 }
 
 #[test]

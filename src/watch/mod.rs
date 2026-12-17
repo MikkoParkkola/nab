@@ -174,7 +174,7 @@ impl WatchManager {
         let id = txn.fresh_id(
             || generate_id(url, opts.selector.as_deref()),
             |candidate| table.contains_key(candidate),
-        );
+        )?;
 
         let now = OffsetDateTime::now_utc();
         let watch = Watch {

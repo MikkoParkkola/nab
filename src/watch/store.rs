@@ -174,22 +174,23 @@ pub(super) struct Txn<'a> {
 }
 
 impl Txn<'_> {
-    /// A watch id no file and no table entry uses, drawn under the lock.
+    /// A watch id no file and no table entry uses, drawn under the lock. An id
+    /// source that keeps drawing taken ids is an error, never an id that was
+    /// not checked.
     pub(super) fn fresh_id(
         &self,
         mut draw: impl FnMut() -> String,
         in_table: impl Fn(&str) -> bool,
-    ) -> String {
-        let mut id = draw();
+    ) -> Result<String> {
         // A real collision is rare (4 random bytes); the cap only guards a
         // broken id source from looping for ever.
         for _ in 0..1000 {
+            let id = draw();
             if !in_table(&id) && !watch_path(&self.store.dir, &id).exists() {
-                break;
+                return Ok(id);
             }
-            id = draw();
         }
-        id
+        bail!("could not draw a free watch id")
     }
 
     /// Write a new watch (and its first body); fails if `<id>.json` exists.
@@ -263,28 +264,22 @@ impl Txn<'_> {
         list_watches(&self.store.dir)
     }
 
-    /// Delete the bodies no watch names, or nothing when the scan cannot be
-    /// trusted. Returns how many were deleted.
+    /// Delete the bodies no watch names, and temp files an interrupted write
+    /// left behind, or nothing when the scan cannot be trusted. A folder that
+    /// is not there is empty; any other listing or delete failure is an error.
+    /// Returns how many files were deleted.
     pub(super) fn collect(&mut self) -> Result<usize> {
         let named: HashSet<String> = self
             .watches()?
             .into_iter()
             .flat_map(|(w, _)| w.snapshots.into_iter().map(|s| s.sha256))
             .collect();
-        let dir = self.store.snapshot_dir();
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return Ok(0);
-        };
-        let mut removed = 0;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !is_body_name(&name) || named.contains(&name) {
-                continue;
-            }
-            std::fs::remove_file(entry.path())
-                .with_context(|| format!("collect {}", entry.path().display()))?;
-            removed += 1;
-        }
+        let snapshots = self.store.snapshot_dir();
+        let mut removed = remove_files(&snapshots, Duration::ZERO, |name| {
+            is_body_name(name) && !named.contains(name)
+        })?;
+        removed += remove_files(&snapshots, TEMP_AGE, is_temp_name)?;
+        removed += remove_files(&self.store.dir, TEMP_AGE, is_temp_name)?;
         Ok(removed)
     }
 
@@ -348,6 +343,49 @@ pub(super) fn new_version() -> String {
 fn is_watch_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+}
+
+/// How old a temp file must be before collection removes it: far longer than
+/// any write, so a writer's live temp file is never touched.
+const TEMP_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// A temp file of [`atomic_write`]: `<name>.<32 hex>.tmp`.
+fn is_temp_name(name: &str) -> bool {
+    name.strip_suffix(".tmp")
+        .and_then(|rest| rest.rsplit('.').next())
+        .is_some_and(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Delete the files in `dir` that `wanted` accepts and that are at least
+/// `older_than` old (zero: any age). A folder that is not there is empty; any
+/// other listing or delete failure is an error. Returns how many went.
+fn remove_files(dir: &Path, older_than: Duration, wanted: impl Fn(&str) -> bool) -> Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("list {}", dir.display())),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("list {}", dir.display()))?;
+        if !wanted(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        if !older_than.is_zero() {
+            let age = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok());
+            if age.is_none_or(|age| age < older_than) {
+                continue;
+            }
+        }
+        std::fs::remove_file(entry.path())
+            .with_context(|| format!("collect {}", entry.path().display()))?;
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 /// A body file name is the 64-hex SHA-256 of its bytes.
