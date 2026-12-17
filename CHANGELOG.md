@@ -589,6 +589,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing, and site-specific readers are skipped over Tor (MIK-11380).
 - `nab fetch` no longer refuses on a Content-Type that the chosen output
   never prints (MIK-11410).
+- The MCP `submit` and `task` tools and `nab task` now report a page's
+  notices, such as the warning about links written to look like a well-known
+  domain: the two MCP tools in `screen_notices` of the structured result, as
+  the MCP `fetch` tool does, and `nab task` on stderr. They dropped them
+  before. A notice is shown as one clean line, and is never part of the page
+  text (MIK-11459).
 - `nab fetch --render` now refuses when a proxy flag, `--tor` or a proxy
   environment variable is set, and `--interactive` and `nab browser` refuse
   a proxy environment variable, instead of connecting to the site directly
