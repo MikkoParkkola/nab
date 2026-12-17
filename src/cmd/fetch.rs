@@ -934,7 +934,14 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     }
 
     let diff_tokens = if cfg.show_diff {
-        emit_diff(&cfg.url, &noted_stored, cfg.format, cfg.max_output_tokens)?
+        emit_diff(
+            &SnapshotStore::default(),
+            &cfg.url,
+            &cfg.url,
+            &noted_stored,
+            cfg.format,
+            cfg.max_output_tokens,
+        )?
     } else {
         0
     };
@@ -2752,16 +2759,17 @@ fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
 /// says so on stderr. The result is the number of tokens this put on stdout;
 /// the page excerpt takes that off its own allowance.
 fn emit_diff(
+    store: &SnapshotStore,
+    key: &str,
     url: &str,
     current_text: &str,
     format: OutputFormat,
     max_output_tokens: Option<usize>,
 ) -> Result<usize> {
-    let store = SnapshotStore::default();
     let new_snap = ContentSnapshot::new(url, current_text, SystemTime::now());
     let mut on_stdout = 0;
 
-    if let Some(old_snap) = store.load_latest_snapshot(url) {
+    if let Some(old_snap) = store.load_latest_snapshot(key) {
         let (output, tokens) = match baseline_compare(&old_snap, &new_snap, |old| {
             old.screened("cli_diff_baseline")
         }) {
@@ -2787,8 +2795,44 @@ fn emit_diff(
         on_stdout = nab::content::budget::estimate_tokens(NO_BASELINE);
     }
 
-    let _ = store.save_snapshot(url, &new_snap);
+    let _ = store.save_snapshot(key, &new_snap);
     Ok(on_stdout)
+}
+
+/// MIK-11440 RED scaffolding: the snapshot key of a route's baseline.
+#[cfg(test)]
+fn route_key(url: &str, route: &str) -> String {
+    format!("{url}\n#route={route}")
+}
+
+/// MIK-11440 RED scaffolding: the diff step of a text route. Does nothing yet.
+#[cfg(test)]
+fn route_diff_tokens(
+    store: &SnapshotStore,
+    route: &str,
+    url: &str,
+    page: &str,
+    format: OutputFormat,
+    max_output_tokens: Option<usize>,
+    excerpt_to_file: bool,
+) -> Result<usize> {
+    let _ = (
+        store,
+        route,
+        url,
+        page,
+        format,
+        max_output_tokens,
+        excerpt_to_file,
+    );
+    Ok(0)
+}
+
+/// MIK-11440 RED scaffolding: refuses nothing yet.
+#[cfg(test)]
+fn diff_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
+    let _ = (cfg, byte_file);
+    None
 }
 
 /// Extract `<title>` from HTML.
@@ -3375,15 +3419,15 @@ mod tests {
         PROXY_ENV_VARS, PageFacts, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome,
         apply_focus, article_blocker, baseline_diff, browser_config, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, class_route, class_route_applies,
-        classify_fetch, cookie_load_notice, cookie_report, decide_output_text, diff_within_budget,
-        emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal, gate_page_is_whole,
-        header_lines, headers_are_printed, is_html_media_type, is_rate_limited, json_output,
-        llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
+        classify_fetch, cookie_load_notice, cookie_report, decide_output_text, diff_refusal,
+        diff_within_budget, emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal,
+        gate_page_is_whole, header_lines, headers_are_printed, is_html_media_type, is_rate_limited,
+        json_output, llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
         rate_limit_is_final, render_availability, render_blocker, render_recovered,
-        rendered_challenge_message, resolve_waf, route_class_render, run_class_render,
-        screen_header_value, screen_headings_with, screen_title, screen_title_with,
-        screened_headings, session_cookies_sent, set_cookie_lines, shown_markdown,
-        still_a_challenge, text_response_refusal, waf_outcome,
+        rendered_challenge_message, resolve_waf, route_class_render, route_diff_tokens, route_key,
+        run_class_render, screen_header_value, screen_headings_with, screen_title,
+        screen_title_with, screened_headings, session_cookies_sent, set_cookie_lines,
+        shown_markdown, still_a_challenge, text_response_refusal, waf_outcome,
     };
     use nab::content::diff::ContentSnapshot;
     use std::time::SystemTime;
@@ -4747,6 +4791,124 @@ mod tests {
         assert_eq!(browser.focus.as_deref(), Some("refund window"));
         let shown = apply_focus(&page, browser.focus.as_deref());
         assert!(shown.len() < page.len(), "the render path ignored --focus");
+    }
+
+    /// MIK-11440: `--diff` is refused where there is no page text to compare.
+    #[test]
+    fn a_diff_is_refused_with_a_batch_or_a_byte_for_byte_file() {
+        let mut cfg = base_cfg();
+        assert!(
+            diff_refusal(&cfg, true).is_none(),
+            "no --diff, nothing to refuse"
+        );
+        cfg.show_diff = true;
+        assert!(diff_refusal(&cfg, false).is_none());
+        assert!(diff_refusal(&cfg, true).is_some());
+        cfg.batch_file = Some("urls.txt".to_owned());
+        assert!(diff_refusal(&cfg, false).is_some());
+    }
+
+    fn route_page(tail: &str) -> String {
+        format!("First paragraph.\n\nSecond paragraph.\n\n{tail}")
+    }
+
+    /// MIK-11440: a text route's diff step stores the whole page on the first
+    /// run and reports the change on the next.
+    #[test]
+    fn a_text_route_stores_the_whole_page_and_reports_the_next_change() {
+        let dir = tempfile::tempdir().expect("a store directory");
+        let store = SnapshotStore::with_root(dir.path());
+        let url = "https://example.com/post";
+        let (first_page, second_page) = (route_page("Old tail."), route_page("New tail."));
+
+        let first = route_diff_tokens(
+            &store,
+            "media",
+            url,
+            &first_page,
+            OutputFormat::Compact,
+            None,
+            false,
+        )
+        .expect("first run");
+        assert_eq!(first, 0, "a first run prints no diff");
+        let stored = store
+            .load_latest_snapshot(&route_key(url, "media"))
+            .expect("the first run stored the page");
+        assert_eq!(stored.text, first_page);
+
+        let second = route_diff_tokens(
+            &store,
+            "media",
+            url,
+            &second_page,
+            OutputFormat::Compact,
+            None,
+            false,
+        )
+        .expect("second run");
+        assert!(second > 0, "the change was not printed");
+        let stored = store
+            .load_latest_snapshot(&route_key(url, "media"))
+            .expect("the second run stored the page");
+        assert_eq!(stored.text, second_page);
+    }
+
+    /// MIK-11440: each route has its own baseline for a URL, so a transcript
+    /// and a plain fetch of one URL never diff against each other.
+    #[test]
+    fn a_baseline_of_one_route_is_invisible_to_another() {
+        let dir = tempfile::tempdir().expect("a store directory");
+        let store = SnapshotStore::with_root(dir.path());
+        let url = "https://example.com/post";
+        let run = |route: &str, tail: &str| {
+            route_diff_tokens(
+                &store,
+                route,
+                url,
+                &route_page(tail),
+                OutputFormat::Compact,
+                None,
+                false,
+            )
+            .expect("a run")
+        };
+
+        assert_eq!(run("media", "Transcript."), 0);
+        assert_eq!(
+            run("provider", "Provider text."),
+            0,
+            "the provider run saw the media baseline"
+        );
+        assert!(
+            run("media", "Transcript, edited.") > 0,
+            "the media baseline was lost"
+        );
+    }
+
+    /// MIK-11440: with JSON the diff goes to stderr, and with `-o` the excerpt
+    /// goes to a file; neither takes anything off the excerpt's allowance, and
+    /// both still store the page.
+    #[test]
+    fn json_and_a_file_excerpt_deduct_nothing_but_still_store() {
+        let dir = tempfile::tempdir().expect("a store directory");
+        let store = SnapshotStore::with_root(dir.path());
+        let url = "https://example.com/post";
+        for (route, format, to_file) in [
+            ("render-dom", OutputFormat::Json, false),
+            ("provider", OutputFormat::Compact, true),
+        ] {
+            let page = |tail: &str| route_page(tail);
+            route_diff_tokens(&store, route, url, &page("One."), format, None, to_file)
+                .expect("first");
+            let used = route_diff_tokens(&store, route, url, &page("Two."), format, None, to_file)
+                .expect("second");
+            assert_eq!(used, 0, "{route}: nothing is deducted");
+            let stored = store
+                .load_latest_snapshot(&route_key(url, route))
+                .expect("the page was stored");
+            assert_eq!(stored.text, page("Two."), "{route}");
+        }
     }
 
     #[test]
