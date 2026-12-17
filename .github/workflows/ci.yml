@@ -70,8 +70,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
-          body="$(gh pr view "$PR_URL" --json body --jq .body | tr -d '\r')"
-          if printf '%s\n' "$body" | grep -Eiq '^Changelog: none[[:space:]:,;.-]+[^[:space:]:,;.-]'; then
+          body="$(gh pr view "$PR_URL" --json body --jq .body)"
+          if printf '%s\n' "$body" | tr -d '\r' | grep -Eiq '^Changelog: none:[[:space:]]*[^[:space:]]'; then
             echo "The PR body says no changelog line is needed."
             exit 0
           fi
