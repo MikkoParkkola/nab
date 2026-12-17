@@ -79,6 +79,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and nothing else. In both, the progress lines and the response headers asked
   for with `-H` go to stderr, so stdout holds only the result. `full` is
   unchanged (MIK-11437).
+- `nab login` checks each step of a login against the same address rules as
+  `nab fetch`: the form page, the credential POST and every redirect after it.
+  A site on a private address now needs the same opt-in a fetch needs
+  (`NAB_SSRF_ALLOW_PRIVATE=1`, or an entry in `NAB_SSRF_ALLOWLIST`). A site on a
+  loopback or link-local address is refused with no opt-in, as it is for a
+  fetch (MIK-11427).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
