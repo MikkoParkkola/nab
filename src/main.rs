@@ -1584,6 +1584,36 @@ fn is_broken_pipe(err: &anyhow::Error) -> bool {
     })
 }
 
+/// MIK-11431: a browser login refuses to run while the CDP transport logs at
+/// TRACE (chromiumoxide writes every command, credential included, there). The
+/// CLI must never open that: whatever verbosity the user asks for, its level
+/// stays below TRACE, so a new verbosity flag cannot open the leak unnoticed.
+#[cfg(test)]
+mod log_level_tests {
+    use super::cli_log_level;
+    use tracing::Level;
+
+    #[test]
+    fn no_cli_verbosity_reaches_trace() {
+        for verbose in [false, true] {
+            for quiet_context in [false, true] {
+                let level = cli_log_level(verbose, quiet_context);
+                assert!(
+                    level <= Level::DEBUG,
+                    "verbose={verbose} quiet_context={quiet_context}: {level}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_cli_levels_keep_their_meaning() {
+        assert_eq!(cli_log_level(true, false), Level::DEBUG);
+        assert_eq!(cli_log_level(false, true), Level::ERROR);
+        assert_eq!(cli_log_level(false, false), Level::INFO);
+    }
+}
+
 #[cfg(test)]
 mod settle_tests {
     use super::settle;
