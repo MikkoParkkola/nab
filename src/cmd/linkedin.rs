@@ -216,18 +216,13 @@ fn download_label(url: &str) -> String {
         .unwrap_or_else(|| "the download URL".to_owned())
 }
 
-/// `error` as text, with the full download `url` replaced by its label.
-#[cfg(feature = "impersonate")]
-fn without_download_url(error: &anyhow::Error, url: &str) -> String {
-    format!("{error:#}").replace(url, &download_label(url))
-}
-
 /// The archive's download URL is chosen by the server: refuse one that is not
 /// https, or that the SSRF policy refuses, before a request is built.
 ///
 /// # Errors
-/// Fails with a message naming which of the two checks refused it, and the
-/// scheme and host of the URL, never the whole of it.
+/// Fails with a fixed sentence naming which of the two checks refused it, and
+/// the scheme and host of the URL, never the whole of it: no upstream error
+/// text is passed on, as it can quote the URL in another form.
 #[cfg(feature = "impersonate")]
 fn check_download_url(url: &str, policy: &nab::SsrfPolicy) -> Result<()> {
     let label = download_label(url);
@@ -235,8 +230,9 @@ fn check_download_url(url: &str, policy: &nab::SsrfPolicy) -> Result<()> {
     if parsed.scheme() != "https" {
         bail!("the download URL is not https: {label}");
     }
-    nab::ssrf::validate_url_with_policy(&parsed, policy)
-        .map_err(|error| anyhow::anyhow!("{} ({label})", error.to_string().replace(url, &label)))?;
+    if nab::ssrf::validate_url_with_policy(&parsed, policy).is_err() {
+        bail!("the download URL is refused by the SSRF policy: {label}");
+    }
     Ok(())
 }
 
@@ -249,6 +245,7 @@ async fn wait_for_ready(
     let started = Instant::now();
     let total_cap = Duration::from_secs(cfg.max_wait_secs);
     let mut attempt: u32 = 0;
+    let mut credentials: Option<(String, String)> = None;
 
     loop {
         let elapsed = started.elapsed();
@@ -261,10 +258,18 @@ async fn wait_for_ready(
         }
 
         // Each poll takes the browser's current cookie and CSRF token: a wait
-        // of hours outlives a rotated session.
-        let (cookies, csrf) =
-            destination_credentials(browser, form_url, nab::util::resolve_cookie_header_for_url)?;
-        let (status, _resp) = poll_archive_status(&cookies, &csrf, form_url).await?;
+        // of hours outlives a rotated session. A lookup that comes back empty
+        // later (the browser is closed, the store is locked) does not end a
+        // wait that was running: the last good pair is used.
+        match destination_credentials(browser, form_url, nab::util::resolve_cookie_header_for_url) {
+            Ok(fresh) => credentials = Some(fresh),
+            Err(error) if credentials.is_none() => return Err(error),
+            Err(_) => diag!("ℹ️  No fresh cookie for this poll; using the last one."),
+        }
+        let Some((cookies, csrf)) = credentials.as_ref() else {
+            bail!("no cookie for the status page");
+        };
+        let (status, _resp) = poll_archive_status(cookies, csrf, form_url).await?;
         match status {
             ArchiveStatus::Ready { download_url } => return Ok(download_url),
             ArchiveStatus::Pending { message } => {
@@ -292,13 +297,9 @@ async fn download_to_file(url: &str, cookies: &str, dest: &std::path::Path) -> R
         None,
     )
     .await
-    .map_err(|error| {
-        anyhow::anyhow!(
-            "download GET failed for {}: {}",
-            download_label(url),
-            without_download_url(&error, url)
-        )
-    })?;
+    // The error's own text can quote the URL (in this form or another): only
+    // the stage and the scheme and host are reported.
+    .map_err(|_| anyhow::anyhow!("download GET failed for {}", download_label(url)))?;
 
     if !resp.status.is_success() {
         bail!(
@@ -460,27 +461,28 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!private.contains("not https"), "{private}");
-        assert!(private.contains("denied"), "{private}");
+        assert!(private.contains("refused by the SSRF policy"), "{private}");
         // A public https address passes both.
         assert!(check_download_url("https://93.184.216.34/archive.zip", &policy).is_ok());
     }
 
     #[test]
     fn no_message_about_the_download_url_carries_its_query_string() {
-        let secret = "sig=SECRET-TOKEN-11441";
+        // Non-canonical spellings of a signed URL: the URL crate normalises
+        // the host, the default port and the path, so a message built from a
+        // string match on the raw text would miss them.
         let policy = nab::SsrfPolicy::deny_all();
         for url in [
-            format!("http://93.184.216.34/archive.zip?{secret}"),
-            format!("https://10.0.0.5/archive.zip?{secret}"),
+            "http://93.184.216.34/a%2Fb.zip?sig=SECRET%20TOKEN-11441",
+            "HTTP://93.184.216.34:80/A%2fB.zip?SIG=SECRET%20TOKEN-11441",
+            "https://10.0.0.5:443/a%2Fb.zip?sig=SECRET%20TOKEN-11441",
+            "HTTPS://10.0.0.5/a/../b.zip?sig=SECRET+TOKEN-11441",
         ] {
-            let message = format!("{:#}", check_download_url(&url, &policy).unwrap_err());
-            assert!(!message.contains(secret), "{message}");
-            assert!(!message.contains("archive.zip"), "{message}");
+            let message = format!("{:#}", check_download_url(url, &policy).unwrap_err());
+            let lower = message.to_ascii_lowercase();
+            for leaked in ["secret", "token-11441", "sig=", "b.zip", "%2f"] {
+                assert!(!lower.contains(leaked), "{url}: {message}");
+            }
         }
-        let error = anyhow::anyhow!("GET failed for https://dl.example/a.zip?{secret}");
-        let url = format!("https://dl.example/a.zip?{secret}");
-        let text = without_download_url(&error, &url);
-        assert!(!text.contains(secret), "{text}");
-        assert!(text.contains("https://dl.example"), "{text}");
     }
 }
