@@ -423,7 +423,15 @@ fn select_blocks<'a>(blocks: &'a [Block], source: &'a str, budget: usize) -> Vec
             if included[idx] || !matches!(blocks[idx].kind, BlockKind::Paragraph) {
                 continue;
             }
-            let Some(text) = split_prefix(&blocks[idx].text, fill_room) else {
+            // The definitions its links use, so a cut sees reference links
+            // as links.
+            let definitions = blocks[idx]
+                .uses
+                .iter()
+                .map(|u| source[u.definition.clone()].trim_end())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let Some(text) = split_prefix(&blocks[idx].text, fill_room, &definitions) else {
                 continue;
             };
             // The links the prefix still holds bring their definitions.
@@ -467,6 +475,9 @@ struct Definitions<'a> {
     source: &'a str,
     /// Start of the definition in the source, and its range.
     kept: std::collections::BTreeMap<usize, std::ops::Range<usize>>,
+    /// Bytes of the kept definitions' text, kept up to date by [`Self::add`] so
+    /// a cost check never rescans them.
+    sum: usize,
 }
 
 impl<'a> Definitions<'a> {
@@ -474,6 +485,7 @@ impl<'a> Definitions<'a> {
         Self {
             source,
             kept: std::collections::BTreeMap::new(),
+            sum: 0,
         }
     }
 
@@ -484,21 +496,27 @@ impl<'a> Definitions<'a> {
     /// Bytes the definitions take as one block after the kept blocks: their
     /// text, a line break between them and the join in front.
     fn cost(&self) -> usize {
-        Self::cost_of(self.kept.values().map(|r| self.slice(r).len()))
+        Self::cost_of(self.kept.len(), self.sum)
     }
 
-    /// [`Self::cost`] once `uses` are added.
+    /// [`Self::cost`] once `uses` are added: only the definitions not kept
+    /// yet are looked at.
     fn cost_with(&self, uses: &[Use]) -> usize {
-        let mut all = self.kept.clone();
+        let mut fresh: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
         for u in uses {
-            all.entry(u.definition.start)
-                .or_insert_with(|| u.definition.clone());
+            if !self.kept.contains_key(&u.definition.start) {
+                fresh
+                    .entry(u.definition.start)
+                    .or_insert_with(|| self.slice(&u.definition).len());
+            }
         }
-        Self::cost_of(all.values().map(|r| self.slice(r).len()))
+        Self::cost_of(
+            self.kept.len() + fresh.len(),
+            self.sum + fresh.values().sum::<usize>(),
+        )
     }
 
-    fn cost_of(lens: impl Iterator<Item = usize>) -> usize {
-        let (count, sum) = lens.fold((0usize, 0usize), |(c, s), l| (c + 1, s + l));
+    fn cost_of(count: usize, sum: usize) -> usize {
         if count == 0 {
             0
         } else {
@@ -508,9 +526,10 @@ impl<'a> Definitions<'a> {
 
     fn add(&mut self, uses: &[Use]) {
         for u in uses {
-            self.kept
-                .entry(u.definition.start)
-                .or_insert_with(|| u.definition.clone());
+            if !self.kept.contains_key(&u.definition.start) {
+                self.sum += self.slice(&u.definition).len();
+                self.kept.insert(u.definition.start, u.definition.clone());
+            }
         }
     }
 
@@ -574,13 +593,15 @@ fn title_cut(heading: &str, max_bytes: usize) -> Option<String> {
 /// that would turn into a link reference definition or open a fence. At most
 /// [`CUT_TRIES`] prefixes are re-parsed, longest first; then the paragraph
 /// is dropped. A pair of inline HTML tags with text between them is two
-/// separate spans, so a cut can still fall between the tags.
+/// separate spans, so a cut can still fall between the tags. `definitions` is
+/// the text of the reference definitions the paragraph's links use, so a
+/// reference link is a link here as it is in the document.
 ///
 /// Returns `None` when no prefix is long enough to be worth showing.
-fn split_prefix(text: &str, limit: usize) -> Option<String> {
+fn split_prefix(text: &str, limit: usize, definitions: &str) -> Option<String> {
     let max_bytes = limit * CHARS_PER_TOKEN;
     let min_bytes = MIN_FILL_TOKENS * CHARS_PER_TOKEN;
-    let spans = inline_spans(text);
+    let spans = inline_spans(text, definitions);
 
     let mut tries = 0usize;
     for (end, _) in text
@@ -607,10 +628,18 @@ fn split_prefix(text: &str, limit: usize) -> Option<String> {
 /// Byte ranges of the inline constructs in the paragraph `text` that a cut
 /// must not split: code spans, inline HTML, links, images, emphasis and strong
 /// emphasis. Their boundaries are the only cut points that keep each whole.
-fn inline_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+/// The paragraph is parsed together with the `definitions` its links use, so
+/// `[label][id]` is a link here when it is one in the document; only spans
+/// inside `text` are returned.
+fn inline_spans(text: &str, definitions: &str) -> Vec<std::ops::Range<usize>> {
     use pulldown_cmark::{Event, Options, Parser, Tag};
 
-    Parser::new_ext(text, Options::ENABLE_TABLES)
+    let whole = if definitions.is_empty() {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(format!("{text}\n\n{definitions}"))
+    };
+    Parser::new_ext(&whole, Options::ENABLE_TABLES)
         .into_offset_iter()
         .filter(|(event, _)| match event {
             Event::Code(_) | Event::InlineHtml(_) => true,
@@ -621,6 +650,7 @@ fn inline_spans(text: &str) -> Vec<std::ops::Range<usize>> {
             _ => false,
         })
         .map(|(_, range)| range)
+        .filter(|range| range.end <= text.len())
         .collect()
 }
 
@@ -1316,7 +1346,7 @@ mod tests {
         let text = format!("[id]: {url} extra and some more words after it");
         let definition = format!("[id]: {url}");
 
-        let cut = split_prefix(&text, 20);
+        let cut = split_prefix(&text, 20, "");
 
         assert_ne!(cut.as_deref(), Some(definition.as_str()), "{cut:?}");
     }
@@ -1399,7 +1429,24 @@ mod tests {
             "start ".repeat(12)
         );
 
-        let cut = split_prefix(&text, 20).expect("a cut before the link");
+        let cut = split_prefix(&text, 20, "").expect("a cut before the link");
+
+        assert!(!cut.contains("[one"), "{cut:?}");
+        assert!(cut.ends_with("start"), "{cut:?}");
+    }
+
+    /// Seat finding 4: with its definition, `[one two three four][id]` is a
+    /// link and a cut never lands inside its label. Without the definition the
+    /// parser does not see a link, which is the document's own view only when
+    /// no definition exists.
+    #[test]
+    fn a_cut_never_splits_a_reference_link() {
+        let text = format!(
+            "{}[one two three four][id] and more words after the link",
+            "start ".repeat(12)
+        );
+
+        let cut = split_prefix(&text, 20, "[id]: https://example.com/a").expect("a cut");
 
         assert!(!cut.contains("[one"), "{cut:?}");
         assert!(cut.ends_with("start"), "{cut:?}");
