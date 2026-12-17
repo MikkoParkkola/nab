@@ -154,6 +154,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ignored in batch mode (it was only there because the command line required
   one); it still works and now prints `a URL with --batch is ignored; drop it`
   on stderr. The next major release refuses the combination (MIK-11366).
+- **Library:** `nab::watch::storage::{save_watch, delete_watch,
+  save_snapshot_body, gc_snapshots}`. `save_watch` and `delete_watch` now take
+  the store lock; the other two do not. Callers sharing a watch folder should
+  use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
+  proposed for the next breaking release (MIK-11423).
 
 ### Fixed
 
@@ -473,6 +478,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot be saved; the result of a poll for a watch that was removed in the
   meantime is no longer written to disk; two poll cycles no longer overlap
   (MIK-11381).
+- Several `nab watch` managers or processes on one watch folder no longer lose
+  or resurrect a watch, or delete each other's snapshots. `add`, `remove`, a
+  poll's save and snapshot cleanup each take one lock on the folder
+  (`.store.lock`, released by the system if its holder dies). A poll saves only
+  if its watch is still the one it started from, so a poll cannot bring back a
+  watch another manager removed or overwrite a new watch that reused its id;
+  when two polls start from the same watch version, only one saves. `remove`
+  keeps the watch registered when its file cannot be deleted, and deletes only
+  snapshot bodies no watch file names; `add` never takes an id that exists on
+  disk. A poll that drops old snapshots from a watch now also deletes their
+  bodies once no watch names them, instead of waiting for a removal
+  (MIK-11423).
+- `nab watch`: when a poll succeeds but the latest stored snapshot body is
+  missing or fails its hash check, the fault is logged and the body is written
+  back. While that body is unavailable, the poll omits the stored validators
+  (MIK-11423).
+- Library: `poll_one` and `poll_batch` refuse a watch that is not what the file
+  holds, and a snapshot folder other than `<storage_dir>/snapshots`, before they
+  write anything (MIK-11423).
 - Cookies set by a redirect now reach the next hop of the same redirect chain
   (MIK-11408).
 - `nab login` exits non-zero with the login's message when the login failed.

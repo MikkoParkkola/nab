@@ -194,6 +194,28 @@ impl Polled {
         match txn.commit(&self.version, &self.result.updated_watch, body)? {
             super::store::Commit::Saved(version) => {
                 self.version = version;
+                // A poll that dropped snapshots from the watch (a prune)
+                // collects the bodies no watch names now, in this same
+                // transaction. A failed collection leaves them for the next
+                // prune or removal; it never fails the poll.
+                let kept: std::collections::HashSet<&str> = self
+                    .result
+                    .updated_watch
+                    .snapshots
+                    .iter()
+                    .map(|s| s.sha256.as_str())
+                    .collect();
+                let pruned = self
+                    .previous
+                    .snapshots
+                    .iter()
+                    .any(|s| !kept.contains(s.sha256.as_str()));
+                if pruned {
+                    let collected = txn.collect();
+                    if let Err(e) = collected {
+                        warn!(id = %self.previous.id, error = %e, "collecting pruned snapshots failed");
+                    }
+                }
                 Ok(Written::Saved)
             }
             super::store::Commit::Dropped => Ok(Written::Stale),
