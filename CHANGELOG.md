@@ -48,7 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A page that is a JavaScript shell is now rendered through the configured
   CDP browser instead of printed as an empty page. With no CDP endpoint nab
   prints the page as before plus one line naming `NAB_BROWSER_CDP_WS`; a
-  401, 403 or 429 answer is never rendered (MIK-6331). Library:
+  bare 401, 403 or 429 answer is not rendered (MIK-6331). Library:
   `nab::render_session::BrowserRenderResult` has a new public field,
   `status: u16`, the HTTP status of the rendered main document (0 when
   unknown).
@@ -429,9 +429,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Medium pages convert without their read-time, sign-in, listen and share
   controls and their topic tag links, and keep title, author, date and body;
   a page whose JSON-LD names the story gets one author and date line
-  (MIK-11319). On any page, a leading run of tag-link rows before the page
-  title is dropped, and icon-only links split over several lines are dropped
-  (MIK-11319).
+  (MIK-11319). On any page, a link split over several lines with no text
+  between its brackets is dropped (MIK-11319).
 - The 2FA prompt of an interactive login names the site, the instruction and
   the timeout, and a prompt that cannot be written is an error, not a panic
   (MIK-11325).
@@ -448,8 +447,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the Markdown of a layout table (one that holds a nested table or block
   content) stays within three times the size of the page (MIK-11317).
 - A site-rule template no longer expands template syntax that sits inside a
-  field value; before, page text could inject another field's value, drop
-  its own line or make the rule loop forever (MIK-11320).
+  field value; a value that names its own placeholder renders as written and
+  keeps its line (MIK-11320).
 - Image OCR on macOS asks Apple Vision for its Fast level with language
   correction and remembers the result per URL for 24 hours, so a repeated
   fetch of the same image page skips the download and the OCR
