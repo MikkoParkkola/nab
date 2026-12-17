@@ -878,7 +878,7 @@ mod tests {
         let body = r#"<html><body><p>Hello there, reader.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#;
         let fetch = tool(serde_json::json!({ "url": "https://docs.invalid/" }));
         let conversion = convert_body_async_with_options(
-            body.as_bytes(),
+            &bytes::Bytes::from_static(body.as_bytes()),
             "text/html",
             "https://docs.invalid/",
             fetch.html_options(),
