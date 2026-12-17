@@ -196,3 +196,66 @@ fn a_status_error_without_a_url_is_still_read_as_a_refusal() {
         assert_eq!(refusal_status(&err).is_some(), refusal, "{status}");
     }
 }
+
+/// MIK-11450 UPB.25 (PR 584): `/start` redirects to `/final`, which answers
+/// with exactly `reply` (a whole HTTP response). Returns the port.
+fn serve_start_redirecting_to(reply: Vec<u8>) -> u16 {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 512];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                }
+            }
+            if raw.starts_with(b"GET /start ") {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            } else {
+                let _ = stream.write_all(&reply);
+            }
+        }
+    });
+    port
+}
+
+/// A continuation that is a partial answer (a 206 that does not prove it holds
+/// the whole page) or a body cut at the size cap is refused with the cap note,
+/// not returned as the rule's page.
+#[tokio::test]
+async fn a_continuation_that_answers_partially_is_refused_with_the_cap_note() {
+    let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+    let mut cut = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        cap + 1
+    )
+    .into_bytes();
+    cut.resize(cut.len() + cap + 1, b'x');
+    for (name, reply, note) in [
+        (
+            "a 206",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                .to_vec(),
+            "PARTIAL",
+        ),
+        ("a body cut at the cap", cut, "TRUNCATED"),
+    ] {
+        let port = serve_start_redirecting_to(reply);
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+        let err = rule(Kind::Primary, Source::Literal)
+            .extract_with(&url_of(port, "start"), &client, None, None, None, |_| true)
+            .await
+            .expect_err("an incomplete continuation is not a page");
+        let text = format!("{err:#}");
+        assert!(text.contains("incomplete answer"), "{name}: {text}");
+        assert!(text.contains(note), "{name}: {text}");
+    }
+}

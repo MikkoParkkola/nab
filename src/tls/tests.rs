@@ -865,6 +865,45 @@ async fn main_client_offers_h2_and_http11() {
     );
 }
 
+/// MIK-11450 UPB.12 (PR 490): a plain `http` URL is spoken in HTTP/1.1 by the
+/// main client: no HTTP/2 prior-knowledge preface and no upgrade request.
+#[tokio::test]
+async fn the_main_client_speaks_http11_to_a_plain_http_url() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut seen = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tcp.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            seen.extend_from_slice(&chunk[..n]);
+        }
+        tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+        seen
+    });
+    let client = crate::http_client::AcceleratedClient::new().unwrap();
+    let response = client
+        .fetch(&format!("http://127.0.0.1:{port}/"))
+        .await
+        .unwrap();
+    assert_eq!(response.version(), reqwest::Version::HTTP_11);
+    assert_eq!(response.text().await.unwrap(), "ok");
+    let head = String::from_utf8_lossy(&server.await.unwrap()).to_lowercase();
+    assert!(head.starts_with("get / http/1.1\r\n"), "{head:?}");
+    assert!(
+        !head.contains("upgrade") && !head.contains("http2-settings"),
+        "{head:?}"
+    );
+}
+
 #[tokio::test]
 async fn http11_only_server_completes_with_the_main_clients_alpn_offer() {
     // Same ALPN offer as the main client (see the test above), but trusting the
