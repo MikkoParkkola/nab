@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,9 +24,9 @@ fn page(tail: &str, filler: &str) -> String {
     let mut html = String::from("<html><head><title>Long page</title></head><body><article>");
     html.push_str("<h1>Long page</h1>");
     for i in 0..60 {
-        html.push_str(&format!("<p>Paragraph {i}: {}</p>", filler.repeat(6)));
+        let _ = write!(html, "<p>Paragraph {i}: {}</p>", filler.repeat(6));
     }
-    html.push_str(&format!("<p>{tail}</p></article></body></html>"));
+    let _ = write!(html, "<p>{tail}</p></article></body></html>");
     html
 }
 
@@ -57,7 +58,10 @@ fn fetch_with_diff(profile: &TempDir, proxy: &str, format: &str) -> std::process
             "--format",
             format,
             "--max-output-tokens",
-            "100",
+            // 320 tokens after the output headroom: about 1,300 bytes, a
+            // small part of the 17,000-byte page, and room for one changed
+            // paragraph with its header and context.
+            "400",
             "--proxy",
             proxy,
             "http://93.184.216.34/long",
@@ -134,7 +138,8 @@ fn a_large_diff_is_cut_to_the_budget_and_says_so() {
             1,
             "{format}: the diff cut is reported once:\n{stderr}"
         );
-        // 100 tokens, 80% headroom, four bytes a token, plus the page excerpt.
+        // 320 tokens of four bytes each for the page excerpt and again for the
+        // diff, against a diff of about 40,000 bytes uncut.
         let shown = if format == "json" {
             String::from_utf8_lossy(&second.stderr).into_owned()
         } else {
