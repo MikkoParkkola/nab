@@ -210,7 +210,7 @@ impl<'a> HopClients<'a> {
     /// carries), so a connection failure can say where nab went. A client
     /// with no guard looks nothing up.
     async fn for_url(&mut self, url: &Url) -> Result<(Client, Option<SocketAddr>)> {
-        if self.post.is_guarded() {
+        if self.post.looks_names_up() {
             self.lookup.prepare(url).await;
         }
         let approved = self.post.approve_with(url, Some(&self.lookup))?;

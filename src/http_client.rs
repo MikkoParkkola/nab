@@ -113,29 +113,45 @@ fn session_approval(
     }
 }
 
-/// What a named session adds to a credential POST: each destination is
-/// approved under the SSRF policy, and pinned to the approved address unless
-/// a proxy carries that request.
+/// What a credential request adds to a client's own guard: each destination
+/// is approved under the SSRF policy, and pinned to the approved address when
+/// nab resolves it (not when a proxy or Tor does).
 #[derive(Clone)]
 pub(crate) struct HopGuard {
     approve: HopApprover,
-    /// Which requests a proxy carries: reqwest's own matcher, so the decision
-    /// is made per URL exactly as the client routes it (`NO_PROXY` included).
-    /// A proxy resolves the destination itself, so such a request is not
-    /// pinned (owner ruling), but it is still approved, never refused; every
-    /// direct request is pinned.
-    routing: Arc<hyper_util::client::proxy::matcher::Matcher>,
+    /// The classification a request on this client gets: where the name is
+    /// resolved, so what is looked up here and what is pinned.
+    names: NameCheck,
 }
 
 impl HopGuard {
-    /// Whether a proxy carries a request to `url`. A URL the matcher cannot
-    /// read counts as direct, so it is pinned: a pin is the stricter answer,
-    /// and a resolve override for the destination host does not change how a
-    /// proxied request reaches its proxy.
-    fn proxy_carries(&self, url: &Url) -> bool {
-        url.as_str()
-            .parse::<http::Uri>()
-            .is_ok_and(|uri| self.routing.intercept(&uri).is_some())
+    /// The guard of a credential request on a client whose own requests
+    /// `guard` checks: the same policy and the same name classification, never
+    /// a second decision about what a hop is.
+    fn from_guard(guard: &SsrfGuard) -> Self {
+        let policy = guard.policy.clone();
+        let approve: HopApprover = match &guard.names {
+            NameCheck::LiteralsOnly => {
+                Arc::new(move |url: &Url, _: Option<&PreLookup>| literals_only(url, &policy))
+            }
+            _ => Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
+                session_approval(url, &policy, lookup)
+            }),
+        };
+        Self {
+            approve,
+            names: guard.names.clone(),
+        }
+    }
+
+    /// Whether the request to `url` connects to the address nab approved.
+    fn pins(&self, url: &Url) -> bool {
+        self.names.pins(url)
+    }
+
+    /// Whether names are looked up here at all (not through Tor).
+    fn looks_names_up(&self) -> bool {
+        !matches!(self.names, NameCheck::LiteralsOnly)
     }
 }
 
@@ -153,9 +169,10 @@ impl SecretPost {
         (self.build)(pinned)
     }
 
-    /// Whether this client approves its hops, so their names are looked up.
-    pub(crate) fn is_guarded(&self) -> bool {
-        self.guard.is_some()
+    /// Whether this client looks the names of its hops up, so they are
+    /// prepared before the approval.
+    pub(crate) fn looks_names_up(&self) -> bool {
+        self.guard.as_ref().is_some_and(HopGuard::looks_names_up)
     }
 
     /// Approve `url` under the SSRF policy, if this client has one, on the
@@ -170,7 +187,7 @@ impl SecretPost {
             return Ok(None);
         };
         let addr = (guard.approve)(url, lookup)?;
-        Ok((!guard.proxy_carries(url)).then_some(addr))
+        Ok(guard.pins(url).then_some(addr))
     }
 }
 
@@ -299,6 +316,21 @@ impl NameCheck {
     /// Whether the client's resolver sees the names it connects to.
     fn resolver_applies(&self) -> bool {
         matches!(self, Self::Resolver | Self::Environment(_))
+    }
+
+    /// Whether a request to `url` connects to the address nab approved for
+    /// it, so it may be pinned there: a direct connection, not one a proxy or
+    /// Tor resolves for itself. A URL the matcher cannot read counts as
+    /// direct: a pin is the stricter answer.
+    fn pins(&self, url: &Url) -> bool {
+        match self {
+            Self::Resolver => true,
+            Self::ResolveHere | Self::LiteralsOnly => false,
+            Self::Environment(matcher) => !url
+                .as_str()
+                .parse::<http::Uri>()
+                .is_ok_and(|uri| matcher.intercept(&uri).is_some()),
+        }
     }
 }
 
@@ -529,8 +561,8 @@ impl TransportSpec {
 
     /// The credential twin of a client built from this spec: the same
     /// transport, proxy and TLS, the main client's cookie jar, and no
-    /// redirects. It carries no SSRF guard, as a nab-built client applies
-    /// none to a login today.
+    /// redirects. It carries the spec's own guard as a credential guard, so
+    /// every hop of a login is approved as a request on this client is.
     fn secret_twin(&self, jar: &Arc<reqwest::cookie::Jar>) -> SecretTwin {
         let spec = self.clone();
         let jar = Arc::clone(jar);
@@ -542,7 +574,7 @@ impl TransportSpec {
                     pinned,
                 )
             }),
-            guard: None,
+            guard: self.guard.as_ref().map(HopGuard::from_guard),
         })
     }
 }
@@ -696,13 +728,23 @@ impl AcceleratedClient {
     /// Fails when the redirect-checking client cannot be built.
     #[doc(hidden)]
     pub fn from_session(entry: &crate::session::SessionEntry) -> Result<Self> {
-        let policy = SsrfPolicy::from_env();
-        Self::from_session_approved_by(
-            entry,
-            Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
-                session_approval(url, &policy, lookup)
-            }),
-        )
+        Self::from_session_with_policy(entry, SsrfPolicy::from_env())
+    }
+
+    /// [`Self::from_session`] for a caller that holds the policy its ordinary
+    /// requests on the session run under: every hop of a login is judged by
+    /// that very policy, on the route the session's own client takes (the
+    /// environment's proxies), as any request on it is.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the redirect-checking client cannot be built.
+    pub(crate) fn from_session_with_policy(
+        entry: &crate::session::SessionEntry,
+        policy: SsrfPolicy,
+    ) -> Result<Self> {
+        let guard = SsrfGuard::new(policy, &Route::Environment);
+        Self::from_session_guarded(entry, HopGuard::from_guard(&guard))
     }
 
     /// Test support: a named session's client whose credential approval also
@@ -715,25 +757,21 @@ impl AcceleratedClient {
         allowed: SocketAddr,
     ) -> Result<Self> {
         let policy = SsrfPolicy::from_env();
-        Self::from_session_approved_by(
-            entry,
-            Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
-                let ip = url
-                    .host_str()
-                    .and_then(|host| host.parse::<std::net::IpAddr>().ok());
-                if ip == Some(allowed.ip()) && url.port_or_known_default() == Some(allowed.port()) {
-                    return Ok(allowed);
-                }
-                session_approval(url, &policy, lookup)
-            }),
-        )
+        let mut hop = HopGuard::from_guard(&SsrfGuard::new(policy.clone(), &Route::Environment));
+        hop.approve = Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
+            let ip = url
+                .host_str()
+                .and_then(|host| host.parse::<std::net::IpAddr>().ok());
+            if ip == Some(allowed.ip()) && url.port_or_known_default() == Some(allowed.port()) {
+                return Ok(allowed);
+            }
+            session_approval(url, &policy, lookup)
+        });
+        Self::from_session_guarded(entry, hop)
     }
 
-    /// A named session's client whose credential destinations `approve` checks.
-    fn from_session_approved_by(
-        entry: &crate::session::SessionEntry,
-        approve: HopApprover,
-    ) -> Result<Self> {
+    /// A named session's client whose credential destinations `hop` checks.
+    fn from_session_guarded(entry: &crate::session::SessionEntry, hop: HopGuard) -> Result<Self> {
         let profile = entry.profile().clone();
         let jar = entry.jar().clone();
         let twin = SecretTwin::Built(SecretPost {
@@ -743,11 +781,7 @@ impl AcceleratedClient {
                     crate::session::build_secret_twin(&profile, jar.clone(), pinned)
                 })
             },
-            guard: Some(HopGuard {
-                approve,
-                // The session's client reads the same environment when built.
-                routing: Arc::new(hyper_util::client::proxy::matcher::Matcher::from_system()),
-            }),
+            guard: Some(hop),
         });
         Self::from_client_with_profile(entry.client().clone(), profile, Some(jar), twin)
     }
@@ -1795,7 +1829,7 @@ impl AcceleratedClient {
         // The guard of a guarded client, on the first URL as on any hop.
         self.check_url(url.as_str())?;
         let lookup = PreLookup::default();
-        if post.is_guarded() {
+        if post.looks_names_up() {
             lookup.prepare(url).await;
         }
         match post.approve_with(url, Some(&lookup))? {
@@ -1932,7 +1966,7 @@ impl AcceleratedClient {
         self.check_url(url.as_str())?;
         if let SecretTwin::Built(post) = &self.secret_twin {
             let lookup = PreLookup::default();
-            if post.is_guarded() {
+            if post.looks_names_up() {
                 lookup.prepare(url).await;
             }
             post.approve_with(url, Some(&lookup))?;
@@ -1984,9 +2018,7 @@ impl AcceleratedClient {
             // keeps its own no-redirect client and cookie jar.
             (None, SecretTwin::Built(post)) if post.guard.is_some() => Ok((
                 post.client(Some((host, pinned_addr)))?,
-                post.guard
-                    .as_ref()
-                    .is_some_and(|guard| !guard.proxy_carries(url)),
+                post.guard.as_ref().is_some_and(|guard| guard.pins(url)),
             )),
             (None, _) => Ok((self.no_redirect_client.clone(), false)),
         }
@@ -3091,7 +3123,7 @@ mod tests {
             build: Arc::new(|_: Option<(&str, SocketAddr)>| bail!("not built in this test")),
             guard: Some(HopGuard {
                 approve: Arc::new(move |_: &Url, _: Option<&PreLookup>| Ok(addr)),
-                routing: Arc::new(routing),
+                names: NameCheck::Environment(Arc::new(routing)),
             }),
         };
         let proxy = "http://proxy.example:3128";
