@@ -164,34 +164,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         } else {
             diag!("🔐 Using browser session + Finnish IP for Yle");
         }
-
-        // Only Yle's cookies are read; they belong to yle.fi and never go to other hosts.
-        if let Some(browser) = resolve_browser_name(&cfg.cookies) {
-            diag!("🍪 Extracting cookies from {browser}...");
-
-            let cookie_str =
-                nab::util::resolve_cookie_header_for_url("https://yle.fi/", Some(browser.as_str()));
-            if cookie_str.is_empty() {
-                diag!("   ⚠️  No cookies found for yle.fi. Are you logged in?");
-            } else {
-                diag!(
-                    "   ✅ Found {} cookies for yle.fi",
-                    cookie_str.split("; ").count()
-                );
-                headers.insert("Cookie".to_string(), cookie_str);
-            }
-        }
     }
-
-    let config = StreamConfig {
-        quality: stream_quality,
-        headers,
-        cookies: if cfg.cookies.to_lowercase() == "none" {
-            None
-        } else {
-            Some(cfg.cookies.clone())
-        },
-    };
 
     // For Yle, get fresh manifest URL via yle-dl
     let manifest_url = if kind == Source::Yle {
@@ -212,11 +185,39 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         stream_info.manifest_url.clone()
     };
     let manifest_url = &manifest_url;
-    let is_dash = manifest_url.contains(".mpd");
+    let is_dash = is_dash_manifest(manifest_url);
     let is_encrypted = false;
 
     let use_ffmpeg = cfg.force_ffmpeg || is_dash || is_encrypted || cfg.ffmpeg_opts.is_some();
     let use_native = cfg.force_native && !is_dash && !is_encrypted;
+
+    // The login cookie is looked up for the manifest's own host, and only when
+    // the provider names that host as its own: a manifest names any host the
+    // server chose, and a lookup for it would pull the user's cookies for that
+    // host into a request. Native HLS then sends it to the manifest origin only.
+    if let Some(browser) = resolve_browser_name(&cfg.cookies) {
+        let named = provider_names_manifest_host(manifest_url);
+        match (named, use_ffmpeg && !use_native) {
+            (false, _) => {
+                if kind == Source::Yle {
+                    diag!("   ⚠️  {OTHER_HOST_NOTICE}");
+                }
+            }
+            // ffmpeg never gets a cookie, so the profile is not read for it.
+            (true, true) => diag!("   ⚠️  {}", external_backend_cookie_notice(is_dash)),
+            (true, false) => {
+                if let Some(cookie) = manifest_cookie_header(manifest_url, &browser) {
+                    headers.insert("Cookie".to_string(), cookie);
+                }
+            }
+        }
+    }
+
+    let config = StreamConfig {
+        quality: stream_quality,
+        headers,
+        cookies: None,
+    };
 
     if use_ffmpeg && !use_native {
         diag!("🔧 Backend: ffmpeg");
@@ -487,13 +488,62 @@ fn select_source(source: &str, id: &str) -> Result<Option<Source>> {
     })
 }
 
-/// Whether `url` names a stream manifest (`.m3u8` or `.mpd`) by the path
-/// before any query or fragment.
+/// The lower-case extension of the last segment of the URL's path (a query,
+/// a fragment, the authority and a directory name never count; an empty last
+/// segment has none). A scheme-less URL is read as https. A private copy of
+/// this check lives in `native_hls.rs` (the bin cannot reach a library
+/// `pub(crate)` item and a `pub` one would widen the API): change both together.
+fn url_path_extension(url: &str) -> Option<String> {
+    let parsed = canonical_url(url)?;
+    let last = parsed.path_segments()?.next_back()?;
+    last.rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+}
+
+/// Whether `url` names a DASH manifest (a `.mpd` elsewhere in an HLS URL does
+/// not make it DASH).
+fn is_dash_manifest(url: &str) -> bool {
+    url_path_extension(url).as_deref() == Some("mpd")
+}
+
+/// Whether `url` names a stream manifest (`.m3u8` or `.mpd`).
 fn is_manifest_url(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    std::path::Path::new(path)
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("mpd"))
+    matches!(url_path_extension(url).as_deref(), Some("m3u8" | "mpd"))
+}
+
+/// Printed when the manifest is on a host the provider does not name: no
+/// cookie lookup was made for it.
+const OTHER_HOST_NOTICE: &str =
+    "the stream is served from another host, so no login cookie was sent";
+
+/// Whether the provider names the manifest's host as its own, the only hosts
+/// a browser cookie is looked up for (an unparseable URL names none).
+fn provider_names_manifest_host(manifest_url: &str) -> bool {
+    service_for_host(manifest_url).is_ok_and(|source| source == Some(Source::Yle))
+}
+
+/// The browser cookie header for the manifest URL, or `None` when the browser
+/// holds none for it. Call only when [`provider_names_manifest_host`] is true.
+fn manifest_cookie_header(manifest_url: &str, browser: &str) -> Option<String> {
+    diag!("🍪 Extracting cookies from {browser}...");
+    let cookie = nab::util::resolve_cookie_header_for_url(manifest_url, Some(browser));
+    if cookie.is_empty() {
+        diag!("   ⚠️  No cookies found for the stream host. Are you logged in?");
+        return None;
+    }
+    diag!("   ✅ Found {} cookies", cookie.split("; ").count());
+    Some(cookie)
+}
+
+/// Said when browser cookies were requested for a provider-named host and the
+/// chosen backend is ffmpeg, which never gets a cookie (no tested form keeps it
+/// on one host); the profile is not read for it.
+fn external_backend_cookie_notice(is_dash: bool) -> &'static str {
+    if is_dash {
+        "logged-in playback is not available for DASH streams"
+    } else {
+        "logged-in streams need the native backend (--native)"
+    }
 }
 
 /// Request headers a provider's stream download sends: Yle gets its Areena
@@ -611,8 +661,9 @@ mod tests {
     use std::io::{self, Write};
 
     use super::{
-        Source, experimental_notice, normalise_programme_url, provider_headers, resolve_stream_id,
-        select_source, service_for_host, source_list, write_series_listing, write_stream_info,
+        Source, experimental_notice, external_backend_cookie_notice, normalise_programme_url,
+        provider_headers, provider_names_manifest_host, resolve_stream_id, select_source,
+        service_for_host, source_list, write_series_listing, write_stream_info,
     };
     use nab::stream::provider::{EpisodeInfo, SeriesInfo, StreamInfo};
 
@@ -806,6 +857,50 @@ mod tests {
         for other in [Source::Yle, Source::Svt, Source::Nrk, Source::Generic] {
             assert_eq!(experimental_notice(other), None, "{other:?}");
         }
+    }
+
+    /// DASH is the extension of the URL's last path segment, in any case: not
+    /// `.mpd` in a query, an authority, or a directory name. RED before: the
+    /// whole URL string went to the filesystem path parser.
+    #[test]
+    fn dash_is_the_last_path_segments_extension() {
+        for (url, expect) in [
+            ("https://h.test/v/a.mpd", true),
+            ("https://h.test/v/A.MPD?x=1", true),
+            ("https://h.test/v/index.m3u8?x=.mpd", false),
+            ("https://h.test/v/index.M3U8?ref=a.mpd#b.mpd", false),
+            ("http://host.mpd", false),
+            ("https://h.test/v/a.mpd/", false),
+            ("https://h.test/a.mpd/b.ts", false),
+        ] {
+            assert_eq!(super::is_dash_manifest(url), expect, "{url}");
+        }
+    }
+
+    /// MIK-11441 1b-3: a cookie is looked up only for a manifest on a host the
+    /// provider names (host test, not substring), and the notices point a
+    /// logged-in HLS user to the native backend but not a DASH user.
+    #[test]
+    fn the_cookie_lookup_gate_and_notices() {
+        for url in [
+            "https://areena.yle.fi/v/index.m3u8",
+            "http://arenan.yle.fi/v/index.m3u8",
+        ] {
+            assert!(provider_names_manifest_host(url), "{url}");
+        }
+        for url in [
+            "https://yle.fi/v/index.m3u8",
+            "https://cdn.example.com/v/index.m3u8",
+            "https://areena.yle.fi.evil.example/v/index.m3u8",
+            "https://evil.example/areena.yle.fi/index.m3u8",
+            "ftp://areena.yle.fi/index.m3u8",
+            "not a url",
+        ] {
+            assert!(!provider_names_manifest_host(url), "{url}");
+        }
+        assert!(external_backend_cookie_notice(false).contains("--native"));
+        assert!(external_backend_cookie_notice(true).contains("DASH"));
+        assert!(!external_backend_cookie_notice(true).contains("--native"));
     }
 
     #[test]

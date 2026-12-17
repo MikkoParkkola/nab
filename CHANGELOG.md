@@ -349,6 +349,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the LinkedIn feed reader, report the status and the size of a failed response
   and never its text, and the download URL appears only as scheme and host
   (MIK-11441).
+- `nab stream` looks a browser cookie up only for a stream whose host the
+  provider names as its own (today the Areena page hosts), and the native HLS
+  backend sends it only to the manifest's origin (scheme, host and port) on
+  every playlist, segment and redirect hop. The ffmpeg backend (and streamlink,
+  reachable through the library) no longer receive any cookie; none of the cookie
+  forms we tried kept it on one host. Before, every host they contacted got it,
+  and streamlink was handed the `--cookies` flag value as if it were a cookie.
+  A stream that carries the cookie refuses a redirect from https to http. A
+  DASH stream is recognised by its path extension, not by `.mpd` anywhere in the
+  URL.
+  A stream served from another host gets no login cookie, with a note on stderr,
+  so logged-in Yle playback may stop working: the logged-in stream path is
+  experimental and was not verified against the live service (MIK-11441).
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
   content" or a "vendor not implemented" line. With a CDP endpoint configured

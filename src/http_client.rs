@@ -377,6 +377,20 @@ fn environment_proxy_hosts() -> Vec<String> {
         .collect()
 }
 
+/// Whether a redirect hop leaves https for http.
+pub(crate) fn is_https_to_http(previous: &Url, next: &Url) -> bool {
+    previous.scheme() == "https" && next.scheme() == "http"
+}
+
+/// What a guarded client does with a redirect hop from https to http.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Downgrade {
+    /// Follow it (the hop check still applies).
+    Follow,
+    /// Refuse it (a client whose requests carry a browser cookie).
+    Refuse,
+}
+
 /// The SSRF guard a client is built with: the resolver that vets every
 /// connection and the check on every redirect hop.
 #[derive(Clone)]
@@ -422,15 +436,31 @@ impl SsrfGuard {
     /// The redirect policy of a client that follows up to `max` hops: the
     /// limit `Policy::limited` would apply, with each hop checked first.
     fn redirect(&self, max: usize) -> reqwest::redirect::Policy {
+        self.redirect_with(max, Downgrade::Follow)
+    }
+
+    /// As [`Self::redirect`]; `downgrade` says what to do with a hop from
+    /// https to http, after the limit and the hop check have passed.
+    fn redirect_with(&self, max: usize, downgrade: Downgrade) -> reqwest::redirect::Policy {
         let guard = self.clone();
         reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= max {
                 return attempt.error("too many redirects");
             }
-            match guard.check_hop(attempt.url()) {
-                Ok(()) => attempt.follow(),
-                Err(error) => attempt.error(error),
+            if let Err(error) = guard.check_hop(attempt.url()) {
+                return attempt.error(error);
             }
+            let refused = downgrade == Downgrade::Refuse
+                && attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|previous| is_https_to_http(previous, attempt.url()));
+            if refused {
+                return attempt.error(
+                    "refused a redirect from https to http: this stream uses a login cookie, and nab does not follow it to an unencrypted address",
+                );
+            }
+            attempt.follow()
         })
     }
 
@@ -442,6 +472,19 @@ impl SsrfGuard {
         max: usize,
     ) -> reqwest::ClientBuilder {
         self.apply(builder).redirect(self.redirect(max))
+    }
+
+    /// As [`Self::guarded`], and a hop from https to http is refused after the
+    /// hop check passes. For a client whose requests carry a browser cookie:
+    /// the HTTP client drops `Cookie` only when the host or port changes, so
+    /// a same-host, same-port downgrade would send it in cleartext.
+    pub(crate) fn guarded_refusing_downgrade(
+        &self,
+        builder: reqwest::ClientBuilder,
+        max: usize,
+    ) -> reqwest::ClientBuilder {
+        self.apply(builder)
+            .redirect(self.redirect_with(max, Downgrade::Refuse))
     }
 
     /// Checks the first URL a request is about to go to, for a clear early
@@ -2794,6 +2837,27 @@ fn loopback_redirect_allowed_for_tests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MIK-11441 1b-3: a hop that leaves https for http is refused when the
+    /// client carries a browser cookie (the HTTP client keeps `Cookie` when the
+    /// host and the explicit port stay the same). RED before: the stub says no.
+    #[test]
+    fn a_scheme_downgrade_hop_is_detected() {
+        let url = |s: &str| Url::parse(s).unwrap();
+        for (from, to, expect) in [
+            ("https://h.test:8080/a", "http://h.test:8080/b", true),
+            ("https://h.test/a", "http://h.test/b", true),
+            ("https://h.test/a", "https://h.test/b", false),
+            ("http://h.test/a", "http://h.test/b", false),
+            ("http://h.test/a", "https://h.test/b", false),
+        ] {
+            assert_eq!(
+                is_https_to_http(&url(from), &url(to)),
+                expect,
+                "{from} {to}"
+            );
+        }
+    }
 
     #[test]
     fn prefix_truncation_note_brackets_the_note_or_leaves_text_alone() {
