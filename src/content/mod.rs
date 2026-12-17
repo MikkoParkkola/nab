@@ -29,6 +29,8 @@ pub mod diff_format;
 pub mod focus;
 pub mod html;
 pub mod image;
+#[cfg(test)]
+pub(crate) mod js_shell_fixtures;
 pub mod link_extract;
 mod md_blocks;
 pub mod media;

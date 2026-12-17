@@ -640,6 +640,20 @@ pub fn looks_like_client_spa_shell(html: &str) -> bool {
     has_vue_app && (lower.contains("chunk-vendors") || lower.contains("polyfills"))
 }
 
+/// Extracted text under this many characters is a shell's title and nothing more.
+const MAX_SHELL_MARKDOWN_CHARS: usize = 200;
+
+/// Whether `html` is an Angular/Vue-style client-rendered shell with next to no
+/// extracted text: the one predicate the routing, the recovery check and the
+/// exit check share. A mount element that already holds text is a page served
+/// readable, whatever framework marker it also carries.
+#[must_use]
+pub(crate) fn is_empty_client_spa_shell(html: &str, markdown: &str) -> bool {
+    looks_like_client_spa_shell(html)
+        && markdown.trim().chars().count() < MAX_SHELL_MARKDOWN_CHARS
+        && !mount_is_populated(html)
+}
+
 /// Detect an Angular/Vue-style empty app shell whose extracted markdown is
 /// just the document title.
 ///
@@ -647,11 +661,7 @@ pub fn looks_like_client_spa_shell(html: &str) -> bool {
 /// index.html never reaches the 5 KB thin-content floor).
 #[must_use]
 pub fn detect_empty_spa_shell(html: &str, markdown: &str) -> Option<String> {
-    const MAX_SHELL_MARKDOWN_CHARS: usize = 200;
-    if !looks_like_client_spa_shell(html) {
-        return None;
-    }
-    if markdown.trim().chars().count() >= MAX_SHELL_MARKDOWN_CHARS {
+    if !is_empty_client_spa_shell(html, markdown) {
         return None;
     }
     Some(format!(
@@ -663,6 +673,239 @@ pub fn detect_empty_spa_shell(html: &str, markdown: &str) -> Option<String> {
         markdown.trim().chars().count(),
         html.len()
     ))
+}
+
+/// Whether `html` is a client-rendered shell: an empty mount element or a
+/// module script with a source, and next to no extracted text. Unlike
+/// [`detect_empty_spa_shell`] it names no framework and has no size floor, so
+/// it covers a 2 KB Vite or React `index.html`.
+///
+/// A mount element that already holds content (server-rendered, hydrated by
+/// JavaScript) or enough extracted text means the page is readable as served.
+#[must_use]
+pub fn looks_like_js_shell(html: &str, markdown: &str) -> bool {
+    const MAX_SHELL_HTML_BYTES: usize = 20_000;
+    /// Visible body text above this is a page a reader can read as served.
+    const MAX_SHELL_BODY_CHARS: usize = 40;
+    if markdown.trim().chars().count() >= MAX_SHELL_MARKDOWN_CHARS {
+        return false;
+    }
+    let document = scraper::Html::parse_document(html);
+    let script = scraper::Selector::parse("script").expect("static script selector");
+    let (mut has_src, mut has_module) = (false, false);
+    for element in document.select(&script) {
+        let attrs = element.value();
+        if attrs.attr("src").is_some_and(|src| !src.trim().is_empty()) {
+            has_src = true;
+            has_module |= attrs
+                .attr("type")
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("module"));
+        }
+    }
+    if !has_src {
+        return false;
+    }
+    match mount_element_state(&document) {
+        MountState::Populated => false,
+        // An empty mount element is a shell only when the body beside it
+        // holds no readable text either: it may just be a widget slot. On a
+        // large document (an inline bundle inflates a rendered one) nothing
+        // readable may remain outside the mount.
+        MountState::Empty => {
+            body_text_chars(&document) < MAX_SHELL_BODY_CHARS
+                && (html.len() < MAX_SHELL_HTML_BYTES || !readable_text_outside_mounts(&document))
+        }
+        // No mount element named: a module script alone counts only when the
+        // body holds no readable text of its own, and only on a small page (a
+        // big one with no mount element is more likely content than a shell).
+        MountState::Absent => {
+            has_module
+                && html.len() < MAX_SHELL_HTML_BYTES
+                && body_text_chars(&document) < MAX_SHELL_BODY_CHARS
+        }
+    }
+}
+
+/// Whether the page names a framework mount element that already holds content
+/// (server-rendered, hydrated by JavaScript): such a page is readable as served,
+/// whatever framework marker it also carries.
+#[must_use]
+pub fn mount_is_populated(html: &str) -> bool {
+    let document = scraper::Html::parse_document(html);
+    matches!(mount_element_state(&document), MountState::Populated)
+}
+
+/// Whether a framework mount element (`root`, `app`, `__next`, `__nuxt`,
+/// `svelte`) is in the page, and if so whether it has any content.
+enum MountState {
+    Absent,
+    Empty,
+    Populated,
+}
+
+fn mount_element_state(document: &scraper::Html) -> MountState {
+    let mounts = scraper::Selector::parse("#root, #app, #__next, #__nuxt, #svelte, app-root")
+        .expect("static mount selector");
+    let mut state = MountState::Absent;
+    for element in document.select(&mounts) {
+        // Readable text is the evidence, the same text a reader of the body
+        // sees: a spinner or a skeleton is a child element too, and hidden,
+        // script, style, template and noscript text is not shown. Each block
+        // of text is judged alone, so "Loading" and "…" in two spans are one
+        // placeholder and two loading messages are still no content.
+        if visible_blocks(element, false)
+            .iter()
+            .any(|block| !is_loading_placeholder(block))
+        {
+            return MountState::Populated;
+        }
+        state = MountState::Empty;
+    }
+    state
+}
+
+/// Whether a block of text only says the page is still on its way.
+fn is_loading_placeholder(block: &str) -> bool {
+    const PLACEHOLDERS: [&str; 6] = [
+        "loading",
+        "loading content",
+        "loading page",
+        "please wait",
+        "one moment",
+        "just a moment",
+    ];
+    let lower = collapse_whitespace(&block.to_lowercase());
+    PLACEHOLDERS.contains(&lower.trim_end_matches(['.', '…', ' ']))
+}
+
+/// Whether an element the page may hide is closed: `<noscript>` always (a
+/// JavaScript-capable context), `<details>` and `<dialog>` unless `open`. The
+/// one rule for stripping them before extraction and for what counts as text a
+/// reader sees.
+fn is_closed_section(element: &scraper::node::Element) -> bool {
+    match element.name() {
+        "noscript" => true,
+        "details" | "dialog" => element.attr("open").is_none(),
+        _ => false,
+    }
+}
+
+/// Whether text inside this element is not shown to a reader.
+fn is_hidden_element(element: &scraper::node::Element) -> bool {
+    matches!(element.name(), "script" | "style" | "template")
+        || element.attr("hidden").is_some()
+        || is_closed_section(element)
+}
+
+/// Whether the element is a framework mount element (see [`MountState`]).
+fn is_mount_element(element: &scraper::node::Element) -> bool {
+    element.name() == "app-root"
+        || element
+            .attr("id")
+            .is_some_and(|id| matches!(id, "root" | "app" | "__next" | "__nuxt" | "svelte"))
+}
+
+/// Whether an element's text runs inline with its neighbours, so it does not
+/// start a new block of text.
+fn is_inline_element(name: &str) -> bool {
+    matches!(
+        name,
+        "a" | "abbr"
+            | "b"
+            | "bdi"
+            | "bdo"
+            | "cite"
+            | "code"
+            | "data"
+            | "del"
+            | "dfn"
+            | "em"
+            | "font"
+            | "i"
+            | "ins"
+            | "kbd"
+            | "mark"
+            | "q"
+            | "s"
+            | "samp"
+            | "small"
+            | "span"
+            | "strike"
+            | "strong"
+            | "sub"
+            | "sup"
+            | "time"
+            | "tt"
+            | "u"
+            | "var"
+    )
+}
+
+/// An ancestor node as its element, with the node's id.
+fn element_of(
+    node: ego_tree::NodeRef<'_, scraper::Node>,
+) -> Option<(ego_tree::NodeId, &scraper::node::Element)> {
+    node.value()
+        .as_element()
+        .map(|element| (node.id(), element))
+}
+
+/// The blocks of text under an element that a reader sees, whitespace
+/// collapsed and empty ones dropped. Text under inline markup stays in its
+/// block with its whitespace, so a word or a phrase split across inline nodes
+/// is one piece; `outside_mounts` leaves out the framework mount elements.
+fn visible_blocks(element: scraper::ElementRef<'_>, outside_mounts: bool) -> Vec<String> {
+    let mut blocks: Vec<(ego_tree::NodeId, String)> = Vec::new();
+    for node in element.descendants() {
+        let Some(text) = node.value().as_text() else {
+            continue;
+        };
+        if node
+            .ancestors()
+            .filter_map(element_of)
+            .any(|(_, el)| is_hidden_element(el) || (outside_mounts && is_mount_element(el)))
+        {
+            continue;
+        }
+        let block = node
+            .ancestors()
+            .filter_map(element_of)
+            .find(|(_, el)| !is_inline_element(el.name()))
+            .map_or(element.id(), |(id, _)| id);
+        match blocks.last_mut() {
+            Some((last, joined)) if *last == block => joined.push_str(text),
+            _ => blocks.push((block, text.to_string())),
+        }
+    }
+    blocks
+        .into_iter()
+        .map(|(_, text)| collapse_whitespace(&text))
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+/// Whether the body shows readable text beside the mount elements that is more
+/// than a loading message.
+fn readable_text_outside_mounts(document: &scraper::Html) -> bool {
+    let body = scraper::Selector::parse("body").expect("static body selector");
+    document.select(&body).next().is_some_and(|body| {
+        visible_blocks(body, true)
+            .iter()
+            .any(|block| !is_loading_placeholder(block))
+    })
+}
+
+/// Characters of text the page body shows: script, style, template and
+/// noscript content is not text a reader sees.
+fn body_text_chars(document: &scraper::Html) -> usize {
+    let body = scraper::Selector::parse("body").expect("static body selector");
+    let Some(body) = document.select(&body).next() else {
+        return 0;
+    };
+    visible_blocks(body, false)
+        .iter()
+        .map(|block| block.chars().count())
+        .sum()
 }
 
 /// Fetch content from Jina reader as an opt-in fallback for JS-rendered pages.
@@ -775,15 +1018,7 @@ pub fn strip_hidden_sections(html: &str) -> String {
     // Keep <details open>, <dialog open> — those are intentionally visible
     let hidden_ids: std::collections::HashSet<ego_tree::NodeId> = document
         .select(&HIDDEN_SECTION_SELECTOR)
-        .filter(|el| {
-            let name = el.value().name();
-            // noscript is always hidden in a JS-capable context
-            if name == "noscript" {
-                return true;
-            }
-            // details/dialog: remove only if NOT open
-            el.value().attr("open").is_none()
-        })
+        .filter(|el| is_closed_section(el.value()))
         .map(|el| el.id())
         .collect();
 
@@ -4831,7 +5066,10 @@ mod emptied_section_tests {
 
     // ── Pipeline and surfaces (E9-E11) ─────────────────────────────────────
 
-    use super::{HtmlConversionOptions, convert_html_with_sources, emptied_sections_warning};
+    use super::{
+        HtmlConversionOptions, convert_html_with_sources, detect_empty_spa_shell,
+        emptied_sections_warning, looks_like_js_shell, mount_is_populated,
+    };
     use crate::content::spa_extract::{SpaCandidate, SpaSource};
 
     fn convert(
@@ -5105,6 +5343,215 @@ mod emptied_section_tests {
         );
         assert_eq!(markdown, body, "page data must return early");
         assert_eq!(emptied, Vec::<String>::new());
+    }
+
+    #[test]
+    fn looks_like_js_shell_matches_vite_and_react_shells_only() {
+        use crate::content::js_shell_fixtures::{
+            epochal_shell, modaic_shell, populated_mount, static_page_with_module_script,
+            tiny_static_page,
+        };
+        assert!(looks_like_js_shell(
+            &epochal_shell(),
+            "# Introducing Epochal"
+        ));
+        assert!(looks_like_js_shell(&modaic_shell(), ""));
+        for (name, (html, markdown)) in [
+            ("static page", static_page_with_module_script()),
+            ("populated mount", populated_mount()),
+            ("tiny static page", tiny_static_page()),
+        ] {
+            assert!(!looks_like_js_shell(&html, &markdown), "{name}");
+        }
+        // Text enough to read: not a shell even when the mount element is empty.
+        assert!(!looks_like_js_shell(&epochal_shell(), &"word ".repeat(60)));
+    }
+
+    #[test]
+    fn the_empty_spa_exit_check_is_unchanged_by_the_shell_detector() {
+        // Exit codes must not move: the Vite shell still exits 0 through
+        // detect_empty_spa_shell (it names no framework marker).
+        let html = crate::content::js_shell_fixtures::epochal_shell();
+        assert_eq!(detect_empty_spa_shell(&html, "# Introducing Epochal"), None);
+    }
+
+    #[test]
+    fn a_spinner_only_mount_is_still_a_shell() {
+        let react = "<html><head><script type=\"module\" src=\"/main.js\"></script></head><body><div id=\"root\"><div class=\"spinner\"></div></div></body></html>";
+        assert!(
+            looks_like_js_shell(react, ""),
+            "a child element that holds no text is not content"
+        );
+        assert!(!mount_is_populated(react));
+        let angular = "<html><body><app-root><div class=\"loader\"></div></app-root></body></html>";
+        assert!(!mount_is_populated(angular));
+    }
+
+    #[test]
+    fn placeholder_wording_is_judged_on_the_mounts_combined_text() {
+        let split = "<html><head><script src=\"/main.js\"></script></head><body><div id=\"root\"><span>Loading</span><span>…</span></div></body></html>";
+        assert!(!mount_is_populated(split), "two spans, one placeholder");
+        let words =
+            "<html><body><div id=\"root\"><span>Please</span> <b>wait</b>...</div></body></html>";
+        assert!(!mount_is_populated(words));
+        let real = "<html><body><div id=\"root\"><span>Loading</span><span> dock prices</span></div></body></html>";
+        assert!(mount_is_populated(real), "a sentence is not a placeholder");
+    }
+
+    #[test]
+    fn hidden_text_does_not_populate_a_mount() {
+        for (name, inner) in [
+            (
+                "hidden attribute",
+                "<p hidden>Secret page text that is not shown.</p>",
+            ),
+            (
+                "hidden ancestor",
+                "<div hidden><p>Secret page text that is not shown.</p></div>",
+            ),
+            (
+                "closed dialog",
+                "<dialog><p>Secret page text that is not shown.</p></dialog>",
+            ),
+        ] {
+            let html = format!("<html><body><div id=\"root\">{inner}</div></body></html>");
+            assert!(!mount_is_populated(&html), "{name}");
+        }
+        let open = "<html><body><div id=\"root\"><dialog open><p>Welcome back, here is your page.</p></dialog></div></body></html>";
+        assert!(mount_is_populated(open), "an open dialog is shown");
+    }
+
+    #[test]
+    fn a_large_shell_with_only_a_loading_message_is_still_a_js_shell() {
+        let pad = "var chunk = 1;".repeat(2_000);
+        let html = format!(
+            "<html><head><script type=\"module\" src=\"/main.js\"></script><script>{pad}</script></head><body><div id=\"root\">Loading…</div></body></html>"
+        );
+        assert!(html.len() > 20_000);
+        assert!(
+            looks_like_js_shell(&html, "Loading…"),
+            "inline bundles inflate a rendered shell; the size is no evidence of content"
+        );
+    }
+
+    #[test]
+    fn each_loading_message_is_judged_alone() {
+        let two = "<html><body><div id=\"root\"><div>Loading</div><div>Please wait</div></div></body></html>";
+        assert!(!mount_is_populated(two), "two placeholders, no content");
+        let mixed = "<html><body><div id=\"root\"><div>Loading</div><div>Your cart has 3 items</div></div></body></html>";
+        assert!(mount_is_populated(mixed), "one block is real content");
+    }
+
+    #[test]
+    fn a_large_static_page_with_an_empty_widget_mount_is_not_a_shell() {
+        let pad = "var chunk = 1;".repeat(2_000);
+        let html = format!(
+            "<html><head><script type=\"module\" src=\"/widget.js\"></script><script>{pad}</script></head><body><p>Open Monday to Friday.</p><div id=\"root\"></div></body></html>"
+        );
+        assert!(html.len() > 20_000);
+        assert!(
+            !looks_like_js_shell(&html, "Open Monday to Friday."),
+            "readable text outside the empty mount means a page, not a shell"
+        );
+    }
+
+    #[test]
+    fn closed_details_and_closed_dialogs_follow_the_extraction_rule() {
+        for (name, inner, populated) in [
+            (
+                "closed details",
+                "<details><p>Advisory text nobody sees.</p></details>",
+                false,
+            ),
+            (
+                "open details",
+                "<details open><p>Advisory text everyone sees.</p></details>",
+                true,
+            ),
+            (
+                "closed dialog",
+                "<dialog><p>Advisory text nobody sees.</p></dialog>",
+                false,
+            ),
+            (
+                "open dialog",
+                "<dialog open><p>Advisory text everyone sees.</p></dialog>",
+                true,
+            ),
+        ] {
+            let html = format!("<html><body><div id=\"root\">{inner}</div></body></html>");
+            assert_eq!(mount_is_populated(&html), populated, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_mount_holding_only_inert_or_placeholder_text_is_not_populated() {
+        for (name, mount) in [
+            (
+                "script text",
+                "<script>window.__DATA__ = {\"a\": 1};</script>",
+            ),
+            ("style text", "<style>.x { color: red }</style>"),
+            (
+                "noscript text",
+                "<noscript>You need to enable JavaScript to run this app.</noscript>",
+            ),
+            ("template text", "<template>hello there</template>"),
+            ("a loading word", "Loading…"),
+            ("a wait line", "<p>Please wait...</p>"),
+        ] {
+            let html = format!(
+                "<html><head><script src=\"/main.js\"></script></head><body><div id=\"root\">{mount}</div></body></html>"
+            );
+            assert!(!mount_is_populated(&html), "{name}: not readable content");
+        }
+        let real = "<html><body><div id=\"root\"><h1>Pricing</h1><p>Plans start at five euros a month.</p></div></body></html>";
+        assert!(mount_is_populated(real));
+    }
+
+    #[test]
+    fn a_short_server_rendered_page_is_not_an_empty_shell_for_any_check() {
+        let html = "<html><head><script src=\"/main.js\"></script></head><body><app-root><h1>Hello</h1><p>A short server rendered page.</p></app-root></body></html>";
+        assert!(mount_is_populated(html));
+        assert_eq!(
+            detect_empty_spa_shell(html, "# Hello\n\nA short server rendered page."),
+            None,
+            "the exit check must agree with the routing check"
+        );
+    }
+
+    #[test]
+    fn looks_like_js_shell_reads_script_attributes_not_substrings() {
+        let spaced = "<html><head><title>T</title><script type=\"module\" src = \"/app.js\"></script></head><body><div id=\"root\"></div></body></html>";
+        assert!(
+            looks_like_js_shell(spaced, "T"),
+            "spaces around = are still the src attribute"
+        );
+        let lazy = "<html><head><title>T</title><script data-src=\"/lazy.js\" type=\"module\"></script></head><body></body></html>";
+        assert!(
+            !looks_like_js_shell(lazy, "T"),
+            "data-src is not a script source"
+        );
+        let text = "A short but readable page about the weekly meeting time and place.";
+        let readable = format!(
+            "<html><head><title>Hi</title><script type=\"module\" src=\"/widget.js\"></script></head><body><p>{text}</p></body></html>"
+        );
+        assert!(
+            !looks_like_js_shell(&readable, text),
+            "a readable body with a module widget is not a shell"
+        );
+    }
+
+    #[test]
+    fn an_empty_mount_beside_a_short_article_is_not_a_shell() {
+        let text = "A short note about the weekly meeting: Tuesday at ten, room four, bring the quarterly numbers.";
+        let html = format!(
+            "<html><head><title>Note</title><script type=\"module\" src=\"/widget.js\"></script></head><body><article><p>{text}</p></article><div id=\"root\"></div></body></html>"
+        );
+        assert!(
+            !looks_like_js_shell(&html, text),
+            "the body reads fine; the empty mount is only a widget slot"
+        );
     }
 }
 
