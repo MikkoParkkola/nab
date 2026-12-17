@@ -261,6 +261,12 @@ fn a_page_with_an_injection_payload_is_redacted_and_the_rest_survives() {
 /// successful tool result and every string in the whole result; an error
 /// reply, `isError` or an empty result fails.
 fn mcp_fetch(bench: &Bench, path: &str) -> (String, String) {
+    mcp_fetch_with(bench, path, &serde_json::json!({}))
+}
+
+/// [`mcp_fetch`] with more arguments for the `fetch` tool (a named session,
+/// for one), merged over the defaults.
+fn mcp_fetch_with(bench: &Bench, path: &str, extra: &serde_json::Value) -> (String, String) {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
 
@@ -279,11 +285,17 @@ fn mcp_fetch(bench: &Bench, path: &str) -> (String, String) {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn nab-mcp");
+    let mut arguments = serde_json::json!({
+        "url": format!("http://{ORIGIN_HOST}{path}"), "cookies": "none", "body": true
+    });
+    if let (Some(base), Some(more)) = (arguments.as_object_mut(), extra.as_object()) {
+        base.extend(more.clone());
+    }
     let request = serde_json::json!({
         "jsonrpc": "2.0", "id": 7614, "method": "tools/call",
         "params": {
             "name": "fetch",
-            "arguments": {"url": format!("http://{ORIGIN_HOST}{path}"), "cookies": "none", "body": true},
+            "arguments": arguments,
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {}
@@ -386,6 +398,27 @@ fn the_mcp_fetch_tool_reports_a_link_to_a_lookalike_host() {
         everything.contains("written to look like a well-known domain")
             && everything.contains("apple.com"),
         "no notice naming the real domain: {everything}"
+    );
+}
+
+/// The same through the other fetch path of the tool: a named session (its
+/// own client and jar), where the conversion's notices are copied separately.
+#[test]
+fn the_mcp_fetch_tool_reports_a_lookalike_link_in_a_named_session() {
+    let bench = Bench::routed(vec![page(
+        "/links",
+        r#"<html><body><p>Ordinary words so the extractor keeps the page.</p><p>More ordinary words on the same page.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#,
+    )]);
+    let (_text, everything) = mcp_fetch_with(
+        &bench,
+        "/links",
+        &serde_json::json!({ "session": "bench-lookalike-links" }),
+    );
+    bench.assert_clean();
+    assert!(
+        everything.contains("written to look like a well-known domain")
+            && everything.contains("apple.com"),
+        "no notice naming the real domain in the session path: {everything}"
     );
 }
 // ---- shipped site rules, end to end ----------------------------------------
