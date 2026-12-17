@@ -249,6 +249,12 @@ impl FetchOcrEnricher {
         Ok(Some(text))
     }
 
+    /// The pointer file for `url`. It is keyed by the image URL alone, not by
+    /// who asks: the stored text is what the image said when this machine last
+    /// downloaded it. That is acceptable because `nab fetch` downloads page
+    /// images without the browser cookies it sends for the page (they go on the
+    /// page request only), so a cached text never holds content that only a
+    /// login would show, and the 24 hour limit bounds how stale it can be.
     fn url_ref_path(&self, url: &str) -> PathBuf {
         self.cache_dir
             .join(format!("url-{}.ref", hex_sha256(url.as_bytes())))
@@ -927,6 +933,31 @@ mod tests {
         assert_eq!(first.get(&r.url).map(String::as_str), Some("hello"));
         assert_eq!(count(&r.http_hits), 1, "second fetch downloaded again");
         assert_eq!(count(&r.engine_calls), 1, "second fetch ran the engine");
+    }
+
+    /// MIK-11450 UPB.4 (PR 483): the pointer is keyed by the image URL alone, so
+    /// a later fetch of the same URL is answered from it whatever client (and so
+    /// whatever cookies) makes that fetch: the stated limit, pinned here.
+    #[tokio::test]
+    async fn a_fresh_url_ref_answers_a_fetch_made_with_a_different_client() {
+        let r = rig("hello", false).await;
+        let first = r.fetch().await;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::COOKIE,
+            reqwest::header::HeaderValue::from_static("session=other"),
+        );
+        let other = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .no_proxy()
+            .default_headers(headers)
+            .build()
+            .expect("client");
+        let second = r
+            .enricher
+            .enrich_images(&r.html, "http://unused.invalid/", &other)
+            .await;
+        assert_eq!(second, first);
+        assert_eq!(count(&r.http_hits), 1, "the other client downloaded again");
     }
 
     /// A ref older than 24 h is ignored: the image is downloaded again.
