@@ -5608,7 +5608,10 @@ mod link_notice_tests {
         let on_lookalike = format!("https://{APPLE_LOOKALIKE}/page");
         let found = notices(&html, Some(&on_lookalike));
         assert_eq!(found.len(), 1, "{found:?}");
-        assert!(notices(&html, Some("https://docs.invalid/page")).is_empty());
+        assert_eq!(
+            notices(&html, Some("https://docs.invalid/page")),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -5648,7 +5651,10 @@ mod link_notice_tests {
             r#"<a href="http://{APPLE_LOOKALIKE}/x">x</a><a href="/relative">y</a>"#
         ));
         assert_eq!(notices(&html, None).len(), 1);
-        assert!(notices(&page(r#"<a href="/relative">y</a>"#), None).is_empty());
+        assert_eq!(
+            notices(&page(r#"<a href="/relative">y</a>"#), None),
+            Vec::<String>::new()
+        );
     }
 
     /// Only the anchors the `--links` list prints count: a fragment-only or
@@ -5658,7 +5664,10 @@ mod link_notice_tests {
         let html = page(&format!(
             r##"<a href="#{APPLE_LOOKALIKE}">a</a><a href="javascript:location='http://{APPLE_LOOKALIKE}/'">b</a>"##
         ));
-        assert!(notices(&html, Some("https://docs.invalid/page")).is_empty());
+        assert_eq!(
+            notices(&html, Some("https://docs.invalid/page")),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

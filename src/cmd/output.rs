@@ -100,18 +100,17 @@ pub fn output_body(
         // The library's HTML conversion (local: the default options never
         // reach the remote reader) names it in its notices; its markdown is
         // not used. A failure here leaves the list as it is.
-        match nab::content::html::HtmlHandler.to_markdown_with_url_and_options(
+        if let Ok(converted) = nab::content::html::HtmlHandler.to_markdown_with_url_and_options(
             body.as_bytes(),
             "text/html",
             page_url,
             nab::content::html::HtmlConversionOptions::default(),
         ) {
-            Ok(converted) => {
-                for notice in &converted.notices {
-                    diag!("⚠️  {notice}");
-                }
+            for notice in &converted.notices {
+                diag!("⚠️  {notice}");
             }
-            Err(_) => diag!("note: the check for look-alike links could not read this page"),
+        } else {
+            diag!("note: the check for look-alike links could not read this page");
         }
         let extracted = extract_links(body);
         for (text, href) in &extracted {

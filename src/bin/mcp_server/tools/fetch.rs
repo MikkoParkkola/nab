@@ -706,6 +706,7 @@ fn trace_fetch_classification(
             || classification.has_class(ResponseClass::ThinContent),
         emptied_sections: Vec::new(),
         download_note: None,
+        page_notices: Vec::new(),
     }
 }
 
