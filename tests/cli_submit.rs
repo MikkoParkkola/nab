@@ -91,6 +91,12 @@ fn submit_does_not_print_a_form_action_that_spells_an_instruction() {
     );
     let bench = form_bench(form);
     let (stdout, stderr) = submit(&bench, &[]);
+    // The run must reach the form and the destination, or the test proves
+    // nothing about what they print.
+    assert!(
+        stdout.contains("Found form:") && stdout.contains("Submitting to:"),
+        "the submit never reached the form: {stdout}\n{stderr}"
+    );
     assert!(!stdout.contains(SPELLING), "printed it: {stdout}\n{stderr}");
     assert!(!stderr.contains(SPELLING), "logged it: {stderr}");
 }
@@ -102,6 +108,11 @@ fn submit_does_not_echo_a_csrf_token() {
         .to_owned();
     let bench = form_bench(form);
     let (stdout, stderr) = submit(&bench, &["--csrf-from", "input[name=_token]"]);
+    // The token was found and used, or the test proves nothing about it.
+    assert!(
+        stdout.contains("CSRF token extracted"),
+        "the token was never extracted: {stdout}\n{stderr}"
+    );
     assert!(
         !stdout.contains("SECRETTOKEN0123"),
         "the token preview was printed: {stdout}\n{stderr}"
