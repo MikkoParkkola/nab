@@ -58,6 +58,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the step fails, and `--force` replaces it (MIK-11110).
 - nab warns when a fetched host is written to look like a well-known domain,
   naming the real domain (MIK-8749).
+- `nab fetch --links` warns on stderr about a link to a host written to look
+  like a well-known domain, naming the real domain, and the MCP `fetch` tool
+  reports it in `screen_notices` (MIK-8749). A link is resolved as a browser
+  does: trimmed, a backslash read as a slash. Library:
+  `ConversionResult` has a new public field, `notices`; code that builds a
+  `ConversionResult` literal must set it.
 
 ### Changed
 
@@ -157,6 +163,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab submit --field` no longer has the short name `-f`. In `nab submit`, `-f`
+  is `--format`; the two clashed in the command definition. Use `--field` for
+  form fields. `nab context` no longer declares its own `-v/--verbose`: it takes
+  the global flag, so `nab context -v` shows the log lines that its default
+  hides and still prints the page (MIK-11436).
+- A site rule's configured credential headers (for example an `X-Api-Key`) and
+  its `auth` value are no longer sent again after a redirect. The redirect is
+  followed to its `Location` through nab's checked redirect path, without the
+  credentials. Every hop is checked under the SSRF policy, a named session's
+  own approval included, and a guarded client refuses a credentialed first
+  request to a refused address before anything is sent. `User-Agent`, `Accept`
+  and `X-GitHub-Api-Version` still go along. An explicit cookie, and a cookie
+  the credentialed response sets, follow a redirect to the same origin only.
+  A client you built from your own `reqwest` clients is refused for the rule
+  before anything is sent, and the error names the rule. An error from a
+  followed redirect names the target's origin only, and a 401, 403 or 429 from
+  it stays readable as a refusal. The hops that nab's redirect path logs name
+  the origin without the query string, which can hold a signature. The GitHub
+  README reader follows a renamed repository's redirect (MIK-11411).
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
   when a changed part of the new page has more paragraphs than the stored page
   has left (a page that grew, or was replaced by a longer one) (MIK-11442).
@@ -654,6 +679,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without it.
 - `nab spa` screens the JSON, the preview and the diagnostics it prints, and
   withholds text that spells an instruction in an encoded form (MIK-11395).
+- `nab submit` withholds an encoded instruction carried by the response's
+  headers or body, does not print a form action that spells one, and no
+  longer prints a preview of the CSRF token it extracted (MIK-11395).
+- `nab fetch --links` screens each link line as it is printed, so a label
+  that the page splits over several text nodes and only the list joins is
+  withheld when it spells an instruction (MIK-11395).
+- Under the refuse policy, a page whose `<title>` spells an instruction in
+  an encoded form ends the fetch with the screen's refusal (MIK-11395).
 
 ### Fixed
 

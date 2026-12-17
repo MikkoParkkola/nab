@@ -411,6 +411,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                     cfg.output_file.as_deref(),
                     cfg.links,
                     cfg.max_body,
+                    Some(&cfg.url),
                 )?;
                 return Ok(());
             }
@@ -458,6 +459,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 cfg.output_file.as_deref(),
                 cfg.links,
                 cfg.max_body,
+                Some(&cfg.url),
             )?;
             return Ok(());
         }
@@ -741,6 +743,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             content_type: &content_type,
             content_type_shown: content_type_shown.as_deref(),
             title_shown: None,
+            page_url: &final_url,
             quality: None,
             cap_note: cap_note.as_deref(),
             budget_cut: None,
@@ -756,15 +759,19 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let body_len = body_bytes.len();
 
+    // What the conversion noticed about the page's links: kept for the response
+    // that is shown, printed after its body has passed the screen below.
+    let mut page_notices: Vec<String> = Vec::new();
     let (body_text, quality, emptied_sections) = if markdown && !cfg.links {
         let converted = convert_body_to_markdown(
             &body_bytes,
             &content_type,
-            &cfg.url,
+            &final_url,
             cfg.format,
             cfg.html_options,
         )
         .await?;
+        page_notices.clone_from(&converted.notices);
 
         // Attempt Next.js content chunk recovery when extraction yields thin content.
         // The readability extractor may capture 300-600 chars of nav/header/footer
@@ -861,8 +868,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         diag!("{notice}");
     }
 
-    // The warnings describe the plain fetch; a recovered render replaces it.
+    // The warnings describe the plain fetch; a recovered render replaces it,
+    // and with it what the plain page's links noticed.
     if outcome.swap.is_none() {
+        for notice in &page_notices {
+            diag!("⚠️  {notice}");
+        }
         for warning in build_fetch_diagnostics_for(
             &classification,
             PageFacts {
@@ -954,6 +965,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             content_type: &content_type,
             content_type_shown: content_type_shown.as_deref(),
             title_shown: page_title.as_deref(),
+            page_url: &final_url,
             quality: quality.as_ref(),
             cap_note: cap_note.as_deref(),
             budget_cut,
@@ -1849,6 +1861,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
         cfg.output_file.as_deref(),
         cfg.links,
         cfg.max_body,
+        Some(&cfg.url),
     )?;
     Ok(())
 }
@@ -1946,6 +1959,7 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
         cfg.output_file.as_deref(),
         cfg.links,
         cfg.max_body,
+        Some(&cfg.url),
     )?;
     Ok(())
 }
@@ -2412,6 +2426,8 @@ struct ConvertedBody {
     markdown: String,
     quality: Option<nab::content::quality::QualityScore>,
     emptied_sections: Vec<String>,
+    /// Notes the conversion made about the page (lookalike links).
+    notices: Vec<String>,
 }
 
 /// Convert body bytes to markdown via `ContentRouter`.
@@ -2445,6 +2461,7 @@ async fn convert_body_to_markdown(
         quality: result.quality,
         markdown: result.markdown,
         emptied_sections: result.emptied_sections,
+        notices: result.notices,
     })
 }
 
@@ -2469,6 +2486,9 @@ struct FetchResponse<'a> {
     /// The page's `<title>` after the content screen, screened once before any
     /// save; `None` when the page has none (or the response is not text).
     title_shown: Option<&'a str>,
+    /// The URL the content came from, after redirects: relative links in it
+    /// resolve against this one.
+    page_url: &'a str,
     /// Extraction quality score — present for HTML, absent for raw/binary content.
     quality: Option<&'a nab::content::quality::QualityScore>,
     /// Set when the body stopped at the download cap.
@@ -2603,7 +2623,13 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
             if let Some((path, bytes)) = saved {
                 write_stdout_line(&format!("💾 Saved {bytes} bytes to {}", path.display()))?;
             } else if prints_body {
-                output_body(resp.body_text, out_path, cfg.links, cfg.max_body)?;
+                output_body(
+                    resp.body_text,
+                    out_path,
+                    cfg.links,
+                    cfg.max_body,
+                    Some(resp.page_url),
+                )?;
             }
         }
         OutputFormat::Json => {
@@ -2649,7 +2675,13 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
                     path.display()
                 ))?;
             } else if prints_body {
-                output_body(resp.body_text, out_path, cfg.links, cfg.max_body)?;
+                output_body(
+                    resp.body_text,
+                    out_path,
+                    cfg.links,
+                    cfg.max_body,
+                    Some(resp.page_url),
+                )?;
             }
         }
     }
@@ -3830,6 +3862,7 @@ mod tests {
             content_type,
             content_type_shown: shown.as_deref(),
             title_shown: None,
+            page_url: "https://example.test/",
             quality: None,
             cap_note,
             budget_cut: None,
@@ -3858,6 +3891,7 @@ mod tests {
             content_type: "application/pdf",
             content_type_shown: None,
             title_shown: None,
+            page_url: "https://example.test/",
             quality: None,
             cap_note: None,
             budget_cut: None,
