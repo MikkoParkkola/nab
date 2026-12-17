@@ -363,6 +363,11 @@ fn context_lines(old: &[String], new: &[String], oi: usize, ni: usize) -> Vec<St
 /// The most comparison cells (old x new paragraphs, after trimming) the
 /// alignment works through. Past it the changed middle is reported as removed
 /// and added, not aligned.
+///
+/// 400 million is 20,000 paragraphs a side. Measured on Spark in a release
+/// build (2026-12-17): at that size two pages with nothing shared took 2.1 s
+/// and 6 MiB above the pages, and with every hundredth paragraph edited 1.8 s
+/// and 1 MiB.
 const HIRSCHBERG_CELLS: usize = 400_000_000;
 
 /// How two paragraph sequences line up.
