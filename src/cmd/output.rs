@@ -14,6 +14,30 @@ use crate::OutputFormat;
 static LINK_SELECTOR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("a[href]").expect("static link selector"));
 
+/// What a body handed to the `--links` list holds (MIK-11429). A caller that
+/// lists no links passes no kind; a caller that does says which parser reads
+/// the body, so Markdown is never read as HTML (it has no anchor elements).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyKind {
+    Html,
+    Markdown,
+}
+
+/// The one selection rule of the `--links` list, for both kinds: a destination
+/// is left out when, trimmed, it starts with `#` or with `javascript:` in any
+/// letter case, or when it was listed before. `seen` holds the destinations
+/// as written. The library's lookalike notice repeats this rule
+/// (`lookalike_link_notices` in src/content/html.rs, another crate) and the
+/// test `the_warning_names_only_what_the_list_prints` keeps them in step.
+fn is_listed(href: &str, seen: &mut HashSet<String>) -> bool {
+    let trimmed = href.trim();
+    let script = trimmed
+        .as_bytes()
+        .get(.."javascript:".len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(b"javascript:"));
+    !(trimmed.starts_with('#') || script || !seen.insert(href.to_owned()))
+}
+
 /// The first failed write to stdout, kept for `run_cli` to report. Later output
 /// is dropped: the command finishes its work, so nothing it does after a print
 /// (saving a session, posting a form, writing files) is skipped.
@@ -73,12 +97,13 @@ pub(crate) fn write_stdout_line(content: &str) -> Result<()> {
 
 /// Print a converted body, save it, or (with `links`) list its links.
 ///
-/// `page_url` is the address the body came from, when the caller has it: with
-/// `links` it is the base for the lookalike check of the page's links.
+/// `links` is `None` to print the body, or the kind of body to read the links
+/// from. `page_url` is the address the body came from, when the caller has it:
+/// with `links` it is the base for the lookalike check of the page's links.
 pub fn output_body(
     body: &str,
     output_file: Option<&Path>,
-    links: bool,
+    links: Option<BodyKind>,
     max_body: usize,
     page_url: Option<&str>,
 ) -> Result<()> {
@@ -98,31 +123,39 @@ pub fn output_body(
     // Extract links if requested. The list is assembled here from the page's
     // anchors (a label joins the text nodes inside the link), so each line is
     // screened as it will be printed, not only as the page wrote it.
-    if links {
+    if let Some(kind) = links {
         // A link the page writes to imitate a well-known domain is said so.
-        // The library's HTML conversion (local: the default options never
-        // reach the remote reader) names it in its notices; its markdown is
-        // not used. A failure here leaves the list as it is.
-        if let Ok(converted) = nab::content::html::HtmlHandler.to_markdown_with_url_and_options(
-            body.as_bytes(),
-            "text/html",
-            page_url,
-            nab::content::html::HtmlConversionOptions::default(),
-        ) {
-            for notice in &converted.notices {
-                diag!("⚠️  {notice}");
-            }
-        } else {
-            diag!("note: the check for look-alike links could not read this page");
+        // An HTML body names it through the library's HTML conversion (local:
+        // the default options never reach the remote reader), whose markdown
+        // is not used; a failure here leaves the list as it is. A Markdown
+        // body has no HTML to hand over: its notice is built below from the
+        // lines that were printed.
+        if kind == BodyKind::Html {
+            lookalike_notices(body, page_url);
         }
-        let extracted = extract_links(body);
+        let extracted = extract_links(body, kind);
+        let mut printed = Vec::new();
         for (text, href) in &extracted {
             let line = if text.is_empty() {
                 href.clone()
             } else {
                 format!("[{}]({href})", truncate_text(text, 50))
             };
-            write_stdout_line(&nab::security::guard_server_url(&line, "cli_links")?)?;
+            let screened = nab::security::guard_server_url(&line, "cli_links")?;
+            if screened == line {
+                printed.push(href.as_str());
+            }
+            write_stdout_line(&screened)?;
+        }
+        if kind == BodyKind::Markdown {
+            // One anchor per printed destination, escaped, so the library's
+            // one rule sees exactly what the list shows and nothing the
+            // screen withheld.
+            let document: String = printed
+                .iter()
+                .map(|href| format!("<a href=\"{}\"></a>", escape_attribute(href)))
+                .collect();
+            lookalike_notices(&document, page_url);
         }
         write_stdout_line(&format!("\n({} links)", extracted.len()))?;
         return Ok(());
@@ -145,38 +178,196 @@ pub fn output_body(
 }
 
 /// The page's links for the `--links` list: label and destination, each
-/// destination once, leaving out `#...` and `javascript:` hrefs. The lookalike
-/// check of the same links (`lookalike_link_notices` in src/content/html.rs,
-/// another crate) repeats this selection, kept in step by the test
-/// `the_warning_names_only_what_the_list_prints`; the notice describes these
-/// anchors before the per-link screen in `output_body`, which can still
-/// withhold a line.
-pub fn extract_links(html: &str) -> Vec<(String, String)> {
-    let document = Html::parse_document(html);
+/// destination once, leaving out `#...` and `javascript:` hrefs (see
+/// `is_listed`), read from a body of the given kind. The lookalike check of
+/// the same links (`lookalike_link_notices` in src/content/html.rs, another
+/// crate) repeats this selection, kept in step by the test
+/// `the_warning_names_only_what_the_list_prints`. For an HTML body the notice
+/// describes these anchors before the per-link screen in `output_body`, which
+/// can still withhold a line; for a Markdown body it is built after the screen,
+/// from the printed lines only.
+pub fn extract_links(body: &str, kind: BodyKind) -> Vec<(String, String)> {
+    match kind {
+        BodyKind::Html => html_links(body),
+        BodyKind::Markdown => markdown_links(body),
+    }
+}
 
+/// The links of an HTML body: its `a[href]` anchors, labelled by their text.
+fn html_links(html: &str) -> Vec<(String, String)> {
+    let document = Html::parse_document(html);
     let mut links = Vec::new();
     let mut seen = HashSet::new();
+    collect_anchors(&document, &mut seen, &mut links);
+    links
+}
 
+/// Add the anchors of `document` that the selection rule lists, in order.
+fn collect_anchors(document: &Html, seen: &mut HashSet<String>, links: &mut Vec<(String, String)>) {
     for element in document.select(&LINK_SELECTOR) {
-        if let Some(href) = element.value().attr("href") {
-            // Skip anchors, javascript, and duplicates
-            if href.starts_with('#') || href.starts_with("javascript:") || seen.contains(href) {
-                continue;
-            }
-            seen.insert(href.to_string());
-
+        if let Some(href) = element.value().attr("href")
+            && is_listed(href, seen)
+        {
             let text = element
                 .text()
                 .collect::<Vec<_>>()
                 .join(" ")
                 .trim()
                 .to_string();
-
             links.push((text, href.to_string()));
         }
     }
+}
 
+/// The links of a Markdown body, in document order: inline, reference and
+/// `<url>` links (the parser resolves reference definitions), and the raw HTML
+/// anchors the body carries, as the HTML list always found them. A link written
+/// inside an image description is not clickable and is left out; a link that
+/// wraps a whole image is listed with the image's alt text as its label.
+fn markdown_links(markdown: &str) -> Vec<(String, String)> {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    let mut links = Vec::new();
+    let mut seen = HashSet::new();
+    let mut image_depth = 0usize;
+    // Links met inside an image description: skipped, with their end events.
+    let mut skipped_links = 0usize;
+    // The open Markdown link or inline raw anchor: destination, label so far.
+    let mut open: Option<(String, String)> = None;
+    // Block-level raw HTML arrives line by line; it is read as one fragment.
+    let mut block_html = String::new();
+
+    for event in Parser::new_ext(markdown, Options::empty()) {
+        if !matches!(event, Event::Html(_)) && !block_html.is_empty() {
+            raw_html_anchors(&std::mem::take(&mut block_html), &mut seen, &mut links);
+        }
+        match event {
+            Event::Start(Tag::Image { .. }) => image_depth += 1,
+            Event::End(TagEnd::Image) => image_depth = image_depth.saturating_sub(1),
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if image_depth > 0 {
+                    skipped_links += 1;
+                } else {
+                    open = Some((dest_url.to_string(), String::new()));
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                if skipped_links > 0 {
+                    skipped_links -= 1;
+                } else if let Some((href, label)) = open.take()
+                    && is_listed(&href, &mut seen)
+                {
+                    links.push((finish_label(&label, &href), href));
+                }
+            }
+            Event::Text(text) | Event::Code(text) if skipped_links == 0 => {
+                if let Some((_, label)) = open.as_mut() {
+                    label.push_str(&text);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak if skipped_links == 0 => {
+                if let Some((_, label)) = open.as_mut() {
+                    label.push(' ');
+                }
+            }
+            Event::Html(html) => block_html.push_str(&html),
+            Event::InlineHtml(html) => inline_anchor(&html, &mut open, &mut seen, &mut links),
+            _ => {}
+        }
+    }
+    if !block_html.is_empty() {
+        raw_html_anchors(&block_html, &mut seen, &mut links);
+    }
     links
+}
+
+/// The anchors of a raw HTML fragment inside a Markdown body.
+fn raw_html_anchors(fragment: &str, seen: &mut HashSet<String>, links: &mut Vec<(String, String)>) {
+    collect_anchors(&Html::parse_fragment(fragment), seen, links);
+}
+
+/// One inline raw HTML tag of a Markdown body: `<a href=...>` opens an anchor
+/// whose label is the text up to `</a>`; any other tag is ignored.
+fn inline_anchor(
+    tag: &str,
+    open: &mut Option<(String, String)>,
+    seen: &mut HashSet<String>,
+    links: &mut Vec<(String, String)>,
+) {
+    if tag.eq_ignore_ascii_case("</a>") {
+        if let Some((href, label)) = open.take()
+            && is_listed(&href, seen)
+        {
+            links.push((finish_label(&label, &href), href));
+        }
+        return;
+    }
+    let is_anchor_start = tag.len() > 2
+        && tag.as_bytes()[..2].eq_ignore_ascii_case(b"<a")
+        && tag.as_bytes()[2].is_ascii_whitespace();
+    if is_anchor_start {
+        let fragment = format!("{tag}</a>");
+        let document = Html::parse_fragment(&fragment);
+        let href = document
+            .select(&LINK_SELECTOR)
+            .next()
+            .and_then(|a| a.value().attr("href"));
+        if let Some(href) = href {
+            *open = Some((href.to_owned(), String::new()));
+        }
+    }
+}
+
+/// A link label as one printable line: whitespace runs (newlines included)
+/// become one space, and control and bidirectional-override characters are
+/// dropped, so a label cannot forge a second line or reorder the text.
+fn clean_label(label: &str) -> String {
+    let mut line = String::with_capacity(label.len());
+    for c in label.chars() {
+        if c.is_whitespace() {
+            line.push(' ');
+        } else if !c.is_control()
+            && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        {
+            line.push(c);
+        }
+    }
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The label a Markdown link is listed with: the cleaned text, or none when it
+/// only repeats the destination (an autolink), as an anchor without text has.
+fn finish_label(label: &str, href: &str) -> String {
+    let label = clean_label(label);
+    if label == href { String::new() } else { label }
+}
+
+/// Text safe inside a double-quoted HTML attribute.
+fn escape_attribute(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Say on stderr which well-known domains the links of `html` imitate. The
+/// library's HTML conversion (local: the default options never reach the
+/// remote reader) names them in its notices; its markdown is not used. A
+/// failure leaves the list as it is.
+fn lookalike_notices(html: &str, page_url: Option<&str>) {
+    if let Ok(converted) = nab::content::html::HtmlHandler.to_markdown_with_url_and_options(
+        html.as_bytes(),
+        "text/html",
+        page_url,
+        nab::content::html::HtmlConversionOptions::default(),
+    ) {
+        for notice in &converted.notices {
+            diag!("⚠️  {notice}");
+        }
+    } else {
+        diag!("note: the check for look-alike links could not read this page");
+    }
 }
 
 pub fn truncate_text(text: &str, max: usize) -> String {
@@ -292,10 +483,10 @@ pub async fn output_response(
         diag!("{notice}");
     }
     match format {
-        OutputFormat::Full => output_body(&markdown, None, false, 0, None)?,
+        OutputFormat::Full => output_body(&markdown, None, None, 0, None)?,
         OutputFormat::Compact => {
             write_stdout_line(&compact_line(status, body_len, elapsed))?;
-            output_body(&markdown, None, false, 0, None)?;
+            output_body(&markdown, None, None, 0, None)?;
         }
         OutputFormat::Json => {
             let content_type = nab::security::guard_server_url(&content_type, "cli_submit_header")?;
@@ -609,5 +800,98 @@ mod submit_format_tests {
         );
         assert_eq!(document["elapsed_ms"], 12.3);
         assert_eq!(document["status"], 200);
+    }
+}
+
+/// MIK-11429: the `--links` list of a Markdown body, and the one selection rule.
+#[cfg(test)]
+mod links_list_tests {
+    use super::{BodyKind, clean_label, escape_attribute, extract_links};
+
+    fn markdown(body: &str) -> Vec<(String, String)> {
+        extract_links(body, BodyKind::Markdown)
+    }
+
+    fn pair(label: &str, href: &str) -> (String, String) {
+        (label.to_owned(), href.to_owned())
+    }
+
+    #[test]
+    fn inline_reference_and_auto_links_are_listed_in_order() {
+        let body = "[a](https://x.test/a) [r][1] <https://x.test/auto>\n\n[1]: https://x.test/r\n";
+        assert_eq!(
+            markdown(body),
+            [
+                pair("a", "https://x.test/a"),
+                pair("r", "https://x.test/r"),
+                pair("", "https://x.test/auto"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_list_skips_fragments_scripts_in_any_case_and_repeats() {
+        let body = "[f](#top) [s](javascript:x) [S](JavaScript:y) [t]( JAVASCRIPT:z ) \
+                    [a](https://x.test/a) [again](https://x.test/a)";
+        assert_eq!(markdown(body), [pair("a", "https://x.test/a")]);
+        // The same rule for an HTML body.
+        let html = r##"<a href="#t">f</a><a href="JavaScript:x">s</a><a href="/a">a</a>"##;
+        assert_eq!(
+            extract_links(html, BodyKind::Html),
+            [pair("a", "/a")],
+            "one rule for both kinds"
+        );
+    }
+
+    #[test]
+    fn images_are_not_links_and_a_link_around_an_image_is_labelled_by_its_alt_text() {
+        let body = "![p](https://x.test/p.png) ![a [in](https://x.test/in) b](https://x.test/q.png) \
+                    [![wrapped](https://x.test/w.png)](https://x.test/wrap)";
+        assert_eq!(markdown(body), [pair("wrapped", "https://x.test/wrap")]);
+    }
+
+    #[test]
+    fn a_label_is_one_clean_line() {
+        assert_eq!(clean_label("two\r\nlines\t here"), "two lines here");
+        assert_eq!(clean_label("a\u{1b}[31mb\u{202E}c"), "a[31mbc");
+        assert_eq!(
+            markdown("[two\nlines](https://x.test/a)"),
+            [pair("two lines", "https://x.test/a")]
+        );
+    }
+
+    #[test]
+    fn raw_html_anchors_in_a_markdown_body_stay_listed_in_document_order() {
+        let body = concat!(
+            "[first](https://x.test/1)\n\n",
+            "text <a href=\"https://x.test/2\">inline <b>raw</b></a> more\n\n",
+            "<div><a href=\"https://x.test/3\">block</a></div>\n\n",
+            "[last](https://x.test/4)\n"
+        );
+        assert_eq!(
+            markdown(body),
+            [
+                pair("first", "https://x.test/1"),
+                pair("inline raw", "https://x.test/2"),
+                pair("block", "https://x.test/3"),
+                pair("last", "https://x.test/4"),
+            ]
+        );
+    }
+
+    #[test]
+    fn code_in_a_label_counts_and_emphasis_does_not_break_it() {
+        assert_eq!(
+            markdown("[the `fn` *call*](https://x.test/a)"),
+            [pair("the fn call", "https://x.test/a")]
+        );
+    }
+
+    #[test]
+    fn a_destination_is_escaped_for_the_notice_document() {
+        assert_eq!(
+            escape_attribute("https://x.test/?a=1&b=\"2\"<3>"),
+            "https://x.test/?a=1&amp;b=&quot;2&quot;&lt;3&gt;"
+        );
     }
 }

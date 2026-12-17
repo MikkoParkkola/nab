@@ -18,10 +18,21 @@ use nab::content::snapshot_store::SnapshotStore;
 use nab::{AcceleratedClient, OnePasswordAuth, SafeFetchConfig, SafeRequestOptions};
 
 use super::output::{
-    BodyClass, Destination, body_class, compact_line, destination_for, output_body,
+    BodyClass, BodyKind, Destination, body_class, compact_line, destination_for, output_body,
     write_file_bytes, write_stderr, write_stdout, write_stdout_line,
 };
 use crate::OutputFormat;
+
+/// The `--links` mode of a body this command converted to Markdown itself
+/// (a media transcript, a site provider, a DOM render, an X article): the list
+/// is read from Markdown, never from HTML (MIK-11429).
+const fn markdown_links(links: bool) -> Option<BodyKind> {
+    if links {
+        Some(BodyKind::Markdown)
+    } else {
+        None
+    }
+}
 
 /// All parameters for a `nab fetch` invocation.
 ///
@@ -408,7 +419,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 output_body(
                     &markdown,
                     cfg.output_file.as_deref(),
-                    cfg.links,
+                    markdown_links(cfg.links),
                     cfg.max_body,
                     Some(&cfg.url),
                 )?;
@@ -456,7 +467,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             output_body(
                 &markdown,
                 cfg.output_file.as_deref(),
-                cfg.links,
+                markdown_links(cfg.links),
                 cfg.max_body,
                 Some(&cfg.url),
             )?;
@@ -1817,6 +1828,24 @@ fn is_html_media_type(content_type: &str) -> bool {
         || media_type.eq_ignore_ascii_case("application/xhtml+xml")
 }
 
+/// Whether a Content-Type names a Markdown document (`text/markdown`, or the
+/// older `text/x-markdown`): the media type itself, in any letter case.
+fn is_markdown_media_type(content_type: &str) -> bool {
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("text/markdown")
+        || media_type.eq_ignore_ascii_case("text/x-markdown")
+}
+
+/// What the raw body of the main path holds, for the `--links` list: Markdown
+/// when the response says so, else read as HTML as before (MIK-11429).
+fn raw_body_kind(content_type: &str) -> BodyKind {
+    if is_markdown_media_type(content_type) {
+        BodyKind::Markdown
+    } else {
+        BodyKind::Html
+    }
+}
+
 /// Authed DOM-render path: inject the user's existing browser session cookies
 /// into a CDP browser context BEFORE navigation, wait for the post-hydration
 /// XHR to paint, convert the rendered DOM to markdown, and print it.
@@ -1858,7 +1887,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
-        cfg.links,
+        markdown_links(cfg.links),
         cfg.max_body,
         Some(&cfg.url),
     )?;
@@ -1956,7 +1985,7 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
-        cfg.links,
+        markdown_links(cfg.links),
         cfg.max_body,
         Some(&cfg.url),
     )?;
@@ -2611,6 +2640,9 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
     // Text always prints: markdown by default, the page itself with
     // --raw-html. Requiring --body for raw HTML printed headers only.
     let prints_body = matches!(resp.file_output, FileOutput::Text);
+    // With `--links` the main path lists the raw body, read as what the
+    // response says it is; compact and full share this one decision.
+    let links = cfg.links.then(|| raw_body_kind(resp.content_type));
 
     match cfg.format {
         OutputFormat::Compact => {
@@ -2625,7 +2657,7 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
                 output_body(
                     resp.body_text,
                     out_path,
-                    cfg.links,
+                    links,
                     cfg.max_body,
                     Some(resp.page_url),
                 )?;
@@ -2677,7 +2709,7 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
                 output_body(
                     resp.body_text,
                     out_path,
-                    cfg.links,
+                    links,
                     cfg.max_body,
                     Some(resp.page_url),
                 )?;
@@ -3336,9 +3368,9 @@ mod tests {
     };
 
     use super::{
-        ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat,
-        PROXY_ENV_VARS, PageFacts, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome,
-        apply_focus, article_blocker, baseline_diff, browser_config, build_client,
+        BodyKind, ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput,
+        OutputFormat, PROXY_ENV_VARS, PageFacts, RenderAvailability, TOR_PROXY_URL, WafMode,
+        WafOutcome, apply_focus, article_blocker, baseline_diff, browser_config, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, class_route, class_route_applies,
         classify_fetch, cookie_load_notice, cookie_report, decide_output_text, diff_within_budget,
         emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal, gate_page_is_whole,
@@ -3350,6 +3382,7 @@ mod tests {
         screened_headings, session_cookies_sent, set_cookie_lines, shown_markdown,
         still_a_challenge, text_response_refusal, waf_outcome,
     };
+    use super::{markdown_links, raw_body_kind};
     use nab::content::diff::ContentSnapshot;
     use std::time::SystemTime;
 
@@ -5510,6 +5543,38 @@ mod tests {
             "application/json; profile=\"text/html\""
         ));
         assert!(!is_html_media_type("text/plain; name=page.html"));
+    }
+
+    /// MIK-11429: the main path reads a `--links` body as Markdown only when the
+    /// media type says so, in any letter case and with parameters; a missing or
+    /// other type is read as HTML, as before.
+    #[test]
+    fn the_raw_body_of_the_main_path_is_markdown_by_media_type_only() {
+        for markdown in [
+            "text/markdown",
+            "text/markdown; charset=utf-8",
+            "TEXT/Markdown",
+            "text/x-markdown",
+        ] {
+            assert_eq!(raw_body_kind(markdown), BodyKind::Markdown, "{markdown}");
+        }
+        for html in [
+            "",
+            "text/html",
+            "text/plain; name=notes.md",
+            "application/json; profile=\"text/markdown\"",
+        ] {
+            assert_eq!(raw_body_kind(html), BodyKind::Html, "{html}");
+        }
+    }
+
+    /// MIK-11429: every route that converts a body to Markdown itself (media
+    /// transcript, site provider, DOM render, X article) lists links from
+    /// Markdown, and lists none unless asked.
+    #[test]
+    fn a_converted_route_lists_links_from_markdown_only_when_asked() {
+        assert_eq!(markdown_links(true), Some(BodyKind::Markdown));
+        assert_eq!(markdown_links(false), None);
     }
 
     #[test]

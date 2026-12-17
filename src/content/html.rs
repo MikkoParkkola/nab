@@ -193,7 +193,14 @@ fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String>
         let Some(href) = anchor.value().attr("href") else {
             continue;
         };
-        if href.starts_with('#') || href.starts_with("javascript:") || !seen.insert(href) {
+        // The rule of the `--links` list: trimmed, and `javascript:` in any
+        // letter case (the scheme is case-insensitive).
+        let trimmed = href.trim();
+        let script = trimmed
+            .as_bytes()
+            .get(.."javascript:".len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(b"javascript:"));
+        if trimmed.starts_with('#') || script || !seen.insert(href) {
             continue;
         }
         // Resolved as a browser does: it trims the href and reads a backslash
