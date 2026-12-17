@@ -6357,6 +6357,37 @@ mod tests {
         }
     }
 
+    /// MIK-11415 (PR 623 review): an environment proxy that leaves name
+    /// resolution to the client (socks4, socks5) is pinned for the URLs it
+    /// carries, as an explicit one is; any other proxy resolves the name
+    /// itself. A URL `NO_PROXY` exempts is a direct connection, pinned. RED
+    /// before: the environment arm never pins a URL the proxy carries.
+    #[test]
+    fn an_environment_socks_proxy_that_leaves_resolution_to_the_client_pins() {
+        use hyper_util::client::proxy::matcher::Matcher;
+        let url = Url::parse("http://dest.test/login").unwrap();
+        for (proxy, pins) in [
+            ("socks5://127.0.0.1:1080", true),
+            ("socks4://127.0.0.1:1080", true),
+            ("socks5h://127.0.0.1:1080", false),
+            ("socks4a://127.0.0.1:1080", false),
+            ("http://127.0.0.1:3128", false),
+            ("https://127.0.0.1:3128", false),
+        ] {
+            let names = NameCheck::Environment(Arc::new(Matcher::builder().all(proxy).build()));
+            assert_eq!(names.pins(&url), pins, "{proxy}");
+            assert!(names.resolves_here(&url), "{proxy}: checked here");
+        }
+        let exempt = NameCheck::Environment(Arc::new(
+            Matcher::builder()
+                .all("http://127.0.0.1:3128")
+                .no("dest.test")
+                .build(),
+        ));
+        assert!(exempt.pins(&url), "NO_PROXY: a direct connection");
+        assert!(!exempt.resolves_here(&url));
+    }
+
     /// A proxy-carried name that does not resolve locally fails closed on the
     /// credential path, as it always did. GUARD (green before).
     #[tokio::test]
