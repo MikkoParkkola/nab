@@ -15,7 +15,7 @@ use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 use crate::stream::backend::{
-    BackendType, ProgressCallback, StreamBackend, StreamConfig, StreamProgress,
+    BackendType, ProgressCallback, StreamBackend, StreamConfig, StreamProgress, is_cookie_header,
 };
 
 /// ffmpeg-based streaming backend
@@ -81,14 +81,16 @@ impl FfmpegBackend {
                 .map(std::string::ToString::to_string),
         );
 
-        // Headers
-        if !config.headers.is_empty() {
-            let header_str = config
-                .headers
-                .iter()
-                .map(|(k, v)| format!("{k}: {v}"))
-                .collect::<Vec<_>>()
-                .join("\r\n");
+        // Headers, without any cookie: no tested ffmpeg cookie form keeps the
+        // cookie on the manifest host (MIK-11441), so none is passed.
+        let header_str = config
+            .headers
+            .iter()
+            .filter(|(k, _)| !is_cookie_header(k))
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        if !header_str.is_empty() {
             args.push("-headers".to_string());
             args.push(format!("{header_str}\r\n"));
         }
@@ -510,7 +512,7 @@ mod tests {
 
         let mut headers = HashMap::new();
         headers.insert("Referer".to_string(), "https://example.com".to_string());
-        headers.insert("Cookie".to_string(), "session=abc123".to_string());
+        headers.insert("Origin".to_string(), "https://example.com".to_string());
 
         let config = StreamConfig {
             quality: crate::stream::StreamQuality::Best,
@@ -525,7 +527,7 @@ mod tests {
         let headers_idx = args.iter().position(|a| a == "-headers").unwrap();
         let headers_value = &args[headers_idx + 1];
         assert!(headers_value.contains("Referer:"));
-        assert!(headers_value.contains("Cookie:"));
+        assert!(headers_value.contains("Origin:"));
     }
 
     #[test]

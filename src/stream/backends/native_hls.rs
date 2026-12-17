@@ -10,7 +10,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder};
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -18,7 +18,7 @@ use tracing::{debug, info};
 
 use super::super::StreamQuality;
 use super::super::backend::{
-    BackendType, ProgressCallback, StreamBackend, StreamConfig, StreamProgress,
+    BackendType, ProgressCallback, StreamBackend, StreamConfig, StreamProgress, is_cookie_header,
 };
 
 /// Native HLS streaming backend
@@ -28,6 +28,46 @@ pub struct NativeHlsBackend {
     max_concurrent: usize,
     /// Retry count for failed segments
     max_retries: u32,
+}
+
+/// Request headers for one stream. A `Cookie` entry (any letter case) is a
+/// browser cookie looked up for the manifest's host (MIK-11441): it goes only
+/// to a URL of the manifest's ORIGIN (scheme, host and port), never to a
+/// sibling host, another port or an http downgrade. A manifest that does not
+/// parse gives no cookie anywhere (fail closed). Redirect hops are checked by
+/// the HTTP client, which drops `Cookie` when the host or port changes.
+struct ScopedHeaders<'a> {
+    headers: &'a HashMap<String, String>,
+    manifest: Option<url::Url>,
+}
+
+impl<'a> ScopedHeaders<'a> {
+    fn new(manifest_url: &str, headers: &'a HashMap<String, String>) -> Self {
+        Self {
+            headers,
+            manifest: url::Url::parse(manifest_url).ok(),
+        }
+    }
+
+    fn apply(&self, mut req: RequestBuilder, url: &str) -> RequestBuilder {
+        let cookie_ok = self
+            .manifest
+            .as_ref()
+            .is_some_and(|manifest| same_origin(manifest, url));
+        for (k, v) in self.headers {
+            if cookie_ok || !is_cookie_header(k) {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+        req
+    }
+}
+
+/// Whether `url` has the same origin (scheme, host, port) as `manifest`.
+/// An opaque origin (not http or https) is never the same.
+fn same_origin(manifest: &url::Url, url: &str) -> bool {
+    let origin = manifest.origin();
+    origin.is_tuple() && url::Url::parse(url).is_ok_and(|u| u.origin() == origin)
 }
 
 impl NativeHlsBackend {
@@ -66,7 +106,7 @@ impl NativeHlsBackend {
     async fn parse_master_playlist(
         &self,
         url: &str,
-        headers: &HashMap<String, String>,
+        headers: &ScopedHeaders<'_>,
     ) -> Result<Vec<HlsVariant>> {
         let content = self.fetch_playlist(url, headers).await?;
         let base_url = url.rsplit_once('/').map_or("", |(base, _)| base);
@@ -114,7 +154,7 @@ impl NativeHlsBackend {
     async fn parse_media_playlist(
         &self,
         url: &str,
-        headers: &HashMap<String, String>,
+        headers: &ScopedHeaders<'_>,
     ) -> Result<HlsPlaylist> {
         let content = self.fetch_playlist(url, headers).await?;
         let base_url = url.rsplit_once('/').map_or("", |(base, _)| base);
@@ -156,11 +196,8 @@ impl NativeHlsBackend {
         })
     }
 
-    async fn fetch_playlist(&self, url: &str, headers: &HashMap<String, String>) -> Result<String> {
-        let mut req = self.client.get(url);
-        for (k, v) in headers {
-            req = req.header(k.as_str(), v.as_str());
-        }
+    async fn fetch_playlist(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<String> {
+        let req = headers.apply(self.client.get(url), url);
 
         let resp = req
             .send()
@@ -179,14 +216,11 @@ impl NativeHlsBackend {
             .with_context(|| format!("Failed to read playlist body from {url}"))
     }
 
-    async fn fetch_segment(&self, url: &str, headers: &HashMap<String, String>) -> Result<Vec<u8>> {
+    async fn fetch_segment(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<Vec<u8>> {
         let mut last_error = None;
 
         for attempt in 0..self.max_retries {
-            let mut req = self.client.get(url);
-            for (k, v) in headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
+            let req = headers.apply(self.client.get(url), url);
 
             match req.send().await {
                 Ok(resp) if resp.status().is_success() => {
@@ -287,7 +321,7 @@ impl NativeHlsBackend {
     async fn stream_live_with_duration<W: AsyncWrite + Unpin + Send>(
         &self,
         playlist_url: &str,
-        headers: &HashMap<String, String>,
+        headers: &ScopedHeaders<'_>,
         output: &mut W,
         progress: Option<&ProgressCallback>,
         start_time: std::time::Instant,
@@ -366,7 +400,7 @@ impl NativeHlsBackend {
         progress: Option<ProgressCallback>,
         duration_secs: Option<u64>,
     ) -> Result<()> {
-        let headers = &config.headers;
+        let headers = &ScopedHeaders::new(manifest_url, &config.headers);
         let start_time = std::time::Instant::now();
 
         // Check if master playlist (has variants) or media playlist (has segments)
@@ -541,6 +575,50 @@ struct HlsSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cookie origin check: scheme, host and port must all match.
+    #[test]
+    fn same_origin_needs_scheme_host_and_port() {
+        let manifest = url::Url::parse("https://areena.yle.fi/v/index.m3u8").unwrap();
+        for (url, expect) in [
+            ("https://areena.yle.fi/other/seg.ts", true),
+            ("https://AREENA.yle.fi:443/seg.ts", true), // explicit default port
+            ("http://areena.yle.fi/seg.ts", false),     // scheme downgrade
+            ("https://areena.yle.fi:8443/seg.ts", false), // other port
+            ("https://cdn.yle.fi/seg.ts", false),       // sibling host
+            ("https://yle.fi/seg.ts", false),           // parent host
+            ("not a url", false),
+        ] {
+            assert_eq!(same_origin(&manifest, url), expect, "{url}");
+        }
+        let opaque = url::Url::parse("data:text/plain,x").unwrap();
+        assert!(!same_origin(&opaque, "data:text/plain,x"));
+    }
+
+    /// `apply` sends a `Cookie` header (any case) only to the manifest origin;
+    /// every other header goes everywhere; an unparseable manifest sends none.
+    #[test]
+    fn scoped_headers_gate_the_cookie_in_any_case() {
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .build()
+            .unwrap();
+        for name in ["Cookie", "cookie", "COOKIE"] {
+            let mut map = HashMap::new();
+            map.insert(name.to_string(), "sid=secret-11441".to_string());
+            map.insert("Referer".to_string(), "https://areena.yle.fi".to_string());
+            let scoped = ScopedHeaders::new("https://areena.yle.fi/v/index.m3u8", &map);
+            let built =
+                |h: &ScopedHeaders<'_>, url: &str| h.apply(client.get(url), url).build().unwrap();
+            let same = built(&scoped, "https://areena.yle.fi/v/a.ts");
+            assert_eq!(same.headers().len(), 2, "{name}: {:?}", same.headers());
+            let other = built(&scoped, "https://cdn.example.com/a.ts");
+            assert_eq!(other.headers().len(), 1, "{name}: {:?}", other.headers());
+            assert!(other.headers().contains_key("referer"));
+            let broken = ScopedHeaders::new("not a url", &map);
+            let none = built(&broken, "https://areena.yle.fi/v/a.ts");
+            assert_eq!(none.headers().len(), 1, "{name}: {:?}", none.headers());
+        }
+    }
 
     #[test]
     fn test_resolve_url_relative() {
