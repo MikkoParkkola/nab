@@ -131,7 +131,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports a login the site rejects (the login form shown again, an error
   status) as an error.
 - New public item `nab::rate_limit::shared_domain_pacer`: one process-wide
-  per-domain pacer, for callers that had none (MIK-11407).
+  `DomainRateLimiter`, for callers that had none (MIK-11407).
 - When the security scan of a fetched page runs out of time, the error now
   says how long the scan was given (`scan timed out (limit N s)`); nothing
   from the page is returned (MIK-11399).
@@ -401,9 +401,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing, and site-specific readers are skipped over Tor (MIK-11380).
 - `nab fetch` no longer refuses on a Content-Type that the chosen output
   never prints (MIK-11410).
-- `nab fetch --render`, `--interactive` and `nab browser` now refuse when a
-  proxy, Tor or a proxy environment variable is set, instead of connecting to
-  the site directly (MIK-11393).
+- `nab fetch --render` now refuses when a proxy flag, `--tor` or a proxy
+  environment variable is set, and `--interactive` and `nab browser` refuse
+  a proxy environment variable, instead of connecting to the site directly
+  (MIK-11393).
 - `NAB_BROWSER_CDP_PORT` sets the Chrome debugging port for
   `fetch --render-dom` (default 9222); a value that is not a port number is
   an error naming the variable (MIK-11393).
@@ -436,16 +437,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (MIK-11325).
 - A site reader whose first request already returns every field its template
   needs no longer makes the fallback request (MIK-11313).
-- A content page whose scripts mention login phrases is no longer taken for
-  a login page; a login page needs a password input (MIK-11318).
+- On a 200 response, a page whose scripts mention login phrases is no longer
+  taken for a login page, and login phrases without a password input do not
+  make one (MIK-11318).
 - Hacker News item pages show their top comments again, entities in them are
   decoded once, and dropped comment slots no longer leave runs of blank lines
   (MIK-11309, MIK-11323).
 - The main HTTP client now offers `h2` and `http/1.1` in ALPN, where it
   offered `h2` alone (MIK-11308).
-- Pages with tables no longer grow without bound when converted to Markdown:
-  the Markdown of a layout table (one that holds a nested table or block
-  content) stays within three times the size of the page (MIK-11317).
+- The Markdown of a layout table (one that holds a nested table or block
+  content) no longer grows without bound: it stays within three times the
+  size of the page (MIK-11317).
 - A site-rule template no longer expands template syntax that sits inside a
   field value; a value that names its own placeholder renders as written and
   keeps its line (MIK-11320).
@@ -627,9 +629,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no instruction, still pass.
 - A redirect to another origin (a different scheme, host or port) now drops
   every request header you set, for example one given with `-H`, not only the
-  cookie and credential headers. One line on stderr, printed when the request
-  ends, names the dropped headers and the two origins (no path, no query, no
-  values) (MIK-11372).
+  cookie and credential headers. A notice of one line names the dropped
+  headers and the two origins (no path, no query, no values) (MIK-11372).
 - The GitHub README and issue readers send `GITHUB_TOKEN` to `api.github.com`
   only, never follow a redirect with it, and repeat a redirected request
   without it.
