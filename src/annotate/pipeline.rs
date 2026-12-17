@@ -326,7 +326,13 @@ impl AnnotationPipeline {
     async fn extract_audio(&self, input: &Path, scratch: &Path) -> Result<PathBuf> {
         let audio_path = scratch.join(format!("{}.wav", uuid::Uuid::new_v4()));
 
+        // kill_on_drop: if the operation is cancelled the child must not outlive it. The
+        // awaited future holding the child is dropped before this function's caller drops
+        // its scratch guard (locals drop in reverse order), so the child is signalled
+        // before the directory is removed. A kill is a signal: a dying child can still be
+        // mid-write for a moment, so the removal can race it.
         let status = Command::new(&self.config.compositor.ffmpeg_path)
+            .kill_on_drop(true)
             .args([
                 "-i",
                 &input.to_string_lossy(),
@@ -352,18 +358,27 @@ impl AnnotationPipeline {
         Ok(audio_path)
     }
 
+    /// The output directory the caller's extra whisper arguments name, if any: the last
+    /// of `--output_dir PATH`, `--output_dir=PATH` and `-o PATH`, as whisper takes it.
+    fn extra_output_dir(extra_args: &[String]) -> Option<PathBuf> {
+        let mut found = None;
+        let mut args = extra_args.iter();
+        while let Some(arg) = args.next() {
+            if let Some(rest) = arg.strip_prefix("--output_dir=") {
+                found = Some(PathBuf::from(rest));
+            } else if arg == "--output_dir" || arg == "-o" {
+                found = args.next().map(PathBuf::from).or(found);
+            }
+        }
+        found
+    }
+
     /// Run Whisper transcription on audio file
     async fn transcribe_audio(&self, audio_path: &Path, scratch: &Path) -> Result<WhisperOutput> {
-        // A caller's own --output_dir in extra_args wins (whisper takes the last one),
-        // so look for the JSON where whisper will put it.
-        let output_dir = self
-            .config
-            .transcription
-            .extra_args
-            .windows(2)
-            .rev()
-            .find(|w| w[0] == "--output_dir")
-            .map_or_else(|| scratch.to_path_buf(), |w| PathBuf::from(&w[1]));
+        // A caller's own output directory in extra_args wins (whisper takes the last
+        // one), so look for the JSON where whisper will put it.
+        let output_dir = Self::extra_output_dir(&self.config.transcription.extra_args)
+            .unwrap_or_else(|| scratch.to_path_buf());
 
         let mut args = vec![
             audio_path.to_string_lossy().to_string(),
@@ -389,7 +404,10 @@ impl AnnotationPipeline {
 
         debug!("Running whisper with args: {:?}", args);
 
+        // Killed on drop for the same reason as the audio step: a cancelled run must not
+        // leave whisper alive to recreate its output directory after it was removed.
         let output = Command::new(&self.config.transcription.whisper_path)
+            .kill_on_drop(true)
             .args(&args)
             .output()
             .await?;

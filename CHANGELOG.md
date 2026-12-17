@@ -150,7 +150,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another local user on a shared Linux machine could read them or redirect them
   with a planted directory or link. Each run now works in its own owner-only
   directory with a random name inside the temp directory and removes it when it
-  ends, also when it fails or is cancelled. In the library,
+  ends, also when it fails or is cancelled (best effort: a failed removal is
+  logged, and a whisper output directory you name yourself in the extra
+  arguments is yours). A cancelled run now also stops its ffmpeg and whisper
+  processes. In the library,
   `annotate::PipelineConfig::temp_dir` now names the parent of those per-run
   directories (default: the temp directory itself); a directory you set is used
   as given and never removed. Work files used to sit directly in `temp_dir` and
