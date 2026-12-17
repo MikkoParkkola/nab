@@ -3278,7 +3278,7 @@ mod tests {
         PROXY_ENV_VARS, PageFacts, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome,
         apply_focus, article_blocker, baseline_diff, browser_config, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, class_route, class_route_applies,
-        classify_fetch, cookie_load_notice, cookie_report, decide_output_text,
+        classify_fetch, cookie_load_notice, cookie_report, decide_output_text, diff_within_budget,
         emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal, gate_page_is_whole,
         header_lines, headers_are_printed, is_html_media_type, is_rate_limited, json_output,
         llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
