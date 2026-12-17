@@ -121,10 +121,13 @@ fn a_non_ascii_space_after_a_fence_marker_does_not_close_it() {
 /// takes far longer.
 #[test]
 fn long_list_like_pages_are_budgeted_in_linear_time() {
-    let unordered: String = (0..20_000).map(|i| format!("- item {i}\n")).collect();
-    let ordered: String = (0..20_000)
-        .map(|i| format!("{}) item\n", i % 9 + 1))
-        .collect();
+    use std::fmt::Write;
+    let mut unordered = String::new();
+    let mut ordered = String::new();
+    for i in 0..20_000 {
+        let _ = writeln!(unordered, "- item {i}");
+        let _ = writeln!(ordered, "{}) item", i % 9 + 1);
+    }
     let words = "word ".repeat(100_000);
     for (name, doc) in [
         ("unordered", unordered),
