@@ -26,6 +26,43 @@ const LATIN_FORM: &str = r#"<html><body><form method="post" action="/latin">
 <input name="email">
 </form></body></html>"#;
 const LATIN_PAGE: &[u8] = b"<html><body><p>caf\xe9</p></body></html>";
+/// A value the page chose for a hidden field: it must never reach an output.
+const SECRET: &str = "csrf-secret-11437";
+/// Forms that GET (the fields go into the URL), one answered by a page, one by
+/// a reply no HTTP client can parse.
+const GET_FORM_URL: &str = "http://93.184.216.34/form-get";
+const GET_FORM: &str = r#"<html><body><form method="get" action="/search">
+<input type="hidden" name="token" value="csrf-secret-11437"><input name="email">
+</form></body></html>"#;
+const BROKEN_FORM_URL: &str = "http://93.184.216.34/form-broken";
+const BROKEN_FORM: &str = r#"<html><body><form method="get" action="/broken">
+<input type="hidden" name="token" value="csrf-secret-11437"><input name="email">
+</form></body></html>"#;
+/// A form whose POST is answered 500, and one answered with a gzip body.
+const FAIL_FORM_URL: &str = "http://93.184.216.34/form-fail";
+const FAIL_FORM: &str = r#"<html><body><form method="post" action="/fail">
+<input name="email"></form></body></html>"#;
+const GZ_FORM_URL: &str = "http://93.184.216.34/form-gz";
+const GZ_FORM: &str = r#"<html><body><form method="post" action="/gz">
+<input name="email"></form></body></html>"#;
+const GZ_PAGE: &str = "<html><body><p>gz-ok</p><p>a longer page, so that the compressed bytes and the \
+decoded bytes differ: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</p></body></html>";
+
+/// A reply with a gzip body and its `Content-Encoding`.
+fn gzip_response(body: &str) -> Vec<u8> {
+    use std::io::Write as _;
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(body.as_bytes()).unwrap();
+    let gz = encoder.finish().unwrap();
+    let mut reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        gz.len()
+    )
+    .into_bytes();
+    reply.extend_from_slice(&gz);
+    reply
+}
 
 /// A proxy that serves the form and the page, and records each POST body.
 fn site(bodies: &Arc<Mutex<Vec<String>>>) -> Bench {
@@ -34,6 +71,26 @@ fn site(bodies: &Arc<Mutex<Vec<String>>>) -> Bench {
         let line = request.lines().next().unwrap_or_default();
         if line.starts_with("GET http://93.184.216.34/form ") {
             http_bytes_response("200 OK", Some("text/html"), FORM.as_bytes())
+        } else if line.starts_with("GET http://93.184.216.34/form-get ") {
+            http_bytes_response("200 OK", Some("text/html"), GET_FORM.as_bytes())
+        } else if line.starts_with("GET http://93.184.216.34/search?") {
+            http_bytes_response("200 OK", Some("text/html"), SUBMITTED.as_bytes())
+        } else if line.starts_with("GET http://93.184.216.34/form-broken ") {
+            http_bytes_response("200 OK", Some("text/html"), BROKEN_FORM.as_bytes())
+        } else if line.starts_with("GET http://93.184.216.34/broken?") {
+            b"this is not an HTTP reply\r\n\r\n".to_vec()
+        } else if line.starts_with("GET http://93.184.216.34/form-fail ") {
+            http_bytes_response("200 OK", Some("text/html"), FAIL_FORM.as_bytes())
+        } else if line.starts_with("POST http://93.184.216.34/fail ") {
+            http_bytes_response(
+                "500 Internal Server Error",
+                Some("text/html"),
+                SUBMITTED.as_bytes(),
+            )
+        } else if line.starts_with("GET http://93.184.216.34/form-gz ") {
+            http_bytes_response("200 OK", Some("text/html"), GZ_FORM.as_bytes())
+        } else if line.starts_with("POST http://93.184.216.34/gz ") {
+            gzip_response(GZ_PAGE)
         } else if line.starts_with("GET http://93.184.216.34/form-latin ") {
             http_bytes_response("200 OK", Some("text/html"), LATIN_FORM.as_bytes())
         } else if line.starts_with("POST http://93.184.216.34/latin ") {
@@ -349,6 +406,8 @@ fn submit_format_json_prints_one_object_and_nothing_else() {
     );
     assert_eq!(json["status"], 200, "{stdout}");
     assert_eq!(json["url"], "http://93.184.216.34/post", "{stdout}");
+    assert_eq!(json["content_type"], "text/html", "{stdout}");
+    assert!(json["elapsed_ms"].as_f64().is_some(), "{stdout}");
     assert!(
         json["markdown"]
             .as_str()
@@ -373,6 +432,17 @@ fn submit_headers_go_to_stderr_in_compact_and_json_and_stay_on_stdout_in_full() 
         );
         assert_eq!(
             stdout.contains("Response Headers:"),
+            !on_stderr,
+            "{format}: {stdout}"
+        );
+        // The header values go where the heading goes, and nowhere else.
+        assert_eq!(
+            stderr.contains("content-type: text/html"),
+            on_stderr,
+            "{format}: {stderr}"
+        );
+        assert_eq!(
+            stdout.contains("content-type: text/html"),
             !on_stderr,
             "{format}: {stdout}"
         );
@@ -416,4 +486,123 @@ fn submit_format_compact_counts_the_downloaded_bytes_of_a_latin_page() {
         "{first}"
     );
     assert!(stdout.contains("café"), "{stdout}");
+}
+
+// ── What a GET form's URL carries: the page's hidden values ─────────────────
+
+/// A form that GETs puts its fields in the URL, hidden ones included. The JSON
+/// `url` is the form's action as the page gave it (as `nab fetch --format json`
+/// carries the requested URL), and no output prints the values.
+#[test]
+fn submit_json_url_is_the_form_action_and_no_output_carries_a_get_forms_values() {
+    for format in ["full", "compact", "json"] {
+        let bench = site(&Arc::default());
+        let output = run(
+            &bench,
+            &[
+                "submit",
+                GET_FORM_URL,
+                "--cookies",
+                "none",
+                "--format",
+                format,
+                "-H",
+            ],
+        );
+        assert!(output.status.success(), "{format}: {output:?}");
+        let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
+        assert!(
+            !stdout.contains(SECRET) && !stderr.contains(SECRET),
+            "{format}: stdout {stdout} stderr {stderr}"
+        );
+        assert!(
+            bench
+                .requests()
+                .iter()
+                .any(|line| line.contains("/search?") && line.contains(SECRET)),
+            "{format}: the form values never went into the GET URL: {:?}",
+            bench.requests()
+        );
+        if format == "json" {
+            let json: serde_json::Value =
+                serde_json::from_str(stdout.trim()).expect("one JSON object");
+            assert_eq!(json["url"], "http://93.184.216.34/search", "{stdout}");
+        }
+    }
+}
+
+/// A failed GET submit names the form's action and not the URL with the fields.
+#[test]
+fn a_failed_get_submit_error_does_not_carry_the_forms_values() {
+    let bench = site(&Arc::default());
+    let output = run(&bench, &["submit", BROKEN_FORM_URL, "--cookies", "none"]);
+    assert!(!output.status.success(), "{output:?}");
+    let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
+    assert!(
+        !stdout.contains(SECRET) && !stderr.contains(SECRET),
+        "stdout {stdout} stderr {stderr}"
+    );
+    assert!(stderr.contains("http://93.184.216.34/broken"), "{stderr}");
+}
+
+// ── An error status, and a compressed page ─────────────────────────────────
+
+#[test]
+fn submit_prints_an_error_status_in_compact_and_json() {
+    let bench = site(&Arc::default());
+    let compact = run(
+        &bench,
+        &[
+            "submit",
+            FAIL_FORM_URL,
+            "--cookies",
+            "none",
+            "-f",
+            "compact",
+        ],
+    );
+    assert!(compact.status.success(), "{compact:?}");
+    let stdout = stdout_of(&compact);
+    let first = stdout.lines().next().unwrap_or_default();
+    assert!(
+        is_compact_line(first) && first.starts_with("500 "),
+        "{first}"
+    );
+
+    let json = run(
+        &bench,
+        &["submit", FAIL_FORM_URL, "--cookies", "none", "-f", "json"],
+    );
+    assert!(json.status.success(), "{json:?}");
+    let value: serde_json::Value =
+        serde_json::from_str(stdout_of(&json).trim()).expect("one JSON object");
+    assert_eq!(value["status"], 500, "{value}");
+}
+
+/// A gzip page: the page text comes out right, and the compact size counts the
+/// body after the client undid the encoding, the number `nab fetch` prints for
+/// a compressed page (`read_body_capped` reads decoded bytes).
+#[test]
+fn submit_format_compact_counts_a_compressed_page_after_decoding() {
+    let bench = site(&Arc::default());
+    let output = run(
+        &bench,
+        &[
+            "submit",
+            GZ_FORM_URL,
+            "--cookies",
+            "none",
+            "--format",
+            "compact",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = stdout_of(&output);
+    let first = stdout.lines().next().unwrap_or_default();
+    assert!(stdout.contains("gz-ok"), "{stdout}");
+    assert_eq!(
+        first.split_whitespace().nth(1),
+        Some(format!("{}B", GZ_PAGE.len()).as_str()),
+        "{first}"
+    );
 }
