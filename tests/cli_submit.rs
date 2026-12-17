@@ -133,6 +133,13 @@ fn a_reply_cut_short_does_not_name_a_get_forms_fields() {
         if first_line.contains("/form ") {
             return http_bytes_response("200 OK", Some("text/html"), form.as_bytes());
         }
+        // Only the submission itself gets the short reply: a GET of /result
+        // carrying the field value in its query. Any other request gets a
+        // distinct answer, so the test cannot pass on a request that left the
+        // value out or went elsewhere.
+        if !(first_line.starts_with("GET /result?") && first_line.contains(secret)) {
+            return http_bytes_response("404 Not Found", Some("text/plain"), b"wrong request");
+        }
         // Five thousand bytes promised, six sent, then the connection closes.
         let promise = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n<html>";
         promise.as_bytes().to_vec()
@@ -143,9 +150,14 @@ fn a_reply_cut_short_does_not_name_a_get_forms_fields() {
         said.contains("Submitting to:"),
         "the submit never reached the destination: {said}"
     );
+    // The read error itself names the destination without its query.
+    let error_line = said
+        .lines()
+        .find(|line| line.contains("reading the response"))
+        .unwrap_or_else(|| panic!("the body read did not fail: {said}"));
     assert!(
-        said.contains("reading the response"),
-        "the body read did not fail: {said}"
+        error_line.contains("/result") && !error_line.contains('?'),
+        "the read error does not name the query-free destination: {error_line}"
     );
     assert!(!said.contains(secret), "a field value was printed: {said}");
 }

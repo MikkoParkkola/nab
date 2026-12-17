@@ -650,10 +650,14 @@ fn spa_and_context_cap_a_page_at_10_mib_with_a_note() {
                 "{case}: note on stderr"
             );
             // The note names the bytes the command kept: the cap, not the
-            // byte beyond it (MIK-11450 UPB.22).
+            // byte beyond it (MIK-11450 UPB.22). The note's count is the
+            // retained body length (src/http_client.rs, truncation note), so a
+            // retained extra byte or an early stop prints another number. The
+            // prefix and the cap are one substring, so the digits cannot come
+            // from a larger number or an unrelated line.
             if expect_note {
                 assert!(
-                    stderr(&output).contains(&format!("{CAP}-byte cap")),
+                    stderr(&output).contains(&format!("{NOTE} {CAP}-byte cap")),
                     "{case}: the note does not name the retained bytes: {}",
                     stderr(&output)
                 );
