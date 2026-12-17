@@ -160,6 +160,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
   when a changed part of the new page has more paragraphs than the stored page
   has left (a page that grew, or was replaced by a longer one) (MIK-11442).
+- `nab submit` of a form that uses GET no longer prints the request URL, with
+  the form's fields in it, hidden values included, when the request fails. The
+  error now names the form's action only (MIK-11437).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`
