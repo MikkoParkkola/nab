@@ -119,7 +119,7 @@ impl HtmlHandler {
         options: HtmlConversionOptions,
     ) -> Result<ConversionResult> {
         let start = std::time::Instant::now();
-        let html = super::charset::decode_body(bytes, content_type);
+        let html = String::from_utf8_lossy(bytes);
         let (sanitized_html, report) = crate::security::sanitize_with_env_policy(&html, url)?;
         log_secure_ingestion_report(&report);
         let (markdown, emptied_sections) = convert_html_with_sources(
