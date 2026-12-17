@@ -272,6 +272,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     if let Some(reason) = focus_refusal(cfg, file_destination.is_some()) {
         return Err(anyhow::anyhow!(reason));
     }
+    if let Some(reason) = diff_refusal(cfg, file_destination.is_some()) {
+        return Err(anyhow::anyhow!(reason));
+    }
     if let Some(path) = file_destination
         && (cfg.render_dom || cfg.render || cfg.interactive)
     {
@@ -404,7 +407,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 if !cfg.no_save {
                     save_to_hebb(&cfg.url, &markdown, None).await;
                 }
-                let markdown = shown_markdown(cfg, &markdown);
+                let markdown = shown_with_diff(cfg, "media", &markdown)?;
                 output_body(
                     &markdown,
                     cfg.output_file.as_deref(),
@@ -452,7 +455,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             if let Some(notice) = screen_notice {
                 diag!("{notice}");
             }
-            let markdown = shown_markdown(cfg, &markdown);
+            let markdown = shown_with_diff(cfg, "provider", &markdown)?;
             output_body(
                 &markdown,
                 cfg.output_file.as_deref(),
@@ -1175,6 +1178,9 @@ fn browser_config(cfg: &FetchConfig, auto: bool) -> super::browser::BrowserConfi
         reject_challenge: auto,
         detect_labyrinth: cfg.detect_labyrinth,
         proxy_setting: proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env_var()),
+        // Only the explicit `--render` compares; an automatic escalation is
+        // refused when `--diff` is set, so it never gets here with it.
+        show_diff: cfg.show_diff && !auto,
     }
 }
 
@@ -1871,7 +1877,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
         anyhow::anyhow!("authed DOM render needs Chrome on --remote-debugging-port=9222: {e}")
     })?;
     let markdown = browser.render_with_cookies(&url, &cookies).await?;
-    let markdown = shown_markdown(cfg, &markdown);
+    let markdown = shown_with_diff(cfg, "render-dom", &markdown)?;
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
@@ -2721,6 +2727,31 @@ fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
     shown_budgeted(cfg, markdown).markdown
 }
 
+/// [`shown_markdown`] after `used` tokens of the budget went to a diff.
+fn shown_markdown_after(cfg: &FetchConfig, markdown: &str, used: usize) -> String {
+    shown_budgeted_after(cfg, markdown, used).markdown
+}
+
+/// The diff step of the text routes that print through `output_body` (media,
+/// site provider, `--render-dom`), then the excerpt under what the diff left.
+/// Without `--diff` this is `shown_markdown`.
+fn shown_with_diff(cfg: &FetchConfig, route: &str, page: &str) -> Result<String> {
+    let used = if cfg.show_diff {
+        route_diff_tokens(
+            &SnapshotStore::default(),
+            route,
+            &cfg.url,
+            page,
+            cfg.format,
+            cfg.max_output_tokens,
+            cfg.output_file.is_some(),
+        )?
+    } else {
+        0
+    };
+    Ok(shown_markdown_after(cfg, page, used))
+}
+
 /// [`shown_markdown`] with the budget's counts, for the JSON output.
 fn shown_budgeted(cfg: &FetchConfig, markdown: &str) -> nab::content::budget::BudgetResult {
     shown_budgeted_after(cfg, markdown, 0)
@@ -2799,15 +2830,19 @@ fn emit_diff(
     Ok(on_stdout)
 }
 
-/// MIK-11440 RED scaffolding: the snapshot key of a route's baseline.
-#[cfg(test)]
+/// The snapshot key of a route's baseline. The generic fetch keeps the bare
+/// URL; every other route adds its own label, so a URL fetched as a transcript,
+/// as provider text or as a browser render never compares one extraction of
+/// the page against another.
 fn route_key(url: &str, route: &str) -> String {
     format!("{url}\n#route={route}")
 }
 
-/// MIK-11440 RED scaffolding: the diff step of a text route. Does nothing yet.
-#[cfg(test)]
-fn route_diff_tokens(
+/// The diff step of a route that prints its own excerpt: compare the whole
+/// page with this route's baseline, print the diff under the budget, store the
+/// page, and return the tokens the diff put on stdout, which the excerpt then
+/// leaves free. An excerpt that goes to a file is not charged for it.
+pub(super) fn route_diff_tokens(
     store: &SnapshotStore,
     route: &str,
     url: &str,
@@ -2816,23 +2851,22 @@ fn route_diff_tokens(
     max_output_tokens: Option<usize>,
     excerpt_to_file: bool,
 ) -> Result<usize> {
-    let _ = (
-        store,
-        route,
-        url,
-        page,
-        format,
-        max_output_tokens,
-        excerpt_to_file,
-    );
-    Ok(0)
+    let key = route_key(url, route);
+    let used = emit_diff(store, &key, url, page, format, max_output_tokens)?;
+    Ok(if excerpt_to_file { 0 } else { used })
 }
 
-/// MIK-11440 RED scaffolding: refuses nothing yet.
-#[cfg(test)]
+/// Why `--diff` cannot be combined with this fetch, if it cannot: a batch has
+/// many pages and a non-text `-o` file has none, so there is no one page's text
+/// to compare. `byte_file` is whether `-o` names a byte-for-byte file, worked
+/// out by the caller from the file name.
 fn diff_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
-    let _ = (cfg, byte_file);
-    None
+    if !cfg.show_diff {
+        return None;
+    }
+    (cfg.batch_file.is_some() || byte_file).then_some(
+        "--diff compares a page's text, so it cannot be used with --batch or a non-text -o file",
+    )
 }
 
 /// Extract `<title>` from HTML.

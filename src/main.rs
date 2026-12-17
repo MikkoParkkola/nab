@@ -1212,6 +1212,7 @@ async fn run_cli() -> Result<()> {
                     reject_challenge: false,
                     detect_labyrinth: false,
                     proxy_setting: cmd::proxy_setting(None, false, cmd::proxy_env_var()),
+                    show_diff: false,
                 };
                 cmd::cmd_browser(&cfg).await?;
             }

@@ -73,6 +73,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab login --format compact` or `json` print one warning on stderr that they
   have no effect yet, and the command runs as before; their help text says so
   (MIK-11437).
+- `nab fetch --diff` is refused before any request with `--batch` and with `-o`
+  naming a non-text file (for example `-o page.png`): there is no single page's
+  text to compare, and `--diff` used to be accepted and silently do nothing
+  there. A script that passes both now exits 1 with "--diff compares a page's
+  text, so it cannot be used with --batch or a non-text -o file" (MIK-11440).
 - `nab submit --format` now works as `nab fetch --format` does. `compact`
   prints the status line (`200 1234B 57ms`) and then the page; `json` prints
   one object with `url`, `status`, `content_type`, `markdown` and `elapsed_ms`
@@ -246,6 +251,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
   when a changed part of the new page has more paragraphs than the stored page
   has left (a page that grew, or was replaced by a longer one) (MIK-11442).
+- `nab fetch --diff` now also compares a page read by a media transcript, a
+  site provider, `--render-dom` or `--render`. Before, it was accepted and
+  printed the page with no baseline and no diff. Each of these routes keeps its
+  own baseline for a URL, so a transcript is never compared with a plain fetch
+  of the same page (MIK-11440).
 - `nab submit` of a form that uses GET no longer prints the request URL, with
   the form's fields in it, hidden values included, when the request fails. The
   error now names the form's action only (MIK-11437).

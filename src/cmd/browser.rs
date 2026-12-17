@@ -39,6 +39,10 @@ pub struct BrowserConfig {
     /// The proxy, Tor or proxy-variable setting in force, if any. Chrome would
     /// not honour it, so the render refuses instead of connecting directly.
     pub proxy_setting: Option<String>,
+    /// `nab fetch --render --diff`: compare the rendered page with the stored
+    /// baseline of this route before printing. `nab browser` and the automatic
+    /// renders never set it.
+    pub show_diff: bool,
 }
 
 /// Basic-auth credentials from 1Password for the page URL. Only called when
@@ -73,11 +77,26 @@ fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     let page = render_page(cfg).await?;
+    // The diff comes first and takes its share of the budget, as in `nab fetch`.
+    let used = if cfg.show_diff {
+        super::fetch::route_diff_tokens(
+            &nab::content::snapshot_store::SnapshotStore::default(),
+            "render",
+            &cfg.url,
+            &page.markdown,
+            cfg.format,
+            cfg.max_output_tokens,
+            cfg.output_file.is_some(),
+        )?
+    } else {
+        0
+    };
     // `--focus` first, then the budget, as the fetch path does; `nab fetch`
     // applies both itself to a page it takes from `render_page`.
-    let budgeted = super::apply_token_budget(
+    let budgeted = super::apply_remaining_budget(
         &super::fetch::apply_focus(&page.markdown, cfg.focus.as_deref()),
         cfg.max_output_tokens,
+        used,
     );
     super::report_cut(&budgeted, None);
     let budget_cut = budgeted
