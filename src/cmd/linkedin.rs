@@ -300,6 +300,9 @@ where
             bail!("no cookie for the status page");
         };
         let status = poll(cookies.clone(), csrf.clone(), form_url.to_owned()).await?;
+        if matches!(status, ArchiveStatus::Pending { .. }) {
+            return Ok(String::new());
+        }
         match status {
             ArchiveStatus::Ready { download_url } => return Ok(download_url),
             ArchiveStatus::Pending { message } => {
