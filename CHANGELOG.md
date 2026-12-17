@@ -44,6 +44,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The token budget (`--max-output-tokens`, the MCP `max_tokens`) no longer puts
+  its truncation notice inside the page text. The CLI prints
+  `[truncated: shown N of M tokens]` on stderr, `--format json` adds
+  `shown_tokens` and `full_tokens`, and the MCP result adds `shown_tokens`. A
+  cut `diff: true` result starts with `[diff truncated: shown N of M tokens]`.
+  The first heading is kept only when it fits the budget; a title that does not
+  fit is shown as plain text or dropped, so the output never exceeds the budget
+  (MIK-11379).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -123,6 +131,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `--max-output-tokens` and the MCP `max_tokens` now cut a page converted from
+  HTML at block boundaries and keep the result within the budget. Before, a
+  converted page came back whole, because the converter dropped the blank lines
+  between blocks. A kept reference link keeps its definition, and a cut never
+  lands inside a link (MIK-11376, MIK-11379).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`
