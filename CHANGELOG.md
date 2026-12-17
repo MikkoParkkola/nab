@@ -217,7 +217,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from the async runtime and gives up after 10 seconds, as a fetch does
   (MIK-11424).
 - `nab login` no longer prints a session token that a site puts in a redirect
-  target's query string. The `Final URL` line and the URLs in an error name
+  target's query string. The `Starting auto-login for` and `Final URL` lines
+  and the URLs in an error name
   the scheme, host and path only; a URL's user name, password, query and
   fragment are left out (MIK-11437).
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash

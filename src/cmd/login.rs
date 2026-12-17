@@ -25,19 +25,21 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
 }
 
 /// `error` with the URLs in each layer's text cut to [`plain_urls`]. A closed
-/// pipe is returned as it is: `main` recognises it by its type, and its text
-/// holds no URL.
+/// pipe stays a closed pipe: `main` recognises it by its type, so the new root
+/// cause has that type and the cut text.
 fn plain_error(error: anyhow::Error) -> anyhow::Error {
     let broken_pipe = error.chain().any(|layer| {
         layer
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
     });
-    if broken_pipe {
-        return error;
-    }
     let mut layers: Vec<String> = error.chain().map(|e| plain_urls(&e.to_string())).collect();
-    let mut plain = anyhow::anyhow!("{}", layers.pop().unwrap_or_default());
+    let root = layers.pop().unwrap_or_default();
+    let mut plain = if broken_pipe {
+        anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::BrokenPipe, root))
+    } else {
+        anyhow::anyhow!("{root}")
+    };
     while let Some(layer) = layers.pop() {
         plain = plain.context(layer);
     }
@@ -70,9 +72,10 @@ fn plain_urls(text: &str) -> String {
     const WRAP: &[char] = &[')', ']', '}', '\'', '.', ',', ';', ':', '!', '?'];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    // ASCII lower case keeps every byte index, so a scheme in any case is found.
     while let Some(start) = ["http://", "https://"]
         .iter()
-        .filter_map(|scheme| rest.find(scheme))
+        .filter_map(|scheme| rest.to_ascii_lowercase().find(scheme))
         .min()
     {
         out.push_str(&rest[..start]);
@@ -108,7 +111,7 @@ async fn login(cfg: &LoginConfig) -> Result<()> {
         );
     }
 
-    outln!("🔐 Starting auto-login for: {}", cfg.url);
+    outln!("🔐 Starting auto-login for: {}", plain_url(&cfg.url));
 
     // The login flow uses a login saved for exactly this host on its own. A
     // parent-domain login is asked about only when the flow found nothing else
@@ -287,6 +290,11 @@ mod tests {
         );
         // A URL the parser does not take loses its user info and query too.
         assert_eq!(plain_url("http://u:p@[bad/x?token=y"), "http://[bad/x");
+        // A scheme in capitals is a scheme.
+        assert_eq!(
+            plain_urls("failed at HTTP://h.example/p?token=x"),
+            "failed at http://h.example/p"
+        );
     }
 
     /// `main` quiets a closed pipe by its type, so the error rebuilt for
@@ -294,12 +302,13 @@ mod tests {
     #[test]
     fn a_closed_pipe_survives_the_cut_and_other_errors_lose_their_queries() {
         let pipe = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-        let kept = plain_error(pipe.context("writing the page"));
+        let kept = plain_error(pipe.context("writing to http://h.example/x?token=z"));
         assert!(kept.chain().any(|layer| {
             layer
                 .downcast_ref::<std::io::Error>()
                 .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
         }));
+        assert!(!format!("{kept:#}").contains("token"), "{kept:#}");
         let other = anyhow::anyhow!("error for url (http://h.example/p?token=x)")
             .context("login failed at http://h.example/q?token=y");
         let plain = plain_error(other);

@@ -652,7 +652,7 @@ impl LoginFlow {
         // not cost the user a login in Chrome.
         ensure_https_for_replay(url)?;
         self.client.ensure_can_submit_credentials()?;
-        info!("Starting browser-based login for {}", url);
+        info!("Starting browser-based login for {}", bare_url(url));
 
         // Connect to running Chrome instance
         let browser = BrowserLogin::connect(None).await
@@ -1002,8 +1002,18 @@ fn bare_url(url: &str) -> String {
             let _ = parsed.set_password(None);
             parsed.to_string()
         }
-        // A relative action: only its path.
-        Err(_) => url.split(['?', '#']).next().unwrap_or_default().to_owned(),
+        // A relative action: its path, and for a `//host` one no user info.
+        Err(_) => {
+            let bare = url.split(['?', '#']).next().unwrap_or_default();
+            match bare.strip_prefix("//") {
+                Some(rest) => {
+                    let end = rest.find('/').unwrap_or(rest.len());
+                    let host = rest[..end].rsplit('@').next().unwrap_or_default();
+                    format!("//{host}{}", &rest[end..])
+                }
+                None => bare.to_owned(),
+            }
+        }
     }
 }
 
@@ -1049,6 +1059,18 @@ mod tests {
         ";
 
         assert!(!LoginFlow::detect_mfa_required(html_without_mfa));
+    }
+
+    /// MIK-11437 S4.1a: a logged URL has no user info, query or fragment, also
+    /// when it is a relative or `//host` form action.
+    #[test]
+    fn a_logged_url_has_no_secret_parts() {
+        assert_eq!(
+            bare_url("https://u:p@h.example/a?t=1#f"),
+            "https://h.example/a"
+        );
+        assert_eq!(bare_url("/session?token=x"), "/session");
+        assert_eq!(bare_url("//u:p@h.example/s?token=x"), "//h.example/s");
     }
 
     #[test]
