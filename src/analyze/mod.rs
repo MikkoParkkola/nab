@@ -267,6 +267,15 @@ mod tests {
     }
 
     #[test]
+    fn test_config_default_work_dir_has_no_fixed_name() {
+        // MIK-11452: nothing reads work_dir today; its default must not name a fixed,
+        // shared path under the system temp directory.
+        let (a, b) = (PipelineConfig::default(), PipelineConfig::default());
+        assert_ne!(a.work_dir, b.work_dir);
+        assert_ne!(a.work_dir, std::env::temp_dir().join("nab_analyze"));
+    }
+
+    #[test]
     fn test_segment_serialization() {
         let segment = AnalysisSegment {
             start: 0.0,
