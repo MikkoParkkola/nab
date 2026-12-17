@@ -271,7 +271,7 @@ pub async fn output_response(
     let read_failed = |e: reqwest::Error| {
         anyhow::anyhow!(
             "reading the response from {url} failed: {:#}",
-            e.without_url()
+            e
         )
     };
     let body = response.bytes().await.map_err(read_failed)?;
