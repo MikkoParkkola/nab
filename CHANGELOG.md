@@ -116,6 +116,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Deprecated
 
+- **Library:** `nab::watch::storage::{save_watch, delete_watch,
+  save_snapshot_body, gc_snapshots}`. The first two now take the store lock; the
+  other two are unchanged and do not (`gc_snapshots` also trusts the set it is
+  given and can delete a body a newer watch names). Use `WatchManager`
+  (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is proposed for the
+  next breaking release (MIK-11423).
 - Giving a URL together with `nab fetch --batch FILE`. The URL has always been
   ignored in batch mode (it was only there because the command line required
   one); it still works and now prints `a URL with --batch is ignored; drop it`
@@ -123,6 +129,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Several `nab watch` managers or processes on one watch folder no longer lose
+  or resurrect a watch, or delete each other's snapshots. Every write now takes
+  one lock on the folder (`.store.lock`, released by the system if its holder
+  dies). A poll saves only if its watch is still the one it started from, so a
+  poll cannot bring back a watch another manager removed or overwrite a new
+  watch that reused its id; `remove` keeps the watch registered when its file
+  cannot be deleted, and deletes only snapshot bodies no watch file names; `add`
+  never takes an id that exists on disk. A snapshot body is checked against its
+  hash: when a poll finds the latest body missing or damaged it fetches the page
+  without conditional headers and writes the body back, logging the watch id
+  and the fault. Library: `poll_one` and `poll_batch` return an error event
+  without polling when the watch passed in is not what the file holds, or when
+  the snapshot folder is not `<storage_dir>/snapshots` (one snapshot folder per
+  watch folder) (MIK-11423).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`
