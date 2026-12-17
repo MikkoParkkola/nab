@@ -1415,6 +1415,13 @@ mod tests {
             let error = login_hop_error(&client, url).await;
             assert!(format!("{error:#}").contains("denied range"), "{url}");
         }
+        // The same words `nab fetch` gives the same address.
+        let literal = login_hop_error(&client, "http://10.0.0.5/session").await;
+        assert!(
+            format!("{literal:#}")
+                .contains("SSRF blocked: IP address 10.0.0.5 is in a denied range"),
+            "{literal:#}"
+        );
     }
 
     #[tokio::test]

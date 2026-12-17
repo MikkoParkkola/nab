@@ -3163,6 +3163,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_session_login_hop_to_a_private_address_follows_the_policy_it_is_given() {
+        // What NAB_SSRF_ALLOW_PRIVATE does for `nab fetch`, a policy that
+        // allows private addresses does for a login hop; loopback stays out.
+        let entry = crate::session::build_transient_entry(None, None).unwrap();
+        let hop = |policy: SsrfPolicy, url: &str| {
+            let client = AcceleratedClient::from_session_with_policy(&entry, policy).unwrap();
+            let post = client.secret_post_client().unwrap();
+            post.approve_with(&Url::parse(url).unwrap(), None)
+        };
+        let relaxed = || SsrfPolicy::deny_all().with_allow_private(true);
+        assert!(hop(SsrfPolicy::deny_all(), "http://10.0.0.5/login").is_err());
+        assert!(hop(relaxed(), "http://10.0.0.5/login").is_ok());
+        assert!(hop(relaxed(), "http://127.0.0.1/login").is_err());
+    }
+
     #[derive(Debug)]
     struct TestResponse {
         status_line: &'static str,
