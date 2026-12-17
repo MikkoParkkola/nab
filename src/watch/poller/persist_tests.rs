@@ -463,7 +463,7 @@ fn a_failed_collection_does_not_fail_the_poll() {
 
 /// MIK-11450 UPB.11 (PR 574): a cycle runs at most the poll concurrency of
 /// polls at once, and with more watches due than that it does reach it.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn a_cycle_runs_exactly_the_poll_concurrency_of_polls_at_once() {
     use futures::StreamExt as _;
     use std::sync::Arc;
@@ -476,10 +476,18 @@ async fn a_cycle_runs_exactly_the_poll_concurrency_of_polls_at_once() {
         .map(|n| watch(&format!("conc{n:04}")))
         .collect();
     let total = due.len();
-    // Each poll yields to the scheduler many times before it ends. On this
-    // single-threaded runtime the stream admits polls up to its limit before
-    // any of them finishes, so the peak equals the limit: a limit above or
-    // below MAX_CONCURRENT_POLLS changes it, and there is no clock or hang.
+    // Why the peak equals the limit exactly, and why this must not be
+    // "simplified" back to a barrier or a sleep. buffer_unordered, on each poll
+    // of the stream, first admits new polls until its limit is reached and only
+    // then polls the admitted ones. Each admitted poll runs to its first yield
+    // (after it counted itself) and cannot finish: it yields 16 times, and the
+    // runtime is current_thread, so nothing else makes progress meanwhile. All
+    // `limit` polls are therefore counted before any one of them ends, which
+    // makes the peak the limit itself: a limit of 9 gives 9, a limit of 7 gives
+    // 7. (A barrier of size 8 hid the upward case: its last arrival is released
+    // at once and decrements before the next poll starts, so the peak could
+    // never pass 8.) The explicit flavour is part of the proof; a multi-thread
+    // runtime would make the count depend on scheduling.
     let stream = pending_results_with(due, move |_| {
         let (live, highest) = (Arc::clone(&live), Arc::clone(&highest));
         async move {
