@@ -25,7 +25,7 @@ use encoding_rs::{Encoding, REPLACEMENT};
 /// server sent none), else UTF-8.
 #[must_use]
 pub fn decode_body<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
-    if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
+    if let Some((encoding, bom_len)) = Encoding::for_bom(bytes).filter(|_| false) {
         return encoding.decode_without_bom_handling(&bytes[bom_len..]).0;
     }
     match header_encoding(content_type) {
