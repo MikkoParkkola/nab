@@ -1130,7 +1130,15 @@ const FILL_BODY: &str = r"const win = window;
       }
       if (atClick && matches(chosen, ':disabled')) { return 'SubmitterDisabled'; }
     }
-    if (!same(effective(c0.submitter || now.password || now.username), expected)) {
+    // A submit control that appeared during the fill (none was found at the
+    // start) counts: its own submission is compared too. An action the page made
+    // unparsable is a changed submission, reached by the one cleanup path, not
+    // an exception that leaves the fields filled.
+    let submission = (() => {
+      try { return { value: effective(c0.submitter || now.submitter || now.password || now.username) }; }
+      catch (_) { return null; }
+    })();
+    if (!submission || !same(submission.value, expected)) {
       return 'SubmissionChanged';
     }
     return null;
@@ -1397,10 +1405,13 @@ async fn ensure_page_on_login_origin(page: &impl LoginPage, login_url: &str) -> 
 /// Two page calls, and no check lives between them: [`LoginPage::plan`] writes
 /// nothing and answers the effective submission of the submit control the
 /// fill would click; the policy below judges it; [`LoginPage::fill`] is one
-/// synchronous page task that captures the login form again, refuses unless
-/// everything, that submission included, is still as planned, and only then
-/// writes and clicks. A page that changes between the two calls, or inside the
-/// fill, is refused there.
+/// synchronous page task that captures the login form again, chooses its own
+/// submit control the same way, refuses unless everything else is as planned
+/// and the effective SUBMISSION equals the planned one, and only then writes
+/// and clicks. A different submission between the two calls, or any change
+/// inside the fill, is refused; the control itself is not compared across the
+/// calls (a control whose state changed may be replaced by another with the
+/// same submission), it is held by reference from the start of the fill.
 #[cfg(feature = "browser")]
 async fn fill_login_form_on(
     page: &impl LoginPage,
