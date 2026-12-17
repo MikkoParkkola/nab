@@ -299,6 +299,12 @@ fn submit_format_compact_prints_the_status_line_then_the_body() {
     let first = stdout.lines().next().unwrap_or_default();
     assert!(is_compact_line(first), "first line: {first:?} in {stdout}");
     assert!(first.starts_with("200 "), "{first}");
+    // The size is the response's byte count, as `nab fetch` prints it.
+    assert_eq!(
+        first.split_whitespace().nth(1),
+        Some(format!("{}B", SUBMITTED.len()).as_str()),
+        "{first}"
+    );
     assert!(stdout.contains("submitted-ok"), "{stdout}");
     assert!(
         !stdout.contains("Fetching form page") && !stdout.contains("Submitting to"),

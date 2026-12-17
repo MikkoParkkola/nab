@@ -204,7 +204,8 @@ fn side_line(format: OutputFormat, line: &str) -> Result<()> {
 /// markdown body; `compact` the status line and then the body; `json` one
 /// object. The server chose every header and the body, so each passes the
 /// content screen first (a refusing policy ends the command). The size is the
-/// byte length of the decoded response text.
+/// downloaded byte count, as in `nab fetch`, and the body is decoded the way
+/// `nab fetch` decodes it, from those bytes.
 pub async fn output_response(
     response: reqwest::Response,
     show_headers: bool,
@@ -230,10 +231,10 @@ pub async fn output_response(
         }
     }
 
-    let body_text = response.text().await?;
+    let body = response.bytes().await?;
     let elapsed = started.elapsed();
     let router = nab::content::ContentRouter::new();
-    let markdown = router.convert(body_text.as_bytes(), "text/html")?.markdown;
+    let markdown = router.convert(&body, "text/html")?.markdown;
     let (markdown, notice) =
         nab::security::guard_fetch_output_with_notice(&markdown, "cli_submit", &final_url)?;
     if let Some(notice) = notice {
@@ -242,7 +243,7 @@ pub async fn output_response(
     match format {
         OutputFormat::Full => output_body(&markdown, None, false, 0)?,
         OutputFormat::Compact => {
-            write_stdout_line(&compact_line(status, body_text.len(), elapsed))?;
+            write_stdout_line(&compact_line(status, body.len(), elapsed))?;
             output_body(&markdown, None, false, 0)?;
         }
         OutputFormat::Json => {
