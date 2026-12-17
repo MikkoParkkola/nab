@@ -21,11 +21,14 @@ pub struct SpeakerSegment {
 }
 
 /// Speaker diarization engine using pyannote
-pub struct Diarizer;
+pub struct Diarizer {
+    /// Keeps the type constructible only through [`Diarizer::new`].
+    _private: (),
+}
 
 impl Diarizer {
     pub fn new() -> Result<Self> {
-        Ok(Self)
+        Ok(Self { _private: () })
     }
 
     /// Perform speaker diarization on audio file

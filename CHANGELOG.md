@@ -298,11 +298,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   route now keeps the `HttpOnly` flag on cookies written by `browser_cookie3`
   (MIK-11441).
 - The image-text (OCR) cache no longer falls back to the fixed path
-  `/tmp/nab-ocr-cache` when nab cannot find a home directory, a name another
-  local user of a shared machine could create first. Without a home directory
-  there is now no OCR cache, and each image is recognised again on every fetch.
-  Cache files are written through a temp file with a random name, not one built
-  from the process id, and are readable by their owner only (MIK-11454).
+  `/tmp/nab-ocr-cache` when nab cannot find a home or data directory, a name
+  another local user of a shared machine could create first. In that case the
+  default enricher (`FetchOcrEnricher::default()` and `with_max`) now runs
+  without an OCR cache and recognises each image again on
+  every fetch; `FetchOcrEnricher::new()` still returns an error. Cache files
+  written from now on are created through a temp file with a random name, not
+  one built from the process id, and on Unix are readable by their owner only;
+  files already in the cache keep their permissions (MIK-11454).
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
   content" or a "vendor not implemented" line. With a CDP endpoint configured

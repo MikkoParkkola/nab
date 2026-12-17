@@ -531,7 +531,7 @@ enum Commands {
         /// Video file or URL to analyze
         video: String,
 
-        /// Skip visual analysis, transcription only
+        /// Treat the input as audio: skip extracting the audio track
         #[arg(long)]
         audio_only: bool,
 
