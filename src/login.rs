@@ -1423,6 +1423,162 @@ mod tests {
         assert!(!text.contains("hunter2"), "{text}");
     }
 
+    /// The refusal a login hop to `url` meets on `client`.
+    async fn login_hop_error(client: &AcceleratedClient, url: &str) -> anyhow::Error {
+        let mut target = SecretTarget {
+            login_url: url,
+            action_url: url.to_owned(),
+            content_type: "application/x-www-form-urlencoded",
+            transport: SecretTransport::of(url),
+        };
+        post_secret(client, &mut target, &[], "password=hunter2")
+            .await
+            .expect_err("this hop cannot succeed")
+    }
+
+    #[tokio::test]
+    async fn a_session_login_hop_is_refused_under_the_policy_the_session_is_given() {
+        // The session's own route is the environment's; its login hops take
+        // the policy handed in, as its ordinary requests do.
+        let entry = crate::session::build_transient_entry(None, None).unwrap();
+        let client = AcceleratedClient::from_session_with_policy(
+            &entry,
+            crate::ssrf::SsrfPolicy::deny_all(),
+        )
+        .unwrap();
+        crate::ssrf::test_lookup::register(
+            "private-s.mik11427.test",
+            std::time::Duration::ZERO,
+            vec!["10.0.0.9".parse().unwrap()],
+        );
+        for url in [
+            "http://10.0.0.5/session",
+            "http://private-s.mik11427.test/session",
+        ] {
+            let error = login_hop_error(&client, url).await;
+            assert!(format!("{error:#}").contains("denied range"), "{url}");
+        }
+        // The same words `nab fetch` gives the same address.
+        let literal = login_hop_error(&client, "http://10.0.0.5/session").await;
+        assert!(
+            format!("{literal:#}")
+                .contains("SSRF blocked: IP address 10.0.0.5 is in a denied range"),
+            "{literal:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_login_hop_is_judged_as_an_ordinary_request_on_the_same_client() {
+        // MIK-11427 HOP.1: the same client, policy and lookup answers refuse
+        // the same destination, on a request and on a login hop.
+        let client = AcceleratedClient::new_guarded(
+            crate::ssrf::SsrfPolicy::deny_all(),
+            crate::http_client::Redirects::Follow,
+            &crate::http_client::Route::Direct,
+        )
+        .unwrap();
+        crate::ssrf::test_lookup::register(
+            "private.mik11427.test",
+            std::time::Duration::ZERO,
+            vec!["10.0.0.9".parse().unwrap()],
+        );
+        for (url, denied) in [
+            ("http://127.0.0.1:9/session", "127.0.0.1"),
+            ("http://private.mik11427.test/session", "10.0.0.9"),
+        ] {
+            let ordinary = client
+                .request_safe(url, crate::http_client::SafeRequestOptions::default())
+                .await
+                .expect_err("an ordinary request is refused");
+            let login = login_hop_error(&client, url).await;
+            for error in [&ordinary, &login] {
+                let text = format!("{error:#}");
+                assert!(
+                    text.contains(denied) && text.contains("denied range"),
+                    "{url}: {text}"
+                );
+            }
+        }
+    }
+
+    /// A SOCKS5 server for one connection that answers the greeting, reads the
+    /// CONNECT request and sends back the destination host it was asked for
+    /// (the name, when the client sent a name), then refuses the connection.
+    fn socks_that_reports_the_host(
+        listener: std::net::TcpListener,
+    ) -> std::sync::mpsc::Receiver<String> {
+        use std::io::{Read, Write};
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut head = [0_u8; 2];
+            let mut methods = [0_u8; 255];
+            if stream.read_exact(&mut head).is_err()
+                || stream
+                    .read_exact(&mut methods[..usize::from(head[1])])
+                    .is_err()
+                || stream.write_all(&[5, 0]).is_err()
+            {
+                return;
+            }
+            let mut request = [0_u8; 4];
+            if stream.read_exact(&mut request).is_err() {
+                return;
+            }
+            let host = if request[3] == 3 {
+                let mut len = [0_u8; 1];
+                let mut name = [0_u8; 255];
+                if stream.read_exact(&mut len).is_err()
+                    || stream.read_exact(&mut name[..usize::from(len[0])]).is_err()
+                {
+                    return;
+                }
+                String::from_utf8_lossy(&name[..usize::from(len[0])]).into_owned()
+            } else {
+                format!("address type {}", request[3])
+            };
+            let _ = send.send(host);
+            let _ = stream.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        });
+        receive
+    }
+
+    #[tokio::test]
+    async fn a_login_hop_through_tor_checks_literals_and_resolves_no_name() {
+        // Tor resolves names itself: a private literal is refused here, a name
+        // is not looked up here but handed to the SOCKS proxy as a name.
+        let socks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_url = format!("socks5h://{}", socks.local_addr().unwrap());
+        let handed_over = socks_that_reports_the_host(socks);
+        let client = AcceleratedClient::new_guarded_tor_at(
+            crate::ssrf::SsrfPolicy::deny_all(),
+            crate::http_client::Redirects::Follow,
+            &socks_url,
+        )
+        .unwrap();
+        let lookups = crate::ssrf::test_lookup::register(
+            "onion.mik11427.test",
+            std::time::Duration::ZERO,
+            vec!["10.0.0.9".parse().unwrap()],
+        );
+
+        let literal = login_hop_error(&client, "http://10.0.0.5/session").await;
+        assert!(
+            format!("{literal:#}").contains("denied range"),
+            "{literal:#}"
+        );
+        let named = login_hop_error(&client, "http://onion.mik11427.test/session").await;
+        assert!(!format!("{named:#}").contains("denied"), "{named:#}");
+        assert_eq!(
+            handed_over.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok("onion.mik11427.test".to_owned()),
+            "the SOCKS proxy was handed the name"
+        );
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     /// A login of a named session whose host is a name that looks up to a
     /// private address, the lookup held at `gate`'s host. The hop is refused
     /// by the policy once the lookup answers.

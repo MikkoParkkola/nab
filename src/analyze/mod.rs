@@ -234,8 +234,6 @@ pub struct PipelineConfig {
     /// (`nab analyze` writes through `tempfile`); the default carries a random suffix
     /// so it never names a fixed, shared path, and nothing creates it.
     pub work_dir: PathBuf,
-    /// DGX Spark host for GPU offload
-    pub dgx_host: Option<String>,
 }
 
 impl Default for PipelineConfig {
@@ -247,7 +245,6 @@ impl Default for PipelineConfig {
             enable_diarization: true,
             vision_backend: VisionBackend::Local,
             work_dir: std::env::temp_dir().join(format!("nab_analyze-{}", uuid::Uuid::new_v4())),
-            dgx_host: None,
         }
     }
 }

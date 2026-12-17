@@ -79,6 +79,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and nothing else. In both, the progress lines and the response headers asked
   for with `-H` go to stderr, so stdout holds only the result. `full` is
   unchanged (MIK-11437).
+- `nab login` checks each step of a login against the same address rules as
+  `nab fetch`: the form page, the credential POST and every redirect after it.
+  A site on a private address now needs the same opt-in a fetch needs
+  (`NAB_SSRF_ALLOW_PRIVATE=1`, or an entry in `NAB_SSRF_ALLOWLIST`). A site on a
+  loopback or link-local address is refused with no opt-in, as it is for a
+  fetch (MIK-11427).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -114,6 +120,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   While diffing, the page is converted identically for every budget. Baselines
   that an older nab saved from a cut page are skipped once and replaced, so that
   one fetch shows no diff (MIK-11434).
+- On the CLI, `--diff` with a token budget now keeps the diff and the page
+  excerpt inside the budget together: the diff is printed first and the excerpt
+  gets what is left, down to nothing, which stderr reports as
+  `[truncated: shown 0 of M tokens]`. Before, each had the whole budget, so
+  stdout could carry about 1.6 times the figure given. An excerpt that goes to
+  a file with `-o`, and `--format json` (diff on stderr), keep the whole budget
+  (MIK-11434).
 - The token budget (`--max-output-tokens`, the MCP `max_tokens`) no longer puts
   its truncation notice inside the page text. The CLI prints
   `[truncated: shown N of M tokens]` on stderr, `--format json` adds
@@ -190,6 +203,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the store lock; the other two do not. Callers sharing a watch folder should
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
+
+### Removed
+
+- **Breaking, library:** the remote diarization and frame-analysis route is gone.
+  `Diarizer::new` and `VisionAnalyzer::new` no longer take a host
+  (`Diarizer::new()`, `VisionAnalyzer::new(backend)`), and
+  `nab::analyze::PipelineConfig` has no `dgx_host` field. The remote code copied
+  media to a shared host with `scp` under a name built from nab's process id,
+  which another user of that host could guess, and its vision half could not work
+  (its script broke under the remote shell's quoting). Nothing in nab called it
+  (MIK-11454).
+- **Breaking, command line:** `nab analyze --dgx`. The flag was documented as
+  reserved and did nothing; it is now refused as an unknown argument, and the
+  `analyze` help and manual page no longer mention DGX offloading.
 
 ### Fixed
 
@@ -306,6 +333,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when a read fails midway. The Python
   route now keeps the `HttpOnly` flag on cookies written by `browser_cookie3`
   (MIK-11441).
+- The image-text (OCR) cache no longer falls back to the fixed path
+  `/tmp/nab-ocr-cache` when nab cannot find a home or data directory, a name
+  another local user of a shared machine could create first. In that case the
+  default enricher (`FetchOcrEnricher::default()` and `with_max`) now runs
+  without an OCR cache and recognises each image again on
+  every fetch; `FetchOcrEnricher::new()` still returns an error. Cache files
+  written from now on are created through a temp file with a random name, not
+  one built from the process id, and on Unix are readable by their owner only;
+  files already in the cache keep their permissions (MIK-11454).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an
@@ -318,6 +354,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the LinkedIn feed reader, report the status and the size of a failed response
   and never its text, and the download URL appears only as scheme and host
   (MIK-11441).
+- `nab stream` looks a browser cookie up only for a stream whose host the
+  provider names as its own (today the Areena page hosts), and the native HLS
+  backend sends it only to the manifest's origin (scheme, host and port) on
+  every playlist, segment and redirect hop. The ffmpeg backend (and streamlink,
+  reachable through the library) no longer receive any cookie; none of the cookie
+  forms we tried kept it on one host. Before, every host they contacted got it,
+  and streamlink was handed the `--cookies` flag value as if it were a cookie.
+  A stream that carries the cookie refuses a redirect from https to http. A
+  DASH stream is recognised by its path extension, not by `.mpd` anywhere in the
+  URL.
+  A stream served from another host gets no login cookie, with a note on stderr,
+  so logged-in Yle playback may stop working: the logged-in stream path is
+  experimental and was not verified against the live service (MIK-11441).
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
   content" or a "vendor not implemented" line. With a CDP endpoint configured
@@ -528,6 +577,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer treats fields such as `referral_code` or `postcode` as an MFA
   challenge. Once a 307/308 redirect of the password submission reached
   HTTPS, the OTP is never sent over HTTP.
+- `nab login --save-session` no longer prints "Session saved". Saving a session
+  stores nothing yet, so the command now says on stderr that saving is not
+  implemented and that no session was saved; the login itself and the exit
+  status are unchanged (MIK-11455).
 - An X Article link (`x.com/i/article/ID`, also on `twitter.com`) no longer
   comes back as the empty logged-out page from MCP `fetch`, `fetch_batch` or
   `nab context`. On the local stdio server MCP `fetch` renders the Article

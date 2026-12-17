@@ -129,12 +129,15 @@ async fn login(cfg: &LoginConfig) -> Result<()> {
     };
     // A login the site rejected is a failed command: the message says why, and
     // no session is saved for it.
-    let lines = login_report(
+    let report = login_report(
         &result,
         cfg.save_session
             .then_some(|| login_flow.save_session(&cfg.url, cfg.save_session)),
     )?;
-    for line in lines {
+    for line in report.notes {
+        diag!("{line}");
+    }
+    for line in report.lines {
         outln!("{line}");
     }
 
@@ -183,22 +186,35 @@ async fn attempt(
     Ok((flow, result))
 }
 
+/// What a finished login says: `lines` for stdout, `notes` for stderr.
+#[derive(Debug)]
+struct LoginReport {
+    lines: Vec<String>,
+    notes: Vec<String>,
+}
+
 /// Runs the save step, then says what a finished login says, in order. A
 /// rejected login fails first: `save` is not run and no success line is
-/// produced for it.
+/// produced for it. Saving a session stores nothing yet, so the report never
+/// says one was saved: it says on stderr that nothing was.
 fn login_report(
     result: &nab::LoginResult,
     save: Option<impl FnOnce() -> Result<()>>,
-) -> Result<Vec<String>> {
+) -> Result<LoginReport> {
     ensure_login_succeeded(result)?;
-    let mut lines = Vec::new();
+    let mut notes = Vec::new();
     if let Some(save) = save {
         save()?;
-        lines.push("✅ Session saved".to_owned());
+        notes.push(
+            "--save-session: saving a session is not implemented yet; no session was saved"
+                .to_owned(),
+        );
     }
-    lines.push("\n✅ Login successful!".to_owned());
-    lines.push(format!("   Final URL: {}", plain_url(&result.final_url)));
-    Ok(lines)
+    let lines = vec![
+        "\n✅ Login successful!".to_owned(),
+        format!("   Final URL: {}", plain_url(&result.final_url)),
+    ];
+    Ok(LoginReport { lines, notes })
 }
 
 /// Fails with the login's own message unless the site accepted the login.
@@ -332,23 +348,44 @@ mod tests {
         assert!(error.to_string().contains("Login rejected"), "{error}");
         assert!(!saved.get(), "no session is saved for a failed login");
 
-        let lines = login_report(&result(true, "Authenticated"), Some(save)).expect("accepted");
+        let report = login_report(&result(true, "Authenticated"), Some(save)).expect("accepted");
         assert!(saved.get());
         let success = [
             "\n✅ Login successful!",
             "   Final URL: https://site.example/home",
         ];
-        assert_eq!(lines, ["✅ Session saved", success[0], success[1]]);
+        assert_eq!(report.lines, success);
 
-        // Without --save-session nothing is saved and no saved line appears.
+        // Without --save-session nothing is saved and no note appears.
         let none: Option<fn() -> Result<()>> = None;
-        let lines = login_report(&result(true, "Authenticated"), none).expect("accepted");
-        assert_eq!(lines, success);
+        let report = login_report(&result(true, "Authenticated"), none).expect("accepted");
+        assert_eq!(report.lines, success);
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
 
         // A save that fails fails the command: no success report follows it.
         let failing = || -> Result<()> { anyhow::bail!("disk full") };
         let error = login_report(&result(true, "Authenticated"), Some(failing))
             .expect_err("a failed save must fail");
         assert!(error.to_string().contains("disk full"), "{error}");
+    }
+
+    /// MIK-11455: saving a session is not implemented (`LoginFlow::save_session`
+    /// stores nothing), so the command must never claim a saved session.
+    #[test]
+    fn a_login_never_claims_a_saved_session_while_saving_stores_nothing() {
+        let stub = || Ok(());
+        let report = login_report(&result(true, "Authenticated"), Some(stub)).expect("accepted");
+        assert!(
+            !report
+                .lines
+                .iter()
+                .any(|line| line.contains("Session saved")),
+            "{:?}",
+            report.lines
+        );
+        assert_eq!(
+            report.notes,
+            ["--save-session: saving a session is not implemented yet; no session was saved"]
+        );
     }
 }

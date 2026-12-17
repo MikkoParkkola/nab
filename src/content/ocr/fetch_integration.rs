@@ -77,7 +77,8 @@ const OCR_STAGE_BUDGET: Duration = Duration::from_secs(3);
 /// ```
 pub struct FetchOcrEnricher {
     engine: Arc<dyn OcrEngine>,
-    cache_dir: PathBuf,
+    /// `None`: no cache (every image is recognised afresh).
+    cache_dir: Option<PathBuf>,
     max_per_page: usize,
 }
 
@@ -100,17 +101,16 @@ impl FetchOcrEnricher {
             .with_context(|| format!("create OCR cache dir {}", cache_dir.display()))?;
         Ok(Self {
             engine: Arc::from(default_engine()),
-            cache_dir,
+            cache_dir: Some(cache_dir),
             max_per_page: MAX_IMAGES_PER_PAGE,
         })
     }
 
     /// Create with a custom `max_per_page` limit (for testing / caller override).
     pub fn with_max(max_per_page: usize) -> Self {
-        let cache_dir = default_cache_dir().unwrap_or_else(|_| PathBuf::from("/tmp/nab-ocr-cache"));
         Self {
             engine: Arc::from(default_engine()),
-            cache_dir,
+            cache_dir: cache_dir_choice(default_cache_dir()),
             max_per_page,
         }
     }
@@ -123,7 +123,7 @@ impl FetchOcrEnricher {
     ) -> Self {
         Self {
             engine,
-            cache_dir,
+            cache_dir: Some(cache_dir),
             max_per_page,
         }
     }
@@ -223,10 +223,13 @@ impl FetchOcrEnricher {
         }
 
         let hash = hex_sha256(&bytes);
-        let cache_path = self.cache_dir.join(format!("{hash}.txt"));
+        let cache_path = self
+            .cache_dir
+            .as_ref()
+            .map(|dir| dir.join(format!("{hash}.txt")));
 
         // Cache hit?
-        if let Some(cached) = read_cache(&cache_path) {
+        if let Some(cached) = cache_path.as_deref().and_then(read_cache) {
             self.write_url_ref(url, &hash);
             return Ok(Some(cached));
         }
@@ -241,24 +244,27 @@ impl FetchOcrEnricher {
         let text = result.text;
 
         // Persist to cache regardless of whether text is empty.
-        match write_atomic(&cache_path, text.as_bytes()) {
-            Ok(()) => self.write_url_ref(url, &hash),
-            Err(e) => tracing::debug!("OCR cache write failed for {hash}: {e}"),
+        if let Some(cache_path) = &cache_path {
+            match write_atomic(cache_path, text.as_bytes()) {
+                Ok(()) => self.write_url_ref(url, &hash),
+                Err(e) => tracing::debug!("OCR cache write failed for {hash}: {e}"),
+            }
         }
 
         Ok(Some(text))
     }
 
-    fn url_ref_path(&self, url: &str) -> PathBuf {
+    fn url_ref_path(&self, url: &str) -> Option<PathBuf> {
         self.cache_dir
-            .join(format!("url-{}.ref", hex_sha256(url.as_bytes())))
+            .as_ref()
+            .map(|dir| dir.join(format!("url-{}.ref", hex_sha256(url.as_bytes()))))
     }
 
     /// Text for `url` via its pointer file, or `None` (missing, expired,
     /// malformed, or its text file gone or stale). Never errors: the caller
     /// then takes the normal download path.
     fn read_url_ref(&self, url: &str) -> Option<String> {
-        let path = self.url_ref_path(url);
+        let path = self.url_ref_path(url)?;
         let meta = std::fs::metadata(&path).ok()?;
         // A ref is exactly 64 bytes; check before reading anything.
         if !meta.is_file() || meta.len() != 64 {
@@ -275,28 +281,32 @@ impl FetchOcrEnricher {
         if !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        read_cache(&self.cache_dir.join(format!("{hash}.txt")))
+        read_cache(&self.cache_dir.as_ref()?.join(format!("{hash}.txt")))
     }
 
     /// Point `url` at the content hash whose text is already on disk.
     fn write_url_ref(&self, url: &str, hash: &str) {
-        if let Err(e) = write_atomic(&self.url_ref_path(url), hash.as_bytes()) {
+        let Some(path) = self.url_ref_path(url) else {
+            return;
+        };
+        if let Err(e) = write_atomic(&path, hash.as_bytes()) {
             tracing::debug!("OCR URL ref write failed: {e}");
         }
     }
 }
 
 /// Write `bytes` to `path` through a same-directory temp file and a rename, so
-/// a concurrent reader never sees a half-written file.
+/// a concurrent reader never sees a half-written file. The temp file has a random
+/// name and is created exclusively, so no one can pre-place a file or link at it.
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
-    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+    use std::io::Write as _;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(path).map(|_| ()).map_err(|e| e.error)
 }
 
 // ─── Image candidate extraction ───────────────────────────────────────────────
@@ -491,6 +501,14 @@ fn default_cache_dir() -> Result<PathBuf> {
         .or_else(dirs::home_dir)
         .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?;
     Ok(base.join("nab/cache/ocr"))
+}
+
+/// The cache directory to use, given what [`default_cache_dir`] found. Without a
+/// home directory there is no cache: a fixed path in the shared temp directory
+/// could be created first by another local user, and recognising each image
+/// again costs only time.
+fn cache_dir_choice(found: Result<PathBuf>) -> Option<PathBuf> {
+    found.ok()
 }
 
 /// Read from cache if the file exists and is younger than `CACHE_TTL_SECS`.
@@ -1122,6 +1140,70 @@ mod tests {
         let result = read_cache(&path);
         // THEN content is returned
         assert_eq!(result.as_deref(), Some("recognized text"));
+    }
+
+    // ── no shared or guessable paths (MIK-11454) ─────────────────────────────
+
+    /// Without a home directory there is no cache: never a fixed path in the
+    /// shared temp directory, which another local user could create first.
+    #[test]
+    fn no_default_cache_dir_means_no_cache_not_a_shared_path() {
+        let found: Result<PathBuf> = Err(anyhow::anyhow!("cannot determine home directory"));
+        assert_eq!(cache_dir_choice(found), None);
+    }
+
+    #[test]
+    fn a_found_cache_dir_is_used_as_it_is() {
+        let dir = PathBuf::from("/home/u/.local/share/nab/cache/ocr");
+        assert_eq!(cache_dir_choice(Ok(dir.clone())), Some(dir));
+    }
+
+    /// With no cache every fetch downloads and recognises again, and still works.
+    #[tokio::test]
+    async fn an_enricher_without_a_cache_still_recognises_every_time() {
+        let (addr, http_hits) = spawn_counting_server().await;
+        let url = format!("http://{addr}/a.png");
+        let engine_calls: Count = Arc::default();
+        let enricher = FetchOcrEnricher {
+            engine: Arc::new(CountingEngine {
+                calls: Arc::clone(&engine_calls),
+                text: "hello",
+                stall: false,
+            }),
+            cache_dir: None,
+            max_per_page: MAX_IMAGES_PER_PAGE,
+        };
+        let client = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+            .no_proxy()
+            .build()
+            .expect("client");
+        let html = format!(r#"<img src="{url}" alt="">"#);
+        for _ in 0..2 {
+            let got = enricher
+                .enrich_images(&html, "http://unused.invalid/", &client)
+                .await;
+            assert_eq!(got.get(&url).map(String::as_str), Some("hello"));
+        }
+        assert_eq!((count(&http_hits), count(&engine_calls)), (2, 2));
+    }
+
+    /// The temp file of an atomic write has a name nobody can predict: a symlink
+    /// planted at every name the process id could have produced must not redirect
+    /// the write.
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_ignores_planted_process_id_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("x.txt");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").expect("victim");
+        for seq in 0..256 {
+            let planted = target.with_extension(format!("tmp{}-{seq}", std::process::id()));
+            std::os::unix::fs::symlink(&victim, planted).expect("plant");
+        }
+        write_atomic(&target, b"new").expect("write");
+        assert_eq!(std::fs::read_to_string(&victim).expect("victim"), "keep");
+        assert_eq!(std::fs::read_to_string(&target).expect("target"), "new");
     }
 
     // ── real Vision engine (MIK-11285) ───────────────────────────────────────

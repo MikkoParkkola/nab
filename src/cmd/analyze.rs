@@ -12,8 +12,6 @@ pub struct AnalyzeConfig {
     pub diarize: bool,
     pub format: AnalyzeOutputFormat,
     pub output: Option<PathBuf>,
-    /// Reserved for Phase 3 DGX Spark offload support.
-    pub dgx: bool,
     /// Reserved for Phase 4 Claude Vision API integration.
     pub api_key: Option<String>,
     /// Optional BCP-47 language hint (e.g. `"fi"`, `"en"`, `"zh"`).
@@ -31,8 +29,8 @@ const AUDIO_EXTENSIONS: &[&str] = &[".wav", ".mp3", ".flac", ".m4a", ".aac", ".o
 
 pub async fn cmd_analyze(cfg: &AnalyzeConfig) -> Result<()> {
     use nab::analyze::{AudioExtractor, TranscribeOptions, default_backend};
-    // dgx and api_key are reserved for Phase 3/4 — suppress lint until then.
-    let _ = (cfg.dgx, cfg.api_key.as_deref());
+    // api_key is reserved for Phase 4 — suppress lint until then.
+    let _ = cfg.api_key.as_deref();
 
     if cfg.active_reading {
         diag!(
