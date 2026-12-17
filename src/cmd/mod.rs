@@ -113,6 +113,12 @@ pub(crate) fn notice_lines(notices: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// One notice as one printable line.
+///
+/// EDIT BOTH TOGETHER: the same rule is `clean_notice` in
+/// `src/bin/mcp_server/structured.rs` (a separate binary crate that cannot
+/// reach this one). Both test modules run the same case table; change a case
+/// in one and the other turns red.
 #[cfg(feature = "task")]
 fn one_clean_line(text: &str) -> String {
     let kept: String = text
@@ -128,6 +134,28 @@ fn one_clean_line(text: &str) -> String {
         })
         .collect();
     kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(all(test, feature = "task"))]
+mod notice_line_tests {
+    use super::one_clean_line;
+
+    /// The same table is in `notice_tests` of `src/bin/mcp_server/structured.rs`.
+    const CASES: [(&str, &str); 6] = [
+        ("a\nb", "a b"),
+        ("x\u{1b}[31m", "x[31m"),
+        ("\u{202E}\u{0007}", ""),
+        ("  a \t b  ", "a b"),
+        ("a\u{200E}b", "ab"),
+        ("a\u{0085}b", "a b"),
+    ];
+
+    #[test]
+    fn a_notice_is_one_clean_line_for_every_case_of_the_shared_table() {
+        for (input, expected) in CASES {
+            assert_eq!(one_clean_line(input), expected, "input {input:?}");
+        }
+    }
 }
 
 /// Extract the host/domain from a URL, returning an empty string on failure.
