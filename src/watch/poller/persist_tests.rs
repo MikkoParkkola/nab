@@ -349,3 +349,77 @@ fn only_one_of_two_overlapping_robots_outcomes_reports() {
         second.event
     );
 }
+
+/// MIK-11423.STORE.5: a watch holding one old snapshot (body on disk) that keeps
+/// at most one; returns it with the old body's name.
+fn watch_with_old_body(mgr: &WatchManager, id: &str) -> (Watch, String) {
+    let old = b"old page text";
+    let hash = crate::watch::diff::sha256_hex(old);
+    let mut w = watch(id);
+    w.options.max_snapshots = 1;
+    w.snapshots.push(crate::watch::types::WatchSnapshot {
+        sha256: hash.clone(),
+        captured_at: OffsetDateTime::now_utc(),
+        size: old.len(),
+    });
+    let mut budget = crate::watch::store::Budget::new(std::time::Duration::from_secs(1));
+    let mut txn = mgr.store.begin(&mut budget).unwrap();
+    txn.write_body(&hash, old).unwrap();
+    (w, hash)
+}
+
+/// Commit a changed-page poll of `w` (started from `version`) through the
+/// store, as the manager does.
+fn commit_changed_poll(mgr: &WatchManager, w: &Watch, version: String) {
+    let mut polled = changed(w.clone(), &mgr.store.dir().join("snapshots"));
+    polled.version = version;
+    let mut budget = crate::watch::store::Budget::new(std::time::Duration::from_secs(1));
+    let written = polled.write(&mgr.store, &mut budget).unwrap();
+    assert!(matches!(written, Written::Saved), "the poll did not save");
+}
+
+/// A poll that prunes a snapshot leaves its body on disk only while a watch
+/// names it: with none left, the body goes without any watch being removed.
+#[test]
+fn a_poll_that_prunes_a_snapshot_collects_its_body() {
+    let (mgr, _dir) = manager();
+    let (w, old_hash) = watch_with_old_body(&mgr, "prune0001");
+    let mut budget = crate::watch::store::Budget::new(std::time::Duration::from_secs(1));
+    let version = mgr
+        .store
+        .begin(&mut budget)
+        .unwrap()
+        .create(&w, None)
+        .unwrap();
+
+    commit_changed_poll(&mgr, &w, version);
+
+    let snapshots = mgr.store.dir().join("snapshots");
+    assert!(
+        !snapshots.join(&old_hash).exists(),
+        "the pruned body is still on disk"
+    );
+    assert_eq!(snapshot_files(&snapshots), 1, "only the new body stays");
+}
+
+/// The pruned body stays while another watch of the same folder still names it.
+#[test]
+fn a_pruned_body_another_watch_names_stays() {
+    let (mgr, _dir) = manager();
+    let (w, old_hash) = watch_with_old_body(&mgr, "prune0002");
+    let mut other = w.clone();
+    other.id = "prune0003".to_owned();
+    let mut budget = crate::watch::store::Budget::new(std::time::Duration::from_secs(1));
+    let mut txn = mgr.store.begin(&mut budget).unwrap();
+    let version = txn.create(&w, None).unwrap();
+    txn.create(&other, None).unwrap();
+    drop(txn);
+
+    commit_changed_poll(&mgr, &w, version);
+
+    let snapshots = mgr.store.dir().join("snapshots");
+    assert!(
+        snapshots.join(&old_hash).exists(),
+        "a body another watch names was collected"
+    );
+}
