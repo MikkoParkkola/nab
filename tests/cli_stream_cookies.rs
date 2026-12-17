@@ -172,6 +172,18 @@ fn redirect(location: &str) -> Vec<u8> {
 /// Run `nab stream --native --cookies chrome <manifest>` over a profile seeded
 /// with a cookie for each of `hosts`, through `site`'s proxy.
 fn run(site: &Site, hosts: &[&str], manifest: &str) -> (Output, SqliteLog) {
+    run_with(site, hosts, manifest, "--native", false)
+}
+
+/// As [`run`] with the backend flag chosen. `shim_only_path` leaves the child
+/// no PATH but the `sqlite3` shim, so no external tool (ffmpeg) can start.
+fn run_with(
+    site: &Site,
+    hosts: &[&str],
+    manifest: &str,
+    backend: &str,
+    shim_only_path: bool,
+) -> (Output, SqliteLog) {
     let profile = TempDir::new().unwrap();
     seed_chrome(profile.path(), hosts);
     let log = SqliteLog::new();
@@ -179,11 +191,16 @@ fn run(site: &Site, hosts: &[&str], manifest: &str) -> (Output, SqliteLog) {
     for var in PROXY_ENV_VARS {
         child.env_remove(var);
     }
+    let path = if shim_only_path {
+        OsString::from(log.dir.path())
+    } else {
+        log.path()
+    };
     let output = child
         .env("HTTP_PROXY", site.bench.url())
         .env("NAB_KEYCHAIN_INTERACTION", "never")
-        .env("PATH", log.path())
-        .args(["stream", "--native", "--cookies", "chrome", manifest])
+        .env("PATH", path)
+        .args(["stream", backend, "--cookies", "chrome", manifest])
         .timeout(Duration::from_secs(120))
         .output()
         .expect("run nab");
@@ -280,6 +297,43 @@ fn native_sends_the_cookie_only_to_the_manifest_origin() {
     assert!(
         !queries.contains(OTHER_HOST),
         "no other host is looked up: {queries}"
+    );
+}
+
+/// A manifest URL with `.mpd` only in its query is HLS: `--native` is honoured
+/// and the cookie goes to the manifest origin, with no DASH notice.
+/// RED before: the substring test sends it to ffmpeg and prints the DASH notice.
+#[test]
+fn an_hls_url_with_mpd_in_its_query_stays_native() {
+    let segment = format!("http://{YLE_HOST}/v/s1.ts");
+    let site = playlist_site(&[&segment]);
+    let url = format!("http://{YLE_HOST}/v/index.m3u8?ref=a.mpd");
+    let (output, _log) = run(&site, &[YLE_HOST], &url);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("DASH"), "{}", stderr(&output));
+    let hits = site.at(YLE_HOST, "/v/index.m3u8?ref=a.mpd");
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].cookie, SECRET);
+}
+
+/// With ffmpeg chosen the cookie would be discarded, so the browser profile is
+/// not read at all; the user is told why. The child's PATH holds only the
+/// sqlite3 shim, so ffmpeg cannot start and nothing leaves the machine.
+/// RED before: the profile is read first and the result thrown away.
+#[test]
+fn choosing_ffmpeg_reads_no_cookie() {
+    let site = playlist_site(&[]);
+    let url = format!("http://{YLE_HOST}/v/index.m3u8");
+    let (output, log) = run_with(&site, &[YLE_HOST], &url, "--ffmpeg", true);
+    assert!(
+        stderr(&output).contains("logged-in streams need the native backend"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !log.queries().contains(YLE_HOST),
+        "the profile was read: {}",
+        log.queries()
     );
 }
 

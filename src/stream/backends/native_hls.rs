@@ -49,6 +49,13 @@ impl<'a> ScopedHeaders<'a> {
         }
     }
 
+    /// Whether any request of this stream can carry a cookie: a manifest that
+    /// parses and a `Cookie` entry in any case.
+    // RED stub (MIK-11441 1b-3): the real check lands with the fix.
+    fn carries_cookie(&self) -> bool {
+        false
+    }
+
     fn apply(&self, mut req: RequestBuilder, url: &str) -> RequestBuilder {
         let cookie_ok = self
             .manifest
@@ -618,6 +625,20 @@ mod tests {
             let none = built(&broken, "https://areena.yle.fi/v/a.ts");
             assert_eq!(none.headers().len(), 1, "{name}: {:?}", none.headers());
         }
+    }
+
+    /// A stream uses the downgrade-refusing client only when a cookie can go
+    /// out: not without a Cookie entry, not with a manifest that does not parse.
+    /// RED before: the stub always says no.
+    #[test]
+    fn a_stream_carries_a_cookie_only_with_an_entry_and_a_manifest() {
+        let mut with = HashMap::new();
+        with.insert("cookie".to_string(), "sid=1".to_string());
+        let mut without = HashMap::new();
+        without.insert("Referer".to_string(), "https://a.test".to_string());
+        assert!(ScopedHeaders::new("https://a.test/m.m3u8", &with).carries_cookie());
+        assert!(!ScopedHeaders::new("https://a.test/m.m3u8", &without).carries_cookie());
+        assert!(!ScopedHeaders::new("not a url", &with).carries_cookie());
     }
 
     #[test]

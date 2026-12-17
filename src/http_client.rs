@@ -341,6 +341,12 @@ fn environment_proxy_hosts() -> Vec<String> {
         .collect()
 }
 
+/// Whether a redirect hop leaves https for http.
+// RED stub (MIK-11441 1b-3): the real check lands with the fix.
+pub(crate) fn is_https_to_http(_previous: &Url, _next: &Url) -> bool {
+    false
+}
+
 /// The SSRF guard a client is built with: the resolver that vets every
 /// connection and the check on every redirect hop.
 #[derive(Clone)]
@@ -2764,6 +2770,27 @@ fn loopback_redirect_allowed_for_tests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MIK-11441 1b-3: a hop that leaves https for http is refused when the
+    /// client carries a browser cookie (the HTTP client keeps `Cookie` when the
+    /// host and the explicit port stay the same). RED before: the stub says no.
+    #[test]
+    fn a_scheme_downgrade_hop_is_detected() {
+        let url = |s: &str| Url::parse(s).unwrap();
+        for (from, to, expect) in [
+            ("https://h.test:8080/a", "http://h.test:8080/b", true),
+            ("https://h.test/a", "http://h.test/b", true),
+            ("https://h.test/a", "https://h.test/b", false),
+            ("http://h.test/a", "http://h.test/b", false),
+            ("http://h.test/a", "https://h.test/b", false),
+        ] {
+            assert_eq!(
+                is_https_to_http(&url(from), &url(to)),
+                expect,
+                "{from} {to}"
+            );
+        }
+    }
 
     #[test]
     fn prefix_truncation_note_brackets_the_note_or_leaves_text_alone() {
