@@ -45,6 +45,7 @@ pub(super) struct RichCookieRow {
     pub(super) samesite: i64,
 }
 
+/// Whether the `cookies` table has the partition column (`top_frame_site_key`,
 // ─── DB interaction ───────────────────────────────────────────────────────────
 
 /// Copy the browser cookie database to a temp directory (avoids locking issues).
@@ -187,6 +188,9 @@ pub(super) struct ScopedRow {
     pub(super) expires_utc: i64,
     pub(super) is_secure: bool,
     pub(super) creation_utc: i64,
+    pub(super) is_httponly: bool,
+    /// Chromium `samesite`: `-1` unspecified.
+    pub(super) samesite: i64,
 }
 
 /// Whether the `cookies` table has the partition column (`top_frame_site_key`,
@@ -241,7 +245,8 @@ pub(super) fn query_cookie_db_scoped(
     // Order matters: parse_scoped_rows reads columns positionally.
     let query = format!(
         "SELECT name, value, hex(encrypted_value), host_key, path, expires_utc, \
-         is_secure, creation_utc, {partition} FROM cookies WHERE {conditions}"
+         is_secure, creation_utc, {partition}, is_httponly, samesite \
+         FROM cookies WHERE {conditions}"
     );
     let temp_db_str = temp_db
         .to_str()
@@ -275,7 +280,7 @@ pub(super) fn parse_scoped_rows(stdout: &str) -> (Vec<ScopedRow>, usize) {
         .lines()
         .filter_map(|line| {
             seen += 1;
-            let parts: Vec<&str> = line.splitn(9, '\t').collect();
+            let parts: Vec<&str> = line.splitn(11, '\t').collect();
             let [
                 name,
                 value,
@@ -286,6 +291,8 @@ pub(super) fn parse_scoped_rows(stdout: &str) -> (Vec<ScopedRow>, usize) {
                 secure,
                 created,
                 partition,
+                httponly,
+                samesite,
             ] = parts[..]
             else {
                 return None;
@@ -308,6 +315,10 @@ pub(super) fn parse_scoped_rows(stdout: &str) -> (Vec<ScopedRow>, usize) {
                 expires_utc,
                 is_secure,
                 creation_utc: created.trim().parse::<i64>().ok()?,
+                // Neither decides where a cookie may go: a bad value reads as
+                // "not HttpOnly" and "unspecified".
+                is_httponly: httponly == "1",
+                samesite: samesite.trim().parse().unwrap_or(-1),
             })
         })
         .collect();
@@ -320,8 +331,8 @@ pub(super) fn parse_partitioned_keys(stdout: &str) -> Vec<super::python_route::M
     stdout
         .lines()
         .filter_map(|line| {
-            let parts: Vec<&str> = line.splitn(9, '\t').collect();
-            let [name, _, _, host_key, path, _, _, _, partition] = parts[..] else {
+            let parts: Vec<&str> = line.splitn(11, '\t').collect();
+            let [name, _, _, host_key, path, _, _, _, partition, _, _] = parts[..] else {
                 return None;
             };
             (!partition.trim().is_empty())
@@ -612,6 +623,8 @@ fn scoped_cookie(row: ScopedRow, value: String) -> super::scope::ScopedCookie {
         expires_utc: row.expires_utc,
         is_secure: row.is_secure,
         creation_utc: row.creation_utc,
+        is_httponly: row.is_httponly,
+        samesite: row.samesite,
     }
 }
 
@@ -674,12 +687,12 @@ mod tests {
 
     #[test]
     fn scoped_rows_drop_what_cannot_be_sent_and_count_what_was_seen() {
-        let stdout = "ok\tv\t\t.h\t/\t0\t0\t5\t\n\
-                      part\tv\t\t.h\t/\t0\t0\t5\thttps://top.example\n\
-                      flag\tv\t\t.h\t/\t0\t7\t5\t\n\
-                      exp\tv\t\t.h\t/\tx\t0\t5\t\n\
-                      neg\tv\t\t.h\t/\t-1\t0\t5\t\n\
-                      made\tv\t\t.h\t/\t0\t0\tz\t\n\
+        let stdout = "ok\tv\t\t.h\t/\t0\t0\t5\t\t1\t2\n\
+                      part\tv\t\t.h\t/\t0\t0\t5\thttps://top.example\t0\t-1\n\
+                      flag\tv\t\t.h\t/\t0\t7\t5\t\t0\t-1\n\
+                      exp\tv\t\t.h\t/\tx\t0\t5\t\t0\t-1\n\
+                      neg\tv\t\t.h\t/\t-1\t0\t5\t\t0\t-1\n\
+                      made\tv\t\t.h\t/\t0\t0\tz\t\t0\t-1\n\
                       short\tv\t\t.h\t/\n";
         let (rows, seen) = parse_scoped_rows(stdout);
         assert_eq!(seen, 7);
@@ -687,6 +700,10 @@ mod tests {
         assert_eq!(rows[0].name, "ok");
         assert!(!rows[0].is_secure);
         assert_eq!(rows[0].creation_utc, 5);
+        assert!(rows[0].is_httponly);
+        assert_eq!(rows[0].samesite, 2);
+        let keys = parse_partitioned_keys(stdout);
+        assert_eq!(keys.len(), 1);
     }
 
     #[test]

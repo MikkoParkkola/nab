@@ -56,6 +56,7 @@ pub(super) struct PythonCookie {
     domain: Option<String>,
     path: Option<String>,
     secure: Option<bool>,
+    http_only: Option<bool>,
     expires: Option<f64>,
     domain_specified: Option<bool>,
     domain_initial_dot: Option<bool>,
@@ -98,6 +99,9 @@ impl PythonCookie {
             expires_utc: expiry_to_chromium(self.expires)?,
             is_secure: self.secure.unwrap_or(true),
             creation_utc: order,
+            is_httponly: self.http_only.unwrap_or(false),
+            // browser_cookie3 does not report SameSite.
+            samesite: -1,
         })
     }
 }
@@ -285,6 +289,8 @@ mod tests {
             expires_utc: 0,
             is_secure: false,
             creation_utc: 1,
+            is_httponly: false,
+            samesite: -1,
         }
     }
 

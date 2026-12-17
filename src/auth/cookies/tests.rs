@@ -1090,6 +1090,8 @@ fn scoped_decrypt_counts_the_rows_it_could_not_decrypt() {
         expires_utc: 0,
         is_secure: false,
         creation_utc: 1,
+        is_httponly: false,
+        samesite: -1,
     };
     let rows = vec![row("plain", "v", &[]), row("sealed", "", b"v10abc")];
     // No key: the plaintext row stays, the encrypted row comes back scope-only.
@@ -1159,6 +1161,8 @@ fn the_three_readers_share_one_decrypt_policy() {
                     expires_utc: 0,
                     is_secure: false,
                     creation_utc: 1,
+                    is_httponly: false,
+                    samesite: -1,
                 })
                 .collect(),
             key,
