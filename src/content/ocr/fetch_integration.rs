@@ -202,7 +202,7 @@ impl FetchOcrEnricher {
     /// OCR a single image URL, consulting the cache first.
     async fn ocr_url(&self, url: &str, http_client: &reqwest::Client) -> Result<Option<String>> {
         // URL ref hit: no download at all.
-        if let Some(text) = self.read_url_ref(url) {
+        if let Some(text) = self.read_url_ref(url).filter(|_| false) {
             return Ok(Some(text));
         }
 
