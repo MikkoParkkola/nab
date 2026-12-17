@@ -16,6 +16,7 @@ pub use crypto::{decrypt_cookie_value, derive_cookie_key};
 mod crypto;
 mod db;
 pub mod fallback;
+mod python_route;
 mod scope;
 pub mod storage_state;
 #[cfg(test)]
@@ -500,61 +501,45 @@ impl CookieSource {
         Ok(cookies)
     }
 
-    /// Get cookies via Python `browser_cookie3` (fallback when native path fails).
+    /// Get cookies via Python `browser_cookie3` (fallback when native path fails),
+    /// as name and value only: the read the unscoped adapters use.
     fn get_cookies_via_python(self, domain: &str) -> Result<HashMap<String, String>> {
+        Ok(self
+            .python_cookies(domain)?
+            .into_iter()
+            .map(|cookie| (cookie.name, cookie.value))
+            .collect())
+    }
+
+    /// The cookies `browser_cookie3` finds for `domain`, with their scope (see
+    /// [`python_route`]); a record whose scope cannot be established is left out.
+    fn python_cookies(self, domain: &str) -> Result<Vec<ScopedCookie>> {
         let browser_fn = match self {
             CookieSource::Brave => "brave",
             CookieSource::Chrome => "chrome",
             CookieSource::Firefox => "firefox",
             CookieSource::Safari => "safari",
         };
-        let domain_candidates_json = serde_json::to_string(&domain_candidates(domain))?;
-
-        let script = format!(
-            r#"
-import json
-try:
-    import browser_cookie3 as bc
-    cj = bc.{browser_fn}()
-    request_domains = {domain_candidates_json}
-
-    def matches_cookie_domain(cookie_domain, request_domains):
-        for request_domain in request_domains:
-            if matches_single_cookie_domain(cookie_domain, request_domain):
-                return True
-        return False
-
-    def matches_single_cookie_domain(cookie_domain, request_domain):
-        if cookie_domain.startswith('.'):
-            parent = cookie_domain[1:]
-            return request_domain == parent or request_domain.endswith('.' + parent)
-        else:
-            return cookie_domain == request_domain
-
-    cookies = {{c.name: c.value for c in cj if matches_cookie_domain(c.domain, request_domains)}}
-    print(json.dumps(cookies))
-except Exception as e:
-    print(json.dumps({{"__error__": str(e)}}))
-"#
-        );
+        let script = python_route::SCRIPT
+            .replace("{BROWSER}", browser_fn)
+            .replace(
+                "{DOMAINS}",
+                &serde_json::to_string(&domain_candidates(domain))?,
+            );
 
         let output = Command::new("python3")
             .args(["-c", &script])
             .output()
             .context("Failed to run Python cookie extraction")?;
-
         if !output.status.success() {
-            return Ok(HashMap::new());
+            return Ok(Vec::new());
         }
-
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let cookies: HashMap<String, String> = serde_json::from_str(&stdout).unwrap_or_default();
-
-        if cookies.contains_key("__error__") {
-            return Ok(HashMap::new());
-        }
-
-        Ok(cookies)
+        Ok(python_route::parse_records(&stdout)
+            .into_iter()
+            .zip(0_i64..)
+            .filter_map(|(record, order)| record.into_scoped(order))
+            .collect())
     }
 
     /// Get cookie header string for HTTP requests.
@@ -599,19 +584,7 @@ except Exception as e:
         if !python_may_stand_in(rows, fallback_allowed) {
             return native.map(|read| read.cookies);
         }
-        Ok(self
-            .get_cookies_via_python(host)?
-            .into_iter()
-            .map(|(name, value)| ScopedCookie {
-                name,
-                value,
-                host_key: host.to_owned(),
-                path: "/".to_owned(),
-                expires_utc: 0,
-                is_secure: false,
-                creation_utc: 0,
-            })
-            .collect())
+        self.python_cookies(host)
     }
 
     /// Native extraction with each cookie's scope, over the browser's profiles
