@@ -603,3 +603,65 @@ fn the_merge_recovers_unique_matches_and_counts_the_drops() {
         assert!(!run.stderr.contains(value), "a value reached stderr");
     }
 }
+
+/// `nab cookies export` over a seeded Chromium profile with `shims` first on the
+/// child's PATH; returns the exported text.
+#[cfg(not(target_os = "macos"))]
+fn export_with(profile: &TempDir, shims: &Shims, format: &str) -> String {
+    let out = profile.path().join(format!("export.{format}"));
+    let output = nab_in(profile)
+        .env("PATH", shims.path())
+        .args(["cookies", "export", ORIGIN_HOST, "--cookies", "chrome"])
+        .args(["--format", format])
+        .arg("--output")
+        .arg(&out)
+        .timeout(Duration::from_secs(150))
+        .output()
+        .expect("run nab");
+    assert!(output.status.success(), "nab failed: {output:?}");
+    std::fs::read_to_string(&out).unwrap_or_default()
+}
+
+/// A store with a readable partitioned row beside an ordinary row no key opens:
+/// the export recovers the ordinary value through the merge and never brings
+/// the partitioned one back, even though Python reports both. Both formats.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_partitioned_row_beside_a_sealed_row_is_not_exported() {
+    let profile = TempDir::new().unwrap();
+    seed_chrome(
+        profile.path(),
+        &[
+            Row {
+                value: "hidden-value-9",
+                top_frame_site_key: "https://top.example",
+                ..Row::plain("hide")
+            },
+            Row {
+                value: "",
+                encrypted_hex: "763130aabbccddeeff",
+                ..Row::plain("ord")
+            },
+        ],
+    );
+    let shims = Shims::new();
+    shims.python_prints(&format!(
+        "[{}]",
+        [
+            record("hide", "hidden-value-9", "/", false, None),
+            record("ord", "ordval-9", "/", false, None),
+        ]
+        .join(",")
+    ));
+    for format in ["netscape", "playwright"] {
+        let text = export_with(&profile, &shims, format);
+        assert!(
+            !text.contains("hidden-value-9"),
+            "{format}: a partitioned row was exported"
+        );
+        assert!(
+            text.contains("ordval-9"),
+            "{format}: the ordinary value is recovered: {text}"
+        );
+    }
+}

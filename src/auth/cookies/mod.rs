@@ -326,15 +326,31 @@ impl CookieSource {
 
     /// The cookies `browser_cookie3` finds for `domain`, with their scope (see
     /// [`python_route`]); a record whose scope cannot be established is left out.
-    fn python_cookies(self, domain: &str) -> Result<Vec<ScopedCookie>> {
+    /// With `cookie_file` the module reads that very database and no other:
+    /// the merge needs the store the native rows came from.
+    fn python_cookies(
+        self,
+        domain: &str,
+        cookie_file: Option<&std::path::Path>,
+    ) -> Result<Vec<ScopedCookie>> {
         let browser_fn = match self {
             CookieSource::Brave => "brave",
             CookieSource::Chrome => "chrome",
             CookieSource::Firefox => "firefox",
             CookieSource::Safari => "safari",
         };
+        let file_arg = match cookie_file {
+            Some(path) => {
+                let path = path
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("The cookie database path is not UTF-8"))?;
+                format!("cookie_file={}", serde_json::to_string(path)?)
+            }
+            None => String::new(),
+        };
         let script = python_route::SCRIPT
             .replace("{BROWSER}", browser_fn)
+            .replace("{COOKIE_FILE}", &file_arg)
             .replace(
                 "{DOMAINS}",
                 &serde_json::to_string(&domain_candidates(domain))?,
@@ -405,7 +421,7 @@ impl CookieSource {
             return if interaction == KeychainInteraction::Never {
                 Ok(Vec::new())
             } else {
-                self.python_cookies(host)
+                self.python_cookies(host, None)
             };
         }
         let native = self.scoped_native(host, stop_at, interaction);
@@ -421,15 +437,20 @@ impl CookieSource {
         if !python_may_stand_in(rows, fallback_allowed) {
             return native.map(|read| read.cookies);
         }
-        let python = self.python_cookies(host);
+        // A merge reads the one database the native rows came from.
+        let pinned = match &native {
+            Ok(read) if read.seen > 0 => read.database.as_deref(),
+            _ => None,
+        };
+        let python = self.python_cookies(host, pinned);
         // A native read that found rows for the host gave the scope: Python
         // supplies values only, merged fail closed. Without rows (or after a
         // failed read) there is nothing to merge with.
         match native {
             Ok(read) if read.seen > 0 => {
                 // Python is optional here: without it the native cookies stand.
-                let python = python.unwrap_or_else(|error| {
-                    debug!("Python cookie recovery failed: {error}");
+                let python = python.unwrap_or_else(|_| {
+                    debug!("Python cookie recovery failed");
                     Vec::new()
                 });
                 let (merged, drops) = python_route::merge(
@@ -473,6 +494,8 @@ impl CookieSource {
         let now = scope::now_utc();
         let mut total = ScopedRead {
             profiles: existing_paths.len(),
+            // With one database only, Python can be pointed at it.
+            database: (existing_paths.len() == 1).then(|| existing_paths[0].clone()),
             ..ScopedRead::default()
         };
         let mut first_error = None;
@@ -589,6 +612,8 @@ struct ScopedRead {
     partitioned: Vec<python_route::MergeKey>,
     /// How many cookie databases the browser has (read or not).
     profiles: usize,
+    /// The one cookie database, when the browser has exactly one.
+    database: Option<std::path::PathBuf>,
     /// Rows the databases held for the host, before any rule dropped one.
     seen: usize,
     /// Rows that could not be decrypted (no key, a failed decrypt).
