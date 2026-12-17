@@ -162,26 +162,19 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
         }
     }
 
-    // No rule matched — fall back to generic HTTP fetch + content conversion.
-    let mut request = client
-        .inner()
-        .get(url)
-        .headers(client.profile().await.to_headers());
-    if let Some(cv) = cookie_opt {
-        request = request.header("Cookie", cv);
-    }
-
-    let response = request.send().await?;
+    // No rule matched — fall back to generic HTTP fetch + content conversion,
+    // through the checked request path (hop policy, redirect and size limits).
+    let response = super::get_checked(&client, url, &cookie_header).await?;
     // A link that only redirects to an X Article is the empty shell too.
-    super::refuse_article_landing(url, response.url().as_str())?;
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("text/html")
-        .to_owned();
+    super::refuse_article_landing(url, response.url.as_str())?;
+    let cap_note = response.cap_note();
+    let content_type = if response.content_type.is_empty() {
+        "text/html".to_owned()
+    } else {
+        response.content_type.clone()
+    };
 
-    let bytes = response.bytes().await?;
+    let bytes = response.body;
 
     let content_router = ContentRouter::new();
     let fetch_url = url.to_owned();
@@ -192,9 +185,10 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
     })
     .await??;
 
-    let title = extract_title_from_markdown(&result.markdown).unwrap_or_else(|| url.to_owned());
+    let markdown = nab::http_client::prefix_truncation_note(result.markdown, cap_note.as_deref());
+    let title = extract_title_from_markdown(&markdown).unwrap_or_else(|| url.to_owned());
 
-    Ok((title, result.markdown))
+    Ok((title, markdown))
 }
 
 /// Truncate markdown at the character budget, keeping whole lines.

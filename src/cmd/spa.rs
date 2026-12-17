@@ -125,22 +125,14 @@ pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
         diag!("🍪 Loading cookies for {domain}");
     }
 
-    let profile = client.profile().await;
     let start = Instant::now();
 
-    let response = if cookie_header.is_empty() {
-        client.fetch(&cfg.url).await?
-    } else {
-        client
-            .inner()
-            .get(&cfg.url)
-            .header("Cookie", &cookie_header)
-            .headers(profile.to_headers())
-            .send()
-            .await?
-    };
-
-    let html = response.text().await?;
+    // One checked GET: the policy on every hop, five redirects, 10 MiB.
+    let response = super::get_checked(&client, &cfg.url, &cookie_header).await?;
+    if let Some(note) = response.cap_note() {
+        diag!("⚠️  {note}");
+    }
+    let html = response.text_lossy();
     let elapsed = start.elapsed();
 
     diag!("🕸️  Extracting SPA data from: {}", cfg.url);
@@ -148,16 +140,7 @@ pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
     let mut found_data = false;
 
     // STEP 0: Try static API discovery first (fastest path ~50ms)
-    try_api_discovery(
-        &client,
-        &html,
-        &cookie_header,
-        &profile,
-        elapsed,
-        &mut found_data,
-        cfg,
-    )
-    .await?;
+    try_api_discovery(&client, &html, elapsed, &mut found_data, cfg).await?;
 
     // STEP 1: Try embedded JSON extraction (fast path ~100ms)
     if !found_data {
@@ -180,8 +163,6 @@ pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
 async fn try_api_discovery(
     client: &AcceleratedClient,
     html: &str,
-    cookie_header: &str,
-    profile: &nab::fingerprint::BrowserProfile,
     elapsed: Duration,
     found_data: &mut bool,
     cfg: &SpaConfig,
@@ -239,7 +220,7 @@ async fn try_api_discovery(
             diag!("🌐 Trying endpoint: {shown_url}");
         }
 
-        let fetch_result = fetch_json_endpoint(client, &endpoint_url, cookie_header, profile).await;
+        let fetch_result = fetch_json_endpoint(client, &endpoint_url, cfg).await;
 
         if let Ok(data) = fetch_result {
             diag!(
@@ -264,26 +245,18 @@ fn score_discovered_endpoint(api_discovery: &ApiDiscovery, endpoint: &nab::ApiEn
     score
 }
 
-/// Fetch a single endpoint and parse its response as JSON.
+/// Fetch a single endpoint and parse its response as JSON. The cookie is
+/// looked up for this endpoint's own URL, and only when it is on the origin the
+/// user asked for; an endpoint the page names on another origin gets none.
 async fn fetch_json_endpoint(
     client: &AcceleratedClient,
     url: &str,
-    cookie_header: &str,
-    profile: &nab::fingerprint::BrowserProfile,
+    cfg: &SpaConfig,
 ) -> Result<serde_json::Value> {
-    let resp = if cookie_header.is_empty() {
-        client.fetch(url).await?
-    } else {
-        client
-            .inner()
-            .get(url)
-            .header("Cookie", cookie_header)
-            .headers(profile.to_headers())
-            .send()
-            .await?
-    };
+    let cookie_header = super::cookie_header_for_destination(&cfg.cookies, url, &cfg.url);
+    let resp = super::get_checked(client, url, &cookie_header).await?;
 
-    let text = resp.text().await?;
+    let text = resp.text_lossy();
     let data = serde_json::from_str::<serde_json::Value>(&text)?;
 
     if data.is_object() || data.is_array() {
