@@ -744,6 +744,21 @@ impl AcceleratedClient {
         )
     }
 
+    /// Test support: a named session's client whose credential approval uses
+    /// the deny-all SSRF policy whatever the runner's environment says.
+    #[cfg(test)]
+    pub(crate) fn from_test_session_denying_private(
+        entry: &crate::session::SessionEntry,
+    ) -> Result<Self> {
+        let policy = SsrfPolicy::deny_all();
+        Self::from_session_approved_by(
+            entry,
+            Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
+                session_approval(url, &policy, lookup)
+            }),
+        )
+    }
+
     /// A named session's client whose credential destinations `approve` checks.
     fn from_session_approved_by(
         entry: &crate::session::SessionEntry,

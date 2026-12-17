@@ -1386,7 +1386,7 @@ mod tests {
     async fn login_hop_to_held_name(host: &str) -> anyhow::Error {
         let login = format!("http://{host}/session");
         let entry = crate::session::build_transient_entry(None, Some(&login)).unwrap();
-        let client = AcceleratedClient::from_session(&entry).unwrap();
+        let client = AcceleratedClient::from_test_session_denying_private(&entry).unwrap();
         let mut target = SecretTarget {
             login_url: &login,
             action_url: login.clone(),
@@ -1401,46 +1401,43 @@ mod tests {
     #[tokio::test]
     async fn a_login_hop_name_lookup_does_not_stall_the_runtime() {
         // MIK-11424: a slow resolver must not block the thread that runs other
-        // tasks. A ticker shares this single-threaded runtime; it only runs
-        // while the lookup is awaited, never while it blocks the thread.
+        // tasks. A probe task on this single-threaded runtime can only run
+        // while the lookup is awaited. It waits until the resolver is inside
+        // its gate, shows it still runs there, then lets the resolver go. A
+        // lookup that blocked the thread would end at the gate's own timeout
+        // before the probe ran, and the flag would stay false.
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
         let host = "held-a.mik11424.test";
         let gate =
             crate::ssrf::test_lookup::register_gated(host, vec!["10.0.0.7".parse().unwrap()]);
-        let ticks = Arc::new(AtomicUsize::new(0));
-        let ticker = tokio::spawn({
-            let ticks = Arc::clone(&ticks);
-            async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                    ticks.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-        });
-        let releaser = std::thread::spawn({
+        let ran_during_lookup = Arc::new(AtomicBool::new(false));
+        let probe = tokio::spawn({
             let gate = gate.clone();
-            move || {
-                while !gate.started() {
-                    std::thread::sleep(Duration::from_millis(1));
+            let ran = Arc::clone(&ran_during_lookup);
+            async move {
+                for _ in 0..5000 {
+                    if gate.started() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                ran.store(gate.started() && !gate.finished(), Ordering::SeqCst);
                 gate.release();
             }
         });
 
         let error = login_hop_to_held_name(host).await;
-        ticker.abort();
-        releaser.join().unwrap();
+        probe.await.unwrap();
 
         let text = format!("{error:#}");
         assert!(text.contains("denied"), "{text}");
-        let seen = ticks.load(Ordering::SeqCst);
         assert!(
-            seen >= 10,
-            "the runtime was blocked by the lookup: {seen} ticks"
+            ran_during_lookup.load(Ordering::SeqCst),
+            "the runtime was blocked by the lookup"
         );
     }
 
@@ -1452,8 +1449,21 @@ mod tests {
         let gate =
             crate::ssrf::test_lookup::register_gated(host, vec!["10.0.0.7".parse().unwrap()]);
 
-        let _ = login_hop_to_held_name(host).await;
+        let error = login_hop_to_held_name(host).await;
 
+        // The hop failed because the lookup missed its deadline, not for an
+        // unrelated early reason: the resolver was entered (the clock may pass
+        // the deadline first, so wait for its thread, bounded) and the refusal
+        // names the timeout.
+        let text = format!("{error:#}");
+        assert!(text.contains("timed out"), "{text}");
+        for _ in 0..2000 {
+            if gate.started() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(gate.started(), "the resolver was never entered");
         assert!(
             !gate.finished(),
             "the hop waited for the resolver to answer"
