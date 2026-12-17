@@ -72,7 +72,8 @@ async fn the_stored_body_is_the_one_the_snapshot_hash_names() {
         .unwrap();
     let watch = mgr.get(&id).await.unwrap();
     let sha = watch.snapshots.first().unwrap().sha256.clone();
-    let stored = storage::load_snapshot_body(&mgr.snapshot_dir, &sha).expect("a stored body");
+    let stored =
+        storage::load_snapshot_body(&mgr.store.snapshot_dir(), &sha).expect("a stored body");
     assert_eq!(
         diff::sha256_hex(&stored),
         sha,
@@ -98,7 +99,7 @@ async fn a_failed_snapshot_write_fails_the_registration() {
     assert!(added.is_err(), "registered without a snapshot body");
     assert!(mgr.list().await.is_empty(), "the table holds the watch");
     assert!(
-        storage::load_all_watches(&mgr.storage_dir).is_empty(),
+        storage::load_all_watches(mgr.store.dir()).is_empty(),
         "a watch file was left behind"
     );
 }

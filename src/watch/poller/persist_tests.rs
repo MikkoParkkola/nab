@@ -63,15 +63,58 @@ fn no_handler_writes_to_disk() {
     assert!(owed.iter().all(Option::is_none), "a body is owed: {owed:?}");
 }
 
+/// Register `w` as the manager would: its file through the store, its entry in
+/// the table. Returns the version a poll of it starts from.
+async fn register(mgr: &WatchManager, w: &Watch) -> String {
+    let mut budget = crate::watch::store::Budget::new(std::time::Duration::from_secs(1));
+    let version = mgr
+        .store
+        .begin(&mut budget)
+        .unwrap()
+        .create(w, None)
+        .unwrap();
+    mgr.watches.write().await.insert(
+        w.id.clone(),
+        crate::watch::store::Versioned {
+            watch: w.clone(),
+            version: version.clone(),
+        },
+    );
+    version
+}
+
+/// Losing a poll to another writer is normal with several managers: it is not
+/// sent to subscribers as an error, and the manager's table is left alone.
+#[tokio::test]
+async fn a_poll_that_lost_to_another_writer_is_not_reported_as_an_error() {
+    let (mgr, _dir) = manager();
+    let w = watch("stale0001");
+    let mut polled = handle_not_modified(w.clone());
+    polled.version = register(&mgr, &w).await;
+    // Another writer saved the watch after the poll started: a new token.
+    mgr.store.put(&w);
+    let mut events = mgr.subscribe();
+
+    mgr.apply_results(vec![polled]).await;
+
+    assert!(
+        matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "a lost poll was broadcast"
+    );
+}
+
 /// The manager saves a registered watch's result.
 #[tokio::test]
 async fn the_manager_saves_the_result_of_a_registered_watch() {
     let (mgr, _dir) = manager();
     let w = watch("saved001");
-    mgr.watches.write().await.insert(w.id.clone(), w.clone());
-    mgr.apply_results(vec![handle_not_modified(w.clone())])
-        .await;
-    let saved = storage::load_watch(&mgr.storage_dir, &w.id);
+    let mut polled = handle_not_modified(w.clone());
+    polled.version = register(&mgr, &w).await;
+    mgr.apply_results(vec![polled]).await;
+    let saved = storage::load_watch(mgr.store.dir(), &w.id);
     assert!(
         saved.is_some_and(|saved| saved.last_check_at.is_some()),
         "the manager did not save the checked watch"
@@ -83,12 +126,12 @@ async fn the_manager_saves_the_result_of_a_registered_watch() {
 async fn the_manager_saves_the_body_with_the_watch() {
     let (mgr, _dir) = manager();
     let w = watch("saved002");
-    mgr.watches.write().await.insert(w.id.clone(), w.clone());
-    let polled = changed(w.clone(), &mgr.snapshot_dir);
+    let mut polled = changed(w.clone(), &mgr.store.snapshot_dir());
+    polled.version = register(&mgr, &w).await;
     let hash = polled.body.as_ref().map(|(hash, _)| hash.clone()).unwrap();
     mgr.apply_results(vec![polled]).await;
-    assert!(storage::load_snapshot_body(&mgr.snapshot_dir, &hash).is_some());
-    let saved = storage::load_watch(&mgr.storage_dir, &w.id).expect("a saved watch");
+    assert!(storage::load_snapshot_body(&mgr.store.snapshot_dir(), &hash).is_some());
+    let saved = storage::load_watch(mgr.store.dir(), &w.id).expect("a saved watch");
     assert_eq!(
         saved.snapshots.first().map(|s| s.sha256.clone()),
         Some(hash)
@@ -101,11 +144,11 @@ async fn a_removed_watchs_result_leaves_nothing_on_disk() {
     let (mgr, _dir) = manager();
     let w = watch("gone0002");
     // Not in the table: it was removed while the poll ran.
-    let polled = changed(w.clone(), &mgr.snapshot_dir);
+    let polled = changed(w.clone(), &mgr.store.snapshot_dir());
     mgr.apply_results(vec![polled]).await;
     let table_len = mgr.list().await.len();
-    let file_left = storage::load_watch(&mgr.storage_dir, &w.id).is_some();
-    let snapshots_left = snapshot_files(&mgr.snapshot_dir);
+    let file_left = storage::load_watch(mgr.store.dir(), &w.id).is_some();
+    let snapshots_left = snapshot_files(&mgr.store.snapshot_dir());
     assert_eq!(
         (table_len, file_left, snapshots_left),
         (0, false, 0),
@@ -113,41 +156,56 @@ async fn a_removed_watchs_result_leaves_nothing_on_disk() {
     );
 }
 
-/// RED: fails on the code it follows (the public persist keeps writing the
-/// watch after the snapshot write failed, and returns the original event).
+/// The public persist stops at a failed body write: it reports an error event
+/// and leaves the stored watch as it was (no new snapshot named, nothing
+/// advanced). The watch is on disk at the version the poll started from, so
+/// the failure is the write, not the version check.
 #[test]
 fn a_failed_snapshot_write_stops_persist_with_an_error_event() {
     let storage_dir = tempfile::tempdir().unwrap();
-    let blocked = tempfile::tempdir().unwrap();
-    // A file where the snapshot directory must be: nothing can be saved there.
-    let snapshots = blocked.path().join("snapshots");
+    // A file where the store's snapshot directory must be: no body can be
+    // saved there.
+    let snapshots = storage_dir.path().join("snapshots");
     std::fs::write(&snapshots, b"in the way").unwrap();
     let w = watch("persist01");
+    let store = crate::watch::store::Store::new(storage_dir.path().to_path_buf());
+    let mut polled = changed(w.clone(), &snapshots);
+    polled.version = store.put(&w);
 
-    let result = changed(w.clone(), &snapshots).persist(storage_dir.path(), &snapshots);
-
-    assert!(
-        matches!(result.event, WatchEvent::Error { .. }),
-        "{:?}",
-        result.event
+    let result = polled.persist(
+        storage_dir.path(),
+        &mut crate::watch::store::Budget::new(crate::watch::store::LOCK_BUDGET),
     );
+
+    let WatchEvent::Error { error, .. } = &result.event else {
+        panic!("expected an error event, got {:?}", result.event);
+    };
+    assert!(error.contains("snapshot"), "{error}");
+    let stored = storage::load_watch(storage_dir.path(), &w.id).expect("the watch is still there");
     assert!(
-        storage::load_watch(storage_dir.path(), &w.id).is_none(),
-        "the watch was written after its snapshot failed"
+        stored.snapshots.is_empty() && stored.last_check_at.is_none(),
+        "the watch advanced after its snapshot failed"
     );
 }
 
-/// RED: fails on the code it follows (a failed save leaves the "already
-/// reported" marker set, so the robots warning is never reported again).
+/// A save that fails at the store folder itself (a file where it must be) is
+/// not recorded: the "already reported" marker stays unset, so the robots
+/// warning is reported again. (The commit-time failures are the tests above.)
 #[tokio::test]
-async fn a_failed_save_lets_the_robots_warning_be_reported_again() {
+async fn a_save_that_cannot_open_the_store_lets_the_robots_warning_be_reported_again() {
     let dir = tempfile::tempdir().unwrap();
     // A file where the storage directory must be: nothing can be saved.
     let blocked = dir.path().join("watches");
     std::fs::write(&blocked, b"in the way").unwrap();
     let mgr = WatchManager::with_storage_dir(blocked).unwrap();
     let w = watch("robots99");
-    mgr.watches.write().await.insert(w.id.clone(), w.clone());
+    mgr.watches.write().await.insert(
+        w.id.clone(),
+        crate::watch::store::Versioned {
+            watch: w.clone(),
+            version: String::new(),
+        },
+    );
     let url = "https://x.test/private";
 
     let first = handle_robots_skip(w.clone(), url, Reason::Disallowed);
@@ -226,17 +284,24 @@ async fn bounded_in_order_keeps_the_input_order() {
     assert_eq!(out, (0..12_u64).collect::<Vec<_>>());
 }
 
-/// RED: fails on the code it follows (a failed persist still hands back the
-/// watch with the snapshot that was never saved, and the new validators).
+/// A failed persist hands back the watch it was given, not the snapshot that
+/// was never saved or the new validators. The watch is on disk at the poll's
+/// version and the store's snapshot folder is blocked, so the failure is the
+/// body write.
 #[test]
 fn a_failed_persist_returns_the_watch_it_was_given() {
     let storage_dir = tempfile::tempdir().unwrap();
-    let blocked = tempfile::tempdir().unwrap();
-    let snapshots = blocked.path().join("snapshots");
+    let snapshots = storage_dir.path().join("snapshots");
     std::fs::write(&snapshots, b"in the way").unwrap();
     let given = watch("persist02");
+    let store = crate::watch::store::Store::new(storage_dir.path().to_path_buf());
+    let mut polled = changed(given.clone(), &snapshots);
+    polled.version = store.put(&given);
 
-    let result = changed(given.clone(), &snapshots).persist(storage_dir.path(), &snapshots);
+    let result = polled.persist(
+        storage_dir.path(),
+        &mut crate::watch::store::Budget::new(crate::watch::store::LOCK_BUDGET),
+    );
 
     assert!(
         result.updated_watch.snapshots.is_empty(),
@@ -273,8 +338,8 @@ fn only_one_of_two_overlapping_robots_outcomes_reports() {
 
     let first = handle_robots_skip(w.clone(), url, Reason::Disallowed);
     let second = handle_robots_skip(w.clone(), url, Reason::Disallowed);
-    let (first, _) = first.settle(Ok(()));
-    let (second, _) = second.settle(Ok(()));
+    let (first, _) = first.settle(Ok(Written::Saved));
+    let (second, _) = second.settle(Ok(Written::Saved));
     forget_watch(&w.id);
 
     assert!(matches!(first.event, WatchEvent::Error { .. }));
