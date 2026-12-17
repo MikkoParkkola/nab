@@ -175,6 +175,15 @@ async fn the_async_resolve_returns_the_checked_address() {
     assert_eq!(lookups.load(Ordering::SeqCst), 1, "lookups of the name");
 }
 
+/// MIK-11450.UPB.5 (PR 573): a name lookup gets ten seconds. Fails when the
+/// constant changes (one-line revert: `LOOKUP_DEADLINE` in src/ssrf.rs set to
+/// `from_secs(5)`). The runtime-stall and one-lookup behaviour are pinned by
+/// the tests above and below.
+#[test]
+fn a_name_lookup_gets_ten_seconds() {
+    assert_eq!(ssrf::LOOKUP_DEADLINE, Duration::from_secs(10));
+}
+
 /// RED: fails on the code it follows (an IP literal waits for a lookup permit,
 /// and with none free the wait ends in a timeout). A literal needs no lookup:
 /// it is checked directly.
