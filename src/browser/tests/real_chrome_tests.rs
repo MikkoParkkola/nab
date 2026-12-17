@@ -397,7 +397,13 @@ pub(super) async fn serve_two_forms(ip: IpAddr) -> TwoFormSite {
                     words.next().unwrap_or_default()
                 );
                 let reply = answer(&line, &body, &sid);
+                // A page that never answers: the login waits on it, so a test
+                // can cancel the login at a known point.
+                let hang = line == "GET /hang";
                 seen.lock().unwrap().push(Seen { line });
+                if hang {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
                 let _ = tls.write_all(reply.as_bytes()).await;
                 let _ = tls.shutdown().await;
             });
@@ -523,6 +529,54 @@ async fn real_chrome_two_form_login() {
     assert!(
         records.iter().all(|(_, _, decoy)| decoy.is_empty()),
         "the decoy form's field was filled: {records:?}"
+    );
+}
+
+/// MIK-11432.CANCEL.1: a login without credentials runs in the browser's own
+/// default context, on a tab it opens. Cancelling the login future while it
+/// waits on the page must not leave that tab open with the Fetch interception
+/// on and nobody to settle its requests: the tab is closed.
+#[tokio::test]
+#[ignore = "needs NAB_TEST_CHROME and a non-loopback interface; run by exact name"]
+async fn real_chrome_cancelled_login_closes_its_tab() {
+    let ip = lan_ip();
+    // SAFETY: set before the login starts; the job runs this test by itself
+    // (--test-threads=1), so nothing else in the process reads the
+    // environment during it.
+    unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
+    let site = serve_two_forms(ip).await;
+    let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
+    let _chrome = ChromeProcess(Some(child));
+
+    let before = browser.browser.pages().await.expect("list pages").len();
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(3),
+        browser.login(&site.url_for("/hang"), None),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "the login must still be waiting on /hang when it is cancelled"
+    );
+    // The page was requested: the tab was open and armed when the future died.
+    assert!(
+        site.requests().iter().any(|s| s.line == "GET /hang"),
+        "the login never reached /hang: {:#?}",
+        site.requests()
+    );
+    // The close runs on a spawned task: give it a bounded time.
+    let mut after = usize::MAX;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        after = browser.browser.pages().await.expect("list pages").len();
+        if after == before {
+            break;
+        }
+    }
+    drop(browser);
+    assert_eq!(
+        after, before,
+        "the cancelled login left its tab open (before {before}, after {after})"
     );
 }
 
