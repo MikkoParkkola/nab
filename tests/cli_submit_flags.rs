@@ -1,0 +1,122 @@
+//! MIK-11436: `nab submit` and `nab context` build a valid command line.
+//!
+//! `--field` and `--format` both claimed `-f`, and `nab context` declared the
+//! global `-v/--verbose` a second time; a debug build panicked on the first.
+//! Every request goes to a local proxy that stands in for the public site
+//! (an IP literal, so no DNS and no network).
+
+mod common;
+
+use std::process::Output;
+use std::sync::{Arc, Mutex};
+
+use common::bench::{Bench, Handler, PROXY_ENV_VARS, http_bytes_response};
+
+const FORM_URL: &str = "http://93.184.216.34/form";
+const FORM: &str = r#"<html><body><form method="post" action="/post">
+<input type="hidden" name="token" value="t0"><input name="email">
+</form></body></html>"#;
+const PAGE: &str = "<html><head><title>Fixture</title></head><body><h1>Hello fixture</h1>\
+<p>A paragraph the context command converts.</p></body></html>";
+
+/// A proxy that serves the form and the page, and records each POST body.
+fn site(bodies: &Arc<Mutex<Vec<String>>>) -> Bench {
+    let seen = Arc::clone(bodies);
+    let handler: Handler = Arc::new(move |request| {
+        let line = request.lines().next().unwrap_or_default();
+        if line.starts_with("GET http://93.184.216.34/form ") {
+            http_bytes_response("200 OK", Some("text/html"), FORM.as_bytes())
+        } else if line.starts_with("GET http://93.184.216.34/page ") {
+            http_bytes_response("200 OK", Some("text/html"), PAGE.as_bytes())
+        } else if line.starts_with("POST http://93.184.216.34/post ") {
+            let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+            seen.lock().unwrap().push(body.to_string());
+            http_bytes_response("200 OK", Some("application/json"), br#"{"ok":true}"#)
+        } else {
+            http_bytes_response("404 Not Found", None, b"")
+        }
+    });
+    Bench::with_handler(handler)
+}
+
+/// `nab` with `args`, its only network the proxy `bench`.
+fn run(bench: &Bench, args: &[&str]) -> Output {
+    let mut nab = common::nab();
+    for var in PROXY_ENV_VARS {
+        nab.env_remove(var);
+    }
+    nab.env("HTTP_PROXY", bench.url())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_field_is_posted_and_short_f_still_selects_the_format() {
+    let bodies = Arc::default();
+    let bench = site(&bodies);
+    let output = run(
+        &bench,
+        &[
+            "submit",
+            FORM_URL,
+            "--cookies",
+            "none",
+            "--field",
+            "email=ada",
+            "-f",
+            "json",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let posted = bodies.lock().unwrap().clone();
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    // The whole body, field by field: the format value is not a form field.
+    let mut pairs: Vec<&str> = posted[0].split('&').collect();
+    pairs.sort_unstable();
+    assert_eq!(pairs, ["email=ada", "token=t0"], "{posted:?}");
+}
+
+#[test]
+fn short_f_is_the_format_and_refuses_a_value_that_is_not_one() {
+    let bodies = Arc::default();
+    let bench = site(&bodies);
+    let output = run(&bench, &["submit", FORM_URL, "-f", "bogus"]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--format") && stderr.contains("bogus"),
+        "{stderr}"
+    );
+    assert!(
+        bench.requests().is_empty(),
+        "a request was sent for a refused command line: {:?}",
+        bench.requests()
+    );
+}
+
+#[test]
+fn context_with_the_global_verbose_flag_logs_what_the_quiet_default_hides() {
+    let bodies = Arc::default();
+    let bench = site(&bodies);
+    let url = "http://93.184.216.34/page";
+    let quiet = run(&bench, &["context", "--cookies", "none", url]);
+    assert!(quiet.status.success(), "{quiet:?}");
+    let verbose = run(&bench, &["context", "--cookies", "none", "-v", url]);
+    assert!(verbose.status.success(), "{verbose:?}");
+    // The bare level words: a coloured level has an escape code beside it.
+    let level = |output: &Output| {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        stderr.contains("INFO") || stderr.contains("DEBUG")
+    };
+    assert!(!level(&quiet), "{}", String::from_utf8_lossy(&quiet.stderr));
+    assert!(
+        level(&verbose),
+        "{}",
+        String::from_utf8_lossy(&verbose.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&verbose.stdout).contains("Hello fixture"),
+        "{verbose:?}"
+    );
+}

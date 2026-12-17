@@ -23,17 +23,26 @@
 //! # }
 //! ```
 
+// Nothing in this module may call the deprecated `storage` writers: the store
+// is the one writer.
+#![deny(deprecated)]
+
 pub mod diff;
 pub mod poller;
 pub mod storage;
+mod store;
 pub mod types;
 
 #[cfg(test)]
 mod hardening_tests;
 #[cfg(test)]
+mod integrity_tests;
+#[cfg(test)]
 mod registration_tests;
+#[cfg(test)]
+mod store_child_tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,9 +51,10 @@ use anyhow::{Context as _, Result, bail};
 use futures::StreamExt as _;
 use time::OffsetDateTime;
 use tokio::sync::{RwLock, broadcast};
-use tracing::info;
+use tracing::{debug, info, warn};
 
 use crate::http_client::SafeFetchResponse;
+use store::Versioned;
 pub use types::{
     AddOptions, DiffKind, NotifyOn, Watch, WatchEvent, WatchId, WatchOptions, WatchSnapshot,
 };
@@ -62,16 +72,25 @@ const POLL_LOOP_INTERVAL: Duration = Duration::from_mins(1);
 
 // ─── WatchManager ─────────────────────────────────────────────────────────────
 
+/// What a remove found in the store.
+enum Removal {
+    /// No such watch file.
+    Absent,
+    /// The file was deleted; the outcome of the collection that followed.
+    Deleted(Result<usize>),
+}
+
 /// Central manager for all URL watches.
 ///
 /// Thread-safe; wrap in `Arc` to share across tasks.
 pub struct WatchManager {
-    /// Directory where `<id>.json` watch files are stored.
-    storage_dir: PathBuf,
-    /// Content-addressed snapshot body directory.
-    snapshot_dir: PathBuf,
-    /// In-memory watch table (mirrors disk state).
-    watches: Arc<RwLock<HashMap<WatchId, Watch>>>,
+    /// The one writer of the watch files and snapshot bodies, and the owner of
+    /// both folders' locations.
+    store: store::Store,
+    /// In-memory watch table (mirrors disk state), each watch with the version
+    /// token of the file read or written with it: they are only ever set and
+    /// replaced together.
+    watches: Arc<RwLock<HashMap<WatchId, Versioned>>>,
     /// Broadcast channel for watch events.
     event_tx: broadcast::Sender<WatchEvent>,
     /// Held across one poll cycle, so two callers of `poll_due` cannot poll
@@ -94,12 +113,10 @@ impl WatchManager {
 
     /// Create a `WatchManager` with an explicit storage directory (useful for tests).
     pub fn with_storage_dir(storage_dir: PathBuf) -> Result<Self> {
-        let snapshot_dir = storage_dir.join("snapshots");
         let (event_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
 
         let manager = Self {
-            storage_dir,
-            snapshot_dir,
+            store: store::Store::new(storage_dir),
             watches: Arc::new(RwLock::new(HashMap::new())),
             event_tx,
             poll_cycle: tokio::sync::Mutex::new(()),
@@ -109,16 +126,13 @@ impl WatchManager {
         Ok(manager)
     }
 
-    /// Load all persisted watches from disk into the in-memory table.
+    /// Load all persisted watches from disk into the in-memory table, each
+    /// with the token of the file it was read from. A file that cannot be read
+    /// is skipped here (as before); the strict scan names it when it matters.
     fn load_from_disk(&self) {
-        // Storage dir may not exist yet — that's fine.
-        if !self.storage_dir.exists() {
-            return;
-        }
-        let watches = storage::load_all_watches(&self.storage_dir);
         let mut table = self.watches.try_write().expect("no contention at init");
-        for w in watches {
-            table.insert(w.id.clone(), w);
+        for loaded in self.store.load_readable() {
+            table.insert(loaded.watch.id.clone(), loaded);
         }
         info!("Loaded {} watches from disk", table.len());
     }
@@ -150,38 +164,51 @@ impl WatchManager {
             opts.interval_secs = DEFAULT_INTERVAL_SECS;
         }
 
-        let id = generate_id(url, opts.selector.as_deref());
-        info!(%id, %url, "Adding watch");
+        info!(%url, "Adding watch");
 
         // One response seeds everything: validators, hash and stored body.
         let (etag, last_modified, snapshot, content) =
             initial_fetch(url, opts.selector.as_deref(), &opts.options, &get).await?;
-        // From the body's save to the watch's insert the table stays held, so a
-        // snapshot collection (`remove`) never sees a body nothing names yet.
-        // A failed save ends the registration: no watch without its body.
+        // The table stays held from the id draw to the insert, and the store
+        // transaction covers the body and the file, so no collection sees a body
+        // nothing names yet. A failed save ends the registration.
         let mut table = self.watches.write().await;
-        storage::save_snapshot_body(&self.snapshot_dir, &snapshot.sha256, content.as_bytes())
-            .context("save the first snapshot")?;
+        let taken: std::collections::HashSet<String> = table.keys().cloned().collect();
+        let store = self.store.clone();
+        let (url_owned, selector) = (url.to_owned(), opts.selector.clone());
+        let (interval_secs, options) = (opts.interval_secs, opts.options);
+        let (watch, version) = store::blocking(move || -> Result<(Watch, String)> {
+            let mut txn = store.begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
+            let id = txn.fresh_id(
+                || generate_id(&url_owned, selector.as_deref()),
+                |candidate| taken.contains(candidate),
+            )?;
+            let now = OffsetDateTime::now_utc();
+            let watch = Watch {
+                id,
+                url: url_owned,
+                selector,
+                interval_secs,
+                created_at: now,
+                last_check_at: Some(now),
+                last_change_at: Some(now),
+                last_etag: etag,
+                last_last_modified: last_modified,
+                snapshots: vec![snapshot],
+                consecutive_errors: 0,
+                options,
+            };
+            let sha = watch.snapshots[0].sha256.clone();
+            let version = txn
+                .create(&watch, Some((&sha, content.as_bytes())))
+                .context("persist new watch")?;
+            Ok((watch, version))
+        })
+        .await?;
+        let id = watch.id.clone();
 
-        let now = OffsetDateTime::now_utc();
-        let watch = Watch {
-            id: id.clone(),
-            url: url.to_owned(),
-            selector: opts.selector.clone(),
-            interval_secs: opts.interval_secs,
-            created_at: now,
-            last_check_at: Some(now),
-            last_change_at: Some(now),
-            last_etag: etag,
-            last_last_modified: last_modified,
-            snapshots: vec![snapshot],
-            consecutive_errors: 0,
-            options: opts.options,
-        };
-
-        storage::save_watch(&self.storage_dir, &watch).context("persist new watch")?;
-
-        table.insert(id.clone(), watch);
+        info!(%id, "Watch added");
+        table.insert(id.clone(), Versioned { watch, version });
         drop(table);
 
         let _ = self.event_tx.send(WatchEvent::Added(id.clone()));
@@ -195,37 +222,96 @@ impl WatchManager {
     pub async fn remove(&self, id: &WatchId) -> Result<()> {
         // One table lock covers the removal, the file delete and the snapshot
         // collection: no registration or poll can put a body on disk between
-        // counting what is referenced and deleting what is not.
+        // counting what is referenced and deleting what is not. The file under
+        // the store lock decides whether the watch exists, not this process's
+        // table, which another process may have outdated either way.
         let mut table = self.watches.write().await;
-        let watch = table
-            .remove(id)
-            .ok_or_else(|| anyhow::anyhow!("watch '{id}' not found"))?;
-
-        storage::delete_watch(&self.storage_dir, id).context("delete watch file")?;
+        let (store, job_id) = (self.store.clone(), id.clone());
+        let removal = store::blocking(move || -> Result<Removal> {
+            let mut txn = store.begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
+            // The file goes first: a failed delete leaves the watch registered.
+            // Only a NotFound from the delete itself means there was no watch.
+            if !txn.delete(&job_id).context("delete watch file")? {
+                return Ok(Removal::Absent);
+            }
+            // Snapshot files no watch names any more go; a collection that
+            // could not run is reported to the caller after the removal.
+            Ok(Removal::Deleted(txn.collect()))
+        })
+        .await?;
+        let Removal::Deleted(collected) = removal else {
+            table.remove(id);
+            anyhow::bail!("watch '{id}' not found");
+        };
+        let url = table.remove(id).map(|tracked| tracked.watch.url);
         // A deleted watch leaves no "already reported" marker behind.
         poller::forget_watch(id);
-
-        // Snapshot files no watch names any more go.
-        let still_referenced: HashSet<String> = table
-            .values()
-            .flat_map(|w| w.snapshots.iter().map(|s| s.sha256.clone()))
-            .collect();
-        storage::gc_snapshots(&self.snapshot_dir, &still_referenced);
         drop(table);
 
         let _ = self.event_tx.send(WatchEvent::Removed(id.clone()));
-        info!(%id, url = %watch.url, "Watch removed");
-        Ok(())
+        info!(%id, url = url.as_deref().unwrap_or("-"), "Watch removed");
+        collected
+            .map(|_| ())
+            .context("the watch was removed, but collecting its snapshots failed")
+    }
+
+    /// Bring the table in line with the files, so a watch another process added,
+    /// removed or polled is seen. Costs one directory listing and one read per
+    /// watch. A scan that fails leaves the table as it was.
+    async fn refresh(&self) {
+        let mut table = self.watches.write().await;
+        let store = self.store.clone();
+        let disk = match store::blocking(move || {
+            store
+                .begin_shared(&mut store::Budget::new(store::LOCK_BUDGET))
+                .and_then(|txn| txn.watches())
+        })
+        .await
+        {
+            Ok(disk) => disk,
+            Err(error) => {
+                warn!(
+                    error = format!("{error:#}"),
+                    "watch refresh failed; keeping the table"
+                );
+                return;
+            }
+        };
+        let ids: std::collections::HashSet<&str> =
+            disk.iter().map(|v| v.watch.id.as_str()).collect();
+        table.retain(|id, _| ids.contains(id.as_str()));
+        for fresh in disk {
+            // The version is a random token: a different one means another
+            // writer has been here since the table's copy was read.
+            if table
+                .get(&fresh.watch.id)
+                .is_some_and(|have| have.version == fresh.version)
+            {
+                continue;
+            }
+            table.insert(fresh.watch.id.clone(), fresh);
+        }
     }
 
     /// Return a snapshot of all registered watches.
     pub async fn list(&self) -> Vec<Watch> {
-        self.watches.read().await.values().cloned().collect()
+        self.refresh().await;
+        self.watches
+            .read()
+            .await
+            .values()
+            .map(|tracked| tracked.watch.clone())
+            .collect()
     }
 
     /// Return a single watch by id, or `None` if not found.
     pub async fn get(&self, id: &WatchId) -> Option<Watch> {
-        self.watches.read().await.get(id).cloned()
+        self.refresh().await;
+        self.watches
+            .read()
+            .await
+            .get(id)
+            .map(|tracked| tracked.watch.clone())
     }
 
     /// Subscribe to watch events.
@@ -239,7 +325,19 @@ impl WatchManager {
     pub async fn render_resource(&self, id: &WatchId) -> Option<String> {
         let watch = self.get(id).await?;
         let snap = watch.snapshots.first()?;
-        let body = storage::load_snapshot_body(&self.snapshot_dir, &snap.sha256)?;
+        // A shared transaction, so no collection runs between the read and the
+        // hash check; a missing or corrupt body renders nothing.
+        let (store, hash) = (self.store.clone(), snap.sha256.clone());
+        let body = store::blocking(move || {
+            let txn = store
+                .begin_shared(&mut store::Budget::new(store::LOCK_BUDGET))
+                .ok()?;
+            match txn.body(&hash) {
+                store::Body::Found(body) => Some(body),
+                _ => None,
+            }
+        })
+        .await?;
         let text = String::from_utf8_lossy(&body).into_owned();
 
         Some(format!(
@@ -287,9 +385,18 @@ impl WatchManager {
         // One cycle at a time: a second caller waits for the first instead of
         // polling the same watches from the same starting state.
         let _cycle = self.poll_cycle.lock().await;
-        let due: Vec<Watch> = {
+        self.refresh().await;
+        // Each due watch with the version it has now, taken under one guard:
+        // the commit refuses a poll whose watch was changed, replaced or
+        // removed since.
+        let (due, started): (Vec<Watch>, HashMap<WatchId, String>) = {
             let table = self.watches.read().await;
-            table.values().filter(|w| w.is_due()).cloned().collect()
+            let due: Vec<&Versioned> = table.values().filter(|t| t.watch.is_due()).collect();
+            let started = due
+                .iter()
+                .map(|t| (t.watch.id.clone(), t.version.clone()))
+                .collect();
+            (due.into_iter().map(|t| t.watch.clone()).collect(), started)
         };
 
         if due.is_empty() {
@@ -300,33 +407,74 @@ impl WatchManager {
 
         // Each result is applied as it completes, so no more than the poll
         // concurrency of changed bodies is held at a time.
-        let mut results = std::pin::pin!(poller::pending_results(due, &self.snapshot_dir));
-        while let Some(polled) = results.next().await {
-            self.apply_results(vec![polled]).await;
+        let snapshots = self.store.snapshot_dir();
+        let mut results = std::pin::pin!(poller::pending_results(due, &snapshots));
+        // One lock allowance for the whole cycle: a stuck holder costs one
+        // wait, not one per watch.
+        let mut budget = store::Budget::new(store::LOCK_BUDGET);
+        while let Some(mut polled) = results.next().await {
+            polled.version = started.get(&polled.result.id).cloned().unwrap_or_default();
+            self.apply_one(polled, &mut budget).await;
         }
     }
 
-    /// Write the results of a poll back to the table and to disk, under the
+    /// Test entry for [`Self::apply_one`]: its own lock allowance per call.
+    #[cfg(test)]
+    async fn apply_results(&self, results: Vec<poller::Polled>) {
+        let mut budget = store::Budget::new(store::LOCK_BUDGET);
+        for polled in results {
+            self.apply_one(polled, &mut budget).await;
+        }
+    }
+
+    /// Write one result of a poll back to the table and to disk, under the
     /// table lock. A result for a watch that is no longer registered writes
     /// nothing (no snapshot, no watch file), so a removed watch cannot come
     /// back, in this process or after a restart.
-    async fn apply_results(&self, results: Vec<poller::Polled>) {
+    async fn apply_one(&self, mut polled: poller::Polled, budget: &mut store::Budget) {
         let mut table = self.watches.write().await;
-        for mut polled in results {
-            let id = polled.result.id.clone();
-            if !table.contains_key(&id) {
-                poller::forget_watch(&id);
-                continue;
+        let id = polled.result.id.clone();
+        if !table.contains_key(&id) {
+            poller::forget_watch(&id);
+            return;
+        }
+        // The one write and settle the public helpers use too: a poll that
+        // is not saved is not recorded (the next poll sees the page as
+        // changed again) and its robots warning is reported again.
+        let saved = {
+            let store = self.store.clone();
+            let mut left = *budget;
+            let (polled_back, saved, left) = store::blocking(move || {
+                let saved = polled.write(&store, &mut left);
+                (polled, saved, left)
+            })
+            .await;
+            *budget = left;
+            polled = polled_back;
+            saved
+        };
+        let version = polled.version.clone();
+        let (result, settled) = polled.settle(saved);
+        match settled {
+            poller::Settled::Saved => {
+                table.insert(
+                    id,
+                    Versioned {
+                        watch: result.updated_watch,
+                        version,
+                    },
+                );
+                let _ = self.event_tx.send(result.event);
             }
-            // The one write and settle the public helpers use too: a poll that
-            // is not saved is not recorded (the next poll sees the page as
-            // changed again) and its robots warning is reported again.
-            let saved = polled.write(&self.storage_dir, &self.snapshot_dir);
-            let (result, saved) = polled.settle(saved);
-            if saved {
-                table.insert(id, result.updated_watch);
+            poller::Settled::Failed => {
+                let _ = self.event_tx.send(result.event);
             }
-            let _ = self.event_tx.send(result.event);
+            // Another writer got there first (a removal, a replacement or
+            // another manager's poll). That is normal with several managers,
+            // so no error is sent; the next refresh shows what is on disk.
+            poller::Settled::Stale => {
+                debug!(%id, "a poll lost to another writer; nothing saved");
+            }
         }
     }
 }
@@ -433,11 +581,11 @@ mod tests {
         mgr.apply_results(vec![result]).await;
         assert!(mgr.list().await.is_empty(), "the watch came back");
         assert!(
-            storage::load_watch(&mgr.storage_dir, &watch.id).is_none(),
+            storage::load_watch(mgr.store.dir(), &watch.id).is_none(),
             "its file came back"
         );
         assert!(
-            storage::load_snapshot_body(&mgr.snapshot_dir, "abc123").is_none(),
+            storage::load_snapshot_body(&mgr.store.snapshot_dir(), "abc123").is_none(),
             "its snapshot came back"
         );
     }
@@ -482,9 +630,15 @@ mod tests {
 
         {
             let mut table = mgr.watches.write().await;
-            table.insert(watch.id.clone(), watch.clone());
+            table.insert(
+                watch.id.clone(),
+                Versioned {
+                    watch: watch.clone(),
+                    version: String::new(),
+                },
+            );
         }
-        storage::save_watch(&mgr.storage_dir, &watch).unwrap();
+        mgr.store.put(&watch);
 
         // WHEN
         let list = mgr.list().await;
@@ -512,9 +666,15 @@ mod tests {
         };
         {
             let mut table = mgr.watches.write().await;
-            table.insert(watch.id.clone(), watch.clone());
+            table.insert(
+                watch.id.clone(),
+                Versioned {
+                    watch: watch.clone(),
+                    version: String::new(),
+                },
+            );
         }
-        storage::save_watch(&mgr.storage_dir, &watch).unwrap();
+        mgr.store.put(&watch);
 
         // WHEN: removed
         mgr.remove(&watch.id).await.unwrap();
@@ -532,11 +692,11 @@ mod tests {
         let sha = diff::sha256_hex(body);
 
         // WHEN: save same body twice
-        storage::save_snapshot_body(&mgr.snapshot_dir, &sha, body).unwrap();
-        storage::save_snapshot_body(&mgr.snapshot_dir, &sha, body).unwrap();
+        mgr.store.put_body(&sha, body);
+        mgr.store.put_body(&sha, body);
 
         // THEN: only one file
-        let count = std::fs::read_dir(&mgr.snapshot_dir).unwrap().count();
+        let count = std::fs::read_dir(mgr.store.snapshot_dir()).unwrap().count();
         assert_eq!(count, 1);
     }
 
