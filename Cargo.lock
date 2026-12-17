@@ -3124,6 +3124,7 @@ dependencies = [
  "criterion",
  "dirs",
  "ego-tree",
+ "encoding_rs",
  "flate2",
  "futures",
  "h3",
