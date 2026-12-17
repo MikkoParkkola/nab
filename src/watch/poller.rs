@@ -69,7 +69,7 @@ pub async fn poll_batch(
     bounded_in_order(due, MAX_CONCURRENT_POLLS, |watch| {
         poll_noting_version(watch, storage_dir, snapshot_dir)
     })
-    .map(|polled| polled.persist(storage_dir))
+    .map(|polled| polled.persist(storage_dir, snapshot_dir))
     .collect()
     .await
 }
@@ -186,8 +186,16 @@ impl Polled {
     }
 
     /// Writes and settles in one step, as the public helpers do.
-    fn persist(mut self, storage_dir: &std::path::Path) -> PollResult {
-        let saved = self.write(&super::store::Store::new(storage_dir.to_path_buf()));
+    fn persist(
+        mut self,
+        storage_dir: &std::path::Path,
+        snapshot_dir: &std::path::Path,
+    ) -> PollResult {
+        let store = super::store::Store::with_snapshots(
+            storage_dir.to_path_buf(),
+            snapshot_dir.to_path_buf(),
+        );
+        let saved = self.write(&store);
         self.settle(saved).0
     }
 }
@@ -250,7 +258,7 @@ pub async fn poll_one(
 ) -> PollResult {
     poll_noting_version(watch, storage_dir, snapshot_dir)
         .await
-        .persist(storage_dir)
+        .persist(storage_dir, snapshot_dir)
 }
 
 /// [`poll_pending`] for a caller that has no table: notes the version of the

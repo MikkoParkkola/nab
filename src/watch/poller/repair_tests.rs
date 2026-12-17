@@ -98,6 +98,22 @@ fn a_damaged_latest_body_is_repaired_and_logged_as_corrupt() {
 }
 
 #[test]
+fn a_change_against_a_damaged_baseline_says_so_instead_of_diffing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, hash) = watch_with_latest("repair004", dir.path());
+    std::fs::write(dir.path().join(&hash), b"GARBAGE-MARKER").unwrap();
+    let other = bytes::Bytes::from_static(b"a different page text");
+
+    let polled = handle_body(w, &other, None, None, dir.path());
+
+    let WatchEvent::Changed { summary, .. } = polled.result.event else {
+        panic!("the page changed");
+    };
+    assert!(summary.contains("baseline"), "{summary}");
+    assert!(!summary.contains("GARBAGE"), "{summary}");
+}
+
+#[test]
 fn an_intact_latest_body_owes_nothing_and_logs_no_repair() {
     let dir = tempfile::tempdir().unwrap();
     let (w, hash) = watch_with_latest("repair003", dir.path());

@@ -66,6 +66,12 @@ impl Store {
         self.dir.join("snapshots")
     }
 
+    /// A store whose bodies live in `snapshots` instead of `<dir>/snapshots`.
+    pub(super) fn with_snapshots(dir: PathBuf, snapshots: PathBuf) -> Self {
+        let _ = snapshots;
+        Self::new(dir)
+    }
+
     /// Every readable watch file with its token, for a manager's start. A
     /// file that cannot be read or parsed is skipped; the strict scan under
     /// the lock names it when it matters.

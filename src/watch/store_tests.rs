@@ -305,6 +305,25 @@ fn collection_stops_when_a_watch_entry_cannot_be_read() {
 }
 
 #[test]
+fn a_store_with_its_own_snapshot_folder_keeps_bodies_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let store = Store::with_snapshots(dir.path().to_path_buf(), elsewhere.path().to_path_buf());
+    let body: &[u8] = b"kept elsewhere";
+    store.put_body(&hash(body), body);
+
+    assert!(
+        elsewhere.path().join(hash(body)).is_file(),
+        "not in its folder"
+    );
+    assert!(
+        !dir.path().join("snapshots").exists(),
+        "the default folder was used"
+    );
+    assert_eq!(store.snapshot_dir(), elsewhere.path());
+}
+
+#[test]
 fn a_second_writer_waits_then_fails_busy_after_the_budget() {
     let (store, dir) = store();
     let held = store.begin(&mut budget()).unwrap();
