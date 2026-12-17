@@ -388,7 +388,7 @@ impl CookieSource {
 
     /// The unscoped read the Playwright export falls back to: every cookie of
     /// the host, collapsed by name.
-    fn get_cookies_unscoped(&self, domain: &str) -> Result<HashMap<String, String>> {
+    fn get_cookies_unscoped(self, domain: &str) -> Result<HashMap<String, String>> {
         self.get_cookies_with_interaction(domain, configured_keychain_interaction())
     }
 
