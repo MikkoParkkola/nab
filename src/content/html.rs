@@ -5722,6 +5722,27 @@ mod link_notice_tests {
         );
     }
 
+    /// The same rule as the list: a browser drops tab, LF and CR anywhere in a
+    /// URL and trims leading control characters and spaces, so these are script
+    /// links, and no notice names a host behind them.
+    #[test]
+    fn script_links_a_browser_would_run_make_no_notice() {
+        let html = page(&format!(
+            concat!(
+                r#"<a href="java&#9;script:location='http://{0}/'">a</a>"#,
+                r#"<a href="jav&#10;ascript:location='http://{0}/'">b</a>"#,
+                r#"<a href="&#1;javascript:location='http://{0}/'">c</a>"#,
+                r#"<a href=" &#9; JAVASCRIPT:location='http://{0}/'">d</a>"#,
+                r##"<a href="&#1;#{0}">e</a>"##,
+            ),
+            APPLE_LOOKALIKE
+        ));
+        assert_eq!(
+            notices(&html, Some("https://docs.invalid/page")),
+            Vec::<String>::new()
+        );
+    }
+
     #[test]
     fn links_that_imitate_nothing_make_no_notice() {
         for html in [

@@ -894,4 +894,78 @@ mod links_list_tests {
             "https://x.test/?a=1&amp;b=&quot;2&quot;&lt;3&gt;"
         );
     }
+
+    // ── PR 618 review ──────────────────────────────────────────────────────
+
+    #[test]
+    fn a_raw_anchor_does_not_take_over_an_open_markdown_link() {
+        let body = r#"[outer <a href="https://x.test/in">in</a> tail](https://x.test/out)"#;
+        assert_eq!(
+            markdown(body),
+            [
+                pair("in", "https://x.test/in"),
+                pair("outer in tail", "https://x.test/out"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inline_anchor_inside_an_image_description_is_not_listed() {
+        let body = r#"![alt <a href="https://x.test/in">x</a>](https://x.test/p.png)"#;
+        assert_eq!(markdown(body), Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn a_closing_tag_may_hold_whitespace_and_an_unclosed_anchor_is_kept() {
+        let body = concat!(
+            "<a href=\"https://x.test/1\">one</a >\n\n",
+            "<a href=\"https://x.test/2\">two\n"
+        );
+        assert_eq!(
+            markdown(body),
+            [
+                pair("one", "https://x.test/1"),
+                pair("two", "https://x.test/2")
+            ]
+        );
+    }
+
+    #[test]
+    fn an_explicit_label_equal_to_the_destination_is_kept_and_an_autolink_label_is_not() {
+        assert_eq!(
+            markdown("[https://x.test/a](https://x.test/a) <https://x.test/b>"),
+            [
+                pair("https://x.test/a", "https://x.test/a"),
+                pair("", "https://x.test/b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_rule_ignores_what_a_browser_ignores_in_a_url() {
+        let anchors = concat!(
+            "<a href=\"java&#9;script:x\">t</a>",
+            "<a href=\"jav&#10;ascript:x\">n</a>",
+            "<a href=\"&#1;javascript:x\">c</a>",
+            "<a href=\" \t javascript:x\">w</a>",
+            "<a href=\"&#1;#frag\">f</a>",
+        );
+        assert_eq!(
+            extract_links(anchors, BodyKind::Html),
+            Vec::<(String, String)>::new()
+        );
+        assert_eq!(markdown(anchors), Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn a_destination_with_a_control_character_is_not_listed_and_a_label_is_clean_in_both_kinds() {
+        let anchors = concat!(
+            "<a href=\"/a\">two\nlines \u{202E}x</a>",
+            "<a href=\"/b&#10;[forged](https://evil.invalid/)\">row</a>",
+            "<a href=\"/c&#8238;d\">bidi</a>",
+        );
+        let expected = [pair("two lines x", "/a")];
+        assert_eq!(extract_links(anchors, BodyKind::Html), expected);
+        assert_eq!(markdown(&format!("<div>{anchors}</div>")), expected);
+    }
 }
