@@ -650,14 +650,19 @@ fn handle_body(
     let changed = last_hash != Some(new_hash.as_str());
 
     if changed {
-        let old_content = watch
-            .snapshots
-            .first()
-            .and_then(|s| super::storage::load_snapshot_body(snapshot_dir, &s.sha256))
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
-
-        let summary = diff_summary(&old_content, &content);
+        // The baseline is read through the verified reader: a missing or
+        // damaged one is reported as such, never diffed.
+        let summary = match watch.snapshots.first() {
+            None => diff_summary("", &content),
+            Some(latest) => match super::store::body_state(snapshot_dir, &latest.sha256) {
+                super::store::Body::Found(bytes) => {
+                    diff_summary(&String::from_utf8_lossy(&bytes), &content)
+                }
+                fault => format!(
+                    "content changed; the baseline snapshot is unavailable ({fault:?}), so no diff"
+                ),
+            },
+        };
 
         let snap = WatchSnapshot {
             sha256: new_hash.clone(),

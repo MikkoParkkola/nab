@@ -52,24 +52,26 @@ pub(super) enum Commit {
     Dropped,
 }
 
-/// The store folder.
+/// The store folder and where its snapshot bodies live.
 pub(super) struct Store {
     dir: PathBuf,
+    snapshots: PathBuf,
 }
 
 impl Store {
+    /// A store with its bodies in `<dir>/snapshots`, the one default.
     pub(super) fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        let snapshots = dir.join("snapshots");
+        Self { dir, snapshots }
     }
 
     pub(super) fn snapshot_dir(&self) -> PathBuf {
-        self.dir.join("snapshots")
+        self.snapshots.clone()
     }
 
     /// A store whose bodies live in `snapshots` instead of `<dir>/snapshots`.
     pub(super) fn with_snapshots(dir: PathBuf, snapshots: PathBuf) -> Self {
-        let _ = snapshots;
-        Self::new(dir)
+        Self { dir, snapshots }
     }
 
     /// Every readable watch file with its token, for a manager's start. A
