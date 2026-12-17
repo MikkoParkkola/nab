@@ -97,14 +97,15 @@ impl FetchClient {
     }
 
     /// Whether the cookie header may go to `url`: it is set, and `url` is on
-    /// the base URL's origin (or there is no base URL to compare with).
+    /// the base URL's origin. With no base URL, or one that does not parse,
+    /// there is nothing to compare with and no cookie goes anywhere.
     fn cookie_goes_to(&self, url: &Url) -> bool {
         if self.cookie_header.is_empty() {
             return false;
         }
         match Url::parse(&self.base_url) {
             Ok(base) => base.origin() == url.origin(),
-            Err(_) => true,
+            Err(_) => false,
         }
     }
 
@@ -142,8 +143,7 @@ impl FetchClient {
 
             // The cookie header was resolved for the page's origin: it goes to
             // that origin only, on every hop, never to an origin a script or a
-            // redirect names (a client with no base URL cannot tell, and keeps
-            // sending it as before).
+            // redirect names; with no usable base URL it goes nowhere.
             if self.cookie_goes_to(&current_url) {
                 request = request.header("Cookie", &self.cookie_header);
             }
@@ -384,11 +384,14 @@ mod tests {
         assert!(!client.cookie_goes_to(&url("https://other.example/api")));
         assert!(!client.cookie_goes_to(&url("https://example.com:8443/api")));
         assert!(!client.cookie_goes_to(&url("http://example.com/api")));
-        // No cookie, no send; no base URL, nothing to compare with.
+        // No cookie, no send; no base URL, or one that does not parse, means
+        // nothing to compare with, so no cookie goes anywhere.
         let none = FetchClient::new(None, Some("https://example.com".to_string()));
         assert!(!none.cookie_goes_to(&url("https://example.com/api")));
         let unbased = FetchClient::new(Some("sid=1".to_string()), None);
-        assert!(unbased.cookie_goes_to(&url("https://other.example/api")));
+        assert!(!unbased.cookie_goes_to(&url("https://other.example/api")));
+        let broken = FetchClient::new(Some("sid=1".to_string()), Some("not a url".to_string()));
+        assert!(!broken.cookie_goes_to(&url("https://example.com/api")));
     }
 
     #[test]

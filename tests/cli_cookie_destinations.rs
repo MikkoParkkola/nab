@@ -153,8 +153,8 @@ impl Site {
             let path = target
                 .strip_prefix("http://")
                 .map_or(target, |rest| rest.find('/').map_or("/", |i| &rest[i..]));
+            // The full authority (host and port): another port is another origin.
             let host = header("host:");
-            let host = host.split(':').next().unwrap_or_default().to_owned();
             record.lock().unwrap().push(Seen {
                 host: host.clone(),
                 target: path.to_owned(),
@@ -351,23 +351,91 @@ fn spa_js_bridge_sends_no_cookie_to_another_origin() {
 
 // ─── redirects off the asked origin ──────────────────────────────────────────
 
+/// The asked page redirects to another origin, and the page it lands on names
+/// the asked origin: in a static endpoint, and in a script's own fetch. That
+/// page is not the one the user asked for, so the asked origin's cookie does
+/// not go along: the request arrives, with no cookie. The first request, to the
+/// asked origin, carries it (a positive control).
+/// RED on the 1b-2 head so far: the bridge and the endpoint fetch trust the
+/// asked URL, not the page that came back.
+#[test]
+fn a_page_that_landed_on_another_origin_gets_no_cookie_for_the_asked_origin() {
+    let landing_pages = [
+        format!(
+            r#"<html><body><script>fetch("http://{ORIGIN_HOST}/api/x")</script></body></html>"#
+        ),
+        format!(
+            r#"<html><body><script>var u = ["http://", "{ORIGIN_HOST}", "/api/x"].join(""); fetch(u);</script></body></html>"#
+        ),
+    ];
+    for page in landing_pages {
+        let site = Site::new(move |host, target| {
+            if target.starts_with("/api/x") {
+                json(r#"{"ok":true}"#)
+            } else if host == FOREIGN_HOST {
+                html(&page)
+            } else {
+                redirect(&format!("http://{FOREIGN_HOST}/landing"))
+            }
+        });
+        let (output, _log) = run(
+            "spa",
+            &[ASKED_SID],
+            &site,
+            &["--wait", "100"],
+            &format!("http://{ORIGIN_HOST}/start"),
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        let asked = site.at(ORIGIN_HOST);
+        let start = asked.iter().find(|seen| seen.target == "/start");
+        assert!(
+            start.is_some_and(|seen| seen.cookie.contains("sid=asked-secret-11441")),
+            "the first request carries the cookie: {asked:?}"
+        );
+        let api: Vec<&Seen> = asked
+            .iter()
+            .filter(|seen| seen.target == "/api/x")
+            .collect();
+        assert!(
+            !api.is_empty(),
+            "the landed page's request arrived: {asked:?}"
+        );
+        for request in api {
+            assert_eq!(request.cookie, "", "the landed page got the asked cookie");
+        }
+    }
+}
+
 /// A page of the asked origin that redirects to another origin, or to the same
-/// host on another port: the destination receives its request, with no cookie.
+/// host on another port. The first request carries the cookie (a positive
+/// control: the mechanism works), the redirect target receives its request
+/// with none, and nothing is looked up for it: the number of sqlite3 calls
+/// equals that of a run with no redirect, so a lookup for the other port, which
+/// reads like the asked host in the log, would show.
 /// Guards if the transport already drops the header there; the result of the
 /// raw-client run is recorded, not assumed.
 #[test]
 fn a_redirect_to_another_origin_or_port_carries_no_cookie() {
-    for (location, destination_host, landing) in [
+    let baseline = {
+        let site = Site::new(|_, _| html("<html><body><p>plain</p></body></html>"));
+        let (output, log) = run(
+            "spa",
+            &[ASKED_SID, FOREIGN_SID],
+            &site,
+            &["--wait", "100"],
+            &format!("http://{ORIGIN_HOST}/start"),
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        log.queries().lines().count()
+    };
+    assert!(baseline > 0, "the baseline run made no lookup");
+    let other_port = format!("{ORIGIN_HOST}:8081");
+    for (location, destination) in [
         (
             format!("http://{FOREIGN_HOST}/landing"),
-            FOREIGN_HOST,
-            "/landing",
+            FOREIGN_HOST.to_owned(),
         ),
-        (
-            format!("http://{ORIGIN_HOST}:8081/landing"),
-            ORIGIN_HOST,
-            "/landing",
-        ),
+        (format!("http://{other_port}/landing"), other_port.clone()),
     ] {
         let site = Site::new(move |_, target| {
             if target.starts_with("/landing") {
@@ -384,23 +452,32 @@ fn a_redirect_to_another_origin_or_port_carries_no_cookie() {
             &format!("http://{ORIGIN_HOST}/start"),
         );
         assert!(output.status.success(), "{}", stderr(&output));
-        let landed: Vec<Seen> = site
-            .at(destination_host)
-            .into_iter()
-            .filter(|seen| seen.target == landing)
-            .collect();
+        let first = site.at(ORIGIN_HOST);
+        assert_eq!(
+            first.len(),
+            1,
+            "{destination}: the first request: {first:?}"
+        );
+        assert!(
+            first[0].cookie.contains("sid=asked-secret-11441"),
+            "{destination}: the first request carries the cookie: {:?}",
+            first[0]
+        );
+        let landed = site.at(&destination);
         assert_eq!(
             landed.len(),
             1,
-            "the redirect target was requested: {landed:?}"
+            "{destination}: the redirect target was requested: {landed:?}"
         );
         assert_eq!(
             landed[0].cookie, "",
-            "the redirect target received a cookie"
+            "{destination}: the redirect target received a cookie"
         );
-        assert!(
-            !log.queries().contains(FOREIGN_HOST),
-            "the redirect target's origin was looked up"
+        assert_eq!(
+            log.queries().lines().count(),
+            baseline,
+            "{destination}: something beyond the asked page was looked up: {}",
+            log.queries()
         );
     }
 }

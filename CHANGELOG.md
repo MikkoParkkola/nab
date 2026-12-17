@@ -113,6 +113,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab fetch`: a page larger than 10 MiB is cut there (the output says so, with
   the `TRUNCATED` note) and a chain of more than five redirects fails. Before,
   both read any size and followed any number of hops (MIK-11441).
+- **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
+  `nab spa`) now sends its cookie header only to requests on its base URL's
+  origin, on every redirect hop. A client built with no base URL, or one that
+  does not parse, sends no cookie at all; before, it sent the header to every
+  destination (MIK-11441).
 - **Breaking (library), deliberate:** the fields of `session::SessionEntry`
   are private. Get an entry from `SessionStore::get_or_create` and read its
   client, browser fingerprint and cookie store with `client()`, `profile()`
