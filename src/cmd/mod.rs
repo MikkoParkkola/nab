@@ -170,6 +170,58 @@ pub fn resolve_cookie_header(cookies: &str, url: &str) -> String {
     nab::util::resolve_cookie_header_for_url(url, browser.as_deref())
 }
 
+/// The `Cookie` header for a request to `url` when the user asked for
+/// `asked_url`: looked up only when both are the same origin (scheme, host and
+/// port). An origin a page, a server or a playlist names gets no lookup and no
+/// cookie; `url` itself is the one cookie scope the lookup judges.
+pub fn cookie_header_for_destination(cookies: &str, url: &str, asked_url: &str) -> String {
+    let same_origin = match (url::Url::parse(url), url::Url::parse(asked_url)) {
+        (Ok(destination), Ok(asked)) => destination.origin() == asked.origin(),
+        _ => false,
+    };
+    if same_origin {
+        resolve_cookie_header(cookies, url)
+    } else {
+        String::new()
+    }
+}
+
+/// One GET through `request_safe`: the client's browser headers and, when not
+/// empty, `cookie_header` (resolved for this very URL by the caller). Every hop
+/// is checked under the environment's SSRF policy, redirects stop at five and
+/// the body at 10 MiB; the response says when it was cut.
+///
+/// # Errors
+/// Fails when the policy refuses a hop, a redirect limit is passed, or the
+/// request fails.
+pub async fn get_checked(
+    client: &nab::AcceleratedClient,
+    url: &str,
+    cookie_header: &str,
+) -> anyhow::Result<nab::SafeFetchResponse> {
+    let mut headers = client.profile().await.to_headers();
+    if !cookie_header.is_empty() {
+        headers.insert(
+            reqwest::header::COOKIE,
+            reqwest::header::HeaderValue::from_str(cookie_header)?,
+        );
+    }
+    client
+        .request_safe(
+            url,
+            nab::SafeRequestOptions {
+                headers,
+                config: nab::SafeFetchConfig {
+                    prefer_markdown: false,
+                    ..nab::SafeFetchConfig::default()
+                },
+                ssrf_policy: nab::SsrfPolicy::from_env(),
+                ..nab::SafeRequestOptions::default()
+            },
+        )
+        .await
+}
+
 #[cfg(test)]
 mod article_landing_tests {
     use super::refuse_article_landing;
