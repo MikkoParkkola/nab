@@ -1772,13 +1772,17 @@ impl AcceleratedClient {
                 }
             }
 
-            return safe_response_from(
+            // Boxed: the reader's state (the response, its header list and the
+            // body-reading future) would otherwise sit inline in this request
+            // loop's future, which every fetch future contains, and push them
+            // past clippy's large_futures threshold (16 KiB).
+            return Box::pin(safe_response_from(
                 response,
                 current_url,
                 redirect_count,
                 config.max_body_size,
                 rules.read_body,
-            )
+            ))
             .await;
         }
     }
