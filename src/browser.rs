@@ -2395,6 +2395,69 @@ mod tests {
         assert!(probes.0.is_finished() && probes.1.is_finished());
     }
 
+    /// What a test tab does when the login lets go of it: it counts closes.
+    #[cfg(feature = "browser")]
+    #[derive(Clone, Default)]
+    struct CountingTab(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[cfg(feature = "browser")]
+    impl TabClose for CountingTab {
+        async fn close_tab(self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Give the close a dropped guard spawned time to run.
+    #[cfg(feature = "browser")]
+    async fn let_spawned_close_run() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    /// MIK-11432.CANCEL.1/.2: a login future dropped after the tab was armed
+    /// closes the tab it opened (the tab's Fetch interception goes with it),
+    /// once, through the one guard object.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_dropped_tab_guard_closes_its_tab_once() {
+        let tab = CountingTab::default();
+        drop(TabGuard::new(tab.clone()));
+        let_spawned_close_run().await;
+        assert_eq!(tab.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// The success and error paths settle the tab themselves (a finished login
+    /// leaves its tab; an error closes it): a disarmed guard does nothing.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_disarmed_tab_guard_closes_nothing() {
+        let tab = CountingTab::default();
+        let mut guard = TabGuard::new(tab.clone());
+        guard.disarm();
+        drop(guard);
+        let_spawned_close_run().await;
+        assert_eq!(tab.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// A login future cancelled mid-flight (a timeout around the call) drops
+    /// its guard: the tab is closed even though no code of the login ran after
+    /// the cancel.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_login_cancelled_while_waiting_closes_its_tab() {
+        let tab = CountingTab::default();
+        let waiting = {
+            let tab = tab.clone();
+            async move {
+                let _guard = TabGuard::new(tab);
+                std::future::pending::<()>().await;
+            }
+        };
+        let cancelled = tokio::time::timeout(std::time::Duration::from_millis(20), waiting).await;
+        assert!(cancelled.is_err(), "the future must have been cancelled");
+        let_spawned_close_run().await;
+        assert_eq!(tab.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     /// R2: the proxy and the credential redirect policy are armed before the
     /// first navigation, never in `finish_login` after the page loaded.
     #[cfg(feature = "browser")]
