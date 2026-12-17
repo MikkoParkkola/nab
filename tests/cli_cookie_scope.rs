@@ -1,9 +1,9 @@
-//! A Secure browser cookie is never sent over plain http (MIK-11441).
+//! Browser cookies are sent only where their scope allows (MIK-11441).
 //!
-//! A throwaway Chromium profile is seeded under a private home with one
-//! Secure cookie (plaintext value, so no Keychain is touched); `nab fetch
-//! --cookies chrome` then fetches an `http://` URL through the local bench
-//! proxy, which records every request it receives.
+//! A throwaway Chromium profile is seeded under a private home (plaintext
+//! values, so no Keychain is touched); `nab fetch --cookies chrome` then
+//! fetches an `http://` URL through the local bench proxy, which records every
+//! request it receives. Hosts are IP literals: no DNS is involved.
 
 #![allow(deprecated)] // cargo_bin deprecation: replacement not yet stable
 
@@ -19,6 +19,27 @@ use common::nab_in;
 use tempfile::TempDir;
 
 const SECRET: &str = "S3CRET-11441";
+/// A Chromium `expires_utc` far in the future (microseconds since 1601).
+const FUTURE: &str = "20000000000000000";
+
+/// One seeded cookie row; the strings go into SQL as they are.
+struct Row {
+    path: &'static str,
+    expires_utc: &'static str,
+    is_secure: &'static str,
+    top_frame_site_key: &'static str,
+}
+
+impl Row {
+    const fn plain() -> Self {
+        Self {
+            path: "/",
+            expires_utc: "0",
+            is_secure: "0",
+            top_frame_site_key: "",
+        }
+    }
+}
 
 /// Where the platform keeps the Chrome profile's `Cookies` file under `home`.
 fn chrome_cookie_db(home: &Path) -> PathBuf {
@@ -30,8 +51,8 @@ fn chrome_cookie_db(home: &Path) -> PathBuf {
 }
 
 /// Seed a Chromium `Cookies` database with the `sqlite3` CLI: one plaintext
-/// cookie for [`ORIGIN_HOST`], Secure when `secure` is true.
-fn seed_chrome_profile(home: &Path, secure: bool) {
+/// cookie `sid` for [`ORIGIN_HOST`].
+fn seed_chrome_profile(home: &Path, row: &Row) {
     let db = chrome_cookie_db(home);
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     let sql = format!(
@@ -41,10 +62,10 @@ fn seed_chrome_profile(home: &Path, secure: bool) {
            top_frame_site_key TEXT DEFAULT '', name TEXT, value TEXT, \
            encrypted_value BLOB DEFAULT x'', path TEXT, expires_utc INTEGER, \
            is_secure INTEGER, is_httponly INTEGER, samesite INTEGER DEFAULT -1);\
-         INSERT INTO cookies (creation_utc, host_key, name, value, path, \
-           expires_utc, is_secure, is_httponly) \
-         VALUES (1, '{ORIGIN_HOST}', 'sid', '{SECRET}', '/', 0, {}, 0);",
-        u8::from(secure)
+         INSERT INTO cookies (creation_utc, host_key, top_frame_site_key, name, \
+           value, path, expires_utc, is_secure, is_httponly) \
+         VALUES (1, '{ORIGIN_HOST}', '{}', 'sid', '{SECRET}', '{}', {}, {}, 0);",
+        row.top_frame_site_key, row.path, row.expires_utc, row.is_secure
     );
     let status = StdCommand::new("sqlite3")
         .arg(&db)
@@ -54,15 +75,16 @@ fn seed_chrome_profile(home: &Path, secure: bool) {
     assert!(status.success(), "seeding the Chromium profile failed");
 }
 
-/// Fetch `http://ORIGIN_HOST/` with `--cookies chrome` through a bench that
-/// records each request; returns the recorded request texts.
-fn fetch_over_http(secure: bool) -> Vec<String> {
+/// Fetch `http://ORIGIN_HOST<path>` with `--cookies chrome` through a bench
+/// that records each request; returns the lower-cased request texts. The
+/// destination must have received the request.
+fn fetch_over_http(row: &Row, path: &str) -> Vec<String> {
     let profile = TempDir::new().unwrap();
-    seed_chrome_profile(profile.path(), secure);
+    seed_chrome_profile(profile.path(), row);
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let record = Arc::clone(&seen);
     let bench = Bench::with_handler(Arc::new(move |request: &str| {
-        record.lock().unwrap().push(request.to_owned());
+        record.lock().unwrap().push(request.to_ascii_lowercase());
         http_bytes_response(
             "200 OK",
             Some("text/html; charset=utf-8"),
@@ -76,7 +98,7 @@ fn fetch_over_http(secure: bool) -> Vec<String> {
     command
         .env("NAB_KEYCHAIN_INTERACTION", "never")
         .args(["fetch", "--cookies", "chrome", "--proxy", &bench.url()])
-        .arg(format!("http://{ORIGIN_HOST}/"))
+        .arg(format!("http://{ORIGIN_HOST}{path}"))
         .timeout(Duration::from_secs(150))
         .assert()
         .success();
@@ -84,29 +106,74 @@ fn fetch_over_http(secure: bool) -> Vec<String> {
         .wait_for_requests(1, Duration::from_secs(90))
         .expect("the destination received the request");
     let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
     requests
 }
 
-/// The request reached the destination, and it carried no Cookie header with
-/// the Secure cookie's value.
-#[test]
-fn a_secure_browser_cookie_is_not_sent_over_http() {
-    let requests = fetch_over_http(true);
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    let head = requests[0].to_ascii_lowercase();
-    assert!(!head.contains(&SECRET.to_ascii_lowercase()), "{head}");
+fn sends_cookie(row: &Row, path: &str) -> bool {
+    let request = fetch_over_http(row, path).remove(0);
+    request.contains(&format!("sid={}", SECRET.to_ascii_lowercase()))
 }
 
-/// The same row without the Secure flag is sent over http (the cookie really
-/// is read from the seeded profile, so the test above cannot pass by finding
-/// nothing).
+/// A Secure cookie is not sent over http; the same row without Secure is (so
+/// the test cannot pass by finding nothing).
+#[test]
+fn a_secure_browser_cookie_is_not_sent_over_http() {
+    let secure = Row {
+        is_secure: "1",
+        ..Row::plain()
+    };
+    assert!(!sends_cookie(&secure, "/"));
+}
+
 #[test]
 fn the_same_cookie_without_secure_is_sent_over_http() {
-    let requests = fetch_over_http(false);
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    let head = requests[0].to_ascii_lowercase();
-    assert!(
-        head.contains(&format!("sid={}", SECRET.to_ascii_lowercase())),
-        "{head}"
-    );
+    assert!(sends_cookie(&Row::plain(), "/"));
+}
+
+#[test]
+fn a_path_scoped_cookie_is_sent_only_under_its_path() {
+    let scoped = Row {
+        path: "/a",
+        ..Row::plain()
+    };
+    assert!(sends_cookie(&scoped, "/a/x"), "sent under its own path");
+    assert!(!sends_cookie(&scoped, "/b/x"), "sent under another path");
+}
+
+#[test]
+fn an_expired_cookie_is_not_sent_and_a_live_one_is() {
+    let expired = Row {
+        expires_utc: "1",
+        ..Row::plain()
+    };
+    let live = Row {
+        expires_utc: FUTURE,
+        ..Row::plain()
+    };
+    assert!(sends_cookie(&live, "/"), "a live cookie is sent");
+    assert!(!sends_cookie(&expired, "/"), "an expired cookie is sent");
+}
+
+#[test]
+fn a_partitioned_cookie_is_not_sent() {
+    let partitioned = Row {
+        top_frame_site_key: "https://other.example",
+        ..Row::plain()
+    };
+    assert!(!sends_cookie(&partitioned, "/"));
+}
+
+#[test]
+fn a_row_whose_scope_cannot_be_decoded_is_not_sent() {
+    let bad_flag = Row {
+        is_secure: "7",
+        ..Row::plain()
+    };
+    let bad_expiry = Row {
+        expires_utc: "'not-a-number'",
+        ..Row::plain()
+    };
+    assert!(!sends_cookie(&bad_flag, "/"), "an unreadable Secure flag");
+    assert!(!sends_cookie(&bad_expiry, "/"), "an unreadable expiry");
 }
