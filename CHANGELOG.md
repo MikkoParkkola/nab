@@ -467,6 +467,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer treats fields such as `referral_code` or `postcode` as an MFA
   challenge. Once a 307/308 redirect of the password submission reached
   HTTPS, the OTP is never sent over HTTP.
+- `nab login --save-session` no longer prints "Session saved". Saving a session
+  stores nothing yet, so the command now says on stderr that saving is not
+  implemented and that no session was saved; the login itself and the exit
+  status are unchanged (MIK-11455).
 - An X Article link (`x.com/i/article/ID`, also on `twitter.com`) no longer
   comes back as the empty logged-out page from MCP `fetch`, `fetch_batch` or
   `nab context`. On the local stdio server MCP `fetch` renders the Article
