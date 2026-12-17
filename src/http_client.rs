@@ -785,6 +785,15 @@ impl AcceleratedClient {
         Self::from_session_guarded(entry, hop)
     }
 
+    /// Test support: a named session's client whose credential approval uses
+    /// the deny-all SSRF policy whatever the runner's environment says.
+    #[cfg(test)]
+    pub(crate) fn from_test_session_denying_private(
+        entry: &crate::session::SessionEntry,
+    ) -> Result<Self> {
+        Self::from_session_with_policy(entry, SsrfPolicy::deny_all())
+    }
+
     /// A named session's client whose credential destinations `hop` checks.
     fn from_session_guarded(entry: &crate::session::SessionEntry, hop: HopGuard) -> Result<Self> {
         let profile = entry.profile().clone();
