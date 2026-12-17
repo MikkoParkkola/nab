@@ -677,7 +677,7 @@ fn push_diff_section(
 /// content changed since the last snapshot.  Always saves a fresh snapshot
 /// regardless of whether content changed.
 fn apply_diff(url: &str, markdown: &str, preview: &str) -> (String, bool) {
-    apply_diff_with_screen(&SnapshotStore::new(), url, markdown, preview, |old| {
+    apply_diff_with_screen(&SnapshotStore::new(), url, markdown, preview, None, |old| {
         old.screened("mcp_diff_baseline")
     })
 }
@@ -744,6 +744,7 @@ pub(crate) fn apply_diff_with_store(
         url,
         markdown,
         &truncate_markdown(markdown, 4000),
+        None,
         |old| old.screened("mcp_diff_baseline"),
     )
 }
@@ -755,8 +756,10 @@ pub(crate) fn apply_diff_with_screen(
     url: &str,
     markdown: &str,
     preview: &str,
+    max_tokens: Option<usize>,
     screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
 ) -> (String, bool) {
+    let _ = max_tokens; // MIK-11434 RED: the diff does not look at the budget yet
     let _ = preview; // MIK-11434 RED: the first fetch still cuts the page itself
     let new_snap = ContentSnapshot::new(url, markdown, std::time::SystemTime::now());
 

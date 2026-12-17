@@ -865,6 +865,7 @@ fn a_refused_baseline_is_reported_and_the_new_snapshot_is_still_stored() {
         url,
         "New paragraph.",
         "New paragraph.",
+        None,
         |_| None,
     );
     assert!(text.contains("withheld"), "{text}");
@@ -886,17 +887,19 @@ fn an_unchanged_page_reports_no_changes_without_screening_the_baseline() {
         url,
         "Same paragraph.",
         "Same paragraph.",
+        None,
         |_| None,
     );
     assert!(text.starts_with("No changes"), "{text}");
     assert!(!changed);
 }
 
-/// A page of 120 paragraphs, about 6,000 bytes, the last one `tail`.
+/// A page of 150 paragraphs, about 5,000 bytes, the last one `tail`.
 fn long_page(tail: &str) -> String {
+    use std::fmt::Write;
     let mut page = String::new();
-    for i in 0..119 {
-        page.push_str(&format!("Paragraph {i} of the long page.\n\n"));
+    for i in 0..149 {
+        let _ = write!(page, "Paragraph {i} of the long page.\n\n");
     }
     page.push_str(tail);
     page
@@ -914,6 +917,7 @@ fn the_first_diff_response_follows_the_budget() {
         "https://example.com/first-budget",
         &page,
         &page,
+        None,
         |_| None,
     );
     assert!(text.starts_with("First fetch"), "{text}");
@@ -939,6 +943,49 @@ fn a_change_beyond_the_preview_is_reported() {
     );
     assert!(changed, "{text}");
     assert!(text.contains("second edition"), "{text}");
+}
+
+/// MIK-11434.DIFF.1: under a budget the change is what a diff keeps. A diff
+/// that fits only without its context lines is printed without them and says
+/// so; a diff too big even for that is cut and says so.
+#[test]
+fn a_diff_under_a_budget_keeps_the_change_and_drops_the_context_first() {
+    let (_dir, store) = tmp_store();
+    let url = "https://example.com/context";
+    let context = "Surrounding paragraph about something else. ".repeat(10);
+    let page = |wording: &str| format!("Intro.\n\n{context}\n\nThe change: {wording}.\n\nOutro.");
+    apply_diff_with_store(&store, url, &page("old wording"));
+
+    // 90 tokens are 360 bytes: the change fits, the 450-byte context does not.
+    let screen = |old: &nab::content::diff::ContentSnapshot| old.screened("test");
+    let (text, changed) = crate::tools::apply_diff_with_screen(
+        &store,
+        url,
+        &page("new wording"),
+        "",
+        Some(90),
+        screen,
+    );
+    assert!(changed, "{text}");
+    assert!(
+        text.starts_with("Changed since last fetch (context left out to fit the budget):"),
+        "{text}"
+    );
+    assert!(text.contains("new wording"), "{text}");
+    assert!(!text.contains("Surrounding paragraph"), "{text}");
+
+    // A budget that holds the whole diff keeps the context and says nothing.
+    apply_diff_with_store(&store, url, &page("old wording"));
+    let (text, _) = crate::tools::apply_diff_with_screen(
+        &store,
+        url,
+        &page("newer wording"),
+        "",
+        Some(1_000),
+        screen,
+    );
+    assert!(text.starts_with("Changed since last fetch:"), "{text}");
+    assert!(text.contains("Surrounding paragraph"), "{text}");
 }
 
 /// MIK-11434.DIFF.3: a baseline an older nab cut with a budget is no baseline:
