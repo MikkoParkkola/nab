@@ -665,7 +665,7 @@ mod tests {
             let port = serve_readme_redirecting_to(reply);
             let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
             let url = format!("http://127.0.0.1:{port}/readme");
-            let err = readme_get(&client, &url, None, |_| true)
+            let err = readme_get(&client, &url, Some(SENTINEL), |_| true)
                 .await
                 .expect_err("an incomplete answer is not a README");
             let text = format!("{err:#}");

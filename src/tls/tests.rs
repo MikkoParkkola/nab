@@ -898,8 +898,11 @@ async fn the_main_client_speaks_http11_to_a_plain_http_url() {
     assert_eq!(response.text().await.unwrap(), "ok");
     let head = String::from_utf8_lossy(&server.await.unwrap()).to_lowercase();
     assert!(head.starts_with("get / http/1.1\r\n"), "{head:?}");
+    // An h2c upgrade is an Upgrade header naming h2c, with HTTP2-Settings
+    // beside it. The browser profile's own Upgrade-Insecure-Requests is a
+    // different header and stays.
     assert!(
-        !head.contains("upgrade") && !head.contains("http2-settings"),
+        !head.contains("\r\nupgrade:") && !head.contains("http2-settings"),
         "{head:?}"
     );
 }
