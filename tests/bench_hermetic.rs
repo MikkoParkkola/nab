@@ -369,6 +369,25 @@ fn the_mcp_fetch_tool_redacts_the_injection_payload_too() {
         );
     }
 }
+
+/// MIK-8749 AC1, the MCP wiring: a page with an anchor to a lookalike host
+/// reaches the client as a screen notice naming the real domain, through the
+/// whole `fetch` tool (the conversion's notices are copied into the result's
+/// diagnostics on the fetch path).
+#[test]
+fn the_mcp_fetch_tool_reports_a_link_to_a_lookalike_host() {
+    let bench = Bench::routed(vec![page(
+        "/links",
+        r#"<html><body><p>Ordinary words so the extractor keeps the page.</p><p>More ordinary words on the same page.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#,
+    )]);
+    let (_text, everything) = mcp_fetch(&bench, "/links");
+    bench.assert_clean();
+    assert!(
+        everything.contains("written to look like a well-known domain")
+            && everything.contains("apple.com"),
+        "no notice naming the real domain: {everything}"
+    );
+}
 // ---- shipped site rules, end to end ----------------------------------------
 //
 // The three rules without an output test: the real rule file, its real URL
