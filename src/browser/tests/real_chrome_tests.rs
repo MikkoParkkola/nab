@@ -607,6 +607,18 @@ async fn real_chrome_fill_cases() {
         }
     };
 
+    plain_and_changing_cases(&site, &login).await;
+    leaking_cases(&site, &other, &login).await;
+    drop(browser);
+}
+
+/// Cases 1 to 4 of [`real_chrome_fill_cases`]: the plain page, and pages whose
+/// field, button or action change under the fill.
+async fn plain_and_changing_cases<F, Fut>(site: &TwoFormSite, login: &F)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<crate::browser::Cookie>, String>>,
+{
     // 1. The plain two-form page: form A is logged in, its password written once.
     let cookies = login("/login".to_owned())
         .await
@@ -682,7 +694,15 @@ async fn real_chrome_fill_cases() {
         posts_in(&requests).is_empty(),
         "/login-action: {requests:#?}"
     );
+}
 
+/// Cases 5 and 6 of [`real_chrome_fill_cases`]: a handler that submits to
+/// another origin, and a form-less login that gains a form.
+async fn leaking_cases<F, Fut>(site: &TwoFormSite, other: &TwoFormSite, login: &F)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<crate::browser::Cookie>, String>>,
+{
     // 5. A handler submits form A to another origin during the first write:
     // the other origin sees nothing, and the login fails.
     let to = format!("{}/collect", other.origin());
@@ -714,7 +734,6 @@ async fn real_chrome_fill_cases() {
         ids_of_kind(&requests, "password-input").is_empty(),
         "/login-formless"
     );
-    drop(browser);
 }
 
 /// A throwaway Chrome that is killed and reaped when the test ends, however
