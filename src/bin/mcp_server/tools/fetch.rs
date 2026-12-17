@@ -44,6 +44,9 @@ struct FetchDiagnosticMetadata {
     thin_content_detected: bool,
     /// Headings extraction kept with their whole section dropped (MIK-9504).
     emptied_sections: Vec<String>,
+    /// Notes the conversion made about the page (links written to look like a
+    /// well-known domain); shown with the screen's notices.
+    page_notices: Vec<String>,
     /// Warning text when the download cap discarded part of the response body.
     download_note: Option<String>,
 }
@@ -379,7 +382,7 @@ impl FetchTool {
             let conversion = convert_body_async_with_options(
                 &body_bytes,
                 &content_type,
-                &self.url,
+                &final_url,
                 self.html_options(),
             )
             .await?;
@@ -392,6 +395,7 @@ impl FetchTool {
                 conversion.quality.as_ref(),
             );
             diagnostics.emptied_sections = conversion.emptied_sections;
+            diagnostics.page_notices = conversion.notices;
             diagnostics.download_note = download_note;
 
             if let Some(pages) = conversion.page_count {
@@ -487,7 +491,7 @@ impl FetchTool {
             let conversion = convert_body_async_with_options(
                 &body_bytes,
                 &content_type,
-                &self.url,
+                &final_url,
                 self.html_options(),
             )
             .await?;
@@ -509,6 +513,7 @@ impl FetchTool {
                 .as_ref()
                 .is_some_and(|q| q.confidence < 0.5);
             let mut emptied_sections = conversion.emptied_sections;
+            let page_notices = conversion.notices;
             let final_markdown = if content_type.contains("html")
                 && (conversion.markdown.len() < 800 || quality_is_low)
                 && body_bytes.len() > 5_000
@@ -540,6 +545,7 @@ impl FetchTool {
                 conversion.quality.as_ref(),
             );
             diagnostics.emptied_sections = emptied_sections;
+            diagnostics.page_notices = page_notices;
             diagnostics.download_note = download_note;
 
             (
@@ -576,6 +582,9 @@ impl FetchTool {
         let (markdown, mut screen_notices) = screen_fetch_markdown(markdown, &self.url)?;
         // The server chose its Content-Type too: screened like any header value.
         let content_type = screen_content_type(content_type, &mut screen_notices)?;
+        // What the conversion noticed about the page (lookalike links) goes
+        // after the screen's own notices, for the response that is returned.
+        screen_notices.extend(diagnostics.page_notices.iter().cloned());
         let content_type = content_type.as_str();
         let (emptied_sections, changed) = screen_headings_counted(&diagnostics.emptied_sections);
         // Compared heading by heading: a heading the screen shortened,
@@ -796,6 +805,7 @@ fn trace_fetch_classification(
             || classification.has_class(ResponseClass::ThinContent),
         emptied_sections: Vec::new(),
         download_note: None,
+        page_notices: Vec::new(),
     }
 }
 
@@ -996,6 +1006,77 @@ mod tests {
             "Plain page.",
         );
         assert!(!plain.contains_key("screen_notices"), "{plain:?}");
+    }
+
+    /// MIK-8749 AC1, link list: the conversion's notice about lookalike links
+    /// reaches `screen_notices`, next to what the screen says.
+    #[test]
+    fn a_conversion_notice_is_reported_in_the_screen_notices() {
+        let diagnostics = FetchDiagnosticMetadata {
+            page_notices: vec!["These links look like apple.com".to_owned()],
+            ..FetchDiagnosticMetadata::default()
+        };
+        let structured = tool(serde_json::json!({}))
+            .finish_fetch(
+                String::new(),
+                "Plain page.",
+                200,
+                "text/html",
+                1.0,
+                &diagnostics,
+            )
+            .expect("a result")
+            .structured_content
+            .expect("structured content");
+        let notices = structured["screen_notices"]
+            .as_array()
+            .expect("screen_notices");
+        assert_eq!(notices.len(), 1, "{structured:?}");
+        assert_eq!(notices[0], "These links look like apple.com");
+    }
+
+    /// MIK-8749 AC1, through the real conversion: a page with an anchor to a
+    /// lookalike host gives a conversion notice that reaches `screen_notices`
+    /// naming the domain. (A loopback server cannot serve it: the SSRF guard
+    /// keeps loopback blocked even with the private-address opt-out.)
+    #[tokio::test]
+    async fn a_fetched_page_with_a_lookalike_link_reports_it() {
+        let body = r#"<html><body><p>Hello there, reader.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#;
+        let fetch = tool(serde_json::json!({ "url": "https://docs.invalid/" }));
+        let conversion = convert_body_async_with_options(
+            &bytes::Bytes::from_static(body.as_bytes()),
+            "text/html",
+            "https://docs.invalid/",
+            fetch.html_options(),
+        )
+        .await
+        .expect("the page converts");
+        let diagnostics = FetchDiagnosticMetadata {
+            page_notices: conversion.notices,
+            ..FetchDiagnosticMetadata::default()
+        };
+        let structured = fetch
+            .finish_fetch(
+                String::new(),
+                &conversion.markdown,
+                200,
+                "text/html",
+                1.0,
+                &diagnostics,
+            )
+            .expect("a result")
+            .structured_content
+            .expect("structured content");
+        let notices = structured["screen_notices"]
+            .as_array()
+            .expect("screen_notices");
+        let text = notices
+            .iter()
+            .filter_map(|n| n.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("apple.com"), "{structured:?}");
+        assert!(!text.contains("xn--"), "{text}");
     }
 
     /// MIK-8749 round 7: a heading the screen shortens is counted as changed,
