@@ -589,7 +589,6 @@ except Exception as e:
         let native = self.scoped_native(url, interaction);
         let rows = match &native {
             Ok(read) => NativeRows::Read {
-                usable: read.usable,
                 seen: read.seen,
                 undecryptable: read.undecryptable,
             },
@@ -644,7 +643,6 @@ except Exception as e:
                     total.undecryptable += read.undecryptable;
                     if !scope::eligible(&read.cookies, url, now).is_empty() {
                         total.cookies = read.cookies;
-                        total.usable = true;
                         return Ok(total);
                     }
                 }
@@ -695,7 +693,6 @@ except Exception as e:
             cookies,
             seen,
             undecryptable,
-            usable: false,
         })
     }
 
@@ -807,29 +804,23 @@ struct ScopedRead {
     seen: usize,
     /// Rows that could not be decrypted (no key, a failed decrypt).
     undecryptable: usize,
-    /// Whether `cookies` holds one that may be sent to the URL.
-    usable: bool,
 }
 
 /// The native read, as the fallback rule sees it.
 #[derive(Clone, Copy)]
 enum NativeRows {
     Failed,
-    Read {
-        usable: bool,
-        seen: usize,
-        undecryptable: usize,
-    },
+    Read { seen: usize, undecryptable: usize },
 }
 
 /// Whether the unscoped Python read may stand in for the native one.
 ///
-/// Never when the native read found a cookie to send, nor when no fallback is
-/// allowed. A failed native read falls back. When the native read worked but
-/// found nothing to send, the Python read stands in only if there was nothing
-/// to read (no row for the host) or some row could not be decrypted (no key on
-/// this platform): never when the scope and partition rules dropped every row,
-/// which a second, unscoped read would undo.
+/// Only when a fallback is allowed at all, and then in three cases: the native
+/// read failed, it found no row for the host, or it could not decrypt a row (no
+/// key on this platform). In every other case the native result stands,
+/// whether or not a cookie is eligible for the URL: a second, unscoped read
+/// would undo the scope and partition rules. On a platform without a key this
+/// is the old behaviour, the stated limit of step 1a.
 fn python_may_stand_in(native: NativeRows, fallback_allowed: bool) -> bool {
     if !fallback_allowed {
         return false;
@@ -837,10 +828,9 @@ fn python_may_stand_in(native: NativeRows, fallback_allowed: bool) -> bool {
     match native {
         NativeRows::Failed => true,
         NativeRows::Read {
-            usable,
             seen,
             undecryptable,
-        } => !usable && (seen == 0 || undecryptable > 0),
+        } => seen == 0 || undecryptable > 0,
     }
 }
 

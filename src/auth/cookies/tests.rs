@@ -1058,23 +1058,24 @@ fn decrypt_rows_encrypted_with_correct_key_schema_v24() {
 #[test]
 fn python_stands_in_only_for_an_empty_store_an_undecryptable_row_or_a_failed_read() {
     use super::{NativeRows, python_may_stand_in};
-    let read = |usable, seen, undecryptable| NativeRows::Read {
-        usable,
+    let read = |seen, undecryptable| NativeRows::Read {
         seen,
         undecryptable,
     };
-    // A cookie to send: never.
-    assert!(!python_may_stand_in(read(true, 3, 0), true));
+    // Rows, all readable: the native result stands, whether or not any
+    // cookie is eligible for the URL.
+    assert!(!python_may_stand_in(read(3, 0), true));
+    assert!(!python_may_stand_in(read(2, 0), true));
     // No row for the host: the old fallback.
-    assert!(python_may_stand_in(read(false, 0, 0), true));
+    assert!(python_may_stand_in(read(0, 0), true));
     // Rows, none decryptable (no key on this platform): the old fallback.
-    assert!(python_may_stand_in(read(false, 2, 2), true));
-    // Rows dropped only by the scope and partition rules: sealed.
-    assert!(!python_may_stand_in(read(false, 2, 0), true));
+    assert!(python_may_stand_in(read(2, 2), true));
+    // A mixed store (a plaintext row and an undecryptable one): Python stands in.
+    assert!(python_may_stand_in(read(2, 1), true));
     // A failed native read: the old fallback.
     assert!(python_may_stand_in(NativeRows::Failed, true));
     // No fallback allowed (macOS Chrome, Brave, or keychain access never).
-    assert!(!python_may_stand_in(read(false, 0, 0), false));
+    assert!(!python_may_stand_in(read(0, 0), false));
     assert!(!python_may_stand_in(NativeRows::Failed, false));
 }
 
