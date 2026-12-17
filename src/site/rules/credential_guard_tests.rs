@@ -107,7 +107,8 @@ async fn a_cookie_the_credentialed_response_sets_follows_only_on_the_same_origin
 
         let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
         let (other_port, other_seen) = serve(200, String::new());
-        let (port, _) = serve(302, url_of(other_port, "final"));
+        // Bound, not `_`: dropping the fixture stops its server.
+        let (port, _first) = serve(302, url_of(other_port, "final"));
         let auth = super::credential_matrix_tests::matrix_auth(source);
         let _ = rule(Kind::Primary, source)
             .extract_with(&url_of(port, "start"), &client, None, None, auth, |_| true)
