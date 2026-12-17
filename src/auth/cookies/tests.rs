@@ -1188,3 +1188,19 @@ fn the_three_readers_share_one_decrypt_policy() {
         assert_eq!(sealed, expected, "key: {}", key.is_some());
     }
 }
+
+/// An export falls back to the flat, partition-blind read only when the native
+/// read found no row at all. A store whose rows are partitioned, or which no
+/// key opens, must not be re-read that way.
+#[test]
+fn an_export_falls_back_only_when_the_native_read_saw_no_rows() {
+    use super::export_fallback_allowed;
+    for interaction in [KeychainInteraction::Allow, KeychainInteraction::Never] {
+        assert!(
+            !export_fallback_allowed(true, interaction),
+            "rows were seen: no fallback ({interaction:?})"
+        );
+    }
+    assert!(export_fallback_allowed(false, KeychainInteraction::Allow));
+    assert!(!export_fallback_allowed(false, KeychainInteraction::Never));
+}

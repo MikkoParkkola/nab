@@ -247,12 +247,12 @@ fn the_python_route_sends_only_what_the_scope_allows() {
     let profile = TempDir::new().unwrap();
     let shims = Shims::new();
     let records = [
-        record("plain", "p1", "/", false, None),
-        record("secure", "s1", "/", true, None),
-        record("deep", "d1", "/a", false, None),
-        record("gone", "g1", "/", false, Some(1)),
-        record("dup", "root", "/", false, None),
-        record("dup", "deeper", "/a", false, None),
+        record("plain", "vp1-9f3a", "/", false, None),
+        record("secure", "vs1-9f3a", "/", true, None),
+        record("deep", "vd1-9f3a", "/a", false, None),
+        record("gone", "vg1-9f3a", "/", false, Some(1)),
+        record("dup", "vroot-9f3a", "/", false, None),
+        record("dup", "vdeeper-9f3a", "/a", false, None),
     ];
     shims.python_prints(&format!("[{}]", records.join(",")));
     check_scope_cases(&profile, &shims);
@@ -261,36 +261,55 @@ fn the_python_route_sends_only_what_the_scope_allows() {
 /// The cases both Python-route tests assert: `plain` and the root `dup` reach
 /// `/`; `secure`, `deep`, `gone` and the deeper `dup` do not; under `/a/x` the
 /// path cookie and both dups are sent (longest path first); `secure` and `gone`
-/// still are not. The cookie values are `p1`, `s1`, `d1`, `g1`, `root`, `deeper`.
+/// still are not. The cookie values are sentinels (`vp1-9f3a`, `vs1-9f3a`,
+/// `vd1-9f3a`, `vg1-9f3a`, `vroot-9f3a`, `vdeeper-9f3a`): none may appear in
+/// the diagnostics of either request, in any formatting.
 fn check_scope_cases(profile: &TempDir, shims: &Shims) {
     let root = fetch(profile, shims, "firefox", "/");
-    // No cookie value ever reaches the diagnostics.
-    for value in ["p1", "s1", "d1", "g1", "deeper"] {
-        assert!(
-            !root.stderr.contains(&format!("={value}")),
-            "a value reached stderr"
-        );
-    }
     let top = root.cookie();
-    assert!(top.contains("plain=p1"), "a plain cookie is sent: {top}");
-    assert!(top.contains("dup=root"), "the root cookie is sent: {top}");
-    for hidden in ["secure=", "deep=", "gone=", "dup=deeper"] {
+    assert!(
+        top.contains("plain=vp1-9f3a"),
+        "a plain cookie is sent: {top}"
+    );
+    assert!(
+        top.contains("dup=vroot-9f3a"),
+        "the root cookie is sent: {top}"
+    );
+    for hidden in ["secure=", "deep=", "gone=", "dup=vdeeper-9f3a"] {
         assert!(!top.contains(hidden), "{hidden} must not reach /: {top}");
     }
 
-    let under = fetch(profile, shims, "firefox", "/a/x").cookie();
+    let under_run = fetch(profile, shims, "firefox", "/a/x");
+    let under = under_run.cookie();
     assert!(
-        under.contains("deep=d1"),
+        under.contains("deep=vd1-9f3a"),
         "a path cookie under its path: {under}"
     );
-    let first = under.find("dup=deeper").expect("the deeper dup is sent");
-    let second = under.find("dup=root").expect("the root dup is sent too");
+    let first = under
+        .find("dup=vdeeper-9f3a")
+        .expect("the deeper dup is sent");
+    let second = under
+        .find("dup=vroot-9f3a")
+        .expect("the root dup is sent too");
     assert!(first < second, "longest path first: {under}");
     for hidden in ["secure=", "gone="] {
         assert!(
             !under.contains(hidden),
             "{hidden} must not reach /a/x: {under}"
         );
+    }
+    // No cookie value reaches the diagnostics of either request.
+    for stderr in [&root.stderr, &under_run.stderr] {
+        for value in [
+            "vp1-9f3a",
+            "vs1-9f3a",
+            "vd1-9f3a",
+            "vg1-9f3a",
+            "vroot-9f3a",
+            "vdeeper-9f3a",
+        ] {
+            assert!(!stderr.contains(value), "a cookie value reached stderr");
+        }
     }
 }
 
@@ -479,12 +498,12 @@ def _cookie(name, value, path, secure=False, expires=None):
 def firefox():
     jar = cj.CookieJar()
     for c in [
-        _cookie("plain", "p1", "/"),
-        _cookie("secure", "s1", "/", secure=True),
-        _cookie("deep", "d1", "/a"),
-        _cookie("gone", "g1", "/", expires=1),
-        _cookie("dup", "root", "/"),
-        _cookie("dup", "deeper", "/a"),
+        _cookie("plain", "vp1-9f3a", "/"),
+        _cookie("secure", "vs1-9f3a", "/", secure=True),
+        _cookie("deep", "vd1-9f3a", "/a"),
+        _cookie("gone", "vg1-9f3a", "/", expires=1),
+        _cookie("dup", "vroot-9f3a", "/"),
+        _cookie("dup", "vdeeper-9f3a", "/a"),
     ]:
         jar.set_cookie(c)
     return jar

@@ -724,7 +724,12 @@ impl CookieSource {
     /// cookies on different host keys both survive (unlike [`Self::get_cookies`],
     /// which collapses by name for the fetch hot path).
     ///
-    /// Firefox/Safari and the Python fallback currently surface only name/value;
+    /// Rows set in a third-party partition are never exported. When the native
+    /// read finds rows it cannot export (partitioned, or no key opens them),
+    /// nothing falls back to the flat reader, which would return them as
+    /// ordinary cookies: a notice goes to stderr instead.
+    ///
+    /// Firefox/Safari and a failed native read surface only name/value;
     /// those are returned with safe defaults (`domain` = the queried domain,
     /// `path` = `/`, session expiry, `secure`, `Lax`) — best-effort, as recorded
     /// in `docs/design/2026-06-01-nab-task-engine-browser-modes.md`.
@@ -741,17 +746,28 @@ impl CookieSource {
                 info!("Native rich extraction: {} cookies", cookies.len());
                 return Ok(cookies);
             }
-            // The domain held rows and every one was partitioned: the flat
-            // reader would bring them back, so nothing falls back.
-            Ok((cookies, only_partitioned)) if only_partitioned > 0 => return Ok(cookies),
-            Ok((cookies, _)) if interaction == KeychainInteraction::Never => return Ok(cookies),
-            Ok(_) => debug!("Native rich extraction empty, falling back to name/value"),
+            // The domain held rows, but none can be exported (partitioned, or
+            // no key to read them): a Python read would bring them back
+            // without their partition, so nothing falls back.
+            Ok((cookies, saw_rows)) if !export_fallback_allowed(saw_rows, interaction) => {
+                if saw_rows {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "cookies not exported: the store holds rows that are partitioned or \
+                         that nab cannot read here"
+                    );
+                }
+                return Ok(cookies);
+            }
+            Ok(_) => debug!("Native rich extraction found no rows, falling back to name/value"),
             Err(e) if interaction == KeychainInteraction::Never => return Err(e),
             Err(e) => debug!("Native rich extraction failed: {e}, falling back to name/value"),
         }
 
-        // Fallback: name/value only (Firefox/Safari/Python). Synthesize safe
-        // metadata defaults so the storage_state is still schema-valid.
+        // No native rows (Firefox, Safari, a failed read): name and value only
+        // from the flat read. Synthesize safe metadata defaults so the
+        // storage_state is still schema-valid.
         let flat = self.get_cookies_unscoped(domain)?;
         Ok(flat
             .into_iter()
@@ -759,12 +775,13 @@ impl CookieSource {
             .collect())
     }
 
-    /// Native Rust rich extraction from the Chromium `SQLite` database.
+    /// Native Rust rich extraction from the Chromium `SQLite` database. The
+    /// flag says the domain held rows in some database, exportable or not.
     fn get_cookies_rich_native(
         self,
         domain: &str,
         interaction: KeychainInteraction,
-    ) -> Result<(Vec<PlaywrightCookie>, usize)> {
+    ) -> Result<(Vec<PlaywrightCookie>, bool)> {
         let cookie_paths = self.cookie_paths();
         let existing_paths = cookie_paths
             .iter()
@@ -776,14 +793,24 @@ impl CookieSource {
                 "Cookie database not found in candidates: {:?}",
                 cookie_paths
             );
-            return Ok((Vec::new(), 0));
+            return Ok((Vec::new(), false));
         }
 
-        load_first_usable_cookie_store(
-            &existing_paths,
-            |cookie_path| self.get_cookies_rich_native_from_path(domain, interaction, cookie_path),
-            |(cookies, seen)| cookies.is_empty() && *seen == 0,
-        )
+        let mut saw_rows = false;
+        let mut first_error = None;
+        for cookie_path in &existing_paths {
+            match self.get_cookies_rich_native_from_path(domain, interaction, cookie_path) {
+                Ok((cookies, _)) if !cookies.is_empty() => return Ok((cookies, true)),
+                Ok((_, seen)) => saw_rows |= seen > 0,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) if !saw_rows => Err(error),
+            _ => Ok((Vec::new(), saw_rows)),
+        }
     }
 
     fn get_cookies_rich_native_from_path(
@@ -814,10 +841,16 @@ impl CookieSource {
             self.get_keychain_key_with_interaction(interaction)
         })?;
         let cookies = decrypt_rich_rows(rows, key.as_deref(), domain_tag.unwrap_or(false));
-        // The count is nonzero only when every row was partitioned (above):
-        // rows no key opens still fall back to Python.
-        Ok((cookies, 0))
+        Ok((cookies, seen))
     }
+}
+
+/// Whether an export may fall back to the flat name/value read. Never once the
+/// native read found rows for the domain (partitioned ones, or ones no key
+/// opens): the flat read is partition-blind and would hand them back as
+/// ordinary cookies. Never where the keychain gate forbids a second read.
+fn export_fallback_allowed(native_saw_rows: bool, interaction: KeychainInteraction) -> bool {
+    !native_saw_rows && interaction != KeychainInteraction::Never
 }
 
 /// What the native Chromium read found for one URL.
