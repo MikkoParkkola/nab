@@ -383,15 +383,46 @@ fn spa_js_bridge_sends_no_cookie_to_another_origin() {
 /// asked URL, not the page that came back.
 #[test]
 fn a_page_that_landed_on_another_origin_gets_no_cookie_for_the_asked_origin() {
+    // Lookups for the asked page alone: a run that goes nowhere, to count by.
+    let baseline = {
+        let site = Site::new(|_, _| html("<html><body><p>plain</p></body></html>"));
+        let (output, log) = run(
+            "spa",
+            &[ASKED_SID],
+            &site,
+            &["--wait", "100"],
+            &format!("http://{ORIGIN_HOST}/start"),
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        log.queries().lines().count()
+    };
+    assert!(baseline > 0, "the baseline run made no lookup");
+    // (page, the host its request goes to): a URL naming the asked origin, and
+    // a relative one, which joins to the landing, not to the asked URL.
     let landing_pages = [
-        format!(
-            r#"<html><body><script>fetch("http://{ORIGIN_HOST}/api/x")</script></body></html>"#
+        (
+            format!(
+                r#"<html><body><script>fetch("http://{ORIGIN_HOST}/api/x")</script></body></html>"#
+            ),
+            ORIGIN_HOST,
         ),
-        format!(
-            r#"<html><body><script>var u = ["http://", "{ORIGIN_HOST}", "/api/x"].join(""); fetch(u);</script></body></html>"#
+        (
+            format!(
+                r#"<html><body><script>var u = ["http://", "{ORIGIN_HOST}", "/api/x"].join(""); fetch(u);</script></body></html>"#
+            ),
+            ORIGIN_HOST,
+        ),
+        (
+            r#"<html><body><script>fetch("/api/x")</script></body></html>"#.to_owned(),
+            FOREIGN_HOST,
+        ),
+        (
+            r#"<html><body><script>var u = ["/api", "/x"].join(""); fetch(u);</script></body></html>"#
+                .to_owned(),
+            FOREIGN_HOST,
         ),
     ];
-    for page in landing_pages {
+    for (page, request_host) in landing_pages {
         let site = Site::new(move |host, target| {
             if target.starts_with("/api/x") {
                 json(r#"{"ok":true}"#)
@@ -401,9 +432,9 @@ fn a_page_that_landed_on_another_origin_gets_no_cookie_for_the_asked_origin() {
                 redirect(&format!("http://{FOREIGN_HOST}/landing"))
             }
         });
-        let (output, _log) = run(
+        let (output, log) = run(
             "spa",
-            &[ASKED_SID],
+            &[ASKED_SID, FOREIGN_SID],
             &site,
             &["--wait", "100"],
             &format!("http://{ORIGIN_HOST}/start"),
@@ -415,17 +446,26 @@ fn a_page_that_landed_on_another_origin_gets_no_cookie_for_the_asked_origin() {
             start.is_some_and(|seen| seen.cookie.contains("sid=asked-secret-11441")),
             "the first request carries the cookie: {asked:?}"
         );
-        let api: Vec<&Seen> = asked
-            .iter()
+        let api: Vec<Seen> = site
+            .at(request_host)
+            .into_iter()
             .filter(|seen| seen.target == "/api/x")
             .collect();
         assert!(
             !api.is_empty(),
-            "the landed page's request arrived: {asked:?}"
+            "the landed page's request arrived at {request_host}"
         );
         for request in api {
-            assert_eq!(request.cookie, "", "the landed page got the asked cookie");
+            assert_eq!(request.cookie, "", "the landed page got a cookie");
         }
+        // Nothing beyond the asked page was looked up (the log reads the same
+        // for either origin, so the count is what shows it).
+        assert_eq!(
+            log.queries().lines().count(),
+            baseline,
+            "a lookup was made for the landed page: {}",
+            log.queries()
+        );
     }
 }
 
@@ -662,7 +702,7 @@ fn spa_and_context_follow_five_redirects_and_refuse_the_sixth() {
                     stderr(&output)
                 );
                 assert!(
-                    said.to_ascii_lowercase().contains("redirect"),
+                    said.contains("Too many redirects (6 > 5)"),
                     "{command}, {hops} redirects: no refusal: {said}"
                 );
             }

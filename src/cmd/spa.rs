@@ -293,17 +293,12 @@ async fn fetch_json_endpoint(
     }
 }
 
-/// Resolve an endpoint path to an absolute URL, returning `None` for relative non-root paths.
+/// Resolve an endpoint to an absolute http(s) URL against the page's URL, as a
+/// browser would: absolute, root-relative, path-relative and scheme-relative
+/// forms all join; anything that does not (or is not http or https) is `None`.
 fn resolve_endpoint_url(endpoint: &str, page_url: &str) -> Option<String> {
-    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-        Some(endpoint.to_string())
-    } else if endpoint.starts_with('/') {
-        url::Url::parse(page_url)
-            .ok()
-            .map(|u| format!("{}{}", u.origin().unicode_serialization(), endpoint))
-    } else {
-        None
-    }
+    let joined = url::Url::parse(page_url).ok()?.join(endpoint).ok()?;
+    matches!(joined.scheme(), "http" | "https").then(|| joined.to_string())
 }
 
 /// Execute inline scripts in the page and probe known SPA globals.
@@ -326,6 +321,17 @@ async fn try_javascript_extraction(
     .context("JavaScript extraction task failed")?
 }
 
+/// The script that sets where the page "is". Both values are server-chosen (the
+/// landing URL of a redirect), so each goes in as a JSON string literal, never
+/// quoted by hand.
+fn page_location_script(url: &str, domain: &str) -> Result<String> {
+    Ok(format!(
+        "window.location.href = {}; window.location.hostname = {};",
+        serde_json::to_string(url)?,
+        serde_json::to_string(domain)?
+    ))
+}
+
 fn try_javascript_extraction_blocking(
     html: &str,
     cookie_header: &str,
@@ -336,9 +342,11 @@ fn try_javascript_extraction_blocking(
     let mut found_data = false;
 
     let domain = super::extract_domain(&cfg.url);
+    // The page's own URL, whole: relative requests of its scripts join to it,
+    // and the bridge's cookie goes to its origin only.
     let base_url = url::Url::parse(&cfg.url)
         .ok()
-        .map(|u| u.origin().unicode_serialization())
+        .map(|u| u.to_string())
         .unwrap_or_default();
 
     let js_engine = JsEngine::new()?;
@@ -353,10 +361,7 @@ fn try_javascript_extraction_blocking(
     inject_fetch_sync(js_engine.context(), fetch_client.clone())?;
 
     js_engine.set_global("__PAGE_URL__", &cfg.url)?;
-    js_engine.eval(&format!(
-        "window.location.href = '{}'; window.location.hostname = '{domain}';",
-        cfg.url
-    ))?;
+    js_engine.eval(&page_location_script(&cfg.url, &domain)?)?;
 
     let scripts_executed = execute_inline_scripts(html, &js_engine, cfg.show_console)?;
     diag!("✅ Executed {scripts_executed} inline scripts");
@@ -757,6 +762,41 @@ fn print_structure(value: &serde_json::Value, max_depth: usize, depth: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A landing URL with a quote and a backslash stays one string literal: it
+    /// cannot close the literal and run code, and it reads back as the URL.
+    #[test]
+    fn the_landing_url_goes_into_the_script_as_one_string_literal() {
+        let url = r"https://h.example/it's\a?x=');alert(1);//";
+        let script = page_location_script(url, "h.example").unwrap();
+        let literal = serde_json::to_string(url).unwrap();
+        assert_eq!(
+            script,
+            format!("window.location.href = {literal}; window.location.hostname = \"h.example\";")
+        );
+        // Read back, the literal is exactly the URL.
+        assert_eq!(serde_json::from_str::<String>(&literal).unwrap(), url);
+        assert!(!script.contains("href = 'https"), "{script}");
+    }
+
+    /// Endpoints join to the landing URL as a browser joins them.
+    #[test]
+    fn endpoints_resolve_against_the_whole_page_url() {
+        let page = "https://a.example/app/page?x=1";
+        for (endpoint, expected) in [
+            ("/api/x", Some("https://a.example/api/x")),
+            ("api/x", Some("https://a.example/app/api/x")),
+            ("//b.example/api/x", Some("https://b.example/api/x")),
+            ("https://c.example/a", Some("https://c.example/a")),
+            ("javascript:alert(1)", None),
+        ] {
+            assert_eq!(
+                resolve_endpoint_url(endpoint, page).as_deref(),
+                expected,
+                "{endpoint}"
+            );
+        }
+    }
 
     /// Clean data comes back unchanged, whatever its shape.
     #[test]

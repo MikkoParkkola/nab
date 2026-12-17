@@ -23,14 +23,19 @@ use url::Url;
 
 use crate::ssrf::{self, DEFAULT_MAX_REDIRECTS};
 
+/// `url` resolved against the page's URL as a browser would: an absolute
+/// http(s) URL is kept, anything else (root-relative, path-relative,
+/// scheme-relative) is joined to `base_url`; with no usable base it is left as is.
 fn resolve_fetch_url(url: String, base_url: &str) -> String {
     if url.starts_with("http://") || url.starts_with("https://") {
-        url
-    } else if url.starts_with('/') && !base_url.is_empty() {
-        format!("{base_url}{url}")
-    } else {
-        url
+        return url;
     }
+    if let Ok(base) = Url::parse(base_url)
+        && let Ok(joined) = base.join(&url)
+    {
+        return joined.to_string();
+    }
+    url
 }
 
 /// HTTP client wrapper for fetch bridge
@@ -509,6 +514,20 @@ mod tests {
             resolve_fetch_url("/api/data".to_owned(), &client.base_url),
             "https://example.com/api/data"
         );
+    }
+
+    #[test]
+    fn relative_urls_join_to_the_whole_page_url() {
+        let base = "https://a.example/app/page?x=1";
+        for (url, expected) in [
+            ("/api/x", "https://a.example/api/x"),
+            ("api/x", "https://a.example/app/api/x"),
+            ("//b.example/api/x", "https://b.example/api/x"),
+        ] {
+            assert_eq!(resolve_fetch_url(url.to_owned(), base), expected, "{url}");
+        }
+        // No usable base: left as it is.
+        assert_eq!(resolve_fetch_url("/api/x".to_owned(), ""), "/api/x");
     }
 
     #[test]
