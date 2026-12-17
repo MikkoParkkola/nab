@@ -263,6 +263,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it stays readable as a refusal. The hops that nab's redirect path logs name
   the origin without the query string, which can hold a signature. The GitHub
   README reader follows a renamed repository's redirect (MIK-11411).
+- Fetching a GitHub repository page no longer shows a README that was cut
+  short. An answer larger than 10 MiB, or a partial (206) answer that does not
+  prove it holds the whole file, is refused with the same "incomplete answer"
+  message a redirected README already gave, naming the origin; it was returned
+  as the README when no token was set. A README is read as UTF-8 on every
+  route (MIK-11461).
 - A resolver that answers slowly or never no longer freezes the process during
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does
