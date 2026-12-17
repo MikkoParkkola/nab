@@ -41,22 +41,33 @@ pub fn build_referer(url: &str) -> Option<String> {
 }
 
 /// Resolve a cookie header for a known domain from an optional browser name.
+///
+/// Answers for `https://<domain>/` only: a cookie scoped to another path, or
+/// to another scheme, is not in it. Use [`resolve_cookie_header_for_url`] with
+/// the URL being requested.
+#[deprecated(
+    note = "answers for https://<domain>/ only; use resolve_cookie_header_for_url \
+            with the URL being requested"
+)]
 #[must_use]
 pub fn resolve_cookie_header_for_domain(domain: &str, browser: Option<&str>) -> String {
+    resolve_cookie_header_for_url(&format!("https://{domain}/"), browser)
+}
+
+/// Resolve the cookie header a browser would send to `url`, from an optional
+/// browser name: only the cookies whose domain, path, `Secure` flag and
+/// expiry allow it. Empty when there is no browser, no cookie or a bad URL.
+#[must_use]
+pub fn resolve_cookie_header_for_url(url: &str, browser: Option<&str>) -> String {
     let Some(browser) = browser else {
         return String::new();
     };
-
+    let Ok(url) = url::Url::parse(url) else {
+        return String::new();
+    };
     CookieSource::from_browser_name(browser)
-        .get_cookie_header(domain)
+        .header_for_url(&url)
         .unwrap_or_default()
-}
-
-/// Resolve a cookie header for a URL from an optional browser name.
-#[must_use]
-pub fn resolve_cookie_header_for_url(url: &str, browser: Option<&str>) -> String {
-    let domain = extract_domain(url);
-    resolve_cookie_header_for_domain(&domain, browser)
 }
 
 /// Attempt to recover article content from Next.js content chunks.

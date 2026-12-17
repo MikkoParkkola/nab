@@ -229,7 +229,7 @@ async fn prepare(
         &params.ssrf_policy,
     )?;
     let mut headers = client.profile().await.to_headers();
-    let cookie = super::resolve_cookie_header(&params.cookies, &super::extract_domain(url));
+    let cookie = super::resolve_cookie_header(&params.cookies, url);
     if !cookie.is_empty() {
         headers.insert(COOKIE, HeaderValue::from_str(&cookie)?);
     }

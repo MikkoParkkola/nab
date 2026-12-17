@@ -135,7 +135,7 @@ fn create_login_client(cookies: &str, url: &str) -> Result<(AcceleratedClient, O
 
     let domain = super::extract_domain(url);
 
-    let header = super::resolve_cookie_header(cookies, &domain);
+    let header = super::resolve_cookie_header(cookies, url);
     let cookie_header = if header.is_empty() {
         None
     } else {

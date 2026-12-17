@@ -16,6 +16,7 @@ pub use crypto::{decrypt_cookie_value, derive_cookie_key};
 mod crypto;
 mod db;
 pub mod fallback;
+mod scope;
 pub mod storage_state;
 #[cfg(test)]
 mod tests;
@@ -33,6 +34,8 @@ use tracing::{debug, info, warn};
 use super::{Credential, OnePasswordAuth};
 use db::{copy_db_to_temp, decrypt_rows, domain_candidates, has_domain_tag, query_cookie_db};
 use db::{decrypt_rich_rows, query_cookie_db_rich};
+use db::{decrypt_scoped_rows, query_cookie_db_scoped};
+use scope::ScopedCookie;
 use storage_state::{PlaywrightCookie, SameSite};
 
 /// Controls whether browser-cookie extraction may ask macOS to authorize a
@@ -353,7 +356,9 @@ impl CookieSource {
         )
     }
 
-    /// Get cookies for a domain from the specified browser.
+    /// Get cookies for a domain from the specified browser: those a browser
+    /// would send to `https://<domain>/`, by name (the first of a name wins,
+    /// longest path first).
     ///
     /// Tries native Rust extraction first and normally falls back to Python
     /// `browser_cookie3`. On macOS, native Chromium extraction covers the
@@ -362,7 +367,28 @@ impl CookieSource {
     /// could display a duplicate Keychain prompt for the same browser service.
     /// When [`KEYCHAIN_INTERACTION_ENV`] forbids UI, the Python fallback is also
     /// skipped because it can perform a second Keychain read.
+    ///
+    /// # Errors
+    /// Propagates the native extraction error when no fallback may run.
+    #[deprecated(
+        note = "answers for https://<domain>/ only; use util::resolve_cookie_header_for_url \
+                with the URL being requested"
+    )]
     pub fn get_cookies(&self, domain: &str) -> Result<HashMap<String, String>> {
+        let url = root_url(domain)?;
+        let cookies = self.scoped_cookies(&url, configured_keychain_interaction())?;
+        let mut by_name = HashMap::new();
+        for cookie in scope::eligible(&cookies, &url, scope::now_utc()) {
+            by_name
+                .entry(cookie.name.clone())
+                .or_insert_with(|| cookie.value.clone());
+        }
+        Ok(by_name)
+    }
+
+    /// The unscoped read the Playwright export falls back to: every cookie of
+    /// the host, collapsed by name.
+    fn get_cookies_unscoped(&self, domain: &str) -> Result<HashMap<String, String>> {
         self.get_cookies_with_interaction(domain, configured_keychain_interaction())
     }
 
@@ -532,14 +558,114 @@ except Exception as e:
     }
 
     /// Get cookie header string for HTTP requests.
+    #[deprecated(
+        note = "answers for https://<domain>/ only; use util::resolve_cookie_header_for_url \
+                with the URL being requested"
+    )]
     pub fn get_cookie_header(&self, domain: &str) -> Result<String> {
-        let cookies = self.get_cookies(domain)?;
-        let header = cookies
+        self.header_for_url(&root_url(domain)?)
+    }
+
+    /// The `Cookie` header a browser would send to `url` from this source: only
+    /// the cookies whose domain, path, `Secure` flag and expiry allow it.
+    ///
+    /// Native Chromium extraction keeps each cookie's scope. The Python
+    /// fallback (Firefox, Safari, Chromium off macOS) returns name and value
+    /// only, so its cookies carry the widest scope until MIK-11441 step 1b.
+    pub(crate) fn header_for_url(self, url: &url::Url) -> Result<String> {
+        let cookies = self.scoped_cookies(url, configured_keychain_interaction())?;
+        Ok(scope::header_for(&cookies, url, scope::now_utc()))
+    }
+
+    /// The source's cookies for `url`'s host, before the scope rules apply.
+    /// The fallback rules are those of [`Self::get_cookies`].
+    fn scoped_cookies(
+        self,
+        url: &url::Url,
+        interaction: KeychainInteraction,
+    ) -> Result<Vec<ScopedCookie>> {
+        let host = url.host_str().unwrap_or_default();
+        let native = self.scoped_native(host, interaction);
+        let fallback_allowed = !self.native_cookie_result_is_authoritative()
+            && interaction != KeychainInteraction::Never;
+        match native {
+            // The database held cookies for the host: whatever the scope rules
+            // leave of them is the answer, never a second, unscoped read.
+            Ok((cookies, seen)) if seen > 0 || !cookies.is_empty() => Ok(cookies),
+            Ok(_) if !fallback_allowed => Ok(Vec::new()),
+            Err(error) if !fallback_allowed => Err(error),
+            Ok(_) | Err(_) => Ok(self
+                .get_cookies_via_python(host)?
+                .into_iter()
+                .map(|(name, value)| ScopedCookie {
+                    name,
+                    value,
+                    host_key: host.to_owned(),
+                    path: "/".to_owned(),
+                    expires_utc: 0,
+                    is_secure: false,
+                    creation_utc: 0,
+                })
+                .collect()),
+        }
+    }
+
+    /// Native extraction with each cookie's scope, and how many rows the
+    /// database held for the host.
+    fn scoped_native(
+        self,
+        domain: &str,
+        interaction: KeychainInteraction,
+    ) -> Result<(Vec<ScopedCookie>, usize)> {
+        let cookie_paths = self.cookie_paths();
+        let existing_paths = cookie_paths
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        Ok(header)
+            .filter(|path| path.exists())
+            .cloned()
+            .collect::<Vec<_>>();
+        if existing_paths.is_empty() {
+            warn!(
+                "Cookie database not found in candidates: {:?}",
+                cookie_paths
+            );
+            return Ok((Vec::new(), 0));
+        }
+        load_first_usable_cookie_store(
+            &existing_paths,
+            |cookie_path| self.scoped_native_from_path(domain, interaction, cookie_path),
+            |(_, seen): &(Vec<ScopedCookie>, usize)| *seen == 0,
+        )
+    }
+
+    fn scoped_native_from_path(
+        self,
+        domain: &str,
+        interaction: KeychainInteraction,
+        cookie_path: &std::path::Path,
+    ) -> Result<(Vec<ScopedCookie>, usize)> {
+        let temp_db = copy_db_to_temp(cookie_path)?;
+        let extraction = (|| {
+            let (rows, seen) = query_cookie_db_scoped(&temp_db, domain)?;
+            let needs_key = rows
+                .iter()
+                .any(|row| row.value.is_empty() && !row.encrypted_bytes.is_empty());
+            let domain_tag = load_cookie_domain_tag_if_needed(needs_key, interaction, || {
+                has_domain_tag(&temp_db)
+            })?;
+            Ok::<_, anyhow::Error>((domain_tag, rows, seen))
+        })();
+        if let Some(parent) = temp_db.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+        let (domain_tag, rows, seen) = extraction?;
+        if rows.is_empty() {
+            return Ok((Vec::new(), seen));
+        }
+        let key = load_cookie_key_if_needed(domain_tag.is_some(), interaction, || {
+            self.get_keychain_key_with_interaction(interaction)
+        })?;
+        let cookies = decrypt_scoped_rows(rows, key.as_deref(), domain_tag.unwrap_or(false));
+        Ok((cookies, seen))
     }
 
     /// Extract cookies for a domain as faithful Playwright `storage_state`
@@ -576,7 +702,7 @@ except Exception as e:
 
         // Fallback: name/value only (Firefox/Safari/Python). Synthesize safe
         // metadata defaults so the storage_state is still schema-valid.
-        let flat = self.get_cookies(domain)?;
+        let flat = self.get_cookies_unscoped(domain)?;
         Ok(flat
             .into_iter()
             .map(|(name, value)| synthesize_cookie(name, value, domain))
@@ -640,6 +766,12 @@ except Exception as e:
         let cookies = decrypt_rich_rows(rows, key.as_deref(), domain_tag.unwrap_or(false));
         Ok(cookies)
     }
+}
+
+/// The `https://<domain>/` root the deprecated domain-only readers answer for.
+fn root_url(domain: &str) -> Result<url::Url> {
+    url::Url::parse(&format!("https://{domain}/"))
+        .with_context(|| format!("Invalid cookie domain '{domain}'"))
 }
 
 /// Build a best-effort Playwright cookie from a bare name/value pair.

@@ -358,7 +358,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let domain = super::extract_domain(&cfg.url);
 
-    let cookie_header = super::resolve_cookie_header(&cfg.cookies, &domain);
+    let cookie_header = super::resolve_cookie_header(&cfg.cookies, &cfg.url);
     let report = cookie_report(&cfg.cookies, &domain, &cookie_header, cfg.format);
     if let Some(line) = &report.loading {
         write_stdout_line(line)?;
@@ -1879,7 +1879,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     )?;
     let profile = client.profile().await;
     let domain = super::extract_domain(&cfg.url);
-    let cookie_header = super::resolve_cookie_header(&cfg.cookies, &domain);
+    let cookie_header = super::resolve_cookie_header(&cfg.cookies, &cfg.url);
 
     // Site providers (official APIs / structured data) when not asked for raw HTML.
     if !cfg.raw_html {
@@ -2187,7 +2187,8 @@ async fn maybe_fallback_cookie_profiles(
     let outcome = fallback_over_profiles(candidates, |source| {
         // Per-profile attempt: resolve that profile's cookies and, if present,
         // re-issue the request with them. Empty cookies ⇒ profile unavailable.
-        let cookie_header = source.get_cookie_header(domain).unwrap_or_default();
+        let cookie_header =
+            nab::util::resolve_cookie_header_for_url(&cfg.url, Some(cookie_source_name(source)));
         let last_response = &last_response;
         async move {
             if cookie_header.is_empty() {
