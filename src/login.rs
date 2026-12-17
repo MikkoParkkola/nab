@@ -1394,6 +1394,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_login_hop_is_refused_under_the_policy_the_session_is_given() {
+        // The session's own route is the environment's; its login hops take
+        // the policy handed in, as its ordinary requests do.
+        let entry = crate::session::build_transient_entry(None, None).unwrap();
+        let client = AcceleratedClient::from_session_with_policy(
+            &entry,
+            crate::ssrf::SsrfPolicy::deny_all(),
+        )
+        .unwrap();
+        crate::ssrf::test_lookup::register(
+            "private-s.mik11427.test",
+            std::time::Duration::ZERO,
+            vec!["10.0.0.9".parse().unwrap()],
+        );
+        for url in [
+            "http://10.0.0.5/session",
+            "http://private-s.mik11427.test/session",
+        ] {
+            let error = login_hop_error(&client, url).await;
+            assert!(format!("{error:#}").contains("denied range"), "{url}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_login_hop_is_judged_as_an_ordinary_request_on_the_same_client() {
         // MIK-11427 HOP.1: the same client, policy and lookup answers refuse
         // the same destination, on a request and on a login hop.
