@@ -61,6 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `nab submit --1password` (alias `--op`) now fails with "not supported by
+  this command yet" before any request, where it used to be ignored.
+  `nab submit --cookies <browser>`, `nab submit --format compact` or `json`,
+  `nab login --headers` and `nab login --format compact` or `json` print one
+  warning on stderr that they have no effect yet, and the command runs as
+  before; their help text says so (MIK-11437).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -138,37 +144,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Deprecated
 
+- Giving a URL together with `nab fetch --batch FILE`. The URL has always been
+  ignored in batch mode (it was only there because the command line required
+  one); it still works and now prints `a URL with --batch is ignored; drop it`
+  on stderr. The next major release refuses the combination (MIK-11366).
 - **Library:** `nab::watch::storage::{save_watch, delete_watch,
   save_snapshot_body, gc_snapshots}`. `save_watch` and `delete_watch` now take
   the store lock; the other two do not. Callers sharing a watch folder should
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
-- Giving a URL together with `nab fetch --batch FILE`. The URL has always been
-  ignored in batch mode (it was only there because the command line required
-  one); it still works and now prints `a URL with --batch is ignored; drop it`
-  on stderr. The next major release refuses the combination (MIK-11366).
 
 ### Fixed
 
-- Several `nab watch` managers or processes on one watch folder no longer lose
-  or resurrect a watch, or delete each other's snapshots. `add`, `remove`, a
-  poll's save and snapshot cleanup each take one lock on the folder
-  (`.store.lock`, released by the system if its holder dies). A poll saves only
-  if its watch is still the one it started from, so a poll cannot bring back a
-  watch another manager removed or overwrite a new watch that reused its id;
-  when two polls start from the same watch version, only one saves. `remove`
-  keeps the watch registered when its file cannot be deleted, and deletes only
-  snapshot bodies no watch file names; `add` never takes an id that exists on
-  disk. A poll that drops old snapshots from a watch now also deletes their
-  bodies once no watch names them, instead of waiting for a removal
-  (MIK-11423).
-- `nab watch`: when a poll succeeds but the latest stored snapshot body is
-  missing or fails its hash check, the fault is logged and the body is written
-  back. While that body is unavailable, the poll omits the stored validators
-  (MIK-11423).
-- Library: `poll_one` and `poll_batch` refuse a watch that is not what the file
-  holds, and a snapshot folder other than `<storage_dir>/snapshots`, before they
-  write anything (MIK-11423).
+- `nab submit --field` no longer has the short name `-f`. In `nab submit`, `-f`
+  is `--format`; the two clashed in the command definition. Use `--field` for
+  form fields. `nab context` no longer declares its own `-v/--verbose`: it takes
+  the global flag, so `nab context -v` shows the log lines that its default
+  hides and still prints the page (MIK-11436).
+- A site rule's configured credential headers (for example an `X-Api-Key`) and
+  its `auth` value are no longer sent again after a redirect. The redirect is
+  followed to its `Location` through nab's checked redirect path, without the
+  credentials. Every hop is checked under the SSRF policy, a named session's
+  own approval included, and a guarded client refuses a credentialed first
+  request to a refused address before anything is sent. `User-Agent`, `Accept`
+  and `X-GitHub-Api-Version` still go along. An explicit cookie, and a cookie
+  the credentialed response sets, follow a redirect to the same origin only.
+  A client you built from your own `reqwest` clients is refused for the rule
+  before anything is sent, and the error names the rule. An error from a
+  followed redirect names the target's origin only, and a 401, 403 or 429 from
+  it stays readable as a refusal. The hops that nab's redirect path logs name
+  the origin without the query string, which can hold a signature. The GitHub
+  README reader follows a renamed repository's redirect (MIK-11411).
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
   when a changed part of the new page has more paragraphs than the stored page
   has left (a page that grew, or was replaced by a longer one) (MIK-11442).
@@ -439,6 +445,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot be saved; the result of a poll for a watch that was removed in the
   meantime is no longer written to disk; two poll cycles no longer overlap
   (MIK-11381).
+- Several `nab watch` managers or processes on one watch folder no longer lose
+  or resurrect a watch, or delete each other's snapshots. `add`, `remove`, a
+  poll's save and snapshot cleanup each take one lock on the folder
+  (`.store.lock`, released by the system if its holder dies). A poll saves only
+  if its watch is still the one it started from, so a poll cannot bring back a
+  watch another manager removed or overwrite a new watch that reused its id;
+  when two polls start from the same watch version, only one saves. `remove`
+  keeps the watch registered when its file cannot be deleted, and deletes only
+  snapshot bodies no watch file names; `add` never takes an id that exists on
+  disk. A poll that drops old snapshots from a watch now also deletes their
+  bodies once no watch names them, instead of waiting for a removal
+  (MIK-11423).
+- `nab watch`: when a poll succeeds but the latest stored snapshot body is
+  missing or fails its hash check, the fault is logged and the body is written
+  back. While that body is unavailable, the poll omits the stored validators
+  (MIK-11423).
+- Library: `poll_one` and `poll_batch` refuse a watch that is not what the file
+  holds, and a snapshot folder other than `<storage_dir>/snapshots`, before they
+  write anything (MIK-11423).
 - Cookies set by a redirect now reach the next hop of the same redirect chain
   (MIK-11408).
 - `nab login` exits non-zero with the login's message when the login failed.
