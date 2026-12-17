@@ -1954,6 +1954,7 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
         cfg.output_file.as_deref(),
         cfg.links,
         cfg.max_body,
+        Some(&cfg.url),
     )?;
     Ok(())
 }
