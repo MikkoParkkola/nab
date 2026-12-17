@@ -102,7 +102,7 @@ fn unquote(value: &str) -> Option<String> {
     let mut out = String::new();
     let mut characters = inner.chars();
     loop {
-        match characters.next()? {
+        match characters.next().unwrap_or('"') {
             '"' => break,
             '\\' => out.push(characters.next()?),
             other => out.push(other),
