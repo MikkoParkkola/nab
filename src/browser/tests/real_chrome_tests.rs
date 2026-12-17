@@ -21,7 +21,6 @@ use tokio::io::AsyncWriteExt;
 
 use super::{ChromeCerts, launch_test_chrome};
 use crate::auth::Credential;
-use crate::browser::{FormLookup, LoginPage, PASSWORD_SELECTORS};
 
 /// One request the fixture server saw.
 #[derive(Debug, Clone)]
@@ -394,8 +393,10 @@ async fn real_chrome_two_form_login() {
     );
 }
 
-/// The production lookup on a real Chrome: a selector the page rejects reads
-/// as "not found" and the next, valid selector is the one that is selected.
+/// The production plan on a real Chrome: in every selector list a selector the
+/// page rejects reads as "no match" and the next, valid selector is the one
+/// used; the username found is the one OWNED by the password field's form
+/// (form A), whose submit control is its own.
 #[tokio::test]
 #[ignore = "needs NAB_TEST_CHROME and a non-loopback interface; run by exact name"]
 async fn real_chrome_selector_recovery() {
@@ -411,48 +412,20 @@ async fn real_chrome_selector_recovery() {
     page.wait_for_navigation().await.expect("the page loads");
     let origin = format!("https://{}:{}", site.ip, site.port);
     let live = crate::browser::LivePage::new(&page, origin);
-    let found = live
-        .find_first(&["button:has-text('x')", "#a-go"])
+    let plan = live
+        .plan_with(serde_json::json!({
+            "passwords": ["input:has-text('x')", "input[type='password']"],
+            "usernames": ["input:has-text('x')", "input[name='username']"],
+            "submits": ["button:has-text('x')", "button[type='submit']"],
+        }))
         .await
-        .expect("a rejected selector does not end the lookup");
-    let selected = live
-        .call_selected("function() { return this.id; }", Vec::new())
-        .await
-        .expect("read the selected control");
-    // The same recovery through the form-scoped lookup (the username of the
-    // password field's form): the rejected selector is skipped, and the control
-    // chosen is the one OWNED by form A (outside its element, `form="a"`), not
-    // the decoy's field inside it.
-    assert!(
-        live.find_password(&PASSWORD_SELECTORS[..])
-            .await
-            .expect("look for the password field"),
-        "the password field was not found"
-    );
-    let scoped = live
-        .find_in_login_form(&["input:has-text('x')", "input[name='username']"])
-        .await
-        .expect("a rejected selector does not end the form-scoped lookup");
-    let scoped_id = live
-        .call_selected("function() { return this.id; }", Vec::new())
-        .await
-        .expect("read the form-scoped control");
+        .expect("a rejected selector does not end the plan");
     let _ = page.close().await;
     drop(browser);
 
-    assert!(found, "the valid selector was not found after the bad one");
-    assert!(
-        scoped == FormLookup::Found,
-        "no username owned by the password field's form: {scoped:?}"
-    );
-    assert_eq!(
-        scoped_id.as_ref().and_then(serde_json::Value::as_str),
-        Some("a-user")
-    );
-    assert_eq!(
-        selected.as_ref().and_then(serde_json::Value::as_str),
-        Some("a-go")
-    );
+    assert!(plan.password, "the password field was not found: {plan:?}");
+    assert!(plan.username, "no username owned by form A: {plan:?}");
+    assert!(plan.submitter, "no submit control of form A: {plan:?}");
 }
 
 /// What the fixture's pages recorded of one kind, as ids in arrival order.

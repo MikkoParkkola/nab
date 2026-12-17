@@ -111,101 +111,123 @@ fn same_login_origin(login_url: &str, other_url: &str) -> bool {
     crate::render_session::same_https_origin(login_url, other_url)
 }
 
-/// The object id a `Runtime.evaluate` reply found. A null result is "not
-/// found" (`Ok(None)`: try the next selector); a protocol or script error is
-/// an error, never "not found".
-#[cfg(any(feature = "browser", test))]
-fn found_object(reply: &serde_json::Value) -> Result<Option<String>> {
-    if reply.get("exceptionDetails").is_some() {
-        anyhow::bail!("the browser could not look for the form control");
-    }
-    let Some(result) = reply.get("result") else {
-        anyhow::bail!("the browser's answer about the form control was unreadable");
-    };
-    Ok(result
-        .get("objectId")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned))
+/// What the no-write `plan` call found on the page: the pieces of the login
+/// form the fill will capture again, and the effective submission of the
+/// submit control it would click (of the password field's form when there is
+/// none), which the Rust policy checks before anything is written.
+#[cfg(feature = "browser")]
+#[derive(Debug, Clone, serde::Deserialize)]
+struct FillPlan {
+    password: bool,
+    username: bool,
+    submitter: bool,
+    submission: Option<Submission>,
 }
 
-/// The script that looks `selector` up in the document. A selector the page
-/// rejects (one that is not CSS) would throw and end the whole lookup: it
-/// reads as "no such control" here, so the next selector is tried. Only an
-/// invalid-selector `SyntaxError` reads that way: any other exception is
-/// rethrown, so a real lookup failure stays an error.
-#[cfg(feature = "browser")]
-fn find_expression(selector: &str) -> Result<String> {
-    Ok(format!(
-        "(() => {{ try {{ return document.querySelector({}); }} catch (e) {{ \
-         if (e instanceof DOMException && e.name === 'SyntaxError') {{ return null; }} \
-         throw e; }} }})()",
-        serde_json::to_string(selector)?
-    ))
-}
-
-/// The function (no arguments, run on the last field the login filled) that
-/// selects the enabled submit control of that field's own form: a `<button>`
-/// with no `type` attribute submits its form, and one of another form must not
-/// be chosen. Answers the control; `null` when the field's form has no such
-/// control; the text `no-form` when the field has no form at all (a
-/// script-driven login), so the caller may look page-wide.
-#[cfg(feature = "browser")]
-const FORM_SUBMIT_JS: &str = r"function() {
-  const form = this.form;
-  if (!form) { return 'no-form'; }
-  const elements = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')
-    .get.call(form);
-  for (const control of elements) {
-    if ((control.tagName === 'BUTTON' || control.tagName === 'INPUT')
-      && control.type === 'submit' && !control.matches(':disabled')
-      && control.form === form) { return control; }
-  }
-  return null;
-}";
-
-/// The function (argument: a list of CSS selectors, run on the kept password
-/// field) that selects the first control matching one of the selectors that
-/// the password field's form OWNS: the control's `.form` is that form, which
-/// covers a control outside the form's element that names it in a `form`
-/// attribute and excludes one inside the element that names another form. The
-/// username of the form the password belongs to, never a like-named field of
-/// another form. A selector the page rejects reads as no match; any other
-/// exception is rethrown. Answers the control, `null` when the form owns none,
-/// or the text `no-form` when the password field has no form.
-#[cfg(feature = "browser")]
-const FORM_SCOPED_JS: &str = r"function(selectors) {
-  const form = this.form;
-  if (!form) { return 'no-form'; }
-  const elements = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')
-    .get.call(form);
-  for (const selector of selectors) {
-    for (const control of elements) {
-      try {
-        if (control.form === form && control.matches(selector)) { return control; }
-      } catch (e) {
-        if (!(e instanceof DOMException && e.name === 'SyntaxError')) { throw e; }
-        break;
-      }
-    }
-  }
-  return null;
-}";
-
-/// The function that answers the kept password field's form, by reference
-/// (`null` when the field has no form): looked up once, then kept.
-#[cfg(feature = "browser")]
-const FORM_OF_JS: &str = r"function() { return this.form; }";
-
-/// What a lookup inside the selected field's form found.
+/// Why the fill refused. Each has fixed text: no host, no value.
 #[cfg(feature = "browser")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FormLookup {
-    /// A control of that form, now selected.
-    Found,
-    /// The field has a form, and it holds no such control.
-    NoneInForm,
-    /// The field has no form (a script-driven login).
-    NoForm,
+enum Reason {
+    NotTopFrame,
+    NotLoginOrigin,
+    NoField,
+    NotFocused,
+    OwnerChanged,
+    SubmitterMissing,
+    SubmitterDisabled,
+    SubmissionChanged,
+}
+
+#[cfg(feature = "browser")]
+impl Reason {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "NotTopFrame" => Self::NotTopFrame,
+            "NotLoginOrigin" => Self::NotLoginOrigin,
+            "NoField" => Self::NoField,
+            "NotFocused" => Self::NotFocused,
+            "OwnerChanged" => Self::OwnerChanged,
+            "SubmitterMissing" => Self::SubmitterMissing,
+            "SubmitterDisabled" => Self::SubmitterDisabled,
+            "SubmissionChanged" => Self::SubmissionChanged,
+            _ => return None,
+        })
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::NotTopFrame => "the document is not the top frame",
+            Self::NotLoginOrigin => "the document is not on the login origin",
+            Self::NoField => "no login field was found",
+            Self::NotFocused => "a login field did not take focus",
+            Self::OwnerChanged => "a login field left the form it was found in",
+            Self::SubmitterMissing => "the form's submit control is gone",
+            Self::SubmitterDisabled => "the form's submit control is disabled",
+            Self::SubmissionChanged => "the form's submission changed during the fill",
+        }
+    }
+}
+
+/// What the single page-side fill did.
+#[cfg(feature = "browser")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FillOutcome {
+    /// The fields were written and the submit control clicked.
+    Clicked,
+    /// The fields were written; the form has no submit control to click.
+    Filled,
+    /// Refused. `cleared` is whether both fields were read back empty after
+    /// anything was written (`None`: nothing was written).
+    Refused {
+        reason: Reason,
+        cleared: Option<bool>,
+    },
+}
+
+#[cfg(feature = "browser")]
+impl FillOutcome {
+    /// The outcome of the page function's JSON answer.
+    fn parse(answer: &str) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            outcome: String,
+            reason: Option<String>,
+            cleared: Option<bool>,
+        }
+        let raw: Raw = serde_json::from_str(answer).context("the fill's answer was malformed")?;
+        match raw.outcome.as_str() {
+            "clicked" => Ok(Self::Clicked),
+            "filled" => Ok(Self::Filled),
+            "refused" => Ok(Self::Refused {
+                reason: raw
+                    .reason
+                    .as_deref()
+                    .and_then(Reason::parse)
+                    .context("the fill's refusal was unreadable")?,
+                cleared: raw.cleared,
+            }),
+            _ => anyhow::bail!("the fill's answer was unreadable"),
+        }
+    }
+
+    /// The error a refusal becomes: fixed text, and what is known of the
+    /// fields (an unknown state is stated, not hidden).
+    fn into_result(self) -> Result<()> {
+        match self {
+            Self::Clicked | Self::Filled => Ok(()),
+            Self::Refused { reason, cleared } => {
+                let fields = match cleared {
+                    Some(true) => "yes",
+                    Some(false) => "unknown",
+                    None => "nothing was written",
+                };
+                anyhow::bail!(
+                    "the login fill was refused: {} (fields cleared: {fields})",
+                    reason.text()
+                )
+            }
+        }
+    }
 }
 
 /// What the login needs to turn a tab's Fetch interception off.
@@ -975,240 +997,241 @@ const EFFECTIVE_JS: &str = r"const effective = (el) => {
   };
 };";
 
-/// The function (no arguments) that reads the selected control's effective
-/// submission as JSON text (`null` when it has no form).
+/// The page-side helpers of the plan and the fill, one definition for both:
+/// `capture(sel)` finds the login form's parts in the document and nowhere
+/// else. The password field is the first of `sel.passwords` (page-wide); its
+/// OWNER is `field.form` (or null); the username is the first control matching
+/// `sel.usernames` that the owner owns (its `.form` is the owner, which covers
+/// a control outside the form's element that names it in a `form` attribute and
+/// excludes one inside the element that names another form; with no owner,
+/// page-wide); the submitter is the first submit control the owner owns,
+/// disabled or not (with no owner: the first match of `sel.submits`). A
+/// selector the page rejects reads as no match; any other exception is
+/// rethrown. `same(a, b)` compares two effective submissions.
 #[cfg(feature = "browser")]
-fn submission_js() -> String {
-    format!("function() {{ {EFFECTIVE_JS} return JSON.stringify(effective(this)); }}")
+const CAPTURE_JS: &str = r"const matches = (control, selector) => {
+    try { return control.matches(selector); }
+    catch (e) {
+      if (e instanceof DOMException && e.name === 'SyntaxError') { return false; }
+      throw e;
+    }
+  };
+  const first = (pool, selectors, keep) => {
+    for (const selector of selectors) {
+      for (const control of pool) {
+        if (keep(control) && matches(control, selector)) { return control; }
+      }
+    }
+    return null;
+  };
+  const ownedBy = (form) => Array.from(
+    Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements').get.call(form)
+  ).filter((control) => control.form === form);
+  const capture = (sel) => {
+    const all = Array.from(document.querySelectorAll('input, button'));
+    const password = first(all, sel.passwords, () => true);
+    const owner = password ? password.form : null;
+    const pool = owner ? ownedBy(owner) : all;
+    const username = first(pool, sel.usernames, (control) => control !== password);
+    const isSubmit = (control) => (control.tagName === 'BUTTON' || control.tagName === 'INPUT')
+      && control.type === 'submit';
+    const submitter = owner
+      ? (pool.find(isSubmit) || null)
+      : first(all, sel.submits, () => true);
+    return { password, owner, username, submitter };
+  };
+  const same = (a, b) => (!a && !b)
+    || (!!a && !!b && a.action === b.action && a.method === b.method && a.target === b.target);";
+/// The body of the fill, after `CAPTURE_JS` and `EFFECTIVE_JS`: ONE synchronous
+/// task (no `await` anywhere), so nothing the page does can fall between a
+/// check and the act it guards. Arguments: `origin`, `creds` (`{username,
+/// password}`, each a string or null), `expected` (the effective submission
+/// the Rust policy validated, or null) and `sel`. It captures the login form,
+/// refuses before any write unless the document, the form's parts and the
+/// submitter's effective submission are as planned, re-checks all of it after
+/// the focus and before EACH write and again before the click (the submitter
+/// must then be enabled), and clicks the submitter it captured. Every refusal
+/// after a write takes the one cleanup path: both fields are emptied and read
+/// back. The answer is JSON text: `clicked`, `filled` (no submit control) or
+/// `refused` with a reason and whether the fields read back empty.
+#[cfg(feature = "browser")]
+const FILL_BODY: &str = r"const win = window;
+  const setValue = (field, text) => {
+    const proto = field instanceof win.HTMLTextAreaElement
+      ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(field, text);
+    field.dispatchEvent(new win.Event('input', { bubbles: true }));
+    field.dispatchEvent(new win.Event('change', { bubbles: true }));
+  };
+  const c0 = capture(sel);
+  const hadSubmitter = !!c0.submitter;
+  const problem = (atClick) => {
+    if (win.top !== win) { return 'NotTopFrame'; }
+    if (win.location.protocol !== 'https:' || win.location.origin !== origin
+        || win.origin !== origin) { return 'NotLoginOrigin'; }
+    const now = capture(sel);
+    if (now.password !== c0.password || now.owner !== c0.owner
+        || now.username !== c0.username) { return 'OwnerChanged'; }
+    if (c0.password && c0.password.form !== c0.owner) { return 'OwnerChanged'; }
+    if (c0.username && c0.owner && c0.username.form !== c0.owner) { return 'OwnerChanged'; }
+    if (hadSubmitter) {
+      if (!now.submitter || now.submitter !== c0.submitter) { return 'SubmitterMissing'; }
+      if (atClick && now.submitter.matches(':disabled')) { return 'SubmitterDisabled'; }
+    }
+    if (!same(effective(now.submitter || now.password || now.username), expected)) {
+      return 'SubmissionChanged';
+    }
+    return null;
+  };
+  let wrote = false;
+  const refuse = (reason) => {
+    let cleared = null;
+    if (wrote) {
+      for (const field of [c0.username, c0.password]) { if (field) { setValue(field, ''); } }
+      cleared = [c0.username, c0.password].every((field) => !field || field.value === '');
+    }
+    return JSON.stringify({ outcome: 'refused', reason, cleared });
+  };
+  const first_problem = problem(false);
+  if (first_problem) { return refuse(first_problem); }
+  if (!c0.password && !c0.username) { return refuse('NoField'); }
+  for (const [field, text] of [[c0.username, creds.username], [c0.password, creds.password]]) {
+    if (!field || text === null || text === undefined) { continue; }
+    const before = problem(false);
+    if (before) { return refuse(before); }
+    field.focus();
+    if (field.ownerDocument.activeElement !== field) { return refuse('NotFocused'); }
+    const after = problem(false);
+    if (after) { return refuse(after); }
+    setValue(field, text);
+    wrote = true;
+  }
+  const last = problem(true);
+  if (last) { return refuse(last); }
+  if (!hadSubmitter) { return JSON.stringify({ outcome: 'filled' }); }
+  capture(sel).submitter.click();
+  return JSON.stringify({ outcome: 'clicked' });";
+
+/// The fill as one function: see [`FILL_BODY`].
+#[cfg(feature = "browser")]
+fn fill_js() -> String {
+    format!("function(origin, creds, expected, sel) {{ {CAPTURE_JS} {EFFECTIVE_JS} {FILL_BODY} }}")
 }
 
-/// The function that writes `text` into the selected field, in one step. Its
-/// arguments are `(origin, text)`, passed as CDP call arguments so the text
-/// is never part of the function source: it must be the top frame, on `origin`
-/// both by URL and by security origin (an opaque origin reads `null`), and the
-/// field must hold focus.
+/// The no-write call: capture the login form's parts (`CAPTURE_JS`) and answer,
+/// as JSON text, which were found and the effective submission of the submit
+/// control that would be clicked, even if it is disabled right now (an input
+/// handler may enable it); of the password field's form when there is none.
+/// Argument: the selector lists `{passwords, usernames, submits}`.
 #[cfg(feature = "browser")]
-const WRITE_JS: &str = r"function(origin, text, form) {
-  const win = this.ownerDocument.defaultView;
-  if (!win || win.top !== win) { return 'the document is not the top frame'; }
-  if (win.location.protocol !== 'https:' || win.location.origin !== origin
-      || win.origin !== origin) {
-    return 'the document is not on the login origin';
-  }
-  if (form && this.form !== form) { return 'the field is no longer in the login form'; }
-  this.focus();
-  if (this.ownerDocument.activeElement !== this) { return 'the field does not have focus'; }
-  // A focus handler may have moved the field: the document, frame, origin and
-  // form are checked again, right before the value is set.
-  if (this.ownerDocument.defaultView !== win || win.top !== win
-      || win.location.protocol !== 'https:' || win.location.origin !== origin
-      || win.origin !== origin || (form && this.form !== form)) {
-    return 'the document changed while the field took focus';
-  }
-  const proto = this instanceof win.HTMLTextAreaElement
-    ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
-  Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, text);
-  this.dispatchEvent(new win.Event('input', { bubbles: true }));
-  this.dispatchEvent(new win.Event('change', { bubbles: true }));
-  return 'ok';
-}";
-
-/// The function that clicks the selected control, in one step, with `origin`
-/// as its argument: the top frame, on `origin` by URL and security origin, and
-/// the form's effective submission read again just before the click (a page
-/// script may have changed it since the preflight) must be a POST to `origin`
-/// into this tab.
-#[cfg(feature = "browser")]
-fn click_js() -> String {
+fn plan_js() -> String {
     format!(
-        r"function(origin, form) {{
-  const win = this.ownerDocument.defaultView;
-  if (!win || win.top !== win) {{ return 'the document is not the top frame'; }}
-  if (win.location.protocol !== 'https:' || win.location.origin !== origin
-      || win.origin !== origin) {{
-    return 'the document is not on the login origin';
-  }}
-  if (form && this.form !== form) {{ return 'the control is no longer in the login form'; }}
+        r"function(sel) {{
+  {CAPTURE_JS}
   {EFFECTIVE_JS}
-  const e = effective(this);
-  if (e) {{
-    if (e.method !== 'post') {{ return 'the form would not submit as a POST'; }}
-    let to = null;
-    try {{ const u = new URL(e.action); to = u.protocol === 'https:' ? u.origin : null; }}
-    catch (_) {{ to = null; }}
-    if (to !== origin) {{ return 'the form would submit to another origin'; }}
-    if (!['', '_self', '_top', '_parent'].includes(e.target.toLowerCase())) {{
-      return 'the form would submit into a new or named tab';
-    }}
-  }}
-  this.click();
-  return 'ok';
+  const c = capture(sel);
+  const target = c.submitter || c.password || c.username;
+  return JSON.stringify({{
+    password: !!c.password, username: !!c.username, submitter: !!c.submitter,
+    submission: target ? effective(target) : null,
+  }});
 }}"
     )
 }
 
-/// `Ok` when the page's function answered `ok`; else the page's own reason.
-#[cfg(feature = "browser")]
-fn expect_ok(answer: Option<&serde_json::Value>, consequence: &str) -> Result<()> {
-    match answer.and_then(serde_json::Value::as_str) {
-        Some("ok") => Ok(()),
-        Some(reason) => anyhow::bail!("{reason}, so {consequence}"),
-        None => anyhow::bail!("the page gave no answer, so {consequence}"),
-    }
-}
-
-/// What a form-scoped page function answered: the control it found (by
-/// reference), nothing in the form, or "the field has no form" (`no-form`).
-#[cfg(feature = "browser")]
-fn form_lookup_of(reply: &serde_json::Value) -> Result<(FormLookup, Option<String>)> {
-    if let Some(id) = found_object(reply)? {
-        return Ok((FormLookup::Found, Some(id)));
-    }
-    let no_form = reply["result"]["value"].as_str() == Some("no-form");
-    Ok((
-        if no_form {
-            FormLookup::NoForm
-        } else {
-            FormLookup::NoneInForm
-        },
-        None,
-    ))
-}
-
 /// What the login form filler needs from a browser page, so a test can stand
-/// in for the page and change its document between two writes.
+/// in for the page and change its document between its two calls.
 #[cfg(feature = "browser")]
 trait LoginPage {
     /// The top frame's current URL.
     async fn current_url(&self) -> Option<String>;
-    /// Look up the first of `selectors` that exists and select it, without
-    /// clicking, focusing or changing anything; `false` when none exists.
-    async fn find_first(&self, selectors: &[&str]) -> Result<bool>;
-    /// Find the login's password field (the first of `selectors`), select it,
-    /// and keep it and its form as THE login form for the rest of the fill:
-    /// the form is looked up once and never again. `false` when there is none.
-    async fn find_password(&self, selectors: &[&str]) -> Result<bool>;
-    /// Select again the password field [`Self::find_password`] kept.
-    async fn select_password(&self) -> Result<()>;
-    /// Select the first control matching one of `selectors` that the login
-    /// form OWNS (its `.form` is that form: a control outside the form's
-    /// element that names it in a `form` attribute counts, one inside it that
-    /// names another form does not). [`FormLookup::NoForm`] when there is no
-    /// kept password field or it has no form, so a page-wide lookup is the
-    /// only one left.
-    async fn find_in_login_form(&self, selectors: &[&str]) -> Result<FormLookup>;
-    /// Select and keep the enabled submit control owned by the login form (a
-    /// button with no `type` attribute submits its form). Never a control of
-    /// another form.
-    async fn find_submitter(&self) -> Result<FormLookup>;
-    /// Select again the submit control [`Self::find_submitter`] kept.
-    async fn select_submitter(&self) -> Result<()>;
-    /// The native submission of the selected control as the browser would
-    /// read it (a submit control's `formaction`, `formmethod` and `formtarget`
-    /// win over its form's); `None` when it has no form (a script-driven login).
-    async fn submission(&self) -> Result<Option<Submission>>;
-    /// Put `text` into the selected field in one step that also checks the
-    /// document is the top frame on `origin`, that the field still belongs to
-    /// the login form, and that the field has focus.
-    async fn write_selected(&self, text: &str, origin: &str) -> Result<()>;
-    /// Click the selected control in one step that also checks the document is
-    /// the top frame on `origin` and that the control still belongs to the
-    /// login form, then give the page time to settle.
-    async fn click_selected(&self, origin: &str) -> Result<()>;
+    /// The no-write call: which login fields the page has and the effective
+    /// submission of the submit control the fill would click (see
+    /// [`plan_js`]).
+    async fn plan(&self) -> Result<FillPlan>;
+    /// The one page-side fill (see [`FILL_BODY`]): writes the credential,
+    /// clicks the submit control, or refuses; `expected` is the submission the
+    /// policy validated for [`Self::plan`]'s answer.
+    async fn fill(
+        &self,
+        origin: &str,
+        credential: &Credential,
+        expected: Option<&Submission>,
+    ) -> Result<FillOutcome>;
 }
 
-/// What a fill keeps of the login form, looked up once: the password field,
-/// its form, and the submit control. Object ids in the isolated world.
+/// The selector lists the page-side functions search with.
 #[cfg(feature = "browser")]
-#[derive(Default)]
-struct KeptLogin {
-    password: Option<String>,
-    form: Option<String>,
-    submitter: Option<String>,
+fn selector_lists() -> serde_json::Value {
+    serde_json::json!({
+        "passwords": PASSWORD_SELECTORS,
+        "usernames": USERNAME_SELECTORS,
+        "submits": SUBMIT_SELECTORS,
+    })
 }
 
-/// A live Chrome tab. The form is read and written in an isolated world of
-/// the main frame (one per name: asking again answers the same world, so the
-/// kept object ids stay valid), so a page script cannot replace the setters,
-/// events or `focus` the write relies on.
+/// A live Chrome tab. The login form is read and written in an isolated world
+/// of the main frame, so a page script cannot replace the setters, events or
+/// `focus` the fill relies on.
 #[cfg(feature = "browser")]
 struct LivePage<'a> {
     page: &'a chromiumoxide::Page,
     /// The login origin Chrome itself must report for the main frame.
     origin: String,
-    /// The object id (in the isolated world) of the control `find_first` found.
-    selected: std::sync::Mutex<Option<String>>,
-    /// The login form's parts, kept for the whole fill.
-    kept: std::sync::Mutex<KeptLogin>,
 }
 
 #[cfg(feature = "browser")]
 impl<'a> LivePage<'a> {
     fn new(page: &'a chromiumoxide::Page, origin: String) -> Self {
-        Self {
-            page,
-            origin,
-            selected: std::sync::Mutex::new(None),
-            kept: std::sync::Mutex::default(),
-        }
+        Self { page, origin }
     }
 
-    /// Make `object_id` the control the next step acts on.
-    fn select(&self, object_id: String) {
-        if let Ok(mut slot) = self.selected.lock() {
-            *slot = Some(object_id);
-        }
-    }
-
-    /// Look `selector` up in the document of the isolated world `context`.
-    /// A protocol failure is an error: it must not read as "no control".
-    async fn lookup(&self, context: i64, selector: &str) -> Result<Option<String>> {
-        let reply = self
-            .page
-            .execute(RawCdp {
-                method: "Runtime.evaluate",
-                params: serde_json::json!({
-                    "expression": find_expression(selector)?,
-                    "contextId": context,
-                    "returnByValue": false,
-                }),
-            })
-            .await
-            .context("the browser could not look for the form control")?;
-        found_object(&reply.result)
-    }
-
-    /// `Runtime.callFunctionOn` on `object_id`, answering the control (or a
-    /// plain value) by reference. `arguments` are CDP call arguments.
-    async fn call_function_on(
+    /// `Runtime.callFunctionOn` in the isolated world with `arguments` as CDP
+    /// call arguments (values, never function source), answering the function's
+    /// string result. No preview is generated, so an answer never echoes what
+    /// was written.
+    async fn call_in_world(
         &self,
-        object_id: &str,
         function: &str,
         arguments: Vec<serde_json::Value>,
-    ) -> Result<serde_json::Value> {
-        Ok(self
+    ) -> Result<String> {
+        let context = self.isolated_world().await?;
+        let arguments: Vec<_> = arguments
+            .into_iter()
+            .map(|value| serde_json::json!({ "value": value }))
+            .collect();
+        let reply = self
             .page
             .execute(RawCdp {
                 method: "Runtime.callFunctionOn",
                 params: serde_json::json!({
-                    "objectId": object_id,
+                    "executionContextId": context,
                     "functionDeclaration": function,
                     "arguments": arguments,
-                    "returnByValue": false,
+                    "returnByValue": true,
                     "awaitPromise": false,
                     "generatePreview": false,
                 }),
             })
             .await?
-            .result)
+            .result;
+        if reply.get("exceptionDetails").is_some() {
+            anyhow::bail!("the page function raised an error");
+        }
+        reply["result"]["value"]
+            .as_str()
+            .map(str::to_owned)
+            .context("the page function gave no answer")
     }
 
-    fn selected_object(&self) -> Result<String> {
-        self.selected
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone())
-            .context("no form element is selected")
+    /// [`LoginPage::plan`] with the selector lists given (a test may pass its
+    /// own).
+    async fn plan_with(&self, selectors: serde_json::Value) -> Result<FillPlan> {
+        let answer = self
+            .call_in_world(&plan_js(), vec![selectors])
+            .await
+            .context("Could not read the login form")?;
+        serde_json::from_str(&answer).context("the login form's plan was malformed")
     }
 
     /// A new isolated world in the main frame, after Chrome's own frame tree
@@ -1247,65 +1270,6 @@ impl<'a> LivePage<'a> {
             .as_i64()
             .context("the isolated world has no context id")
     }
-
-    /// `Runtime.callFunctionOn` on the selected control with `arguments` as
-    /// CDP call arguments (values, never function source). No preview is
-    /// generated, so an answer never echoes what was written.
-    async fn call_selected(
-        &self,
-        function: &str,
-        arguments: Vec<serde_json::Value>,
-    ) -> Result<Option<serde_json::Value>> {
-        let arguments = arguments
-            .into_iter()
-            .map(|value| serde_json::json!({ "value": value }))
-            .collect();
-        self.call_selected_raw(function, arguments).await
-    }
-
-    /// The kept password field's object id.
-    fn kept_password(&self) -> Option<String> {
-        self.kept.lock().ok().and_then(|kept| kept.password.clone())
-    }
-
-    /// The kept login form as a CDP call argument, by reference; `null` when
-    /// the login has no form (a script-driven login), where nothing is owned.
-    fn login_form_argument(&self) -> serde_json::Value {
-        let form = self.kept.lock().ok().and_then(|kept| kept.form.clone());
-        match form {
-            Some(object_id) => serde_json::json!({ "objectId": object_id }),
-            None => serde_json::json!({ "value": null }),
-        }
-    }
-
-    /// [`Self::call_selected`] with the arguments already in CDP form (a value
-    /// or a reference to an object).
-    async fn call_selected_raw(
-        &self,
-        function: &str,
-        arguments: Vec<serde_json::Value>,
-    ) -> Result<Option<serde_json::Value>> {
-        let object_id = self.selected_object()?;
-        let reply = self
-            .page
-            .execute(RawCdp {
-                method: "Runtime.callFunctionOn",
-                params: serde_json::json!({
-                    "objectId": object_id,
-                    "functionDeclaration": function,
-                    "arguments": arguments,
-                    "returnByValue": true,
-                    "awaitPromise": false,
-                    "generatePreview": false,
-                }),
-            })
-            .await?
-            .result;
-        if reply.get("exceptionDetails").is_some() {
-            anyhow::bail!("the page function raised an error");
-        }
-        Ok(reply["result"].get("value").cloned())
-    }
 }
 
 #[cfg(feature = "browser")]
@@ -1314,146 +1278,39 @@ impl LoginPage for LivePage<'_> {
         self.page.url().await.ok().flatten()
     }
 
-    async fn find_first(&self, selectors: &[&str]) -> Result<bool> {
-        let context = self.isolated_world().await?;
-        for selector in selectors {
-            if let Some(id) = self.lookup(context, selector).await? {
-                debug!("Found form element: {}", selector);
-                self.select(id);
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    async fn plan(&self) -> Result<FillPlan> {
+        self.plan_with(selector_lists()).await
     }
 
-    async fn find_password(&self, selectors: &[&str]) -> Result<bool> {
-        if !self.find_first(selectors).await? {
-            return Ok(false);
-        }
-        let password = self.selected_object()?;
-        let reply = self
-            .call_function_on(&password, FORM_OF_JS, Vec::new())
-            .await
-            .context("the browser could not read the password field's form")?;
-        let form = found_object(&reply)?;
-        if let Ok(mut kept) = self.kept.lock() {
-            *kept = KeptLogin {
-                password: Some(password),
-                form,
-                submitter: None,
-            };
-        }
-        Ok(true)
-    }
-
-    async fn select_password(&self) -> Result<()> {
-        let password = self
-            .kept
-            .lock()
-            .ok()
-            .and_then(|kept| kept.password.clone())
-            .context("no password field is kept")?;
-        self.select(password);
-        Ok(())
-    }
-
-    async fn find_in_login_form(&self, selectors: &[&str]) -> Result<FormLookup> {
-        let Some(password) = self.kept_password() else {
-            return Ok(FormLookup::NoForm);
-        };
-        let reply = self
-            .call_function_on(
-                &password,
-                FORM_SCOPED_JS,
-                vec![serde_json::json!({ "value": selectors })],
-            )
-            .await
-            .context("the browser could not look inside the login form")?;
-        let (lookup, id) = form_lookup_of(&reply)?;
-        if let Some(id) = id {
-            self.select(id);
-        }
-        Ok(lookup)
-    }
-
-    async fn find_submitter(&self) -> Result<FormLookup> {
-        let Some(password) = self.kept_password() else {
-            return Ok(FormLookup::NoForm);
-        };
-        let reply = self
-            .call_function_on(&password, FORM_SUBMIT_JS, Vec::new())
-            .await
-            .context("the browser could not look for the form's submit button")?;
-        let (lookup, id) = form_lookup_of(&reply)?;
-        if let Some(id) = id {
-            if let Ok(mut kept) = self.kept.lock() {
-                kept.submitter = Some(id.clone());
-            }
-            self.select(id);
-        }
-        Ok(lookup)
-    }
-
-    async fn select_submitter(&self) -> Result<()> {
-        let submitter = self
-            .kept
-            .lock()
-            .ok()
-            .and_then(|kept| kept.submitter.clone())
-            .context("no submit control is kept")?;
-        self.select(submitter);
-        Ok(())
-    }
-
-    async fn submission(&self) -> Result<Option<Submission>> {
-        // The effective action, method and target: a submit button's own
-        // `formaction`, `formmethod` and `formtarget` win over the form's.
+    async fn fill(
+        &self,
+        origin: &str,
+        credential: &Credential,
+        expected: Option<&Submission>,
+    ) -> Result<FillOutcome> {
+        // The text travels as call arguments, never inside the function
+        // source, so it stays out of function declarations in CDP traces.
         let answer = self
-            .call_selected(&submission_js(), Vec::new())
-            .await
-            .context("Could not read the form's submission")?;
-        let text = answer
-            .as_ref()
-            .and_then(serde_json::Value::as_str)
-            .context("the form's submission was unreadable")?;
-        serde_json::from_str::<Option<Submission>>(text)
-            .context("the form's submission was malformed")
-    }
-
-    async fn write_selected(&self, text: &str, origin: &str) -> Result<()> {
-        // The text travels as a call argument, never inside the function
-        // source, so it stays out of function declarations in CDP traces. The
-        // kept login form is the last argument: the field must still belong
-        // to it.
-        let answer = self
-            .call_selected_raw(
-                WRITE_JS,
+            .call_in_world(
+                &fill_js(),
                 vec![
-                    serde_json::json!({ "value": origin }),
-                    serde_json::json!({ "value": text }),
-                    self.login_form_argument(),
+                    serde_json::json!(origin),
+                    serde_json::json!({
+                        "username": credential.username,
+                        "password": credential.password,
+                    }),
+                    serde_json::json!(expected),
+                    selector_lists(),
                 ],
             )
             .await
-            .context("Could not write into the form field")?;
-        expect_ok(answer.as_ref(), "nothing was typed")
-    }
-
-    async fn click_selected(&self, origin: &str) -> Result<()> {
-        let answer = self
-            .call_selected_raw(
-                &click_js(),
-                vec![
-                    serde_json::json!({ "value": origin }),
-                    self.login_form_argument(),
-                ],
-            )
-            .await
-            .context("Could not click the form control")?;
-        expect_ok(answer.as_ref(), "nothing was clicked")?;
-        // Wait for navigation after submit
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        Ok(())
+            .context("Could not fill the login form")?;
+        let outcome = FillOutcome::parse(&answer)?;
+        if outcome == FillOutcome::Clicked {
+            // Wait for navigation after submit
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        Ok(outcome)
     }
 }
 
@@ -1480,6 +1337,14 @@ async fn ensure_page_on_login_origin(page: &impl LoginPage, login_url: &str) -> 
 /// Fill the login form with `credential` and submit it, only while the page
 /// is on the login origin, and only for a form that submits natively to that
 /// origin: a POST, to the login origin, into this tab.
+///
+/// Two page calls, and no check lives between them: [`LoginPage::plan`] writes
+/// nothing and answers the effective submission of the submit control the
+/// fill would click; the policy below judges it; [`LoginPage::fill`] is one
+/// synchronous page task that captures the login form again, refuses unless
+/// everything, that submission included, is still as planned, and only then
+/// writes and clicks. A page that changes between the two calls, or inside the
+/// fill, is refused there.
 #[cfg(feature = "browser")]
 async fn fill_login_form_on(
     page: &impl LoginPage,
@@ -1490,88 +1355,20 @@ async fn fill_login_form_on(
     let origin = origin_of(login_url)?;
     // A page that is off the login origin gets nothing, even with no control.
     ensure_page_on_login_origin(page, login_url).await?;
-    // The password field and its form are looked up ONCE and kept for the
-    // whole fill; the username and the submit control come from that form,
-    // never from another form of the page. Only a login with no password
-    // field, or one whose field has no form (a script-driven login), is looked
-    // for page-wide.
-    let has_password = page.find_password(&PASSWORD_SELECTORS[..]).await?;
-    // The intended submitter is resolved before anything is written, and its
-    // own effective submission (its `formaction`, `formmethod` and
-    // `formtarget` win over the form's) is checked then and again before the
-    // click.
-    let submitter = if has_password {
-        page.find_submitter().await?
-    } else {
-        FormLookup::NoForm
-    };
-    if submitter == FormLookup::Found {
-        ensure_selected_submission_safe(page, login_url).await?;
+    let plan = page.plan().await?;
+    if !plan.password && !plan.username && !plan.submitter {
+        return ensure_page_on_login_origin(page, login_url).await;
     }
-    let mut acted = false;
-    if let Some(username) = credential.username.as_deref() {
-        let found = match page.find_in_login_form(&USERNAME_SELECTORS[..]).await? {
-            FormLookup::Found => true,
-            FormLookup::NoneInForm => false,
-            FormLookup::NoForm => page.find_first(&USERNAME_SELECTORS[..]).await?,
-        };
-        if found {
-            write_checked(page, login_url, &origin, username, submitter).await?;
-            acted = true;
-        }
+    // The submission of the control that will be clicked (its `formaction`,
+    // `formmethod` and `formtarget` win over its form's) must be a native POST
+    // to the login origin into this tab, before any credential is written.
+    if let Some(submission) = &plan.submission {
+        ensure_native_submission_safe(login_url, submission)?;
     }
-    if let (Some(password), true) = (credential.password.as_deref(), has_password) {
-        page.select_password().await?;
-        write_checked(page, login_url, &origin, password, submitter).await?;
-        acted = true;
-    }
-    let found = match submitter {
-        FormLookup::Found => {
-            page.select_submitter().await?;
-            true
-        }
-        FormLookup::NoneInForm => false,
-        FormLookup::NoForm => page.find_first(&SUBMIT_SELECTORS[..]).await?,
-    };
-    if found {
-        // Checked after the control is found, right before it is clicked.
-        ensure_page_on_login_origin(page, login_url).await?;
-        ensure_selected_submission_safe(page, login_url).await?;
-        page.click_selected(&origin).await?;
-        acted = true;
-    }
-    if !acted {
-        ensure_page_on_login_origin(page, login_url).await?;
-    }
-    Ok(())
-}
-
-/// Write `text` into the selected field, after the page is confirmed on the
-/// login origin. With no submitter resolved, the form's default submission is
-/// the one to check here; with one, it was checked before the first write.
-#[cfg(feature = "browser")]
-async fn write_checked(
-    page: &impl LoginPage,
-    login_url: &str,
-    origin: &str,
-    text: &str,
-    submitter: FormLookup,
-) -> Result<()> {
     ensure_page_on_login_origin(page, login_url).await?;
-    if submitter != FormLookup::Found {
-        ensure_selected_submission_safe(page, login_url).await?;
-    }
-    page.write_selected(text, origin).await
-}
-
-/// Refuse unless the selected control's effective submission is a native POST
-/// to the login origin into this tab (a control with no form has none to check).
-#[cfg(feature = "browser")]
-async fn ensure_selected_submission_safe(page: &impl LoginPage, login_url: &str) -> Result<()> {
-    if let Some(submission) = page.submission().await? {
-        ensure_native_submission_safe(login_url, &submission)?;
-    }
-    Ok(())
+    page.fill(&origin, credential, plan.submission.as_ref())
+        .await?
+        .into_result()
 }
 
 /// The login URL's origin as the browser writes it (`https://host`, with the
@@ -2507,105 +2304,6 @@ mod tests {
         }
     }
 
-    /// A button with no `type` attribute submits its form, and is found only
-    /// through the filled field's own form: no page-wide selector, so a button
-    /// of another form is never chosen.
-    #[cfg(feature = "browser")]
-    #[test]
-    fn the_typeless_submit_lookup_stays_inside_the_filled_fields_form() {
-        for selector in SUBMIT_SELECTORS {
-            assert!(!selector.contains(":not([type])"), "{selector}");
-        }
-        assert!(FORM_SUBMIT_JS.contains("this.form"), "{FORM_SUBMIT_JS}");
-        assert!(FORM_SUBMIT_JS.contains("control.form === form"));
-        // `:disabled` includes a control disabled through an ancestor fieldset,
-        // which the control's own `disabled` property does not.
-        assert!(FORM_SUBMIT_JS.contains(".matches(':disabled')"));
-        assert!(!FORM_SUBMIT_JS.contains("control.disabled"));
-        assert!(FORM_SUBMIT_JS.contains("control.type === 'submit'"));
-    }
-
-    #[cfg(feature = "browser")]
-    #[tokio::test]
-    async fn a_typeless_submit_button_is_clicked_through_the_form_lookup() {
-        let page = FakePage::at(&[LOGIN]).with_typeless_submit();
-        fill_login_form_on(&page, LOGIN, &user_and_password())
-            .await
-            .unwrap();
-        assert_eq!(*page.clicked.lock().unwrap(), 1);
-        assert!(page.events.lock().unwrap().contains(&"find_submitter"));
-    }
-
-    /// The username comes from the form of the password field: the lookup runs
-    /// on the anchor's own form, and rethrows anything but a rejected selector.
-    #[cfg(feature = "browser")]
-    #[test]
-    fn the_username_lookup_runs_inside_the_password_fields_form() {
-        assert!(FORM_SCOPED_JS.contains("this.form"), "{FORM_SCOPED_JS}");
-        // Owned by the form (its `.form`), not contained in its element.
-        assert!(FORM_SCOPED_JS.contains("control.form === form && control.matches(selector)"));
-        assert!(
-            !FORM_SCOPED_JS.contains("querySelector"),
-            "containment lookup"
-        );
-        assert!(FORM_SCOPED_JS.contains("e instanceof DOMException && e.name === 'SyntaxError'"));
-        assert!(FORM_SCOPED_JS.contains("throw e;"));
-        assert!(FORM_SCOPED_JS.contains("no-form"));
-    }
-
-    /// The submit control decides the submission: a form whose own method is
-    /// GET, with a button that overrides it to a same-origin POST, is a valid
-    /// login. The refusal must judge the submitter's effective submission,
-    /// not the form's default, before any credential is written.
-    #[cfg(feature = "browser")]
-    #[tokio::test]
-    async fn a_submit_button_that_makes_the_form_a_valid_post_logs_in() {
-        let page = FakePage::at(&[LOGIN])
-            .submitting("https://login.example.com/session", "get", "")
-            .with_typeless_submit()
-            .with_submitter_submission("https://login.example.com/session", "post");
-        fill_login_form_on(&page, LOGIN, &user_and_password())
-            .await
-            .expect("the submitter's own POST is a valid same-origin submission");
-        assert_eq!(*page.typed.lock().unwrap(), ["user", "pw"]);
-        assert_eq!(*page.clicked.lock().unwrap(), 1);
-    }
-
-    /// A form with no submit control of its own gets no click: another form's
-    /// button is never the fallback.
-    #[cfg(feature = "browser")]
-    #[tokio::test]
-    async fn a_form_with_no_submit_control_is_not_given_another_forms_button() {
-        let page = FakePage::at(&[LOGIN]).with_form_without_submit();
-        fill_login_form_on(&page, LOGIN, &user_and_password())
-            .await
-            .unwrap();
-        assert_eq!(*page.clicked.lock().unwrap(), 0);
-        let events = page.events.lock().unwrap().clone();
-        let at = events.iter().position(|e| *e == "find_submitter").unwrap();
-        assert!(!events[at..].contains(&"find"), "{events:?}");
-    }
-
-    /// A selector the page rejects must read as "not found" so the next one is
-    /// tried; any other exception is rethrown and stays an error.
-    #[cfg(feature = "browser")]
-    #[test]
-    fn a_lookup_that_throws_on_one_selector_does_not_end_the_search() {
-        let script = find_expression("button:has-text('x')").unwrap();
-        assert!(
-            script.contains("try") && script.contains("catch"),
-            "{script}"
-        );
-        assert!(script.contains("\"button:has-text('x')\""), "{script}");
-        // Only the invalid-selector SyntaxError reads as not found.
-        assert!(
-            script.contains("e instanceof DOMException && e.name === 'SyntaxError'"),
-            "{script}"
-        );
-        assert!(script.contains("throw e;"), "{script}");
-        assert!(!script.contains("catch (_)"), "{script}");
-    }
-
     #[cfg(feature = "browser")]
     #[derive(Default)]
     struct FakeFetch {
@@ -2666,22 +2364,6 @@ mod tests {
     fn a_login_without_credentials_returns_the_cookies_of_the_page_it_ended_on() {
         assert_eq!(cookie_scope(false), CookieScope::CurrentPage);
         assert_eq!(cookie_scope(true), CookieScope::LoginUrl);
-    }
-
-    /// R3: a failed evaluation is an error, not "no such control".
-    #[test]
-    fn a_failed_find_is_an_error_and_a_null_result_is_not_found() {
-        let found = serde_json::json!({"result": {"type": "object", "objectId": "obj-1"}});
-        assert_eq!(found_object(&found).unwrap().as_deref(), Some("obj-1"));
-        let none =
-            serde_json::json!({"result": {"type": "object", "subtype": "null", "value": null}});
-        assert_eq!(found_object(&none).unwrap(), None);
-        let thrown = serde_json::json!({
-            "result": {"type": "object"},
-            "exceptionDetails": {"text": "SyntaxError"}
-        });
-        assert!(found_object(&thrown).is_err());
-        assert!(found_object(&serde_json::json!({})).is_err());
     }
 
     /// A4: a child document the proxy refuses (a cross-site frame) does not
@@ -2762,36 +2444,18 @@ mod tests {
     }
 
     /// A page whose URL follows a script, so a test can change the document
-    /// between two writes.
+    /// between the plan and the fill.
     #[cfg(feature = "browser")]
     struct FakePage {
         urls: std::sync::Mutex<Vec<String>>,
-        typed: std::sync::Mutex<Vec<String>>,
-        clicked: std::sync::Mutex<usize>,
         /// What the filler asked of the page, in order.
         events: std::sync::Mutex<Vec<&'static str>>,
-        /// What the selected control's form would submit; `None` for no form.
-        submission: Option<Submission>,
-        /// Whether any control is found at all.
-        finds: bool,
-        /// Whether the submit button is typeless: no selector finds it, only
-        /// the lookup in the filled field's own form.
-        typeless_submit: bool,
-        /// Whether the filled field's form holds no submit control at all
-        /// (another form on the page may: it must not be used).
-        form_without_submit: bool,
-        /// What the submit control would submit when it overrides the form
-        /// (formaction, formmethod, formtarget); `None` for no override.
-        submitter_submission: Option<Submission>,
-        /// Whether the control selected last is the submit control.
-        submitter_selected: std::sync::Mutex<bool>,
-        /// Whether a password field was found and kept.
-        password_kept: std::sync::Mutex<bool>,
-        /// After this many writes and clicks, the controls have left the login
-        /// form (the page changed under the filler): the next one is refused.
-        leaves_form_after: Option<usize>,
-        /// How many writes and clicks were let through.
-        actions: std::sync::Mutex<usize>,
+        /// The plan the page answers.
+        plan: FillPlan,
+        /// The outcome the page-side fill answers.
+        outcome: FillOutcome,
+        /// The `expected` submission the fill was handed.
+        expected: std::sync::Mutex<Option<Option<Submission>>>,
     }
 
     #[cfg(feature = "browser")]
@@ -2799,53 +2463,24 @@ mod tests {
         fn at(urls: &[&str]) -> Self {
             Self {
                 urls: std::sync::Mutex::new(urls.iter().map(|u| (*u).to_owned()).collect()),
-                typed: std::sync::Mutex::default(),
-                clicked: std::sync::Mutex::new(0),
                 events: std::sync::Mutex::default(),
-                submission: Some(Submission {
-                    action: "https://login.example.com/session".to_owned(),
-                    method: "post".to_owned(),
-                    target: String::new(),
-                }),
-                finds: true,
-                typeless_submit: false,
-                form_without_submit: false,
-                submitter_submission: None,
-                submitter_selected: std::sync::Mutex::new(false),
-                password_kept: std::sync::Mutex::new(false),
-                leaves_form_after: None,
-                actions: std::sync::Mutex::new(0),
+                plan: FillPlan {
+                    password: true,
+                    username: true,
+                    submitter: true,
+                    submission: Some(Submission {
+                        action: "https://login.example.com/session".to_owned(),
+                        method: "post".to_owned(),
+                        target: String::new(),
+                    }),
+                },
+                outcome: FillOutcome::Clicked,
+                expected: std::sync::Mutex::new(None),
             }
         }
 
-        /// The controls leave the login form after `n` writes and clicks.
-        fn leaving_the_form_after(mut self, n: usize) -> Self {
-            self.leaves_form_after = Some(n);
-            self
-        }
-
-        /// The submit control overrides the form's submission.
-        fn with_submitter_submission(mut self, action: &str, method: &str) -> Self {
-            self.submitter_submission = Some(Submission {
-                action: action.to_owned(),
-                method: method.to_owned(),
-                target: String::new(),
-            });
-            self
-        }
-
-        fn with_form_without_submit(mut self) -> Self {
-            self.form_without_submit = true;
-            self
-        }
-
-        fn with_typeless_submit(mut self) -> Self {
-            self.typeless_submit = true;
-            self
-        }
-
         fn submitting(mut self, action: &str, method: &str, target: &str) -> Self {
-            self.submission = Some(Submission {
+            self.plan.submission = Some(Submission {
                 action: action.to_owned(),
                 method: method.to_owned(),
                 target: target.to_owned(),
@@ -2854,7 +2489,17 @@ mod tests {
         }
 
         fn without_controls(mut self) -> Self {
-            self.finds = false;
+            self.plan = FillPlan {
+                password: false,
+                username: false,
+                submitter: false,
+                submission: None,
+            };
+            self
+        }
+
+        fn answering(mut self, outcome: FillOutcome) -> Self {
+            self.outcome = outcome;
             self
         }
     }
@@ -2874,107 +2519,20 @@ mod tests {
             std::future::ready(next)
         }
 
-        fn find_first(
+        fn plan(&self) -> impl std::future::Future<Output = Result<FillPlan>> {
+            self.events.lock().unwrap().push("plan");
+            std::future::ready(Ok(self.plan.clone()))
+        }
+
+        fn fill(
             &self,
-            selectors: &[&str],
-        ) -> impl std::future::Future<Output = Result<bool>> {
-            self.events.lock().unwrap().push("find");
-            // A typeless submit button matches no selector, only the form lookup.
-            let is_submit = selectors == &SUBMIT_SELECTORS[..];
-            let found = self.finds && !(is_submit && self.typeless_submit);
-            *self.submitter_selected.lock().unwrap() = is_submit && found;
-            std::future::ready(Ok(found))
-        }
-
-        fn find_password(
-            &self,
-            _selectors: &[&str],
-        ) -> impl std::future::Future<Output = Result<bool>> {
-            self.events.lock().unwrap().push("find_password");
-            *self.submitter_selected.lock().unwrap() = false;
-            *self.password_kept.lock().unwrap() = self.finds;
-            std::future::ready(Ok(self.finds))
-        }
-
-        fn select_password(&self) -> impl std::future::Future<Output = Result<()>> {
-            self.events.lock().unwrap().push("select_password");
-            *self.submitter_selected.lock().unwrap() = false;
-            std::future::ready(Ok(()))
-        }
-
-        fn find_in_login_form(
-            &self,
-            _selectors: &[&str],
-        ) -> impl std::future::Future<Output = Result<FormLookup>> {
-            self.events.lock().unwrap().push("find_in_login_form");
-            *self.submitter_selected.lock().unwrap() = false;
-            let lookup = if *self.password_kept.lock().unwrap() {
-                FormLookup::Found
-            } else {
-                FormLookup::NoForm
-            };
-            std::future::ready(Ok(lookup))
-        }
-
-        fn find_submitter(&self) -> impl std::future::Future<Output = Result<FormLookup>> {
-            self.events.lock().unwrap().push("find_submitter");
-            let lookup = if self.typeless_submit {
-                FormLookup::Found
-            } else if self.form_without_submit {
-                FormLookup::NoneInForm
-            } else {
-                FormLookup::NoForm
-            };
-            *self.submitter_selected.lock().unwrap() = lookup == FormLookup::Found;
-            std::future::ready(Ok(lookup))
-        }
-
-        fn select_submitter(&self) -> impl std::future::Future<Output = Result<()>> {
-            self.events.lock().unwrap().push("select_submitter");
-            *self.submitter_selected.lock().unwrap() = true;
-            std::future::ready(Ok(()))
-        }
-
-        fn submission(&self) -> impl std::future::Future<Output = Result<Option<Submission>>> {
-            self.events.lock().unwrap().push("submission");
-            // The selected control's own submission: a submit control may
-            // override the form's.
-            let own = if *self.submitter_selected.lock().unwrap() {
-                self.submitter_submission.clone()
-            } else {
-                None
-            };
-            std::future::ready(Ok(own.or_else(|| self.submission.clone())))
-        }
-
-        fn write_selected(
-            &self,
-            text: &str,
             _origin: &str,
-        ) -> impl std::future::Future<Output = Result<()>> {
-            self.events.lock().unwrap().push("write");
-            let mut actions = self.actions.lock().unwrap();
-            if self.leaves_form_after.is_some_and(|n| *actions >= n) {
-                return std::future::ready(Err(anyhow::anyhow!(
-                    "the field is no longer in the login form, so nothing was typed"
-                )));
-            }
-            *actions += 1;
-            self.typed.lock().unwrap().push(text.to_owned());
-            std::future::ready(Ok(()))
-        }
-
-        fn click_selected(&self, _origin: &str) -> impl std::future::Future<Output = Result<()>> {
-            self.events.lock().unwrap().push("click");
-            let mut actions = self.actions.lock().unwrap();
-            if self.leaves_form_after.is_some_and(|n| *actions >= n) {
-                return std::future::ready(Err(anyhow::anyhow!(
-                    "the control is no longer in the login form, so nothing was clicked"
-                )));
-            }
-            *actions += 1;
-            *self.clicked.lock().unwrap() += 1;
-            std::future::ready(Ok(()))
+            _credential: &Credential,
+            expected: Option<&Submission>,
+        ) -> impl std::future::Future<Output = Result<FillOutcome>> {
+            self.events.lock().unwrap().push("fill");
+            *self.expected.lock().unwrap() = Some(expected.cloned());
+            std::future::ready(Ok(self.outcome))
         }
     }
 
@@ -2995,107 +2553,92 @@ mod tests {
 
     #[cfg(feature = "browser")]
     #[tokio::test]
-    async fn the_form_is_filled_on_the_login_origin() {
+    async fn the_form_is_planned_then_filled_with_the_planned_submission() {
         let page = FakePage::at(&[LOGIN]);
         fill_login_form_on(&page, LOGIN, &user_and_password())
             .await
             .unwrap();
-        assert_eq!(*page.typed.lock().unwrap(), ["user", "pw"]);
-        assert_eq!(*page.clicked.lock().unwrap(), 1);
+        assert_eq!(*page.events.lock().unwrap(), ["url", "plan", "url", "fill"]);
+        let expected = page.expected.lock().unwrap().clone();
+        assert_eq!(
+            expected,
+            Some(Some(native(
+                "https://login.example.com/session",
+                "post",
+                ""
+            )))
+        );
     }
 
     #[cfg(feature = "browser")]
     #[tokio::test]
-    async fn nothing_is_typed_on_another_origin_or_without_a_url() {
+    async fn nothing_is_planned_or_filled_on_another_origin_or_without_a_url() {
         for urls in [&["https://evil.example/"][..], &[][..]] {
             let page = FakePage::at(urls);
             let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
             assert!(result.is_err(), "{urls:?}");
-            assert!(page.typed.lock().unwrap().is_empty(), "{urls:?}");
-            assert_eq!(*page.clicked.lock().unwrap(), 0, "{urls:?}");
+            let events = page.events.lock().unwrap().clone();
+            assert!(!events.contains(&"plan"), "{urls:?} {events:?}");
+            assert!(!events.contains(&"fill"), "{urls:?} {events:?}");
         }
     }
 
+    /// A document swapped after the plan is refused before the fill is called.
     #[cfg(feature = "browser")]
     #[tokio::test]
-    async fn a_document_swapped_between_writes_gets_no_more_input() {
-        // The first read opens the fill. Swapped after the username step's read:
-        // the password is never written.
-        let page = FakePage::at(&[LOGIN, LOGIN, "https://evil.example/"]);
+    async fn a_document_swapped_between_the_plan_and_the_fill_is_not_filled() {
+        let page = FakePage::at(&[LOGIN, "https://evil.example/"]);
         let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
         assert!(result.is_err());
-        assert_eq!(*page.typed.lock().unwrap(), ["user"]);
-        assert_eq!(*page.clicked.lock().unwrap(), 0);
-
-        // Swapped after the password step's read: the submit is never clicked.
-        let page = FakePage::at(&[LOGIN, LOGIN, LOGIN, "https://evil.example/"]);
-        let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
-        assert!(result.is_err());
-        assert_eq!(*page.typed.lock().unwrap(), ["user", "pw"]);
-        assert_eq!(*page.clicked.lock().unwrap(), 0);
-    }
-
-    #[cfg(feature = "browser")]
-    #[tokio::test]
-    async fn the_origin_and_submission_are_checked_after_the_control_is_found_and_before_the_write()
-    {
-        let page = FakePage::at(&[LOGIN]);
-        fill_login_form_on(&page, LOGIN, &user_and_password())
-            .await
-            .unwrap();
-        assert_eq!(
-            *page.events.lock().unwrap(),
-            [
-                "url",
-                "find_password",
-                "find_submitter",
-                "find_in_login_form",
-                "url",
-                "submission",
-                "write",
-                "select_password",
-                "url",
-                "submission",
-                "write",
-                "find",
-                "url",
-                "submission",
-                "click",
-            ]
+        let events = page.events.lock().unwrap().clone();
+        assert!(
+            events.contains(&"plan") && !events.contains(&"fill"),
+            "{events:?}"
         );
     }
 
-    /// The form is looked up once and kept: the page changes under the filler
-    /// (a control is no longer in the login form after the username is
-    /// written) and the next write is refused, so no password is typed and no
-    /// button is clicked. The same when the change comes before the click.
+    /// A refusal from the page-side fill becomes the error, with the state of
+    /// the fields stated.
     #[cfg(feature = "browser")]
     #[tokio::test]
-    async fn a_control_that_leaves_the_login_form_gets_nothing_more() {
-        let page = FakePage::at(&[LOGIN]).leaving_the_form_after(1);
-        let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
-        assert!(result.is_err());
-        assert_eq!(*page.typed.lock().unwrap(), ["user"]);
-        assert_eq!(*page.clicked.lock().unwrap(), 0);
-
-        let page = FakePage::at(&[LOGIN]).leaving_the_form_after(2);
-        let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
-        assert!(result.is_err());
-        assert_eq!(*page.typed.lock().unwrap(), ["user", "pw"]);
-        assert_eq!(*page.clicked.lock().unwrap(), 0);
+    async fn a_page_side_refusal_is_the_error_with_the_field_state() {
+        let page = FakePage::at(&[LOGIN]).answering(FillOutcome::Refused {
+            reason: Reason::SubmissionChanged,
+            cleared: Some(true),
+        });
+        let error = fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("submission changed during the fill"),
+            "{error}"
+        );
+        assert!(error.contains("fields cleared: yes"), "{error}");
     }
 
-    /// One password lookup per fill: the password is found once and selected
-    /// again, never searched for a second time.
     #[cfg(feature = "browser")]
-    #[tokio::test]
-    async fn the_password_field_is_looked_up_once() {
-        let page = FakePage::at(&[LOGIN]);
-        fill_login_form_on(&page, LOGIN, &user_and_password())
-            .await
-            .unwrap();
-        let events = page.events.lock().unwrap();
-        assert_eq!(events.iter().filter(|e| **e == "find_password").count(), 1);
+    #[test]
+    fn the_fill_answers_parse_and_unknown_ones_fail() {
+        assert_eq!(
+            FillOutcome::parse(r#"{"outcome":"clicked"}"#).unwrap(),
+            FillOutcome::Clicked
+        );
+        assert_eq!(
+            FillOutcome::parse(r#"{"outcome":"filled"}"#).unwrap(),
+            FillOutcome::Filled
+        );
+        assert_eq!(
+            FillOutcome::parse(r#"{"outcome":"refused","reason":"OwnerChanged","cleared":false}"#)
+                .unwrap(),
+            FillOutcome::Refused {
+                reason: Reason::OwnerChanged,
+                cleared: Some(false)
+            }
+        );
+        assert!(FillOutcome::parse(r#"{"outcome":"refused","reason":"Nope"}"#).is_err());
+        assert!(FillOutcome::parse(r#"{"outcome":"?"}"#).is_err());
+        assert!(FillOutcome::parse("not json").is_err());
     }
 
     #[cfg(feature = "browser")]
@@ -3107,7 +2650,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("could not be verified"), "{error}");
-        assert!(!error.contains("no credentials were typed"), "{error}");
     }
 
     fn native(action: &str, method: &str, target: &str) -> Submission {
@@ -3151,7 +2693,7 @@ mod tests {
 
     #[cfg(feature = "browser")]
     #[tokio::test]
-    async fn a_form_that_would_submit_unsafely_gets_nothing_typed_and_no_click() {
+    async fn a_form_that_would_submit_unsafely_gets_no_fill() {
         for (action, method, target) in [
             ("https://login.example.com/session", "get", ""),
             ("https://evil.example/collect", "post", ""),
@@ -3160,8 +2702,8 @@ mod tests {
             let page = FakePage::at(&[LOGIN]).submitting(action, method, target);
             let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
             assert!(result.is_err(), "{action} {method} {target}");
-            assert!(page.typed.lock().unwrap().is_empty(), "{action} {method}");
-            assert_eq!(*page.clicked.lock().unwrap(), 0, "{action} {method}");
+            let events = page.events.lock().unwrap().clone();
+            assert!(!events.contains(&"fill"), "{action} {method}: {events:?}");
         }
     }
 
@@ -3191,27 +2733,18 @@ mod tests {
         );
     }
 
-    /// The page-side functions are pinned by their source because they run in
-    /// Chrome; the live proof exercises them. A password must be a call
-    /// argument, never part of the function text.
+    /// The fill is ONE synchronous page task: the checks between the writes
+    /// and the click cannot be interleaved with page code if the function has
+    /// no `await` (the real-Chrome cases prove the behaviour; this pins the
+    /// property they cannot observe). The text is a call argument, never part
+    /// of the function source.
     #[cfg(feature = "browser")]
     #[test]
-    fn the_page_functions_take_the_text_as_an_argument_and_check_the_security_origin() {
-        assert!(WRITE_JS.starts_with("function(origin, text, form)"));
-        // The field must still belong to the kept login form.
-        assert!(WRITE_JS.contains("this.form !== form"));
-        assert!(WRITE_JS.contains("win.origin !== origin"));
-        assert!(WRITE_JS.contains("set.call(this, text)"));
-        let click = click_js();
-        assert!(click.starts_with("function(origin, form)"));
-        assert!(click.contains("this.form !== form"));
-        assert!(click.contains("win.origin !== origin"));
-        // The click re-reads the effective submission just before clicking.
-        assert!(click.contains(EFFECTIVE_JS));
-        assert!(click.find("effective(this)") < click.find("this.click()"));
-        assert!(click.contains("would not submit as a POST"));
-        assert!(click.contains("would submit to another origin"));
-        assert!(click.contains("new or named tab"));
+    fn the_fill_is_one_synchronous_function_taking_the_text_as_an_argument() {
+        let source = fill_js();
+        assert!(source.starts_with("function(origin, creds, expected, sel)"));
+        assert!(!source.contains("await"), "the fill must not yield");
+        assert!(!source.contains("async"), "the fill must not yield");
     }
 
     #[cfg(feature = "browser")]
@@ -3228,22 +2761,6 @@ mod tests {
         assert!(formtarget < form && form < base);
         // Properties like `form.action` can be shadowed by a field of that name.
         assert!(!EFFECTIVE_JS.contains("form.action") && !EFFECTIVE_JS.contains("form.target"));
-        assert!(submission_js().contains("JSON.stringify(effective(this))"));
-    }
-
-    /// MIK-11224 rev4 review: a focus handler may have moved the field, so the
-    /// document, frame and origin are checked again after `focus()`.
-    #[cfg(feature = "browser")]
-    #[test]
-    fn the_write_checks_the_document_again_after_focus() {
-        let focus = WRITE_JS.find("this.focus()").expect("focus");
-        let top_check_after = WRITE_JS.rfind("win.top !== win").expect("top check");
-        assert!(top_check_after > focus, "no recheck after focus");
-        assert!(
-            WRITE_JS
-                .rfind("this.ownerDocument.defaultView !== win")
-                .is_some()
-        );
     }
 
     /// MIK-11224 rev4 review: one permission denial for the render and the login.
