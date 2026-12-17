@@ -2327,6 +2327,24 @@ mod tests {
         ));
     }
 
+    /// A `blob:` URL carries the origin of the page that made it, so its
+    /// `origin()` equals the login origin though its scheme is not https: both
+    /// URLs must be https, not only the first.
+    #[test]
+    fn a_blob_url_of_the_login_origin_is_not_the_login_origin() {
+        let login = "https://login.example/signin";
+        for other in [
+            "blob:https://login.example/6f0c1c2e-0000-4000-8000-000000000000",
+            "blob:https://login.example:443/x",
+        ] {
+            assert!(!same_login_origin(login, other), "{other}");
+        }
+        assert!(!crate::render_session::same_https_origin(
+            "blob:https://login.example/x",
+            login
+        ));
+    }
+
     /// A form control selector is plain CSS: a selector the page's
     /// `querySelector` rejects would throw, so none is allowed in the lists
     /// (a Playwright-only `:has-text(...)` is not CSS).
@@ -2356,7 +2374,10 @@ mod tests {
         }
         assert!(FORM_SUBMIT_JS.contains("this.form"), "{FORM_SUBMIT_JS}");
         assert!(FORM_SUBMIT_JS.contains("control.form === form"));
-        assert!(FORM_SUBMIT_JS.contains("!control.disabled"));
+        // `:disabled` includes a control disabled through an ancestor fieldset,
+        // which the control's own `disabled` property does not.
+        assert!(FORM_SUBMIT_JS.contains(".matches(':disabled')"));
+        assert!(!FORM_SUBMIT_JS.contains("control.disabled"));
         assert!(FORM_SUBMIT_JS.contains("control.type === 'submit'"));
     }
 
@@ -2381,6 +2402,24 @@ mod tests {
         assert!(FORM_SCOPED_JS.contains("e instanceof DOMException && e.name === 'SyntaxError'"));
         assert!(FORM_SCOPED_JS.contains("throw e;"));
         assert!(FORM_SCOPED_JS.contains("no-form"));
+    }
+
+    /// The submit control decides the submission: a form whose own method is
+    /// GET, with a button that overrides it to a same-origin POST, is a valid
+    /// login. The refusal must judge the submitter's effective submission,
+    /// not the form's default, before any credential is written.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_submit_button_that_makes_the_form_a_valid_post_logs_in() {
+        let page = FakePage::at(&[LOGIN])
+            .submitting("https://login.example.com/session", "get", "")
+            .with_typeless_submit()
+            .with_submitter_submission("https://login.example.com/session", "post");
+        fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .expect("the submitter's own POST is a valid same-origin submission");
+        assert_eq!(*page.typed.lock().unwrap(), ["user", "pw"]);
+        assert_eq!(*page.clicked.lock().unwrap(), 1);
     }
 
     /// A form with no submit control of its own gets no click: another form's
@@ -2595,6 +2634,11 @@ mod tests {
         /// Whether the filled field's form holds no submit control at all
         /// (another form on the page may: it must not be used).
         form_without_submit: bool,
+        /// What the submit control would submit when it overrides the form
+        /// (formaction, formmethod, formtarget); `None` for no override.
+        submitter_submission: Option<Submission>,
+        /// Whether the control selected last is the submit control.
+        submitter_selected: std::sync::Mutex<bool>,
     }
 
     #[cfg(feature = "browser")]
@@ -2613,7 +2657,19 @@ mod tests {
                 finds: true,
                 typeless_submit: false,
                 form_without_submit: false,
+                submitter_submission: None,
+                submitter_selected: std::sync::Mutex::new(false),
             }
+        }
+
+        /// The submit control overrides the form's submission.
+        fn with_submitter_submission(mut self, action: &str, method: &str) -> Self {
+            self.submitter_submission = Some(Submission {
+                action: action.to_owned(),
+                method: method.to_owned(),
+                target: String::new(),
+            });
+            self
         }
 
         fn with_form_without_submit(mut self) -> Self {
@@ -2663,7 +2719,9 @@ mod tests {
             self.events.lock().unwrap().push("find");
             // A typeless submit button matches no selector, only the form lookup.
             let is_submit = selectors == &SUBMIT_SELECTORS[..];
-            std::future::ready(Ok(self.finds && !(is_submit && self.typeless_submit)))
+            let found = self.finds && !(is_submit && self.typeless_submit);
+            *self.submitter_selected.lock().unwrap() = is_submit && found;
+            std::future::ready(Ok(found))
         }
 
         fn find_scoped(
@@ -2672,6 +2730,7 @@ mod tests {
             _anchors: &[&str],
         ) -> impl std::future::Future<Output = Result<bool>> {
             self.events.lock().unwrap().push("find");
+            *self.submitter_selected.lock().unwrap() = false;
             std::future::ready(Ok(self.finds))
         }
 
@@ -2684,12 +2743,20 @@ mod tests {
             } else {
                 FormLookup::NoForm
             };
+            *self.submitter_selected.lock().unwrap() = lookup == FormLookup::Found;
             std::future::ready(Ok(lookup))
         }
 
         fn submission(&self) -> impl std::future::Future<Output = Result<Option<Submission>>> {
             self.events.lock().unwrap().push("submission");
-            std::future::ready(Ok(self.submission.clone()))
+            // The selected control's own submission: a submit control may
+            // override the form's.
+            let own = if *self.submitter_selected.lock().unwrap() {
+                self.submitter_submission.clone()
+            } else {
+                None
+            };
+            std::future::ready(Ok(own.or_else(|| self.submission.clone())))
         }
 
         fn write_selected(
