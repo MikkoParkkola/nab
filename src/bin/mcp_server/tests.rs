@@ -15,6 +15,19 @@ use crate::structured::{
     FetchStructuredParams, build_fetch_structured_v2, build_structured, server_icons,
 };
 
+// ── log level (MIK-11431) ────────────────────────────────────────────────────
+
+/// A browser login refuses to run while the CDP transport logs at TRACE
+/// (chromiumoxide writes every command, credential included, there). The MCP
+/// server must never open that: its level stays below TRACE.
+#[test]
+fn the_mcp_server_log_level_never_reaches_trace() {
+    let level = crate::mcp_log_level();
+    assert!(level <= tracing::Level::DEBUG, "{level}");
+    // It is the quiet level the server has always run at.
+    assert_eq!(level, tracing::Level::WARN);
+}
+
 // ── is_oauth_redirect ────────────────────────────────────────────────────────
 
 #[test]
