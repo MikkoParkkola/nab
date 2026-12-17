@@ -249,10 +249,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer need
   memory in proportion to the old page's paragraphs times the new page's: a
   page of 10,000 paragraphs took about 400 MB to compare and now stays under
-  64 MB (a test holds it there). A page changed in one place compares quickly. A page so large
-  and so different that its comparison would need over 400 million steps is
-  compared approximately: its changed middle is shown as removed and added, and
-  the diff's summary line does not yet say so (MIK-11445).
+  64 MB (a test holds it there). A page changed in one place compares quickly.
+  When two pages, after their shared start and end are set aside, have more
+  than 400 million pairs of paragraphs between them, the changed middle is
+  compared approximately: it is shown as removed and added, and the diff's
+  summary line does not yet say so (MIK-11445).
 - `nab submit` of a form that uses GET no longer prints the request URL, with
   the form's fields in it, hidden values included, when the request fails. The
   error now names the form's action only (MIK-11437).

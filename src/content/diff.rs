@@ -196,6 +196,12 @@ impl ContentDiff {
 /// Uses an LCS-based algorithm on normalised paragraph fingerprints to find
 /// unchanged regions; everything outside is classified as added, removed, or
 /// modified (same position, different text).
+///
+/// The comparison is exact until the two pages, once their shared start and
+/// end are set aside, have more than 400 million pairs of paragraphs between
+/// them. Past that, their changed middle is not aligned: every old paragraph
+/// in it is reported removed and every new one added, even one that both
+/// pages share, so the counts are then an upper bound.
 pub fn compute_diff(old: &ContentSnapshot, new: &ContentSnapshot) -> ContentDiff {
     if old.content_unchanged(new) {
         return ContentDiff {
@@ -302,8 +308,18 @@ fn emit_unaligned(
     sections: &mut Vec<DiffSection>,
 ) {
     let (oi, ni) = (old_range.start, new_range.start);
+    let first = sections.len();
     emit_gap_sections(&old[old_range.clone()], &[], old, new, oi, ni, sections);
     emit_gap_sections(&[], &new[new_range.clone()], old, new, oi, ni, sections);
+    // Only the paragraph before the middle is unchanged: the first section
+    // carries it, and the others, whose neighbours are changed paragraphs,
+    // carry none.
+    for section in &mut sections[first..] {
+        section.context.clear();
+    }
+    if let Some(section) = sections.get_mut(first) {
+        section.context = context_lines(old, new, oi, ni);
+    }
 }
 
 /// Emit sections for a non-LCS gap between `old_gap` and `new_gap`.
@@ -412,7 +428,9 @@ fn lcs_pairs(a: &[u64], b: &[u64], shift: usize) -> Vec<(usize, usize)> {
 
 /// Hirschberg's divide and conquer: split `a` in half, find where `b` is best
 /// cut by comparing the lengths from both ends, and recurse on the two halves.
-/// Memory is two rows of `b.len() + 1`; time about twice a full table.
+/// Memory is three rows of `b.len() + 1` at the peak (the forward row, then
+/// the backward pass's two), all dropped before either half is solved; time
+/// is about twice a full table.
 fn hirschberg(a: &[u64], b: &[u64], offset: (usize, usize), found: &mut Vec<(usize, usize)>) {
     if a.is_empty() || b.is_empty() {
         return;
@@ -957,6 +975,72 @@ mod tests {
             texts,
             ["Old one.", "Old two.", "New one.", "New two.", "New three."]
         );
+    }
+
+    /// MIK-11445 (a guard added with the review fixes, so the RED commit
+    /// predates it): the first section of an unaligned middle carries the
+    /// paragraph before the middle as context, and the others carry none, since
+    /// their neighbours are changed paragraphs.
+    #[test]
+    fn an_unaligned_middle_carries_only_the_paragraph_before_it() {
+        let old = stretch(&["Old one.", "Old two."]);
+        let new = stretch(&["New one.", "New two.", "New three."]);
+        let sections = diff_paragraphs_with(&old, &new, 5);
+        assert_eq!(sections[0].context, ["Start paragraph."], "{sections:?}");
+        for section in &sections[1..] {
+            assert!(section.context.is_empty(), "{section:?}");
+        }
+    }
+
+    /// MIK-11445 (a guard added with the review fixes): an unaligned middle
+    /// emits every paragraph once, in order, with no shared start, no shared
+    /// end, either, or the whole page as the middle.
+    #[test]
+    fn an_unaligned_middle_emits_each_paragraph_once_in_order() {
+        let page =
+            |texts: &[&str]| -> Vec<String> { texts.iter().map(|t| (*t).to_owned()).collect() };
+        let cases = [
+            (page(&["a", "b"]), page(&["c", "d", "e"])),
+            (page(&["p", "a"]), page(&["p", "c", "d"])),
+            (page(&["a", "q"]), page(&["c", "d", "q"])),
+            (page(&["p", "a", "q"]), page(&["p", "c", "d", "q"])),
+        ];
+        for (old, new) in cases {
+            let sections = diff_paragraphs_with(&old, &new, 1);
+            let removed: Vec<_> = sections.iter().filter_map(|s| s.old_text.clone()).collect();
+            let added: Vec<_> = sections.iter().filter_map(|s| s.new_text.clone()).collect();
+            let changed = |page: &[String], shared: &[&str]| -> Vec<String> {
+                page.iter()
+                    .filter(|t| !shared.contains(&t.as_str()))
+                    .cloned()
+                    .collect()
+            };
+            assert_eq!(removed, changed(&old, &["p", "q"]), "{old:?} {new:?}");
+            assert_eq!(added, changed(&new, &["p", "q"]), "{old:?} {new:?}");
+            assert!(
+                sections.iter().all(|s| s.kind != ChangeKind::Modified),
+                "{sections:?}"
+            );
+        }
+    }
+
+    /// MIK-11445 (a guard added with the review fixes): the aligner gives a
+    /// longest common subsequence whichever of the two sequences is longer,
+    /// so both orientations of the shorter-side swap run.
+    #[test]
+    fn both_orientations_of_the_alignment_are_exercised() {
+        let (long, short): (Vec<u64>, Vec<u64>) = (vec![1, 2, 3, 4, 5, 6, 7, 8], vec![2, 4, 6]);
+        for (a, b) in [(&long, &short), (&short, &long)] {
+            let found = align(a, b, usize::MAX);
+            assert_eq!(found.pairs.len(), 3, "{a:?} {b:?}");
+            assert!(found.pairs.iter().all(|&(i, j)| a[i] == b[j]));
+            assert!(
+                found
+                    .pairs
+                    .windows(2)
+                    .all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1)
+            );
+        }
     }
 
     /// MIK-11445: within the bound the same pages are paired as before.
