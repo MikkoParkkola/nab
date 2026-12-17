@@ -552,7 +552,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     }
 
     let elapsed = start.elapsed();
-    let raw_text = nab::content::charset::decode_body(&body_bytes, &content_type).into_owned();
+    let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
     // Set when the body is not the whole representation: cut at the download
     // cap, or a partial 206.
     if let Some(note) = &cap_note {
