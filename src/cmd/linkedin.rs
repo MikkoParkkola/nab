@@ -294,7 +294,7 @@ where
         match destination_credentials(browser, form_url, &resolve) {
             Ok(fresh) => credentials = Some(fresh),
             Err(error) if credentials.is_none() => return Err(error),
-            Err(_) => diag!("ℹ️  No fresh cookie for this poll; using the last one."),
+            Err(error) => return Err(error),
         }
         let Some((cookies, csrf)) = credentials.as_ref() else {
             bail!("no cookie for the status page");
