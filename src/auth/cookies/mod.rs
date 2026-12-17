@@ -33,7 +33,7 @@ use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
 use super::{Credential, OnePasswordAuth};
-use db::{copy_db_to_temp, decrypt_rows, domain_candidates, has_domain_tag, query_cookie_db};
+use db::{copy_db_to_temp, domain_candidates, has_domain_tag};
 use db::{decrypt_scoped_rows, query_cookie_db_scoped};
 use scope::ScopedCookie;
 use storage_state::PlaywrightCookie;
@@ -85,37 +85,6 @@ fn configured_keychain_interaction() -> KeychainInteraction {
     keychain_interaction_from_env_os_value(std::env::var_os(KEYCHAIN_INTERACTION_ENV).as_deref())
 }
 
-fn resolve_cookie_lookup<F>(
-    native: Result<HashMap<String, String>>,
-    interaction: KeychainInteraction,
-    fallback: F,
-) -> Result<HashMap<String, String>>
-where
-    F: FnOnce() -> Result<HashMap<String, String>>,
-{
-    match native {
-        Ok(cookies) if !cookies.is_empty() => Ok(cookies),
-        Err(err) if interaction == KeychainInteraction::Never => Err(err),
-        Ok(cookies) if interaction == KeychainInteraction::Never => Ok(cookies),
-        Ok(_) | Err(_) => fallback(),
-    }
-}
-
-fn resolve_cookie_lookup_for_source<F>(
-    source: CookieSource,
-    native: Result<HashMap<String, String>>,
-    interaction: KeychainInteraction,
-    fallback: F,
-) -> Result<HashMap<String, String>>
-where
-    F: FnOnce() -> Result<HashMap<String, String>>,
-{
-    if source.native_cookie_result_is_authoritative() {
-        return native;
-    }
-    resolve_cookie_lookup(native, interaction, fallback)
-}
-
 #[cfg(target_os = "macos")]
 static KEYCHAIN_UI_LOCK: Mutex<()> = Mutex::new(());
 
@@ -161,32 +130,6 @@ where
             Err(error)
         }
     }
-}
-
-fn load_first_usable_cookie_store<T, F, E>(
-    paths: &[std::path::PathBuf],
-    mut load: F,
-    is_empty: E,
-) -> Result<T>
-where
-    T: Default,
-    F: FnMut(&std::path::Path) -> Result<T>,
-    E: Fn(&T) -> bool,
-{
-    let mut first_error = None;
-    for path in paths {
-        match load(path) {
-            Ok(value) if !is_empty(&value) => return Ok(value),
-            Err(error) if first_error.is_none() => first_error = Some(error),
-            Ok(_) | Err(_) => {}
-        }
-    }
-    first_error.map_or_else(|| Ok(T::default()), Err)
-}
-
-fn cookie_rows_need_key(rows: &[db::CookieRow]) -> bool {
-    rows.iter()
-        .any(|row| row.value.is_empty() && !row.encrypted_bytes.is_empty())
 }
 
 fn load_cookie_key_if_needed<F>(
@@ -381,130 +324,6 @@ impl CookieSource {
         Ok(by_name)
     }
 
-    /// The unscoped read the Playwright export falls back to: every cookie of
-    /// the host, collapsed by name.
-    fn get_cookies_unscoped(self, domain: &str) -> Result<HashMap<String, String>> {
-        self.get_cookies_with_interaction(domain, configured_keychain_interaction())
-    }
-
-    fn get_cookies_with_interaction(
-        self,
-        domain: &str,
-        interaction: KeychainInteraction,
-    ) -> Result<HashMap<String, String>> {
-        debug!("Getting cookies for {} from {:?}", domain, self);
-
-        let native = self.get_cookies_native(domain, interaction);
-        let native_is_authoritative = self.native_cookie_result_is_authoritative();
-        match &native {
-            Ok(cookies) if !cookies.is_empty() => {
-                info!(
-                    "Native cookie extraction succeeded: {} cookies",
-                    cookies.len()
-                );
-            }
-            Ok(_) if native_is_authoritative => {
-                debug!("Native Chromium extraction completed; Python fallback disabled");
-            }
-            Ok(_) if interaction == KeychainInteraction::Never => {
-                debug!("Native extraction returned empty; prompt-capable fallback disabled");
-            }
-            Ok(_) => debug!("Native extraction returned empty, trying Python fallback"),
-            Err(e) if native_is_authoritative || interaction == KeychainInteraction::Never => {
-                debug!("Native extraction failed; prompt-capable fallback disabled: {e}");
-            }
-            Err(e) => debug!("Native extraction failed: {e}, trying Python fallback"),
-        }
-
-        resolve_cookie_lookup_for_source(self, native, interaction, || {
-            self.get_cookies_via_python(domain)
-        })
-    }
-
-    /// Native Rust cookie extraction from the browser `SQLite` database.
-    ///
-    /// Reads the Chromium `Cookies` `SQLite` database, decrypts v10-encrypted values
-    /// using AES-128-CBC with the key derived from the macOS Keychain password.
-    ///
-    /// For DB schema v24+, the decrypted plaintext has a 32-byte `SHA-256(host_key)`
-    /// prefix that is stripped automatically.
-    fn get_cookies_native(
-        self,
-        domain: &str,
-        interaction: KeychainInteraction,
-    ) -> Result<HashMap<String, String>> {
-        let cookie_paths = self.cookie_paths();
-        let existing_paths = cookie_paths
-            .iter()
-            .filter(|path| path.exists())
-            .cloned()
-            .collect::<Vec<_>>();
-        if existing_paths.is_empty() {
-            warn!(
-                "Cookie database not found in candidates: {:?}",
-                cookie_paths
-            );
-            return Ok(HashMap::new());
-        }
-
-        load_first_usable_cookie_store(
-            &existing_paths,
-            |cookie_path| self.get_cookies_native_from_path(domain, interaction, cookie_path),
-            HashMap::is_empty,
-        )
-    }
-
-    fn get_cookies_native_from_path(
-        self,
-        domain: &str,
-        interaction: KeychainInteraction,
-        cookie_path: &std::path::Path,
-    ) -> Result<HashMap<String, String>> {
-        let temp_db = copy_db_to_temp(cookie_path)?;
-        let extraction = (|| {
-            let rows = query_cookie_db(&temp_db, domain)?;
-            let needs_key = cookie_rows_need_key(&rows);
-            let domain_tag = load_cookie_domain_tag_if_needed(needs_key, interaction, || {
-                has_domain_tag(&temp_db)
-            })?;
-            Ok::<_, anyhow::Error>((domain_tag, rows))
-        })();
-        if let Some(parent) = temp_db.parent() {
-            let _ = std::fs::remove_dir_all(parent);
-        }
-        let (domain_tag, rows) = extraction?;
-
-        if rows.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let key = load_cookie_key_if_needed(domain_tag.is_some(), interaction, || {
-            self.get_keychain_key_with_interaction(interaction)
-        })?;
-        let cookies = decrypt_rows(rows, key.as_deref(), domain_tag.unwrap_or(false));
-
-        if cookies.is_empty() {
-            debug!("Native extraction: 0 cookies for {}", domain);
-        } else {
-            info!(
-                "Native extraction: {} cookies for {}",
-                cookies.len(),
-                domain
-            );
-        }
-        Ok(cookies)
-    }
-
-    /// Get cookies via Python `browser_cookie3` (fallback when native path fails),
-    /// as name and value only: the read the unscoped adapters use.
-    fn get_cookies_via_python(self, domain: &str) -> Result<HashMap<String, String>> {
-        Ok(self
-            .python_cookies(domain)?
-            .into_iter()
-            .map(|cookie| (cookie.name, cookie.value))
-            .collect())
-    }
-
     /// The cookies `browser_cookie3` finds for `domain`, with their scope (see
     /// [`python_route`]); a record whose scope cannot be established is left out.
     fn python_cookies(self, domain: &str) -> Result<Vec<ScopedCookie>> {
@@ -571,8 +390,8 @@ impl CookieSource {
     /// export), before the scope rules apply. Whether the Python read may stand
     /// in for the native one is decided by [`python_may_stand_in`]. With
     /// `stop_at`, the scan of the browser's profiles stops at the first one
-    /// holding a cookie that may be sent to that URL; without it (an export)
-    /// every profile is read.
+    /// holding a cookie that may be sent to that URL; without it (an export) at
+    /// the first one holding any readable cookie.
     fn scoped_cookies_for(
         self,
         host: &str,
@@ -628,11 +447,10 @@ impl CookieSource {
     }
 
     /// Native extraction with each cookie's scope, over the browser's profiles
-    /// in order, until one holds a cookie that may be sent to `stop_at` (every
-    /// profile when it is `None`). The rows seen and the rows that could not be
-    /// decrypted add up over the profiles read. `profiles` is the number of
-    /// cookie databases the browser has, read or not: the scan may stop early,
-    /// and Python reads a store of its own.
+    /// in order, until [`profile_ends_scan`] says one is enough. The rows seen
+    /// and the rows that could not be decrypted add up over the profiles
+    /// read. `profiles` is the number of cookie databases the browser has, read
+    /// or not: the scan may stop early, and Python reads a store of its own.
     fn scoped_native(
         self,
         domain: &str,
@@ -661,13 +479,12 @@ impl CookieSource {
         for cookie_path in &existing_paths {
             match self.scoped_native_from_path(domain, interaction, cookie_path) {
                 Ok(read) => {
+                    let ends_scan = profile_ends_scan(stop_at, &read.cookies, now);
                     total.seen += read.seen;
                     total.undecryptable += read.undecryptable;
                     total.sealed.extend(read.sealed);
                     total.partitioned.extend(read.partitioned);
-                    if stop_at
-                        .is_some_and(|url| !scope::eligible(&read.cookies, url, now).is_empty())
-                    {
+                    if ends_scan {
                         total.cookies = read.cookies;
                         return Ok(total);
                     }
@@ -748,6 +565,17 @@ impl CookieSource {
         debug!("Getting rich cookies for {} from {:?}", domain, self);
         let cookies = self.scoped_cookies_for(domain, None, configured_keychain_interaction())?;
         Ok(cookies.into_iter().map(playwright_cookie).collect())
+    }
+}
+
+/// Whether one profile's cookies end the scan of a browser's profiles: for a
+/// request, a cookie that may be sent to `stop_at`; for an export (`None`), any
+/// readable cookie. Later profiles are other browser identities and are not
+/// read or merged.
+fn profile_ends_scan(stop_at: Option<&url::Url>, cookies: &[ScopedCookie], now: i64) -> bool {
+    match stop_at {
+        Some(url) => !scope::eligible(cookies, url, now).is_empty(),
+        None => !cookies.is_empty(),
     }
 }
 

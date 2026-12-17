@@ -5,24 +5,12 @@
 //! Handles copying the live database to a temp location, querying cookie rows,
 //! parsing the tab-separated `sqlite3` CLI output, and decrypting the results.
 
-use std::collections::HashMap;
 use std::process::Command;
 
 use anyhow::{Context, Result};
 use tracing::{debug, warn};
 
 use super::crypto::{SCHEMA_VERSION_WITH_DOMAIN_TAG, decrypt_cookie_value};
-
-// ─── Types ────────────────────────────────────────────────────────────────────
-
-/// A single row from the Chromium `cookies` table.
-pub(super) struct CookieRow {
-    pub(super) name: String,
-    /// Plaintext value (may be empty when `encrypted_value` is present).
-    pub(super) value: String,
-    /// Raw encrypted bytes (decoded from hex output by `sqlite3`).
-    pub(super) encrypted_bytes: Vec<u8>,
-}
 
 // ─── DB interaction ───────────────────────────────────────────────────────────
 
@@ -67,31 +55,6 @@ fn parse_schema_version_output(success: bool, stdout: &[u8], stderr: &[u8]) -> R
     version
         .parse()
         .with_context(|| format!("Invalid SQLite cookie schema version: {version:?}"))
-}
-
-/// Query the cookie database for rows matching `domain` and its parents.
-///
-/// Uses `hex(encrypted_value)` to avoid binary corruption when reading blobs
-/// through the `sqlite3` CLI and `String::from_utf8_lossy`.
-pub(super) fn query_cookie_db(temp_db: &std::path::Path, domain: &str) -> Result<Vec<CookieRow>> {
-    let conditions = build_domain_conditions(domain);
-    let where_clause = conditions.join(" OR ");
-    let query =
-        format!("SELECT name, value, hex(encrypted_value) FROM cookies WHERE {where_clause}");
-    debug!("Cookie SQL query for '{}': WHERE {}", domain, where_clause);
-
-    let temp_db_str = temp_db
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("Invalid temp database path"))?;
-    let output = Command::new("sqlite3")
-        .args(["-separator", "\t", temp_db_str, &query])
-        .output()
-        .context("Failed to query cookie database")?;
-
-    ensure_sqlite_query_succeeded(output.status.success(), &output.stderr, "cookie")?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_cookie_rows(&stdout))
 }
 
 /// A cookie row with the scope columns the scoped reader judges by.
@@ -310,28 +273,6 @@ fn push_host_key(candidates: &mut Vec<String>, host_key: &str) {
     }
 }
 
-/// Parse tab-separated output from `sqlite3` into [`CookieRow`] structs.
-pub(super) fn parse_cookie_rows(stdout: &str) -> Vec<CookieRow> {
-    let mut rows = Vec::new();
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.splitn(3, '\t').collect();
-        if parts.len() < 2 {
-            continue;
-        }
-        let encrypted_bytes = if parts.len() >= 3 && !parts[2].is_empty() {
-            hex::decode(parts[2]).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        rows.push(CookieRow {
-            name: parts[0].to_string(),
-            value: parts[1].to_string(),
-            encrypted_bytes,
-        });
-    }
-    rows
-}
-
 // ─── Decryption orchestration ────────────────────────────────────────────────
 
 /// What the one decrypt policy made of a row's stored value.
@@ -344,7 +285,7 @@ enum Opened {
     Sealed,
 }
 
-/// The decrypt policy all three readers share: a plaintext `value` as-is; an
+/// The decrypt policy: a plaintext `value` as-is; an
 /// empty one with no blob is empty; a blob needs `key` (counted in `keyless`
 /// when there is none) and loses its domain tag when the schema has one.
 fn open_value(
@@ -373,38 +314,6 @@ fn open_value(
     }
 }
 
-/// Decrypt cookie rows into a map of `name -> plaintext value`.
-///
-/// Rows with a plaintext `value` are returned as-is.
-/// Encrypted rows require `key`; without a key they are skipped, and the
-/// count is logged as one warning (see [`warn_keyless_rows`]).
-///
-/// `has_domain_tag` — when `true` (DB schema ≥ [`SCHEMA_VERSION_WITH_DOMAIN_TAG`]),
-/// the first 32 bytes of each decrypted value are `SHA-256(host_key)` and are stripped.
-pub(super) fn decrypt_rows(
-    rows: Vec<CookieRow>,
-    key: Option<&[u8]>,
-    has_domain_tag: bool,
-) -> HashMap<String, String> {
-    let mut cookies = HashMap::new();
-    let mut keyless = 0_usize;
-
-    for row in rows {
-        if let Opened::Value(value) = open_value(
-            &row.value,
-            &row.encrypted_bytes,
-            key,
-            has_domain_tag,
-            &mut keyless,
-        ) {
-            cookies.insert(row.name, value);
-        }
-    }
-
-    warn_keyless_rows(keyless);
-    cookies
-}
-
 /// One warning for the encrypted rows skipped because no key was available.
 ///
 /// Without it a locked or unapproved Keychain looks the same as a browser that
@@ -422,9 +331,10 @@ fn warn_keyless_rows(skipped: usize) {
 /// Decrypt scoped rows into cookies, never collapsing by name. A row that
 /// cannot be decrypted (no key, a failed decrypt) comes back second, as a
 /// scope-only record with an empty value: the Python merge may recover its
-/// value. Mirrors
-/// [`decrypt_rows`] (plaintext as-is, encrypted needs `key`, the domain tag is
-/// stripped when present).
+/// value. Plaintext is taken as-is, an encrypted value needs `key`, and the
+/// domain tag is stripped when the schema has one (`has_domain_tag`, schema
+/// version at least [`SCHEMA_VERSION_WITH_DOMAIN_TAG`]). A missing key is one
+/// warning with the count (see [`warn_keyless_rows`]), never a cookie name.
 pub(super) fn decrypt_scoped_rows(
     rows: Vec<ScopedRow>,
     key: Option<&[u8]>,
@@ -621,27 +531,11 @@ mod tests {
         (out, warnings)
     }
 
-    fn encrypted(name: &str) -> CookieRow {
-        CookieRow {
-            name: name.into(),
-            value: String::new(),
-            encrypted_bytes: vec![1, 2, 3],
-        }
-    }
-
-    fn plain(name: &str) -> CookieRow {
-        CookieRow {
-            name: name.into(),
-            value: "v".into(),
-            encrypted_bytes: Vec::new(),
-        }
-    }
-
-    fn scoped_encrypted(name: &str) -> ScopedRow {
+    fn row(name: &str, value: &str, blob: Vec<u8>) -> ScopedRow {
         ScopedRow {
             name: name.into(),
-            value: String::new(),
-            encrypted_bytes: vec![1, 2, 3],
+            value: value.into(),
+            encrypted_bytes: blob,
             host_key: ".x.com".into(),
             path: "/".into(),
             expires_utc: 0,
@@ -652,13 +546,23 @@ mod tests {
         }
     }
 
+    fn encrypted(name: &str) -> ScopedRow {
+        row(name, "", vec![1, 2, 3])
+    }
+
+    fn plain(name: &str) -> ScopedRow {
+        row(name, "v", Vec::new())
+    }
+
     // MIK-11339: a missing Keychain key was invisible; it is now one warning.
 
     #[test]
     fn encrypted_rows_without_a_key_give_one_warning_with_the_count() {
         let rows = vec![encrypted("session_tok"), encrypted("auth_tok"), plain("p")];
-        let (cookies, warnings) = warnings_during(|| decrypt_rows(rows, None, false));
+        let ((cookies, sealed), warnings) =
+            warnings_during(|| decrypt_scoped_rows(rows, None, false));
         assert_eq!(cookies.len(), 1, "only the plaintext row survives");
+        assert_eq!(sealed.len(), 2, "both come back as scope-only records");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         let warning = &warnings[0];
         assert!(warning.contains("2 encrypted cookies skipped"), "{warning}");
@@ -668,30 +572,11 @@ mod tests {
     }
 
     #[test]
-    fn scoped_encrypted_rows_without_a_key_give_one_warning_with_the_count() {
-        let rows = vec![
-            scoped_encrypted("session_tok"),
-            scoped_encrypted("auth_tok"),
-        ];
-        let ((cookies, sealed), warnings) =
-            warnings_during(|| decrypt_scoped_rows(rows, None, false));
-        assert!(cookies.is_empty());
-        assert_eq!(sealed.len(), 2, "both come back as scope-only records");
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains("2 encrypted cookies skipped"),
-            "{warnings:?}"
-        );
-        assert!(warnings[0].contains("Keychain"), "{warnings:?}");
-        assert!(!warnings[0].contains("tok"), "{warnings:?}");
-    }
-
-    #[test]
     fn no_encrypted_rows_and_no_key_stay_silent() {
         let (_, warnings) =
-            warnings_during(|| decrypt_rows(vec![plain("a"), plain("b")], None, false));
+            warnings_during(|| decrypt_scoped_rows(vec![plain("a"), plain("b")], None, false));
         assert!(warnings.is_empty(), "{warnings:?}");
-        let (_, warnings) = warnings_during(|| decrypt_rows(Vec::new(), None, false));
+        let (_, warnings) = warnings_during(|| decrypt_scoped_rows(Vec::new(), None, false));
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
@@ -700,29 +585,17 @@ mod tests {
     #[test]
     fn no_log_line_at_any_level_names_a_cookie() {
         let key = [7u8; 16];
-        let mut events = Vec::new();
-        // No key: the per-row skip line.
-        events.extend(events_during(|| decrypt_rows(vec![encrypted("plain_tok")], None, false)).1);
-        events.extend(
-            events_during(|| decrypt_scoped_rows(vec![scoped_encrypted("rich_tok")], None, false))
-                .1,
-        );
+        // No key: the skip warning.
+        let mut events =
+            events_during(|| decrypt_scoped_rows(vec![encrypted("plain_tok")], None, false)).1;
         // A key that cannot decrypt these bytes: the failure line.
-        let failed =
-            events_during(|| decrypt_rows(vec![encrypted("failing_tok")], Some(&key), false)).1;
+        let failed = events_during(|| {
+            decrypt_scoped_rows(vec![encrypted("failing_tok")], Some(&key), false)
+        })
+        .1;
         events.extend(failed.clone());
-        events.extend(
-            events_during(|| {
-                decrypt_scoped_rows(
-                    vec![scoped_encrypted("failing_rich_tok")],
-                    Some(&key),
-                    false,
-                )
-            })
-            .1,
-        );
-        // Two no-key warnings and two failure warnings at the least.
-        assert!(events.len() >= 4, "{events:?}");
+        // One no-key warning and one failure warning at the least.
+        assert!(events.len() >= 2, "{events:?}");
         for (level, line) in &events {
             assert!(!line.contains("tok"), "{level}: {line}");
         }
@@ -742,7 +615,7 @@ mod tests {
         // fail to decrypt, which has its own, different warning.
         let key = [7u8; 16];
         let (_, warnings) =
-            warnings_during(|| decrypt_rows(vec![encrypted("x")], Some(&key), false));
+            warnings_during(|| decrypt_scoped_rows(vec![encrypted("x")], Some(&key), false));
         assert!(
             warnings.iter().all(|w| !w.contains("skipped")),
             "{warnings:?}"
