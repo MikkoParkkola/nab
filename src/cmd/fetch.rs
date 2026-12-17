@@ -4706,7 +4706,7 @@ mod tests {
             "https://api.invalid/x",
         )
         .expect("the seed content");
-        assert!(fetched.notices.is_empty());
+        assert_eq!(fetched.notices, Vec::<String>::new());
         assert_eq!(fetched.raw_html, "{\"a\":1}");
     }
 

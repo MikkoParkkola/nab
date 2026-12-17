@@ -187,7 +187,7 @@ mod tests {
             seed_notice_lines(&seed(&["first note", "second note"])),
             ["⚠️  first note", "⚠️  second note"]
         );
-        assert!(seed_notice_lines(&seed(&[])).is_empty());
+        assert_eq!(seed_notice_lines(&seed(&[])), Vec::<String>::new());
     }
 
     /// A notice is one clean line whatever a producer wrote: no line break, no
