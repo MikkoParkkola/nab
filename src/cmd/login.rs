@@ -55,14 +55,14 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
     };
     // A login the site rejected is a failed command: the message says why, and
     // no session is saved for it.
-    ensure_login_succeeded(&result)?;
-    if cfg.save_session {
-        login_flow.save_session(&cfg.url, cfg.save_session)?;
-        outln!("✅ Session saved");
+    let lines = login_report(
+        &result,
+        cfg.save_session
+            .then(|| || login_flow.save_session(&cfg.url, cfg.save_session)),
+    )?;
+    for line in lines {
+        outln!("{line}");
     }
-
-    outln!("\n✅ Login successful!");
-    outln!("   Final URL: {}", result.final_url);
 
     if matches!(cfg.format, OutputFormat::Full) {
         outln!("\n📄 Final page content:");
@@ -107,6 +107,23 @@ async fn attempt(
     };
     let result = flow.login(&cfg.url).await?;
     Ok((flow, result))
+}
+
+/// What a finished login says, in order. A rejected login fails here first:
+/// `save` is not run and no success line is produced for it.
+fn login_report(
+    result: &nab::LoginResult,
+    save: Option<impl FnOnce() -> Result<()>>,
+) -> Result<Vec<String>> {
+    ensure_login_succeeded(result)?;
+    let mut lines = Vec::new();
+    if let Some(save) = save {
+        save()?;
+        lines.push("✅ Session saved".to_owned());
+    }
+    lines.push("\n✅ Login successful!".to_owned());
+    lines.push(format!("   Final URL: {}", result.final_url));
+    Ok(lines)
 }
 
 /// Fails with the login's own message unless the site accepted the login.
@@ -167,5 +184,30 @@ mod tests {
             .expect_err("a rejected login must fail");
         assert!(error.to_string().contains("answered 403"), "{error}");
         assert!(ensure_login_succeeded(&result(true, "Authenticated")).is_ok());
+    }
+
+    /// MIK-11450.UPB.6 (PR 582): a failed result prints no success line and
+    /// saves no session; an accepted one saves, then reports.
+    #[test]
+    fn a_failed_login_saves_no_session_and_reports_no_success() {
+        let saved = std::cell::Cell::new(false);
+        let save = || {
+            saved.set(true);
+            Ok(())
+        };
+        let error = login_report(&result(false, "Login rejected"), Some(save))
+            .expect_err("a rejected login must fail");
+        assert!(error.to_string().contains("Login rejected"), "{error}");
+        assert!(!saved.get(), "no session is saved for a failed login");
+
+        let lines = login_report(&result(true, "Authenticated"), Some(save)).expect("accepted");
+        assert!(saved.get());
+        assert_eq!(lines[0], "✅ Session saved");
+        assert!(lines.iter().any(|l| l.contains("Login successful!")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("https://site.example/home"))
+        );
     }
 }
