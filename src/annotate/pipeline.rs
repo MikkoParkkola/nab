@@ -134,7 +134,9 @@ pub struct PipelineConfig {
     /// directory with a random name inside it and removes that directory when it ends,
     /// also on failure. This directory itself is used as given and is never removed,
     /// made private or changed; it is created if it does not exist. The default is the
-    /// system temp directory.
+    /// system temp directory. A parent that other users can write to without the sticky
+    /// bit would let them replace a scratch directory after it is made: a directory you
+    /// name here is your trust, as it always was.
     pub temp_dir: PathBuf,
     /// Include speaker labels in output
     pub speaker_labels: bool,
