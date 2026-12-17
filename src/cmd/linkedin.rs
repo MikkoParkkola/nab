@@ -292,7 +292,7 @@ where
         // later (the browser is closed, the store is locked) does not end a
         // wait that was running: the last good pair is used.
         match destination_credentials(browser, form_url, &resolve) {
-            Ok(fresh) => credentials = Some(fresh),
+            Ok(fresh) => credentials = credentials.or(Some(fresh)),
             Err(error) if credentials.is_none() => return Err(error),
             Err(_) => diag!("ℹ️  No fresh cookie for this poll; using the last one."),
         }
