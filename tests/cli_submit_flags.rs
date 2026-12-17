@@ -120,3 +120,123 @@ fn context_with_the_global_verbose_flag_logs_what_the_quiet_default_hides() {
         "{verbose:?}"
     );
 }
+
+// ── MIK-11437 S1: an option a command cannot honour yet is answered ─────────
+
+/// What every interim answer says.
+const NOT_YET: &str = "not supported by this command yet";
+
+fn stderr_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn warnings(output: &Output) -> usize {
+    stderr_of(output).matches(NOT_YET).count()
+}
+
+/// `nab login` stops at once when 1Password is missing; with `op` off the PATH
+/// no test can reach a real vault.
+fn run_login(bench: &Bench, args: &[&str]) -> Output {
+    let empty = tempfile::tempdir().expect("an empty PATH directory");
+    let mut nab = common::nab();
+    for var in PROXY_ENV_VARS {
+        nab.env_remove(var);
+    }
+    nab.env("HTTP_PROXY", bench.url())
+        .env("PATH", empty.path())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn submit_1password_is_refused_before_any_request() {
+    let bench = site(&Arc::default());
+    let output = run(&bench, &["submit", FORM_URL, "--1password"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(warnings(&output), 1, "{}", stderr_of(&output));
+    assert!(
+        bench.requests().is_empty(),
+        "a request was sent: {:?}",
+        bench.requests()
+    );
+}
+
+#[test]
+fn submit_cookies_with_a_browser_name_warns_once_and_still_submits() {
+    let bodies = Arc::default();
+    let bench = site(&bodies);
+    let output = run(
+        &bench,
+        &[
+            "submit",
+            FORM_URL,
+            "--cookies",
+            "brave",
+            "--field",
+            "email=ada",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(warnings(&output), 1, "{}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("--cookies"), "{output:?}");
+    assert_eq!(bodies.lock().unwrap().len(), 1, "the form was not posted");
+}
+
+#[test]
+fn submit_format_other_than_full_warns_once_and_still_submits() {
+    let bodies = Arc::default();
+    let bench = site(&bodies);
+    let output = run(
+        &bench,
+        &[
+            "submit",
+            FORM_URL,
+            "--cookies",
+            "none",
+            "--format",
+            "compact",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(warnings(&output), 1, "{}", stderr_of(&output));
+    assert!(stderr_of(&output).contains("--format"), "{output:?}");
+    assert_eq!(bodies.lock().unwrap().len(), 1, "the form was not posted");
+}
+
+#[test]
+fn submit_with_the_default_values_says_nothing() {
+    for args in [
+        &["submit", FORM_URL][..],
+        &["submit", FORM_URL, "--cookies", "none", "--format", "full"],
+    ] {
+        let bodies = Arc::default();
+        let bench = site(&bodies);
+        let output = run(&bench, args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(warnings(&output), 0, "{args:?}: {}", stderr_of(&output));
+        assert_eq!(bodies.lock().unwrap().len(), 1, "{args:?}");
+    }
+}
+
+#[test]
+fn login_headers_and_format_each_warn_once() {
+    let bench = site(&Arc::default());
+    let output = run_login(
+        &bench,
+        &["login", FORM_URL, "--headers", "--format", "json"],
+    );
+    let stderr = stderr_of(&output);
+    assert_eq!(warnings(&output), 2, "{stderr}");
+    assert!(
+        stderr.contains("--headers") && stderr.contains("--format"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn login_with_the_default_values_says_nothing() {
+    let bench = site(&Arc::default());
+    let output = run_login(&bench, &["login", FORM_URL, "--format", "full"]);
+    assert_eq!(warnings(&output), 0, "{}", stderr_of(&output));
+}
