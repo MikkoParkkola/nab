@@ -123,6 +123,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Browser cookies are now sent only where their own attributes allow, for
+  Chromium-family browsers whose cookie rows nab reads itself (macOS with
+  Keychain access, and plaintext rows): a Secure cookie goes over https only, a
+  host-only cookie to its own host, a path cookie under its path, an expired
+  cookie nowhere, and a cookie set in a third-party partition is left out. Before,
+  every cookie of the host went to every request. Chrome-family stores nab cannot
+  decrypt itself, Firefox and Safari follow in the next entry (MIK-11441).
+- The Python cookie route (Firefox, Safari, and stores nab cannot decrypt) now
+  reports each cookie's domain, path, Secure flag and expiry, and nab applies
+  them. When native rows give a cookie's scope and Python its value, the value is
+  taken only for exactly one matching row on a single profile; partitioned,
+  ambiguous and unmatched cookies are dropped, and a drop count by reason is
+  printed on stderr (never a value). `nab cookies export` leaves partitioned rows
+  out, and the Netscape file now carries each row's real domain flag, path,
+  Secure, expiry and `#HttpOnly_` prefix; two cookies of one name on different
+  paths both stay. Firefox and Safari fidelity is not tested in CI (MIK-11441).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`
