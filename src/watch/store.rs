@@ -222,6 +222,12 @@ impl Txn<'_> {
         self.save(watch)
     }
 
+    /// Write `watch` whatever is there (the deprecated `storage::save_watch`
+    /// keeps its replace-anything meaning); the file gets a fresh token.
+    pub(super) fn replace(&mut self, watch: &Watch) -> Result<()> {
+        self.save(watch).map(|_| ())
+    }
+
     /// Write a watch file under a fresh version: serialize, then temp file,
     /// sync, rename. Returns the version.
     fn save(&self, watch: &Watch) -> Result<String> {

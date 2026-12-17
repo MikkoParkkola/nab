@@ -3,6 +3,7 @@
 //! Each watch is stored as `<storage_dir>/<id>.json`.
 //! Snapshot body bytes are stored content-addressed at `<snapshot_dir>/<sha256>`.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,10 +11,40 @@ use anyhow::{Context, Result};
 
 use super::types::{Watch, WatchId, WatchSnapshot};
 
-// ─── Watch persistence (read side) ────────────────────────────────────────────
+// ─── Watch persistence ────────────────────────────────────────────────────────
 //
-// Every write goes through the locked store (`super::store`): one writer, one
-// lock. What is left here reads, and the two helpers the store writes with.
+// The store (`super::store`) is the one writer: one lock, one code path. The
+// four public writers below are kept for library callers and deprecated.
+// Nothing in this crate calls them (`#![deny(deprecated)]` on the watch module).
+
+/// Persist a watch's metadata to `<dir>/<id>.json`.
+///
+/// Takes the store lock (`<dir>/.store.lock`), replaces whatever file is there
+/// and gives it a fresh version, so a poll that started earlier is dropped
+/// instead of overwriting it.
+#[deprecated(note = "use WatchManager::add; the store is the one writer")]
+pub fn save_watch(dir: &Path, watch: &Watch) -> Result<()> {
+    let store = super::store::Store::new(dir.to_path_buf());
+    let mut budget = super::store::Budget::new(super::store::LOCK_BUDGET);
+    store.begin(&mut budget)?.replace(watch)
+}
+
+/// Delete a watch file from `<dir>/<id>.json`.
+///
+/// Takes the store lock. Errors when there is no such file, as before.
+#[deprecated(note = "use WatchManager::remove; the store is the one writer")]
+pub fn delete_watch(dir: &Path, id: &WatchId) -> Result<()> {
+    let store = super::store::Store::new(dir.to_path_buf());
+    let mut budget = super::store::Budget::new(super::store::LOCK_BUDGET);
+    let mut txn = store.begin(&mut budget)?;
+    if !txn.contains(id) {
+        anyhow::bail!(
+            "remove watch file {}: not found",
+            watch_path(dir, id).display()
+        );
+    }
+    txn.delete(id)
+}
 
 /// Load a watch from `<dir>/<id>.json`, returning `None` if it does not exist.
 pub fn load_watch(dir: &Path, id: &WatchId) -> Option<Watch> {
@@ -45,11 +76,52 @@ pub(super) fn watch_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.json"))
 }
 
-// ─── Snapshot body storage (read side) ────────────────────────────────────────
+// ─── Snapshot body storage ────────────────────────────────────────────────────
+
+/// Save body bytes to `<snapshot_dir>/<sha256>` (content-addressed, idempotent).
+///
+/// Does NOT take the store lock: the lock lives in the metadata folder, which
+/// this signature does not carry, so a write here is not coordinated with a
+/// manager's collection. Use the store (`WatchManager`, or `poll_one` /
+/// `poll_batch`, which write bodies under the lock).
+#[deprecated(note = "not coordinated with the store lock; bodies are written by the store")]
+pub fn save_snapshot_body(snapshot_dir: &Path, sha256: &str, body: &[u8]) -> Result<()> {
+    fs::create_dir_all(snapshot_dir)
+        .with_context(|| format!("create snapshot dir {}", snapshot_dir.display()))?;
+    let path = snapshot_dir.join(sha256);
+    if path.exists() {
+        // Deduplicated — identical content already stored.
+        return Ok(());
+    }
+    atomic_write(&path, body)
+}
 
 /// Load snapshot body bytes from content-addressed storage.
 pub fn load_snapshot_body(snapshot_dir: &Path, sha256: &str) -> Option<Vec<u8>> {
     fs::read(snapshot_dir.join(sha256)).ok()
+}
+
+/// Garbage-collect snapshot files that are no longer referenced by any watch.
+///
+/// Does NOT take the store lock and trusts the caller's `referenced` set: with
+/// a set that is out of date it deletes a body a newer watch references. Use
+/// the store's collection (run by `WatchManager::remove`), which takes its
+/// references from a scan of the watch files under the lock.
+#[deprecated(note = "trusts the caller's set and skips the store lock; the store collects")]
+pub fn gc_snapshots<S: std::hash::BuildHasher>(
+    snapshot_dir: &Path,
+    referenced: &HashSet<String, S>,
+) {
+    let Ok(entries) = fs::read_dir(snapshot_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && !referenced.contains(name)
+        {
+            let _ = fs::remove_file(entry.path()); // best-effort
+        }
+    }
 }
 
 /// Prune snapshot metadata on a watch to at most `max` entries (newest retained).
@@ -85,6 +157,81 @@ mod tests {
     use time::OffsetDateTime;
 
     // The write side lives in `store` and is tested in `store_tests`.
+
+    use crate::watch::store::{Budget, Store};
+    use crate::watch::types::WatchOptions;
+    use std::time::{Duration, Instant};
+
+    fn make_watch(id: &str) -> Watch {
+        Watch {
+            id: id.into(),
+            url: format!("https://{id}.example/"),
+            selector: None,
+            interval_secs: 3600,
+            created_at: OffsetDateTime::now_utc(),
+            last_check_at: None,
+            last_change_at: None,
+            last_etag: None,
+            last_last_modified: None,
+            snapshots: vec![],
+            consecutive_errors: 0,
+            options: WatchOptions::default(),
+        }
+    }
+
+    /// Hold the store lock of `dir` on another thread for `hold`; returns
+    /// once it is held.
+    fn hold_lock(dir: &Path, hold: Duration) -> std::thread::JoinHandle<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = dir.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let store = Store::new(dir);
+            let _txn = store
+                .begin(&mut Budget::new(Duration::from_secs(1)))
+                .unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(hold);
+        });
+        rx.recv().unwrap();
+        handle
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn the_deprecated_save_watch_waits_for_the_store_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let holder = hold_lock(dir.path(), Duration::from_millis(300));
+        let started = Instant::now();
+
+        save_watch(dir.path(), &make_watch("wrap0001")).unwrap();
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "it did not wait"
+        );
+        holder.join().unwrap();
+        assert!(load_watch(dir.path(), &"wrap0001".to_owned()).is_some());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn the_deprecated_delete_watch_waits_for_the_store_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        Store::new(dir.path().to_path_buf()).put(&make_watch("wrap0002"));
+        let holder = hold_lock(dir.path(), Duration::from_millis(300));
+        let started = Instant::now();
+
+        delete_watch(dir.path(), &"wrap0002".to_owned()).unwrap();
+
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "it did not wait"
+        );
+        holder.join().unwrap();
+        assert!(load_watch(dir.path(), &"wrap0002".to_owned()).is_none());
+        // A missing file is still an error, as before.
+        assert!(delete_watch(dir.path(), &"wrap0002".to_owned()).is_err());
+    }
 
     #[test]
     fn prune_snapshots_keeps_newest() {

@@ -23,6 +23,10 @@
 //! # }
 //! ```
 
+// Nothing in this module may call the deprecated `storage` writers: the store
+// is the one writer.
+#![deny(deprecated)]
+
 pub mod diff;
 pub mod poller;
 pub mod storage;
