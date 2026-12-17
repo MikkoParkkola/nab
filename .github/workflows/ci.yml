@@ -324,8 +324,8 @@ jobs:
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_two_form_login --locked --features browser --lib
       - name: Real Chrome, selector recovery
         run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_selector_recovery --locked --features browser --lib
-      - name: Real Chrome, a form that changes midway
-        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_form_changes_midway_is_refused --locked --features browser --lib
+      - name: Real Chrome, the fill on a page that changes under it
+        run: bash scripts/ci/run_exact_test.sh browser::tests::real_chrome_tests::real_chrome_fill_cases --locked --features browser --lib
 
   # Single required status check. Passes when every upstream job either
   # succeeded or was skipped (documentation-only change); fails if any
