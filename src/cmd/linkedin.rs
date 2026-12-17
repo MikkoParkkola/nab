@@ -321,7 +321,7 @@ where
                 // the time left is read again right before the sleep. With
                 // nothing left the sleep is zero and the next turn ends the
                 // wait with the usual error (MIK-11462).
-                let left = total_cap.saturating_sub(started.elapsed());
+                let left = total_cap.saturating_sub(elapsed);
                 tokio::time::sleep(delay.min(left)).await;
                 attempt = attempt.saturating_add(1);
             }
