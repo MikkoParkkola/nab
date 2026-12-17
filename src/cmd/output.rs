@@ -144,8 +144,10 @@ pub fn output_body(
 /// The page's links for the `--links` list: label and destination, each
 /// destination once, leaving out `#...` and `javascript:` hrefs. The lookalike
 /// check of the same links (`lookalike_link_notices` in src/content/html.rs,
-/// another crate) repeats this rule, so no notice names a link the list does
-/// not print.
+/// another crate) repeats this selection, kept in step by the test
+/// `the_warning_names_only_what_the_list_prints`; the notice describes these
+/// anchors before the per-link screen in `output_body`, which can still
+/// withhold a line.
 pub fn extract_links(html: &str) -> Vec<(String, String)> {
     let document = Html::parse_document(html);
 

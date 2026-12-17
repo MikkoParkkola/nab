@@ -130,6 +130,7 @@ impl HtmlHandler {
             fetch_jina_reader,
         );
         let quality = quality::score_extraction(bytes, &markdown);
+        let notices = lookalike_link_notices(&html, url);
 
         Ok(ConversionResult {
             markdown,
@@ -138,7 +139,7 @@ impl HtmlHandler {
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
             quality: Some(quality),
             emptied_sections,
-            notices: lookalike_link_notices(&html, url),
+            notices,
         })
     }
 }
@@ -153,9 +154,10 @@ impl HtmlHandler {
 ///
 /// The base is the document URL, or the first `<base href>` joined to it once
 /// (a relative or scheme-relative base works) when the result is http or
-/// https. A relative anchor takes the base's host; an absolute or
-/// scheme-relative anchor is parsed on its own. Hosts are checked once each,
-/// and the sentence names only the static domains, never a host or a label.
+/// https. Every href is resolved against the base as a browser does (trimmed,
+/// a backslash read as a slash); one that cannot be resolved names nothing.
+/// Hosts are checked once each, and the sentence names only the static
+/// domains, never a host or a label.
 fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String> {
     use std::collections::{BTreeSet, HashSet};
     let document = scraper::Html::parse_document(html);
@@ -182,6 +184,11 @@ fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String>
     };
     let mut seen = HashSet::new();
     let mut hosts = BTreeSet::new();
+    // Without a document URL a relative link has no host to resolve against;
+    // a fixed name that is no lookalike stands in, so such a link names nothing.
+    let resolver = base.unwrap_or_else(|| {
+        url::Url::parse("https://no-document.invalid/").expect("a fixed, valid URL")
+    });
     for anchor in document.select(&anchors) {
         let Some(href) = anchor.value().attr("href") else {
             continue;
@@ -189,25 +196,15 @@ fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String>
         if href.starts_with('#') || href.starts_with("javascript:") || !seen.insert(href) {
             continue;
         }
-        let parsed = if href.starts_with("//") {
-            let scheme = base.as_ref().map_or("https", url::Url::scheme);
-            url::Url::parse(&format!("{scheme}:{href}")).ok()
-        } else {
-            url::Url::parse(href).ok()
+        // Resolved as a browser does: it trims the href and reads a backslash
+        // like a slash. A href that cannot be resolved leads nowhere.
+        let Ok(link) = resolver.join(href) else {
+            continue;
         };
-        match parsed {
-            Some(link) if matches!(link.scheme(), "http" | "https") => {
-                if let Some(host) = link.host_str() {
-                    hosts.insert(host.to_owned());
-                }
-            }
-            Some(_) => {}
-            // Not absolute: a relative href has the base's host.
-            None => {
-                if let Some(host) = base.as_ref().and_then(url::Url::host_str) {
-                    hosts.insert(host.to_owned());
-                }
-            }
+        if matches!(link.scheme(), "http" | "https")
+            && let Some(host) = link.host_str()
+        {
+            hosts.insert(host.to_owned());
         }
     }
     let domains: BTreeSet<&'static str> = hosts

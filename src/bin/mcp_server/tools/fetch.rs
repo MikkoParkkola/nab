@@ -382,7 +382,7 @@ impl FetchTool {
             let conversion = convert_body_async_with_options(
                 &body_bytes,
                 &content_type,
-                &self.url,
+                &final_url,
                 self.html_options(),
             )
             .await?;
@@ -491,7 +491,7 @@ impl FetchTool {
             let conversion = convert_body_async_with_options(
                 &body_bytes,
                 &content_type,
-                &self.url,
+                &final_url,
                 self.html_options(),
             )
             .await?;

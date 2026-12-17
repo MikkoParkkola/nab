@@ -743,6 +743,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             content_type: &content_type,
             content_type_shown: content_type_shown.as_deref(),
             title_shown: None,
+            page_url: &final_url,
             quality: None,
             cap_note: cap_note.as_deref(),
             budget_cut: None,
@@ -765,7 +766,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         let converted = convert_body_to_markdown(
             &body_bytes,
             &content_type,
-            &cfg.url,
+            &final_url,
             cfg.format,
             cfg.html_options,
         )
@@ -836,9 +837,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     if let Some(notice) = screen_notice {
         diag!("{notice}");
     }
-    for notice in &page_notices {
-        diag!("⚠️  {notice}");
-    }
 
     // ── Class-driven render (MIK-6331) ─────────────────────────────────────
     // Decided only after the screen accepted the page. A JavaScript shell, a
@@ -870,8 +868,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         diag!("{notice}");
     }
 
-    // The warnings describe the plain fetch; a recovered render replaces it.
+    // The warnings describe the plain fetch; a recovered render replaces it,
+    // and with it what the plain page's links noticed.
     if outcome.swap.is_none() {
+        for notice in &page_notices {
+            diag!("⚠️  {notice}");
+        }
         for warning in build_fetch_diagnostics_for(
             &classification,
             PageFacts {
@@ -963,6 +965,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             content_type: &content_type,
             content_type_shown: content_type_shown.as_deref(),
             title_shown: page_title.as_deref(),
+            page_url: &final_url,
             quality: quality.as_ref(),
             cap_note: cap_note.as_deref(),
             budget_cut,
@@ -2480,6 +2483,9 @@ struct FetchResponse<'a> {
     /// The page's `<title>` after the content screen, screened once before any
     /// save; `None` when the page has none (or the response is not text).
     title_shown: Option<&'a str>,
+    /// The URL the content came from, after redirects: relative links in it
+    /// resolve against this one.
+    page_url: &'a str,
     /// Extraction quality score — present for HTML, absent for raw/binary content.
     quality: Option<&'a nab::content::quality::QualityScore>,
     /// Set when the body stopped at the download cap.
@@ -2620,7 +2626,7 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
                     out_path,
                     cfg.links,
                     cfg.max_body,
-                    Some(&cfg.url),
+                    Some(resp.page_url),
                 )?;
             }
         }
@@ -2672,7 +2678,7 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
                     out_path,
                     cfg.links,
                     cfg.max_body,
-                    Some(&cfg.url),
+                    Some(resp.page_url),
                 )?;
             }
         }
@@ -3854,6 +3860,7 @@ mod tests {
             content_type,
             content_type_shown: shown.as_deref(),
             title_shown: None,
+            page_url: "https://example.test/",
             quality: None,
             cap_note,
             budget_cut: None,
@@ -3882,6 +3889,7 @@ mod tests {
             content_type: "application/pdf",
             content_type_shown: None,
             title_shown: None,
+            page_url: "https://example.test/",
             quality: None,
             cap_note: None,
             budget_cut: None,

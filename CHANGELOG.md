@@ -60,8 +60,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming the real domain (MIK-8749).
 - `nab fetch --links` warns on stderr about a link to a host written to look
   like a well-known domain, naming the real domain, and the MCP `fetch` tool
-  reports it in `screen_notices` (MIK-8749). Library: `ConversionResult` has
-  a new public field, `notices`.
+  reports it in `screen_notices` (MIK-8749). A link is resolved as a browser
+  does: trimmed, a backslash read as a slash. Library:
+  `ConversionResult` has a new public field, `notices`; code that builds a
+  `ConversionResult` literal must set it.
 
 ### Changed
 
