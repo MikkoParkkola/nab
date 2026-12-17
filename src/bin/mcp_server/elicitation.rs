@@ -402,21 +402,20 @@ pub(crate) async fn resolve_login_cookies(
     if let Some(cookie) = explicit_cookies {
         return Ok(Some(cookie.to_string()));
     }
-    let Some(domain) = browser_cookie_host(url) else {
+    if browser_cookie_host(url).is_none() {
         return Ok(None);
-    };
+    }
 
     let sources = elicit_cookie_sources(runtime, url).await?;
     if sources.is_empty() {
         return Ok(None);
     }
 
+    // Only the cookies a browser would send to this URL, from each chosen store.
     let combined = sources
         .iter()
-        .filter_map(|s| {
-            let source = CookieSource::from_browser_name(s);
-            source.get_cookie_header(&domain).ok()
-        })
+        .map(|s| nab::util::resolve_cookie_header_for_url(url, Some(&s[..])))
+        .filter(|header| !header.is_empty())
         .collect::<Vec<_>>()
         .join("; ");
 

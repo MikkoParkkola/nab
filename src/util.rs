@@ -198,10 +198,7 @@ pub mod utc_rfc3339 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        build_referer, extract_domain, format_utc_seconds, resolve_cookie_header_for_domain,
-        resolve_cookie_header_for_url,
-    };
+    use super::{build_referer, extract_domain, format_utc_seconds, resolve_cookie_header_for_url};
 
     #[test]
     fn utc_rfc3339_reads_offsets_as_utc() {
@@ -280,10 +277,14 @@ mod tests {
 
     #[test]
     fn cookie_helpers_return_empty_string_when_browser_is_absent() {
-        assert_eq!(resolve_cookie_header_for_domain("example.com", None), "");
         assert_eq!(
             resolve_cookie_header_for_url("https://example.com/path", None),
             "",
+        );
+        // A URL that does not parse has no cookies, whatever the browser.
+        assert_eq!(
+            resolve_cookie_header_for_url("not a url", Some("chrome")),
+            ""
         );
     }
 }

@@ -1787,13 +1787,15 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     // with the canonical URL.
     let url = nab::url_class::canonical_x_article_url(&cfg.url).unwrap_or_else(|| cfg.url.clone());
     let domain = super::extract_domain(&url);
-    // Resolve cookies through the native extraction path (HashMap<name,value>).
-    let flat = match super::resolve_browser_name(&cfg.cookies) {
-        Some(browser) => super::resolve_cookie_source(&browser)
-            .get_cookies(&domain)
-            .unwrap_or_default(),
-        None => std::collections::HashMap::new(),
-    };
+    // The cookies a browser would send to this URL (name and value, the first
+    // of a name wins: longest path first).
+    let mut flat = std::collections::HashMap::new();
+    for pair in super::resolve_cookie_header(&cfg.cookies, &url).split("; ") {
+        if let Some((name, value)) = pair.split_once('=') {
+            flat.entry(name.to_owned())
+                .or_insert_with(|| value.to_owned());
+        }
+    }
     let cookies = nab::browser::cookies_for_host(&url, &flat);
     if matches!(cfg.format, OutputFormat::Full) {
         // Count only — never the names or values.
