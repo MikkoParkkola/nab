@@ -1098,7 +1098,7 @@ fn scoped_decrypt_counts_the_rows_it_could_not_decrypt() {
     assert_eq!(cookies[0].name, "plain");
     assert_eq!(sealed.len(), 1);
     assert_eq!(sealed[0].name, "sealed");
-    assert!(sealed[0].value.is_empty());
+    assert_eq!(sealed[0].value, "");
     assert_eq!(sealed[0].host_key, ".example.com");
 }
 

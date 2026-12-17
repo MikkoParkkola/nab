@@ -9,6 +9,7 @@
 mod common;
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
@@ -82,7 +83,8 @@ fn seed_chrome(home: &Path, rows: &[Row]) {
            is_secure INTEGER, is_httponly INTEGER, samesite INTEGER DEFAULT -1);",
     );
     for (n, row) in rows.iter().enumerate() {
-        sql.push_str(&format!(
+        write!(
+            sql,
             "INSERT INTO cookies (creation_utc, host_key, top_frame_site_key, name, \
              value, encrypted_value, path, expires_utc, is_secure, is_httponly) \
              VALUES ({}, '{}', '{}', '{}', '{}', x'{}', '{}', {}, {}, {});",
@@ -96,7 +98,8 @@ fn seed_chrome(home: &Path, rows: &[Row]) {
             row.expires_utc,
             row.is_secure,
             row.is_httponly
-        ));
+        )
+        .unwrap();
     }
     let status = StdCommand::new("sqlite3")
         .arg(&db)
@@ -190,7 +193,7 @@ fn fetch(profile: &TempDir, shims: &Shims, browser: &str, path: &str) -> Run {
         let cookie = request
             .lines()
             .find(|line| line.to_ascii_lowercase().starts_with("cookie:"))
-            .map(|line| line.to_ascii_lowercase());
+            .map(str::to_ascii_lowercase);
         record.lock().unwrap().push(cookie.unwrap_or_default());
         http_bytes_response(
             "200 OK",
@@ -389,7 +392,7 @@ fn a_partitioned_row_is_absent_from_both_exports() {
         );
 
         let only = TempDir::new().unwrap();
-        seed_chrome(only.path(), &[hidden.clone()]);
+        seed_chrome(only.path(), std::slice::from_ref(&hidden));
         let text = export(&only, format);
         assert!(
             !text.contains("hidden-value-5"),
@@ -399,7 +402,7 @@ fn a_partitioned_row_is_absent_from_both_exports() {
 }
 
 /// The Netscape file carries each cookie's real attributes: domain and
-/// include-subdomains flag, path, Secure, expiry, HttpOnly prefix. RED on the
+/// include-subdomains flag, path, Secure, expiry, `HttpOnly` prefix. RED on the
 /// 1a head: every row is written with path `/`, Secure FALSE and expiry 0, and
 /// the domain flags come from the query, not the row.
 #[test]
@@ -497,14 +500,11 @@ chrome = brave = safari = firefox
 /// `deep`-under-`/`, `gone` and the deeper `dup` all reach `/`.
 #[test]
 fn the_real_script_serialises_cookiejar_attributes() {
-    if StdCommand::new("python3")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("SKIPPED: python3 is not installed; this test needs it");
-        return;
-    }
+    // A machine without python3 fails here, loudly, rather than skipping.
+    assert!(
+        StdCommand::new("python3").arg("--version").output().is_ok(),
+        "python3 is not installed; this test needs it"
+    );
     let stub_dir = TempDir::new().unwrap();
     std::fs::write(
         stub_dir.path().join("browser_cookie3.py"),
