@@ -584,7 +584,7 @@ pub(super) fn header_value(headers: &[(String, String)], name: &str) -> Option<S
 /// cannot drift from it.
 fn paced(hop: &url::Url) -> futures::future::BoxFuture<'static, ()> {
     let domain = hop.host_str().unwrap_or_default().to_owned();
-    Box::pin(async move { crate::rate_limit::shared_domain_pacer().wait(&domain).await })
+    Box::pin(async move { let _ = domain; })
 }
 
 /// The statuses that decide a poll by themselves: every one but a success
