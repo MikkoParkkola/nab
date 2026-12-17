@@ -23,19 +23,36 @@ pub enum BodyKind {
     Markdown,
 }
 
-/// The one selection rule of the `--links` list, for both kinds: a destination
-/// is left out when, trimmed, it starts with `#` or with `javascript:` in any
-/// letter case, or when it was listed before. `seen` holds the destinations
-/// as written. The library's lookalike notice repeats this rule
-/// (`lookalike_link_notices` in src/content/html.rs, another crate) and the
-/// test `the_warning_names_only_what_the_list_prints` keeps them in step.
+/// The one selection rule of the `--links` list, for both kinds. A destination
+/// is left out when it carries a control or bidirectional-override character
+/// (it could forge a row or reorder the text), when, as a browser reads a URL
+/// (ASCII tab, LF and CR dropped anywhere, leading controls and spaces
+/// trimmed), it starts with `#` or with `javascript:` in any letter case, or
+/// when it was listed before. `seen` holds the destinations as written. The
+/// library's lookalike notice repeats the script and fragment part of this
+/// rule (`lookalike_link_notices` in src/content/html.rs, another crate) and
+/// the test `the_warning_names_only_what_the_list_prints` keeps them in step.
 fn is_listed(href: &str, seen: &mut HashSet<String>) -> bool {
-    let trimmed = href.trim();
-    let script = trimmed
+    if href.chars().any(is_unprintable) {
+        return false;
+    }
+    let url: String = href
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let url = url.trim_start_matches(|c: char| c <= ' ');
+    let script = url
         .as_bytes()
         .get(.."javascript:".len())
         .is_some_and(|start| start.eq_ignore_ascii_case(b"javascript:"));
-    !(trimmed.starts_with('#') || script || !seen.insert(href.to_owned()))
+    !(url.starts_with('#') || script || !seen.insert(href.to_owned()))
+}
+
+/// A character a list row must not carry: a control character (line breaks and
+/// terminal escapes included) or a bidirectional override or isolate.
+fn is_unprintable(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// The first failed write to stdout, kept for `run_cli` to report. Later output
@@ -134,6 +151,10 @@ pub fn output_body(
             lookalike_notices(body, page_url);
         }
         let extracted = extract_links(body, kind);
+        // Every row is screened before any is written, so a refusal ends the
+        // command with nothing printed, and the warning below can name only
+        // the rows that will be printed.
+        let mut rows = Vec::with_capacity(extracted.len());
         let mut printed = Vec::new();
         for (text, href) in &extracted {
             let line = if text.is_empty() {
@@ -145,7 +166,7 @@ pub fn output_body(
             if screened == line {
                 printed.push(href.as_str());
             }
-            write_stdout_line(&screened)?;
+            rows.push(screened);
         }
         if kind == BodyKind::Markdown {
             // One anchor per printed destination, escaped, so the library's
@@ -156,6 +177,9 @@ pub fn output_body(
                 .map(|href| format!("<a href=\"{}\"></a>", escape_attribute(href)))
                 .collect();
             lookalike_notices(&document, page_url);
+        }
+        for row in &rows {
+            write_stdout_line(row)?;
         }
         write_stdout_line(&format!("\n({} links)", extracted.len()))?;
         return Ok(());
@@ -208,12 +232,7 @@ fn collect_anchors(document: &Html, seen: &mut HashSet<String>, links: &mut Vec<
         if let Some(href) = element.value().attr("href")
             && is_listed(href, seen)
         {
-            let text = element
-                .text()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .trim()
-                .to_string();
+            let text = clean_label(&element.text().collect::<Vec<_>>().join(" "));
             links.push((text, href.to_string()));
         }
     }
@@ -225,15 +244,19 @@ fn collect_anchors(document: &Html, seen: &mut HashSet<String>, links: &mut Vec<
 /// inside an image description is not clickable and is left out; a link that
 /// wraps a whole image is listed with the image's alt text as its label.
 fn markdown_links(markdown: &str) -> Vec<(String, String)> {
-    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 
     let mut links = Vec::new();
     let mut seen = HashSet::new();
     let mut image_depth = 0usize;
     // Links met inside an image description: skipped, with their end events.
     let mut skipped_links = 0usize;
-    // The open Markdown link or inline raw anchor: destination, label so far.
-    let mut open: Option<(String, String)> = None;
+    // The open Markdown link: destination, label so far, and whether the
+    // parser called it an autolink (its label then only repeats the URL).
+    let mut open: Option<(String, String, bool)> = None;
+    // The open inline raw anchor, kept apart from the Markdown link: both can
+    // be open at once, and each closes on its own end.
+    let mut raw: Option<(String, String)> = None;
     // Block-level raw HTML arrives line by line; it is read as one fragment.
     let mut block_html = String::new();
 
@@ -244,37 +267,60 @@ fn markdown_links(markdown: &str) -> Vec<(String, String)> {
         match event {
             Event::Start(Tag::Image { .. }) => image_depth += 1,
             Event::End(TagEnd::Image) => image_depth = image_depth.saturating_sub(1),
-            Event::Start(Tag::Link { dest_url, .. }) => {
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) => {
                 if image_depth > 0 {
                     skipped_links += 1;
                 } else {
-                    open = Some((dest_url.to_string(), String::new()));
+                    let auto = matches!(link_type, LinkType::Autolink | LinkType::Email);
+                    open = Some((dest_url.to_string(), String::new(), auto));
                 }
             }
             Event::End(TagEnd::Link) => {
                 if skipped_links > 0 {
                     skipped_links -= 1;
-                } else if let Some((href, label)) = open.take()
+                } else if let Some((href, label, auto)) = open.take()
                     && is_listed(&href, &mut seen)
                 {
-                    links.push((finish_label(&label, &href), href));
+                    let label = if auto {
+                        String::new()
+                    } else {
+                        clean_label(&label)
+                    };
+                    links.push((label, href));
                 }
             }
             Event::Text(text) | Event::Code(text) if skipped_links == 0 => {
-                if let Some((_, label)) = open.as_mut() {
+                if let Some((_, label, _)) = open.as_mut() {
+                    label.push_str(&text);
+                }
+                if let Some((_, label)) = raw.as_mut() {
                     label.push_str(&text);
                 }
             }
             Event::SoftBreak | Event::HardBreak if skipped_links == 0 => {
-                if let Some((_, label)) = open.as_mut() {
+                if let Some((_, label, _)) = open.as_mut() {
+                    label.push(' ');
+                }
+                if let Some((_, label)) = raw.as_mut() {
                     label.push(' ');
                 }
             }
+            // An unclosed anchor ends with its block.
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item) => {
+                finish_raw_anchor(&mut raw, &mut seen, &mut links);
+            }
             Event::Html(html) => block_html.push_str(&html),
-            Event::InlineHtml(html) => inline_anchor(&html, &mut open, &mut seen, &mut links),
+            Event::InlineHtml(html) if image_depth == 0 => {
+                inline_anchor(&html, &mut raw, &mut seen, &mut links);
+            }
             _ => {}
         }
     }
+    finish_raw_anchor(&mut raw, &mut seen, &mut links);
     if !block_html.is_empty() {
         raw_html_anchors(&block_html, &mut seen, &mut links);
     }
@@ -287,25 +333,23 @@ fn raw_html_anchors(fragment: &str, seen: &mut HashSet<String>, links: &mut Vec<
 }
 
 /// One inline raw HTML tag of a Markdown body: `<a href=...>` opens an anchor
-/// whose label is the text up to `</a>`; any other tag is ignored.
+/// whose label is the text up to its closing tag (a still open one ends there);
+/// any other tag is ignored.
 fn inline_anchor(
     tag: &str,
-    open: &mut Option<(String, String)>,
+    raw: &mut Option<(String, String)>,
     seen: &mut HashSet<String>,
     links: &mut Vec<(String, String)>,
 ) {
-    if tag.eq_ignore_ascii_case("</a>") {
-        if let Some((href, label)) = open.take()
-            && is_listed(&href, seen)
-        {
-            links.push((finish_label(&label, &href), href));
-        }
+    if is_anchor_end(tag) {
+        finish_raw_anchor(raw, seen, links);
         return;
     }
     let is_anchor_start = tag.len() > 2
         && tag.as_bytes()[..2].eq_ignore_ascii_case(b"<a")
         && tag.as_bytes()[2].is_ascii_whitespace();
     if is_anchor_start {
+        finish_raw_anchor(raw, seen, links);
         let fragment = format!("{tag}</a>");
         let document = Html::parse_fragment(&fragment);
         let href = document
@@ -313,8 +357,30 @@ fn inline_anchor(
             .next()
             .and_then(|a| a.value().attr("href"));
         if let Some(href) = href {
-            *open = Some((href.to_owned(), String::new()));
+            *raw = Some((href.to_owned(), String::new()));
         }
+    }
+}
+
+/// Whether `tag` is `</a>`, in any letter case, with optional whitespace.
+fn is_anchor_end(tag: &str) -> bool {
+    let tag = tag.trim_end();
+    tag.len() >= 4
+        && tag.as_bytes()[..3].eq_ignore_ascii_case(b"</a")
+        && tag.ends_with('>')
+        && tag[3..tag.len() - 1].trim().is_empty()
+}
+
+/// List the open raw anchor, if there is one and the rule lists it.
+fn finish_raw_anchor(
+    raw: &mut Option<(String, String)>,
+    seen: &mut HashSet<String>,
+    links: &mut Vec<(String, String)>,
+) {
+    if let Some((href, label)) = raw.take()
+        && is_listed(&href, seen)
+    {
+        links.push((clean_label(&label), href));
     }
 }
 
@@ -326,20 +392,11 @@ fn clean_label(label: &str) -> String {
     for c in label.chars() {
         if c.is_whitespace() {
             line.push(' ');
-        } else if !c.is_control()
-            && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-        {
+        } else if !is_unprintable(c) {
             line.push(c);
         }
     }
     line.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// The label a Markdown link is listed with: the cleaned text, or none when it
-/// only repeats the destination (an autolink), as an anchor without text has.
-fn finish_label(label: &str, href: &str) -> String {
-    let label = clean_label(label);
-    if label == href { String::new() } else { label }
 }
 
 /// Text safe inside a double-quoted HTML attribute.

@@ -141,10 +141,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab fetch`: a page larger than 10 MiB is cut there (a `TRUNCATED` note goes
   to stderr, never into the output) and a chain of more than five redirects fails. Before,
   both read any size and followed any number of hops (MIK-11441).
-- `nab fetch --links` leaves out a link whose destination starts with
-  `JavaScript:` in any letter case, and the lookalike-host warning ignores it
-  too; only the lower-case spelling was left out before. The same rule now
-  trims the destination first (MIK-11429).
+- `nab fetch --links` reads a destination as a browser does before it decides
+  what to leave out: tab, line feed and carriage return are dropped anywhere
+  and leading control characters and spaces are trimmed, so `JavaScript:` in
+  any letter case and `java<TAB>script:` are left out (only the lower-case
+  spelling was), and the lookalike-host warning ignores them too. A label is
+  one clean line (no line break, control or bidirectional-override
+  character), and a link whose destination has such a character is not listed,
+  for HTML pages as well as Markdown (MIK-11429).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
   origin, on every redirect hop. A client built with no base URL, or one that
@@ -543,7 +547,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference and `<url>` links are listed with their labels; images, `#`
   fragments, `javascript:` links and repeats are left out, as for HTML. The
   same lookalike-host warning and per-line screen apply. A response served as
-  `text/plain` is unchanged (no links listed) (MIK-11429).
+  `text/plain` is read as before (MIK-11429).
 - MCP `fetch` over Tor with a named session is an error and connects to
   nothing, and site-specific readers are skipped over Tor (MIK-11380).
 - `nab fetch` no longer refuses on a Content-Type that the chosen output

@@ -193,14 +193,27 @@ fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String>
         let Some(href) = anchor.value().attr("href") else {
             continue;
         };
-        // The rule of the `--links` list: trimmed, and `javascript:` in any
-        // letter case (the scheme is case-insensitive).
-        let trimmed = href.trim();
-        let script = trimmed
+        // The rule of the `--links` list (`is_listed` in src/cmd/output.rs): a
+        // destination with a control or bidirectional-override character is
+        // not listed; the rest is read as a browser reads a URL (ASCII tab,
+        // LF and CR dropped anywhere, leading controls and spaces trimmed),
+        // so `javascript:` in any letter case and `#...` are left out.
+        if href.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        }) {
+            continue;
+        }
+        let url: String = href
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect();
+        let url = url.trim_start_matches(|c: char| c <= ' ');
+        let script = url
             .as_bytes()
             .get(.."javascript:".len())
             .is_some_and(|start| start.eq_ignore_ascii_case(b"javascript:"));
-        if trimmed.starts_with('#') || script || !seen.insert(href) {
+        if url.starts_with('#') || script || !seen.insert(href) {
             continue;
         }
         // Resolved as a browser does: it trims the href and reads a backslash
