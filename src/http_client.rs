@@ -716,6 +716,14 @@ impl AcceleratedClient {
         }
     }
 
+    /// The `Cookie` header value this client's cookie store would send to
+    /// `url` right now, if any. A caller that must know what a request
+    /// carried reads it once and sends that value itself, so the store is not
+    /// read a second time at send time (a cookie may expire in between).
+    pub(crate) fn cookie_header_for(&self, url: &Url) -> Option<reqwest::header::HeaderValue> {
+        self.cookies.as_ref().and_then(|store| store.cookies(url))
+    }
+
     /// Add the pairs of a `Cookie:` header value to this client's cookie
     /// store for `url` (see [`crate::session::import_cookie_header`] for the
     /// rule). Returns false, adding nothing, when the store is not reachable.
@@ -1055,17 +1063,22 @@ impl AcceleratedClient {
     }
 
     /// Test support: a client nab built from `make`, so it may carry
-    /// credentials, for a test that must trust its own CA.
+    /// credentials, for a test that must trust its own CA. It keeps a cookie
+    /// jar, shared with its credential twin, as a nab-built client does.
     #[cfg(test)]
     pub(crate) fn from_test_builder(
         make: impl Fn() -> reqwest::ClientBuilder + Send + Sync + 'static,
     ) -> Result<Self> {
         let make = Arc::new(make);
-        let client = make().build()?;
+        let jar = Arc::new(reqwest::cookie::Jar::default());
+        let client = make().cookie_provider(Arc::clone(&jar)).build()?;
         let build: TwinFactory = {
             let make = Arc::clone(&make);
+            let jar = Arc::clone(&jar);
             Arc::new(move |pinned: Option<(&str, SocketAddr)>| {
-                let mut builder = make().redirect(reqwest::redirect::Policy::none());
+                let mut builder = make()
+                    .cookie_provider(Arc::clone(&jar))
+                    .redirect(reqwest::redirect::Policy::none());
                 if let Some((host, addr)) = pinned {
                     builder = builder.resolve(host, addr);
                 }
@@ -1073,7 +1086,8 @@ impl AcceleratedClient {
             })
         };
         let twin = SecretTwin::Built(SecretPost { build, guard: None });
-        Self::from_client_with_profile(client, random_profile(), None, twin)
+        let store: Arc<dyn reqwest::cookie::CookieStore> = jar;
+        Self::from_client_with_profile(client, random_profile(), Some(store), twin)
     }
 
     /// Create client that doesn't follow redirects (for auth flows)
