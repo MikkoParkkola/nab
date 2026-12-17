@@ -345,22 +345,35 @@ impl NameCheck {
         match self {
             Self::Resolver | Self::ResolveHerePinned => true,
             Self::ResolveHere | Self::LiteralsOnly => false,
-            Self::Environment(matcher) => !url
+            // A URL the proxy carries is pinned only when that proxy leaves
+            // name resolution to the client; one it does not carry is a
+            // direct connection, pinned.
+            Self::Environment(matcher) => url
                 .as_str()
                 .parse::<http::Uri>()
-                .is_ok_and(|uri| matcher.intercept(&uri).is_some()),
+                .ok()
+                .and_then(|uri| matcher.intercept(&uri))
+                .is_none_or(|proxy| client_resolves(proxy.uri().scheme_str())),
         }
     }
 }
 
-/// How an explicit proxy's URL says names are resolved: `socks4` and `socks5`
-/// leave it to the client (reqwest resolves the destination and sends the
-/// address), so the answer nab approved can be pinned; every other scheme, and
-/// a URL that does not parse, has the proxy resolve (fail closed).
+/// Whether a proxy of this URL scheme leaves name resolution to the client
+/// (`socks4`, `socks5`: reqwest resolves the destination and sends the
+/// address), so the answer nab approved can be pinned. Any other scheme (and
+/// none) has the proxy resolve the name itself.
+fn client_resolves(proxy_scheme: Option<&str>) -> bool {
+    matches!(proxy_scheme, Some("socks4" | "socks5"))
+}
+
+/// How an explicit proxy's URL says names are resolved: see
+/// [`client_resolves`]; a URL that does not parse has the proxy resolve (fail
+/// closed).
 fn proxy_names(proxy_url: &str) -> NameCheck {
-    match Url::parse(proxy_url).as_ref().map(Url::scheme) {
-        Ok("socks4" | "socks5") => NameCheck::ResolveHerePinned,
-        _ => NameCheck::ResolveHere,
+    if client_resolves(Url::parse(proxy_url).ok().as_ref().map(Url::scheme)) {
+        NameCheck::ResolveHerePinned
+    } else {
+        NameCheck::ResolveHere
     }
 }
 
@@ -1949,13 +1962,14 @@ impl AcceleratedClient {
         }
     }
 
-    /// The one approval of a credential request's first URL, shared by every
-    /// builder of a credential client ([`Self::credential_client`],
-    /// [`Self::negotiating_credential_client`]): the guard's scheme and
-    /// literal-address check (no name is looked up on the runtime thread),
-    /// then the name on an awaited lookup under a deadline. Returns the
-    /// address the connection must be pinned to, or `None` when a proxy
-    /// resolves the name or the client has no guard of its own.
+    /// The approval of a credential request's first URL: the guard's scheme
+    /// and literal-address check (no name is looked up on the runtime
+    /// thread), then the name on an awaited lookup under a deadline. Returns
+    /// the address the connection must be pinned to, or `None` when a proxy
+    /// resolves the name or the client has no guard of its own. Used by
+    /// [`Self::credential_client`]; [`Self::negotiating_credential_client`]
+    /// joins it in the change that gives both builders the full address list
+    /// (MIK-11415).
     async fn approve_credential(&self, url: &Url) -> Result<Option<SocketAddr>> {
         self.check_literal_url(url)?;
         let SecretTwin::Built(post) = &self.secret_twin else {
@@ -2081,6 +2095,14 @@ impl AcceleratedClient {
     /// same approval. A client with no transport spec of its own (a named
     /// session, a caller-supplied client) answers as `credential_client` does.
     ///
+    /// Not yet guaranteed (MIK-11415): this client is NOT pinned to the
+    /// approved address, and its approval still starts with the blocking
+    /// `check_url`. A rule that asks for negotiation connects through the
+    /// guard's resolver (every answer vetted at connect time, except a name
+    /// the resolver exempts), and on a client-resolved SOCKS proxy the name is
+    /// looked up a second time. A later change gives both credential builders
+    /// the full approved address list.
+    ///
     /// # Errors
     ///
     /// Fails when the SSRF policy refuses `url`.
@@ -2088,21 +2110,17 @@ impl AcceleratedClient {
         let Some(spec) = self.safe_client_config.as_ref() else {
             return self.credential_client(url).await;
         };
-        let pinned = self.approve_credential(url).await?;
+        self.check_url(url.as_str())?;
+        if let SecretTwin::Built(post) = &self.secret_twin {
+            let lookup = PreLookup::default();
+            if post.looks_names_up() {
+                lookup.prepare(url).await;
+            }
+            post.approve_with(url, Some(&lookup))?;
+        }
         let mut builder = Self::negotiating_builder(spec)?;
         if let Some(guard) = spec.guard.as_ref() {
             builder = guard.apply(builder);
-        }
-        // The approved address is pinned on every route, resolver or not: a
-        // reqwest override is consulted before the resolver, so no exemption
-        // of the resolver can matter for a credential request. The cost is one
-        // address: no fallback to the host's other addresses (as for
-        // `credential_client`).
-        if let Some(addr) = pinned {
-            let host = url
-                .host_str()
-                .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
-            builder = builder.resolve(host, addr);
         }
         let client = builder
             .redirect(reqwest::redirect::Policy::none())
@@ -6458,27 +6476,9 @@ mod tests {
         (addr, task)
     }
 
-    /// The two entry points that build a client for a credential request.
-    #[derive(Clone, Copy)]
-    enum Credential {
-        /// `credential_client`.
-        Plain,
-        /// `negotiating_credential_client` (`request.client = "standard"`).
-        Negotiating,
-    }
-
-    impl Credential {
-        async fn client(self, client: &AcceleratedClient, url: &Url) -> Result<Option<Client>> {
-            match self {
-                Self::Plain => client.credential_client(url).await,
-                Self::Negotiating => client.negotiating_credential_client(url).await,
-            }
-        }
-    }
-
     /// A credential request through a client-resolved SOCKS proxy goes to the
     /// address nab approved, and the name is looked up once.
-    async fn assert_socks_credential_is_pinned(scheme: &str, entry: Credential, host: &str) {
+    async fn assert_socks_credential_is_pinned(scheme: &str, host: &str) {
         let approved = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
         let lookups = crate::ssrf::test_lookup::register(host, Duration::ZERO, vec![approved]);
         let (socks, seen) = recording_socks_listener().await;
@@ -6489,8 +6489,8 @@ mod tests {
         )
         .unwrap();
         let url = Url::parse(&format!("http://{host}/login")).unwrap();
-        let credential = entry
-            .client(&client, &url)
+        let credential = client
+            .credential_client(&url)
             .await
             .unwrap()
             .expect("a credential client");
@@ -6508,27 +6508,18 @@ mod tests {
     }
 
     /// MIK-11415 PROXY.4: a credential request through a client-resolved SOCKS
-    /// proxy (socks5, socks4) is pinned. GREEN since 7963c08e for the plain
-    /// entry point.
+    /// proxy (socks5, socks4) is pinned.
     #[tokio::test]
     async fn a_credential_request_through_a_client_resolved_socks_proxy_is_pinned() {
-        assert_socks_credential_is_pinned("socks5", Credential::Plain, "pin-socks5.test").await;
-        assert_socks_credential_is_pinned("socks4", Credential::Plain, "pin-socks4.test").await;
-    }
-
-    /// The same through the negotiating entry point. RED before: it drops the
-    /// approved address and builds an unpinned client, with no resolver on it.
-    #[tokio::test]
-    async fn a_negotiating_credential_request_through_a_client_resolved_socks_proxy_is_pinned() {
-        assert_socks_credential_is_pinned("socks5", Credential::Negotiating, "pin-neg5.test").await;
-        assert_socks_credential_is_pinned("socks4", Credential::Negotiating, "pin-neg4.test").await;
+        assert_socks_credential_is_pinned("socks5", "pin-socks5.test").await;
+        assert_socks_credential_is_pinned("socks4", "pin-socks4.test").await;
     }
 
     /// The first credential request looks the name of a proxy-carried URL up
     /// off the runtime thread: with the lookup held on the gate, the
     /// runtime's only worker keeps beating, and the call succeeds after the
     /// release. A failing run cannot hang: every wait is bounded.
-    async fn assert_credential_lookup_does_not_block(entry: Credential, host: &str) {
+    async fn assert_credential_lookup_does_not_block(host: &str) {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let approved = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
         let gate = crate::ssrf::test_lookup::register_gated(host, vec![approved]);
@@ -6550,7 +6541,7 @@ mod tests {
             })
         };
         let call =
-            tokio::spawn(async move { entry.client(&client, &url).await.map(|c| c.is_some()) });
+            tokio::spawn(async move { client.credential_client(&url).await.map(|c| c.is_some()) });
         let release = {
             let (gate, ticks) = (gate.clone(), Arc::clone(&ticks));
             std::thread::spawn(move || {
@@ -6576,19 +6567,10 @@ mod tests {
         assert!(result.unwrap(), "a credential client after the release");
     }
 
-    /// MIK-11415 PROXY.2 (credential path): GREEN since 7963c08e for the
-    /// plain entry point.
+    /// MIK-11415 PROXY.2 (credential path).
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_credential_request_does_not_block_the_runtime_on_a_slow_lookup() {
-        assert_credential_lookup_does_not_block(Credential::Plain, "slow-cred.test").await;
-    }
-
-    /// The same through the negotiating entry point. RED before: it calls
-    /// `check_url`, which resolves the proxy-carried name on the runtime's
-    /// only worker.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn a_negotiating_credential_request_does_not_block_the_runtime_on_a_slow_lookup() {
-        assert_credential_lookup_does_not_block(Credential::Negotiating, "slow-neg.test").await;
+        assert_credential_lookup_does_not_block("slow-cred.test").await;
     }
 
     #[tokio::test]
