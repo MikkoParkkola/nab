@@ -5215,6 +5215,50 @@ mod tests {
         );
     }
 
+    /// MIK-11450 UPB.14 (PR 543): a login wall that is the whole page goes to
+    /// the browser; a content page that merely carries a sign-in form does not.
+    #[test]
+    fn a_login_wall_renders_only_when_it_is_the_whole_page() {
+        let body = "<html><body><h1>Sign in to continue</h1><p>Members only.</p>\
+                    <form><input type=\"password\" name=\"password\"></form></body></html>";
+        let found = classify_page(200, body, "# Sign in to continue");
+        assert!(found.has_class(ResponseClass::LoginRequired), "{found:?}");
+        assert!(gate_page_is_whole("# Sign in to continue"));
+        let route = |whole, render: &RenderAvailability| {
+            class_route(&found, whole, WafMode::Auto, true, render)
+        };
+        assert_eq!(
+            route(true, &RenderAvailability::Ready),
+            ClassRoute::Render,
+            "a login wall is rendered"
+        );
+        assert_eq!(route(true, &RenderAvailability::NoCdp), ClassRoute::Hint);
+        assert_eq!(
+            route(false, &RenderAvailability::Ready),
+            ClassRoute::Continue,
+            "a page with a sign-in form among real content keeps its result"
+        );
+    }
+
+    /// The same for a thin page: it renders whether or not it reads like a gate.
+    #[test]
+    fn a_thin_page_renders_when_the_browser_is_ready() {
+        // About 22 KB of markup with 120 characters of text and no script: thin,
+        // and not a JavaScript shell, so only the thin-page route can send it.
+        let html = format!(
+            "<html><body>{}</body></html>",
+            "<div class=\"c\"></div>".repeat(1000)
+        );
+        let found = classify_page(200, &html, &"word ".repeat(24));
+        assert!(found.has_class(ResponseClass::ThinContent), "{found:?}");
+        assert!(!found.has_class(ResponseClass::JsShell), "{found:?}");
+        let ready = RenderAvailability::Ready;
+        assert_eq!(
+            class_route(&found, false, WafMode::Auto, true, &ready),
+            ClassRoute::Render
+        );
+    }
+
     /// A rendered page for the route tests: nothing printed, timings zero.
     fn rendered_page(markdown: &str, html: &str) -> super::super::browser::RenderedPage {
         super::super::browser::RenderedPage {
