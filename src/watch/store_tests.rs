@@ -214,6 +214,26 @@ fn a_file_written_before_the_token_existed_loads_with_an_empty_version() {
 }
 
 #[test]
+fn a_callers_stale_copy_does_not_take_the_newer_version() {
+    let (store, _dir) = store();
+    let mut txn = store.begin(&mut budget()).unwrap();
+    let stale = watch("ffff0001", &[]);
+    let first = txn.create(&stale, None).unwrap();
+    let mut newer = stale.clone();
+    newer.consecutive_errors = 2;
+    let Commit::Saved(second) = txn.commit(&first, &newer, None).unwrap() else {
+        panic!("expected a save");
+    };
+    drop(txn);
+
+    let error = store
+        .version_for(&stale)
+        .expect_err("the copy differs from the file");
+    assert!(error.to_string().contains("changed"), "{error}");
+    assert_eq!(store.version_for(&newer).unwrap(), second);
+}
+
+#[test]
 fn a_second_writer_waits_then_fails_busy_after_the_budget() {
     let (store, dir) = store();
     let held = store.begin(&mut budget()).unwrap();

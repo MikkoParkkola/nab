@@ -260,7 +260,11 @@ async fn poll_noting_version(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> Polled {
-    let version = super::store::Store::new(storage_dir.to_path_buf()).version_of(&watch.id);
+    let store = super::store::Store::new(storage_dir.to_path_buf());
+    let version = match store.version_for(&watch) {
+        Ok(version) => version,
+        Err(error) => return handle_fetch_error(watch, format!("{error:#}")),
+    };
     let mut polled = poll_pending(watch, snapshot_dir).await;
     polled.version = version;
     polled

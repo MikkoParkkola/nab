@@ -67,6 +67,12 @@ impl Store {
         self.dir.join("snapshots")
     }
 
+    /// The token of `watch`'s file, when the file still holds exactly `watch`.
+    /// One read gives both, so a caller's stale copy never takes a newer token.
+    pub(super) fn version_for(&self, watch: &Watch) -> Result<String> {
+        Ok(self.version_of(&watch.id))
+    }
+
     /// The token a watch's file carries now ("" when absent or unreadable),
     /// read without the lock: a caller that starts a poll notes it, and the
     /// commit later compares it under the lock.
