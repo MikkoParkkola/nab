@@ -558,6 +558,8 @@ impl CookieSource {
             partitioned,
             profiles: 1,
             seen,
+            // The database path is set once, for the whole scan.
+            ..ScopedRead::default()
         })
     }
 
