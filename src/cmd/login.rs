@@ -220,4 +220,16 @@ mod tests {
             .expect_err("a failed save must fail");
         assert!(error.to_string().contains("disk full"), "{error}");
     }
+
+    /// MIK-11455: saving a session is not implemented (`LoginFlow::save_session`
+    /// stores nothing), so the command must never claim a saved session.
+    #[test]
+    fn a_login_never_claims_a_saved_session_while_saving_stores_nothing() {
+        let stub = || Ok(());
+        let lines = login_report(&result(true, "Authenticated"), Some(stub)).expect("accepted");
+        assert!(
+            !lines.iter().any(|line| line.contains("Session saved")),
+            "{lines:?}"
+        );
+    }
 }
