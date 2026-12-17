@@ -238,12 +238,23 @@ pub async fn output_response(
     // a response rebuilt from those bytes and the saved status and headers.
     let status_code = response.status();
     let headers = response.headers().clone();
-    let body = response.bytes().await?;
+    // A reqwest error carries the request URL, which for a GET form holds its
+    // fields; both reads name the screened `url` instead.
+    let read_failed = |e: reqwest::Error| {
+        anyhow::anyhow!(
+            "reading the response from {url} failed: {:#}",
+            e.without_url()
+        )
+    };
+    let body = response.bytes().await.map_err(read_failed)?;
     let body_len = body.len();
     let mut rebuilt = http::Response::new(body);
     *rebuilt.status_mut() = status_code;
     *rebuilt.headers_mut() = headers;
-    let body_text = reqwest::Response::from(rebuilt).text().await?;
+    let body_text = reqwest::Response::from(rebuilt)
+        .text()
+        .await
+        .map_err(read_failed)?;
     let elapsed = started.elapsed();
     let router = nab::content::ContentRouter::new();
     let markdown = router.convert(body_text.as_bytes(), "text/html")?.markdown;
