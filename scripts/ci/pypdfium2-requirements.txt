@@ -1,0 +1,13 @@
+# The pdfium library for the pdf-feature CI row (MIK-11443 S1). Test-only: the
+# row installs this one wheel with `pip install --require-hashes --no-deps` into
+# a venv under RUNNER_TEMP. Nothing resolves a version at run time.
+#
+# PLACEHOLDER: the version and the hash below are NOT real, on purpose. pip
+# rejects them, so the row fails at its pip step until the real values go in.
+# To fill them in: take the version and, for its manylinux x86_64 wheel, the
+# sha256 from https://pypi.org/pypi/pypdfium2/<version>/json (digests.sha256 of
+# that file), write the version in this header and the line below, and check the
+# hash once against the downloaded file's `sha256sum`.
+#
+# Pinned version: PLACEHOLDER (set on <date>)
+pypdfium2==0.0.0 --hash=sha256:PLACEHOLDER_NOT_A_HASH_REPLACE_BEFORE_MERGE
