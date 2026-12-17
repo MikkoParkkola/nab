@@ -293,7 +293,9 @@ where
         // wait that was running: the last good pair is used.
         match destination_credentials(browser, form_url, &resolve) {
             Ok(fresh) => credentials = Some(fresh),
-            Err(error) if credentials.is_none() => return Err(error),
+            Err(_) if credentials.is_none() => {
+                credentials = Some((String::new(), String::new()));
+            }
             Err(_) => diag!("ℹ️  No fresh cookie for this poll; using the last one."),
         }
         let Some((cookies, csrf)) = credentials.as_ref() else {
