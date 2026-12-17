@@ -193,6 +193,10 @@ fn fetch_output_schema() -> ToolOutputSchema {
         integer_prop("Estimated token count before truncation when max_tokens was applied"),
     );
     props.insert(
+        "shown_tokens".into(),
+        integer_prop("Estimated token count of the returned content when max_tokens cut it"),
+    );
+    props.insert(
         "response_class".into(),
         string_prop("Machine-readable primary response classification code"),
     );
