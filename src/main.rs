@@ -1033,6 +1033,20 @@ fn main() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Nab CLI thread panicked"))?
 }
 
+/// The CLI's maximum log level. It never reaches TRACE: chromiumoxide writes
+/// every browser command, a login's credential included, at TRACE, and a
+/// browser login refuses to run while that is on (MIK-11431). The test
+/// `log_level_tests` holds this for every input.
+fn cli_log_level(verbose: bool, quiet_context: bool) -> Level {
+    if verbose {
+        Level::DEBUG
+    } else if quiet_context {
+        Level::ERROR
+    } else {
+        Level::INFO
+    }
+}
+
 #[allow(clippy::too_many_lines)] // Main command dispatcher; splitting obscures exhaustive routing.
 async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
@@ -1041,13 +1055,7 @@ async fn run_cli() -> Result<()> {
     // Initialize logging. `nab context` defaults to ERROR-only for clean
     // stdout piping; other commands use INFO (or DEBUG with --verbose).
     let is_quiet_context = matches!(&cli.command, Commands::Context { verbose: false, .. });
-    let log_level = if cli.verbose {
-        Level::DEBUG
-    } else if is_quiet_context {
-        Level::ERROR
-    } else {
-        Level::INFO
-    };
+    let log_level = cli_log_level(cli.verbose, is_quiet_context);
 
     FmtSubscriber::builder()
         .with_max_level(log_level)
