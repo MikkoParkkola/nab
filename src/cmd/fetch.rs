@@ -717,7 +717,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             body_len: body_bytes.len(),
             body_text: "",
             file_text: "",
-            raw_text: &raw_text,
             content_type: &content_type,
             content_type_shown: content_type_shown.as_deref(),
             title_shown: None,
@@ -926,7 +925,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             body_len,
             body_text: &shown_text,
             file_text: &noted_text,
-            raw_text: &raw_text,
             content_type: &content_type,
             content_type_shown: content_type_shown.as_deref(),
             title_shown: page_title.as_deref(),
@@ -2341,7 +2339,6 @@ struct FetchResponse<'a> {
     /// What `-o FILE` receives under `--format json`, where `body_text` stays
     /// the bare page because the JSON carries the cap note as a field.
     file_text: &'a str,
-    raw_text: &'a str,
     content_type: &'a str,
     /// The Content-Type as the output may show it, screened once up front
     /// ([`decide_output_text`]); `Some` exactly when the output prints it.
@@ -2956,7 +2953,7 @@ async fn save_to_hebb(url: &str, markdown: &str, title: Option<&str>) {
     let title = title.unwrap_or_default();
     match tokio::time::timeout(
         HEBB_SAVE_TIMEOUT,
-        hebb_kv_set_oneshot("urls", &key, url, &title, markdown),
+        hebb_kv_set_oneshot("urls", &key, url, title, markdown),
     )
     .await
     {
@@ -3695,7 +3692,6 @@ mod tests {
             body_len: 1234,
             body_text: "first part of the file",
             file_text: "first part of the file",
-            raw_text: "first part of the file",
             content_type,
             content_type_shown: shown.as_deref(),
             title_shown: None,
@@ -3723,7 +3719,6 @@ mod tests {
             body_len: 10,
             body_text: "text",
             file_text: "text",
-            raw_text: "text",
             content_type: "application/pdf",
             content_type_shown: None,
             title_shown: None,
