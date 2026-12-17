@@ -257,7 +257,7 @@ async fn readme_answer(response: reqwest::Response) -> Result<(u16, String)> {
         url,
         0,
         crate::ssrf::DEFAULT_MAX_BODY_SIZE,
-        crate::http_client::READ_UNLESS_ERROR_STATUS,
+        crate::http_client::ReadBody::Always,
     )
     .await
     .context("Failed to read README response body")?;
