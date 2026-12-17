@@ -1982,6 +1982,9 @@ pub struct FetchedContent {
     /// Raw wire body (HTML/JSON). Used internally (e.g. API discovery); not
     /// surfaced to the model. Empty for site-provider results (already structured).
     pub raw_html: String,
+    /// Notes the page's conversion made about it (the lookalike-link warning),
+    /// for stderr: never part of `markdown` (MIK-11459).
+    pub notices: Vec<String>,
 }
 
 /// Fetch a URL and return the screened content as a VALUE (instead of printing
@@ -2030,6 +2033,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
             return Ok(FetchedContent {
                 markdown: md,
                 raw_html: String::new(),
+                notices: Vec::new(),
             });
         }
     }
@@ -2050,29 +2054,44 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     }
 
     let raw = String::from_utf8_lossy(&body_bytes).to_string();
-    let markdown = if cfg.raw_html {
-        raw.clone()
+    let converted = if cfg.raw_html {
+        None
     } else {
-        convert_body_to_markdown(
-            &body_bytes,
-            &content_type,
-            &cfg.url,
-            cfg.format,
-            cfg.html_options,
+        Some(
+            convert_body_to_markdown(
+                &body_bytes,
+                &content_type,
+                &cfg.url,
+                cfg.format,
+                cfg.html_options,
+            )
+            .await?,
         )
-        .await?
-        .markdown
     };
+    content_from_conversion(converted.as_ref(), raw, cap_note.as_deref(), &cfg.url)
+}
 
-    let markdown = nab::security::guard_fetch_output(&markdown, "task_fetch", &cfg.url)?;
+/// The seed's screened content from a page's conversion (`None` when the raw
+/// body is wanted): the YARA screen, the download cap's note in front of the
+/// text, and the conversion's notices carried beside it.
+#[cfg(feature = "task")]
+fn content_from_conversion(
+    converted: Option<&ConvertedBody>,
+    raw: String,
+    cap_note: Option<&str>,
+    url: &str,
+) -> Result<FetchedContent> {
+    let markdown = converted.map_or_else(|| raw.clone(), |body| body.markdown.clone());
+    let markdown = nab::security::guard_fetch_output(&markdown, "task_fetch", url)?;
     // The model reads this text, so the download cap's note goes in front of
     // every format. The token budget is applied once, by the task shaper
     // (`nab::task`), which puts its own notice line first and counts both
     // lines against the limit; budgeting here as well would cut the page twice.
-    let markdown = nab::http_client::prefix_truncation_note(markdown, cap_note.as_deref());
+    let markdown = nab::http_client::prefix_truncation_note(markdown, cap_note);
     Ok(FetchedContent {
         markdown,
         raw_html: raw,
+        notices: Vec::new(),
     })
 }
 

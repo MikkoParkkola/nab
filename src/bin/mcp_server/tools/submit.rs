@@ -119,25 +119,13 @@ impl SubmitTool {
 
         let conversion = convert_body_async(&body_bytes, "text/html", &action_url).await?;
 
-        output.push_str(&truncate_markdown(
+        Ok(submit_result(
+            output,
+            status.as_u16(),
+            &self.url,
             &conversion.markdown,
-            TOOL_TRUNCATION_LIMIT,
-        ));
-
-        let structured = crate::structured::build_structured([
-            ("url", serde_json::Value::String(self.url.clone())),
-            ("status", serde_json::json!(status.as_u16())),
-            (
-                "content",
-                serde_json::Value::String(truncate_markdown(
-                    &conversion.markdown,
-                    TOOL_TRUNCATION_LIMIT,
-                )),
-            ),
-        ]);
-        let mut result = CallToolResult::text_content(vec![TextContent::from(output)]);
-        result.structured_content = Some(structured);
-        Ok(result)
+            &conversion.notices,
+        ))
     }
 
     /// Fetch the form page and return `(html, client, session)`.
@@ -164,6 +152,31 @@ impl SubmitTool {
         let page = send_checked(&client, &self.url, SafeRequestOptions::default()).await?;
         Ok((page.text_lossy(), client, session))
     }
+}
+
+/// The tool's result for a form reply: the page as text after what is already
+/// in `output`, and the structured result (`url`, `status`, `content`).
+/// `notices` are the conversion's notes about the page.
+fn submit_result(
+    mut output: String,
+    status: u16,
+    url: &str,
+    markdown: &str,
+    _notices: &[String],
+) -> CallToolResult {
+    output.push_str(&truncate_markdown(markdown, TOOL_TRUNCATION_LIMIT));
+
+    let structured = crate::structured::build_structured([
+        ("url", serde_json::Value::String(url.to_owned())),
+        ("status", serde_json::json!(status)),
+        (
+            "content",
+            serde_json::Value::String(truncate_markdown(markdown, TOOL_TRUNCATION_LIMIT)),
+        ),
+    ]);
+    let mut result = CallToolResult::text_content(vec![TextContent::from(output)]);
+    result.structured_content = Some(structured);
+    result
 }
 
 /// Send on a session's client through `request_safe`: every hop, the first

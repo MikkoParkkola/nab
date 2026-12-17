@@ -272,7 +272,7 @@ impl TaskTool {
                     .await;
             let json = serde_json::to_string_pretty(&loop_outcome)
                 .map_err(|e| CallToolError::from_message(e.to_string()))?;
-            return Ok(CallToolResult::text_content(vec![TextContent::from(json)]));
+            return Ok(task_result(json, &conversion.notices));
         }
 
         let outcome = TaskOutcome {
@@ -294,8 +294,15 @@ impl TaskTool {
              chosen endpoint to continue."
         };
 
-        Ok(CallToolResult::text_content(vec![TextContent::from(
+        Ok(task_result(
             format!("{json}\n\n{mode}"),
-        )]))
+            &conversion.notices,
+        ))
     }
+}
+
+/// The tool's result: `text` as the one text block. `notices` are the
+/// conversion's notes about the seed page.
+fn task_result(text: String, _notices: &[String]) -> CallToolResult {
+    CallToolResult::text_content(vec![TextContent::from(text)])
 }

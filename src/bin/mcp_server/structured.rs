@@ -150,14 +150,21 @@ pub(crate) fn build_fetch_structured_v2(
     if let Some(note) = p.download_note {
         map.insert("download_note".to_string(), serde_json::json!(note));
     }
-    if !p.screen_notices.is_empty() {
-        map.insert(
-            "screen_notices".to_string(),
-            serde_json::json!(p.screen_notices),
-        );
-    }
+    insert_screen_notices(&mut map, p.screen_notices);
 
     map
+}
+
+/// Add the `screen_notices` entry to a structured result: one line each, and
+/// only when there is something to say. Every tool that reports notices about
+/// a page uses this one rule (MIK-11459).
+pub(crate) fn insert_screen_notices(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    notices: &[String],
+) {
+    if !notices.is_empty() {
+        map.insert("screen_notices".to_string(), serde_json::json!(notices));
+    }
 }
 
 // ─── Server icon ─────────────────────────────────────────────────────────────

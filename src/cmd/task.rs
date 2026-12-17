@@ -17,7 +17,7 @@
 
 use anyhow::Result;
 
-use super::fetch::{FetchConfig, fetch_screened};
+use super::fetch::{FetchConfig, FetchedContent, fetch_screened};
 use crate::OutputFormat;
 use nab::task::{
     FetchRequest, TaskAction, TaskFetcher, TaskOutcome, TaskStatus, discover_apis, execute_action,
@@ -59,6 +59,12 @@ fn fetch_request_to_config(req: FetchRequest, format: OutputFormat) -> FetchConf
     // rather than running readability extraction tuned for article HTML.
     cfg.raw_html = true;
     cfg
+}
+
+/// The stderr lines for the seed page's notices (one `⚠️  <notice>` line each).
+/// The seed's text and the library's `TaskOutcome` do not carry them.
+fn seed_notice_lines(fetched: &FetchedContent) -> Vec<String> {
+    super::notice_lines(&fetched.notices)
 }
 
 /// Run a web task.
@@ -104,6 +110,9 @@ pub async fn cmd_task(
 
     let cfg = FetchConfig::for_url(url.to_string(), format);
     let fetched = fetch_screened(&cfg).await?;
+    for line in seed_notice_lines(&fetched) {
+        diag!("{line}");
+    }
 
     // Rung-1 discovery: surface API endpoints found in the raw page so the host
     // LLM can call them directly. Actually invoking them is a later slice.

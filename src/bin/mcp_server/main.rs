@@ -222,12 +222,7 @@ fn fetch_output_schema() -> ToolOutputSchema {
         "download_note".into(),
         string_prop("Warning that the download stopped at the size cap and the content is incomplete; present only then"),
     );
-    let mut screen_notices = schema_prop(
-        "array",
-        "What the content screen changed (for example a withheld body line), one line each; present only when it changed something",
-    );
-    screen_notices.insert("items".into(), serde_json::json!({"type": "string"}));
-    props.insert("screen_notices".into(), screen_notices);
+    props.insert("screen_notices".into(), screen_notices_property());
     ToolOutputSchema::new(
         vec![
             "url".into(),
@@ -634,6 +629,17 @@ fn number_prop(description: &str) -> serde_json::Map<String, serde_json::Value> 
 
 fn integer_prop(description: &str) -> serde_json::Map<String, serde_json::Value> {
     schema_prop("integer", description)
+}
+
+/// The optional `screen_notices` property of a tool's output schema: one
+/// property, one text, for every tool that reports notes about a page.
+fn screen_notices_property() -> serde_json::Map<String, serde_json::Value> {
+    let mut screen_notices = schema_prop(
+        "array",
+        "What the content screen changed (for example a withheld body line), one line each; present only when it changed something",
+    );
+    screen_notices.insert("items".into(), serde_json::json!({"type": "string"}));
+    screen_notices
 }
 
 /// A value that is `type_name` or JSON null. The builders that call this

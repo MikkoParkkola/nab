@@ -97,6 +97,17 @@ pub(crate) fn report_cut(result: &nab::content::budget::BudgetResult, label: Opt
     }
 }
 
+/// The stderr lines for a page's notices (the notes its conversion made about
+/// it, such as the lookalike-link warning): one `⚠️  <notice>` line each, as
+/// `nab fetch` prints them. Notices never go into the page text (MIK-11459).
+#[cfg(feature = "task")]
+pub(crate) fn notice_lines(notices: &[String]) -> Vec<String> {
+    notices
+        .iter()
+        .map(|notice| format!("⚠️  {notice}"))
+        .collect()
+}
+
 /// Extract the host/domain from a URL, returning an empty string on failure.
 ///
 /// Replaces the 8× repeated `url::Url::parse(...).ok().and_then(|u| u.host_str().map(…))`
