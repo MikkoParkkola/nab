@@ -21,7 +21,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::{ChromeCerts, launch_test_chrome};
 use crate::auth::Credential;
-use crate::browser::LoginPage;
+use crate::browser::{LoginPage, PASSWORD_SELECTORS};
 
 /// One request the fixture server saw.
 #[derive(Debug, Clone)]
@@ -44,9 +44,14 @@ pub(super) struct TwoFormSite {
 pub(super) const USERNAME: &str = "alice-real";
 pub(super) const PASSWORD: &str = "p4ss-for-form-a";
 
-/// Document order matters: the decoy form comes FIRST and holds a field that
-/// matches the production username selector, so a lookup over the whole page
-/// finds the decoy's field before form A's. The decoy has no password field.
+/// Document order and ownership matter. The decoy form comes FIRST and holds
+/// a field matching the production username selector, so a lookup over the
+/// whole page finds it before form A's. Inside form A's element sits a second
+/// decoy field (`trap`) that belongs to the decoy form through its `form`
+/// attribute, so a lookup by DOM containment finds it; the real username sits
+/// OUTSIDE form A's element and belongs to it through `form="a"`. A button
+/// disabled through an ancestor fieldset comes before the enabled one. The
+/// decoy has no password field.
 const PAGE: &str = r#"<!doctype html>
 <html><head><title>two forms</title></head><body>
 <form id="decoy" method="post" action="/search">
@@ -54,14 +59,18 @@ const PAGE: &str = r#"<!doctype html>
   <button id="decoy-go">Search</button>
 </form>
 <form id="a" method="post" action="/session-a">
-  <input name="username" id="a-user">
+  <input name="username" id="trap" form="decoy" value="">
   <input type="password" name="password" id="a-pass">
+  <fieldset disabled><button id="a-dead">Disabled</button></fieldset>
   <button id="a-go">Sign in</button>
 </form>
+<input name="username" id="a-user" form="a">
 <script>
 const note = (kind, id) => {
   const q = new URLSearchParams({
-    kind, id, decoy: document.getElementById('decoy-user').value,
+    kind, id,
+    decoy: document.getElementById('decoy-user').value
+      + document.getElementById('trap').value,
   });
   fetch('/evidence?' + q, { keepalive: true });
 };
@@ -97,6 +106,14 @@ fn http(status: &str, extra: &str, body: &str) -> String {
 /// The server's answer to one request, and whether the submission was valid.
 fn answer(line: &str, body: &str, sid: &str) -> String {
     match line {
+        // The page moves the password field into the decoy form as soon as the
+        // username has been typed: the login form changes under the filler.
+        l if l.starts_with("GET /login-shift") => {
+            let script = "<script>document.getElementById('a-user')\
+                .addEventListener('input', () => document.getElementById('a-pass')\
+                .setAttribute('form', 'decoy'));</script></body>";
+            http("200 OK", "", &PAGE.replace("</body>", script))
+        }
         l if l.starts_with("GET /login") => http("200 OK", "", PAGE),
         l if l.starts_with("GET /home") => http("200 OK", "", "<p>home</p>"),
         l if l.starts_with("GET /evidence") => http("204 No Content", "", ""),
@@ -181,6 +198,11 @@ impl TwoFormSite {
         format!("https://{}:{}/login", self.ip, self.port)
     }
 
+    /// The page whose password field moves to the decoy form mid-login.
+    pub(super) fn shifting_login_url(&self) -> String {
+        format!("https://{}:{}/login-shift", self.ip, self.port)
+    }
+
     pub(super) fn requests(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
@@ -196,12 +218,6 @@ pub(super) fn credential() -> Credential {
         has_totp: false,
         passkey_credential_id: None,
     }
-}
-
-/// Stop the throwaway Chrome and reap it.
-fn stop_chrome(mut child: std::process::Child) {
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Every evidence record the page sent, as `(kind, id, decoy_value)`.
@@ -236,6 +252,7 @@ async fn real_chrome_two_form_login() {
     unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
     let site = serve_two_forms(ip).await;
     let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
+    let _chrome = ChromeProcess(Some(child));
 
     let outcome = tokio::time::timeout(
         Duration::from_secs(60),
@@ -243,7 +260,6 @@ async fn real_chrome_two_form_login() {
     )
     .await;
     drop(browser);
-    stop_chrome(child);
     let requests = site.requests();
     let cookies = outcome
         .expect("the login timed out")
@@ -289,6 +305,7 @@ async fn real_chrome_two_form_login() {
 async fn real_chrome_selector_recovery() {
     let site = serve_two_forms(lan_ip()).await;
     let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
+    let _chrome = ChromeProcess(Some(child));
 
     let page = browser
         .browser
@@ -306,13 +323,87 @@ async fn real_chrome_selector_recovery() {
         .call_selected("function() { return this.id; }", Vec::new())
         .await
         .expect("read the selected control");
+    // The same recovery through the form-scoped lookup (the username of the
+    // password field's form): the rejected selector is skipped, and the control
+    // chosen is the one OWNED by form A (outside its element, `form="a"`), not
+    // the decoy's field inside it.
+    let scoped = live
+        .find_scoped(
+            &["input:has-text('x')", "input[name='username']"],
+            &PASSWORD_SELECTORS[..],
+        )
+        .await
+        .expect("a rejected selector does not end the form-scoped lookup");
+    let scoped_id = live
+        .call_selected("function() { return this.id; }", Vec::new())
+        .await
+        .expect("read the form-scoped control");
     let _ = page.close().await;
     drop(browser);
-    stop_chrome(child);
 
     assert!(found, "the valid selector was not found after the bad one");
+    assert!(scoped, "no username in the password field's form");
+    assert_eq!(
+        scoped_id.as_ref().and_then(serde_json::Value::as_str),
+        Some("a-user")
+    );
     assert_eq!(
         selected.as_ref().and_then(serde_json::Value::as_str),
         Some("a-go")
     );
+}
+
+/// The password field moves into the decoy form while the login is filling
+/// (the page does it once the username has been typed). The filler keeps the
+/// form it chose: the move is refused as an error, nothing is submitted, and
+/// no button is clicked. A filler that looks the form up again would type the
+/// password into the decoy form and click the decoy's button.
+#[tokio::test]
+#[ignore = "needs NAB_TEST_CHROME and a non-loopback interface; run by exact name"]
+async fn real_chrome_form_changes_midway_is_refused() {
+    let ip = lan_ip();
+    // SAFETY: set before the login starts; the job runs this test by itself
+    // (--test-threads=1), so nothing else in the process reads the
+    // environment during it.
+    unsafe { std::env::set_var(crate::ssrf::ALLOWLIST_ENV, ip.to_string()) };
+    let site = serve_two_forms(ip).await;
+    let (child, _profile, browser) = launch_test_chrome(ChromeCerts::AcceptSelfSigned).await;
+    let _chrome = ChromeProcess(Some(child));
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(60),
+        browser.login(&site.shifting_login_url(), Some(&credential())),
+    )
+    .await;
+    drop(browser);
+    let requests = site.requests();
+
+    let error = outcome
+        .expect("the login timed out")
+        .expect_err("a form that changed under the filler must refuse the login");
+    let posts: Vec<&str> = requests
+        .iter()
+        .map(|s| s.line.as_str())
+        .filter(|l| l.starts_with("POST "))
+        .collect();
+    assert!(posts.is_empty(), "{error:#}: {requests:#?}");
+    let clicks: Vec<String> = evidence(&requests)
+        .into_iter()
+        .filter(|(kind, ..)| kind == "click")
+        .map(|(_, id, _)| id)
+        .collect();
+    assert!(clicks.is_empty(), "{error:#}: clicked {clicks:?}");
+}
+
+/// A throwaway Chrome that is killed and reaped when the test ends, however
+/// it ends: a failed assertion must not leave a browser running.
+struct ChromeProcess(Option<std::process::Child>);
+
+impl Drop for ChromeProcess {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
