@@ -50,6 +50,14 @@ macro_rules! outln {
 
 mod cmd;
 
+/// What a command says about an option it declares but cannot honour yet.
+const NOT_YET: &str = "not supported by this command yet";
+
+/// One stderr warning for an option the command accepts but does not honour
+/// yet; the command then runs as it did before (MIK-11437).
+fn warn_not_yet(option: &str) {
+    diag!("warning: {option} is {NOT_YET}; continuing without it");
+}
 #[derive(Parser)]
 #[command(name = "nab")]
 #[command(about = "Fetch any URL as clean markdown — optimized for LLM context windows")]
@@ -590,18 +598,18 @@ enum Commands {
         url: String,
 
         /// Form fields as "name=value" pairs (can be repeated)
-        #[arg(short, long = "field", action = clap::ArgAction::Append)]
+        #[arg(long = "field", action = clap::ArgAction::Append)]
         fields: Vec<String>,
 
         /// Extract CSRF token from specific selector (e.g., "input[name=_token]")
         #[arg(long)]
         csrf_from: Option<String>,
 
-        /// Use cookies from browser (auto, brave, chrome, firefox, safari, edge). Use 'none' to disable.
+        /// Not supported yet: no browser cookies are sent; auto and none are accepted silently, any other value warns.
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
-        /// Use 1Password credentials
+        /// Use 1Password credentials (not supported yet: refused)
         #[arg(long = "1password", visible_alias = "op")]
         use_1password: bool,
 
@@ -609,7 +617,7 @@ enum Commands {
         #[arg(short = 'H', long)]
         headers: bool,
 
-        /// Output format: full, compact, json
+        /// Output format: full, compact, json (not supported yet: compact and json are ignored with a warning)
         #[arg(short = 'f', long, default_value = "full")]
         format: OutputFormat,
     },
@@ -631,11 +639,11 @@ enum Commands {
         #[arg(short, long, default_value = "auto")]
         cookies: String,
 
-        /// Show response headers
+        /// Show response headers (not supported yet: ignored with a warning)
         #[arg(short = 'H', long)]
         headers: bool,
 
-        /// Output format: full, compact, json
+        /// Output format: full, compact, json (not supported yet: compact and json are ignored with a warning)
         #[arg(short = 'f', long, default_value = "full")]
         format: OutputFormat,
 
@@ -657,10 +665,6 @@ enum Commands {
         /// Use cookies from browser (auto, brave, chrome, firefox, safari, edge). Use 'none' to disable.
         #[arg(short, long, default_value = "auto")]
         cookies: String,
-
-        /// Enable verbose debug logging
-        #[arg(short, long)]
-        verbose: bool,
 
         /// Approximate token budget for the combined output (default: 8000)
         #[arg(long, default_value = "8000")]
@@ -1039,11 +1043,12 @@ async fn run_cli() -> Result<()> {
     let _heartbeat = nab::telemetry::maybe_send();
 
     // Initialize logging. `nab context` defaults to ERROR-only for clean
-    // stdout piping; other commands use INFO (or DEBUG with --verbose).
-    let is_quiet_context = matches!(&cli.command, Commands::Context { verbose: false, .. });
+    // stdout piping; other commands use INFO. `--verbose` (the global flag,
+    // which `nab context` shares) turns on DEBUG for every command.
+    let is_context = matches!(&cli.command, Commands::Context { .. });
     let log_level = if cli.verbose {
         Level::DEBUG
-    } else if is_quiet_context {
+    } else if is_context {
         Level::ERROR
     } else {
         Level::INFO
@@ -1114,7 +1119,6 @@ async fn run_cli() -> Result<()> {
                 waf_mode,
                 allow_private_ips,
                 allow_private_ip,
-                ..
             } => {
                 // Clap requires a URL unless --batch is given. A URL together
                 // with --batch is ignored, as it always was, with a notice:
@@ -1227,7 +1231,6 @@ async fn run_cli() -> Result<()> {
                 max_array,
                 max_depth,
                 http1,
-                ..
             } => {
                 let cfg = cmd::SpaConfig {
                     url,
@@ -1362,9 +1365,23 @@ async fn run_cli() -> Result<()> {
                 url,
                 fields,
                 csrf_from,
+                cookies,
+                use_1password,
                 headers,
-                ..
+                format,
             } => {
+                // An option this command cannot honour yet is answered, never
+                // dropped (MIK-11437). A credential flag that is ignored makes
+                // the user believe it was used, so that one refuses.
+                if use_1password {
+                    anyhow::bail!("--1password is {NOT_YET}");
+                }
+                if !matches!(cookies.to_ascii_lowercase().as_str(), "auto" | "none") {
+                    warn_not_yet("--cookies");
+                }
+                if !matches!(format, OutputFormat::Full) {
+                    warn_not_yet("--format");
+                }
                 cmd::cmd_submit(&cmd::SubmitConfig {
                     url,
                     field_args: fields,
@@ -1378,11 +1395,17 @@ async fn run_cli() -> Result<()> {
                 use_1password,
                 save_session,
                 cookies,
+                headers,
                 format,
                 #[cfg(feature = "browser")]
                 browser,
-                ..
             } => {
+                if headers {
+                    warn_not_yet("--headers");
+                }
+                if !matches!(format, OutputFormat::Full) {
+                    warn_not_yet("--format");
+                }
                 cmd::cmd_login(&cmd::LoginConfig {
                     url,
                     use_1password,
@@ -1398,7 +1421,6 @@ async fn run_cli() -> Result<()> {
                 urls,
                 cookies,
                 max_tokens,
-                ..
             } => {
                 cmd::cmd_context(&urls, &cookies, max_tokens).await?;
             }
@@ -1626,5 +1648,20 @@ mod settle_tests {
         assert!(settle(Err(own()), None).is_ok());
         assert!(settle(Err(own()), Some(broken_pipe())).is_ok());
         assert!(settle(Err(own()), Some(disk_full())).is_err());
+    }
+}
+
+/// clap's own check of the whole command definition. A conflict (two options
+/// with one short name, a bad default) panics in a debug build the first time
+/// the command line is built, so it must fail here, not in a user's shell.
+#[cfg(test)]
+mod definition_tests {
+    use clap::CommandFactory as _;
+
+    use super::Cli;
+
+    #[test]
+    fn the_whole_command_definition_passes_clap_self_check() {
+        Cli::command().debug_assert();
     }
 }
