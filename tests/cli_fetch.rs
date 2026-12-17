@@ -15,7 +15,7 @@ use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
 #[cfg(unix)]
-use std::process::Command as StdCommand;
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1081,125 +1081,111 @@ fn browser_requires_configured_cdp_endpoint() {
         .stderr(predicate::str::contains("never auto-launches"));
 }
 
-// ─── Basic fetch (network) ───────────────────────────────────────────────────
+// ─── Basic fetch (local fixture) ─────────────────────────────────────────────
+
+/// A small page in the shape the live example page had: a title, a heading
+/// and a sentence of body text.
+const EXAMPLE_PAGE: &str = "<html><head><title>Example Domain</title></head><body><div>\
+    <h1>Example Domain</h1><p>This domain is for use in documentation examples \
+    without needing permission. Avoid use in operations.</p></div></body></html>";
+
+/// The URL the fixture page is fetched as (no connection reaches it: the test
+/// proxy answers for it).
+fn example_url() -> String {
+    format!("{PROXY_TEST_ORIGIN}/example")
+}
+
+/// Runs `nab fetch` with `extra` options on `url`, answered with `response` (a
+/// complete HTTP response) by the test proxy, asserts it exited 0 and returns
+/// what it wrote. `inspect_request` sees the request the proxy received. The
+/// one runner of the local-fixture fetch tests: they need no network.
+fn run_fixture<F>(
+    url: &str,
+    response: String,
+    extra: &[&str],
+    inspect_request: F,
+) -> std::process::Output
+where
+    F: FnOnce(&str) + Send + 'static,
+{
+    let (proxy_url, proxy_result) = spawn_test_proxy(response, inspect_request);
+    let output = nab()
+        .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
+        .arg(&proxy_url)
+        .args(extra)
+        .arg(url)
+        .timeout(PROXY_COMMAND_TIMEOUT)
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    wait_for_test_proxy(&proxy_result);
+    output
+}
+
+/// [`run_fixture`] on the example page's URL.
+fn fetch_fixture(response: String, extra: &[&str]) -> std::process::Output {
+    run_fixture(&example_url(), response, extra, |_| {})
+}
 
 #[test]
 fn fetch_example_dot_com_full_format() {
-    if !net_tests_enabled() {
-        return;
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for label in ["Fetching:", "Response:", "Status:", "Body:"] {
+        assert!(stdout.contains(label), "{label} missing: {stdout}");
     }
-
-    nab()
-        .args(["fetch", "--cookies", "none", "https://example.com"])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Fetching:"))
-        .stdout(predicate::str::contains("Response:"))
-        .stdout(predicate::str::contains("Status:"))
-        .stdout(predicate::str::contains("Body:"));
 }
 
 #[test]
 fn fetch_compact_format() {
-    if !net_tests_enabled() {
-        return;
-    }
-
     // Compact format outputs: STATUS SIZE TIME
-    nab()
-        .args([
-            "fetch",
-            "--format",
-            "compact",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::is_match(r"200 \d+B \d+").unwrap());
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--format", "compact"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        predicate::str::is_match(r"200 \d+B \d+")
+            .unwrap()
+            .eval(&stdout),
+        "{stdout}"
+    );
 }
 
 #[test]
 fn fetch_json_format() {
-    if !net_tests_enabled() {
-        return;
-    }
-
-    nab()
-        .args([
-            "fetch",
-            "--format",
-            "json",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(r#""status":200"#))
-        .stdout(predicate::str::contains(r#""url":"https://example.com""#));
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--format", "json"]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not JSON ({e}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(json["status"], 200, "{json}");
+    assert_eq!(json["url"], example_url(), "{json}");
 }
 
 #[test]
 fn fetch_with_headers_flag() {
-    if !net_tests_enabled() {
-        return;
-    }
-
-    nab()
-        .args(["fetch", "-H", "--cookies", "none", "https://example.com"])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Headers:"))
-        .stdout(predicate::str::contains("content-type"));
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["-H"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Headers:"), "{stdout}");
+    assert!(stdout.contains("content-type"), "{stdout}");
 }
 
 #[test]
 fn fetch_body_flag_shows_content() {
-    if !net_tests_enabled() {
-        return;
-    }
-
-    nab()
-        .args([
-            "fetch",
-            "--body",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        // Readability extracts article body (strips h1 title); check for actual content
-        .stdout(predicate::str::contains("documentation examples"));
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--body"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // Readability extracts article body (strips h1 title); check for actual content
+    assert!(stdout.contains("documentation examples"), "{stdout}");
 }
 
 #[test]
 fn fetch_raw_html_flag() {
-    if !net_tests_enabled() {
-        return;
-    }
-
-    nab()
-        .args([
-            "fetch",
-            "--body",
-            "--raw-html",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        // Raw HTML should still contain the text, but without markdown conversion
-        .stdout(predicate::str::contains("Example Domain"));
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--body", "--raw-html"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // Raw HTML keeps the markup: the title tag survives, which markdown
+    // conversion would drop.
+    assert!(stdout.contains("<title>Example Domain</title>"), "{stdout}");
 }
 
 /// `--raw-html` asks for the page itself, so it must print without `--body`.
@@ -1260,26 +1246,13 @@ const RELATIVE_ENTRY: &str = "[About us](/about)";
 /// Runs `nab fetch` on the links fixture with `extra` options and returns its
 /// stdout lines.
 fn fetch_links_fixture(extra: &[&str]) -> Vec<String> {
-    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(LINKS_FIXTURE), |_| {});
-    let output = nab()
-        .args([
-            "fetch",
-            "--cookies",
-            "none",
-            "--no-save",
-            "--proxy",
-            &proxy_url,
-        ])
-        .args(extra)
-        .arg(format!("{PROXY_TEST_ORIGIN}/links"))
-        .timeout(PROXY_COMMAND_TIMEOUT)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    wait_for_test_proxy(&proxy_result);
-    String::from_utf8_lossy(&output)
+    let output = run_fixture(
+        &format!("{PROXY_TEST_ORIGIN}/links"),
+        html_response(LINKS_FIXTURE),
+        extra,
+        |_| {},
+    );
+    String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(str::to_owned)
         .collect()
@@ -1320,31 +1293,18 @@ fn fetch_without_links_prints_no_link_listing() {
 
 #[test]
 fn fetch_output_to_file() {
-    if !net_tests_enabled() {
-        return;
-    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let file = dir.path().join("nab_test_output.html");
 
-    let tmp = std::env::temp_dir().join("nab_test_output.html");
-    // Clean up from previous runs
-    let _ = fs::remove_file(&tmp);
-
-    nab()
-        .args([
-            "fetch",
-            "--output",
-            tmp.to_str().unwrap(),
-            "--raw-html",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("Saved"));
+    let out = fetch_fixture(
+        html_response(EXAMPLE_PAGE),
+        &["--output", file.to_str().unwrap(), "--raw-html"],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Saved"), "{stdout}");
 
     // Verify the file was created with content
-    let content = fs::read_to_string(&tmp).expect("output file should exist");
+    let content = fs::read_to_string(&file).expect("output file should exist");
     assert!(
         content.contains("Example Domain"),
         "saved file should contain page content"
@@ -1353,34 +1313,34 @@ fn fetch_output_to_file() {
         content.len() > 100,
         "saved file should have substantial content"
     );
-
-    // Clean up
-    let _ = fs::remove_file(&tmp);
 }
 
 #[test]
 fn fetch_custom_method_head() {
-    if !net_tests_enabled() {
-        return;
-    }
-
-    // HEAD request should succeed (no body)
-    nab()
-        .args([
-            "fetch",
-            "-X",
-            "HEAD",
-            "--format",
-            "compact",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        // HEAD returns 200 with 0 bytes body
-        .stdout(predicate::str::is_match(r"200 0B \d+").unwrap());
+    // A HEAD answer carries the headers of the page and no body.
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        EXAMPLE_PAGE.len()
+    );
+    let out = run_fixture(
+        &example_url(),
+        response,
+        &["-X", "HEAD", "--format", "compact"],
+        |request| {
+            assert!(
+                request.starts_with(&format!("HEAD {PROXY_TEST_ORIGIN}/example HTTP/1.1\r\n")),
+                "the proxy did not get a HEAD request: {request}"
+            );
+        },
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // HEAD returns 200 with 0 bytes body
+    assert!(
+        predicate::str::is_match(r"200 0B \d+")
+            .unwrap()
+            .eval(&stdout),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -1421,24 +1381,9 @@ fn fetch_custom_header() {
 
 #[test]
 fn fetch_max_body_truncates() {
-    if !net_tests_enabled() {
-        return;
-    }
-
-    nab()
-        .args([
-            "fetch",
-            "--body",
-            "--max-body",
-            "50",
-            "--cookies",
-            "none",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("more bytes]"));
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--body", "--max-body", "50"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("more bytes]"), "{stdout}");
 }
 
 #[test]
@@ -1510,24 +1455,13 @@ fn fetch_unreachable_host_fails() {
 
 #[test]
 fn fetch_cookies_none_works() {
-    if !net_tests_enabled() {
-        return;
-    }
-
     // "none" should skip cookie loading entirely
-    nab()
-        .args([
-            "fetch",
-            "--cookies",
-            "none",
-            "--format",
-            "compact",
-            "https://example.com",
-        ])
-        .timeout(std::time::Duration::from_secs(30))
-        .assert()
-        .success()
-        .stdout(predicate::str::is_match(r"^200 ").unwrap());
+    let out = fetch_fixture(html_response(EXAMPLE_PAGE), &["--format", "compact"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        predicate::str::is_match(r"^200 ").unwrap().eval(&stdout),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -1615,24 +1549,35 @@ fn fetch_post_with_data() {
 #[cfg(unix)]
 #[test]
 fn fetch_piped_to_head_exits_without_broken_pipe_panic() {
-    if !net_tests_enabled() {
-        return;
-    }
-
+    // The reader of nab's stdout (what `head` is in a pipeline) goes away
+    // before the proxy answers, so nab's first write to its output finds a
+    // closed pipe whatever the size of the page. The test is the reader: it
+    // closes the only read end, then lets the proxy answer.
+    let (closed_sender, closed_receiver) = mpsc::channel::<()>();
+    let (proxy_url, proxy_result) = spawn_test_proxy(html_response(EXAMPLE_PAGE), move |_| {
+        let _ = closed_receiver.recv_timeout(PROXY_ACCEPT_TIMEOUT);
+    });
     let profile = tempfile::tempdir().expect("profile dir");
-    let mut shell = StdCommand::new("sh");
-    common::use_profile(&mut shell, profile.path());
-    let output = shell
-        .arg("-c")
-        .arg(r#""$1" fetch --cookies none https://example.com | head -n 5 > /dev/null"#)
-        .arg("sh")
-        .arg(env!("CARGO_BIN_EXE_nab"))
-        .output()
-        .expect("shell pipeline should execute");
+    let mut command = StdCommand::new(env!("CARGO_BIN_EXE_nab"));
+    common::use_profile(&mut command, profile.path());
+    let mut child = command
+        .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
+        .arg(&proxy_url)
+        .arg(example_url())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("nab should start");
+    drop(child.stdout.take());
+    closed_sender.send(()).expect("the proxy is waiting");
+    // nab's own status: a failing nab must not pass behind a pipeline's last
+    // command.
+    let output = child.wait_with_output().expect("nab should finish");
+    wait_for_test_proxy(&proxy_result);
 
     assert!(
         output.status.success(),
-        "pipeline should exit successfully: {:?}",
+        "nab should exit successfully on a closed stdout: {:?}",
         output.status
     );
 

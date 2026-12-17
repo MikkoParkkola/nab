@@ -256,6 +256,8 @@ pub struct BrowserRenderResult {
     pub final_url: String,
     pub title: String,
     pub html: String,
+    /// HTTP status of the main document, or 0 when the browser did not report it.
+    pub status: u16,
     /// One note per event worth telling the caller about: a JS dialog nab
     /// answered (or could not), credentials the site rejected, a permission
     /// Chrome would not deny.
@@ -330,6 +332,7 @@ async fn render_session(options: BrowserRenderOptions) -> Result<BrowserRenderRe
         final_url: dom.url,
         title: dom.title,
         html: dom.html,
+        status: dom.status,
         notes,
     })
 }
@@ -567,7 +570,12 @@ async fn read_committed_dom(
         }
         refuse_denied_main_frame(client, &options.url, proxy)?;
         if client.commits.len() == seen {
-            return read;
+            // The status comes from the paused response the document hook
+            // admitted for this commit, not from anything the page can report.
+            return read.map(|mut dom| {
+                dom.status = committed_status(&client.commits, &client.documents);
+                dom
+            });
         }
         seen = client.commits.len();
     }
@@ -632,6 +640,8 @@ struct DocumentRecord {
     loader: String,
     /// The paused response's request URL.
     url: String,
+    /// The paused response's HTTP status, as Chrome reported it to the hook.
+    status: u16,
     state: Admission,
 }
 
@@ -647,6 +657,23 @@ enum Admission {
     Refused,
 }
 
+/// The admitted record for a commit: same loader id, same URL without the
+/// fragment, and Chrome accepted its resume. The one lookup the SET rule and
+/// the status read share.
+fn admitted_record<'a>(
+    documents: &'a [DocumentRecord],
+    loader: &str,
+    url: &str,
+) -> Option<&'a DocumentRecord> {
+    let bare = |url: &str| url.split('#').next().unwrap_or_default().to_string();
+    if loader.is_empty() {
+        return None;
+    }
+    documents.iter().find(|doc| {
+        doc.state == Admission::Admitted && doc.loader == loader && bare(&doc.url) == bare(url)
+    })
+}
+
 /// The SET rule: every main-frame commit must carry a loader id with an
 /// admitted record whose URL (without the fragment) is the commit's. One
 /// unadmitted commit fails the render, whatever commits after it, so a
@@ -656,15 +683,8 @@ enum Admission {
 /// pause from a pending, refused or mismatched one; `None` when all were
 /// admitted.
 fn unadmitted_commit(commits: &[(String, String)], documents: &[DocumentRecord]) -> Option<String> {
-    let bare = |url: &str| url.split('#').next().unwrap_or_default().to_string();
     commits.iter().find_map(|(loader, url)| {
-        let admitted = !loader.is_empty()
-            && documents.iter().any(|doc| {
-                doc.state == Admission::Admitted
-                    && doc.loader == *loader
-                    && bare(&doc.url) == bare(url)
-            });
-        (!admitted).then(|| {
+        (admitted_record(documents, loader, url).is_none()).then(|| {
             let records: Vec<String> = documents
                 .iter()
                 .filter(|doc| doc.loader == *loader)
@@ -680,6 +700,16 @@ fn unadmitted_commit(commits: &[(String, String)], documents: &[DocumentRecord])
             )
         })
     })
+}
+
+/// The HTTP status of the document the main frame last committed, from the
+/// paused response the document hook admitted for that commit's loader and URL.
+/// 0 when there is no such record: an unknown status, never a guess.
+fn committed_status(commits: &[(String, String)], documents: &[DocumentRecord]) -> u16 {
+    commits
+        .last()
+        .and_then(|(loader, url)| admitted_record(documents, loader, url))
+        .map_or(0, |doc| doc.status)
 }
 
 /// How long the browser gets to show its traffic really reaches the proxy.
@@ -820,6 +850,10 @@ struct RenderedDom {
     url: String,
     title: String,
     html: String,
+    /// The main document's HTTP status, filled in from the document hook's
+    /// record of the committed response; 0 when there is none.
+    #[serde(default)]
+    status: u16,
 }
 
 type CdpStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -972,6 +1006,10 @@ impl CdpClient {
                     .as_str()
                     .unwrap_or_default()
                     .to_string(),
+                status: params["responseStatusCode"]
+                    .as_u64()
+                    .and_then(|code| u16::try_from(code).ok())
+                    .unwrap_or(0),
                 state: if admissible {
                     Admission::Pending
                 } else {
@@ -1598,11 +1636,16 @@ pub(crate) mod tests {
     /// A new main-frame document that passes the hook: its 200 response
     /// pauses under `loader`, then it commits.
     fn admitted_document(loader: &str) -> Vec<Value> {
+        admitted_document_with_status(loader, 200)
+    }
+
+    /// [`admitted_document`] with the paused response's own HTTP status.
+    fn admitted_document_with_status(loader: &str, status: u16) -> Vec<Value> {
         let mut pause = paused_request(
             &format!("doc-{loader}"),
             RENDERED_URL,
             "Document",
-            Some(200),
+            Some(status),
             None,
         );
         pause["params"]["networkId"] = json!(loader);
@@ -2940,7 +2983,7 @@ pub(crate) mod tests {
         // loader-2 passes the hook and commits once, during the first DOM
         // read: the DOM returned must be the second read's, loader-2's.
         let script = Peer {
-            before_dom: admitted_document("loader-2"),
+            before_dom: admitted_document_with_status("loader-2", 503),
             numbered_reads: true,
             ..Peer::default()
         };
@@ -2955,6 +2998,10 @@ pub(crate) mod tests {
         assert_eq!(
             rendered.title, "read-2",
             "the first document's DOM was returned"
+        );
+        assert_eq!(
+            rendered.status, 503,
+            "the status is the document that was read, not the first one's"
         );
     }
 
@@ -3071,8 +3118,39 @@ pub(crate) mod tests {
         DocumentRecord {
             loader: loader.to_string(),
             url: url.to_string(),
+            status: 200,
             state,
         }
+    }
+
+    #[test]
+    fn the_rendered_status_is_the_admitted_record_of_the_last_commit() {
+        let page = "https://a.test/p";
+        let mut missing = record("W", page, Admission::Admitted);
+        missing.status = 404;
+        let commits = vec![("W".to_string(), format!("{page}#top"))];
+        assert_eq!(committed_status(&commits, &[missing]), 404);
+        let mut first = record("V", "https://a.test/start", Admission::Admitted);
+        first.status = 200;
+        let mut last = record("W", page, Admission::Admitted);
+        last.status = 503;
+        let commits = vec![
+            ("V".to_string(), "https://a.test/start".to_string()),
+            ("W".to_string(), page.to_string()),
+        ];
+        assert_eq!(
+            committed_status(&commits, &[first, last]),
+            503,
+            "the last commit decides"
+        );
+        let pending = record("W", page, Admission::Pending);
+        let commits = vec![("W".to_string(), page.to_string())];
+        assert_eq!(
+            committed_status(&commits, &[pending]),
+            0,
+            "unadmitted is unknown"
+        );
+        assert_eq!(committed_status(&[], &[]), 0, "no commit is unknown");
     }
 
     /// One SET rule row: the case, the main frame's commits as `(loader,

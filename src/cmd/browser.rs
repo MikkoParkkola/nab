@@ -73,6 +73,52 @@ fn one_password_basic_auth(url: &str) -> Option<(String, String)> {
 }
 
 pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
+    let page = render_page(cfg).await?;
+    // `--focus` first, then the budget, as the fetch path does; `nab fetch`
+    // applies both itself to a page it takes from `render_page`.
+    let budgeted = apply_browser_output_token_budget(
+        &super::fetch::apply_focus(&page.markdown, cfg.focus.as_deref()),
+        cfg.max_output_tokens,
+    );
+    print_browser_output(
+        cfg,
+        &BrowserResponse {
+            final_url: &page.final_url,
+            title: &page.title,
+            html_bytes: page.html.len(),
+            markdown: &budgeted,
+            elapsed: page.elapsed,
+            conversion_elapsed_ms: page.conversion_elapsed_ms,
+        },
+    )
+}
+
+/// A page the browser rendered and screened, not yet budgeted or printed. The
+/// caller decides how to budget, print and save it.
+pub struct RenderedPage {
+    pub markdown: String,
+    pub html: String,
+    pub final_url: String,
+    pub title: String,
+    /// HTTP status of the rendered main document; 0 when the browser did not say.
+    pub status: u16,
+    /// Extraction quality of the rendered page, for the caller's recovery check.
+    pub quality: Option<nab::content::quality::QualityScore>,
+    pub(super) elapsed: Duration,
+    pub(super) conversion_elapsed_ms: f64,
+}
+
+/// Whether this render may answer a Basic-auth challenge with 1Password
+/// credentials. An explicit `nab browser` may; an automatic render started by
+/// `nab fetch` may not, since the fetch caller never asked for 1Password.
+/// `reject_challenge` is the mark of the automatic render.
+pub(super) fn allows_one_password(cfg: &BrowserConfig) -> bool {
+    !cfg.reject_challenge
+}
+
+/// Render `cfg.url`, convert and screen the page, and hand it back without
+/// printing anything.
+pub async fn render_page(cfg: &BrowserConfig) -> Result<RenderedPage> {
     super::fetch::browser_guard(cfg.proxy_setting.as_deref())?;
     let started = Instant::now();
     let cdp_url = resolve_cdp_url(cfg.cdp_url.as_deref())?;
@@ -89,7 +135,11 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
         policy: cfg.ssrf_policy.clone(),
         page_load_timeout: PAGE_LOAD_TIMEOUT,
         render_timeout: RENDER_TIMEOUT,
-        basic_auth: Some(std::sync::Arc::new(one_password_basic_auth)),
+        basic_auth: if allows_one_password(cfg) {
+            Some(std::sync::Arc::new(one_password_basic_auth))
+        } else {
+            None
+        },
     })
     .await?;
     for note in &rendered.notes {
@@ -113,7 +163,9 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     let converted = html_to_markdown(
         rendered.html.clone(),
         rendered.final_url.clone(),
-        cfg.format,
+        // Printing nothing is part of render_page's contract: the converter's
+        // page-count lines (full format only) would go to stdout.
+        OutputFormat::Compact,
         cfg.html_options,
     )
     .await?;
@@ -130,28 +182,26 @@ pub async fn cmd_browser(cfg: &BrowserConfig) -> Result<()> {
     {
         bail!(super::fetch::rendered_challenge_message(&kind));
     }
-    let guarded =
+    // The page is handed back screened but not budgeted: the caller compares
+    // it with the plain fetch's text before any budget and applies its own once.
+    let markdown =
         nab::security::guard_fetch_output(&converted.markdown, "cli_browser", &rendered.final_url)?;
-    let markdown = apply_browser_output_token_budget(
-        &super::fetch::apply_focus(&guarded, cfg.focus.as_deref()),
-        cfg.max_output_tokens,
-    );
     // The page chose its final URL and its title: both are screened, unless
-    // the final URL is the very URL the caller gave.
+    // the final URL is the very URL the caller gave. Screened here, so the
+    // browser command and the fetch both get the screened pair.
     let (final_url, title) = screened_identity(&cfg.url, &rendered.final_url, &rendered.title)?;
     let elapsed = started.elapsed();
 
-    print_browser_output(
-        cfg,
-        &BrowserResponse {
-            final_url: &final_url,
-            title: &title,
-            html_bytes: rendered.html.len(),
-            markdown: &markdown,
-            elapsed,
-            conversion_elapsed_ms: converted.elapsed_ms,
-        },
-    )
+    Ok(RenderedPage {
+        markdown,
+        html: rendered.html,
+        final_url,
+        title,
+        status: rendered.status,
+        quality: converted.quality,
+        elapsed,
+        conversion_elapsed_ms: converted.elapsed_ms,
+    })
 }
 
 /// The rendered page's final URL and title after the content screen. A final
