@@ -53,9 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `status: u16`, the HTTP status of the rendered main document (0 when
   unknown).
 - nab's MCP server declares the Skills extension and serves nab's skill over
-  it. The skill file is written to `~/.claude/skills/nab/SKILL.md`; a
-  different existing file is left alone and the step fails, and `--force`
-  replaces it (MIK-11110).
+  it. `nab mcp install --client claude-code` installs the skill file
+  `~/.claude/skills/nab/SKILL.md`; a different existing file is left alone
+  and the step fails, and `--force` replaces it (MIK-11110).
 - nab warns when a fetched host is written to look like a well-known domain,
   naming the real domain (MIK-8749).
 
