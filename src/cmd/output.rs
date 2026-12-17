@@ -24,28 +24,37 @@ pub enum BodyKind {
 }
 
 /// The one selection rule of the `--links` list, for both kinds. A destination
-/// is left out when it carries a control or bidirectional-override character
-/// (it could forge a row or reorder the text), when, as a browser reads a URL
-/// (ASCII tab, LF and CR dropped anywhere, leading controls and spaces
-/// trimmed), it starts with `#` or with `javascript:` in any letter case, or
-/// when it was listed before. `seen` holds the destinations as written. The
-/// library's lookalike notice repeats the script and fragment part of this
-/// rule (`lookalike_link_notices` in src/content/html.rs, another crate) and
-/// the test `the_warning_names_only_what_the_list_prints` keeps them in step.
-fn is_listed(href: &str, seen: &mut HashSet<String>) -> bool {
-    if href.chars().any(is_unprintable) {
-        return false;
+/// is listed in the form a browser follows (`followed_form`), and that form is
+/// what is checked, printed and screened. It is left out when it still carries
+/// a control or bidirectional-override character (it could forge a row or
+/// reorder the text), when it starts with `#` or with `javascript:` in any
+/// letter case, or when it was listed before; `seen` holds the forms listed.
+/// The library's lookalike notice repeats this rule (`lookalike_link_notices`
+/// in src/content/html.rs, another crate) and the test
+/// `the_warning_names_only_what_the_list_prints` keeps them in step.
+fn listed_destination(href: &str, seen: &mut HashSet<String>) -> Option<String> {
+    let url = followed_form(href);
+    if url.chars().any(is_unprintable) {
+        return None;
     }
-    let url: String = href
-        .chars()
-        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-        .collect();
-    let url = url.trim_start_matches(|c: char| c <= ' ');
     let script = url
         .as_bytes()
         .get(.."javascript:".len())
         .is_some_and(|start| start.eq_ignore_ascii_case(b"javascript:"));
-    !(url.starts_with('#') || script || !seen.insert(href.to_owned()))
+    if url.starts_with('#') || script || !seen.insert(url.clone()) {
+        return None;
+    }
+    Some(url)
+}
+
+/// A destination as a browser's URL parser reads it: ASCII tab, LF and CR
+/// dropped anywhere, leading and trailing controls and spaces trimmed.
+fn followed_form(href: &str) -> String {
+    let url: String = href
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    url.trim_matches(|c: char| c <= ' ').to_owned()
 }
 
 /// A character a list row must not carry: a control character (line breaks and
@@ -203,7 +212,7 @@ pub fn output_body(
 
 /// The page's links for the `--links` list: label and destination, each
 /// destination once, leaving out `#...` and `javascript:` hrefs (see
-/// `is_listed`), read from a body of the given kind. The lookalike check of
+/// `listed_destination`), read from a body of the given kind. The lookalike check of
 /// the same links (`lookalike_link_notices` in src/content/html.rs, another
 /// crate) repeats this selection, kept in step by the test
 /// `the_warning_names_only_what_the_list_prints`. For an HTML body the notice
@@ -230,10 +239,10 @@ fn html_links(html: &str) -> Vec<(String, String)> {
 fn collect_anchors(document: &Html, seen: &mut HashSet<String>, links: &mut Vec<(String, String)>) {
     for element in document.select(&LINK_SELECTOR) {
         if let Some(href) = element.value().attr("href")
-            && is_listed(href, seen)
+            && let Some(href) = listed_destination(href, seen)
         {
             let text = clean_label(&element.text().collect::<Vec<_>>().join(" "));
-            links.push((text, href.to_string()));
+            links.push((text, href));
         }
     }
 }
@@ -283,7 +292,7 @@ fn markdown_links(markdown: &str) -> Vec<(String, String)> {
                 if skipped_links > 0 {
                     skipped_links -= 1;
                 } else if let Some((href, label, auto)) = open.take()
-                    && is_listed(&href, &mut seen)
+                    && let Some(href) = listed_destination(&href, &mut seen)
                 {
                     let label = if auto {
                         String::new()
@@ -378,7 +387,7 @@ fn finish_raw_anchor(
     links: &mut Vec<(String, String)>,
 ) {
     if let Some((href, label)) = raw.take()
-        && is_listed(&href, seen)
+        && let Some(href) = listed_destination(&href, seen)
     {
         links.push((clean_label(&label), href));
     }

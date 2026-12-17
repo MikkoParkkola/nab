@@ -193,32 +193,33 @@ fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String>
         let Some(href) = anchor.value().attr("href") else {
             continue;
         };
-        // The rule of the `--links` list (`is_listed` in src/cmd/output.rs): a
-        // destination with a control or bidirectional-override character is
-        // not listed; the rest is read as a browser reads a URL (ASCII tab,
-        // LF and CR dropped anywhere, leading controls and spaces trimmed),
-        // so `javascript:` in any letter case and `#...` are left out.
-        if href.chars().any(|c| {
+        // The rule of the `--links` list (`listed_destination` in
+        // src/cmd/output.rs): the destination is read in the form a browser
+        // follows (ASCII tab, LF and CR dropped anywhere, leading and trailing
+        // controls and spaces trimmed); one that still holds a control or
+        // bidirectional-override character, `javascript:` in any letter case,
+        // `#...` and a repeat are left out.
+        let url: String = href
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect();
+        let url = url.trim_matches(|c: char| c <= ' ');
+        if url.chars().any(|c| {
             c.is_control()
                 || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
         }) {
             continue;
         }
-        let url: String = href
-            .chars()
-            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
-            .collect();
-        let url = url.trim_start_matches(|c: char| c <= ' ');
         let script = url
             .as_bytes()
             .get(.."javascript:".len())
             .is_some_and(|start| start.eq_ignore_ascii_case(b"javascript:"));
-        if url.starts_with('#') || script || !seen.insert(href) {
+        if url.starts_with('#') || script || !seen.insert(url.to_owned()) {
             continue;
         }
-        // Resolved as a browser does: it trims the href and reads a backslash
-        // like a slash. A href that cannot be resolved leads nowhere.
-        let Ok(link) = resolver.join(href) else {
+        // Resolved as a browser does: it reads a backslash like a slash. A
+        // href that cannot be resolved leads nowhere.
+        let Ok(link) = resolver.join(url) else {
             continue;
         };
         if matches!(link.scheme(), "http" | "https")

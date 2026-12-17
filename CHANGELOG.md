@@ -141,14 +141,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab fetch`: a page larger than 10 MiB is cut there (a `TRUNCATED` note goes
   to stderr, never into the output) and a chain of more than five redirects fails. Before,
   both read any size and followed any number of hops (MIK-11441).
-- `nab fetch --links` reads a destination as a browser does before it decides
-  what to leave out: tab, line feed and carriage return are dropped anywhere
-  and leading control characters and spaces are trimmed, so `JavaScript:` in
-  any letter case and `java<TAB>script:` are left out (only the lower-case
-  spelling was), and the lookalike-host warning ignores them too. A label is
-  one clean line (no line break, control or bidirectional-override
-  character), and a link whose destination has such a character is not listed,
-  for HTML pages as well as Markdown (MIK-11429).
+- `nab fetch --links` lists a destination in the form a browser follows:
+  tab, line feed and carriage return are dropped anywhere and leading and
+  trailing control characters and spaces are trimmed, so a link hidden by
+  whitespace is listed and gets the lookalike-host warning, and `JavaScript:`
+  in any letter case and `java<TAB>script:` are left out (only the lower-case
+  spelling was). A label is one clean line (no line break, control or
+  bidirectional-override character), and a link whose destination still has
+  such a character is not listed, for HTML pages as well as Markdown
+  (MIK-11429).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
   origin, on every redirect hop. A client built with no base URL, or one that
