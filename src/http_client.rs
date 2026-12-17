@@ -1797,13 +1797,17 @@ impl AcceleratedClient {
     ///
     /// Fails when the SSRF policy refuses `url`; the caller must not send
     /// the request on another route.
-    pub(crate) fn credential_client(&self, url: &Url) -> Result<Option<Client>> {
+    pub(crate) async fn credential_client(&self, url: &Url) -> Result<Option<Client>> {
         let SecretTwin::Built(post) = &self.secret_twin else {
             return Ok(None);
         };
         // The guard of a guarded client, on the first URL as on any hop.
         self.check_url(url.as_str())?;
-        match post.approve(url)? {
+        let lookup = PreLookup::default();
+        if post.is_guarded() {
+            lookup.prepare(url).await;
+        }
+        match post.approve_with(url, Some(&lookup))? {
             Some(addr) => {
                 let host = url
                     .host_str()
@@ -1930,13 +1934,17 @@ impl AcceleratedClient {
     /// # Errors
     ///
     /// Fails when the SSRF policy refuses `url`.
-    pub(crate) fn negotiating_credential_client(&self, url: &Url) -> Result<Option<Client>> {
+    pub(crate) async fn negotiating_credential_client(&self, url: &Url) -> Result<Option<Client>> {
         let Some(spec) = self.safe_client_config.as_ref() else {
-            return self.credential_client(url);
+            return self.credential_client(url).await;
         };
         self.check_url(url.as_str())?;
         if let SecretTwin::Built(post) = &self.secret_twin {
-            post.approve(url)?;
+            let lookup = PreLookup::default();
+            if post.is_guarded() {
+                lookup.prepare(url).await;
+            }
+            post.approve_with(url, Some(&lookup))?;
         }
         let mut builder = Self::negotiating_builder(spec)?;
         if let Some(guard) = spec.guard.as_ref() {
