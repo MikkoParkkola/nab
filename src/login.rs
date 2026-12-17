@@ -651,7 +651,7 @@ impl LoginFlow {
         info!("Starting browser-based login for {}", url);
 
         // Connect to running Chrome instance
-        let browser = BrowserLogin::connect(None).await
+        let browser = BrowserLogin::connect(Some(9222)).await
             .context("Failed to connect to Chrome. Start Chrome with: google-chrome --remote-debugging-port=9222")?;
 
         // Get credentials from 1Password if available
