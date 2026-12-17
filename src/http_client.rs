@@ -6354,8 +6354,8 @@ mod tests {
         assert!(client.credential_client(&url).await.is_err());
     }
 
-    /// A SOCKS5 listener that records the destination the client asks for,
-    /// then refuses the connection. `None` when nothing connected.
+    /// A SOCKS4 or SOCKS5 listener that records the destination the client
+    /// asks for, then refuses the connection. `None` when nothing connected.
     async fn recording_socks_listener() -> (SocketAddr, JoinHandle<Option<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind socks");
         let addr = listener.local_addr().expect("socks address");
@@ -6364,7 +6364,22 @@ mod tests {
                 .await
                 .ok()?
                 .ok()?;
-            let mut greeting = [0_u8; 3];
+            let mut version = [0_u8; 1];
+            stream.read_exact(&mut version).await.ok()?;
+            if version[0] == 0x04 {
+                // SOCKS4: command, port, address, then a NUL-ended user id.
+                let mut fixed = [0_u8; 7];
+                stream.read_exact(&mut fixed).await.ok()?;
+                let mut byte = [0_u8; 1];
+                while stream.read_exact(&mut byte).await.is_ok() && byte[0] != 0 {}
+                let _ = stream.write_all(&[0x00, 0x5b, 0, 0, 0, 0, 0, 0]).await;
+                let host = std::net::Ipv4Addr::new(fixed[3], fixed[4], fixed[5], fixed[6]);
+                return Some(format!(
+                    "{host}:{}",
+                    u16::from_be_bytes([fixed[1], fixed[2]])
+                ));
+            }
+            let mut greeting = [0_u8; 2];
             stream.read_exact(&mut greeting).await.ok()?;
             stream.write_all(&[0x05, 0x00]).await.ok()?;
             let mut head = [0_u8; 4];
@@ -6394,49 +6409,87 @@ mod tests {
         (addr, task)
     }
 
-    /// MIK-11415 PROXY.4: a credential request through a client-resolved
-    /// SOCKS proxy (socks5) is pinned: the proxy is asked for the address nab
-    /// approved, and the name is looked up once. RED before: the credential
-    /// client is not pinned, so the connector looks the name up again.
-    #[tokio::test]
-    async fn a_credential_request_through_a_client_resolved_socks_proxy_is_pinned() {
+    /// The two entry points that build a client for a credential request.
+    #[derive(Clone, Copy)]
+    enum Credential {
+        /// `credential_client`.
+        Plain,
+        /// `negotiating_credential_client` (`request.client = "standard"`).
+        Negotiating,
+    }
+
+    impl Credential {
+        async fn client(self, client: &AcceleratedClient, url: &Url) -> Result<Option<Client>> {
+            match self {
+                Self::Plain => client.credential_client(url).await,
+                Self::Negotiating => client.negotiating_credential_client(url).await,
+            }
+        }
+    }
+
+    /// A credential request through a client-resolved SOCKS proxy goes to the
+    /// address nab approved, and the name is looked up once.
+    async fn assert_socks_credential_is_pinned(scheme: &str, entry: Credential, host: &str) {
         let approved = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
-        let lookups =
-            crate::ssrf::test_lookup::register("pin-socks.test", Duration::ZERO, vec![approved]);
+        let lookups = crate::ssrf::test_lookup::register(host, Duration::ZERO, vec![approved]);
         let (socks, seen) = recording_socks_listener().await;
         let client = AcceleratedClient::new_guarded(
             SsrfPolicy::deny_all(),
             Redirects::NoFollow,
-            &Route::Proxy(format!("socks5://{socks}")),
+            &Route::Proxy(format!("{scheme}://{socks}")),
         )
         .unwrap();
-        let url = Url::parse("http://pin-socks.test/login").unwrap();
-        let credential = client
-            .credential_client(&url)
+        let url = Url::parse(&format!("http://{host}/login")).unwrap();
+        let credential = entry
+            .client(&client, &url)
             .await
             .unwrap()
             .expect("a credential client");
         let _ = credential.post(url.as_str()).body("x").send().await;
-        assert_eq!(seen.await.unwrap().as_deref(), Some("93.184.216.34:80"));
-        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            seen.await.unwrap().as_deref(),
+            Some("93.184.216.34:80"),
+            "{scheme}"
+        );
+        assert_eq!(
+            lookups.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{scheme}: one lookup"
+        );
     }
 
-    /// MIK-11415 PROXY.2 (credential path): the name of a first credential
-    /// request is looked up off the runtime thread. RED before: `check_url`
-    /// resolves a proxy-carried name on the runtime's only worker, so the
-    /// heartbeat does not advance while the lookup is held.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn a_credential_request_does_not_block_the_runtime_on_a_slow_lookup() {
+    /// MIK-11415 PROXY.4: a credential request through a client-resolved SOCKS
+    /// proxy (socks5, socks4) is pinned. GREEN since 7963c08e for the plain
+    /// entry point.
+    #[tokio::test]
+    async fn a_credential_request_through_a_client_resolved_socks_proxy_is_pinned() {
+        assert_socks_credential_is_pinned("socks5", Credential::Plain, "pin-socks5.test").await;
+        assert_socks_credential_is_pinned("socks4", Credential::Plain, "pin-socks4.test").await;
+    }
+
+    /// The same through the negotiating entry point. RED before: it drops the
+    /// approved address and builds an unpinned client, with no resolver on it.
+    #[tokio::test]
+    async fn a_negotiating_credential_request_through_a_client_resolved_socks_proxy_is_pinned() {
+        assert_socks_credential_is_pinned("socks5", Credential::Negotiating, "pin-neg5.test").await;
+        assert_socks_credential_is_pinned("socks4", Credential::Negotiating, "pin-neg4.test").await;
+    }
+
+    /// The first credential request looks the name of a proxy-carried URL up
+    /// off the runtime thread: with the lookup held on the gate, the
+    /// runtime's only worker keeps beating, and the call succeeds after the
+    /// release. A failing run cannot hang: every wait is bounded.
+    async fn assert_credential_lookup_does_not_block(entry: Credential, host: &str) {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let approved = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
-        let gate = crate::ssrf::test_lookup::register_gated("slow-cred.test", vec![approved]);
+        let gate = crate::ssrf::test_lookup::register_gated(host, vec![approved]);
         let client = AcceleratedClient::new_guarded(
             SsrfPolicy::deny_all(),
             Redirects::NoFollow,
             &Route::Proxy("socks5h://127.0.0.1:1".to_owned()),
         )
         .unwrap();
-        let url = Url::parse("http://slow-cred.test/login").unwrap();
+        let url = Url::parse(&format!("http://{host}/login")).unwrap();
         let ticks = Arc::new(AtomicUsize::new(0));
         let beat = {
             let ticks = Arc::clone(&ticks);
@@ -6448,26 +6501,45 @@ mod tests {
             })
         };
         let call =
-            tokio::spawn(async move { client.credential_client(&url).await.map(|c| c.is_some()) });
+            tokio::spawn(async move { entry.client(&client, &url).await.map(|c| c.is_some()) });
         let release = {
             let (gate, ticks) = (gate.clone(), Arc::clone(&ticks));
             std::thread::spawn(move || {
-                while !gate.started() {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !gate.started() && std::time::Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
+                let at_start = ticks.load(SeqCst);
                 std::thread::sleep(Duration::from_millis(300));
-                let seen = ticks.load(SeqCst);
+                let while_held = ticks.load(SeqCst) - at_start;
                 gate.release();
-                seen
+                (gate.started(), while_held)
             })
         };
-        let _ = call.await;
+        let result = call.await.unwrap();
         beat.abort();
-        let while_held = release.join().unwrap();
+        let (started, while_held) = release.join().unwrap();
+        assert!(started, "the lookup never started");
         assert!(
             while_held >= 10,
             "the runtime stalled while the lookup was held: {while_held} heartbeats in 300 ms"
         );
+        assert!(result.unwrap(), "a credential client after the release");
+    }
+
+    /// MIK-11415 PROXY.2 (credential path): GREEN since 7963c08e for the
+    /// plain entry point.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_credential_request_does_not_block_the_runtime_on_a_slow_lookup() {
+        assert_credential_lookup_does_not_block(Credential::Plain, "slow-cred.test").await;
+    }
+
+    /// The same through the negotiating entry point. RED before: it calls
+    /// `check_url`, which resolves the proxy-carried name on the runtime's
+    /// only worker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_negotiating_credential_request_does_not_block_the_runtime_on_a_slow_lookup() {
+        assert_credential_lookup_does_not_block(Credential::Negotiating, "slow-neg.test").await;
     }
 
     #[tokio::test]
