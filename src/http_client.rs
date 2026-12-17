@@ -2268,8 +2268,10 @@ pub(crate) const READ_UNLESS_ERROR_STATUS: ReadBody =
 /// its headers and its body (cut at `max_body_size`, with `truncated` saying
 /// so), as one [`SafeFetchResponse`]. The one place a guarded answer is read,
 /// shared by [`AcceleratedClient::request_safe`] and by a reader that sent its
-/// own request (the GitHub README), so both refuse a cut or partial answer by
-/// the same [`SafeFetchResponse::cap_note`]. `url` is the URL the answer came
+/// own request (the GitHub README). It only reads: it does not refuse a cut
+/// or partial answer. The caller decides, by [`SafeFetchResponse::cap_note`],
+/// which says so for a body cut at the cap and for a 206 that does not prove
+/// it holds the whole file. `url` is the URL the answer came
 /// from (after any redirect reqwest followed itself); `redirect_count` counts
 /// the redirects this chain followed (0 for a single request).
 pub(crate) async fn safe_response_from(
