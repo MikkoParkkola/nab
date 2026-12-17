@@ -2932,10 +2932,7 @@ pub(crate) async fn read_bytes_capped(response: Response) -> Result<Bytes> {
         .await
         .map_err(without_url)?;
     if truncated {
-        return Err(BodyTooLarge {
-            cap: DEFAULT_MAX_BODY_SIZE,
-        }
-        .into());
+        return Err(anyhow::anyhow!(truncation_note(DEFAULT_MAX_BODY_SIZE)));
     }
     Ok(body)
 }
