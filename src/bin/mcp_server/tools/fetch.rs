@@ -870,34 +870,38 @@ mod tests {
         assert_eq!(notices[0], "These links look like apple.com");
     }
 
-    /// MIK-8749 AC1, through the real fetch path: a loopback page with an
-    /// anchor to a lookalike host (the server is reached with the per-call
-    /// private-address opt-out) gives a structured notice naming the domain.
+    /// MIK-8749 AC1, through the real conversion: a page with an anchor to a
+    /// lookalike host gives a conversion notice that reaches `screen_notices`
+    /// naming the domain. (A loopback server cannot serve it: the SSRF guard
+    /// keeps loopback blocked even with the private-address opt-out.)
     #[tokio::test]
     async fn a_fetched_page_with_a_lookalike_link_reports_it() {
         let body = r#"<html><body><p>Hello there, reader.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut buffer = [0_u8; 2048];
-                let _ = stream.read(&mut buffer).await;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-            }
-        });
-        let fetch: FetchTool = serde_json::from_value(serde_json::json!({
-            "url": format!("http://{addr}/"),
-            "allow_private_ips": true,
-        }))
-        .expect("fetch arguments");
-        let result = fetch.run().await.expect("a result");
-        server.abort();
-        let structured = result.structured_content.expect("structured content");
+        let fetch = tool(serde_json::json!({ "url": "https://docs.invalid/" }));
+        let conversion = convert_body_async_with_options(
+            body.as_bytes(),
+            "text/html",
+            "https://docs.invalid/",
+            fetch.html_options(),
+        )
+        .await
+        .expect("the page converts");
+        let diagnostics = FetchDiagnosticMetadata {
+            page_notices: conversion.notices,
+            ..FetchDiagnosticMetadata::default()
+        };
+        let structured = fetch
+            .finish_fetch(
+                String::new(),
+                &conversion.markdown,
+                200,
+                "text/html",
+                1.0,
+                &diagnostics,
+            )
+            .expect("a result")
+            .structured_content
+            .expect("structured content");
         let notices = structured["screen_notices"]
             .as_array()
             .expect("screen_notices");
