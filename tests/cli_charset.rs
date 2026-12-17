@@ -119,7 +119,13 @@ fn a_batch_fetch_decodes_the_page_and_its_title() {
             .expect("nab runs")
     };
     // The page text is printed only with --body.
-    readable(&batch(&["--body"]), "--batch");
+    let converted = batch(&["--body"]);
+    readable(&converted, "--batch");
+    let text = String::from_utf8_lossy(&converted.stdout);
+    assert!(
+        text.contains("The café serves \u{201c}quoted\u{201d} specials"),
+        "the paragraph is missing: {text}"
+    );
 
     // In JSON the title is its own field, apart from the page text.
     let json = batch(&["--format", "json"]);
@@ -131,7 +137,14 @@ fn a_batch_fetch_decodes_the_page_and_its_title() {
         "{stdout}"
     );
 
-    readable(&batch(&["--body", "--raw-html"]), "--batch --raw-html");
+    // With --raw-html the page comes back as its HTML, decoded.
+    let raw = batch(&["--body", "--raw-html"]);
+    readable(&raw, "--batch --raw-html");
+    let text = String::from_utf8_lossy(&raw.stdout);
+    assert!(
+        text.contains("<p>The café serves \u{201c}quoted\u{201d} specials"),
+        "the raw HTML is missing: {text}"
+    );
 }
 
 /// A UTF-8 page is unchanged: the same words in UTF-8 print as before.

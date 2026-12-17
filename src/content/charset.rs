@@ -50,7 +50,10 @@ pub fn decode_body<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
 /// by its standard name, so what the decoder reads from this value is the very
 /// encoding it found in the original header.
 pub(crate) fn html_type_keeping_charset(content_type: &str) -> String {
-    match header_encoding(content_type) {
+    let named = charset_parameter(content_type)
+        .and_then(|label| Encoding::for_label(label.as_bytes()))
+        .filter(|encoding| *encoding != REPLACEMENT);
+    match named {
         Some(encoding) => format!("text/html; charset={}", encoding.name()),
         None => "text/html".to_owned(),
     }
@@ -86,28 +89,26 @@ fn charset_parameter(content_type: &str) -> Option<String> {
         .skip(1)
         .filter_map(|parameter| parameter.split_once('='))
         .find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
-        .map(|(_, value)| unquote(value.trim()))
+        .and_then(|(_, value)| unquote(value.trim()))
 }
 
 /// `value` without its surrounding quotes; in double quotes, each quoted pair
-/// is its second character.
-fn unquote(value: &str) -> String {
-    if let Some(inner) = value
-        .strip_prefix('"')
-        .map(|rest| rest.strip_suffix('"').unwrap_or(rest))
-    {
-        let mut out = String::new();
-        let mut characters = inner.chars();
-        while let Some(character) = characters.next() {
-            match character {
-                '\\' => out.extend(characters.next()),
-                other => out.push(other),
-            }
+/// is its second character. A quoted string that is never closed (the last
+/// quote is escaped, or there is none) is no value at all.
+fn unquote(value: &str) -> Option<String> {
+    let Some(inner) = value.strip_prefix('"') else {
+        return Some(value.trim_matches('\'').trim().to_owned());
+    };
+    let mut out = String::new();
+    let mut characters = inner.chars();
+    loop {
+        match characters.next()? {
+            '"' => break,
+            '\\' => out.push(characters.next()?),
+            other => out.push(other),
         }
-        out.trim().to_owned()
-    } else {
-        value.trim_matches('\'').trim().to_owned()
     }
+    Some(out.trim().to_owned())
 }
 
 /// The encoding the `charset` parameter of `content_type` names, if it names
@@ -238,6 +239,17 @@ mod tests {
         assert_eq!(
             decode_body("café".as_bytes(), "text/html; t=\"open; charset=latin1"),
             "café"
+        );
+        // A quoted value whose closing quote is escaped, or that ends in a
+        // backslash, is never closed: it names no charset.
+        for value in ["\"windows-1252\\\"", "\"windows-1252\\", "\"windows-1252"] {
+            let header = format!("text/html; charset={value}");
+            assert_eq!(decode_body("café".as_bytes(), &header), "café", "{header}");
+        }
+        // An explicit UTF-8 label survives on the sniffed-HTML route.
+        assert_eq!(
+            html_type_keeping_charset("application/octet-stream; charset=utf-8"),
+            "text/html; charset=UTF-8"
         );
     }
 

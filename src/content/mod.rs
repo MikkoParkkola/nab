@@ -347,7 +347,7 @@ mod tests {
         let router = ContentRouter::new();
         let html = b"<!doctype html><html><body><p>caf\xE9 \x93quoted\x94 words</p></body></html>";
         let result = router
-            .convert(html, "application/octet-stream; charset=windows-1252")
+            .convert(html, "application/octet-stream; charset=latin1")
             .unwrap();
         assert!(
             result.markdown.contains("café \u{201c}quoted\u{201d}"),
