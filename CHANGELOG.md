@@ -197,6 +197,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
   proposed for the next breaking release (MIK-11423).
 
+### Removed
+
+- **Breaking, library:** the remote diarization and frame-analysis route is gone.
+  `Diarizer::new` and `VisionAnalyzer::new` no longer take a host
+  (`Diarizer::new()`, `VisionAnalyzer::new(backend)`), and
+  `nab::analyze::PipelineConfig` has no `dgx_host` field. The remote code copied
+  media to a shared host with `scp` under a name built from nab's process id,
+  which another user of that host could guess, and its vision half could not work
+  (its script broke under the remote shell's quoting). Nothing in nab called it
+  (MIK-11454).
+- **Breaking, command line:** `nab analyze --dgx`. The flag was documented as
+  reserved and did nothing; it is now refused as an unknown argument, and the
+  `analyze` help and manual page no longer mention DGX offloading.
+
 ### Fixed
 
 - `nab submit --field` no longer has the short name `-f`. In `nab submit`, `-f`
@@ -307,6 +321,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when a read fails midway. The Python
   route now keeps the `HttpOnly` flag on cookies written by `browser_cookie3`
   (MIK-11441).
+- The image-text (OCR) cache no longer falls back to the fixed path
+  `/tmp/nab-ocr-cache` when nab cannot find a home or data directory, a name
+  another local user of a shared machine could create first. In that case the
+  default enricher (`FetchOcrEnricher::default()` and `with_max`) now runs
+  without an OCR cache and recognises each image again on
+  every fetch; `FetchOcrEnricher::new()` still returns an error. Cache files
+  written from now on are created through a temp file with a random name, not
+  one built from the process id, and on Unix are readable by their owner only;
+  files already in the cache keep their permissions (MIK-11454).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an

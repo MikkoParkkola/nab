@@ -1,0 +1,28 @@
+//! MIK-11454: the `--dgx` flag of `nab analyze` was removed together with the remote
+//! diarize and vision route. It did nothing (it was documented as reserved), so
+//! accepting it only misled; it is now an unknown argument.
+
+#![allow(deprecated)] // cargo_bin deprecation — replacement not yet stable
+
+mod common;
+
+use common::nab;
+use predicates::prelude::*;
+
+#[test]
+fn analyze_refuses_the_removed_dgx_flag() {
+    nab()
+        .args(["analyze", "talk.wav", "--dgx"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unexpected argument '--dgx'"));
+}
+
+#[test]
+fn analyze_help_no_longer_mentions_dgx_offload() {
+    nab()
+        .args(["analyze", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("DGX").not());
+}
