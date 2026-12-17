@@ -1458,14 +1458,57 @@ mod tests {
         }
     }
 
+    /// A SOCKS5 server for one connection that answers the greeting, reads the
+    /// CONNECT request and sends back the destination host it was asked for
+    /// (the name, when the client sent a name), then refuses the connection.
+    fn socks_that_reports_the_host(
+        listener: std::net::TcpListener,
+    ) -> std::sync::mpsc::Receiver<String> {
+        use std::io::{Read, Write};
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut head = [0_u8; 2];
+            let mut methods = [0_u8; 255];
+            if stream.read_exact(&mut head).is_err()
+                || stream
+                    .read_exact(&mut methods[..usize::from(head[1])])
+                    .is_err()
+                || stream.write_all(&[5, 0]).is_err()
+            {
+                return;
+            }
+            let mut request = [0_u8; 4];
+            if stream.read_exact(&mut request).is_err() {
+                return;
+            }
+            let host = if request[3] == 3 {
+                let mut len = [0_u8; 1];
+                let mut name = [0_u8; 255];
+                if stream.read_exact(&mut len).is_err()
+                    || stream.read_exact(&mut name[..usize::from(len[0])]).is_err()
+                {
+                    return;
+                }
+                String::from_utf8_lossy(&name[..usize::from(len[0])]).into_owned()
+            } else {
+                format!("address type {}", request[3])
+            };
+            let _ = send.send(host);
+            let _ = stream.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        });
+        receive
+    }
+
     #[tokio::test]
     async fn a_login_hop_through_tor_checks_literals_and_resolves_no_name() {
-        // Tor resolves names itself: a private literal is refused, a name is
-        // not looked up here (nothing listens at the SOCKS port, so the hop
-        // then fails to connect, not to approve).
+        // Tor resolves names itself: a private literal is refused here, a name
+        // is not looked up here but handed to the SOCKS proxy as a name.
         let socks = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let socks_url = format!("socks5h://{}", socks.local_addr().unwrap());
-        drop(socks);
+        let handed_over = socks_that_reports_the_host(socks);
         let client = AcceleratedClient::new_guarded_tor_at(
             crate::ssrf::SsrfPolicy::deny_all(),
             crate::http_client::Redirects::Follow,
@@ -1485,6 +1528,11 @@ mod tests {
         );
         let named = login_hop_error(&client, "http://onion.mik11427.test/session").await;
         assert!(!format!("{named:#}").contains("denied"), "{named:#}");
+        assert_eq!(
+            handed_over.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok("onion.mik11427.test".to_owned()),
+            "the SOCKS proxy was handed the name"
+        );
         assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 

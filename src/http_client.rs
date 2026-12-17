@@ -134,9 +134,13 @@ impl HopGuard {
             NameCheck::LiteralsOnly => {
                 Arc::new(move |url: &Url, _: Option<&PreLookup>| literals_only(url, &policy))
             }
-            _ => Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
-                session_approval(url, &policy, lookup)
-            }),
+            // Every other route approves on a prepared answer or a lookup made
+            // here; a new variant must decide, not inherit this arm.
+            NameCheck::Resolver | NameCheck::ResolveHere | NameCheck::Environment(_) => {
+                Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
+                    session_approval(url, &policy, lookup)
+                })
+            }
         };
         Self {
             approve,
