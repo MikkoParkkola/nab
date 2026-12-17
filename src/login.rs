@@ -38,7 +38,9 @@ impl LoginFlow {
             client,
             one_password,
             login: None,
-            cookie_header,
+            // A header with no name=value pair is no session: it is dropped
+            // here, so nothing is imported or replayed for it.
+            cookie_header: cookie_header.filter(|header| ensure_cookie_pair(header).is_ok()),
             #[cfg(feature = "browser")]
             use_browser: false,
         }
@@ -99,7 +101,8 @@ impl LoginFlow {
         // Step 1: Fetch the login page on the checked transport. Once any hop
         // of the flow is HTTPS, secrets never go over HTTP.
         debug!("Fetching login page...");
-        let (response, transport) = fetch_login_page(&self.client, url).await?;
+        let page = fetch_checked(&self.client, url, RedirectScope::AnyOrigin).await?;
+        let (response, transport) = (page.response, page.transport);
         let page_url = response.url().to_string();
         let page_html = response.text().await?;
 
@@ -499,38 +502,128 @@ impl LoginFlow {
     }
 
     /// Fallback: use the supplied cookies to access the target URL directly,
-    /// on the same checked transport as the login page. They are in the
-    /// client's cookie store (see [`Self::join_supplied_cookies`]), which
-    /// sends them along with any cookie the site set on the first request.
+    /// on the same checked transport as the login page (see
+    /// [`Self::replay_session`], the one place a replay is judged). The
+    /// supplied cookies are already in the client's store
+    /// ([`Self::join_supplied_cookies`] ran when the flow started), together
+    /// with whatever the site rotated since: they are not seeded again.
     async fn cookie_auth_fallback(&self, url: &str) -> Result<LoginResult> {
-        self.cookie_header
-            .as_ref()
+        let cookies = self
+            .cookie_header
+            .as_deref()
             .context("No browser cookies available for fallback")?;
+        ensure_cookie_pair(cookies)?;
+        self.replay_session(url).await
+    }
 
-        let (response, _) = fetch_login_page(&self.client, url).await?;
+    /// Put the browser's `cookies` (a `Cookie:` header value) in the client's
+    /// store for `url`, then replay them ([`Self::replay_session`]). Seeded
+    /// here, once, because this is where the browser's cookies enter the
+    /// flow. Fails, before anything is sent, when the header holds no
+    /// `name=value` pair: nothing would be replayed, and a public page must not
+    /// pass for a login.
+    #[cfg(any(feature = "browser", test))]
+    async fn replay_cookies(&self, url: &str, cookies: &str) -> Result<LoginResult> {
+        ensure_cookie_pair(cookies)?;
+        self.client.ensure_can_submit_credentials()?;
+        let start = url::Url::parse(url).context("Invalid login URL")?;
+        self.client.add_cookies(cookies, &start);
+        self.replay_session(url).await
+    }
 
+    /// Fetch `url` with the session cookies already in the client's store and
+    /// judge the page: the one replay of a session, for the cookie fallback
+    /// and the browser login alike.
+    ///
+    /// The page is fetched on the checked transport of the login: every hop is
+    /// approved under the client's own SSRF policy, and pinned to the approved
+    /// address unless a proxy carries the request (then the proxy resolves the
+    /// name and enforces the destination). A client nab did not build is
+    /// refused before anything is sent. A redirect that leaves the origin of
+    /// `url` is not followed: the cookie rules look at hosts and paths, never
+    /// ports, so following it could send the session to another service. The
+    /// result is `success: false`, naming the status, when the page is not a
+    /// 2xx, cannot be read or is too large to check, the chain left the origin
+    /// (nothing was verified), or the page still shows a login form, CAPTCHA,
+    /// MFA challenge or a login path.
+    async fn replay_session(&self, url: &str) -> Result<LoginResult> {
+        self.client.ensure_can_submit_credentials()?;
+        // A hop with no session cookie to send (none was supplied, or the site
+        // removed it) is not sent: no request goes out without the session,
+        // and a public page can never pass for a login.
+        let fetched = match fetch_checked(&self.client, url, RedirectScope::SameOriginOnly).await {
+            Ok(fetched) => fetched,
+            Err(error) if error.downcast_ref::<NoSessionCookie>().is_some() => {
+                return Ok(LoginResult {
+                    success: false,
+                    final_url: url.to_owned(),
+                    body: String::new(),
+                    message: "Login rejected: no session cookie is left to replay for this page"
+                        .to_owned(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let (response, left_origin) = (fetched.response, fetched.left_origin);
         let final_url = response.url().to_string();
         let status = response.status();
-        let body = response.text().await?;
+        let rejected = |body: String, reason: &str| LoginResult {
+            success: false,
+            final_url: final_url.clone(),
+            body,
+            message: format!("Login rejected: the site answered {status}{reason}"),
+        };
+        // The status decides before the body is read: a stalled or huge error
+        // body cannot change the answer.
+        if !status.is_success() && !left_origin {
+            return Ok(rejected(String::new(), ""));
+        }
+        // A chain that left the origin was not followed: the cookies did not go
+        // there, so nothing was verified, whatever the page there says.
+        if left_origin {
+            return Ok(rejected(
+                String::new(),
+                ", and redirected to another origin, so the session was not verified",
+            ));
+        }
+        let Ok((bytes, truncated)) =
+            crate::http_client::read_body_capped(response, crate::ssrf::DEFAULT_MAX_BODY_SIZE)
+                .await
+        else {
+            return Ok(rejected(
+                String::new(),
+                ", and the page could not be read to the end",
+            ));
+        };
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        if truncated {
+            return Ok(rejected(
+                body,
+                ", and the page was too large to check for a login form",
+            ));
+        }
 
         // The same checks as a form login: a 2xx page that shows no login
         // form, CAPTCHA or MFA challenge, at a URL that is not a login page.
-        let lower_url = final_url.to_lowercase();
-        let success = ensure_accepted(status, &body).is_ok()
-            && Self::detect_captcha(&body).is_none()
-            && !Self::detect_mfa_required(&body)
-            && !lower_url.contains("login")
-            && !lower_url.contains("signin");
-
+        let reason = if ensure_accepted(status, &body).is_err() {
+            Some(", and showed the login form again")
+        } else if Self::detect_captcha(&body).is_some() {
+            Some(", and showed a CAPTCHA")
+        } else if Self::detect_mfa_required(&body) {
+            Some(", and asked for a second factor")
+        } else if is_login_path(&final_url) {
+            Some(", and the page it ended on is a login page")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Ok(rejected(body, reason));
+        }
         Ok(LoginResult {
-            success,
+            success: true,
             final_url,
             body,
-            message: if success {
-                "Authenticated via browser cookies".to_string()
-            } else {
-                "Cookie auth attempted but session may be expired".to_string()
-            },
+            message: "Authenticated via browser cookies".to_string(),
         })
     }
 
@@ -551,6 +644,10 @@ impl LoginFlow {
     async fn browser_login(&self, url: &str) -> Result<LoginResult> {
         use crate::browser::BrowserLogin;
 
+        // Before the browser is touched: a login the replay cannot carry must
+        // not cost the user a login in Chrome.
+        ensure_https_for_replay(url)?;
+        self.client.ensure_can_submit_credentials()?;
         info!("Starting browser-based login");
 
         // Connect to running Chrome instance
@@ -572,23 +669,7 @@ impl LoginFlow {
         let cookie_header = BrowserLogin::cookies_to_header(&cookies);
 
         // Fetch the page with the authenticated session
-        let response = self
-            .client
-            .inner()
-            .get(url)
-            .header("Cookie", &cookie_header)
-            .send()
-            .await?;
-
-        let final_url = response.url().to_string();
-        let body = response.text().await?;
-
-        Ok(LoginResult {
-            success: true,
-            final_url,
-            body,
-            message: "Browser login successful".to_string(),
-        })
+        self.replay_cookies(url, &cookie_header).await
     }
 }
 
@@ -746,8 +827,49 @@ pub fn login_needs_saved_login(error: &anyhow::Error) -> bool {
         .any(<dyn std::error::Error>::is::<NoSavedLogin>)
 }
 
+/// Fails unless the `Cookie:` header value holds at least one `name=value`
+/// pair: with none, nothing would be replayed.
+fn ensure_cookie_pair(cookies: &str) -> Result<()> {
+    let has_pair = cookies
+        .split(';')
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(name, _)| !name.trim().is_empty());
+    if has_pair {
+        return Ok(());
+    }
+    anyhow::bail!("No usable cookie to replay: the cookie header holds no name=value pair")
+}
+
+/// Whether a path segment of `url` is a login page: `login` or `signin`, or a
+/// name that starts with one (`login.php`). The host and the query do not
+/// count: `login.example` is a site, and `?next=/login` a parameter.
+fn is_login_path(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.path_segments().is_some_and(|mut segments| {
+        segments.any(|segment| {
+            let segment = segment.to_ascii_lowercase();
+            segment.starts_with("login") || segment.starts_with("signin")
+        })
+    })
+}
+
 fn is_https(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|u| u.scheme() == "https")
+}
+
+/// The browser's session cookies are replayed only to an https login URL:
+/// refused before the browser is touched.
+#[cfg(any(feature = "browser", test))]
+fn ensure_https_for_replay(url: &str) -> Result<()> {
+    if is_https(url) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "Refusing to use the browser's session cookies: the login URL must be https, \
+         so the cookies are never sent over plain HTTP"
+    )
 }
 
 /// Where a secret-bearing form goes: the page the login started on, the
@@ -841,7 +963,7 @@ pub async fn login_with_password(
 }
 
 mod secret_post;
-use secret_post::{fetch_login_page, post_secret};
+use secret_post::{NoSessionCookie, RedirectScope, fetch_checked, post_secret};
 
 /// The login a lookup with no user confirmation may use: the first one saved
 /// for exactly the visited host. A parent-domain login reaches the flow only
@@ -1726,6 +1848,400 @@ mod tests {
             ("/login", page_setting_cookie("csrf=t1; Path=/", LOGIN_FORM)),
             ("/session", page("<p>Welcome</p>")),
         ]
+    }
+
+    fn reply_with_status(status: &str, html: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{html}",
+            html.len()
+        )
+    }
+
+    /// The replay of the browser's cookies (MIK-11414): `url` is fetched on a
+    /// client that can carry credentials, with `sid=abc` as the browser's cookie.
+    async fn replayed(
+        routes: Vec<(&'static str, String)>,
+        path: &str,
+    ) -> (LoginResult, Vec<String>) {
+        let (port, server) = record_heads(routes).await;
+        let url = format!("http://127.0.0.1:{port}{path}");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let result = flow_using(&url, client, None)
+            .replay_cookies(&url, "sid=abc")
+            .await
+            .unwrap();
+        (result, server.await.unwrap())
+    }
+
+    /// MIK-11414.REP.1: the browser's cookies go only to an https login URL.
+    #[test]
+    fn the_browser_cookies_are_replayed_only_to_an_https_url() {
+        assert!(ensure_https_for_replay("https://site.example/login").is_ok());
+        for url in [
+            "http://site.example/login",
+            "ftp://site.example/",
+            "not a url",
+        ] {
+            let error = ensure_https_for_replay(url).expect_err(url);
+            assert!(error.to_string().contains("https"), "{url}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replay_answered_with_a_page_that_needs_no_login_is_a_success() {
+        let routes = vec![("/home", page("<p>Welcome back</p>"))];
+        let (result, heads) = replayed(routes, "/home").await;
+        assert!(result.success, "{}", result.message);
+        assert_eq!(sent_cookies(&heads[0]), ["sid=abc"]);
+    }
+
+    /// MIK-11414.REP.2: an error status is a failed login, named in the
+    /// message, and its body is not read.
+    #[tokio::test]
+    async fn a_replay_answered_with_an_error_status_is_not_a_login() {
+        for status in ["403 Forbidden", "500 Internal Server Error"] {
+            let routes = vec![("/home", reply_with_status(status, "<p>Welcome back</p>"))];
+            let (result, _) = replayed(routes, "/home").await;
+            assert!(!result.success, "{status}: {}", result.message);
+            let code = status.split(' ').next().unwrap();
+            assert!(
+                result.message.contains(code),
+                "{status}: {}",
+                result.message
+            );
+            assert!(result.body.is_empty(), "{status}: the body was read");
+        }
+    }
+
+    /// MIK-11414.REP.2: a 2xx page that still shows the login form is not a
+    /// login either, and the message still names the status.
+    #[tokio::test]
+    async fn a_replay_that_shows_the_login_form_again_is_not_a_login() {
+        let routes = vec![("/home", page(LOGIN_FORM))];
+        let (result, _) = replayed(routes, "/home").await;
+        assert!(!result.success, "{}", result.message);
+        assert!(result.message.contains("200"), "{}", result.message);
+    }
+
+    /// A redirect to another origin is not followed at all: the page it ends
+    /// on proves nothing about the session, and no request reaches it.
+    #[tokio::test]
+    async fn a_replay_that_ends_on_another_origin_is_not_a_login() {
+        // Another origin: the same host on another port.
+        let (other_port, other) =
+            record_heads(vec![("/public", page("<p>A public page</p>"))]).await;
+        let elsewhere = format!("http://127.0.0.1:{other_port}/public");
+        let routes = vec![("/home", redirect("302 Found", &elsewhere))];
+        let (result, _) = replayed(routes, "/home").await;
+        let heads = other.await.unwrap();
+        assert!(!result.success, "{}", result.message);
+        assert!(result.message.contains("302"), "{}", result.message);
+        assert!(heads.is_empty(), "the redirect was followed: {heads:?}");
+    }
+
+    /// A page larger than the cap cannot be checked for a login form: the
+    /// answer is inconclusive, so not a login. The cap is the fetch cap.
+    #[tokio::test]
+    async fn a_replay_page_over_the_cap_is_not_accepted() {
+        let big = "a".repeat(crate::ssrf::DEFAULT_MAX_BODY_SIZE + 1);
+        let routes = vec![("/home", page(&format!("<p>{big}</p>")))];
+        let (result, _) = replayed(routes, "/home").await;
+        assert!(!result.success, "{}", result.message);
+        assert!(result.message.contains("200"), "{}", result.message);
+    }
+
+    /// The cap is the shared fetch cap, not a smaller number of its own: a
+    /// 3 MiB page is read and judged.
+    #[tokio::test]
+    async fn a_replay_page_under_the_fetch_cap_is_read_and_judged() {
+        let big = "a".repeat(3 * 1024 * 1024);
+        let routes = vec![("/home", page(&format!("<p>{big}</p>")))];
+        let (result, _) = replayed(routes, "/home").await;
+        assert!(result.success, "{}", result.message);
+    }
+
+    /// The same host on another port is another origin: the cookies do not go
+    /// there, whatever the cookie rules say about ports.
+    #[tokio::test]
+    async fn a_replay_redirected_to_another_port_of_the_host_sends_no_cookie_there() {
+        let (other_port, other) =
+            record_heads(vec![("/home", page("<p>Another service</p>"))]).await;
+        let elsewhere = format!("http://127.0.0.1:{other_port}/home");
+        let routes = vec![("/home", redirect("302 Found", &elsewhere))];
+        let (result, _) = replayed(routes, "/home").await;
+        let heads = other.await.unwrap();
+        assert!(!result.success, "{}", result.message);
+        assert!(heads.is_empty(), "the other port was contacted: {heads:?}");
+    }
+
+    /// Nothing usable to replay: no request is made, so a public page cannot
+    /// pass for a login.
+    #[tokio::test]
+    async fn a_replay_with_no_cookie_pair_is_refused_before_any_request() {
+        for cookies in ["", "   ", "junk", "; ;"] {
+            let (port, server) = record_heads(vec![("/home", page("<p>Public</p>"))]).await;
+            let url = format!("http://127.0.0.1:{port}/home");
+            let client = AcceleratedClient::new_http1_only().unwrap();
+            let result = flow_using(&url, client, None)
+                .replay_cookies(&url, cookies)
+                .await;
+            let heads = server.await.unwrap();
+            assert!(result.is_err(), "{cookies:?} was replayed");
+            assert!(
+                heads.is_empty(),
+                "{cookies:?}: a request was made: {heads:?}"
+            );
+        }
+    }
+
+    /// A cookie the site rotated on the first request is not undone by the
+    /// fallback: the supplied header is seeded once.
+    #[tokio::test]
+    async fn the_cookie_fallback_keeps_a_cookie_the_page_rotated() {
+        let routes = vec![("/app", page_setting_cookie("seed=2; Path=/", "<p>Home</p>"))];
+        let (port, server) = record_heads(routes).await;
+        let url = format!("http://127.0.0.1:{port}/app");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(sent_cookies(&heads[1]), ["seed=2"], "{heads:?}");
+        assert!(result.unwrap().success);
+    }
+
+    /// `login` in a URL's host or query is not a login page; a path segment is.
+    #[tokio::test]
+    async fn only_a_login_path_makes_the_final_url_a_login_page() {
+        let page_ok = page("<p>Welcome back</p>");
+        for path in ["/home?next=%2Flogin", "/home?signin=1"] {
+            let routes = vec![(path_route(path), page_ok.clone())];
+            let (result, _) = replayed(routes, path).await;
+            assert!(result.success, "{path}: {}", result.message);
+        }
+        for path in ["/login", "/signin", "/login.php"] {
+            let routes = vec![(path_route(path), page_ok.clone())];
+            let (result, _) = replayed(routes, path).await;
+            assert!(!result.success, "{path}: {}", result.message);
+            assert!(result.message.contains("200"), "{path}: {}", result.message);
+        }
+    }
+
+    /// A route key for `record_heads`: the request target as written.
+    fn path_route(path: &str) -> &'static str {
+        Box::leak(path.to_owned().into_boxed_str())
+    }
+
+    /// Serves `bytes` to the first client, then holds the connection open for
+    /// `hold` (a body that never finishes) before closing it.
+    async fn serve_raw(bytes: Vec<u8>, hold: std::time::Duration) -> u16 {
+        use tokio::io::AsyncWriteExt;
+        let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let port = socket.local_addr().expect("local address").port();
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = socket.accept().await else {
+                return;
+            };
+            let _ = crate::tls::tests::read_request(&mut stream, hold).await;
+            let _ = stream.write_all(&bytes).await;
+            tokio::time::sleep(hold).await;
+        });
+        port
+    }
+
+    /// An error status is final before its body is read: a body that never
+    /// arrives cannot hold the replay.
+    #[tokio::test]
+    async fn a_stalled_error_body_does_not_hold_the_replay() {
+        let head = "HTTP/1.1 403 Forbidden\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n";
+        let port = serve_raw(head.as_bytes().to_vec(), std::time::Duration::from_secs(20)).await;
+        let url = format!("http://127.0.0.1:{port}/home");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let flow = flow_using(&url, client, None);
+        let replay = flow.replay_cookies(&url, "sid=abc");
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), replay)
+            .await
+            .expect("the replay waited for the error body")
+            .unwrap();
+        assert!(
+            !result.success && result.message.contains("403"),
+            "{}",
+            result.message
+        );
+    }
+
+    /// A body that breaks off after a 2xx is a rejection naming the status,
+    /// not a transport error without one.
+    #[tokio::test]
+    async fn a_page_that_breaks_off_after_a_2xx_is_a_rejection_naming_the_status() {
+        let cut = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 1000\r\n\
+                   Connection: close\r\n\r\n<p>cut";
+        let port = serve_raw(cut.as_bytes().to_vec(), std::time::Duration::ZERO).await;
+        let url = format!("http://127.0.0.1:{port}/home");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+        let result = flow_using(&url, client, None)
+            .replay_cookies(&url, "sid=abc")
+            .await
+            .expect("a read failure is a rejection, not an error");
+        assert!(
+            !result.success && result.message.contains("200"),
+            "{}",
+            result.message
+        );
+    }
+
+    /// Over TLS (the login tests' own fixture): the browser's cookie reaches
+    /// an https login origin and the page it answers is a login.
+    #[tokio::test]
+    async fn a_replay_over_https_sends_the_cookie_and_accepts_a_page_without_a_form() {
+        let (port, builder, server) =
+            crate::tls::tests::https_login_server(page("<p>Welcome back</p>")).await;
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+        let url = format!("https://localhost:{port}/home");
+        let flow = flow_using(&url, client, None);
+
+        // The test does not seed the store: `replay_cookies` must.
+        let result = flow.replay_cookies(&url, "sid=abc").await.unwrap();
+
+        let (head, _) = server.await.unwrap();
+        assert_eq!(sent_cookies(&head), ["sid=abc"], "{head}");
+        assert!(result.success, "{}", result.message);
+    }
+
+    /// A same-origin redirect over TLS is followed and still carries the cookie.
+    #[tokio::test]
+    async fn a_replay_follows_a_same_origin_redirect_over_https_with_the_cookie() {
+        let hop = "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\
+                   Connection: close\r\n\r\n";
+        let ok = page("<p>Welcome back</p>");
+        let (port, builder, server) = crate::tls::tests::https_login_server_sequence(
+            std::time::Duration::ZERO,
+            vec![hop.to_owned(), ok],
+        )
+        .await;
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+        let url = format!("https://localhost:{port}/home");
+
+        let result = flow_using(&url, client, None)
+            .replay_cookies(&url, "sid=abc")
+            .await
+            .unwrap();
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        for (head, _) in &seen {
+            assert_eq!(sent_cookies(head), ["sid=abc"], "{head}");
+        }
+        assert!(result.success, "{}", result.message);
+    }
+
+    /// A same-origin redirect over TLS deletes the only cookie, then a public
+    /// page answers: no request goes out without the session, so the page
+    /// never gets to declare a login.
+    #[tokio::test]
+    async fn a_redirect_that_deletes_the_only_cookie_is_followed_by_no_request() {
+        let hop = "HTTP/1.1 302 Found\r\nLocation: /next\r\n\
+                   Set-Cookie: sid=; Max-Age=0; Path=/; Secure\r\n\
+                   Content-Length: 0\r\nConnection: close\r\n\r\n";
+        let public = page("<p>A public page</p>");
+        let (port, builder, server) = crate::tls::tests::https_login_server_sequence(
+            std::time::Duration::ZERO,
+            vec![hop.to_owned(), public],
+        )
+        .await;
+        let client = AcceleratedClient::from_test_builder(builder).unwrap();
+        let url = format!("https://localhost:{port}/home");
+
+        let result = flow_using(&url, client, None)
+            .replay_cookies(&url, "sid=abc")
+            .await
+            .unwrap();
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 1, "a cookieless request went out: {seen:?}");
+        assert!(!result.success, "{}", result.message);
+    }
+
+    /// The site deleted the supplied cookie on the first request: nothing is
+    /// left to replay, so no replay is sent and a public page cannot pass for
+    /// a login.
+    #[tokio::test]
+    async fn a_public_page_after_the_site_deleted_the_cookie_is_not_a_login() {
+        let gone = page_setting_cookie("seed=; Max-Age=0; Path=/", "<p>A public page</p>");
+        let (port, server) = record_heads(vec![("/app", gone)]).await;
+        let url = format!("http://127.0.0.1:{port}/app");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = flow_using(&url, client, Some("seed=1")).login(&url).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(
+            heads.len(),
+            1,
+            "a replay went out without a cookie: {heads:?}"
+        );
+        assert!(!result.unwrap().success);
+    }
+
+    /// A header with no cookie pair never counts as a session: the flow makes
+    /// no replay, and the login page request carries no Cookie header.
+    #[tokio::test]
+    async fn a_header_with_no_cookie_pair_is_no_session_for_the_login_flow() {
+        let (port, server) = record_heads(vec![("/app", page("<p>No form</p>"))]).await;
+        let url = format!("http://127.0.0.1:{port}/app");
+        let client = AcceleratedClient::new_http1_only().unwrap();
+
+        let result = flow_using(&url, client, Some("junk")).login(&url).await;
+
+        let heads = server.await.unwrap();
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!(sent_cookies(&heads[0]).is_empty(), "{heads:?}");
+        assert!(result.is_err(), "no session and no form must not log in");
+    }
+
+    /// Through the login entry point: a client that cannot replay is refused
+    /// before any attempt to reach Chrome (the error is about the client, and
+    /// says nothing of a missing Chrome, which a later check would hit first).
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn the_browser_login_refuses_an_unsupported_client_before_it_reaches_for_chrome() {
+        let supplied = crate::tls::reqwest_builder(crate::tls::Alpn::Http1)
+            .build()
+            .unwrap();
+        let opaque = AcceleratedClient::from_client(supplied).unwrap();
+        let url = "https://login.example.com/signin";
+        let flow = flow_using(url, opaque, None).with_browser(true);
+
+        let error = flow
+            .login(url)
+            .await
+            .expect_err("an opaque client cannot replay");
+
+        let text = format!("{error:#}");
+        assert!(text.contains("cannot submit credentials"), "{text}");
+        assert!(!text.contains("Chrome"), "{text}");
+    }
+
+    /// The capability check comes before the browser is started: an opaque
+    /// client must not cost the user a login in Chrome.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_browser_login_checks_the_client_before_it_starts_the_browser() {
+        let source = include_str!("login.rs");
+        let body = &source[source
+            .find("async fn browser_login")
+            .expect("browser_login")..];
+        let check = body.find("ensure_can_submit_credentials").expect("check");
+        let start = body.find("BrowserLogin::connect").expect("connect");
+        assert!(
+            check < start,
+            "the client is checked after Chrome is started"
+        );
+        assert!(body.find("ensure_https_for_replay").expect("https") < start);
     }
 
     #[tokio::test]

@@ -12,7 +12,7 @@ use std::collections::hash_map::Entry;
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
-use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Method, Response, StatusCode};
 use url::Url;
 
@@ -85,37 +85,100 @@ pub(super) async fn post_secret(
     anyhow::bail!("Too many redirects while submitting credentials")
 }
 
-/// GET the login page at `url`, following redirects here, on the same
-/// redirect-free clients as [`post_secret`]: for a named session every hop,
-/// the first included, is approved under the SSRF policy and pinned to the
-/// approved address, and the session's cookie store is used throughout.
-/// Returns the final response and the transport after every hop, so an HTTPS
-/// hop anywhere on the way keeps the secrets on HTTPS.
+/// Which redirects a checked GET follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RedirectScope {
+    /// Any redirect: a login page may pass through single sign-on hops.
+    AnyOrigin,
+    /// Only redirects that stay on the origin of the first URL. A redirect to
+    /// another origin is NOT sent: the cookie rules look at hosts and paths,
+    /// never ports or schemes beyond `Secure`, so following it could hand a
+    /// session to another service.
+    SameOriginOnly,
+}
+
+/// What a checked GET ended on.
+pub(super) struct Fetched {
+    /// The last response (the redirect itself when the chain was stopped).
+    pub(super) response: Response,
+    /// The transport after every hop, so an HTTPS hop anywhere on the way
+    /// keeps the secrets on HTTPS.
+    pub(super) transport: SecretTransport,
+    /// The chain stopped because the next hop left the origin
+    /// ([`RedirectScope::SameOriginOnly`] only).
+    pub(super) left_origin: bool,
+}
+
+/// A [`RedirectScope::SameOriginOnly`] fetch found no cookie to send to a hop
+/// (none was supplied, or the site removed or expired it): nothing is sent to
+/// that hop, because an answer that did not carry the session proves nothing.
+#[derive(Debug)]
+pub(super) struct NoSessionCookie;
+
+impl std::fmt::Display for NoSessionCookie {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no session cookie is left to send")
+    }
+}
+
+impl std::error::Error for NoSessionCookie {}
+
+/// GET `url` on the same redirect-free clients as [`post_secret`], following
+/// redirects here as `scope` says: for a named session every hop, the first
+/// included, is approved under the SSRF policy and pinned to the approved
+/// address, and the session's cookie store is used throughout. The one
+/// traversal of the login page fetch and the session replay.
+///
+/// A session replay ([`RedirectScope::SameOriginOnly`]) reads its `Cookie`
+/// header from the store once per hop, after the hop is approved, and sends
+/// exactly that value: the store is not read again when the request goes out,
+/// so a cookie that expires in between cannot leave a cookieless request that
+/// still counts. A hop with no cookie is not sent ([`NoSessionCookie`]).
 ///
 /// # Errors
 ///
 /// Fails, before anything is sent, for a client that cannot submit
 /// credentials; and when a hop is denied by the SSRF policy, a request fails
 /// or there are too many hops.
-pub(super) async fn fetch_login_page(
+pub(super) async fn fetch_checked(
     client: &AcceleratedClient,
     url: &str,
-) -> Result<(Response, SecretTransport)> {
+    scope: RedirectScope,
+) -> Result<Fetched> {
     let mut hops = HopClients::new(client.secret_post_client()?);
-    let mut url = Url::parse(url).context("Invalid login URL")?;
+    let start = Url::parse(url).context("Invalid login URL")?;
+    let mut url = start.clone();
     let mut transport = SecretTransport::AnyScheme;
     for _ in 0..MAX_SECRET_REDIRECTS {
         transport = transport.after(url.as_str());
-        let (client, resolved) = hops.for_url(&url)?;
-        let response = client.get(url.as_str()).send().await.map_err(|error| {
+        let (hop, resolved) = hops.for_url(&url)?;
+        let mut request = hop.get(url.as_str());
+        if scope == RedirectScope::SameOriginOnly {
+            // Picked once, after the approval; an explicit header is used
+            // as it is (the HTTP client adds the store's cookies only when
+            // none is set).
+            let cookie = client
+                .cookie_header_for(&url)
+                .ok_or_else(|| anyhow::Error::new(NoSessionCookie))?;
+            request = request.header(COOKIE, cookie);
+        }
+        let response = request.send().await.map_err(|error| {
             connect_context(error, resolved, url.host_str().unwrap_or_default())
         })?;
-        let Some(next) = next_hop(&url, &response) else {
-            return Ok((response, transport));
+        let fetched = |response, left_origin| Fetched {
+            response,
+            transport,
+            left_origin,
         };
+        let Some(next) = next_hop(&url, &response) else {
+            return Ok(fetched(response, false));
+        };
+        if scope == RedirectScope::SameOriginOnly && !same_origin(&start, &next) {
+            return Ok(fetched(response, true));
+        }
         url = next;
     }
-    anyhow::bail!("Too many redirects while fetching the login page")
+    anyhow::bail!("Too many redirects while fetching the page")
 }
 
 /// The redirect-free clients one checked request chain sends through: one

@@ -677,6 +677,30 @@ pub(crate) async fn https_login_server_after(
     impl Fn() -> reqwest::ClientBuilder,
     tokio::task::JoinHandle<(String, String)>,
 ) {
+    let (port, builder, requests) = https_login_server_sequence(delay, vec![reply]).await;
+    let first = tokio::spawn(async move {
+        requests
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+    });
+    (port, builder, first)
+}
+
+/// [`https_login_server_after`] for a run of requests: the n-th connection
+/// is answered with the n-th reply (replies should say `Connection: close`).
+/// The handle returns the head and body of every request it got, in order,
+/// and stops at the first client that does not come within 5 s.
+pub(crate) async fn https_login_server_sequence(
+    delay: Duration,
+    replies: Vec<String>,
+) -> (
+    u16,
+    impl Fn() -> reqwest::ClientBuilder,
+    tokio::task::JoinHandle<Vec<(String, String)>>,
+) {
     use tokio::io::AsyncWriteExt;
 
     let pki = test_pki();
@@ -694,17 +718,20 @@ pub(crate) async fn https_login_server_after(
         // A client that never connects, or never finishes its request, must
         // fail the test, not hang it.
         let idle = Duration::from_secs(5);
-        let Ok(Ok((tcp, _))) = tokio::time::timeout(idle, listener.accept()).await else {
-            return (String::new(), String::new());
-        };
-        let Ok(mut tls) = acceptor.accept(tcp).await else {
-            return (String::new(), String::new());
-        };
-        let request = read_request(&mut tls, idle).await;
-        tokio::time::sleep(delay).await;
-        let _ = tls.write_all(reply.as_bytes()).await;
-        let _ = tls.shutdown().await;
-        request
+        let mut seen = Vec::new();
+        for reply in replies {
+            let Ok(Ok((tcp, _))) = tokio::time::timeout(idle, listener.accept()).await else {
+                break;
+            };
+            let Ok(mut tls) = acceptor.accept(tcp).await else {
+                break;
+            };
+            seen.push(read_request(&mut tls, idle).await);
+            tokio::time::sleep(delay).await;
+            let _ = tls.write_all(reply.as_bytes()).await;
+            let _ = tls.shutdown().await;
+        }
+        seen
     });
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let ca = pki.ca;
