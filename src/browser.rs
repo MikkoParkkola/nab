@@ -2663,6 +2663,54 @@ mod tests {
         assert!(probes.0.is_finished() && probes.1.is_finished());
     }
 
+    /// MIK-11431.LOG.1: chromiumoxide logs every command it sends, parameters
+    /// whole, at TRACE on the target `chromiumoxide::conn`. A login must not
+    /// run (and so send a credential or read a cookie) while that is on.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_login_is_refused_while_the_cdp_transport_logs_at_trace() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let error = ensure_cdp_log_is_quiet().unwrap_err().to_string();
+            assert!(error.contains("chromiumoxide::conn"), "{error}");
+            assert!(error.contains("chromiumoxide::conn=debug"), "{error}");
+        });
+    }
+
+    /// The refusal is about the transport target only: TRACE elsewhere, and
+    /// DEBUG or less for the transport, leave the login free to run.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn a_login_runs_when_only_other_targets_log_at_trace() {
+        for filter in ["info", "debug", "trace,chromiumoxide::conn=debug"] {
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(ensure_cdp_log_is_quiet().is_ok(), "{filter}");
+            });
+        }
+    }
+
+    /// The refusal text names the target and the fix and carries no value.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn the_trace_refusal_text_is_fixed() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let error = ensure_cdp_log_is_quiet().unwrap_err().to_string();
+            assert!(error.contains("TRACE"), "{error}");
+            assert!(error.contains("password"), "{error}");
+        });
+    }
+
     /// What a test tab does when the login lets go of it: it counts the closes
     /// that STARTED (so a close cancelled in flight still counts once).
     #[cfg(feature = "browser")]
