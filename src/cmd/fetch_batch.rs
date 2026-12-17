@@ -167,11 +167,8 @@ async fn fetch_one_batch_url(
     // authed render: fail the entry with the remedy, before any request to
     // the site. `--raw-html` asks for the wire response and `-X HEAD` for
     // headers only; those are fetched as is.
-    if !params.raw_html
-        && !params.method.eq_ignore_ascii_case("HEAD")
-        && nab::url_class::is_x_article_url(&url)
-    {
-        return serde_json::json!({"url": url, "error": x_article_batch_error()});
+    if let Some(error) = article_refusal(params, &url, &url) {
+        return serde_json::json!({"url": url, "error": error});
     }
 
     // The permit comes first: `--parallel` bounds every request of the run,
@@ -288,6 +285,11 @@ fn response_entry(
     params: &BatchRequestParams,
     start: Instant,
 ) -> serde_json::Value {
+    // An article that a redirect led to is as empty as one asked for by name;
+    // a raw-HTML or HEAD run is left as sent.
+    if let Some(refusal) = article_refusal(params, url, response.url.as_str()) {
+        return serde_json::json!({"url": url, "error": refusal});
+    }
     let elapsed = start.elapsed();
     let status = response.status.as_u16();
     // A header value that was not text arrives as the `<binary>` placeholder:
@@ -361,15 +363,18 @@ fn skipped_entry(url: &str, target: &str, reason: Reason) -> serde_json::Value {
     entry
 }
 
-/// Why a batch cannot read an X Article: without the `browser` feature the
-/// shared remedy; with it, the render runs one URL at a time.
-fn x_article_batch_error() -> &'static str {
-    if cfg!(feature = "browser") {
-        "X Articles need the authed browser render, which runs one URL at a time; \
-         fetch this one on its own, without --batch."
-    } else {
-        super::fetch::X_ARTICLE_NEEDS_BROWSER
+/// The refusal for a batch entry that asked for, or landed on, an X Article it
+/// cannot read, or `None`. A raw-HTML run or a HEAD request wants the wire
+/// answer as it is, so those are never refused. The words are the shared
+/// landing refusal's, so a redirect names where it went.
+fn article_refusal(params: &BatchRequestParams, requested: &str, landed: &str) -> Option<String> {
+    let wants_wire = params.raw_html || params.method.eq_ignore_ascii_case("HEAD");
+    if wants_wire {
+        return None;
     }
+    super::refuse_article_landing(requested, landed)
+        .err()
+        .map(|refusal| refusal.to_string())
 }
 
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
@@ -507,6 +512,36 @@ mod tests {
             max_output_tokens: None,
             ssrf_policy: nab::SsrfPolicy::deny_all(),
         }
+    }
+
+    /// An article entry is refused with the remedy; one that a redirect sent
+    /// to an article says where, with the origin and id only. A raw-HTML run
+    /// and a HEAD request are never refused.
+    #[test]
+    fn an_article_entry_is_refused_and_a_redirect_names_where_it_landed() {
+        let direct = "https://x.com/i/article/9";
+        let refused = article_refusal(&params(), direct, direct).expect("refused");
+        assert_eq!(refused, nab::url_class::X_ARTICLE_REMEDY);
+
+        let landed = "https://twitter.com/i/article/9?s=20&t=secret-token#frag";
+        let moved = article_refusal(&params(), "https://t.co/abc", landed).expect("refused");
+        assert!(
+            moved.starts_with(nab::url_class::X_ARTICLE_REMEDY),
+            "{moved}"
+        );
+        assert!(moved.contains("https://x.com/i/article/9"), "{moved}");
+        assert!(!moved.contains("secret-token"), "{moved}");
+
+        let mut raw = params();
+        raw.raw_html = true;
+        assert_eq!(article_refusal(&raw, direct, direct), None);
+        let mut head = params();
+        head.method = "HEAD".to_owned();
+        assert_eq!(article_refusal(&head, direct, direct), None);
+        assert_eq!(
+            article_refusal(&params(), "https://example.com/", "https://example.com/"),
+            None
+        );
     }
 
     /// A listener standing for a protected target, and whether anything

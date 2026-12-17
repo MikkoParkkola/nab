@@ -25,6 +25,17 @@ use crate::helpers::{
 use crate::structured::{FetchStructuredParams, build_fetch_structured_v2, truncate_markdown};
 use crate::tools::client::{get_client, persist_session, resolve_session};
 
+/// Whether this server may read an X Article with the operator's logged-in
+/// browser session: only the local stdio client may.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ArticleAccess {
+    /// Any client that is not the local operator (HTTP): refused.
+    #[default]
+    Remote,
+    /// The stdio client, which is the local operator.
+    LocalStdio,
+}
+
 #[derive(Debug, Clone, Default)]
 struct FetchDiagnosticMetadata {
     response_class: Option<&'static str>,
@@ -48,6 +59,7 @@ Content conversion (automatic by Content-Type):
 - PDF → markdown with headings and table detection (requires pdf feature)
 - JSON/plain text → passthrough
 - SPA data auto-extracted (__NEXT_DATA__, __NUXT__, __APOLLO_STATE__, etc.)
+- X Article URLs (x.com/i/article/...) render with the user's logged-in X session, local stdio only; elsewhere they return an error that names the remedy
 
 Network features:
 - HTTP/2 multiplexing, HTTP/3 (QUIC) with 0-RTT
@@ -192,6 +204,57 @@ pub(crate) fn tor_client_or_error(
 }
 
 impl FetchTool {
+    /// Reads an X Article through the operator's logged-in browser session.
+    /// `render` stands in for the browser, so tests need no Chrome.
+    pub(crate) async fn run_x_article<R, Fut>(
+        &self,
+        access: ArticleAccess,
+        render: R,
+    ) -> Result<CallToolResult, CallToolError>
+    where
+        R: FnOnce(String, Option<String>) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<(String, usize)>>,
+    {
+        if access != ArticleAccess::LocalStdio {
+            return Err(CallToolError::from_message(format!(
+                "{} Authenticated rendering is local-only: it is not offered over the HTTP transport.",
+                nab::url_class::X_ARTICLE_REMEDY
+            )));
+        }
+        // The render uses the operator's own browser and its cookies, so a
+        // proxy or a named session cannot be honoured and never silently
+        // falls back to them.
+        if self.tor {
+            return Err(CallToolError::from_message(
+                "An X Article is read with your own logged-in browser, which cannot go through \
+                 tor; fetch it without tor.",
+            ));
+        }
+        if self.session.is_some() {
+            return Err(CallToolError::from_message(
+                "An X Article is read with your own logged-in browser, not a named session; \
+                 fetch it without session.",
+            ));
+        }
+        let start = Instant::now();
+        let browser = crate::helpers::resolve_cookie_browser_name(self.cookies.as_deref());
+        let (markdown, cookie_count) = render(self.url.clone(), browser)
+            .await
+            .map_err(|e| CallToolError::from_message(e.to_string()))?;
+        let output = format!(
+            "🌐 Fetching: {}\n🌐 Authed DOM render: {cookie_count} session cookie(s)\n",
+            self.url
+        );
+        self.finish_fetch(
+            output,
+            &markdown,
+            200,
+            "text/markdown",
+            start.elapsed().as_secs_f64() * 1000.0,
+            &FetchDiagnosticMetadata::default(),
+        )
+    }
+
     /// Builds the SSRF policy for this call: the env-derived default
     /// ([`nab::SsrfPolicy::from_env`]) layered with the per-call MCP params.
     ///
@@ -203,8 +266,8 @@ impl FetchTool {
             .with_allowlist_entries(self.allow_private_ip.iter())
     }
 
-    pub async fn run(&self) -> Result<CallToolResult, CallToolError> {
-        self.run_with(|policy| {
+    pub async fn run(&self, access: ArticleAccess) -> Result<CallToolResult, CallToolError> {
+        self.run_with(access, |policy| {
             AcceleratedClient::new_guarded(policy, nab::Redirects::Follow, &nab::Route::Tor)
         })
         .await
@@ -216,6 +279,7 @@ impl FetchTool {
     #[allow(clippy::too_many_lines)]
     pub(crate) async fn run_with(
         &self,
+        access: ArticleAccess,
         make_tor_client: impl FnOnce(nab::SsrfPolicy) -> anyhow::Result<AcceleratedClient>,
     ) -> Result<CallToolResult, CallToolError> {
         let url_host = url::Url::parse(&self.url)
@@ -234,6 +298,16 @@ impl FetchTool {
         );
 
         let start = Instant::now();
+
+        // An X Article is filled in by the logged-in page: render it with the
+        // user's own session (stdio only) or fail with the remedy.
+        if nab::url_class::is_x_article_url(&self.url) {
+            return self
+                .run_x_article(access, |url, browser| async move {
+                    nab::url_class::x_article_markdown(&url, browser.as_deref()).await
+                })
+                .await;
+        }
 
         // With Tor requested, every request goes through one guarded Tor client
         // (Tor resolves the names), and a client that cannot be built is an
@@ -285,8 +359,12 @@ impl FetchTool {
                 body: body_bytes,
                 elapsed,
                 download_note,
+                final_url,
             } = fetch_with_session_response(&session_client, &self.url, start).await?;
             persist_session(session_name).await?;
+            // After the save: the session's cookie updates are kept even when
+            // the answer is the remedy.
+            crate::helpers::refuse_article_landing(&self.url, &final_url)?;
             let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
 
             write_response_summary(
@@ -380,6 +458,7 @@ impl FetchTool {
                 body: body_bytes,
                 elapsed,
                 download_note,
+                final_url,
             } = if cookie_header.is_empty() {
                 fetch_safe_response(client, &self.url, &config, &ssrf_policy, start).await?
             } else {
@@ -393,6 +472,7 @@ impl FetchTool {
                 )
                 .await?
             };
+            crate::helpers::refuse_article_landing(&self.url, &final_url)?;
             let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
 
             write_response_summary(

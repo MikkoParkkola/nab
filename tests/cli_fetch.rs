@@ -776,6 +776,7 @@ fn x_article_without_browser_feature_fails_fast_with_the_remedy() {
             .timeout(Duration::from_secs(60))
             .assert()
             .failure()
+            .stderr(predicate::str::contains(nab::url_class::X_ARTICLE_REMEDY))
             .stderr(predicate::str::contains("--features browser"))
             .stderr(predicate::str::contains("--remote-debugging-port"));
     }
@@ -1031,7 +1032,7 @@ fn x_article_head_request_is_not_blocked() {
 }
 
 /// With the `browser` feature a batch still never renders, so an article
-/// entry says to fetch it on its own.
+/// entry carries the one shared remedy, which leads with fetching it on its own.
 #[cfg(feature = "browser")]
 #[test]
 fn x_article_in_a_batch_says_to_fetch_it_alone_in_browser_builds() {
@@ -1052,7 +1053,9 @@ fn x_article_in_a_batch_says_to_fetch_it_alone_in_browser_builds() {
         ])
         .timeout(Duration::from_secs(60))
         .assert()
-        .stdout(predicate::str::contains("without --batch"));
+        .stdout(predicate::str::contains(
+            "Fetch one article at a time with `nab fetch <url>`",
+        ));
 }
 
 #[test]
