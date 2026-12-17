@@ -81,7 +81,7 @@ pub async fn poll_batch(
             match pending {
                 Ok(polled) => persist_blocking(polled, storage_dir, budget).await,
                 // Refused before the fetch: nothing to persist.
-                Err(refused) => refused,
+                Err(refused) => *refused,
             }
         }
     })
@@ -328,32 +328,32 @@ pub async fn poll_one(
             )));
             persist_blocking(polled, storage_dir.to_path_buf(), budget).await
         }
-        Err(refused) => refused,
+        Err(refused) => *refused,
     }
 }
 
 /// A poll the helpers refuse before the fetch: the watch as given and an error
 /// event, nothing polled and nothing written.
-fn refused(watch: Watch, reason: &str) -> PollResult {
-    PollResult {
+fn refused(watch: Watch, reason: &str) -> Box<PollResult> {
+    Box::new(PollResult {
         id: watch.id.clone(),
         event: WatchEvent::Error {
             id: watch.id.clone(),
             error: reason.to_owned(),
         },
         updated_watch: watch,
-    }
+    })
 }
 
 /// [`poll_pending`] for a caller that has no table: notes the version of the
 /// watch's file before the fetch, so the commit can tell a stale poll. A
 /// snapshot folder other than the store's, or a copy of the watch that is not
-/// what the file holds, is refused here.
+/// what the file holds, is refused here (boxed: the refusal is the rare path).
 async fn poll_noting_version(
     watch: Watch,
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
-) -> Result<Polled, PollResult> {
+) -> Result<Polled, Box<PollResult>> {
     let store = super::store::Store::new(storage_dir.to_path_buf());
     if store.snapshot_dir() != snapshot_dir {
         return Err(refused(

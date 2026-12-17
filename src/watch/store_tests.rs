@@ -346,7 +346,7 @@ fn collection_removes_old_temp_files_and_keeps_fresh_ones() {
     for path in [&old_watch, &old_body, &fresh, &foreign] {
         std::fs::write(path, b"half a write").unwrap();
     }
-    let long_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    let long_ago = std::time::SystemTime::now() - Duration::from_hours(2);
     for path in [&old_watch, &old_body, &foreign] {
         let file = std::fs::File::options().write(true).open(path).unwrap();
         file.set_modified(long_ago).unwrap();
@@ -401,7 +401,7 @@ fn writes_and_deletes_act_on_the_file_the_folder_holds() {
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.to_ascii_lowercase().ends_with(".json"))
+            .filter(|n| super::is_watch_file(std::path::Path::new(n)))
             .collect();
         names.sort();
         names

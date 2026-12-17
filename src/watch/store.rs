@@ -215,7 +215,7 @@ impl Txn<'_> {
             self.write_body(hash, bytes)
                 .context("save the first snapshot")?;
         }
-        self.save(&watch_path(&self.store.dir, &watch.id), watch)
+        Self::save(&watch_path(&self.store.dir, &watch.id), watch)
     }
 
     /// Write `watch` whatever is there (the deprecated `storage::save_watch`
@@ -226,12 +226,12 @@ impl Txn<'_> {
             Some(path) => path,
             None => watch_path(&self.store.dir, &watch.id),
         };
-        self.save(&path, watch).map(|_| ())
+        Self::save(&path, watch).map(|_| ())
     }
 
     /// Write a watch file under a fresh version: serialize, then staging file,
     /// sync, rename over `path`. Returns the version.
-    fn save(&self, path: &Path, watch: &Watch) -> Result<String> {
+    fn save(path: &Path, watch: &Watch) -> Result<String> {
         let version = new_version();
         let bytes = serde_json::to_vec_pretty(&StoredRef {
             version: &version,
@@ -264,12 +264,12 @@ impl Txn<'_> {
                 .context("save the snapshot body")?;
         }
         Ok(Commit::Saved(
-            self.save(&path, watch).context("save the watch")?,
+            Self::save(&path, watch).context("save the watch")?,
         ))
     }
 
     /// Delete a watch file, whatever the case of its extension. `true` when
-    /// the file was there; only NotFound means it was not, any other failure is
+    /// the file was there; only `NotFound` means it was not, any other failure is
     /// an error.
     pub(super) fn delete(&mut self, id: &str) -> Result<bool> {
         let Some(path) = watch_file_of(&self.store.dir, id)? else {
@@ -339,7 +339,7 @@ impl ReadTxn<'_> {
 
 /// A watch with the version token of the file it was read from or written to:
 /// the two are only ever set and replaced together.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct Versioned {
     pub(super) watch: Watch,
     pub(super) version: String,
@@ -369,7 +369,7 @@ pub(super) fn new_version() -> String {
 
 /// How old a staging file must be before collection removes it: far longer
 /// than any write, so a writer's live staging file is never touched.
-const TEMP_AGE: Duration = Duration::from_secs(60 * 60);
+const TEMP_AGE: Duration = Duration::from_hours(1);
 
 /// A staging file of [`atomic_write`], by its reserved name (see
 /// `storage::staging_name`): the collector removes nothing else.
