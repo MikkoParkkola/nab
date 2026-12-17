@@ -1615,7 +1615,6 @@ fn class_wants_render(classification: &ResponseClassification, gate_is_whole_pag
         return false;
     }
     let beyond_gate = [
-        ResponseClass::ThinContent,
         ResponseClass::ObfuscatedContent,
         ResponseClass::JsShell,
     ]
