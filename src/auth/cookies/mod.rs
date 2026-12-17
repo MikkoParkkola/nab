@@ -339,25 +339,19 @@ impl CookieSource {
             CookieSource::Firefox => "firefox",
             CookieSource::Safari => "safari",
         };
-        let file_arg = match cookie_file {
-            Some(path) => {
-                let path = path
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("The cookie database path is not UTF-8"))?;
-                format!("cookie_file={}", serde_json::to_string(path)?)
-            }
-            None => String::new(),
-        };
         let script = python_route::SCRIPT
             .replace("{BROWSER}", browser_fn)
-            .replace("{COOKIE_FILE}", &file_arg)
             .replace(
                 "{DOMAINS}",
                 &serde_json::to_string(&domain_candidates(domain))?,
             );
-
-        let output = Command::new("python3")
-            .args(["-c", &script])
+        let mut command = Command::new("python3");
+        command.args(["-c", &script]);
+        if let Some(path) = cookie_file {
+            // An argument, never part of the script text.
+            command.arg(path);
+        }
+        let output = command
             .output()
             .context("Failed to run Python cookie extraction")?;
         if !output.status.success() {

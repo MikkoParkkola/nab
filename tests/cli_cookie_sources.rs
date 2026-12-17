@@ -139,10 +139,27 @@ impl Shims {
     fn python_prints(&self, json: &str) {
         std::fs::write(self.dir.path().join("python.json"), json).unwrap();
         let dir = self.dir.path().display();
+        // Each start also records its argument count and last argument ("3 <path>"
+        // when a database path was passed after `-c <script>`).
         self.script(
             "python3",
-            &format!("echo started >> '{dir}/python.started'\ncat '{dir}/python.json'"),
+            &format!(
+                "echo started >> '{dir}/python.started'\n\
+                 n=$#\nfor a; do last=\"$a\"; done\n\
+                 printf 'ARGS %s %s\\n' \"$n\" \"$last\" >> '{dir}/python.args'\n\
+                 cat '{dir}/python.json'"
+            ),
         );
+    }
+
+    /// The `ARGS <count> <last argument>` lines the fake `python3` recorded.
+    fn python_arg_lines(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join("python.args"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with("ARGS "))
+            .map(str::to_owned)
+            .collect()
     }
 
     /// `sqlite3` records each call and fails, as on a file that is no database.
@@ -537,6 +554,19 @@ fn the_real_script_serialises_cookiejar_attributes() {
 
 // ─── A8: the merge with the native rows (platforms without a key) ────────────
 
+/// The fake `python3` was started, and every start got exactly the native
+/// database's path as its one argument after `-c <script>`: Python reads the
+/// store the native rows came from, and no other.
+#[cfg(not(target_os = "macos"))]
+fn assert_python_read_the_native_database(profile: &TempDir, shims: &Shims) {
+    let expected = format!("ARGS 3 {}", chrome_cookie_db(profile.path()).display());
+    let lines = shims.python_arg_lines();
+    assert!(!lines.is_empty(), "python3 was never started");
+    for line in &lines {
+        assert_eq!(*line, expected);
+    }
+}
+
 /// On a platform where nab has no key for encrypted Chromium rows, Python
 /// supplies the values and the native rows the scope. A uniquely matched cookie
 /// is recovered and sent (with the native scope); a cookie matching two native
@@ -575,6 +605,7 @@ fn the_merge_recovers_unique_matches_and_counts_the_drops() {
     ));
 
     let run = fetch(&profile, &shims, "chrome", "/");
+    assert_python_read_the_native_database(&profile, &shims);
 
     let sent = run.cookie();
     assert!(
@@ -655,6 +686,7 @@ fn a_partitioned_row_beside_a_sealed_row_is_not_exported() {
     ));
     for format in ["netscape", "playwright"] {
         let text = export_with(&profile, &shims, format);
+        assert_python_read_the_native_database(&profile, &shims);
         assert!(
             !text.contains("hidden-value-9"),
             "{format}: a partitioned row was exported"

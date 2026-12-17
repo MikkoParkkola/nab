@@ -12,14 +12,17 @@ use super::scope::ScopedCookie;
 /// Seconds between 1601-01-01 and 1970-01-01.
 const UNIX_EPOCH_IN_CHROMIUM_SECS: f64 = 11_644_473_600.0;
 
-/// The script's text; `{BROWSER}`, `{COOKIE_FILE}` (empty, or `cookie_file=<path>`
-/// to read one database) and `{DOMAINS}` are filled in. It prints a
+/// The script's text; `{BROWSER}` and `{DOMAINS}` are filled in. An optional
+/// first argument is one cookie database for the module to read (never part of
+/// the script text). It prints a
 /// JSON list of records, or an object with an `__error__` key on failure.
 pub(super) const SCRIPT: &str = r#"
 import json
+import sys
 try:
     import browser_cookie3 as bc
-    cj = bc.{BROWSER}({COOKIE_FILE})
+    kwargs = {"cookie_file": sys.argv[1]} if len(sys.argv) > 1 else {}
+    cj = bc.{BROWSER}(**kwargs)
     request_domains = {DOMAINS}
 
     def matches_single_cookie_domain(cookie_domain, request_domain):
