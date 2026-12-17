@@ -21,13 +21,13 @@ pub struct LoginConfig {
 /// a site's redirect target can carry a session token in its query, and the
 /// HTTP client puts the whole URL in its error text.
 pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
-    login(cfg).await.map_err(plain_error)
+    login(cfg).await.map_err(|error| plain_error(&error))
 }
 
 /// `error` with the URLs in each layer's text cut to [`plain_urls`]. A closed
 /// pipe stays a closed pipe: `main` recognises it by its type, so the new root
 /// cause has that type and the cut text.
-fn plain_error(error: anyhow::Error) -> anyhow::Error {
+fn plain_error(error: &anyhow::Error) -> anyhow::Error {
     let broken_pipe = error.chain().any(|layer| {
         layer
             .downcast_ref::<std::io::Error>()
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn a_closed_pipe_survives_the_cut_and_other_errors_lose_their_queries() {
         let pipe = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-        let kept = plain_error(pipe.context("writing to http://h.example/x?token=z"));
+        let kept = plain_error(&pipe.context("writing to http://h.example/x?token=z"));
         assert!(kept.chain().any(|layer| {
             layer
                 .downcast_ref::<std::io::Error>()
@@ -327,7 +327,7 @@ mod tests {
         assert!(!format!("{kept:#}").contains("token"), "{kept:#}");
         let other = anyhow::anyhow!("error for url (http://h.example/p?token=x)")
             .context("login failed at http://h.example/q?token=y");
-        let plain = plain_error(other);
+        let plain = plain_error(&other);
         assert_eq!(
             format!("{plain:#}"),
             "login failed at http://h.example/q: error for url (http://h.example/p)"
