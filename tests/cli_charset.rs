@@ -90,6 +90,44 @@ fn raw_html_prints_decoded_text_and_a_saved_file_keeps_the_wire_bytes() {
     assert_eq!(std::fs::read(&file).expect("the saved file"), page());
 }
 
+/// `--batch` reads the page by the header charset too: its title and content.
+#[test]
+fn a_batch_fetch_decodes_the_page_and_its_title() {
+    let route = Route::ok("/page", "text/html; charset=windows-1252", page());
+    let bench = Bench::routed(vec![route]);
+    let dir = tempfile::tempdir().expect("a directory");
+    let list = dir.path().join("urls.txt");
+    std::fs::write(&list, format!("{ORIGIN_URL}/page\n")).expect("the list");
+    let output = nab()
+        .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
+        .arg(bench.url())
+        .arg("--batch")
+        .arg(&list)
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("nab runs");
+    readable(&output, "--batch");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Café \u{201c}menu\u{201d}"), "{stdout}");
+
+    let raw = nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--raw-html",
+            "--proxy",
+        ])
+        .arg(bench.url())
+        .arg("--batch")
+        .arg(&list)
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("nab runs");
+    readable(&raw, "--batch --raw-html");
+}
+
 /// A UTF-8 page is unchanged: the same words in UTF-8 print as before.
 #[test]
 fn a_utf8_page_is_unchanged() {

@@ -213,6 +213,23 @@ mod tests {
         }))
     }
 
+    /// MIK-11453 CHS.1: the batch preview is decoded by the header's charset,
+    /// and the byte count shown is the retained body, not the decoded text.
+    #[test]
+    fn a_batch_entry_reads_the_header_charset_and_counts_body_bytes() {
+        let body: &[u8] = b"<p>caf\xE9 \x93x\x94</p>";
+        let mut page = fetched(false);
+        if let Ok(Checked::Fetched(response)) = &mut page {
+            response.content_type = "text/html; charset=windows-1252".to_owned();
+            response.body = bytes::Bytes::from_static(body);
+        }
+        let (text, item) = render("http://page.test/", page, Duration::ZERO);
+        let content = item["content"].as_str().expect("a preview");
+        assert!(content.contains("café \u{201c}x\u{201d}"), "{content}");
+        assert!(!content.contains('\u{fffd}'), "{content}");
+        assert!(text.contains(&format!("| {} bytes", body.len())), "{text}");
+    }
+
     #[test]
     fn a_partial_206_entry_carries_the_note_but_is_not_flagged_cut() {
         let mut partial = fetched(false);
