@@ -264,6 +264,47 @@ fn the_same_body_written_twice_is_one_file() {
 }
 
 #[test]
+fn collection_counts_a_watch_file_whatever_the_case_of_its_extension() {
+    let (store, dir) = store();
+    let kept: &[u8] = b"kept by an upper-case file";
+    let w = watch("hhhh0001", &[kept]);
+    store.put(&w);
+    store.put_body(&hash(kept), kept);
+    std::fs::rename(
+        dir.path().join("hhhh0001.json"),
+        dir.path().join("hhhh0001.JSON"),
+    )
+    .unwrap();
+
+    let mut txn = store.begin(&mut budget()).unwrap();
+    txn.collect().unwrap();
+    drop(txn);
+
+    assert!(
+        store.snapshot_dir().join(hash(kept)).is_file(),
+        "the body of a watch in a .JSON file was collected"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn collection_stops_when_a_watch_entry_cannot_be_read() {
+    let (store, dir) = store();
+    let orphan: &[u8] = b"orphan";
+    store.put_body(&hash(orphan), orphan);
+    // A watch file whose target is not there (yet).
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), dir.path().join("iiii0001.json"))
+        .unwrap();
+
+    let mut txn = store.begin(&mut budget()).unwrap();
+    let error = txn.collect().expect_err("an untrusted scan");
+    drop(txn);
+
+    assert!(error.to_string().contains("iiii0001.json"), "{error}");
+    assert!(store.snapshot_dir().join(hash(orphan)).is_file());
+}
+
+#[test]
 fn a_second_writer_waits_then_fails_busy_after_the_budget() {
     let (store, dir) = store();
     let held = store.begin(&mut budget()).unwrap();
