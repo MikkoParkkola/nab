@@ -144,7 +144,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`Cookies-wal` and `Cookies-shm`, which the old copy named wrongly), so a
   cookie the browser has not yet checkpointed is seen. Two reads at the same
   moment in one process, as in the MCP server or a batch fetch, each work on
-  their own copy and can no longer overwrite each other's database. The Python
+  their own copy and can no longer overwrite each other's database. The copy is
+  made in a new private directory (owner only, random name, so another local
+  user on a shared `/tmp` cannot plant or read it) and is always removed, also
+  when a read fails midway. The Python
   route now keeps the `HttpOnly` flag on cookies written by `browser_cookie3`
   (MIK-11441).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a

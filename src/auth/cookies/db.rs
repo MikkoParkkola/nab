@@ -14,16 +14,18 @@ use super::crypto::{SCHEMA_VERSION_WITH_DOMAIN_TAG, decrypt_cookie_value};
 
 // ─── DB interaction ───────────────────────────────────────────────────────────
 
-/// Copy the browser cookie database to a private temp directory (avoids
-/// locking issues). Each call gets its own directory, so two extractions in one
-/// process cannot replace each other's copy; the caller removes the directory.
-pub(super) fn copy_db_to_temp(cookie_path: &std::path::Path) -> Result<std::path::PathBuf> {
-    static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temp_dir =
-        std::env::temp_dir().join(format!("nab_cookies_{}_{serial}", std::process::id()));
-    std::fs::create_dir_all(&temp_dir)?;
-    let temp_db = temp_dir.join("Cookies");
+/// Copy the browser cookie database into a new private directory (avoids
+/// locking issues): random name, owner-only, created or refused, never reused.
+/// The directory and the copy are removed when the returned guard drops, on
+/// every path out of the caller.
+pub(super) fn copy_db_to_temp(
+    cookie_path: &std::path::Path,
+) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
+    let dir = tempfile::Builder::new()
+        .prefix("nab_cookies_")
+        .tempdir()
+        .context("Failed to create a private directory for the cookie copy")?;
+    let temp_db = dir.path().join("Cookies");
     std::fs::copy(cookie_path, &temp_db)?;
 
     // Copy the WAL and shared-memory files next to it (`Cookies-wal`,
@@ -39,7 +41,7 @@ pub(super) fn copy_db_to_temp(cookie_path: &std::path::Path) -> Result<std::path
         }
     }
 
-    Ok(temp_db)
+    Ok((dir, temp_db))
 }
 
 /// Query the `meta` table for the DB schema version.
@@ -641,11 +643,11 @@ mod tests {
         std::fs::write(source.path().join("Cookies-wal"), b"wal bytes").unwrap();
         std::fs::write(source.path().join("Cookies-shm"), b"shm bytes").unwrap();
 
-        let copy = copy_db_to_temp(&db).unwrap();
+        let (guard, copy) = copy_db_to_temp(&db).unwrap();
         let dir = copy.parent().unwrap().to_owned();
         let wal = std::fs::read(dir.join("Cookies-wal")).ok();
         let shm = std::fs::read(dir.join("Cookies-shm")).ok();
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(guard);
 
         assert_eq!(wal.as_deref(), Some(&b"wal bytes"[..]));
         assert_eq!(shm.as_deref(), Some(&b"shm bytes"[..]));
@@ -657,13 +659,31 @@ mod tests {
         let db = source.path().join("Cookies");
         std::fs::write(&db, b"db").unwrap();
 
-        let first = copy_db_to_temp(&db).unwrap();
-        let second = copy_db_to_temp(&db).unwrap();
-        let (first_dir, second_dir) = (first.parent().unwrap(), second.parent().unwrap());
-        let different = first_dir != second_dir;
-        let _ = std::fs::remove_dir_all(first_dir);
-        let _ = std::fs::remove_dir_all(second_dir);
+        let (first_guard, first) = copy_db_to_temp(&db).unwrap();
+        let (second_guard, second) = copy_db_to_temp(&db).unwrap();
+        let different = first.parent() != second.parent();
+        drop((first_guard, second_guard));
 
         assert!(different, "both copies landed in one directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_copy_directory_is_private_and_gone_after_the_guard_drops() {
+        use std::os::unix::fs::PermissionsExt;
+        let source = tempfile::tempdir().unwrap();
+        let db = source.path().join("Cookies");
+        std::fs::write(&db, b"db").unwrap();
+
+        let (guard, copy) = copy_db_to_temp(&db).unwrap();
+        let dir = copy.parent().unwrap().to_owned();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let existed = copy.exists();
+        drop(guard);
+
+        assert_eq!(mode, 0o700, "owner only");
+        assert!(existed, "the copy was made");
+        assert!(!dir.exists(), "the directory outlived its guard");
+        assert!(!copy.exists(), "the copy outlived its guard");
     }
 }

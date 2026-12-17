@@ -524,7 +524,7 @@ impl CookieSource {
         interaction: KeychainInteraction,
         cookie_path: &std::path::Path,
     ) -> Result<ScopedRead> {
-        let temp_db = copy_db_to_temp(cookie_path)?;
+        let (copy_dir, temp_db) = copy_db_to_temp(cookie_path)?;
         let extraction = (|| {
             let (rows, seen, partitioned) = query_cookie_db_scoped(&temp_db, domain)?;
             let needs_key = rows
@@ -535,9 +535,8 @@ impl CookieSource {
             })?;
             Ok::<_, anyhow::Error>((domain_tag, rows, seen, partitioned))
         })();
-        if let Some(parent) = temp_db.parent() {
-            let _ = std::fs::remove_dir_all(parent);
-        }
+        // The copy is no longer needed (and must not outlive a Keychain prompt).
+        drop(copy_dir);
         let (domain_tag, rows, seen, partitioned) = extraction?;
         if rows.is_empty() {
             return Ok(ScopedRead {
