@@ -252,13 +252,9 @@ mod tests {
             "{:?}",
             report.lines
         );
-        assert!(
-            report
-                .notes
-                .iter()
-                .any(|note| note.contains("not implemented")),
-            "{:?}",
-            report.notes
+        assert_eq!(
+            report.notes,
+            ["--save-session: saving a session is not implemented yet; no session was saved"]
         );
     }
 }
