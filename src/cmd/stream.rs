@@ -488,22 +488,27 @@ fn select_source(source: &str, id: &str) -> Result<Option<Source>> {
     })
 }
 
-/// Whether `url` names a DASH manifest by the path before any query or
-/// fragment (a `.mpd` elsewhere in an HLS URL does not make it DASH).
-fn is_dash_manifest(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    std::path::Path::new(path)
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("mpd"))
+/// The lower-case extension of the last segment of the URL's path (a query,
+/// a fragment, the authority and a directory name never count; an empty last
+/// segment has none). A scheme-less URL is read as https. A private copy of
+/// this check lives in `native_hls.rs` (the bin cannot reach a library
+/// `pub(crate)` item and a `pub` one would widen the API): change both together.
+fn url_path_extension(url: &str) -> Option<String> {
+    let parsed = canonical_url(url)?;
+    let last = parsed.path_segments()?.next_back()?;
+    last.rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
 }
 
-/// Whether `url` names a stream manifest (`.m3u8` or `.mpd`) by the path
-/// before any query or fragment.
+/// Whether `url` names a DASH manifest (a `.mpd` elsewhere in an HLS URL does
+/// not make it DASH).
+fn is_dash_manifest(url: &str) -> bool {
+    url_path_extension(url).as_deref() == Some("mpd")
+}
+
+/// Whether `url` names a stream manifest (`.m3u8` or `.mpd`).
 fn is_manifest_url(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    std::path::Path::new(path)
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("mpd"))
+    matches!(url_path_extension(url).as_deref(), Some("m3u8" | "mpd"))
 }
 
 /// Printed when the manifest is on a host the provider does not name: no
@@ -530,8 +535,9 @@ fn manifest_cookie_header(manifest_url: &str, browser: &str) -> Option<String> {
     Some(cookie)
 }
 
-/// Said when a cookie exists but the chosen backend is ffmpeg, which never
-/// gets one (no tested form keeps it on one host).
+/// Said when browser cookies were requested for a provider-named host and the
+/// chosen backend is ffmpeg, which never gets a cookie (no tested form keeps it
+/// on one host); the profile is not read for it.
 fn external_backend_cookie_notice(is_dash: bool) -> &'static str {
     if is_dash {
         "logged-in playback is not available for DASH streams"

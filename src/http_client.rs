@@ -346,6 +346,15 @@ pub(crate) fn is_https_to_http(previous: &Url, next: &Url) -> bool {
     previous.scheme() == "https" && next.scheme() == "http"
 }
 
+/// What a guarded client does with a redirect hop from https to http.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Downgrade {
+    /// Follow it (the hop check still applies).
+    Follow,
+    /// Refuse it (a client whose requests carry a browser cookie).
+    Refuse,
+}
+
 /// The SSRF guard a client is built with: the resolver that vets every
 /// connection and the check on every redirect hop.
 #[derive(Clone)]
@@ -391,15 +400,31 @@ impl SsrfGuard {
     /// The redirect policy of a client that follows up to `max` hops: the
     /// limit `Policy::limited` would apply, with each hop checked first.
     fn redirect(&self, max: usize) -> reqwest::redirect::Policy {
+        self.redirect_with(max, Downgrade::Follow)
+    }
+
+    /// As [`Self::redirect`]; `downgrade` says what to do with a hop from
+    /// https to http, after the limit and the hop check have passed.
+    fn redirect_with(&self, max: usize, downgrade: Downgrade) -> reqwest::redirect::Policy {
         let guard = self.clone();
         reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= max {
                 return attempt.error("too many redirects");
             }
-            match guard.check_hop(attempt.url()) {
-                Ok(()) => attempt.follow(),
-                Err(error) => attempt.error(error),
+            if let Err(error) = guard.check_hop(attempt.url()) {
+                return attempt.error(error);
             }
+            let refused = downgrade == Downgrade::Refuse
+                && attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|previous| is_https_to_http(previous, attempt.url()));
+            if refused {
+                return attempt.error(
+                    "refused a redirect from https to http: this stream uses a login cookie, and nab does not follow it to an unencrypted address",
+                );
+            }
+            attempt.follow()
         })
     }
 
@@ -422,26 +447,8 @@ impl SsrfGuard {
         builder: reqwest::ClientBuilder,
         max: usize,
     ) -> reqwest::ClientBuilder {
-        let guard = self.clone();
         self.apply(builder)
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= max {
-                    return attempt.error("too many redirects");
-                }
-                if let Err(error) = guard.check_hop(attempt.url()) {
-                    return attempt.error(error);
-                }
-                if attempt
-                    .previous()
-                    .last()
-                    .is_some_and(|previous| is_https_to_http(previous, attempt.url()))
-                {
-                    return attempt.error(
-                        "refused a redirect from https to http: the login cookie would be sent unencrypted",
-                    );
-                }
-                attempt.follow()
-            }))
+            .redirect(self.redirect_with(max, Downgrade::Refuse))
     }
 
     /// Checks the first URL a request is about to go to, for a clear early

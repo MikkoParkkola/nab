@@ -79,6 +79,18 @@ fn same_origin(manifest: &url::Url, url: &str) -> bool {
     origin.is_tuple() && url::Url::parse(url).is_ok_and(|u| u.origin() == origin)
 }
 
+/// Whether the URL's last path segment ends in `.m3u8`, in any case (not a
+/// query, an authority or a directory name). A private twin of
+/// `url_path_extension` in `cmd/stream.rs`: change both together.
+fn is_hls_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| {
+        parsed
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .is_some_and(|last| last.to_ascii_lowercase().ends_with(".m3u8"))
+    })
+}
+
 impl NativeHlsBackend {
     pub fn new() -> Result<Self> {
         // Guarded (MIK-11358): playlists name segment URLs, so a remote
@@ -539,7 +551,7 @@ impl StreamBackend for NativeHlsBackend {
 
     fn can_handle(&self, manifest_url: &str, encrypted: bool) -> bool {
         // Native backend handles unencrypted HLS only
-        !encrypted && manifest_url.contains(".m3u8")
+        !encrypted && is_hls_url(manifest_url)
     }
 
     async fn stream_to<W: AsyncWrite + Unpin + Send>(
