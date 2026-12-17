@@ -412,7 +412,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on the login URL's origin (https, same host and port), checked right before
   each field and the submit click. Every request goes only to that origin
   (a request to another origin is refused; a refused top-level navigation or a
-  request with a body fails the login), and the cookies it returns are
+  refused request with a body from the page itself fails the login: a request
+  a worker makes is refused by the proxy and does not reach that check, so a
+  successful login does not show that no such request was refused), and the
+  cookies it returns are
   Chrome's cookies for the login URL. Frames of other sites (some CAPTCHAs and
   sign-in widgets) load blank inside the login, so a login that needs one
   fails at the site's own step. Channels that do not use the browser's HTTP
