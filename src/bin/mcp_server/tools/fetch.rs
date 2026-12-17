@@ -893,6 +893,30 @@ mod tests {
         assert!(!clean.contains_key("screen_notices"), "{clean:?}");
     }
 
+    /// MIK-8749 AC1: a fetch of a lookalike host reports the real domain in
+    /// `screen_notices`; a plain IDN does not.
+    #[test]
+    fn a_lookalike_url_is_reported_in_the_screen_notices() {
+        let structured = finished(
+            serde_json::json!({ "url": "https://xn--pple-43d.com/login" }),
+            "Plain page.",
+        );
+        let notices = structured["screen_notices"]
+            .as_array()
+            .expect("screen_notices");
+        let text = notices
+            .iter()
+            .filter_map(|n| n.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("apple.com"), "{text}");
+        let plain = finished(
+            serde_json::json!({ "url": "https://xn--bcher-kva.example/" }),
+            "Plain page.",
+        );
+        assert!(!plain.contains_key("screen_notices"), "{plain:?}");
+    }
+
     /// MIK-8749 round 7: a heading the screen shortens is counted as changed,
     /// compared heading by heading, not as left out of the list.
     #[test]

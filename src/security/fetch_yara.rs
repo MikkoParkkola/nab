@@ -35,9 +35,10 @@ pub fn guard_fetch_output_with_config(
     Ok(screen_server_text(body, surface, url, *config)?.text)
 }
 
-/// Like [`guard_fetch_output`], also returning a one-line notice for stderr
-/// when the screen redacted part of the body (bytes received and kept, rules).
-/// A withheld line adds its own line to the notice.
+/// Like [`guard_fetch_output`], also returning the notices for stderr: one line
+/// per change the screen made (bytes received and kept with the rules, a
+/// withheld line, a lookalike host). A notice can stand alone: a
+/// lookalike is reported with the body unchanged.
 ///
 /// # Errors
 ///
@@ -154,10 +155,21 @@ pub(crate) struct Screened {
 pub(crate) fn screen_server_text(
     body: &str,
     surface: &str,
-    _url: &str,
+    url: &str,
     config: FetchGuardConfig,
 ) -> Result<Screened> {
     let mut notices = Vec::new();
+    // Not text the server wrote into the page: the address the caller asked
+    // for. A host written to pass for a well-known domain is flagged by naming
+    // that domain (never the host itself, which the server chose).
+    if let Some(domain) = url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().and_then(super::lookalike::lookalike_of))
+    {
+        notices.push(format!(
+            "⚠️  This host is written to look like {domain} but is a different site; check the address before you trust it."
+        ));
+    }
     let mut input = std::borrow::Cow::Borrowed(body);
     let mut injection_elsewhere = false;
     if !config.bypass {
@@ -662,5 +674,52 @@ mod layer1_tests {
         assert_eq!(one("abcd", 4..9), "abcd");
         assert_eq!(erase_ranges("abcd", &[0..2, 1..3]), "   d");
         assert_eq!(erase_ranges("abcd", &[]), "abcd");
+    }
+
+    /// MIK-8749 AC1: a fetch of a host written to look like a well-known
+    /// domain gets a notice naming the real domain, in the screen's own
+    /// notice list, and the text is left as it was.
+    #[test]
+    fn a_lookalike_url_adds_a_notice_naming_the_real_domain() {
+        // "xn--pple-43d.com" is apple.com with a Cyrillic first letter.
+        let screened =
+            screen_server_text("Hello.", "t", "https://xn--pple-43d.com/login", REDACT).unwrap();
+        assert_eq!(screened.text, "Hello.");
+        let notice = screened.notices.join("\n");
+        assert!(notice.contains("apple.com"), "{notice}");
+        assert!(
+            !notice.contains("xn--"),
+            "the host is server text: {notice}"
+        );
+    }
+
+    /// The notice is exactly this sentence: it names the imitated domain and
+    /// nothing the server chose (host, path, query, link label).
+    #[test]
+    fn a_lookalike_notice_is_the_exact_sentence_with_no_server_text() {
+        let url = "https://xn--pple-43d.com/PATHMARK?q=QUERYMARK";
+        let page = "LABELMARK";
+        let screened = screen_server_text(page, "t", url, REDACT).unwrap();
+        assert_eq!(
+            screened.notices,
+            [
+                "⚠️  This host is written to look like apple.com but is a different site; check the address before you trust it."
+            ]
+        );
+        assert_eq!(screened.text, page);
+    }
+
+    /// A plain IDN, the real domain and a subdomain of it say nothing.
+    #[test]
+    fn a_url_that_imitates_nothing_adds_no_notice() {
+        for url in [
+            "https://xn--bcher-kva.example/",
+            "https://id.apple.com/",
+            "https://example.org/",
+            "not a url",
+        ] {
+            let screened = screen_server_text("Hello.", "t", url, REDACT).unwrap();
+            assert!(screened.notices.is_empty(), "{url}: {:?}", screened.notices);
+        }
     }
 }
