@@ -296,16 +296,17 @@ impl FetchOcrEnricher {
 }
 
 /// Write `bytes` to `path` through a same-directory temp file and a rename, so
-/// a concurrent reader never sees a half-written file.
+/// a concurrent reader never sees a half-written file. The temp file has a random
+/// name and is created exclusively, so no one can pre-place a file or link at it.
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp{}-{seq}", std::process::id()));
-    let result = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+    use std::io::Write as _;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(path).map(|_| ()).map_err(|e| e.error)
 }
 
 // ─── Image candidate extraction ───────────────────────────────────────────────
@@ -502,9 +503,12 @@ fn default_cache_dir() -> Result<PathBuf> {
     Ok(base.join("nab/cache/ocr"))
 }
 
-/// The cache directory to use, given what [`default_cache_dir`] found.
+/// The cache directory to use, given what [`default_cache_dir`] found. Without a
+/// home directory there is no cache: a fixed path in the shared temp directory
+/// could be created first by another local user, and recognising each image
+/// again costs only time.
 fn cache_dir_choice(found: Result<PathBuf>) -> Option<PathBuf> {
-    Some(found.unwrap_or_else(|_| PathBuf::from("/tmp/nab-ocr-cache")))
+    found.ok()
 }
 
 /// Read from cache if the file exists and is younger than `CACHE_TTL_SECS`.
