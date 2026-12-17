@@ -1968,9 +1968,6 @@ pub struct FetchedContent {
     /// Raw wire body (HTML/JSON). Used internally (e.g. API discovery); not
     /// surfaced to the model. Empty for site-provider results (already structured).
     pub raw_html: String,
-    /// What the conversion noticed about the page (lookalike links). Returned,
-    /// never printed here: only an interactive caller shows it.
-    pub notices: Vec<String>,
 }
 
 /// Fetch a URL and return the screened content as a VALUE (instead of printing
@@ -2019,7 +2016,6 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
             return Ok(FetchedContent {
                 markdown: md,
                 raw_html: String::new(),
-                notices: Vec::new(),
             });
         }
     }
@@ -2040,20 +2036,18 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     }
 
     let raw = String::from_utf8_lossy(&body_bytes).to_string();
-    let mut notices = Vec::new();
     let markdown = if cfg.raw_html {
         raw.clone()
     } else {
-        let converted = convert_body_to_markdown(
+        convert_body_to_markdown(
             &body_bytes,
             &content_type,
             &cfg.url,
             cfg.format,
             cfg.html_options,
         )
-        .await?;
-        notices = converted.notices;
-        converted.markdown
+        .await?
+        .markdown
     };
 
     let markdown = nab::security::guard_fetch_output(&markdown, "task_fetch", &cfg.url)?;
@@ -2065,7 +2059,6 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     Ok(FetchedContent {
         markdown,
         raw_html: raw,
-        notices,
     })
 }
 
