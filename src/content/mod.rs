@@ -190,46 +190,77 @@ impl ContentRouter {
             .trim()
             .to_lowercase();
 
-        // A PDF is a PDF whatever the server called it (octet-stream and even
-        // text/html are common), so the magic bytes decide before the header.
-        if pdf_light::is_pdf(bytes)
-            && let Some(handler) = self
-                .handlers
-                .iter()
-                .find(|h| h.supported_types().contains(&"application/pdf"))
-        {
-            return handler.to_markdown(bytes, "application/pdf");
-        }
-
-        // Route HTML through the URL-aware path
-        if mime == "text/html" || mime == "application/xhtml+xml" {
-            return html::HtmlHandler.to_markdown_with_url_and_options(
+        match self.route(bytes, &mime) {
+            Route::Pdf(index) => self.handlers[index].to_markdown(bytes, "application/pdf"),
+            Route::Html => html::HtmlHandler.to_markdown_with_url_and_options(
                 bytes,
                 content_type,
                 url,
                 self.html_options,
-            );
-        }
-
-        for handler in &self.handlers {
-            if handler.supported_types().iter().any(|t| *t == mime) {
-                return handler.to_markdown(bytes, content_type);
-            }
-        }
-
-        // Fallback: if bytes look like HTML (common for missing Content-Type)
-        if bytes.starts_with(b"<!") || bytes.starts_with(b"<html") || bytes.starts_with(b"<HTML") {
-            return html::HtmlHandler.to_markdown_with_url_and_options(
+            ),
+            Route::Handler(index) => self.handlers[index].to_markdown(bytes, content_type),
+            Route::HtmlBySniff => html::HtmlHandler.to_markdown_with_url_and_options(
                 bytes,
                 "text/html",
                 url,
                 self.html_options,
-            );
+            ),
+            Route::Plain => plain::PlainHandler.to_markdown(bytes, content_type),
+        }
+    }
+
+    /// Where a body goes, from its bytes and lower-cased media type alone:
+    /// nothing is converted here, so the decision can be tested for a body of
+    /// any size without paying for a conversion.
+    fn route(&self, bytes: &[u8], mime: &str) -> Route {
+        // A PDF is a PDF whatever the server called it (octet-stream and even
+        // text/html are common), so the magic bytes decide before the header.
+        if pdf_light::is_pdf(bytes)
+            && let Some(index) = self
+                .handlers
+                .iter()
+                .position(|h| h.supported_types().contains(&"application/pdf"))
+        {
+            return Route::Pdf(index);
+        }
+
+        // HTML goes through the URL-aware path, and is not subject to the PDF
+        // size limit: that check lives in the PDF handler only.
+        if mime == "text/html" || mime == "application/xhtml+xml" {
+            return Route::Html;
+        }
+
+        if let Some(index) = self
+            .handlers
+            .iter()
+            .position(|h| h.supported_types().iter().any(|t| *t == mime))
+        {
+            return Route::Handler(index);
+        }
+
+        // Fallback: if bytes look like HTML (common for missing Content-Type)
+        if bytes.starts_with(b"<!") || bytes.starts_with(b"<html") || bytes.starts_with(b"<HTML") {
+            return Route::HtmlBySniff;
         }
 
         // Ultimate fallback: plain text passthrough
-        plain::PlainHandler.to_markdown(bytes, content_type)
+        Route::Plain
     }
+}
+
+/// The handler a body is sent to (see [`ContentRouter::route`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    /// The PDF handler at this index, chosen by the body's magic bytes.
+    Pdf(usize),
+    /// The HTML handler, chosen by the media type.
+    Html,
+    /// The handler at this index, chosen by the media type.
+    Handler(usize),
+    /// The HTML handler, chosen because the bytes look like HTML.
+    HtmlBySniff,
+    /// The plain-text passthrough.
+    Plain,
 }
 
 impl Default for ContentRouter {
@@ -296,6 +327,36 @@ mod tests {
                 "{ct}: raw PDF bytes passed through: {md}"
             );
         }
+    }
+
+    /// MIK-11450 UPB.24: the PDF size limit (50 MiB, checked in the PDF handler)
+    /// is the PDF handler's alone. An HTML body larger than that is routed to
+    /// the HTML handler, which has no such limit; a body served as a PDF, or
+    /// starting like one, goes to the PDF handler whatever its size. This pins
+    /// the routing without converting 50 MiB (the HTML conversion alone took
+    /// about 18 s per MiB in a debug build, which is why tests/pdf_tests.rs
+    /// cannot keep a 50 MiB HTML input).
+    #[test]
+    fn a_body_over_the_pdf_limit_is_routed_by_its_type_not_refused_for_its_size() {
+        let router = ContentRouter::new();
+        let over_the_pdf_limit = 50 * 1024 * 1024 + 1;
+        let big = vec![0u8; over_the_pdf_limit];
+        assert_eq!(router.route(&big, "text/html"), Route::Html);
+        assert_eq!(router.route(&big, "application/xhtml+xml"), Route::Html);
+
+        let handles_pdf = |route: Route| match route {
+            Route::Pdf(index) | Route::Handler(index) => router.handlers[index]
+                .supported_types()
+                .contains(&"application/pdf"),
+            _ => false,
+        };
+        // A body served as a PDF, or with PDF magic bytes under another type
+        // (HTML included), is the PDF handler's, whatever its size.
+        assert!(handles_pdf(router.route(&big, "application/pdf")));
+        let mut magic = vec![0u8; over_the_pdf_limit];
+        magic[..5].copy_from_slice(b"%PDF-");
+        assert!(matches!(router.route(&magic, "text/html"), Route::Pdf(_)));
+        assert!(handles_pdf(router.route(&magic, "text/html")));
     }
 
     #[test]
