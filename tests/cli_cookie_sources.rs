@@ -153,6 +153,7 @@ impl Shims {
     }
 
     /// The `ARGS <count> <last argument>` lines the fake `python3` recorded.
+    #[cfg(not(target_os = "macos"))]
     fn python_arg_lines(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.path().join("python.args"))
             .unwrap_or_default()
