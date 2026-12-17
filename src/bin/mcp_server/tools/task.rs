@@ -37,10 +37,13 @@ use crate::tools::client::get_client;
 struct McpFetcher;
 
 /// The server-log line for one page notice of the rung-1 fetcher, or `None`
-/// when the notice is empty once cleaned (MIK-11459).
+/// when the notice is empty once cleaned. The page is named by its host
+/// alone: a URL's userinfo, path, query and fragment can carry a credential or
+/// a signed token (MIK-11459).
 fn page_notice_log_line(url: &str, notice: &str) -> Option<String> {
     let clean = crate::structured::clean_notice(notice);
-    (!clean.is_empty()).then(|| format!("page notice for {url}: {clean}"))
+    let host = nab::util::extract_domain(url);
+    (!clean.is_empty()).then(|| format!("page notice for {host}: {clean}"))
 }
 
 impl TaskFetcher for McpFetcher {

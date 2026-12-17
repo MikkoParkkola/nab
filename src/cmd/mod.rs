@@ -115,10 +115,10 @@ pub(crate) fn notice_lines(notices: &[String]) -> Vec<String> {
 
 /// One notice as one printable line.
 ///
-/// EDIT BOTH TOGETHER: the same rule is `clean_notice` in
+/// KEEP IN SYNC BY HAND: the same rule is `clean_notice` in
 /// `src/bin/mcp_server/structured.rs` (a separate binary crate that cannot
-/// reach this one). Both test modules run the same case table; change a case
-/// in one and the other turns red.
+/// reach this one). The two test modules each hold their own copy of the case
+/// table; a change to one table or rule has to be made in the other by hand.
 #[cfg(feature = "task")]
 fn one_clean_line(text: &str) -> String {
     let kept: String = text

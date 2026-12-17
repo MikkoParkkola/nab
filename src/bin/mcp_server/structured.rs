@@ -177,9 +177,10 @@ pub(crate) fn insert_screen_notices(
 /// A notice as one printable line: whitespace runs (line breaks included)
 /// become one space; control characters and bidirectional controls are dropped.
 ///
-/// EDIT BOTH TOGETHER: the same rule is `one_clean_line` in `src/cmd/mod.rs`
-/// (a separate binary crate that cannot reach this one). Both test modules run
-/// the same case table; change a case in one and the other turns red.
+/// KEEP IN SYNC BY HAND: the same rule is `one_clean_line` in `src/cmd/mod.rs`
+/// (a separate binary crate that cannot reach this one). The two test modules
+/// each hold their own copy of the case table; a change to one table or rule
+/// has to be made in the other by hand.
 pub(crate) fn clean_notice(notice: &str) -> String {
     let kept: String = notice
         .chars()
