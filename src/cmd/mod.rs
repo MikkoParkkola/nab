@@ -213,6 +213,7 @@ pub async fn get_checked(
                 headers,
                 config: nab::SafeFetchConfig {
                     prefer_markdown: false,
+                    max_body_size: 1024 * 1024,
                     ..nab::SafeFetchConfig::default()
                 },
                 ssrf_policy: nab::SsrfPolicy::from_env(),
