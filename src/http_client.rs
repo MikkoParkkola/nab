@@ -6365,24 +6365,26 @@ mod tests {
         }
     }
 
-    /// A pinned address replaces the resolver only where none vets the
-    /// connection: a direct or environment route keeps its resolver (every
-    /// answer vetted, fallback to the host's other addresses); a
-    /// client-resolved SOCKS proxy pins; any other proxy resolves itself.
+    /// MIK-11415 (PR 623 review): a credential request pins the approved
+    /// address on EVERY route. Where a resolver stays installed (a direct or
+    /// environment route) a destination whose name is exempt from its checks
+    /// (an environment proxy host's name) would otherwise connect to an
+    /// unvetted answer. The environment case cannot be run end to end (it
+    /// needs a process-wide proxy variable and a connectable approved
+    /// address, and the policy never approves loopback), so the rule is
+    /// asserted at the decision. RED before: a direct or environment route
+    /// is not pinned.
     #[test]
     fn a_pin_replaces_the_resolver_only_where_none_vets_the_connection() {
-        for (route, pinned) in [
-            (Route::Direct, false),
-            (Route::Environment, false),
-            (Route::Proxy("socks5://127.0.0.1:1080".to_owned()), true),
-            (Route::Proxy("socks4://127.0.0.1:1080".to_owned()), true),
-            // Never given an address (the proxy resolves), so the value is moot.
-            (Route::Proxy("http://127.0.0.1:3128".to_owned()), true),
+        for route in [
+            Route::Direct,
+            Route::Environment,
+            Route::Proxy("socks5://127.0.0.1:1080".to_owned()),
+            Route::Proxy("socks4://127.0.0.1:1080".to_owned()),
         ] {
             let guard = SsrfGuard::new(SsrfPolicy::deny_all(), &route);
-            assert_eq!(pin_replaces_resolver(Some(&guard)), pinned, "{route:?}");
+            assert!(pin_replaces_resolver(Some(&guard)), "{route:?}");
         }
-        assert!(!pin_replaces_resolver(None));
     }
 
     /// A proxy-carried name that does not resolve locally fails closed on the
