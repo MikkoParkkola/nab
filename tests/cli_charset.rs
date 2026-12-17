@@ -72,10 +72,11 @@ fn a_header_charset_is_honoured_in_every_output_format() {
     }
 }
 
-/// The raw print of the page text is decoded too; the wire bytes saved with
-/// `-o` stay exactly as sent.
+/// The raw print of the page text is decoded, and so is the text saved with
+/// `-o`: a text page is written as the text it says, in UTF-8 (only a binary
+/// body is saved as the bytes received).
 #[test]
-fn raw_html_prints_decoded_text_and_a_saved_file_keeps_the_wire_bytes() {
+fn raw_html_prints_and_saves_the_decoded_text() {
     let output = fetch("text/html; charset=windows-1252", &["--raw-html"]);
     readable(&output, "--raw-html");
 
@@ -87,7 +88,13 @@ fn raw_html_prints_decoded_text_and_a_saved_file_keeps_the_wire_bytes() {
         &["--raw-html", "-o", file_arg],
     );
     assert!(saved.status.success(), "{saved:?}");
-    assert_eq!(std::fs::read(&file).expect("the saved file"), page());
+    let written = std::fs::read_to_string(&file).expect("the saved file is UTF-8 text");
+    assert!(written.contains("Café"), "{written}");
+    assert!(
+        written.contains('\u{201c}') && written.contains('\u{201d}'),
+        "{written}"
+    );
+    assert!(!written.contains('\u{fffd}'), "{written}");
 }
 
 /// Every string held under a key named `title`, anywhere in `value`.
@@ -112,7 +119,9 @@ fn collect_titles(value: &serde_json::Value, found: &mut Vec<String>) {
 #[test]
 fn a_batch_fetch_decodes_the_page_and_its_title() {
     let route = Route::ok("/page", "text/html; charset=windows-1252", page());
-    let bench = Bench::routed(vec![route]);
+    // A batch asks for robots.txt first; an answer that allows the page.
+    let robots = Route::ok("/robots.txt", "text/plain", "User-agent: *\nAllow: /\n");
+    let bench = Bench::routed(vec![route, robots]);
     let dir = tempfile::tempdir().expect("a directory");
     let list = dir.path().join("urls.txt");
     std::fs::write(&list, format!("{ORIGIN_URL}/page\n")).expect("the list");

@@ -91,7 +91,9 @@ mod tests {
     #[test]
     fn handles_non_utf8() {
         let handler = PlainHandler;
-        let bytes: &[u8] = &[0xff, 0xfe, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
+        // 0xFF is no UTF-8 byte and no byte-order mark by itself (0xFF 0xFE would
+        // be a UTF-16 mark, and then the rest is UTF-16 text).
+        let bytes: &[u8] = &[0xff, 0x48, 0x65, 0x6c, 0x6c, 0x6f];
         let result = handler.to_markdown(bytes, "text/plain").unwrap();
         assert!(result.markdown.contains("Hello"));
     }

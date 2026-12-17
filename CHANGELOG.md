@@ -227,7 +227,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saved `--diff` snapshot and the content screen see the decoded text, so after
   the upgrade a non-UTF-8 page shows one false change against its old snapshot.
   A charset declared inside the page (`<meta charset>`) is not read yet
-  (MIK-11453).
+  (MIK-11453). A text page saved with `-o` is written as that decoded text
+  in UTF-8.
 - `nab submit` of a form that uses GET no longer prints the request URL, with
   the form's fields in it, hidden values included, when the request fails. The
   error now names the form's action only (MIK-11437).

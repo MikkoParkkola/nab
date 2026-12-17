@@ -100,7 +100,7 @@ fn the_title_is_decoded() {
     assert!(output.status.success(), "{stdout}");
     let object = &stdout[stdout.find('{').expect("a JSON object")..];
     let json: serde_json::Value = serde_json::from_str(object).expect("JSON output");
-    assert_eq!(json["title"], "Café menu", "{stdout}");
+    assert_eq!(json["metadata"]["title"], "Café menu", "{stdout}");
 }
 
 /// A page that is text only once decoded (UTF-16 with a byte-order mark) is
