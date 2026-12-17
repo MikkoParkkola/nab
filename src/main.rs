@@ -1037,10 +1037,10 @@ async fn run_cli() -> Result<()> {
     // Initialize logging. `nab context` defaults to ERROR-only for clean
     // stdout piping; other commands use INFO. `--verbose` (the global flag,
     // which `nab context` shares) turns on DEBUG for every command.
-    let is_quiet_context = matches!(&cli.command, Commands::Context { .. });
+    let is_context = matches!(&cli.command, Commands::Context { .. });
     let log_level = if cli.verbose {
         Level::DEBUG
-    } else if is_quiet_context {
+    } else if is_context {
         Level::ERROR
     } else {
         Level::INFO

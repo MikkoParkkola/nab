@@ -71,11 +71,10 @@ fn a_field_is_posted_and_short_f_still_selects_the_format() {
     assert!(output.status.success(), "{output:?}");
     let posted = bodies.lock().unwrap().clone();
     assert_eq!(posted.len(), 1, "{posted:?}");
-    assert!(posted[0].contains("email=ada"), "{posted:?}");
-    assert!(
-        posted[0].contains("token=t0"),
-        "the hidden field: {posted:?}"
-    );
+    // The whole body, field by field: the format value is not a form field.
+    let mut pairs: Vec<&str> = posted[0].split('&').collect();
+    pairs.sort_unstable();
+    assert_eq!(pairs, ["email=ada", "token=t0"], "{posted:?}");
 }
 
 #[test]
@@ -90,8 +89,9 @@ fn short_f_is_the_format_and_refuses_a_value_that_is_not_one() {
         "{stderr}"
     );
     assert!(
-        bodies.lock().unwrap().is_empty(),
-        "a request was sent for a refused command line"
+        bench.requests().is_empty(),
+        "a request was sent for a refused command line: {:?}",
+        bench.requests()
     );
 }
 
@@ -104,9 +104,10 @@ fn context_with_the_global_verbose_flag_logs_what_the_quiet_default_hides() {
     assert!(quiet.status.success(), "{quiet:?}");
     let verbose = run(&bench, &["context", "--cookies", "none", "-v", url]);
     assert!(verbose.status.success(), "{verbose:?}");
+    // The bare level words: a coloured level has an escape code beside it.
     let level = |output: &Output| {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        stderr.contains(" INFO ") || stderr.contains(" DEBUG ")
+        stderr.contains("INFO") || stderr.contains("DEBUG")
     };
     assert!(!level(&quiet), "{}", String::from_utf8_lossy(&quiet.stderr));
     assert!(
