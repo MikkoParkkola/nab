@@ -79,7 +79,7 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
     };
     let conversion = router.convert(result.body.as_bytes(), content_type)?;
 
-    output_body(&conversion.markdown, None, false, 0, None)?;
+    output_body(&conversion.markdown, None, None, 0, None)?;
 
     Ok(())
 }

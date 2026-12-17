@@ -167,6 +167,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab fetch`: a page larger than 10 MiB is cut there (a `TRUNCATED` note goes
   to stderr, never into the output) and a chain of more than five redirects fails. Before,
   both read any size and followed any number of hops (MIK-11441).
+- `nab fetch --links` lists a destination in the form a browser follows:
+  tab, line feed and carriage return are dropped anywhere and leading and
+  trailing control characters and spaces are trimmed, so a link hidden by
+  whitespace is listed and gets the lookalike-host warning, and `JavaScript:`
+  in any letter case and `java<TAB>script:` are left out (only the lower-case
+  spelling was). A label is one clean line (no line break, control,
+  line-separator or bidirectional character), and a link whose destination
+  still has such a character is not listed, for HTML pages as well as Markdown.
+  For an HTML page the lookalike-host warning, which reads the whole page, is
+  still given for such a link; for a Markdown body it names only the links
+  that were printed (MIK-11429).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
   origin, on every redirect hop. A client built with no base URL, or one that
@@ -603,6 +614,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --focus` no longer slows down on pages with very many unmatched
   `[`, and no longer reads an indented code line above a rule as a heading
   (MIK-11386).
+- `nab fetch --links` lists the links of a Markdown body. It printed
+  "(0 links)" for a `text/markdown` response and for a page that `nab fetch`
+  had itself turned into Markdown (a site reader, `--render-dom`, a media
+  transcript, an X Article), because it read every body as HTML. Inline,
+  reference and `<url>` links are listed with their labels; images, `#`
+  fragments, `javascript:` links and repeats are left out, as for HTML. The
+  same lookalike-host warning and per-line screen apply. A response served as
+  `text/plain` is read as before (MIK-11429).
 - MCP `fetch` over Tor with a named session is an error and connects to
   nothing, and site-specific readers are skipped over Tor (MIK-11380).
 - `nab fetch` no longer refuses on a Content-Type that the chosen output
