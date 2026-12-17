@@ -1216,9 +1216,12 @@ async fn a_tor_fetch_with_a_session_is_an_error_and_connects_to_nothing() {
         "allow_private_ips": true,
     }))
     .expect("fetch arguments");
-    let result = tokio::time::timeout(std::time::Duration::from_secs(20), tool.run())
-        .await
-        .expect("the fetch ends");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tool.run(crate::tools::fetch::ArticleAccess::Remote),
+    )
+    .await
+    .expect("the fetch ends");
     server.abort();
     assert_eq!(
         connections.load(Ordering::SeqCst),
@@ -1302,7 +1305,7 @@ async fn a_tor_fetch_gets_its_client_from_the_tor_maker_once() {
     let asked = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&asked);
     let result = tor_fetch_tool("http://selection-test.invalid/")
-        .run_with(move |_policy| {
+        .run_with(crate::tools::fetch::ArticleAccess::Remote, move |_policy| {
             counted.fetch_add(1, Ordering::SeqCst);
             Err(anyhow::anyhow!("the Tor maker was asked"))
         })
@@ -1320,7 +1323,9 @@ async fn a_refused_tor_client_never_falls_back_to_a_direct_request() {
 
     let (addr, hits, origin) = counting_origin().await;
     let result = tor_fetch_tool(&format!("http://{addr}/"))
-        .run_with(|_policy| Err(anyhow::anyhow!("socks connection refused")))
+        .run_with(crate::tools::fetch::ArticleAccess::Remote, |_policy| {
+            Err(anyhow::anyhow!("socks connection refused"))
+        })
         .await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     origin.abort();
