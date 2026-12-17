@@ -5785,6 +5785,23 @@ mod link_notice_tests {
         assert_eq!(notices(&html, Some("https://docs.invalid/page")).len(), 1);
     }
 
+    /// On main a plain fetch warned about a lookalike host whatever else the
+    /// href carried; a control or bidirectional character in the href (the
+    /// `--links` list does not print such a link) must not silence the warning.
+    #[test]
+    fn an_href_with_a_control_or_bidi_character_still_names_the_lookalike_host() {
+        for extra in ["&#8238;", "&#27;", "&#8232;", "&#1564;"] {
+            let html = page(&format!(
+                r#"<a href="http://{APPLE_LOOKALIKE}/login{extra}x">Sign in</a>"#
+            ));
+            assert_eq!(
+                notices(&html, Some("https://docs.invalid/page")).len(),
+                1,
+                "{extra}"
+            );
+        }
+    }
+
     #[test]
     fn one_notice_names_each_imitated_domain_once() {
         let paypal = idna::domain_to_ascii("p\u{430}ypal.com").expect("a valid host");

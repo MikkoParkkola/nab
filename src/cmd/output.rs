@@ -984,7 +984,7 @@ mod links_list_tests {
     #[test]
     fn a_closing_tag_may_hold_whitespace_and_an_unclosed_anchor_is_kept() {
         let body = concat!(
-            "<a href=\"https://x.test/1\">one</a >\n\n",
+            "<a href=\"https://x.test/1\">one</a > tail words\n\n",
             "<a href=\"https://x.test/2\">two\n"
         );
         assert_eq!(
@@ -1058,5 +1058,29 @@ mod links_list_tests {
         ];
         assert_eq!(extract_links(anchors, BodyKind::Html), expected);
         assert_eq!(markdown(anchors), expected);
+    }
+
+    /// PR 618 review: Unicode line and paragraph separators and the Arabic
+    /// letter mark (a bidirectional control) can split or reorder a printed
+    /// row, so a destination that carries one is not listed.
+    #[test]
+    fn a_destination_with_a_line_separator_or_an_arabic_letter_mark_is_not_listed() {
+        let anchors = concat!(
+            "<a href=\"/a&#8232;b\">line separator</a>",
+            "<a href=\"/c&#8233;d\">paragraph separator</a>",
+            "<a href=\"/e&#1564;f\">arabic letter mark</a>",
+            "<a href=\"/g\">kept</a>",
+        );
+        let expected = [pair("kept", "/g")];
+        assert_eq!(extract_links(anchors, BodyKind::Html), expected);
+        assert_eq!(markdown(anchors), expected);
+    }
+
+    /// PR 618 review: a bare `<a>` start tag ends the open anchor, as HTML does,
+    /// so the text after it is not the first anchor's label.
+    #[test]
+    fn a_bare_anchor_start_tag_ends_the_open_raw_anchor() {
+        let body = r#"<a href="https://x.test/1">one <a>two</a>"#;
+        assert_eq!(markdown(body), [pair("one", "https://x.test/1")]);
     }
 }

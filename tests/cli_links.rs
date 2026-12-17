@@ -421,6 +421,28 @@ fn an_html_list_prints_one_clean_line_per_link() {
     assert!(stdout.contains("(2 links)"), "{stdout}");
 }
 
+/// The list never prints a destination with a bidirectional override, but the
+/// page warning for a lookalike host behind one still comes, as it did before:
+/// the warning names a domain, never the host or the character.
+#[test]
+fn a_lookalike_link_with_a_bidi_character_is_warned_about_and_not_printed() {
+    let page = concat!(
+        "<html><body><p>Some ordinary words for the extractor.</p>",
+        r#"<a href="http://xn--pple-43d.com/login&#8238;x">Sign in</a>"#,
+        r#"<a href="https://docs.invalid/z">listed</a>"#,
+        "</body></html>"
+    );
+    let (stdout, stderr) = fetch_page(page, &["--links"]);
+    assert!(stdout.contains("(1 links)"), "{stdout}");
+    assert!(!stdout.contains('\u{202E}'), "{stdout}");
+    assert!(!stdout.contains("xn--pple-43d"), "{stdout}");
+    assert!(stderr.contains("apple.com"), "no warning: {stderr}");
+    assert!(
+        !stderr.contains("xn--pple-43d") && !stderr.contains('\u{202E}'),
+        "the host or the character was printed: {stderr}"
+    );
+}
+
 /// A link a browser follows must not vanish from the list and the warning: an
 /// href with a leading line break and a tab inside, before a lookalike host, is
 /// listed in the form the browser follows, and warned about.
