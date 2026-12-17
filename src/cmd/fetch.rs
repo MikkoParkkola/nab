@@ -3430,6 +3430,7 @@ mod tests {
         shown_markdown, still_a_challenge, text_response_refusal, waf_outcome,
     };
     use nab::content::diff::ContentSnapshot;
+    use nab::content::snapshot_store::SnapshotStore;
     use std::time::SystemTime;
 
     /// A plain `GET` of one URL with every option at its default.
