@@ -421,10 +421,15 @@ impl WatchManager {
         started: &HashMap<WatchId, String>,
     ) {
         let mut results = std::pin::pin!(results);
+        let mut all = Vec::new();
+        while let Some(polled) = results.next().await {
+            all.push(polled);
+        }
+        let mut results = all.into_iter();
         // One lock allowance for the whole cycle: a stuck holder costs one
         // wait, not one per watch.
         let mut budget = store::Budget::new(store::LOCK_BUDGET);
-        while let Some(mut polled) = results.next().await {
+        while let Some(mut polled) = results.next() {
             polled.version = started.get(&polled.result.id).cloned().unwrap_or_default();
             self.apply_one(polled, &mut budget).await;
         }
