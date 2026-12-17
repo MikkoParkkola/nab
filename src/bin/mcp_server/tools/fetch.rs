@@ -395,7 +395,6 @@ impl FetchTool {
                 conversion.quality.as_ref(),
             );
             diagnostics.emptied_sections = conversion.emptied_sections;
-            diagnostics.page_notices = conversion.notices;
             diagnostics.download_note = download_note;
 
             if let Some(pages) = conversion.page_count {
