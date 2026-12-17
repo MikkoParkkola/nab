@@ -2835,7 +2835,9 @@ fn emit_diff(
 /// as provider text or as a browser render never compares one extraction of
 /// the page against another.
 fn route_key(url: &str, route: &str) -> String {
-    format!("{url}\n#route={route}")
+    // NUL cannot occur in a command-line argument, so no URL the generic path
+    // keys by can equal a route's key; a newline could, and a URL may carry one.
+    format!("{url}\0#route={route}")
 }
 
 /// The diff step of a route that prints its own excerpt: compare the whole
@@ -4918,6 +4920,43 @@ mod tests {
             run("media", "Transcript, edited.") > 0,
             "the media baseline was lost"
         );
+    }
+
+    /// MIK-11440: a URL string that spells out a route's marker after a
+    /// newline is still a different key from that route's key for the page.
+    #[test]
+    fn no_url_text_can_spell_a_route_key() {
+        let url = "https://example.com/post";
+        for route in ["media", "provider", "render-dom", "render"] {
+            let key = route_key(url, route);
+            assert_ne!(key, format!("{url}\n#route={route}"), "{route}");
+            assert_ne!(key, url, "{route}");
+        }
+        assert_ne!(route_key(url, "media"), route_key(url, "provider"));
+        // The only way to the separator is the function: it holds a NUL, which
+        // a command-line argument cannot.
+        assert!(route_key(url, "media").contains('\0'));
+        assert!(!url.contains('\0'));
+    }
+
+    /// MIK-11440: a Full-format first run prints the no-baseline line, and
+    /// that line is charged to the excerpt like any other diff output.
+    #[test]
+    fn a_full_format_first_run_charges_its_notice() {
+        let dir = tempfile::tempdir().expect("a store directory");
+        let store = SnapshotStore::with_root(dir.path());
+        let url = "https://example.com/post";
+        let used = route_diff_tokens(
+            &store,
+            "media",
+            url,
+            &route_page("One."),
+            OutputFormat::Full,
+            None,
+            false,
+        )
+        .expect("first run");
+        assert!(used > 0, "the first-run line was not counted");
     }
 
     /// MIK-11440: with JSON the diff goes to stderr, and with `-o` the excerpt

@@ -425,17 +425,26 @@ fn a_diff_with_a_batch_is_refused_before_any_request() {
 
     let control = batch(&[]);
     assert!(control.status.success(), "{control:?}");
+    // A batch asks for robots.txt before the page, so count the page alone.
+    let page_requests = |bench: &Bench| {
+        bench
+            .requests()
+            .iter()
+            .filter(|line| !line.contains("/robots.txt"))
+            .count()
+    };
     assert_eq!(
-        bench.requests().len(),
+        page_requests(&bench),
         1,
         "the control did not reach the fixture"
     );
+    let seen = bench.requests().len();
 
     let refused = batch(&["--diff"]);
     assert!(!refused.status.success(), "{refused:?}");
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("--diff compares a page's text"), "{stderr}");
-    assert_eq!(bench.requests().len(), 1, "a request was made");
+    assert_eq!(bench.requests().len(), seen, "a request was made");
 }
 
 /// MIK-11440: `--diff` with a byte-for-byte `-o` file is refused before any
