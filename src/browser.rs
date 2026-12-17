@@ -157,7 +157,7 @@ const FORM_SUBMIT_JS: &str = r"function() {
     .get.call(form);
   for (const control of elements) {
     if ((control.tagName === 'BUTTON' || control.tagName === 'INPUT')
-      && control.type === 'submit' && !control.disabled
+      && control.type === 'submit' && !control.matches(':disabled')
       && control.form === form) { return control; }
   }
   return null;
@@ -980,7 +980,8 @@ fn submission_js() -> String {
 const WRITE_JS: &str = r"function(origin, text) {
   const win = this.ownerDocument.defaultView;
   if (!win || win.top !== win) { return 'the document is not the top frame'; }
-  if (win.location.origin !== origin || win.origin !== origin) {
+  if (win.location.protocol !== 'https:' || win.location.origin !== origin
+      || win.origin !== origin) {
     return 'the document is not on the login origin';
   }
   this.focus();
@@ -988,7 +989,8 @@ const WRITE_JS: &str = r"function(origin, text) {
   // A focus handler may have moved the field: the document, frame and origin
   // are checked again, right before the value is set.
   if (this.ownerDocument.defaultView !== win || win.top !== win
-      || win.location.origin !== origin || win.origin !== origin) {
+      || win.location.protocol !== 'https:' || win.location.origin !== origin
+      || win.origin !== origin) {
     return 'the document changed while the field took focus';
   }
   const proto = this instanceof win.HTMLTextAreaElement
@@ -1010,7 +1012,8 @@ fn click_js() -> String {
         r"function(origin) {{
   const win = this.ownerDocument.defaultView;
   if (!win || win.top !== win) {{ return 'the document is not the top frame'; }}
-  if (win.location.origin !== origin || win.origin !== origin) {{
+  if (win.location.protocol !== 'https:' || win.location.origin !== origin
+      || win.origin !== origin) {{
     return 'the document is not on the login origin';
   }}
   {EFFECTIVE_JS}
@@ -1018,7 +1021,8 @@ fn click_js() -> String {
   if (e) {{
     if (e.method !== 'post') {{ return 'the form would not submit as a POST'; }}
     let to = null;
-    try {{ to = new URL(e.action).origin; }} catch (_) {{ to = null; }}
+    try {{ const u = new URL(e.action); to = u.protocol === 'https:' ? u.origin : null; }}
+    catch (_) {{ to = null; }}
     if (to !== origin) {{ return 'the form would submit to another origin'; }}
     if (!['', '_self', '_top', '_parent'].includes(e.target.toLowerCase())) {{
       return 'the form would submit into a new or named tab';

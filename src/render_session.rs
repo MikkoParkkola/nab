@@ -143,13 +143,15 @@ fn auth_scope_ok(challenge_origin: &str, source: &str, scheme: &str, target_url:
 }
 
 /// Whether two URLs parse, share one `Url::origin()` (scheme, host, port with
-/// the default normalised; userinfo, path and query ignored), and the first is
-/// https, so both are. The one origin predicate of the credentialed paths.
+/// the default normalised; userinfo, path and query ignored), and both are
+/// https. Both: a `blob:` URL carries the origin of the page that made it, so
+/// its `origin()` can equal an https origin though the URL is not https. The
+/// one origin predicate of the credentialed paths.
 pub(crate) fn same_https_origin(first: &str, second: &str) -> bool {
     let (Ok(first), Ok(second)) = (url::Url::parse(first), url::Url::parse(second)) else {
         return false;
     };
-    first.scheme() == "https" && first.origin() == second.origin()
+    first.scheme() == "https" && second.scheme() == "https" && first.origin() == second.origin()
 }
 
 /// How long the credential lookup (it may start `op`) gets before the
