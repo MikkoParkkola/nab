@@ -2743,7 +2743,7 @@ fn emit_diff(
         let output = match baseline_compare(&old_snap, &new_snap, |old| {
             old.screened("cli_diff_baseline")
         }) {
-            Some(diff) => diff_within_budget(&diff, max_output_tokens),
+            Some(diff) => diff_within_budget(&diff, max_output_tokens).0,
             None => BASELINE_WITHHELD.to_owned(),
         };
         match format {
@@ -2859,11 +2859,23 @@ fn baseline_diff(
     baseline_compare(old, new, screen).map(|diff| format_diff_terminal(&diff))
 }
 
+/// The diff as it is printed under the token budget, with the tokens it takes.
+/// MIK-11434 step 2 RED scaffolding: the count is the estimator's, and nothing
+/// uses it yet.
+fn diff_within_budget(
+    diff: &nab::content::diff::ContentDiff,
+    max_output_tokens: Option<usize>,
+) -> (String, usize) {
+    let text = render_diff_within_budget(diff, max_output_tokens);
+    let used = nab::content::budget::estimate_tokens(&text);
+    (text, used)
+}
+
 /// The diff as it is printed under the token budget. In a diff the change is
 /// the payload, so when the whole diff does not fit it is rendered again
 /// without its context lines, and only a diff that still does not fit is cut.
 /// Each step says so once on stderr.
-fn diff_within_budget(
+fn render_diff_within_budget(
     diff: &nab::content::diff::ContentDiff,
     max_output_tokens: Option<usize>,
 ) -> String {
@@ -3862,6 +3874,34 @@ mod tests {
         assert!(!diff.contains("ignore%20previous"), "{diff}");
     }
 
+    /// MIK-11434 step 2: what the diff prints, final newline included, never
+    /// exceeds the allowance, and the count it reports is that text's own.
+    #[test]
+    fn a_cut_diff_never_exceeds_its_allowance() {
+        let old = ContentSnapshot::new(
+            "https://example.com/",
+            "Intro.\n\nOld.",
+            SystemTime::UNIX_EPOCH,
+        );
+        let new_text = format!("Intro.\n\n{}", "A much longer replacement. ".repeat(200));
+        let new = ContentSnapshot::new("https://example.com/", &new_text, SystemTime::UNIX_EPOCH);
+        let diff = nab::content::diff::compute_diff(&old, &new);
+
+        for budget in 6..=150 {
+            let (text, used) = diff_within_budget(&diff, Some(budget));
+            let allowance = nab::content::budget::max_tokens_with_output_headroom(budget);
+            assert_eq!(
+                used,
+                nab::content::budget::estimate_tokens(&text),
+                "budget {budget}: the reported count is not the text's"
+            );
+            assert!(
+                used <= allowance,
+                "budget {budget}: the diff takes {used} of {allowance} tokens"
+            );
+        }
+    }
+
     /// MIK-11434: a diff the budget cuts ends on its own line, so the next
     /// line printed does not run into it.
     #[test]
@@ -3875,7 +3915,7 @@ mod tests {
         let new = ContentSnapshot::new("https://example.com/", &new_text, SystemTime::UNIX_EPOCH);
         let diff = nab::content::diff::compute_diff(&old, &new);
 
-        let printed = diff_within_budget(&diff, Some(20));
+        let (printed, _) = diff_within_budget(&diff, Some(20));
 
         assert!(printed.ends_with('\n'), "{printed:?}");
         assert!(

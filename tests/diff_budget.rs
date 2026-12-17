@@ -297,3 +297,101 @@ fn focus_and_a_budget_do_not_change_the_stored_page() {
     assert!(page.contains("Paragraph 59:"), "a middle paragraph is gone");
     assert!(page.contains(TAIL_OLD), "the tail is gone");
 }
+
+/// The number after `marker` in `stderr`, as the cut lines print it.
+fn tokens_after(stderr: &str, marker: &str) -> Option<usize> {
+    let start = stderr.find(marker)? + marker.len();
+    stderr[start..].split_whitespace().next()?.parse().ok()
+}
+
+/// MIK-11434.TOTAL.1: with `--diff` and a budget, what reaches stdout stays
+/// within the budget as a whole. 400 tokens are 320 after the output headroom.
+/// A first fetch prints a page excerpt only; the second prints a diff and an
+/// excerpt, and may not print more than the first did.
+#[test]
+fn the_diff_and_the_page_excerpt_share_one_budget() {
+    for format in ["full", "compact"] {
+        let profile = TempDir::new().expect("profile directory");
+        let bench = bench(FILLER_NEW);
+
+        let first = fetch_with_diff(&profile, &bench.url(), format, "400");
+        assert!(first.status.success(), "{format}: {first:?}");
+        let second = fetch_with_diff(&profile, &bench.url(), format, "400");
+        assert!(second.status.success(), "{format}: {second:?}");
+
+        // What is written: the second run may exceed the first by timing
+        // digits, not by a second budget's worth of text (1,200 bytes or more).
+        assert!(
+            second.stdout.len() <= first.stdout.len() + 200,
+            "{format}: stdout grew from {} to {} bytes",
+            first.stdout.len(),
+            second.stdout.len()
+        );
+        // The program's own counts agree.
+        let stderr = String::from_utf8_lossy(&second.stderr);
+        let page = tokens_after(&stderr, "[truncated: shown ").expect("the page cut line");
+        let diff = tokens_after(&stderr, "[truncated: diff: shown ").expect("the diff cut line");
+        assert!(page + diff <= 320, "{format}: {page} + {diff} tokens");
+    }
+}
+
+/// MIK-11434.TOTAL.1: a small change leaves the excerpt what the diff did not
+/// use, and says nothing about a cut diff.
+#[test]
+fn a_small_diff_leaves_the_page_excerpt_its_remainder() {
+    for format in ["full", "compact"] {
+        let profile = TempDir::new().expect("profile directory");
+        let bench = bench(FILLER);
+
+        let first = fetch_with_diff(&profile, &bench.url(), format, "400");
+        assert!(first.status.success(), "{format}: {first:?}");
+        let second = fetch_with_diff(&profile, &bench.url(), format, "400");
+        assert!(second.status.success(), "{format}: {second:?}");
+
+        let stderr = String::from_utf8_lossy(&second.stderr);
+        assert!(!stderr.contains("[truncated: diff:"), "{format}: {stderr}");
+        let page = tokens_after(&stderr, "[truncated: shown ").expect("the page cut line");
+        assert!(
+            (100..=280).contains(&page),
+            "{format}: the excerpt shows {page} tokens"
+        );
+    }
+}
+
+/// MIK-11434.TOTAL.1: with `--format json` the diff goes to stderr, so the
+/// excerpt keeps its whole allowance.
+#[test]
+fn with_json_the_page_excerpt_keeps_the_whole_budget() {
+    let profile = TempDir::new().expect("profile directory");
+    let bench = bench(FILLER_NEW);
+
+    let first = fetch_with_diff(&profile, &bench.url(), "json", "400");
+    assert!(first.status.success(), "{first:?}");
+    let second = fetch_with_diff(&profile, &bench.url(), "json", "400");
+    assert!(second.status.success(), "{second:?}");
+
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    let page = tokens_after(&stderr, "[truncated: shown ").expect("the page cut line");
+    assert!(page >= 290, "the excerpt shows {page} tokens");
+}
+
+/// MIK-11434.TOTAL.1: a first fetch has no diff, but Full prints one line
+/// saying there is no baseline, and that line takes its share of the budget.
+#[test]
+fn the_first_fetch_line_in_full_comes_off_the_excerpt() {
+    let mut shown = Vec::new();
+    for format in ["full", "compact"] {
+        let profile = TempDir::new().expect("profile directory");
+        let bench = bench(FILLER);
+        let first = fetch_with_diff(&profile, &bench.url(), format, "400");
+        assert!(first.status.success(), "{format}: {first:?}");
+        let stderr = String::from_utf8_lossy(&first.stderr);
+        shown.push(tokens_after(&stderr, "[truncated: shown ").expect("the page cut line"));
+    }
+    assert!(
+        shown[0] + 8 <= shown[1],
+        "full shows {} tokens, compact {}: the line took nothing",
+        shown[0],
+        shown[1]
+    );
+}

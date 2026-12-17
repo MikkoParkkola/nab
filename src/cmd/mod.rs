@@ -70,6 +70,19 @@ pub(crate) fn apply_token_budget(
     nab::content::budget::truncate_to_budget(markdown, budget)
 }
 
+/// The page under what is left of the budget once `used` tokens are taken by
+/// other output on the same stream. MIK-11434 step 2 RED scaffolding: it does
+/// not subtract `used` yet.
+#[cfg(test)]
+pub(crate) fn apply_remaining_budget(
+    markdown: &str,
+    max_output_tokens: Option<usize>,
+    used: usize,
+) -> nab::content::budget::BudgetResult {
+    let _ = used;
+    apply_token_budget(markdown, max_output_tokens)
+}
+
 /// Say on stderr that the output was cut: the one line every command prints,
 /// so stdout stays the page and nothing else. `label` names the page when a
 /// command handles several (batch fetch).
@@ -271,5 +284,46 @@ mod article_landing_tests {
         ] {
             assert!(refuse_article_landing(landed, landed).is_ok(), "{landed}");
         }
+    }
+}
+
+#[cfg(test)]
+mod remaining_budget_tests {
+    use super::apply_remaining_budget;
+
+    fn big_page() -> String {
+        (0..400)
+            .map(|i| format!("Paragraph {i} of a page much larger than the budget."))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// MIK-11434 step 2: 400 tokens are 320 after the output headroom; what
+    /// other output on the stream used comes off that.
+    #[test]
+    fn the_budget_left_is_what_other_output_did_not_use() {
+        let page = big_page();
+
+        let none_used = apply_remaining_budget(&page, Some(400), 0);
+        let some_used = apply_remaining_budget(&page, Some(400), 100);
+        let all_used = apply_remaining_budget(&page, Some(400), 400);
+
+        assert!(none_used.truncated && none_used.shown_tokens > 280);
+        assert!(
+            some_used.shown_tokens <= 220 && some_used.shown_tokens >= 190,
+            "{} tokens shown",
+            some_used.shown_tokens
+        );
+        assert!(all_used.truncated, "an empty excerpt is still reported");
+        assert_eq!(all_used.shown_tokens, 0);
+        assert!(all_used.markdown.is_empty());
+    }
+
+    #[test]
+    fn with_no_budget_the_page_is_whole() {
+        let page = big_page();
+        let result = apply_remaining_budget(&page, None, 100);
+        assert!(!result.truncated);
+        assert_eq!(result.markdown, page);
     }
 }
