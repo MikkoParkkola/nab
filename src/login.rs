@@ -1380,6 +1380,87 @@ mod tests {
         assert!(!text.contains("hunter2"), "{text}");
     }
 
+    /// A login of a named session whose host is a name that looks up to a
+    /// private address, the lookup held at `gate`'s host. The hop is refused
+    /// by the policy once the lookup answers.
+    async fn login_hop_to_held_name(host: &str) -> anyhow::Error {
+        let login = format!("http://{host}/session");
+        let entry = crate::session::build_transient_entry(None, Some(&login)).unwrap();
+        let client = AcceleratedClient::from_session(&entry).unwrap();
+        let mut target = SecretTarget {
+            login_url: &login,
+            action_url: login.clone(),
+            content_type: "application/x-www-form-urlencoded",
+            transport: SecretTransport::of(&login),
+        };
+        post_secret(&client, &mut target, &[], "password=hunter2")
+            .await
+            .expect_err("a private answer is refused")
+    }
+
+    #[tokio::test]
+    async fn a_login_hop_name_lookup_does_not_stall_the_runtime() {
+        // MIK-11424: a slow resolver must not block the thread that runs other
+        // tasks. A ticker shares this single-threaded runtime; it only runs
+        // while the lookup is awaited, never while it blocks the thread.
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let host = "held-a.mik11424.test";
+        let gate =
+            crate::ssrf::test_lookup::register_gated(host, vec!["10.0.0.7".parse().unwrap()]);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = tokio::spawn({
+            let ticks = Arc::clone(&ticks);
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let releaser = std::thread::spawn({
+            let gate = gate.clone();
+            move || {
+                while !gate.started() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                gate.release();
+            }
+        });
+
+        let error = login_hop_to_held_name(host).await;
+        ticker.abort();
+        releaser.join().unwrap();
+
+        let text = format!("{error:#}");
+        assert!(text.contains("denied"), "{text}");
+        let ticked = ticks.load(Ordering::SeqCst);
+        assert!(
+            ticked >= 10,
+            "the runtime was blocked by the lookup: {ticked} ticks"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_hop_whose_resolver_never_answers_is_refused_at_the_deadline() {
+        // The clock is paused, so the deadline passes as soon as nothing else
+        // can run; the held lookup is still waiting at its gate then.
+        let host = "held-b.mik11424.test";
+        let gate =
+            crate::ssrf::test_lookup::register_gated(host, vec!["10.0.0.7".parse().unwrap()]);
+
+        let _ = login_hop_to_held_name(host).await;
+
+        assert!(
+            !gate.finished(),
+            "the hop waited for the resolver to answer"
+        );
+        gate.release();
+    }
+
     #[tokio::test]
     async fn the_otp_is_posted_into_its_field_and_a_repeat_challenge_fails() {
         let otp_page = r#"<form method="post" action="mfa">
