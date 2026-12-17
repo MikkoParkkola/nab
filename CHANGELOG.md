@@ -100,6 +100,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   page that gives such orders in the second person without naming the agent is
   not matched. The tests `dfir_strings` and `ordinary_pages` cover the strings
   and the repository's own pages.
+- `--diff` (the CLI, and the MCP `fetch` tool with `diff: true`) keeps the full
+  page as its baseline when a token budget is set, so a change anywhere on the
+  page is reported; the budget now trims only the printed output. Under a tight
+  budget a diff loses its context lines before any of its changes are cut, and
+  the first MCP reply honours the budget (it used to be a 4,000-byte slice).
+  While diffing, the page is converted identically for every budget. Baselines
+  that an older nab saved from a cut page are skipped once and replaced, so that
+  one fetch shows no diff (MIK-11434).
+- The token budget (`--max-output-tokens`, the MCP `max_tokens`) no longer puts
+  its truncation notice inside the page text. The CLI prints
+  `[truncated: shown N of M tokens]` on stderr, `--format json` adds
+  `shown_tokens` and `full_tokens`, and the MCP result adds `shown_tokens`. A
+  cut `diff: true` result starts with `[diff truncated: shown N of M tokens]`.
+  The first heading is kept only when it fits the budget; a title that does not
+  fit is shown as plain text or dropped, so the output never exceeds the budget
+  (MIK-11379).
 - **Breaking (MCP):** the `login` tool no longer returns the signed-in page or
   a `content` field. Its result is the status (`success` or `failed`), the
   final URL (without its query or fragment, and empty when the login ended on
@@ -424,6 +440,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --format json -o FILE` writes the truncation note at the top of
   the Markdown file when the download was cut, and `--diff` and the saved
   hebb copy carry it too.
+- `--max-output-tokens` and the MCP `max_tokens` now cut a page converted from
+  HTML at block boundaries and keep the result within the budget. Before, a
+  converted page came back whole, because the converter dropped the blank lines
+  between blocks. A kept reference link keeps its definition, and a cut
+  paragraph does not end inside a link (when nothing else fits, the output is a
+  plain prefix of the first paragraph, which can) (MIK-11376, MIK-11379).
 - The text-cap warning for PDFs now fires only when more text was left over,
   not when the text exactly filled the cap, and says text beyond that point
   may be missing. A PDF whose compressed streams hit the 8 MiB decode limit
