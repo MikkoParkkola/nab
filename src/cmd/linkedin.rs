@@ -322,7 +322,7 @@ where
                 // nothing left the sleep is zero and the next turn ends the
                 // wait with the usual error (MIK-11462).
                 let left = total_cap.saturating_sub(started.elapsed());
-                tokio::time::sleep(delay.min(left)).await;
+                tokio::time::sleep(delay).await;
                 attempt = attempt.saturating_add(1);
             }
         }
