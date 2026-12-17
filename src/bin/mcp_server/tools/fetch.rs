@@ -871,6 +871,31 @@ mod tests {
         );
     }
 
+    /// MIK-11376.BUD.3: a page whose blocks are separated by single newlines
+    /// (what the HTML converter writes) is cut to the budget in the MCP result,
+    /// and the counts say so.
+    #[test]
+    fn a_single_newline_page_is_cut_to_the_budget_in_the_mcp_result() {
+        let mut page = String::from("# Title\nFirst paragraph of the page.\n");
+        for i in 0..8 {
+            let _ = write!(
+                page,
+                "## Section {i}\n{}\n",
+                "alpha beta gamma. ".repeat(40)
+            );
+        }
+
+        let structured = finished(serde_json::json!({ "max_tokens": 100 }), &page);
+
+        let content = structured["content"].as_str().expect("content");
+        // 100 tokens, 80 after the output headroom, four bytes a token.
+        assert!(content.len() <= 100 * 4, "{} bytes", content.len());
+        assert!(content.starts_with("# Title"), "{content}");
+        let full = structured["full_tokens"].as_u64().expect("full_tokens");
+        let shown = structured["shown_tokens"].as_u64().expect("shown_tokens");
+        assert!(shown < full, "{shown} is not below {full}");
+    }
+
     /// MIK-8749: through the real result builder, the notice reaches the
     /// structured content, also when the markdown is cut to a tiny budget.
     #[test]
