@@ -99,11 +99,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   negotiation (`request.client = "standard"`) is not part of this change; it
   follows in its own (MIK-11415).
 - **Library:** `PrefetchManager::preconnect` now checks the host it is asked
-  to warm before it sends anything: a host the SSRF policy denies is refused
-  without a request, also when the connection goes through a proxy (before,
-  only the redirect hops were checked there). The warming request goes through
-  the checked request path, so each hop is checked and pinned like a fetch hop
-  (MIK-11415).
+  about before it sends anything: a host the client's SSRF policy denies is
+  refused with an error and no request, also when the connection goes through
+  a proxy (before, only redirect hops were checked there). Where nab resolves
+  the name (a direct route, a `socks4://` or `socks5://` proxy) the request is
+  pinned to the approved address; through a proxy that resolves names itself
+  (`http://`, `https://`, `socks5h://`) or Tor, nab checks the name but cannot
+  see the address the proxy dials. The request is one HEAD with no redirect
+  followed, and, as before, no connection is kept for later requests: the
+  documentation no longer says it warms a connection pool, and `is_warmed`
+  means the host answered (MIK-11415).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay

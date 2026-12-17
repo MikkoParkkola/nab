@@ -1,10 +1,9 @@
 //! Prefetch & Early Hints (103)
 //!
 //! Features:
-//! - Preconnect: DNS + TCP + TLS handshake upfront
+//! - Preconnect: a checked HEAD to a host, once (no connection is kept)
 //! - Early Hints (103): Preload resources before response
 //! - Link prefetching from HTML
-//! - Connection warming for known hosts
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -15,17 +14,18 @@ use reqwest::Method;
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 
-use crate::http_client::{AcceleratedClient, SafeRequestOptions};
-use crate::ssrf::SsrfPolicy;
+use crate::http_client::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 
-/// Prefetch manager for connection warming.
+/// Prefetch manager: checks that a host answers and remembers that it did.
 ///
-/// Performs DNS + TCP + TLS handshakes ahead of time so subsequent
-/// requests to the same host benefit from a warm connection pool.
+/// A preconnect sends one HEAD request through the checked request path and
+/// keeps no connection for later requests (every checked request builds its
+/// own client), so it does not warm a connection pool; the operating system
+/// may cache the host's name lookup.
 pub struct PrefetchManager {
-    /// Hosts that have already been preconnected.
+    /// Hosts that answered a preconnect.
     warmed: Arc<RwLock<HashSet<String>>>,
-    /// HTTP client used for warming HEAD requests.
+    /// HTTP client the checked HEAD requests go through.
     client: AcceleratedClient,
 }
 
@@ -42,39 +42,49 @@ impl PrefetchManager {
         })
     }
 
-    /// Preconnect to a host (DNS + TCP + TLS)
+    /// Check that `host` answers a HEAD request, and remember it.
     ///
-    /// This warms the connection so subsequent requests are faster.
-    /// The connection pool in reqwest will keep it alive.
+    /// The first URL is checked under the client's SSRF policy before anything
+    /// is sent; a host the policy denies is refused with an error and is not
+    /// remembered. No redirect is followed, and no connection is kept for
+    /// later requests. Returns how long the check took.
     pub async fn preconnect(&self, host: &str) -> Result<Duration> {
         let start = Instant::now();
 
-        // Check if already warmed
+        // Check if already answered
         {
             let warmed = self.warmed.read().await;
             if warmed.contains(host) {
-                debug!("Host already warmed: {}", host);
+                debug!("Host already answered: {}", host);
                 return Ok(Duration::ZERO);
             }
         }
 
         info!("Preconnecting to {}", host);
 
-        // Make a HEAD request to warm the connection
-        // This performs DNS resolution, TCP handshake, and TLS handshake
         let url = if host.starts_with("http") {
             host.to_string()
         } else {
             format!("https://{host}")
         };
 
-        // Use a lightweight request that most servers will handle quickly.
-        // It goes through the checked request path: the first URL and every
-        // redirect hop are checked under the SSRF policy before anything is
-        // sent, with an awaited lookup, and pinned to the approved address.
+        // A lightweight HEAD that most servers answer quickly. It goes through
+        // the checked request path under the client's own SSRF policy: the
+        // first URL is checked before anything is sent, with an awaited
+        // lookup. Where nab resolves the name (a direct route, a client-
+        // resolved socks4 or socks5 proxy) the connection is pinned to the
+        // approved address; through a proxy that resolves names itself
+        // (http, https, socks5h) or Tor, nab checks the name but cannot see the
+        // address the proxy dials. No redirect is followed: the first answer
+        // is the answer.
         let options = SafeRequestOptions {
             method: Method::HEAD,
-            ssrf_policy: SsrfPolicy::from_env(),
+            config: SafeFetchConfig {
+                max_redirects: 0,
+                prefer_markdown: false,
+                ..SafeFetchConfig::default()
+            },
+            ssrf_policy: self.client.ssrf_policy_or_env(),
             ..SafeRequestOptions::default()
         };
         let response = tokio::time::timeout(
@@ -88,7 +98,7 @@ impl PrefetchManager {
 
         let elapsed = start.elapsed();
 
-        // Mark as warmed
+        // Remember that the host answered
         {
             let mut warmed = self.warmed.write().await;
             warmed.insert(host.to_string());
@@ -116,12 +126,13 @@ impl PrefetchManager {
         futures::future::join_all(futures).await
     }
 
-    /// Check if a host is warmed
+    /// Whether a preconnect to `host` answered (not that a connection is
+    /// ready: none is kept).
     pub async fn is_warmed(&self, host: &str) -> bool {
         self.warmed.read().await.contains(host)
     }
 
-    /// Clear all warmed connections
+    /// Forget which hosts answered a preconnect
     pub async fn clear(&self) {
         self.warmed.write().await.clear();
     }
