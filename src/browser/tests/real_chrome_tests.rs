@@ -21,7 +21,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::{ChromeCerts, launch_test_chrome};
 use crate::auth::Credential;
-use crate::browser::{LoginPage, PASSWORD_SELECTORS};
+use crate::browser::{FormLookup, LoginPage, PASSWORD_SELECTORS};
 
 /// One request the fixture server saw.
 #[derive(Debug, Clone)]
@@ -327,11 +327,14 @@ async fn real_chrome_selector_recovery() {
     // password field's form): the rejected selector is skipped, and the control
     // chosen is the one OWNED by form A (outside its element, `form="a"`), not
     // the decoy's field inside it.
+    assert!(
+        live.find_password(&PASSWORD_SELECTORS[..])
+            .await
+            .expect("look for the password field"),
+        "the password field was not found"
+    );
     let scoped = live
-        .find_scoped(
-            &["input:has-text('x')", "input[name='username']"],
-            &PASSWORD_SELECTORS[..],
-        )
+        .find_in_login_form(&["input:has-text('x')", "input[name='username']"])
         .await
         .expect("a rejected selector does not end the form-scoped lookup");
     let scoped_id = live
@@ -342,7 +345,10 @@ async fn real_chrome_selector_recovery() {
     drop(browser);
 
     assert!(found, "the valid selector was not found after the bad one");
-    assert!(scoped, "no username in the password field's form");
+    assert!(
+        scoped == FormLookup::Found,
+        "no username owned by the password field's form: {scoped:?}"
+    );
     assert_eq!(
         scoped_id.as_ref().and_then(serde_json::Value::as_str),
         Some("a-user")

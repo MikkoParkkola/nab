@@ -163,27 +163,38 @@ const FORM_SUBMIT_JS: &str = r"function() {
   return null;
 }";
 
-/// The function (argument: a list of CSS selectors, run on the anchor field,
-/// the password field) that selects the first control matching one of the
-/// selectors INSIDE the anchor's own form: the username of the form the
-/// password belongs to, never the like-named field of another form on the page.
-/// A selector the page rejects reads as no match; any other exception is
-/// rethrown. Answers the control, `null` when the form has none, or the text
-/// `no-form` when the anchor has no form.
+/// The function (argument: a list of CSS selectors, run on the kept password
+/// field) that selects the first control matching one of the selectors that
+/// the password field's form OWNS: the control's `.form` is that form, which
+/// covers a control outside the form's element that names it in a `form`
+/// attribute and excludes one inside the element that names another form. The
+/// username of the form the password belongs to, never a like-named field of
+/// another form. A selector the page rejects reads as no match; any other
+/// exception is rethrown. Answers the control, `null` when the form owns none,
+/// or the text `no-form` when the password field has no form.
 #[cfg(feature = "browser")]
 const FORM_SCOPED_JS: &str = r"function(selectors) {
   const form = this.form;
   if (!form) { return 'no-form'; }
+  const elements = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements')
+    .get.call(form);
   for (const selector of selectors) {
-    try {
-      const found = form.querySelector(selector);
-      if (found) { return found; }
-    } catch (e) {
-      if (!(e instanceof DOMException && e.name === 'SyntaxError')) { throw e; }
+    for (const control of elements) {
+      try {
+        if (control.form === form && control.matches(selector)) { return control; }
+      } catch (e) {
+        if (!(e instanceof DOMException && e.name === 'SyntaxError')) { throw e; }
+        break;
+      }
     }
   }
   return null;
 }";
+
+/// The function that answers the kept password field's form, by reference
+/// (`null` when the field has no form): looked up once, then kept.
+#[cfg(feature = "browser")]
+const FORM_OF_JS: &str = r"function() { return this.form; }";
 
 /// What a lookup inside the selected field's form found.
 #[cfg(feature = "browser")]
@@ -977,20 +988,21 @@ fn submission_js() -> String {
 /// both by URL and by security origin (an opaque origin reads `null`), and the
 /// field must hold focus.
 #[cfg(feature = "browser")]
-const WRITE_JS: &str = r"function(origin, text) {
+const WRITE_JS: &str = r"function(origin, text, form) {
   const win = this.ownerDocument.defaultView;
   if (!win || win.top !== win) { return 'the document is not the top frame'; }
   if (win.location.protocol !== 'https:' || win.location.origin !== origin
       || win.origin !== origin) {
     return 'the document is not on the login origin';
   }
+  if (form && this.form !== form) { return 'the field is no longer in the login form'; }
   this.focus();
   if (this.ownerDocument.activeElement !== this) { return 'the field does not have focus'; }
-  // A focus handler may have moved the field: the document, frame and origin
-  // are checked again, right before the value is set.
+  // A focus handler may have moved the field: the document, frame, origin and
+  // form are checked again, right before the value is set.
   if (this.ownerDocument.defaultView !== win || win.top !== win
       || win.location.protocol !== 'https:' || win.location.origin !== origin
-      || win.origin !== origin) {
+      || win.origin !== origin || (form && this.form !== form)) {
     return 'the document changed while the field took focus';
   }
   const proto = this instanceof win.HTMLTextAreaElement
@@ -1009,13 +1021,14 @@ const WRITE_JS: &str = r"function(origin, text) {
 #[cfg(feature = "browser")]
 fn click_js() -> String {
     format!(
-        r"function(origin) {{
+        r"function(origin, form) {{
   const win = this.ownerDocument.defaultView;
   if (!win || win.top !== win) {{ return 'the document is not the top frame'; }}
   if (win.location.protocol !== 'https:' || win.location.origin !== origin
       || win.origin !== origin) {{
     return 'the document is not on the login origin';
   }}
+  if (form && this.form !== form) {{ return 'the control is no longer in the login form'; }}
   {EFFECTIVE_JS}
   const e = effective(this);
   if (e) {{
@@ -1071,30 +1084,53 @@ trait LoginPage {
     /// Look up the first of `selectors` that exists and select it, without
     /// clicking, focusing or changing anything; `false` when none exists.
     async fn find_first(&self, selectors: &[&str]) -> Result<bool>;
-    /// Like [`Self::find_first`], but inside the form of the first of `anchors`
-    /// that exists (the password field): the like-named field of another form
-    /// on the page is never chosen. With no anchor field, or an anchor with no
-    /// form (a script-driven login), it looks page-wide.
-    async fn find_scoped(&self, selectors: &[&str], anchors: &[&str]) -> Result<bool>;
-    /// Select the enabled submit control of the form of the control selected
-    /// last (a button with no `type` attribute submits its form). Never a
-    /// control of another form; [`FormLookup::NoForm`] tells the caller the
-    /// field has no form, so a page-wide lookup is the only one left.
-    async fn find_form_submit(&self) -> Result<FormLookup>;
-    /// The native submission of the selected control's form; `None` when it has
-    /// no form (a script-driven login).
+    /// Find the login's password field (the first of `selectors`), select it,
+    /// and keep it and its form as THE login form for the rest of the fill:
+    /// the form is looked up once and never again. `false` when there is none.
+    async fn find_password(&self, selectors: &[&str]) -> Result<bool>;
+    /// Select again the password field [`Self::find_password`] kept.
+    async fn select_password(&self) -> Result<()>;
+    /// Select the first control matching one of `selectors` that the login
+    /// form OWNS (its `.form` is that form: a control outside the form's
+    /// element that names it in a `form` attribute counts, one inside it that
+    /// names another form does not). [`FormLookup::NoForm`] when there is no
+    /// kept password field or it has no form, so a page-wide lookup is the
+    /// only one left.
+    async fn find_in_login_form(&self, selectors: &[&str]) -> Result<FormLookup>;
+    /// Select and keep the enabled submit control owned by the login form (a
+    /// button with no `type` attribute submits its form). Never a control of
+    /// another form.
+    async fn find_submitter(&self) -> Result<FormLookup>;
+    /// Select again the submit control [`Self::find_submitter`] kept.
+    async fn select_submitter(&self) -> Result<()>;
+    /// The native submission of the selected control as the browser would
+    /// read it (a submit control's `formaction`, `formmethod` and `formtarget`
+    /// win over its form's); `None` when it has no form (a script-driven login).
     async fn submission(&self) -> Result<Option<Submission>>;
     /// Put `text` into the selected field in one step that also checks the
-    /// document is the top frame on `origin` and that the field has focus.
+    /// document is the top frame on `origin`, that the field still belongs to
+    /// the login form, and that the field has focus.
     async fn write_selected(&self, text: &str, origin: &str) -> Result<()>;
     /// Click the selected control in one step that also checks the document is
-    /// the top frame on `origin`, then give the page time to settle.
+    /// the top frame on `origin` and that the control still belongs to the
+    /// login form, then give the page time to settle.
     async fn click_selected(&self, origin: &str) -> Result<()>;
 }
 
+/// What a fill keeps of the login form, looked up once: the password field,
+/// its form, and the submit control. Object ids in the isolated world.
+#[cfg(feature = "browser")]
+#[derive(Default)]
+struct KeptLogin {
+    password: Option<String>,
+    form: Option<String>,
+    submitter: Option<String>,
+}
+
 /// A live Chrome tab. The form is read and written in an isolated world of
-/// the main frame, created fresh for each step, so a page script cannot
-/// replace the setters, events or `focus` the write relies on.
+/// the main frame (one per name: asking again answers the same world, so the
+/// kept object ids stay valid), so a page script cannot replace the setters,
+/// events or `focus` the write relies on.
 #[cfg(feature = "browser")]
 struct LivePage<'a> {
     page: &'a chromiumoxide::Page,
@@ -1102,6 +1138,8 @@ struct LivePage<'a> {
     origin: String,
     /// The object id (in the isolated world) of the control `find_first` found.
     selected: std::sync::Mutex<Option<String>>,
+    /// The login form's parts, kept for the whole fill.
+    kept: std::sync::Mutex<KeptLogin>,
 }
 
 #[cfg(feature = "browser")]
@@ -1111,6 +1149,7 @@ impl<'a> LivePage<'a> {
             page,
             origin,
             selected: std::sync::Mutex::new(None),
+            kept: std::sync::Mutex::default(),
         }
     }
 
@@ -1217,11 +1256,36 @@ impl<'a> LivePage<'a> {
         function: &str,
         arguments: Vec<serde_json::Value>,
     ) -> Result<Option<serde_json::Value>> {
-        let object_id = self.selected_object()?;
-        let arguments: Vec<_> = arguments
+        let arguments = arguments
             .into_iter()
             .map(|value| serde_json::json!({ "value": value }))
             .collect();
+        self.call_selected_raw(function, arguments).await
+    }
+
+    /// The kept password field's object id.
+    fn kept_password(&self) -> Option<String> {
+        self.kept.lock().ok().and_then(|kept| kept.password.clone())
+    }
+
+    /// The kept login form as a CDP call argument, by reference; `null` when
+    /// the login has no form (a script-driven login), where nothing is owned.
+    fn login_form_argument(&self) -> serde_json::Value {
+        let form = self.kept.lock().ok().and_then(|kept| kept.form.clone());
+        match form {
+            Some(object_id) => serde_json::json!({ "objectId": object_id }),
+            None => serde_json::json!({ "value": null }),
+        }
+    }
+
+    /// [`Self::call_selected`] with the arguments already in CDP form (a value
+    /// or a reference to an object).
+    async fn call_selected_raw(
+        &self,
+        function: &str,
+        arguments: Vec<serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>> {
+        let object_id = self.selected_object()?;
         let reply = self
             .page
             .execute(RawCdp {
@@ -1262,51 +1326,83 @@ impl LoginPage for LivePage<'_> {
         Ok(false)
     }
 
-    async fn find_scoped(&self, selectors: &[&str], anchors: &[&str]) -> Result<bool> {
-        let context = self.isolated_world().await?;
-        let mut anchor = None;
-        for selector in anchors {
-            if let Some(id) = self.lookup(context, selector).await? {
-                anchor = Some(id);
-                break;
-            }
+    async fn find_password(&self, selectors: &[&str]) -> Result<bool> {
+        if !self.find_first(selectors).await? {
+            return Ok(false);
         }
-        // No anchor field: nothing says which form is meant, so look page-wide.
-        let Some(anchor) = anchor else {
-            return self.find_first(selectors).await;
+        let password = self.selected_object()?;
+        let reply = self
+            .call_function_on(&password, FORM_OF_JS, Vec::new())
+            .await
+            .context("the browser could not read the password field's form")?;
+        let form = found_object(&reply)?;
+        if let Ok(mut kept) = self.kept.lock() {
+            *kept = KeptLogin {
+                password: Some(password),
+                form,
+                submitter: None,
+            };
+        }
+        Ok(true)
+    }
+
+    async fn select_password(&self) -> Result<()> {
+        let password = self
+            .kept
+            .lock()
+            .ok()
+            .and_then(|kept| kept.password.clone())
+            .context("no password field is kept")?;
+        self.select(password);
+        Ok(())
+    }
+
+    async fn find_in_login_form(&self, selectors: &[&str]) -> Result<FormLookup> {
+        let Some(password) = self.kept_password() else {
+            return Ok(FormLookup::NoForm);
         };
         let reply = self
             .call_function_on(
-                &anchor,
+                &password,
                 FORM_SCOPED_JS,
                 vec![serde_json::json!({ "value": selectors })],
             )
             .await
-            .context("the browser could not look inside the form")?;
-        match form_lookup_of(&reply)? {
-            (FormLookup::Found, Some(id)) => {
-                self.select(id);
-                Ok(true)
-            }
-            (FormLookup::NoneInForm, _) => Ok(false),
-            // The anchor has no form (a script-driven login): page-wide.
-            _ => self.find_first(selectors).await,
-        }
-    }
-
-    async fn find_form_submit(&self) -> Result<FormLookup> {
-        let Ok(Some(field)) = self.selected.lock().map(|slot| slot.clone()) else {
-            return Ok(FormLookup::NoForm);
-        };
-        let reply = self
-            .call_function_on(&field, FORM_SUBMIT_JS, Vec::new())
-            .await
-            .context("the browser could not look for the form's submit button")?;
+            .context("the browser could not look inside the login form")?;
         let (lookup, id) = form_lookup_of(&reply)?;
         if let Some(id) = id {
             self.select(id);
         }
         Ok(lookup)
+    }
+
+    async fn find_submitter(&self) -> Result<FormLookup> {
+        let Some(password) = self.kept_password() else {
+            return Ok(FormLookup::NoForm);
+        };
+        let reply = self
+            .call_function_on(&password, FORM_SUBMIT_JS, Vec::new())
+            .await
+            .context("the browser could not look for the form's submit button")?;
+        let (lookup, id) = form_lookup_of(&reply)?;
+        if let Some(id) = id {
+            if let Ok(mut kept) = self.kept.lock() {
+                kept.submitter = Some(id.clone());
+            }
+            self.select(id);
+        }
+        Ok(lookup)
+    }
+
+    async fn select_submitter(&self) -> Result<()> {
+        let submitter = self
+            .kept
+            .lock()
+            .ok()
+            .and_then(|kept| kept.submitter.clone())
+            .context("no submit control is kept")?;
+        self.select(submitter);
+        Ok(())
     }
 
     async fn submission(&self) -> Result<Option<Submission>> {
@@ -1326,11 +1422,17 @@ impl LoginPage for LivePage<'_> {
 
     async fn write_selected(&self, text: &str, origin: &str) -> Result<()> {
         // The text travels as a call argument, never inside the function
-        // source, so it stays out of function declarations in CDP traces.
+        // source, so it stays out of function declarations in CDP traces. The
+        // kept login form is the last argument: the field must still belong
+        // to it.
         let answer = self
-            .call_selected(
+            .call_selected_raw(
                 WRITE_JS,
-                vec![serde_json::json!(origin), serde_json::json!(text)],
+                vec![
+                    serde_json::json!({ "value": origin }),
+                    serde_json::json!({ "value": text }),
+                    self.login_form_argument(),
+                ],
             )
             .await
             .context("Could not write into the form field")?;
@@ -1339,7 +1441,13 @@ impl LoginPage for LivePage<'_> {
 
     async fn click_selected(&self, origin: &str) -> Result<()> {
         let answer = self
-            .call_selected(&click_js(), vec![serde_json::json!(origin)])
+            .call_selected_raw(
+                &click_js(),
+                vec![
+                    serde_json::json!({ "value": origin }),
+                    self.login_form_argument(),
+                ],
+            )
             .await
             .context("Could not click the form control")?;
         expect_ok(answer.as_ref(), "nothing was clicked")?;
@@ -1382,41 +1490,54 @@ async fn fill_login_form_on(
     let origin = origin_of(login_url)?;
     // A page that is off the login origin gets nothing, even with no control.
     ensure_page_on_login_origin(page, login_url).await?;
+    // The password field and its form are looked up ONCE and kept for the
+    // whole fill; the username and the submit control come from that form,
+    // never from another form of the page. Only a login with no password
+    // field, or one whose field has no form (a script-driven login), is looked
+    // for page-wide.
+    let has_password = page.find_password(&PASSWORD_SELECTORS[..]).await?;
+    // The intended submitter is resolved before anything is written, and its
+    // own effective submission (its `formaction`, `formmethod` and
+    // `formtarget` win over the form's) is checked then and again before the
+    // click.
+    let submitter = if has_password {
+        page.find_submitter().await?
+    } else {
+        FormLookup::NoForm
+    };
+    if submitter == FormLookup::Found {
+        ensure_selected_submission_safe(page, login_url).await?;
+    }
     let mut acted = false;
-    for step in [Step::Username, Step::Password, Step::Submit] {
-        let (text, selectors) = match step {
-            Step::Username => (credential.username.as_deref(), &USERNAME_SELECTORS[..]),
-            Step::Password => (credential.password.as_deref(), &PASSWORD_SELECTORS[..]),
-            Step::Submit => (None, &SUBMIT_SELECTORS[..]),
+    if let Some(username) = credential.username.as_deref() {
+        let found = match page.find_in_login_form(&USERNAME_SELECTORS[..]).await? {
+            FormLookup::Found => true,
+            FormLookup::NoneInForm => false,
+            FormLookup::NoForm => page.find_first(&USERNAME_SELECTORS[..]).await?,
         };
-        if matches!(step, Step::Username | Step::Password) && text.is_none() {
-            continue;
+        if found {
+            write_checked(page, login_url, &origin, username, submitter).await?;
+            acted = true;
         }
-        // The username and the submit control come from the form of the
-        // password field, never from another form of the page; only a field
-        // with no form (a script-driven login) is looked for page-wide.
-        let found = match step {
-            Step::Username => page.find_scoped(selectors, &PASSWORD_SELECTORS[..]).await?,
-            Step::Password => page.find_first(selectors).await?,
-            Step::Submit => match page.find_form_submit().await? {
-                FormLookup::Found => true,
-                FormLookup::NoneInForm => false,
-                FormLookup::NoForm => page.find_first(selectors).await?,
-            },
-        };
-        if !found {
-            continue;
+    }
+    if let (Some(password), true) = (credential.password.as_deref(), has_password) {
+        page.select_password().await?;
+        write_checked(page, login_url, &origin, password, submitter).await?;
+        acted = true;
+    }
+    let found = match submitter {
+        FormLookup::Found => {
+            page.select_submitter().await?;
+            true
         }
-        // Checked after the control is found, right before it is acted on.
+        FormLookup::NoneInForm => false,
+        FormLookup::NoForm => page.find_first(&SUBMIT_SELECTORS[..]).await?,
+    };
+    if found {
+        // Checked after the control is found, right before it is clicked.
         ensure_page_on_login_origin(page, login_url).await?;
-        let submission = page.submission().await?;
-        if let Some(submission) = submission {
-            ensure_native_submission_safe(login_url, &submission)?;
-        }
-        match text {
-            Some(text) => page.write_selected(text, &origin).await?,
-            None => page.click_selected(&origin).await?,
-        }
+        ensure_selected_submission_safe(page, login_url).await?;
+        page.click_selected(&origin).await?;
         acted = true;
     }
     if !acted {
@@ -1425,13 +1546,32 @@ async fn fill_login_form_on(
     Ok(())
 }
 
-/// The three steps of a login fill.
+/// Write `text` into the selected field, after the page is confirmed on the
+/// login origin. With no submitter resolved, the form's default submission is
+/// the one to check here; with one, it was checked before the first write.
 #[cfg(feature = "browser")]
-#[derive(Clone, Copy)]
-enum Step {
-    Username,
-    Password,
-    Submit,
+async fn write_checked(
+    page: &impl LoginPage,
+    login_url: &str,
+    origin: &str,
+    text: &str,
+    submitter: FormLookup,
+) -> Result<()> {
+    ensure_page_on_login_origin(page, login_url).await?;
+    if submitter != FormLookup::Found {
+        ensure_selected_submission_safe(page, login_url).await?;
+    }
+    page.write_selected(text, origin).await
+}
+
+/// Refuse unless the selected control's effective submission is a native POST
+/// to the login origin into this tab (a control with no form has none to check).
+#[cfg(feature = "browser")]
+async fn ensure_selected_submission_safe(page: &impl LoginPage, login_url: &str) -> Result<()> {
+    if let Some(submission) = page.submission().await? {
+        ensure_native_submission_safe(login_url, &submission)?;
+    }
+    Ok(())
 }
 
 /// The login URL's origin as the browser writes it (`https://host`, with the
@@ -2393,7 +2533,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*page.clicked.lock().unwrap(), 1);
-        assert!(page.events.lock().unwrap().contains(&"find_form_submit"));
+        assert!(page.events.lock().unwrap().contains(&"find_submitter"));
     }
 
     /// The username comes from the form of the password field: the lookup runs
@@ -2402,7 +2542,12 @@ mod tests {
     #[test]
     fn the_username_lookup_runs_inside_the_password_fields_form() {
         assert!(FORM_SCOPED_JS.contains("this.form"), "{FORM_SCOPED_JS}");
-        assert!(FORM_SCOPED_JS.contains("form.querySelector(selector)"));
+        // Owned by the form (its `.form`), not contained in its element.
+        assert!(FORM_SCOPED_JS.contains("control.form === form && control.matches(selector)"));
+        assert!(
+            !FORM_SCOPED_JS.contains("querySelector"),
+            "containment lookup"
+        );
         assert!(FORM_SCOPED_JS.contains("e instanceof DOMException && e.name === 'SyntaxError'"));
         assert!(FORM_SCOPED_JS.contains("throw e;"));
         assert!(FORM_SCOPED_JS.contains("no-form"));
@@ -2437,10 +2582,7 @@ mod tests {
             .unwrap();
         assert_eq!(*page.clicked.lock().unwrap(), 0);
         let events = page.events.lock().unwrap().clone();
-        let at = events
-            .iter()
-            .position(|e| *e == "find_form_submit")
-            .unwrap();
+        let at = events.iter().position(|e| *e == "find_submitter").unwrap();
         assert!(!events[at..].contains(&"find"), "{events:?}");
     }
 
@@ -2643,6 +2785,13 @@ mod tests {
         submitter_submission: Option<Submission>,
         /// Whether the control selected last is the submit control.
         submitter_selected: std::sync::Mutex<bool>,
+        /// Whether a password field was found and kept.
+        password_kept: std::sync::Mutex<bool>,
+        /// After this many writes and clicks, the controls have left the login
+        /// form (the page changed under the filler): the next one is refused.
+        leaves_form_after: Option<usize>,
+        /// How many writes and clicks were let through.
+        actions: std::sync::Mutex<usize>,
     }
 
     #[cfg(feature = "browser")]
@@ -2663,7 +2812,16 @@ mod tests {
                 form_without_submit: false,
                 submitter_submission: None,
                 submitter_selected: std::sync::Mutex::new(false),
+                password_kept: std::sync::Mutex::new(false),
+                leaves_form_after: None,
+                actions: std::sync::Mutex::new(0),
             }
+        }
+
+        /// The controls leave the login form after `n` writes and clicks.
+        fn leaving_the_form_after(mut self, n: usize) -> Self {
+            self.leaves_form_after = Some(n);
+            self
         }
 
         /// The submit control overrides the form's submission.
@@ -2728,18 +2886,38 @@ mod tests {
             std::future::ready(Ok(found))
         }
 
-        fn find_scoped(
+        fn find_password(
             &self,
             _selectors: &[&str],
-            _anchors: &[&str],
         ) -> impl std::future::Future<Output = Result<bool>> {
-            self.events.lock().unwrap().push("find");
+            self.events.lock().unwrap().push("find_password");
             *self.submitter_selected.lock().unwrap() = false;
+            *self.password_kept.lock().unwrap() = self.finds;
             std::future::ready(Ok(self.finds))
         }
 
-        fn find_form_submit(&self) -> impl std::future::Future<Output = Result<FormLookup>> {
-            self.events.lock().unwrap().push("find_form_submit");
+        fn select_password(&self) -> impl std::future::Future<Output = Result<()>> {
+            self.events.lock().unwrap().push("select_password");
+            *self.submitter_selected.lock().unwrap() = false;
+            std::future::ready(Ok(()))
+        }
+
+        fn find_in_login_form(
+            &self,
+            _selectors: &[&str],
+        ) -> impl std::future::Future<Output = Result<FormLookup>> {
+            self.events.lock().unwrap().push("find_in_login_form");
+            *self.submitter_selected.lock().unwrap() = false;
+            let lookup = if *self.password_kept.lock().unwrap() {
+                FormLookup::Found
+            } else {
+                FormLookup::NoForm
+            };
+            std::future::ready(Ok(lookup))
+        }
+
+        fn find_submitter(&self) -> impl std::future::Future<Output = Result<FormLookup>> {
+            self.events.lock().unwrap().push("find_submitter");
             let lookup = if self.typeless_submit {
                 FormLookup::Found
             } else if self.form_without_submit {
@@ -2749,6 +2927,12 @@ mod tests {
             };
             *self.submitter_selected.lock().unwrap() = lookup == FormLookup::Found;
             std::future::ready(Ok(lookup))
+        }
+
+        fn select_submitter(&self) -> impl std::future::Future<Output = Result<()>> {
+            self.events.lock().unwrap().push("select_submitter");
+            *self.submitter_selected.lock().unwrap() = true;
+            std::future::ready(Ok(()))
         }
 
         fn submission(&self) -> impl std::future::Future<Output = Result<Option<Submission>>> {
@@ -2769,12 +2953,26 @@ mod tests {
             _origin: &str,
         ) -> impl std::future::Future<Output = Result<()>> {
             self.events.lock().unwrap().push("write");
+            let mut actions = self.actions.lock().unwrap();
+            if self.leaves_form_after.is_some_and(|n| *actions >= n) {
+                return std::future::ready(Err(anyhow::anyhow!(
+                    "the field is no longer in the login form, so nothing was typed"
+                )));
+            }
+            *actions += 1;
             self.typed.lock().unwrap().push(text.to_owned());
             std::future::ready(Ok(()))
         }
 
         fn click_selected(&self, _origin: &str) -> impl std::future::Future<Output = Result<()>> {
             self.events.lock().unwrap().push("click");
+            let mut actions = self.actions.lock().unwrap();
+            if self.leaves_form_after.is_some_and(|n| *actions >= n) {
+                return std::future::ready(Err(anyhow::anyhow!(
+                    "the control is no longer in the login form, so nothing was clicked"
+                )));
+            }
+            *actions += 1;
             *self.clicked.lock().unwrap() += 1;
             std::future::ready(Ok(()))
         }
@@ -2849,21 +3047,55 @@ mod tests {
             *page.events.lock().unwrap(),
             [
                 "url",
-                "find",
+                "find_password",
+                "find_submitter",
+                "find_in_login_form",
                 "url",
                 "submission",
                 "write",
-                "find",
+                "select_password",
                 "url",
                 "submission",
                 "write",
-                "find_form_submit",
                 "find",
                 "url",
                 "submission",
                 "click",
             ]
         );
+    }
+
+    /// The form is looked up once and kept: the page changes under the filler
+    /// (a control is no longer in the login form after the username is
+    /// written) and the next write is refused, so no password is typed and no
+    /// button is clicked. The same when the change comes before the click.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn a_control_that_leaves_the_login_form_gets_nothing_more() {
+        let page = FakePage::at(&[LOGIN]).leaving_the_form_after(1);
+        let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
+        assert!(result.is_err());
+        assert_eq!(*page.typed.lock().unwrap(), ["user"]);
+        assert_eq!(*page.clicked.lock().unwrap(), 0);
+
+        let page = FakePage::at(&[LOGIN]).leaving_the_form_after(2);
+        let result = fill_login_form_on(&page, LOGIN, &user_and_password()).await;
+        assert!(result.is_err());
+        assert_eq!(*page.typed.lock().unwrap(), ["user", "pw"]);
+        assert_eq!(*page.clicked.lock().unwrap(), 0);
+    }
+
+    /// One password lookup per fill: the password is found once and selected
+    /// again, never searched for a second time.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn the_password_field_is_looked_up_once() {
+        let page = FakePage::at(&[LOGIN]);
+        fill_login_form_on(&page, LOGIN, &user_and_password())
+            .await
+            .unwrap();
+        let events = page.events.lock().unwrap();
+        assert_eq!(events.iter().filter(|e| **e == "find_password").count(), 1);
     }
 
     #[cfg(feature = "browser")]
@@ -2965,11 +3197,14 @@ mod tests {
     #[cfg(feature = "browser")]
     #[test]
     fn the_page_functions_take_the_text_as_an_argument_and_check_the_security_origin() {
-        assert!(WRITE_JS.starts_with("function(origin, text)"));
+        assert!(WRITE_JS.starts_with("function(origin, text, form)"));
+        // The field must still belong to the kept login form.
+        assert!(WRITE_JS.contains("this.form !== form"));
         assert!(WRITE_JS.contains("win.origin !== origin"));
         assert!(WRITE_JS.contains("set.call(this, text)"));
         let click = click_js();
-        assert!(click.starts_with("function(origin)"));
+        assert!(click.starts_with("function(origin, form)"));
+        assert!(click.contains("this.form !== form"));
         assert!(click.contains("win.origin !== origin"));
         // The click re-reads the effective submission just before clicking.
         assert!(click.contains(EFFECTIVE_JS));
