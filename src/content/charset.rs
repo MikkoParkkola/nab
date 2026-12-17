@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-
 //! Page bytes to text, by the charset the page says it uses (MIK-11453).
 //!
 //! One function, [`decode_body`], is where a fetched response body becomes
