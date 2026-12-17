@@ -61,6 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `nab submit --1password` (alias `--op`) now fails with "not supported by
+  this command yet" before any request, where it used to be ignored.
+  `nab submit --cookies <browser>`, `nab submit --format compact` or `json`,
+  `nab login --headers` and `nab login --format compact` or `json` print one
+  warning on stderr that they have no effect yet, and the command runs as
+  before; their help text says so (MIK-11437).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay

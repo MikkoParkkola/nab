@@ -120,7 +120,7 @@ pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
     client.check_url(&cfg.url)?;
 
     let domain = super::extract_domain(&cfg.url);
-    let cookie_header = super::resolve_cookie_header(&cfg.cookies, &domain);
+    let cookie_header = super::resolve_cookie_header(&cfg.cookies, &cfg.url);
     if !cookie_header.is_empty() {
         diag!("🍪 Loading cookies for {domain}");
     }
