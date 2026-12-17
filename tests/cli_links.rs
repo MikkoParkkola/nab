@@ -180,3 +180,189 @@ fn the_warning_names_only_what_the_list_prints() {
         "warned about a link the list does not print: {stderr}"
     );
 }
+
+// ── MIK-11429: `--links` on a Markdown body ───────────────────────────────────
+
+/// Runs `nab fetch --links` on a one-page bench that serves `body` as
+/// `content_type`; `extra` goes before the URL. Returns stdout and stderr.
+fn links_of(content_type: &'static str, body: &str, extra: &[&str]) -> (String, String) {
+    let bench = Bench::routed(vec![Route::ok("/page", content_type, body.to_owned())]);
+    let output = nab()
+        .args([
+            "fetch",
+            "--links",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--proxy",
+        ])
+        .arg(bench.url())
+        .args(extra)
+        .arg(format!("{ORIGIN_URL}/page"))
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("nab runs");
+    assert!(output.status.success(), "{:?}", output.stderr);
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// LINKS.1: an inline link, a reference link and an autolink of a `text/markdown`
+/// response are listed with their labels; today the body is read as HTML and
+/// the list is empty.
+#[test]
+fn links_lists_the_inline_reference_and_auto_links_of_a_markdown_body() {
+    let body = concat!(
+        "# Notes\n\n",
+        "An [inline](https://docs.invalid/inline) link, a [reference][ref] link\n",
+        "and <https://docs.invalid/auto>.\n\n",
+        "[ref]: https://docs.invalid/reference\n"
+    );
+    let (stdout, stderr) = links_of("text/markdown", body, &[]);
+    assert!(
+        stdout.contains("[inline](https://docs.invalid/inline)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("[reference](https://docs.invalid/reference)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("https://docs.invalid/auto"), "{stdout}");
+    assert!(stdout.contains("(3 links)"), "{stdout}");
+    assert!(
+        !stderr.contains("written to look like"),
+        "a warning on ordinary links: {stderr}"
+    );
+}
+
+/// The main path decides by the media type of the response, whatever its
+/// letter case or parameters, and in both human formats.
+#[test]
+fn links_reads_markdown_for_every_spelling_of_its_media_type() {
+    let body = "A [link](https://docs.invalid/a).\n";
+    for content_type in [
+        "text/markdown; charset=utf-8",
+        "TEXT/Markdown",
+        "text/x-markdown",
+    ] {
+        for format in ["full", "compact"] {
+            let (stdout, _) = links_of(content_type, body, &["--format", format]);
+            assert!(
+                stdout.contains("[link](https://docs.invalid/a)") && stdout.contains("(1 links)"),
+                "{content_type} / {format}: {stdout}"
+            );
+        }
+    }
+}
+
+/// Plain text keeps today's answer: no anchors, so an empty list.
+#[test]
+fn links_on_plain_text_lists_nothing_as_before() {
+    let (stdout, _) = links_of("text/plain", "See [a](https://docs.invalid/a).\n", &[]);
+    assert!(stdout.contains("(0 links)"), "{stdout}");
+}
+
+/// LINKS.1 and the shared selection rule: a Markdown list leaves out what the
+/// HTML list leaves out (a fragment, `javascript:` in any letter case, a
+/// repeat), skips images and what is written inside an image description, and
+/// lists a link that wraps a whole image.
+#[test]
+fn a_markdown_list_leaves_out_what_the_html_list_leaves_out() {
+    let body = concat!(
+        "[frag](#top) [script](javascript:void(0)) [Script](JavaScript:void(1))\n",
+        "[one](https://docs.invalid/one) [again](https://docs.invalid/one)\n",
+        "![pic](https://docs.invalid/pic.png)\n",
+        "![a [inner](https://docs.invalid/inner) b](https://docs.invalid/pic2.png)\n",
+        "[![wrapped alt](https://docs.invalid/pic3.png)](https://docs.invalid/wrapper)\n"
+    );
+    let (stdout, _) = links_of("text/markdown", body, &[]);
+    assert!(stdout.contains("https://docs.invalid/one"), "{stdout}");
+    assert!(
+        stdout.contains("[wrapped alt](https://docs.invalid/wrapper)"),
+        "{stdout}"
+    );
+    for left_out in [
+        "#top",
+        "void(0)",
+        "void(1)",
+        "pic.png",
+        "pic2.png",
+        "pic3.png",
+        "docs.invalid/inner",
+        "[again]",
+    ] {
+        assert!(!stdout.contains(left_out), "listed {left_out}: {stdout}");
+    }
+    assert!(stdout.contains("(2 links)"), "{stdout}");
+}
+
+/// A label that spans lines is one line in the list, so no extra line can be
+/// forged through a label.
+#[test]
+fn a_markdown_label_is_one_line_in_the_list() {
+    let body = "[two\nlines](https://docs.invalid/a)\n";
+    let (stdout, _) = links_of("text/markdown", body, &[]);
+    assert!(
+        stdout.contains("[two lines](https://docs.invalid/a)"),
+        "{stdout}"
+    );
+}
+
+/// LINKS.3: a Markdown link to a lookalike host warns, as the HTML list does,
+/// and does not print the host in the warning.
+#[test]
+fn links_warns_about_a_lookalike_link_in_a_markdown_body() {
+    let body = concat!(
+        "[Sign in](http://xn--pple-43d.com/login) and ",
+        "[docs](https://docs.invalid/b)\n"
+    );
+    let (stdout, stderr) = links_of("text/markdown", body, &[]);
+    assert!(stderr.contains("apple.com"), "no warning: {stderr}");
+    assert!(
+        !stderr.contains("xn--pple-43d"),
+        "the host was printed in the warning: {stderr}"
+    );
+    assert!(stdout.contains("(2 links)"), "{stdout}");
+}
+
+/// A raw HTML anchor inside a Markdown body is listed today (the body is read
+/// as HTML); it must stay listed beside the Markdown links. Passes before the
+/// change, and keeps today's behaviour after it.
+#[test]
+fn a_markdown_body_keeps_its_raw_html_anchors_in_the_list() {
+    let body = concat!(
+        "A [md link](https://docs.invalid/md) and ",
+        r#"<a href="https://docs.invalid/raw">Raw anchor</a>."#,
+        "\n"
+    );
+    let (stdout, _) = links_of("text/markdown", body, &[]);
+    assert!(
+        stdout.contains("[Raw anchor](https://docs.invalid/raw)"),
+        "{stdout}"
+    );
+}
+
+/// The one deliberate change to the HTML list: the scheme is case-insensitive,
+/// so a `JavaScript:` link is left out, and the lookalike warning ignores it
+/// too (the two copies of the rule stay in step).
+#[test]
+fn an_html_list_leaves_out_a_mixed_case_javascript_link() {
+    let page = concat!(
+        "<html><body><p>Some ordinary words for the extractor.</p>",
+        r#"<a href="JavaScript:void(0)//xn--pple-43d.com/x">script</a>"#,
+        r#"<a href="https://docs.invalid/z">listed</a>"#,
+        "</body></html>"
+    );
+    let (stdout, stderr) = fetch_page(page, &["--links"]);
+    assert!(stdout.contains("https://docs.invalid/z"), "{stdout}");
+    assert!(
+        !stdout.contains("void(0)") && stdout.contains("(1 links)"),
+        "listed a script link: {stdout}"
+    );
+    assert!(
+        !stderr.contains("written to look like"),
+        "warned about a link the list does not print: {stderr}"
+    );
+}
