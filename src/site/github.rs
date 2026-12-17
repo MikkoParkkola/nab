@@ -256,7 +256,7 @@ async fn readme_answer(response: reqwest::Response) -> Result<(u16, String)> {
         response,
         url,
         0,
-        crate::ssrf::DEFAULT_MAX_BODY_SIZE,
+        usize::MAX,
         crate::http_client::READ_UNLESS_ERROR_STATUS,
     )
     .await
