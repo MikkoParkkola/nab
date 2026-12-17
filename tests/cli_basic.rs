@@ -120,7 +120,9 @@ fn analyze_help() {
         .args(["analyze", "--help"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("Analyze video"))
+        .stdout(predicate::str::contains(
+            "Transcribe audio or video, with optional speaker diarization",
+        ))
         .stdout(predicate::str::contains("<VIDEO>"))
         .stdout(predicate::str::contains("--audio-only"))
         .stdout(predicate::str::contains("--diarize"));

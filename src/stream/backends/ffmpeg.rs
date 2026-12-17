@@ -15,7 +15,7 @@ use tokio::process::Command;
 use tracing::{debug, info, warn};
 
 use crate::stream::backend::{
-    BackendType, ProgressCallback, StreamBackend, StreamConfig, StreamProgress,
+    BackendType, ProgressCallback, StreamBackend, StreamConfig, StreamProgress, is_cookie_header,
 };
 
 /// ffmpeg-based streaming backend
@@ -81,14 +81,16 @@ impl FfmpegBackend {
                 .map(std::string::ToString::to_string),
         );
 
-        // Headers
-        if !config.headers.is_empty() {
-            let header_str = config
-                .headers
-                .iter()
-                .map(|(k, v)| format!("{k}: {v}"))
-                .collect::<Vec<_>>()
-                .join("\r\n");
+        // Headers, without any cookie: no tested ffmpeg cookie form keeps the
+        // cookie on the manifest host (MIK-11441), so none is passed.
+        let header_str = config
+            .headers
+            .iter()
+            .filter(|(k, _)| !is_cookie_header(k))
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        if !header_str.is_empty() {
             args.push("-headers".to_string());
             args.push(format!("{header_str}\r\n"));
         }
@@ -510,7 +512,7 @@ mod tests {
 
         let mut headers = HashMap::new();
         headers.insert("Referer".to_string(), "https://example.com".to_string());
-        headers.insert("Cookie".to_string(), "session=abc123".to_string());
+        headers.insert("Origin".to_string(), "https://example.com".to_string());
 
         let config = StreamConfig {
             quality: crate::stream::StreamQuality::Best,
@@ -525,7 +527,7 @@ mod tests {
         let headers_idx = args.iter().position(|a| a == "-headers").unwrap();
         let headers_value = &args[headers_idx + 1];
         assert!(headers_value.contains("Referer:"));
-        assert!(headers_value.contains("Cookie:"));
+        assert!(headers_value.contains("Origin:"));
     }
 
     #[test]
@@ -542,6 +544,37 @@ mod tests {
 
         assert!(args.contains(&"-t".to_string()));
         assert!(args.contains(&"3600".to_string()));
+    }
+
+    /// MIK-11441 1b-3: ffmpeg gets no browser cookie in any form (no tested
+    /// `-cookies` form keeps it on one host), whatever the header's case; the
+    /// other headers stay. RED before: the Cookie entry is joined into `-headers`.
+    #[test]
+    fn build_args_carries_no_cookie_in_any_case() {
+        let backend = FfmpegBackend {
+            ffmpeg_path: "ffmpeg".to_string(),
+            extra_args: vec![],
+            transcode_opts: None,
+        };
+        for name in ["Cookie", "cookie", "COOKIE"] {
+            let mut config = StreamConfig::default();
+            config
+                .headers
+                .insert("Referer".to_string(), "https://areena.yle.fi".to_string());
+            config
+                .headers
+                .insert(name.to_string(), "sid=secret-11441".to_string());
+            config.cookies = Some("chrome".to_string());
+
+            let args = backend.build_args("https://example.com/master.m3u8", &config, None, None);
+
+            let all = args.join("\n").to_ascii_lowercase();
+            assert!(!all.contains("secret-11441"), "{name}: {args:?}");
+            assert!(!all.contains("cookie"), "{name}: {args:?}");
+            assert!(!all.contains("chrome"), "{name}: {args:?}");
+            let at = args.iter().position(|a| a == "-headers").expect("-headers");
+            assert_eq!(args[at + 1], "Referer: https://areena.yle.fi\r\n", "{name}");
+        }
     }
 
     #[test]

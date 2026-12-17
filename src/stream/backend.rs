@@ -28,9 +28,20 @@ pub struct StreamConfig {
     /// Desired quality level.
     pub quality: super::StreamQuality,
     /// Extra HTTP headers to include in segment requests.
+    ///
+    /// A `Cookie` entry (any letter case) is a browser cookie scoped to the
+    /// manifest URL's origin. The native backend sends it only to that origin;
+    /// the ffmpeg and streamlink backends never send it, because no tested
+    /// cookie input keeps it on one host.
     pub headers: HashMap<String, String>,
-    /// Cookie header value, if authentication is required.
+    /// Not used by the built-in backends (before 1b-3 streamlink received the
+    /// `--cookies` flag value here, which was never a cookie).
     pub cookies: Option<String>,
+}
+
+/// Whether a header name is the `Cookie` header, in any letter case.
+pub(crate) fn is_cookie_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("cookie")
 }
 
 impl Default for StreamConfig {
