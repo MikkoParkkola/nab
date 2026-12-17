@@ -295,11 +295,14 @@ fn emit_gap_sections(
 
 /// Collect up to one preceding unchanged paragraph as context.
 fn context_lines(old: &[String], new: &[String], oi: usize, ni: usize) -> Vec<String> {
+    // `oi` runs past the old paragraphs when the new side's changed stretch is
+    // longer than the old one: there is then no context, not a panic. The new
+    // side only stands in at the very start of the old page.
     let mut ctx = Vec::new();
     if oi > 0 {
-        ctx.push(old[oi - 1].clone());
+        ctx.extend(old.get(oi - 1).cloned());
     } else if ni > 0 {
-        ctx.push(new[ni - 1].clone());
+        ctx.extend(new.get(ni - 1).cloned());
     }
     ctx
 }
@@ -389,6 +392,85 @@ mod tests {
 
     fn snap(url: &str, text: &str) -> ContentSnapshot {
         ContentSnapshot::new(url, text, SystemTime::UNIX_EPOCH)
+    }
+
+    // ── a changed stretch longer than the old page (MIK-11442) ───────────────
+
+    /// A diff as `(kind, old text, new text, context)` for exact comparison.
+    type Shape<'a> = (ChangeKind, Option<&'a str>, Option<&'a str>, Vec<&'a str>);
+
+    fn shape(diff: &ContentDiff) -> Vec<Shape<'_>> {
+        diff.sections
+            .iter()
+            .map(|s| {
+                (
+                    s.kind.clone(),
+                    s.old_text.as_deref(),
+                    s.new_text.as_deref(),
+                    s.context.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// MIK-11442: a page replaced by one with more paragraphs, none of them
+    /// shared, indexed past the end of the old page's paragraphs and panicked.
+    #[test]
+    fn a_longer_replacement_page_is_diffed_without_panicking() {
+        let old = snap("https://example.com/", "Only paragraph.");
+        let new = snap(
+            "https://example.com/",
+            "First.\n\nSecond.\n\nThird.\n\nFourth.",
+        );
+        let diff = compute_diff(&old, &new);
+        assert_eq!(
+            shape(&diff),
+            vec![
+                (
+                    ChangeKind::Modified,
+                    Some("Only paragraph."),
+                    Some("First."),
+                    vec![]
+                ),
+                (
+                    ChangeKind::Added,
+                    None,
+                    Some("Second."),
+                    vec!["Only paragraph."]
+                ),
+                (ChangeKind::Added, None, Some("Third."), vec![]),
+                (ChangeKind::Added, None, Some("Fourth."), vec![]),
+            ]
+        );
+    }
+
+    /// The same overflow with a shared paragraph in front: the old page's tail
+    /// is one paragraph, the new page's is three.
+    #[test]
+    fn a_longer_changed_tail_after_a_shared_paragraph_is_diffed_without_panicking() {
+        let old = snap("https://example.com/", "A.\n\nB.");
+        let new = snap("https://example.com/", "A.\n\nX.\n\nY.\n\nZ.");
+        let diff = compute_diff(&old, &new);
+        assert_eq!(
+            shape(&diff),
+            vec![
+                (ChangeKind::Modified, Some("B."), Some("X."), vec!["A."]),
+                (ChangeKind::Added, None, Some("Y."), vec!["B."]),
+                (ChangeKind::Added, None, Some("Z."), vec![]),
+            ]
+        );
+    }
+
+    /// Output for a diff that never panicked is unchanged by the fix.
+    #[test]
+    fn the_context_of_an_ordinary_change_is_the_paragraph_before_it() {
+        let old = snap("https://example.com/", "A.\n\nB.\n\nC.");
+        let new = snap("https://example.com/", "A.\n\nX.\n\nC.");
+        let diff = compute_diff(&old, &new);
+        assert_eq!(
+            shape(&diff),
+            vec![(ChangeKind::Modified, Some("B."), Some("X."), vec!["A."])]
+        );
     }
 
     // ── screened baseline (MIK-8749) ────────────────────────────────────────
