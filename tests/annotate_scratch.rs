@@ -18,23 +18,38 @@ fn script(dir: &Path, name: &str, body: &str) -> String {
 }
 
 /// ffmpeg stand-in: the audio step (-vn) writes a partial wav; the final step
-/// writes the output file (last argument) when `composite_ok`, else fails.
+/// writes the output file (last argument, or stdout for `pipe:1`) when
+/// `composite_ok`, else fails. Each stage leaves a marker file in `tools`, so a
+/// test can prove the stage it means to exercise was reached.
 fn fake_ffmpeg(tools: &Path, composite_ok: bool) -> String {
     let composite = if composite_ok {
-        "printf video > \"$last\"; exit 0"
+        "case \"$last\" in pipe:*|-) printf video;; *) printf video > \"$last\";; esac; exit 0"
     } else {
         "exit 1"
     };
+    let marks = tools.display();
     script(
         tools,
         "ffmpeg",
         &format!(
-            "for a; do last=\"$a\"; done\ncase \"$*\" in *-vn*) printf partial > \"$last\"; exit 0;; esac\n{composite}"
+            "for a; do last=\"$a\"; done\ncase \"$*\" in *-vn*) touch '{marks}/audio.ran'; printf partial > \"$last\"; exit 0;; esac\ntouch '{marks}/composite.ran'\n{composite}"
         ),
     )
 }
 
-/// whisper stand-in: writes `<stem>.json` into the LAST `--output_dir` it is given.
+/// Shell prologue of the whisper stand-ins: the input audio is the first argument;
+/// the output directory is the last `--output_dir PATH`, `--output_dir=PATH` or
+/// `-o PATH`, as whisper itself takes it.
+const WHISPER_PARSE: &str = r#"audio="$1"; out=""; prev=""
+for a; do
+  case "$prev" in --output_dir|-o) out="$a";; esac
+  case "$a" in --output_dir=*) out="${a#--output_dir=}";; esac
+  prev="$a"
+done
+stem=$(basename "$audio" .wav)
+"#;
+
+/// whisper stand-in: writes `<stem>.json` into the directory it was given.
 /// `fail` leaves a partial json behind and exits 1; `log` (a file) gets the
 /// directory and its mode string; `nap` sleeps first.
 fn fake_whisper(tools: &Path, fail: bool, log: Option<&Path>, nap: u32) -> String {
@@ -50,11 +65,22 @@ fn fake_whisper(tools: &Path, fail: bool, log: Option<&Path>, nap: u32) -> Strin
     } else {
         "printf '{\"text\":\"hi\",\"segments\":[{\"id\":0,\"start\":0.0,\"end\":1.0,\"text\":\"hi\"}],\"language\":\"en\"}' > \"$out/$stem.json\"; exit 0"
     };
+    let marks = tools.display();
+    script(
+        tools,
+        "whisper",
+        &format!("{WHISPER_PARSE}touch '{marks}/whisper.ran'\n{record}sleep {nap}\n{write}"),
+    )
+}
+
+/// whisper stand-in that sleeps and THEN creates its output directory (as real
+/// whisper does at startup) before writing: it would recreate a removed directory.
+fn fake_whisper_mkdir(tools: &Path, nap: u32) -> String {
     script(
         tools,
         "whisper",
         &format!(
-            "audio=\"$1\"; out=\"\"; prev=\"\"\nfor a; do [ \"$prev\" = \"--output_dir\" ] && out=\"$a\"; prev=\"$a\"; done\nstem=$(basename \"$audio\" .wav)\n{record}sleep {nap}\n{write}"
+            "{WHISPER_PARSE}sleep {nap}\nmkdir -p \"$out\"\nprintf '{{\"text\":\"hi\",\"segments\":[],\"language\":\"en\"}}' > \"$out/$stem.json\""
         ),
     )
 }
@@ -115,6 +141,10 @@ async fn transcription_failure_leaves_nothing_behind() {
         .process_file("in.mp4", s.out.join("o.mp4").to_str().unwrap())
         .await;
     assert!(res.is_err());
+    assert!(
+        s.tools.join("audio.ran").exists() && s.tools.join("whisper.ran").exists(),
+        "the stages this test means to exercise were not reached"
+    );
     assert_eq!(
         entries(&s.parent),
         Vec::<String>::new(),
@@ -136,6 +166,10 @@ async fn compositing_failure_leaves_nothing_behind() {
         .process_file("in.mp4", s.out.join("o.mp4").to_str().unwrap())
         .await;
     assert!(res.is_err());
+    assert!(
+        s.tools.join("composite.ran").exists(),
+        "the compositing stage was not reached"
+    );
     assert_eq!(
         entries(&s.parent),
         Vec::<String>::new(),
@@ -263,25 +297,79 @@ async fn a_missing_parent_is_created_and_kept() {
     assert_eq!(entries(&parent), Vec::<String>::new());
 }
 
-// A caller who points whisper's output at the parent through extra_args still works.
+// A caller who points whisper's output at the parent through extra_args still works,
+// in each spelling whisper takes; the JSON is read there and removed after reading.
 #[tokio::test]
 async fn whisper_output_dir_from_extra_args_is_honoured() {
+    let spellings: [fn(&str) -> Vec<String>; 3] = [
+        |p| vec!["--output_dir".into(), p.into()],
+        |p| vec![format!("--output_dir={p}")],
+        |p| vec!["-o".into(), p.into()],
+    ];
+    for (i, spelling) in spellings.iter().enumerate() {
+        let s = setup();
+        let mut cfg = config(
+            &s.parent,
+            fake_ffmpeg(&s.tools, true),
+            fake_whisper(&s.tools, false, None, 0),
+        );
+        cfg.transcription.extra_args = spelling(&s.parent.to_string_lossy());
+        let pipeline = AnnotationPipeline::new(cfg).unwrap();
+        pipeline
+            .process_file("in.mp4", s.out.join("o.mp4").to_str().unwrap())
+            .await
+            .unwrap_or_else(|e| panic!("spelling {i}: {e}"));
+        assert_eq!(
+            entries(&s.parent),
+            Vec::<String>::new(),
+            "spelling {i} left files behind"
+        );
+    }
+}
+
+// The streaming entry point cleans up too.
+#[tokio::test]
+async fn streaming_leaves_nothing_behind() {
     let s = setup();
-    let mut cfg = config(
+    let cfg = config(
         &s.parent,
         fake_ffmpeg(&s.tools, true),
         fake_whisper(&s.tools, false, None, 0),
     );
-    cfg.transcription.extra_args = vec![
-        "--output_dir".into(),
-        s.parent.to_string_lossy().into_owned(),
-    ];
     let pipeline = AnnotationPipeline::new(cfg).unwrap();
+    let mut sink: Vec<u8> = Vec::new();
     pipeline
-        .process_file("in.mp4", s.out.join("o.mp4").to_str().unwrap())
+        .process_to_stream("in.mp4", &mut sink)
         .await
         .unwrap();
+    assert!(!sink.is_empty(), "nothing reached the stream");
     assert_eq!(entries(&s.parent), Vec::<String>::new());
+}
+
+// A cancelled run must not let a still-running whisper recreate its output directory
+// (real whisper creates it at startup) in the shared parent with default permissions.
+#[tokio::test]
+async fn a_cancelled_whisper_cannot_recreate_the_scratch_directory() {
+    let s = setup();
+    let cfg = config(
+        &s.parent,
+        fake_ffmpeg(&s.tools, true),
+        fake_whisper_mkdir(&s.tools, 1),
+    );
+    let pipeline = AnnotationPipeline::new(cfg).unwrap();
+    let out = s.out.join("o.mp4");
+    let res = tokio::time::timeout(
+        Duration::from_millis(300),
+        pipeline.process_file("in.mp4", out.to_str().unwrap()),
+    )
+    .await;
+    assert!(res.is_err(), "the run should have been cancelled");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        entries(&s.parent),
+        Vec::<String>::new(),
+        "a cancelled whisper recreated its output directory"
+    );
 }
 
 // Overlapping operations from cloned configs do not disturb each other, and a
