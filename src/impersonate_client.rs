@@ -285,6 +285,10 @@ fn handoff_headers() -> reqwest::header::HeaderMap {
         reqwest::header::ACCEPT,
         reqwest::header::HeaderValue::from_static(HANDOFF_ACCEPT),
     );
+    headers.insert(
+        reqwest::header::COOKIE,
+        reqwest::header::HeaderValue::from_static("a=b"),
+    );
     headers
 }
 
