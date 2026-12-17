@@ -349,6 +349,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the LinkedIn feed reader, report the status and the size of a failed response
   and never its text, and the download URL appears only as scheme and host
   (MIK-11441).
+- `nab linkedin export --wait` no longer sleeps past `max_wait_secs`: the pause
+  between status polls is cut to the time left, so the "timed out" message
+  comes at the limit and not up to `poll_max_secs` (10 minutes by default)
+  after it. A poll already running is not interrupted, and a status line that
+  would announce a next poll after the limit omits "next poll in" (MIK-11462).
 - `nab stream` looks a browser cookie up only for a stream whose host the
   provider names as its own (today the Areena page hosts), and the native HLS
   backend sends it only to the manifest's origin (scheme, host and port) on
