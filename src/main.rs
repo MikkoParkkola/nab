@@ -1185,7 +1185,9 @@ async fn run_cli() -> Result<()> {
                         allow_spa_extraction: !no_spa,
                         allow_jina_fallback: remote_fallback && !no_fallback,
                         force_readability: readability,
-                        max_output_tokens,
+                        // The page a diff stores is the same whatever the
+                        // budget: the budget applies only when it is printed.
+                        max_output_tokens: if diff { None } else { max_output_tokens },
                     },
                 };
                 cmd::cmd_fetch(&cfg).await?;

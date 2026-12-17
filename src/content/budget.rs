@@ -452,25 +452,36 @@ fn select_blocks<'a>(blocks: &'a [Block], source: &'a str, budget: usize) -> Vec
         defs.add(uses);
     }
 
-    // Return in document order, the definitions last.
-    let mut out: Vec<Cow<'a, str>> = blocks
+    // Return in document order, the definitions last, unless the last block is
+    // code: a fence left open at the end of the document would swallow them.
+    let mut out: Vec<(usize, Cow<'a, str>)> = blocks
         .iter()
         .enumerate()
         .filter_map(|(i, b)| match (&partial, &title) {
-            (Some((pi, text, _)), _) if *pi == i => Some(Cow::Owned(text.clone())),
-            (_, Some((ti, text))) if *ti == i => Some(Cow::Owned(text.clone())),
-            _ if included[i] => Some(Cow::Borrowed(b.text.as_str())),
+            (Some((pi, text, _)), _) if *pi == i => Some((i, Cow::Owned(text.clone()))),
+            (_, Some((ti, text))) if *ti == i => Some((i, Cow::Owned(text.clone()))),
+            _ if included[i] => Some((i, Cow::Borrowed(b.text.as_str()))),
             _ => None,
         })
         .collect();
     if let Some(text) = defs.text() {
-        out.push(Cow::Owned(text));
+        let last_is_code = out
+            .last()
+            .is_some_and(|(i, _)| blocks[*i].kind == BlockKind::CodeBlock);
+        let at = if last_is_code {
+            out.len() - 1
+        } else {
+            out.len()
+        };
+        out.insert(at, (usize::MAX, Cow::Owned(text)));
     }
-    out
+    out.into_iter().map(|(_, text)| text).collect()
 }
 
 /// The reference definitions the kept blocks use, in document order. They are
-/// emitted as one block after the kept blocks, so a kept link still resolves.
+/// emitted as one block after the kept blocks, so a kept link still resolves;
+/// when the last kept block is code, the block goes just before it, so a fence
+/// left open at the end of the page cannot swallow the definitions.
 struct Definitions<'a> {
     source: &'a str,
     /// Start of the definition in the source, and its range.
@@ -1478,6 +1489,31 @@ mod tests {
         assert!(
             !result.markdown.contains("/unused"),
             "{:?}",
+            result.markdown
+        );
+        assert!(estimate_tokens(&result.markdown) <= 40);
+    }
+
+    /// MIK-11434 (seat finding 3a of PR 580): a fence left open at the end of
+    /// the document is kept as the last block; the definitions its page
+    /// needs must not be appended inside it, where they would read as code.
+    #[test]
+    fn definitions_go_before_a_kept_unterminated_fence() {
+        let filler = "unrelated words that fill the document out. ".repeat(40);
+        let doc =
+            format!("# T\n\nSee [the docs][id].\n\n{filler}\n\n[id]: /target\n\n```\ncode line\n");
+
+        let result = truncate_to_budget(&doc, Some(40));
+
+        assert!(result.truncated);
+        let definition = result
+            .markdown
+            .find("[id]: /target")
+            .expect("definition kept");
+        let fence = result.markdown.find("```").expect("fence kept");
+        assert!(
+            definition < fence,
+            "the definition sits inside the open fence: {:?}",
             result.markdown
         );
         assert!(estimate_tokens(&result.markdown) <= 40);

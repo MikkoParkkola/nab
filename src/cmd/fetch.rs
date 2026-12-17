@@ -401,9 +401,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 if let Some(notice) = screen_notice {
                     diag!("{notice}");
                 }
-                let stored = stored_markdown(cfg, &markdown);
                 if !cfg.no_save {
-                    save_to_hebb(&cfg.url, &stored, None).await;
+                    save_to_hebb(&cfg.url, &markdown, None).await;
                 }
                 let markdown = shown_markdown(cfg, &markdown);
                 output_body(
@@ -411,6 +410,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                     cfg.output_file.as_deref(),
                     cfg.links,
                     cfg.max_body,
+                    Some(&cfg.url),
                 )?;
                 return Ok(());
             }
@@ -458,6 +458,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 cfg.output_file.as_deref(),
                 cfg.links,
                 cfg.max_body,
+                Some(&cfg.url),
             )?;
             return Ok(());
         }
@@ -741,6 +742,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             content_type: &content_type,
             content_type_shown: content_type_shown.as_deref(),
             title_shown: None,
+            page_url: &final_url,
             quality: None,
             cap_note: cap_note.as_deref(),
             budget_cut: None,
@@ -756,15 +758,19 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
 
     let body_len = body_bytes.len();
 
+    // What the conversion noticed about the page's links: kept for the response
+    // that is shown, printed after its body has passed the screen below.
+    let mut page_notices: Vec<String> = Vec::new();
     let (body_text, quality, emptied_sections) = if markdown && !cfg.links {
         let converted = convert_body_to_markdown(
             &body_bytes,
             &content_type,
-            &cfg.url,
+            &final_url,
             cfg.format,
             cfg.html_options,
         )
         .await?;
+        page_notices.clone_from(&converted.notices);
 
         // Attempt Next.js content chunk recovery when extraction yields thin content.
         // The readability extractor may capture 300-600 chars of nav/header/footer
@@ -861,8 +867,12 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         diag!("{notice}");
     }
 
-    // The warnings describe the plain fetch; a recovered render replaces it.
+    // The warnings describe the plain fetch; a recovered render replaces it,
+    // and with it what the plain page's links noticed.
     if outcome.swap.is_none() {
+        for notice in &page_notices {
+            diag!("⚠️  {notice}");
+        }
         for warning in build_fetch_diagnostics_for(
             &classification,
             PageFacts {
@@ -896,9 +906,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // the JSON document reuse this copy.
     let page_title = screen_title(extract_title(&raw_text), &cfg.url)?;
 
-    // The thin-content check at the end judges the page, not the token budget.
+    // The thin-content check at the end judges the page, not the token budget,
+    // and so do the saved copy and the diff: only what is printed is budgeted.
     let untruncated_text = body_text.clone();
-    let stored_text = stored_markdown(cfg, &body_text);
     let shown = shown_budgeted(cfg, &body_text);
     let budget_cut = shown
         .truncated
@@ -918,7 +928,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
     };
     let noted_text = with_note(&body_text);
-    let noted_stored = with_note(&stored_text);
+    let noted_stored = with_note(&untruncated_text);
 
     // The body has passed its screen: the captured cookies may print now.
     print_cookie_lines(&cookie_lines)?;
@@ -930,7 +940,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     }
 
     if cfg.show_diff {
-        emit_diff(&cfg.url, &noted_stored, cfg.format)?;
+        emit_diff(&cfg.url, &noted_stored, cfg.format, cfg.max_output_tokens)?;
     }
 
     let shown_text = if matches!(cfg.format, OutputFormat::Json) {
@@ -954,6 +964,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             content_type: &content_type,
             content_type_shown: content_type_shown.as_deref(),
             title_shown: page_title.as_deref(),
+            page_url: &final_url,
             quality: quality.as_ref(),
             cap_note: cap_note.as_deref(),
             budget_cut,
@@ -1849,6 +1860,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
         cfg.output_file.as_deref(),
         cfg.links,
         cfg.max_body,
+        Some(&cfg.url),
     )?;
     Ok(())
 }
@@ -1946,6 +1958,7 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
         cfg.output_file.as_deref(),
         cfg.links,
         cfg.max_body,
+        Some(&cfg.url),
     )?;
     Ok(())
 }
@@ -2412,6 +2425,8 @@ struct ConvertedBody {
     markdown: String,
     quality: Option<nab::content::quality::QualityScore>,
     emptied_sections: Vec<String>,
+    /// Notes the conversion made about the page (lookalike links).
+    notices: Vec<String>,
 }
 
 /// Convert body bytes to markdown via `ContentRouter`.
@@ -2445,6 +2460,7 @@ async fn convert_body_to_markdown(
         quality: result.quality,
         markdown: result.markdown,
         emptied_sections: result.emptied_sections,
+        notices: result.notices,
     })
 }
 
@@ -2469,6 +2485,9 @@ struct FetchResponse<'a> {
     /// The page's `<title>` after the content screen, screened once before any
     /// save; `None` when the page has none (or the response is not text).
     title_shown: Option<&'a str>,
+    /// The URL the content came from, after redirects: relative links in it
+    /// resolve against this one.
+    page_url: &'a str,
     /// Extraction quality score — present for HTML, absent for raw/binary content.
     quality: Option<&'a nab::content::quality::QualityScore>,
     /// Set when the body stopped at the download cap.
@@ -2604,7 +2623,13 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
             if let Some((path, bytes)) = saved {
                 write_stdout_line(&format!("💾 Saved {bytes} bytes to {}", path.display()))?;
             } else if prints_body {
-                output_body(resp.body_text, out_path, cfg.links, cfg.max_body)?;
+                output_body(
+                    resp.body_text,
+                    out_path,
+                    cfg.links,
+                    cfg.max_body,
+                    Some(resp.page_url),
+                )?;
             }
         }
         OutputFormat::Json => {
@@ -2650,7 +2675,13 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
                     path.display()
                 ))?;
             } else if prints_body {
-                output_body(resp.body_text, out_path, cfg.links, cfg.max_body)?;
+                output_body(
+                    resp.body_text,
+                    out_path,
+                    cfg.links,
+                    cfg.max_body,
+                    Some(resp.page_url),
+                )?;
             }
         }
     }
@@ -2665,12 +2696,6 @@ pub(super) fn apply_focus(markdown: &str, focus: Option<&str>) -> String {
         Some(query) => nab::content::focus::extract_focused(markdown, query).markdown,
         None => markdown.to_string(),
     }
-}
-
-/// The page as stored (Hebb) and diffed: within the budget, never focused, so
-/// a focused run cannot overwrite the saved page or break a diff.
-fn stored_markdown(cfg: &FetchConfig, markdown: &str) -> String {
-    apply_output_token_budget(markdown, cfg.max_output_tokens)
 }
 
 /// The page as shown: focused first, then budgeted. The one place `--focus`
@@ -2702,21 +2727,25 @@ fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
     )
 }
 
-/// The page under the budget, silently: stored text, which reports nothing.
-fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
-    super::apply_token_budget(markdown, max_output_tokens).markdown
-}
-
-/// Load the previous snapshot, compute diff, print it, then save new snapshot.
-fn emit_diff(url: &str, current_text: &str, format: OutputFormat) -> Result<()> {
+/// Load the previous snapshot, compute diff, print it within the token budget,
+/// then save the new snapshot. Both snapshots are whole pages; the budget only
+/// limits what is printed, and a cut diff says so on stderr.
+fn emit_diff(
+    url: &str,
+    current_text: &str,
+    format: OutputFormat,
+    max_output_tokens: Option<usize>,
+) -> Result<()> {
     let store = SnapshotStore::default();
     let new_snap = ContentSnapshot::new(url, current_text, SystemTime::now());
 
     if let Some(old_snap) = store.load_latest_snapshot(url) {
-        let output = baseline_diff(&old_snap, &new_snap, |old| {
+        let output = match baseline_compare(&old_snap, &new_snap, |old| {
             old.screened("cli_diff_baseline")
-        })
-        .unwrap_or_else(|| BASELINE_WITHHELD.to_owned());
+        }) {
+            Some(diff) => diff_within_budget(&diff, max_output_tokens),
+            None => BASELINE_WITHHELD.to_owned(),
+        };
         match format {
             OutputFormat::Full | OutputFormat::Compact => write_stdout(&output)?,
             // The diff is requested output, kept off stdout so JSON stays clean:
@@ -2804,24 +2833,63 @@ fn screen_headings_with(
 const BASELINE_WITHHELD: &str =
     "(the stored baseline was withheld by the content screen; no diff this time)\n";
 
-/// The terminal diff of `old` (after `screen`) against `new`; `None` when the
-/// screen refuses the baseline, so nothing is compared against an empty one.
+/// The diff of `old` (after `screen`) against `new`; `None` when the screen
+/// refuses the baseline, so nothing is compared against an empty one.
+fn baseline_compare(
+    old: &ContentSnapshot,
+    new: &ContentSnapshot,
+    screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
+) -> Option<nab::content::diff::ContentDiff> {
+    // Identical text needs no screen, and a re-screen could add a warning line
+    // the fresh text does not have.
+    if old.content_unchanged(new) {
+        return Some(nab::content::diff::compute_diff(old, new));
+    }
+    let old = screen(old)?;
+    Some(nab::content::diff::compute_diff(&old, new))
+}
+
+/// The terminal diff of `old` (after `screen`) against `new`.
+#[cfg(test)]
 fn baseline_diff(
     old: &ContentSnapshot,
     new: &ContentSnapshot,
     screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
 ) -> Option<String> {
-    // Identical text needs no screen, and a re-screen could add a warning line
-    // the fresh text does not have.
-    if old.content_unchanged(new) {
-        return Some(format_diff_terminal(&nab::content::diff::compute_diff(
-            old, new,
-        )));
+    baseline_compare(old, new, screen).map(|diff| format_diff_terminal(&diff))
+}
+
+/// The diff as it is printed under the token budget. In a diff the change is
+/// the payload, so when the whole diff does not fit it is rendered again
+/// without its context lines, and only a diff that still does not fit is cut.
+/// Each step says so once on stderr.
+fn diff_within_budget(
+    diff: &nab::content::diff::ContentDiff,
+    max_output_tokens: Option<usize>,
+) -> String {
+    let whole = format_diff_terminal(diff);
+    if !super::apply_token_budget(&whole, max_output_tokens).truncated {
+        return whole;
     }
-    let old = screen(old)?;
-    Some(format_diff_terminal(&nab::content::diff::compute_diff(
-        &old, new,
-    )))
+    let mut bare = diff.clone();
+    for section in &mut bare.sections {
+        section.context.clear();
+    }
+    let bare = format_diff_terminal(&bare);
+    let budgeted = super::apply_token_budget(&bare, max_output_tokens);
+    if budgeted.truncated {
+        super::report_cut(&budgeted, Some("diff"));
+        // The cut drops the final newline; the next line printed must start
+        // on a line of its own.
+        let mut cut = budgeted.markdown;
+        if !cut.ends_with('\n') {
+            cut.push('\n');
+        }
+        cut
+    } else {
+        diag!("[diff context left out to fit the budget]");
+        bare
+    }
 }
 
 /// One stderr line when a browser was selected for cookies but none loaded
@@ -3273,7 +3341,7 @@ mod tests {
         PROXY_ENV_VARS, PageFacts, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome,
         apply_focus, article_blocker, baseline_diff, browser_config, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, class_route, class_route_applies,
-        classify_fetch, cookie_load_notice, cookie_report, decide_output_text,
+        classify_fetch, cookie_load_notice, cookie_report, decide_output_text, diff_within_budget,
         emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal, gate_page_is_whole,
         header_lines, headers_are_printed, is_html_media_type, is_rate_limited, json_output,
         llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
@@ -3281,7 +3349,7 @@ mod tests {
         rendered_challenge_message, resolve_waf, route_class_render, run_class_render,
         screen_header_value, screen_headings_with, screen_title, screen_title_with,
         screened_headings, session_cookies_sent, set_cookie_lines, shown_markdown,
-        still_a_challenge, stored_markdown, text_response_refusal, waf_outcome,
+        still_a_challenge, text_response_refusal, waf_outcome,
     };
     use nab::content::diff::ContentSnapshot;
     use std::time::SystemTime;
@@ -3794,6 +3862,29 @@ mod tests {
         assert!(!diff.contains("ignore%20previous"), "{diff}");
     }
 
+    /// MIK-11434: a diff the budget cuts ends on its own line, so the next
+    /// line printed does not run into it.
+    #[test]
+    fn a_cut_diff_ends_with_a_newline() {
+        let old = ContentSnapshot::new(
+            "https://example.com/",
+            "Intro.\n\nOld.",
+            SystemTime::UNIX_EPOCH,
+        );
+        let new_text = format!("Intro.\n\n{}", "A much longer replacement. ".repeat(100));
+        let new = ContentSnapshot::new("https://example.com/", &new_text, SystemTime::UNIX_EPOCH);
+        let diff = nab::content::diff::compute_diff(&old, &new);
+
+        let printed = diff_within_budget(&diff, Some(20));
+
+        assert!(printed.ends_with('\n'), "{printed:?}");
+        assert!(
+            printed.len() < 200,
+            "the diff was not cut: {} bytes",
+            printed.len()
+        );
+    }
+
     #[test]
     fn a_refused_baseline_skips_the_diff_instead_of_comparing_against_nothing() {
         let old = ContentSnapshot::new("https://example.com/", "Old text.", SystemTime::UNIX_EPOCH);
@@ -3831,6 +3922,7 @@ mod tests {
             content_type,
             content_type_shown: shown.as_deref(),
             title_shown: None,
+            page_url: "https://example.test/",
             quality: None,
             cap_note,
             budget_cut: None,
@@ -3859,6 +3951,7 @@ mod tests {
             content_type: "application/pdf",
             content_type_shown: None,
             title_shown: None,
+            page_url: "https://example.test/",
             quality: None,
             cap_note: None,
             budget_cut: None,
@@ -4571,14 +4664,6 @@ mod tests {
         let out = apply_focus(&page, Some("refund window"));
         assert!(out.contains("refund window is thirty days"), "{out}");
         assert!(out.len() < page.len(), "{} !< {}", out.len(), page.len());
-    }
-
-    #[test]
-    fn what_is_stored_and_diffed_is_never_focused() {
-        let page = focus_fixture();
-        let mut cfg = base_cfg();
-        cfg.focus = Some("refund window".to_owned());
-        assert_eq!(stored_markdown(&cfg, &page), page);
     }
 
     #[test]

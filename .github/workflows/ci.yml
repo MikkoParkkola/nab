@@ -56,6 +56,27 @@ jobs:
               - 'docs/**'
               - 'third_party/**'
               - 'scripts/**'
+            src:
+              - 'src/**'
+            changelog:
+              - 'CHANGELOG.md'
+      # A change under src/ carries a CHANGELOG.md line, or the PR body says why
+      # not, on its own line: "Changelog: none: <reason>". The body is read live,
+      # so re-running this job after editing it passes; it is data and is never
+      # put into the script text.
+      - name: Changelog line for src/ changes
+        if: github.event_name == 'pull_request' && steps.filter.outputs.src == 'true' && steps.filter.outputs.changelog != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          body="$(gh pr view "$PR_URL" --json body --jq .body)"
+          if printf '%s\n' "$body" | tr -d '\r' | grep -Eiq '^Changelog: none:[[:space:]]*[^[:space:]]'; then
+            echo "The PR body says no changelog line is needed."
+            exit 0
+          fi
+          echo "::error::This PR changes src/ but not CHANGELOG.md. Add a line under [Unreleased], or put 'Changelog: none: <reason>' on its own line in the PR body and re-run this job."
+          exit 1
 
   fmt:
     name: Format

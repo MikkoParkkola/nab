@@ -735,10 +735,12 @@ where
         posts_in(&requests).is_empty(),
         "/login-shift: {requests:#?}"
     );
+    // Two input events on the username, both of the fill: the write (the
+    // trigger of the page's handler) and the cleanup that empties it again.
     assert_eq!(
         ids_of_kind(&requests, "username-input"),
-        ["a-user"],
-        "the trigger: /login-shift"
+        ["a-user", "a-user"],
+        "the write and the clearing: /login-shift"
     );
     assert!(
         ids_of_kind(&requests, "password-input").is_empty(),
