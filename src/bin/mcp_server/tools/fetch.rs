@@ -589,26 +589,9 @@ impl FetchTool {
             let _ = writeln!(output, "⚠️ {warning}");
         }
 
-        // Unified post-processing pipeline: diff → focus → budget
-        let has_diff = if self.diff {
-            // The stored baseline carries the cap note, so a later diff knows
-            // this snapshot came from an incomplete download.
-            let snapshot_text = nab::http_client::prefix_truncation_note(
-                markdown.clone(),
-                diagnostics.download_note.as_deref(),
-            );
-            let (diff_output, had_diff) = apply_diff(&self.url, &snapshot_text);
-            output.push('\n');
-            output.push_str(&diff_output);
-            had_diff
-        } else {
-            if self.body {
-                let truncated = truncate_markdown(&markdown, 4000);
-                let _ = write!(output, "\n{truncated}");
-            }
-            false
-        };
-
+        // Unified post-processing pipeline: focus → budget → diff → structured.
+        // The budget runs first so nothing the result carries (the text block,
+        // the diff, the structured body) is an uncapped copy of the page.
         // Focus: keep only sections relevant to the query (BM25 scoring).
         // Diff markers are automatically exempt from filtering.
         let (processed_markdown, omitted_sections, total_sections) =
@@ -620,7 +603,7 @@ impl FetchTool {
                     focus_result.total_sections,
                 )
             } else {
-                (markdown, 0, 0)
+                (markdown.clone(), 0, 0)
             };
 
         // Budget: structure-aware truncation with priority scoring.
@@ -629,6 +612,25 @@ impl FetchTool {
             .map(|t| usize::try_from(t).unwrap_or(usize::MAX))
             .map(max_tokens_with_output_headroom);
         let budget_result = truncate_to_budget(&processed_markdown, max_tok);
+
+        let has_diff = if self.diff {
+            // The stored baseline is the whole page, so a later comparison
+            // sees every block, and it carries the cap note, so a later diff
+            // knows this snapshot came from an incomplete download.
+            let snapshot_text = nab::http_client::prefix_truncation_note(
+                markdown.clone(),
+                diagnostics.download_note.as_deref(),
+            );
+            let (diff_output, had_diff) = apply_diff(&self.url, &snapshot_text);
+            push_budgeted_diff(&mut output, &diff_output, max_tok);
+            had_diff
+        } else {
+            if self.body {
+                let truncated = truncate_markdown(&budget_result.markdown, 4000);
+                let _ = write!(output, "\n{truncated}");
+            }
+            false
+        };
 
         let structured = build_fetch_structured_v2(&FetchStructuredParams {
             url: &self.url,
@@ -641,6 +643,7 @@ impl FetchTool {
             total_sections,
             truncated: budget_result.truncated,
             full_tokens: budget_result.total_tokens,
+            shown_tokens: budget_result.shown_tokens,
             response_class: diagnostics.response_class,
             response_confidence: diagnostics.response_confidence,
             response_reason: diagnostics.response_reason,
@@ -699,9 +702,10 @@ pub(crate) fn screen_content_type(
 }
 
 /// The headings extraction dropped, after the content screen (a heading the
-/// screen refuses is left out), with a count of those the screen changed or
-/// removed, compared one by one. Keep in step with `screened_headings` in the
-/// CLI's `cmd/fetch.rs`.
+/// screen refuses is left out and counted as changed, so the result's notice
+/// says so; it is never silent), with a count of those the screen changed or
+/// removed, compared one by one. The CLI's `screened_headings` in
+/// `cmd/fetch.rs` ends the fetch on a refusal instead.
 pub(crate) fn screen_headings_counted(headings: &[String]) -> (Vec<String>, usize) {
     let mut kept = Vec::new();
     let mut changed = 0;
@@ -717,6 +721,22 @@ pub(crate) fn screen_headings_counted(headings: &[String]) -> (Vec<String>, usiz
         }
     }
     (kept, changed)
+}
+
+/// Add the diff to the text block, through the token budget like any text.
+/// The page's counts do not describe the diff, so a cut diff says so in its
+/// own line, in front of it where nothing can swallow it.
+fn push_budgeted_diff(output: &mut String, diff_output: &str, max_tokens: Option<usize>) {
+    let shown = truncate_to_budget(diff_output, max_tokens);
+    output.push('\n');
+    if shown.truncated {
+        let _ = writeln!(
+            output,
+            "[diff truncated: shown {} of {} tokens]\n",
+            shown.shown_tokens, shown.total_tokens
+        );
+    }
+    output.push_str(&shown.markdown);
 }
 
 /// Load previous snapshot, compute diff, save new snapshot.
@@ -840,6 +860,32 @@ pub(crate) fn apply_diff_with_screen(
 mod tests {
     use super::*;
 
+    /// A diff that the budget cuts says so in its own line, in front of it.
+    /// `apply_diff` fixes its snapshot store at `SnapshotStore::new()` (a
+    /// directory under the user's home), so the shown part is tested on its
+    /// own, with no snapshot written.
+    #[test]
+    fn a_cut_diff_says_so_in_front_of_itself_and_an_uncut_one_does_not() {
+        let diff = format!(
+            "Changed since last fetch:\n\n{}",
+            "- a removed line\n\n".repeat(200)
+        );
+
+        let mut cut = String::from("header");
+        push_budgeted_diff(&mut cut, &diff, Some(40));
+        assert!(cut.starts_with("header\n[diff truncated: shown "), "{cut}");
+        let (line, rest) = cut
+            .split_once("\n\n")
+            .expect("a notice, a blank line, the diff");
+        assert!(line.ends_with(" tokens]"), "{line}");
+        assert!(rest.starts_with("Changed since last fetch:"), "{rest}");
+        assert!(rest.len() <= 40 * 4, "{} bytes", rest.len());
+
+        let mut whole = String::new();
+        push_budgeted_diff(&mut whole, "No changes since last fetch", Some(40));
+        assert_eq!(whole, "\nNo changes since last fetch");
+    }
+
     fn tool(extra: serde_json::Value) -> FetchTool {
         let mut spec = serde_json::json!({ "url": "https://example.com/" });
         if let serde_json::Value::Object(fields) = extra {
@@ -864,6 +910,46 @@ mod tests {
             .expect("a result")
             .structured_content
             .expect("structured content")
+    }
+
+    /// MIK-11379: with `max_tokens`, no field of the result carries more than
+    /// the budgeted text. The body preview used to come from the full page.
+    #[test]
+    fn a_budgeted_result_holds_no_uncapped_copy_of_the_page() {
+        let mut page = String::new();
+        for i in 0..60 {
+            let _ = write!(page, "Paragraph {i} {}\n\n", "alpha ".repeat(60));
+        }
+        let request = serde_json::json!({ "body": true, "max_tokens": 100 });
+
+        let result = tool(request)
+            .finish_fetch(
+                String::new(),
+                &page,
+                200,
+                "text/html",
+                1.0,
+                &FetchDiagnosticMetadata::default(),
+            )
+            .expect("result");
+
+        let text: usize = result
+            .content
+            .iter()
+            .map(|block| match block {
+                rust_mcp_sdk::schema::ContentBlock::TextContent(t) => t.text.len(),
+                _ => 0,
+            })
+            .sum();
+        let structured = result.structured_content.as_ref().map_or(0, |map| {
+            serde_json::Value::Object(map.clone()).to_string().len()
+        });
+        // 100 tokens at four bytes each, plus a little room for the headers.
+        assert!(text <= 400 + 200, "text block holds {text} bytes");
+        assert!(
+            structured <= 400 + 1_500,
+            "structured holds {structured} bytes"
+        );
     }
 
     /// MIK-8749: through the real result builder, the notice reaches the

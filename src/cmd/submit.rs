@@ -33,13 +33,19 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     }
 
     let mut form = forms.remove(0);
-    outln!("Found form: {} {}", form.method, form.action);
+    // The form's method and action are the page's text: screened as printed.
+    let found = nab::security::guard_server_url(
+        &format!("{} {}", form.method, form.action),
+        "cli_submit_form",
+    )?;
+    outln!("Found form: {found}");
     outln!("  Hidden fields: {}", form.hidden_fields.len());
 
     if let Some(selector) = &cfg.csrf_from {
         if let Some(token) = Form::extract_csrf_token(&page_html, selector)? {
-            let preview: String = token.chars().take(20).collect();
-            outln!("  CSRF token extracted: {preview}");
+            // The token is a secret the page chose: its presence is said, no
+            // part of it is printed.
+            outln!("  CSRF token extracted");
             let field_name = if selector.contains("name=") {
                 selector
                     .split("name=")
@@ -62,7 +68,10 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     let action_url = form.resolve_action(&cfg.url)?;
     // The form's action comes from the page: refuse it here, before any POST.
     client.check_url(&action_url)?;
-    outln!("Submitting to: {action_url}");
+    outln!(
+        "Submitting to: {}",
+        nab::security::guard_server_url(&action_url, "cli_submit_destination")?
+    );
 
     let form_data = form.encode_urlencoded();
     let request = match form.method.as_str() {
