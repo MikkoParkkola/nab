@@ -18,6 +18,8 @@ const FORM: &str = r#"<html><body><form method="post" action="/post">
 </form></body></html>"#;
 const PAGE: &str = "<html><head><title>Fixture</title></head><body><h1>Hello fixture</h1>\
 <p>A paragraph the context command converts.</p></body></html>";
+/// What the form's POST answers: a page whose text the output must carry.
+const SUBMITTED: &str = "<html><body><p>submitted-ok</p></body></html>";
 
 /// A proxy that serves the form and the page, and records each POST body.
 fn site(bodies: &Arc<Mutex<Vec<String>>>) -> Bench {
@@ -31,7 +33,7 @@ fn site(bodies: &Arc<Mutex<Vec<String>>>) -> Bench {
         } else if line.starts_with("POST http://93.184.216.34/post ") {
             let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
             seen.lock().unwrap().push(body.to_string());
-            http_bytes_response("200 OK", Some("application/json"), br#"{"ok":true}"#)
+            http_bytes_response("200 OK", Some("text/html"), SUBMITTED.as_bytes())
         } else {
             http_bytes_response("404 Not Found", None, b"")
         }
@@ -257,4 +259,120 @@ fn login_with_the_default_values_says_nothing() {
         "login was not entered: {}",
         stderr_of(&output)
     );
+}
+
+// ── MIK-11437 S3: `nab submit --format` means what `nab fetch --format` means ──
+
+fn stdout_of(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// `nab submit` of the fixture form with `extra` after the fixed arguments.
+fn submit_with(extra: &[&str]) -> Output {
+    let bench = site(&Arc::default());
+    let mut args = vec!["submit", FORM_URL, "--cookies", "none"];
+    args.extend_from_slice(extra);
+    run(&bench, &args)
+}
+
+#[test]
+fn submit_format_full_prints_the_progress_lines_and_the_page_on_stdout() {
+    let output = submit_with(&["--format", "full"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = stdout_of(&output);
+    assert!(
+        stdout.contains("Fetching form page: http://93.184.216.34/form"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Submitting to: http://93.184.216.34/post"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("submitted-ok"), "{stdout}");
+    assert_eq!(warnings(&output), 0, "{}", stderr_of(&output));
+}
+
+/// `STATUS SIZEB TIMEms`, the line `nab fetch -f compact` prints first.
+fn is_compact_line(line: &str) -> bool {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    let [status, size, time] = parts[..] else {
+        return false;
+    };
+    let number = |text: &str, suffix: &str| {
+        text.strip_suffix(suffix)
+            .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+    };
+    number(status, "") && number(size, "B") && number(time, "ms")
+}
+
+#[test]
+fn submit_format_compact_prints_the_status_line_then_the_body() {
+    let output = submit_with(&["--format", "compact"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = stdout_of(&output);
+    let first = stdout.lines().next().unwrap_or_default();
+    assert!(is_compact_line(first), "first line: {first:?} in {stdout}");
+    assert!(first.starts_with("200 "), "{first}");
+    assert!(stdout.contains("submitted-ok"), "{stdout}");
+    assert!(
+        !stdout.contains("Fetching form page") && !stdout.contains("Submitting to"),
+        "progress lines are on stdout: {stdout}"
+    );
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("Submitting to: http://93.184.216.34/post"),
+        "{stderr}"
+    );
+    assert_eq!(warnings(&output), 0, "{stderr}");
+}
+
+#[test]
+fn submit_format_json_prints_one_object_and_nothing_else() {
+    let output = submit_with(&["--format", "json"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = stdout_of(&output);
+    assert_eq!(stdout.trim_end().lines().count(), 1, "{stdout}");
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON object");
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["content_type", "elapsed_ms", "markdown", "status", "url"],
+        "{stdout}"
+    );
+    assert_eq!(json["status"], 200, "{stdout}");
+    assert_eq!(json["url"], "http://93.184.216.34/post", "{stdout}");
+    assert!(
+        json["markdown"]
+            .as_str()
+            .is_some_and(|text| text.contains("submitted-ok")),
+        "{stdout}"
+    );
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("Fetching form page"), "{stderr}");
+    assert_eq!(warnings(&output), 0, "{stderr}");
+}
+
+#[test]
+fn submit_headers_go_to_stderr_in_compact_and_json_and_stay_on_stdout_in_full() {
+    for (format, on_stderr) in [("compact", true), ("json", true), ("full", false)] {
+        let output = submit_with(&["--format", format, "-H"]);
+        assert!(output.status.success(), "{format}: {output:?}");
+        let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
+        assert_eq!(
+            stderr.contains("Response Headers:"),
+            on_stderr,
+            "{format}: {stderr}"
+        );
+        assert_eq!(
+            stdout.contains("Response Headers:"),
+            !on_stderr,
+            "{format}: {stdout}"
+        );
+    }
 }
