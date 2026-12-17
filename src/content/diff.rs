@@ -240,11 +240,17 @@ pub fn compute_diff(old: &ContentSnapshot, new: &ContentSnapshot) -> ContentDiff
 
 /// Diff two paragraph sequences using LCS on fingerprints.
 fn diff_paragraphs(old: &[String], new: &[String]) -> Vec<DiffSection> {
+    diff_paragraphs_with(old, new, HIRSCHBERG_CELLS)
+}
+
+/// [`diff_paragraphs`] with the alignment bound as a parameter, so a test can
+/// reach the coarse path with a few paragraphs.
+fn diff_paragraphs_with(old: &[String], new: &[String], bound: usize) -> Vec<DiffSection> {
     let old_fp: Vec<u64> = old.iter().map(|p| fingerprint(p)).collect();
     let new_fp: Vec<u64> = new.iter().map(|p| fingerprint(p)).collect();
 
-    let lcs = lcs_indices(&old_fp, &new_fp);
-    build_sections(old, new, &lcs)
+    let alignment = align(&old_fp, &new_fp, bound);
+    build_sections(old, new, &alignment.pairs)
 }
 
 /// Build diff sections from the LCS alignment.
@@ -308,6 +314,35 @@ fn context_lines(old: &[String], new: &[String], oi: usize, ni: usize) -> Vec<St
 }
 
 // ── LCS ─────────────────────────────────────────────────────────────────────
+
+/// The most comparison cells (old x new paragraphs, after trimming) the
+/// alignment works through. Past it the changed middle is reported as removed
+/// and added, not aligned.
+const HIRSCHBERG_CELLS: usize = 400_000_000;
+
+/// How two paragraph sequences line up.
+struct Alignment {
+    /// Matched index pairs `(old, new)`, strictly increasing in both.
+    pairs: Vec<(usize, usize)>,
+    /// The old and new ranges that were not aligned (`None` when every
+    /// paragraph was compared).
+    unaligned: Option<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+}
+
+/// How many paragraphs both sequences share at the start, then at the end of
+/// what is left.
+fn common_ends(_a: &[u64], _b: &[u64]) -> (usize, usize) {
+    (0, 0)
+}
+
+/// Align `a` with `b`.
+fn align(a: &[u64], b: &[u64], _bound: usize) -> Alignment {
+    let _ = common_ends(a, b);
+    Alignment {
+        pairs: lcs_indices(a, b),
+        unaligned: None,
+    }
+}
 
 /// Return index pairs `(i, j)` for LCS of `a` and `b` using fingerprints.
 fn lcs_indices(a: &[u64], b: &[u64]) -> Vec<(usize, usize)> {
@@ -725,5 +760,192 @@ mod tests {
         assert_eq!(sec.old_text.as_deref(), Some("old"));
         assert_eq!(sec.new_text.as_deref(), Some("new"));
         assert_eq!(sec.kind, ChangeKind::Modified);
+    }
+
+    // ── the alignment in bounded memory (MIK-11445) ──────────────────────────
+
+    /// Length of a longest common subsequence by the plain table: the
+    /// reference the aligner is held to.
+    fn reference_len(a: &[u64], b: &[u64]) -> usize {
+        let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+        for i in 1..=a.len() {
+            for j in 1..=b.len() {
+                dp[i][j] = if a[i - 1] == b[j - 1] {
+                    dp[i - 1][j - 1] + 1
+                } else {
+                    dp[i - 1][j].max(dp[i][j - 1])
+                };
+            }
+        }
+        dp[a.len()][b.len()]
+    }
+
+    /// A short sequence over a small alphabet, from a seed (no `rand`: the
+    /// cases must be the same on every run).
+    fn sequence(seed: &mut u64, max_len: u64, alphabet: u64) -> Vec<u64> {
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let len = next() % (max_len + 1);
+        (0..len).map(|_| next() % alphabet).collect()
+    }
+
+    /// MIK-11445: for any inputs, the pairs are strictly increasing, equal on
+    /// both sides, and as many as a longest common subsequence has; nothing is
+    /// left unaligned while the bound is not exceeded.
+    #[test]
+    fn the_alignment_is_a_longest_common_subsequence() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        for case in 0..300 {
+            let a = sequence(&mut seed, 14, 4);
+            let b = sequence(&mut seed, 14, 4);
+            let found = align(&a, &b, usize::MAX);
+            assert!(found.unaligned.is_none(), "case {case}: {a:?} {b:?}");
+            assert!(
+                found
+                    .pairs
+                    .windows(2)
+                    .all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1),
+                "case {case}: not increasing: {:?}",
+                found.pairs
+            );
+            assert!(
+                found.pairs.iter().all(|&(i, j)| a[i] == b[j]),
+                "case {case}: an unequal pair: {:?}",
+                found.pairs
+            );
+            assert_eq!(
+                found.pairs.len(),
+                reference_len(&a, &b),
+                "case {case}: {a:?} {b:?}"
+            );
+        }
+    }
+
+    /// MIK-11445: the common start, then the common end of what is left, are
+    /// matched without any comparison, and never overlap.
+    #[test]
+    fn the_common_ends_are_trimmed_without_overlap() {
+        let cases: [(&[u64], &[u64], (usize, usize)); 6] = [
+            (&[1, 2, 3], &[1, 2, 3], (3, 0)),
+            (&[1, 2], &[1, 2, 3], (2, 0)),
+            (&[9, 1, 2], &[1, 2], (0, 2)),
+            (&[1, 1, 1], &[1, 1], (2, 0)),
+            (&[1, 2, 3, 4], &[1, 9, 3, 4], (1, 2)),
+            (&[1, 2], &[3, 4], (0, 0)),
+        ];
+        for (a, b, expected) in cases {
+            assert_eq!(common_ends(a, b), expected, "{a:?} {b:?}");
+        }
+    }
+
+    /// The changed stretch of a page pair as paragraphs: `P`, then `old`
+    /// replaced by `new`, then `Q`.
+    fn stretch(middle: &[&str]) -> Vec<String> {
+        let mut page = vec!["Start paragraph.".to_owned()];
+        page.extend(middle.iter().map(|m| (*m).to_owned()));
+        page.push("End paragraph.".to_owned());
+        page
+    }
+
+    /// MIK-11445: past the bound the changed middle is removed paragraphs and
+    /// then added paragraphs, never paired by position as modified; the
+    /// matching start and end are kept.
+    #[test]
+    fn a_middle_past_the_bound_is_removed_then_added() {
+        let old = stretch(&["Old one.", "Old two."]);
+        let new = stretch(&["New one.", "New two.", "New three."]);
+        let sections = diff_paragraphs_with(&old, &new, 5);
+        let kinds: Vec<_> = sections.iter().map(|s| s.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                ChangeKind::Removed,
+                ChangeKind::Removed,
+                ChangeKind::Added,
+                ChangeKind::Added,
+                ChangeKind::Added
+            ],
+            "{sections:?}"
+        );
+        let texts: Vec<_> = sections
+            .iter()
+            .map(|s| {
+                s.old_text
+                    .as_deref()
+                    .or(s.new_text.as_deref())
+                    .unwrap_or("")
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            ["Old one.", "Old two.", "New one.", "New two.", "New three."]
+        );
+    }
+
+    /// MIK-11445: within the bound the same pages are paired as before.
+    #[test]
+    fn a_middle_within_the_bound_is_still_aligned() {
+        let old = stretch(&["Old one.", "Old two."]);
+        let new = stretch(&["New one.", "New two.", "New three."]);
+        let sections = diff_paragraphs_with(&old, &new, 6);
+        assert!(
+            sections.iter().any(|s| s.kind == ChangeKind::Modified),
+            "{sections:?}"
+        );
+    }
+
+    /// A log writer a test can read back.
+    #[derive(Clone, Default)]
+    struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Lines {
+        type Writer = Lines;
+        fn make_writer(&'a self) -> Lines {
+            self.clone()
+        }
+    }
+
+    /// What `f` logged.
+    fn logged(f: impl FnOnce()) -> String {
+        let lines = Lines::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(lines.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        String::from_utf8(lines.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// MIK-11445: the coarse path says so in the log, and an aligned page
+    /// does not.
+    #[test]
+    fn only_the_coarse_path_logs_a_warning() {
+        let old = stretch(&["Old one.", "Old two."]);
+        let new = stretch(&["New one.", "New two.", "New three."]);
+        let coarse = logged(|| {
+            diff_paragraphs_with(&old, &new, 5);
+        });
+        assert!(
+            coarse.contains("too large for an exact comparison"),
+            "{coarse}"
+        );
+        let exact = logged(|| {
+            diff_paragraphs_with(&old, &new, 6);
+        });
+        assert!(!exact.contains("exact comparison"), "{exact}");
     }
 }
