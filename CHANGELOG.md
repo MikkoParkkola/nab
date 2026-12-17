@@ -145,13 +145,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `nab submit --field` no longer has the short name `-f`. `-f` is `--format`, as
-  on every other command; the two clashed, so a debug build panicked on every
-  `nab submit` and the help of 0.13.3 lists `-f` twice. Use `--field`.
-  `nab context` no longer declares its own `-v/--verbose`: it takes the global
-  flag, which sets the log level for every command, so `nab context -v` shows
-  the log lines that its default hides. A test now checks the whole command
-  definition of `nab` and `nab-mcp` (MIK-11436).
+- `nab submit --field` no longer has the short name `-f`. In `nab submit`, `-f`
+  is `--format`; the two clashed in the command definition. Use `--field` for
+  form fields. `nab context` no longer declares its own `-v/--verbose`: it takes
+  the global flag, so `nab context -v` shows the log lines that its default
+  hides and still prints the page (MIK-11436).
 - A site rule's configured credential headers (for example an `X-Api-Key`) and
   its `auth` value are no longer sent again after a redirect. The redirect is
   followed to its `Location` through nab's checked redirect path, without the
