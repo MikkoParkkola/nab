@@ -18,9 +18,9 @@ pub mod bench;
 /// holds a write descriptor for the file. Written here, the descriptor could
 /// be copied by a fork on another test thread, and running the file before
 /// that child had exec'd would fail with ETXTBSY ("Text file busy", MIK-11465,
-/// MIK-11296). The pdftotext stubs in src/content/pdf_light.rs use the same
+/// MIK-11296). The pdftotext stubs in `src/content/pdf_light.rs` use the same
 /// method through their own copy, since a unit-test module cannot include this
-/// file; tests/analyze_local_python.rs is the only test in its binary and has
+/// file; `tests/analyze_local_python.rs` is the only test in its binary and has
 /// no other thread to fork.
 #[cfg(unix)]
 pub fn write_executable(path: &Path, contents: &str) {
