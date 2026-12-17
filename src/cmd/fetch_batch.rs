@@ -308,7 +308,7 @@ fn response_entry(
     let truncated = response.truncated;
     let body_bytes = response.body;
     let body_len = body_bytes.len();
-    let raw_text = nab::content::charset::decode_body(&body_bytes, &content_type).into_owned();
+    let raw_text = String::from_utf8_lossy(&body_bytes).into_owned();
 
     let markdown = if params.raw_html {
         raw_text
