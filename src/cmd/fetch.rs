@@ -7,7 +7,6 @@ use anyhow::Result;
 use reqwest::header::{CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, REFERER};
 use serde_json::json;
 
-use nab::content::budget::{max_tokens_with_output_headroom, truncate_to_budget};
 use nab::content::diff::ContentSnapshot;
 use nab::content::diff_format::format_diff_terminal;
 use nab::content::ocr::fetch_integration::{FetchOcrEnricher, markdown_has_image_reference};
@@ -238,11 +237,14 @@ fn llms_txt_applies(cfg: &FetchConfig, cookie_header: &str, env_proxy: bool) -> 
         && cfg.warmup_url.is_none()
 }
 
-/// The response the normal pipeline takes for a llms.txt copy, or `None` when
-/// the copy fails `screen` (the same security screen the pipeline applies):
-/// then the page is fetched the usual way, with no error and no notice.
+/// The response the normal pipeline takes for a llms.txt copy read from
+/// `source` (the URL it really came from, after redirects, which is the final
+/// URL of that response), or `None` when the copy fails `screen` (the same
+/// security screen the pipeline applies): then the page is fetched the usual
+/// way, with no error and no notice.
 fn llms_substitute(
     markdown: &str,
+    source: &str,
     screen: impl FnOnce(&str) -> Result<()>,
 ) -> Option<FetchResponseTuple> {
     screen(markdown).ok()?;
@@ -254,6 +256,7 @@ fn llms_substitute(
         Vec::new(),
         bytes::Bytes::from(markdown.to_owned()),
         None,
+        source.to_owned(),
     ))
 }
 
@@ -294,8 +297,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // release binary lack chromiumoxide), an X Article cannot be read as text:
     // its body is filled in by the logged-in page after it loads, and the
     // normal fetch ladder only returns a thin shell. Implicit text extraction
-    // of such a URL therefore goes to `cmd_fetch_render_dom`, whose
-    // no-browser stub fails before any request to the site, with the remedy.
+    // of such a URL therefore goes to `cmd_fetch_x_article`, which in a build
+    // without the feature fails before any request to the site, with the
+    // remedy.
     // This replaces the earlier silent fall-through on purpose.
     //
     // Explicit choices win: `--render`/`--interactive` (external Chrome)
@@ -325,6 +329,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             return Err(anyhow::anyhow!(
                 "--render-dom cannot be combined with --batch; render one URL at a time"
             ));
+        }
+        if nab::url_class::is_x_article_url(&cfg.url) {
+            return cmd_fetch_x_article(cfg).await;
         }
         if cfg.render_dom {
             browser_guard(routing.as_deref())?;
@@ -465,7 +472,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             let found =
                 nab::site::llms_txt::from_site(&cfg.url, &client, non_empty(&cookie_header)).await;
             found.and_then(|found| {
-                llms_substitute(&found.markdown, |text| {
+                llms_substitute(&found.markdown, &found.source, |text| {
                     nab::security::guard_fetch_output_with_notice(text, "cli_fetch", &cfg.url)
                         .map(|_| ())
                 })
@@ -522,12 +529,26 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // remaining available browser profiles and adopt the first clean response.
     // No-op for explicit `--cookies <browser>` and for non-challenge responses.
     let (
-        (status, version, set_cookies, content_type, response_headers, body_bytes, cap_note),
+        (
+            status,
+            version,
+            set_cookies,
+            content_type,
+            response_headers,
+            body_bytes,
+            cap_note,
+            final_url,
+        ),
         fallback_cookies,
     ) = maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
     // Whether a session this fetch used lives outside the render browser: the
     // request's own cookies, or the ones a fallback profile supplied.
     let session_cookies = session_cookies_sent(&cookie_header, fallback_cookies);
+    // A link that only redirects to an X Article is the empty shell. The wire
+    // response (`--raw-html`, `-X HEAD`, a byte-for-byte `-o`) stays as sent.
+    if !cfg.raw_html && !is_head && file_destination.is_none() {
+        super::refuse_article_landing(&cfg.url, &final_url)?;
+    }
 
     let elapsed = start.elapsed();
     let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
@@ -722,6 +743,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             content_type_shown: content_type_shown.as_deref(),
             quality: None,
             cap_note: cap_note.as_deref(),
+            budget_cut: None,
             file_output: FileOutput::Withheld,
             browser_render: None,
         };
@@ -872,7 +894,11 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // The thin-content check at the end judges the page, not the token budget.
     let untruncated_text = body_text.clone();
     let stored_text = stored_markdown(cfg, &body_text);
-    let body_text = shown_markdown(cfg, &body_text);
+    let shown = shown_budgeted(cfg, &body_text);
+    let budget_cut = shown
+        .truncated
+        .then_some((shown.shown_tokens, shown.total_tokens));
+    let body_text = shown.markdown;
 
     // The note goes in front of rendered markdown only: the checks above judge
     // the page itself, JSON carries it as a field, and raw HTML or a link list
@@ -925,6 +951,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             content_type_shown: content_type_shown.as_deref(),
             quality: quality.as_ref(),
             cap_note: cap_note.as_deref(),
+            budget_cut,
             file_output: FileOutput::Text,
             browser_render,
         },
@@ -1156,6 +1183,10 @@ const PROXY_ENV_VARS: [&str; 6] = [
 ];
 
 /// The first proxy environment variable that is set to something.
+///
+/// A copy of `proxy_env_var` in `src/http_client.rs`: the CLI and the library
+/// are separate crates and no public item carries it across. Edit both
+/// together.
 pub fn proxy_env_var() -> Option<&'static str> {
     PROXY_ENV_VARS
         .into_iter()
@@ -1778,14 +1809,12 @@ fn is_html_media_type(content_type: &str) -> bool {
 /// — the "Native cookie extraction succeeded" path) for the target host and flow
 /// in memory only; values are never printed or logged here.
 ///
-/// Reached from [`cmd_fetch`] for `--render-dom` (any URL) and, automatically,
-/// for X Article URLs. Requires the `browser` feature.
+/// Reached from [`cmd_fetch`] for `--render-dom` on any URL that is not an X
+/// Article (those go through [`cmd_fetch_x_article`]). Requires the `browser`
+/// feature.
 #[cfg(feature = "browser")]
 async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
-    // An X Article lives on x.com whatever host the link names, and x.com's
-    // login cookies are the ones that count: look up, scope and navigate
-    // with the canonical URL.
-    let url = nab::url_class::canonical_x_article_url(&cfg.url).unwrap_or_else(|| cfg.url.clone());
+    let url = cfg.url.clone();
     let domain = super::extract_domain(&url);
     // Resolve cookies through the native extraction path (HashMap<name,value>).
     let flat = match super::resolve_browser_name(&cfg.cookies) {
@@ -1817,14 +1846,6 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     Ok(())
 }
 
-/// Why an X Article cannot be read as text in a build without the `browser`
-/// feature, and the verified remedy. One message for every path that meets
-/// one: the single-URL fetch and each batch entry.
-pub(super) const X_ARTICLE_NEEDS_BROWSER: &str = "X Articles are filled in by the logged-in page \
-     after it loads; this nab was built without the `browser` feature that renders them. \
-     Rebuild with `cargo install nab --features browser` and run Chrome with \
-     --remote-debugging-port=9222.";
-
 /// Authed DOM-render path is unavailable without the `browser` feature.
 ///
 /// The build excludes chromiumoxide, so `--render-dom` and the automatic X
@@ -1835,14 +1856,91 @@ pub(super) const X_ARTICLE_NEEDS_BROWSER: &str = "X Articles are filled in by th
 /// single `.await` call site; the stub has nothing to await.
 #[cfg(not(feature = "browser"))]
 #[allow(clippy::unused_async)]
-async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
-    if !cfg.render_dom {
-        // Reached only through the automatic X Article route.
-        return Err(anyhow::anyhow!(X_ARTICLE_NEEDS_BROWSER));
-    }
+async fn cmd_fetch_render_dom(_cfg: &FetchConfig) -> Result<()> {
     Err(anyhow::anyhow!(
         "authed DOM render requires the `browser` feature (chromiumoxide); rebuild with `--features browser`"
     ))
+}
+
+/// What stops an X Article being read with this fetch, if anything: the render
+/// is your own browser, connecting directly, so every option that shapes the
+/// request cannot be honoured and must never be dropped silently. The message
+/// names all of the options given, not just the first.
+fn article_blocker(cfg: &FetchConfig, proxy_env: Option<&str>) -> Option<String> {
+    let mut given: Vec<String> = Vec::new();
+    if !cfg.method.eq_ignore_ascii_case("GET") {
+        given.push("--method".to_owned());
+    }
+    if cfg.data.is_some() {
+        given.push("--data".to_owned());
+    }
+    if !cfg.custom_headers.is_empty() {
+        given.push("--add-header".to_owned());
+    }
+    given.extend(proxy_setting(cfg.proxy.as_deref(), cfg.tor, proxy_env));
+    if cfg.no_redirect {
+        given.push("--no-redirect".to_owned());
+    }
+    // Everything else that shapes or reports the request the article route
+    // never sends, and the output forms it cannot print (JSON and compact).
+    let more = [
+        (cfg.auto_referer, "--auto-referer"),
+        (cfg.warmup_url.is_some(), "--warmup-url"),
+        (cfg.use_1password, "--1password"),
+        (cfg.capture_cookies, "--capture-cookies"),
+        (cfg.show_diff, "--diff"),
+        (cfg.show_headers, "--headers"),
+        (cfg.detect_labyrinth, "--detect-labyrinth"),
+        (!matches!(cfg.waf_mode, WafMode::Auto), "--waf-mode"),
+        (matches!(cfg.format, OutputFormat::Json), "--format json"),
+        (
+            matches!(cfg.format, OutputFormat::Compact),
+            "--format compact",
+        ),
+    ];
+    given.extend(
+        more.iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, name)| (*name).to_owned()),
+    );
+    if given.is_empty() {
+        return None;
+    }
+    let names = given.join(", ");
+    Some(format!(
+        "An X Article is read with your own browser, which connects directly and cannot \
+         honour {names}; fetch it without."
+    ))
+}
+
+/// An X Article: the one shared library route reads it through the user's
+/// logged-in browser session (or fails with the remedy in a build without the
+/// `browser` feature), then the text is printed like any fetch.
+async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
+    // Without the `browser` feature no setting helps: the remedy comes first.
+    // With it, Tor or a proxy cannot be honoured by your own browser.
+    if cfg!(feature = "browser")
+        && let Some(reason) = article_blocker(cfg, proxy_env_var())
+    {
+        return Err(anyhow::anyhow!(reason));
+    }
+    let browser = super::resolve_browser_name(&cfg.cookies);
+    let (markdown, cookie_count) =
+        nab::url_class::x_article_markdown(&cfg.url, browser.as_deref()).await?;
+    if matches!(cfg.format, OutputFormat::Full) {
+        // Count only — never the names or values.
+        write_stdout_line(&format!(
+            "🌐 Authed DOM render: {cookie_count} session cookie(s) for x.com"
+        ))?;
+    }
+    let markdown = shown_markdown(cfg, &markdown);
+    output_body(
+        &markdown,
+        cfg.output_file.as_deref(),
+        cfg.links,
+        cfg.max_body,
+    )?;
+    Ok(())
 }
 
 /// Screened fetch result: token-budgeted markdown plus the raw wire body, so
@@ -1871,6 +1969,11 @@ pub struct FetchedContent {
 /// (tracked in docs/design/2026-05-31-nab-task-engine.md §11).
 #[cfg(feature = "task")]
 pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
+    // An X Article is filled in by the logged-in page: the remedy, before any
+    // request or provider lookup (and again below for a redirect that lands on one).
+    if !cfg.raw_html {
+        super::refuse_article_landing(&cfg.url, &cfg.url)?;
+    }
     let client = build_client(
         cfg.no_redirect,
         cfg.proxy.as_deref(),
@@ -1895,7 +1998,7 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
                 &cfg.url,
             )?;
             return Ok(FetchedContent {
-                markdown: apply_output_token_budget(&md, cfg.max_output_tokens),
+                markdown: md,
                 raw_html: String::new(),
             });
         }
@@ -1908,8 +2011,13 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     } else {
         execute_manual_request(&client, cfg, &profile, &cookie_header).await?
     };
-    let ((_status, _version, _set_cookies, content_type, _headers, body_bytes, cap_note), _) =
-        maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
+    let (
+        (_status, _version, _set_cookies, content_type, _headers, body_bytes, cap_note, final_url),
+        _,
+    ) = maybe_fallback_cookie_profiles(&client, cfg, &profile, &domain, fetched).await?;
+    if !cfg.raw_html {
+        super::refuse_article_landing(&cfg.url, &final_url)?;
+    }
 
     let raw = String::from_utf8_lossy(&body_bytes).to_string();
     let markdown = if cfg.raw_html {
@@ -1927,11 +2035,11 @@ pub async fn fetch_screened(cfg: &FetchConfig) -> Result<FetchedContent> {
     };
 
     let markdown = nab::security::guard_fetch_output(&markdown, "task_fetch", &cfg.url)?;
-    // The model reads this text, so the note goes in front of every format.
-    let markdown = nab::http_client::prefix_truncation_note(
-        apply_output_token_budget(&markdown, cfg.max_output_tokens),
-        cap_note.as_deref(),
-    );
+    // The model reads this text, so the download cap's note goes in front of
+    // every format. The token budget is applied once, by the task shaper
+    // (`nab::task`), which puts its own notice line first and counts both
+    // lines against the limit; budgeting here as well would cut the page twice.
+    let markdown = nab::http_client::prefix_truncation_note(markdown, cap_note.as_deref());
     Ok(FetchedContent {
         markdown,
         raw_html: raw,
@@ -1967,6 +2075,7 @@ async fn execute_safe_get(
     let resp_headers = safe_resp.headers.clone();
 
     let cap_note = safe_resp.cap_note();
+    let final_url = safe_resp.url.to_string();
     Ok((
         safe_resp.status,
         format!("{:?}", safe_resp.version),
@@ -1975,6 +2084,7 @@ async fn execute_safe_get(
         resp_headers,
         safe_resp.body,
         cap_note,
+        final_url,
     ))
 }
 
@@ -2006,6 +2116,12 @@ fn json_output(
     }
     if let Some(note) = resp.cap_note {
         output["truncated"] = serde_json::json!(note);
+    }
+    // The token budget cut the page. `truncated` already holds the download-cap
+    // note, so the budget has its own two fields.
+    if let Some((shown, total)) = resp.budget_cut {
+        output["shown_tokens"] = serde_json::json!(shown);
+        output["full_tokens"] = serde_json::json!(total);
     }
     // The status, size and timing above are the fetch's; this says the content
     // is the browser's render and what the browser saw.
@@ -2102,6 +2218,7 @@ async fn execute_manual_request(
     let resp_headers: Vec<(String, String)> = safe_resp.headers.clone();
 
     let cap_note = safe_resp.cap_note();
+    let final_url = safe_resp.url.to_string();
     Ok((
         safe_resp.status,
         format!("{:?}", safe_resp.version),
@@ -2110,14 +2227,16 @@ async fn execute_manual_request(
         resp_headers,
         safe_resp.body,
         cap_note,
+        final_url,
     ))
 }
 
-/// The seven-field response payload threaded through the fetch pipeline: status,
+/// The eight-field response payload threaded through the fetch pipeline: status,
 /// HTTP version, `Set-Cookie` values, content type, headers (always kept; the
-/// `--headers` flag only controls whether they are printed), body, and the
-/// warning for a body that is not the whole representation (cut at the download
-/// cap, or a partial 206), from `SafeFetchResponse::cap_note`.
+/// `--headers` flag only controls whether they are printed), body, the warning
+/// for a body that is not the whole representation (cut at the download cap, or
+/// a partial 206), from `SafeFetchResponse::cap_note`, and the final URL after
+/// redirects.
 type FetchResponseTuple = (
     reqwest::StatusCode,
     String,
@@ -2126,6 +2245,7 @@ type FetchResponseTuple = (
     Vec<(String, String)>,
     bytes::Bytes,
     Option<String>,
+    String,
 );
 
 /// Browser-profile fallback for `--cookies auto` (issue #117).
@@ -2343,6 +2463,10 @@ struct FetchResponse<'a> {
     quality: Option<&'a nab::content::quality::QualityScore>,
     /// Set when the body stopped at the download cap.
     cap_note: Option<&'a str>,
+    /// Set when the token budget cut the page: tokens shown, tokens in the
+    /// whole page. The JSON output carries them as `shown_tokens` and
+    /// `full_tokens`.
+    budget_cut: Option<(usize, usize)>,
     /// What `-o` receives.
     file_output: FileOutput<'a>,
     /// Set when the content is the browser's render of the page, not the
@@ -2540,12 +2664,20 @@ fn stored_markdown(cfg: &FetchConfig, markdown: &str) -> String {
 }
 
 /// The page as shown: focused first, then budgeted. The one place `--focus`
-/// is applied to text on its way to the screen or a file.
+/// is applied to text on its way to the screen or a file. Says on stderr when
+/// the budget cut it.
 fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
-    apply_output_token_budget(
+    shown_budgeted(cfg, markdown).markdown
+}
+
+/// [`shown_markdown`] with the budget's counts, for the JSON output.
+fn shown_budgeted(cfg: &FetchConfig, markdown: &str) -> nab::content::budget::BudgetResult {
+    let result = super::apply_token_budget(
         &apply_focus(markdown, cfg.focus.as_deref()),
         cfg.max_output_tokens,
-    )
+    );
+    super::report_cut(&result, None);
+    result
 }
 
 /// Why `--focus` cannot be combined with this fetch, if it cannot: there are
@@ -2560,12 +2692,9 @@ fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
     )
 }
 
+/// The page under the budget, silently: stored text, which reports nothing.
 fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
-    let Some(max_tokens) = max_output_tokens else {
-        return markdown.to_string();
-    };
-    let content_budget = max_tokens_with_output_headroom(max_tokens);
-    truncate_to_budget(markdown, Some(content_budget)).markdown
+    super::apply_token_budget(markdown, max_output_tokens).markdown
 }
 
 /// Load the previous snapshot, compute diff, print it, then save new snapshot.
@@ -3111,16 +3240,17 @@ mod tests {
     use super::{
         ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat,
         PROXY_ENV_VARS, PageFacts, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome,
-        apply_focus, baseline_diff, browser_config, build_client, build_fetch_diagnostics,
-        challenge_page_is_empty, class_route, class_route_applies, classify_fetch,
-        cookie_load_notice, cookie_report, decide_output_text, emptied_sections_diagnostic,
-        enrich_with_ocr_using, focus_refusal, gate_page_is_whole, header_lines,
-        headers_are_printed, is_html_media_type, is_rate_limited, json_output, llms_substitute,
-        llms_txt_applies, media_fallback_notice, ocr_then_screen, rate_limit_is_final,
-        render_availability, render_blocker, render_recovered, rendered_challenge_message,
-        resolve_waf, route_class_render, run_class_render, screen_header_value, screen_title,
-        screened_headings, session_cookies_sent, set_cookie_lines, shown_markdown,
-        still_a_challenge, stored_markdown, text_response_refusal, waf_outcome,
+        apply_focus, article_blocker, baseline_diff, browser_config, build_client,
+        build_fetch_diagnostics, challenge_page_is_empty, class_route, class_route_applies,
+        classify_fetch, cookie_load_notice, cookie_report, decide_output_text,
+        emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal, gate_page_is_whole,
+        header_lines, headers_are_printed, is_html_media_type, is_rate_limited, json_output,
+        llms_substitute, llms_txt_applies, media_fallback_notice, ocr_then_screen,
+        rate_limit_is_final, render_availability, render_blocker, render_recovered,
+        rendered_challenge_message, resolve_waf, route_class_render, run_class_render,
+        screen_header_value, screen_title, screened_headings, session_cookies_sent,
+        set_cookie_lines, shown_markdown, still_a_challenge, stored_markdown,
+        text_response_refusal, waf_outcome,
     };
     use nab::content::diff::ContentSnapshot;
     use std::time::SystemTime;
@@ -3313,9 +3443,11 @@ mod tests {
     #[test]
     fn a_llms_txt_copy_becomes_an_ordinary_ok_response_for_the_pipeline() {
         let copy = "> Source: llms.txt (https://s.example/llms.txt)\n\n# S\n";
-        let (status, version, set_cookies, content_type, headers, body, cap_note) =
-            llms_substitute(copy, |_| Ok(())).expect("a clean copy is used");
+        let (status, version, set_cookies, content_type, headers, body, cap_note, final_url) =
+            llms_substitute(copy, "https://s.example/llms.txt", |_| Ok(()))
+                .expect("a clean copy is used");
         assert_eq!(status.as_u16(), 200);
+        assert_eq!(final_url, "https://s.example/llms.txt");
         assert_eq!(version, "llms.txt");
         assert_eq!(set_cookies, Vec::<String>::new());
         assert_eq!(headers, Vec::<(String, String)>::new());
@@ -3326,7 +3458,9 @@ mod tests {
 
     #[test]
     fn a_copy_the_screen_refuses_falls_through_without_an_error() {
-        let refused = llms_substitute("# S\n", |_| Err(anyhow::anyhow!("refused by policy")));
+        let refused = llms_substitute("# S\n", "https://s.example/llms.txt", |_| {
+            Err(anyhow::anyhow!("refused by policy"))
+        });
         assert!(refused.is_none());
     }
 
@@ -3665,6 +3799,7 @@ mod tests {
             content_type_shown: shown.as_deref(),
             quality: None,
             cap_note,
+            budget_cut: None,
             file_output: FileOutput::Text,
             browser_render,
         };
@@ -3692,6 +3827,7 @@ mod tests {
             content_type_shown: None,
             quality: None,
             cap_note: None,
+            budget_cut: None,
             file_output: FileOutput::Text,
             browser_render: None,
         };
@@ -4298,6 +4434,86 @@ mod tests {
 
     fn base_cfg() -> FetchConfig {
         FetchConfig::for_url(URL.to_string(), crate::OutputFormat::Full)
+    }
+
+    #[cfg(feature = "task")]
+    #[tokio::test]
+    async fn the_task_fetch_refuses_an_article_before_any_request() {
+        let cfg = FetchConfig::for_url(
+            "https://x.com/i/article/1234567890".to_owned(),
+            OutputFormat::Full,
+        );
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            super::fetch_screened(&cfg),
+        )
+        .await
+        .expect("must fail fast, not touch the network");
+        let Err(refusal) = outcome else {
+            panic!("an article must be refused, not fetched");
+        };
+        assert_eq!(refusal.to_string(), nab::url_class::X_ARTICLE_REMEDY);
+    }
+
+    #[test]
+    fn an_article_read_also_names_the_waf_options_and_compact_output() {
+        let mut cfg = base_cfg();
+        cfg.detect_labyrinth = true;
+        cfg.waf_mode = WafMode::Replay;
+        cfg.format = OutputFormat::Compact;
+        let message = article_blocker(&cfg, None).expect("all three are refused");
+        for option in ["--detect-labyrinth", "--waf-mode", "--format compact"] {
+            assert!(message.contains(option), "{option} missing from: {message}");
+        }
+        // The defaults are fine.
+        assert_eq!(article_blocker(&base_cfg(), None), None);
+    }
+
+    #[test]
+    fn an_article_read_names_every_option_it_cannot_honour() {
+        let mut cfg = base_cfg();
+        cfg.method = "POST".into();
+        cfg.data = Some("x=1".into());
+        cfg.custom_headers = vec!["A: b".into()];
+        cfg.no_redirect = true;
+        cfg.tor = true;
+        cfg.warmup_url = Some("https://a.test".into());
+        cfg.auto_referer = true;
+        cfg.use_1password = true;
+        cfg.capture_cookies = true;
+        cfg.show_diff = true;
+        cfg.show_headers = true;
+        cfg.format = OutputFormat::Json;
+        let message = article_blocker(&cfg, None).expect("these are all refused");
+        for option in [
+            "--method",
+            "--data",
+            "--add-header",
+            "--no-redirect",
+            "--tor",
+            "--warmup-url",
+            "--auto-referer",
+            "--1password",
+            "--capture-cookies",
+            "--diff",
+            "--headers",
+            "--format json",
+        ] {
+            assert!(message.contains(option), "{option} missing from: {message}");
+        }
+    }
+
+    #[test]
+    fn an_article_read_refuses_tor_and_any_proxy() {
+        assert_eq!(article_blocker(&base_cfg(), None), None);
+        let mut cfg = base_cfg();
+        cfg.tor = true;
+        assert!(article_blocker(&cfg, None).unwrap().contains("--tor"));
+        let mut cfg = base_cfg();
+        cfg.proxy = Some("http://127.0.0.1:1".into());
+        assert!(article_blocker(&cfg, None).unwrap().contains("--proxy"));
+        let named = article_blocker(&base_cfg(), Some("HTTPS_PROXY")).unwrap();
+        assert!(named.contains("HTTPS_PROXY"), "{named}");
     }
 
     /// A page of eight sections, one of which answers the query.

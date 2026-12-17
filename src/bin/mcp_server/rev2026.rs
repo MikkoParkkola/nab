@@ -25,6 +25,7 @@ use nab::watch::WatchManager;
 use crate::ask::{self, Ask};
 use crate::completion;
 use crate::skills;
+use crate::tools::fetch::ArticleAccess;
 
 const PROTO: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -107,7 +108,7 @@ impl NabHook {
         }
         if field.as_deref() == Some(V2026) && header == Some(V2026) {
             return if request_id(&message).is_some() {
-                Answer::JsonRpc(self.dispatch(&message).await)
+                Answer::JsonRpc(self.dispatch(&message, ArticleAccess::Remote).await)
             } else {
                 Answer::Http {
                     status: 202,
@@ -133,7 +134,7 @@ impl NabHook {
         match selecting_field(message).as_deref() {
             Some(V2026) => {
                 if request_id(message).is_some() {
-                    Answer::JsonRpc(self.dispatch(message).await)
+                    Answer::JsonRpc(self.dispatch(message, ArticleAccess::LocalStdio).await)
                 } else {
                     Answer::Silent
                 }
@@ -146,7 +147,8 @@ impl NabHook {
         }
     }
 
-    async fn dispatch(&self, message: &Value) -> Vec<u8> {
+    /// `access` says who is asking: the local stdio client, or an HTTP caller.
+    async fn dispatch(&self, message: &Value, access: ArticleAccess) -> Vec<u8> {
         let id = request_id(message).unwrap_or(Value::Null);
         let Some(name) = method_name(message) else {
             return error_bytes(&id);
@@ -159,7 +161,7 @@ impl NabHook {
             "resources/list" => ok_bytes(&id, &stamp(self.resources().await, Some("private"))),
             "skills/list" => ok_bytes(&id, &stamp(skills::list_result(), Some("public"))),
             "skills/get" => Self::skill(&id, &params),
-            "tools/call" => self.call(&id, &params, message).await,
+            "tools/call" => self.call(&id, &params, message, access).await,
             "prompts/get" => Self::prompt(&id, &params),
             "resources/read" => self.read(&id, &params).await,
             "completion/complete" => Self::complete(&id, &params),
@@ -196,14 +198,20 @@ impl NabHook {
         json_value(&listed)
     }
 
-    async fn call(&self, id: &Value, params: &Value, message: &Value) -> Vec<u8> {
+    async fn call(
+        &self,
+        id: &Value,
+        params: &Value,
+        message: &Value,
+        access: ArticleAccess,
+    ) -> Vec<u8> {
         let Ok(parsed) = serde_json::from_value::<CallToolRequestParams>(params.clone()) else {
             return error_bytes(id);
         };
         let sampling = sampling_advertised(message);
         let outcome = ask::scope(
             Ask::Refuse { sampling },
-            crate::run_named_tool(parsed, None),
+            crate::run_named_tool(parsed, None, access),
         )
         .await;
         match outcome {
@@ -386,6 +394,62 @@ fn sampling_advertised(message: &Value) -> bool {
 }
 
 #[cfg(test)]
+mod ingress_tests {
+    use super::*;
+
+    /// The 2026 `tools/call` for a fetch of an X Article with `tor: true`.
+    /// The tor refusal comes right after the access check and before any
+    /// render, so the call never starts a browser: access decides which
+    /// refusal comes back.
+    fn article_call() -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "fetch",
+                "arguments": { "url": "https://x.com/i/article/1234567890", "tor": true },
+                "_meta": { PROTO: V2026 },
+            },
+        })
+    }
+
+    fn text_of(answer: Answer) -> String {
+        match answer {
+            Answer::JsonRpc(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            _ => String::new(),
+        }
+    }
+
+    fn hook(dir: &tempfile::TempDir) -> NabHook {
+        let watch = WatchManager::with_storage_dir(dir.path().to_path_buf()).unwrap();
+        NabHook {
+            watch: Arc::new(watch),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_stdio_ingress_is_the_local_operator() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = text_of(hook(&dir).stdio(&article_call(), true).await);
+        assert!(out.contains("cannot go through tor"), "{out}");
+        assert!(!out.contains("local-only"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn the_http_ingress_is_refused_as_local_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(HEADER, http::HeaderValue::from_static(V2026));
+        let body = article_call().to_string();
+        let answer = hook(&dir).http(&http::Method::POST, &headers, &body).await;
+        let out = text_of(answer);
+        assert!(out.contains("local-only"), "{out}");
+        assert!(!out.contains("cannot go through tor"), "{out}");
+    }
+}
+
+#[cfg(test)]
 mod skill_tests {
     use super::*;
     use crate::skills::{EXTENSION, SKILL_MD, SKILL_URI};
@@ -408,7 +472,7 @@ mod skill_tests {
             "jsonrpc": "2.0", "id": 7, "method": method,
             "params": merge(params)
         });
-        let bytes = hook.dispatch(&message).await;
+        let bytes = hook.dispatch(&message, ArticleAccess::Remote).await;
         serde_json::from_slice(&bytes).expect("a JSON-RPC answer")
     }
 

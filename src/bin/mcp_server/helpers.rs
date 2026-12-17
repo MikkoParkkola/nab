@@ -17,7 +17,7 @@ use nab::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 
 // ─── Cookie helpers ───────────────────────────────────────────────────────────
 
-fn resolve_cookie_browser_name(browser: Option<&str>) -> Option<String> {
+pub(crate) fn resolve_cookie_browser_name(browser: Option<&str>) -> Option<String> {
     resolve_cookie_browser_name_with(browser, || {
         nab::detect_default_browser().map_or_else(
             |_| "chrome".to_string(),
@@ -65,6 +65,41 @@ pub(crate) struct FetchedPage {
     /// download cap, or a partial 206); the same text goes to the summary and
     /// to `structuredContent`.
     pub download_note: Option<String>,
+    /// The URL the response came from, after redirects.
+    pub final_url: String,
+}
+
+/// An X Article is filled in by the logged-in page, so a response that came
+/// from one (a link that only redirects there) is the empty shell, never
+/// content: the one answer is the remedy, naming where a redirect landed.
+///
+/// A copy of `refuse_article_landing` in `src/cmd/mod.rs`: the MCP server and
+/// the CLI are separate crates and no public item carries it across. Edit both
+/// together.
+pub(crate) fn refuse_article_landing(
+    requested: &str,
+    final_url: &str,
+) -> Result<(), CallToolError> {
+    if !nab::url_class::is_x_article_url(final_url) {
+        return Ok(());
+    }
+    let remedy = nab::url_class::X_ARTICLE_REMEDY;
+    if requested == final_url {
+        return Err(CallToolError::from_message(remedy.to_owned()));
+    }
+    // Where it landed, as origin and article id only: the rest of a
+    // server-chosen address (more path, query, fragment) is not for the user's
+    // logs.
+    let landed = nab::url_class::canonical_x_article_url(final_url)
+        .and_then(|canonical| url::Url::parse(&canonical).ok())
+        .and_then(|parsed| {
+            let id = parsed.path_segments()?.nth(2)?.to_owned();
+            Some(format!("https://x.com/i/article/{id}"))
+        })
+        .unwrap_or_default();
+    Err(CallToolError::from_message(format!(
+        "{remedy} The link went to {landed}."
+    )))
 }
 
 /// Fetch via `request_safe` and return the response components.
@@ -95,6 +130,7 @@ pub(crate) async fn fetch_safe_response(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
+    let final_url = safe_resp.url.to_string();
     let download_note = safe_resp.cap_note();
     Ok(FetchedPage {
         status: safe_resp.status,
@@ -103,6 +139,7 @@ pub(crate) async fn fetch_safe_response(
         body: safe_resp.body,
         elapsed,
         download_note,
+        final_url,
     })
 }
 
@@ -137,6 +174,7 @@ pub(crate) async fn fetch_with_cookies(
         .await
         .map_err(|e| CallToolError::from_message(e.to_string()))?;
     let elapsed = start.elapsed();
+    let final_url = safe_resp.url.to_string();
     let download_note = safe_resp.cap_note();
     Ok(FetchedPage {
         status: safe_resp.status,
@@ -145,6 +183,7 @@ pub(crate) async fn fetch_with_cookies(
         body: safe_resp.body,
         elapsed,
         download_note,
+        final_url,
     })
 }
 
