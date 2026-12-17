@@ -24,28 +24,6 @@ pub(super) struct CookieRow {
     pub(super) encrypted_bytes: Vec<u8>,
 }
 
-/// A cookie row enriched with the metadata a Playwright `storage_state` needs.
-///
-/// Distinct from [`CookieRow`] because the storage-state export must keep every
-/// cookie individually (a `Vec`), never collapse by name like the fetch hot path
-/// does: the same cookie name commonly appears on multiple host keys / paths and
-/// each is a separate credential.
-pub(super) struct RichCookieRow {
-    pub(super) name: String,
-    pub(super) value: String,
-    pub(super) encrypted_bytes: Vec<u8>,
-    /// Real Chromium `host_key` (e.g. `.github.com`) — load-bearing for auth.
-    pub(super) host_key: String,
-    pub(super) path: String,
-    /// Chromium `expires_utc`: microseconds since 1601-01-01, `0` for session.
-    pub(super) expires_utc: i64,
-    pub(super) is_httponly: bool,
-    pub(super) is_secure: bool,
-    /// Chromium `samesite`: `-1` unspecified, `0` None, `1` Lax, `2` Strict.
-    pub(super) samesite: i64,
-}
-
-/// Whether the `cookies` table has the partition column (`top_frame_site_key`,
 // ─── DB interaction ───────────────────────────────────────────────────────────
 
 /// Copy the browser cookie database to a temp directory (avoids locking issues).
@@ -114,68 +92,6 @@ pub(super) fn query_cookie_db(temp_db: &std::path::Path, domain: &str) -> Result
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(parse_cookie_rows(&stdout))
-}
-
-/// Like [`query_cookie_db`] but selects the full metadata each cookie carries,
-/// for a faithful Playwright `storage_state` export.
-///
-/// Returns one [`RichCookieRow`] per database row (never collapsed by name).
-///
-/// Rows set in a third-party partition (`top_frame_site_key`) are left out, as
-/// in the request path; the second element counts every row the domain held,
-/// partitioned or not, so a caller can tell "no cookies" from "only partitioned".
-pub(super) fn query_cookie_db_rich(
-    temp_db: &std::path::Path,
-    domain: &str,
-) -> Result<(Vec<RichCookieRow>, usize)> {
-    let conditions = build_domain_conditions(domain);
-    let where_clause = conditions.join(" OR ");
-    let unpartitioned = if has_partition_column(temp_db)? {
-        "COALESCE(top_frame_site_key, '') = ''"
-    } else {
-        "1"
-    };
-    let seen = count_rows(temp_db, &where_clause)?;
-    // Order matters: parse_rich_cookie_rows reads columns positionally.
-    let query = format!(
-        "SELECT name, value, hex(encrypted_value), host_key, path, expires_utc, \
-         is_httponly, is_secure, samesite FROM cookies \
-         WHERE ({where_clause}) AND {unpartitioned}"
-    );
-    debug!(
-        "Rich cookie SQL query for '{}': WHERE {}",
-        domain, where_clause
-    );
-
-    let temp_db_str = temp_db
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("Invalid temp database path"))?;
-    let output = Command::new("sqlite3")
-        .args(["-separator", "\t", temp_db_str, &query])
-        .output()
-        .context("Failed to query cookie database")?;
-
-    ensure_sqlite_query_succeeded(output.status.success(), &output.stderr, "rich cookie")?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok((parse_rich_cookie_rows(&stdout), seen))
-}
-
-/// How many rows match `where_clause`; any answer but a number is an error.
-fn count_rows(temp_db: &std::path::Path, where_clause: &str) -> Result<usize> {
-    let db_str = temp_db
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("Invalid temp database path"))?;
-    let output = Command::new("sqlite3")
-        .args(["-batch", "-noheader", "-list", db_str])
-        .arg(format!("SELECT count(*) FROM cookies WHERE {where_clause}"))
-        .output()
-        .context("Failed to count cookie rows")?;
-    ensure_sqlite_query_succeeded(output.status.success(), &output.stderr, "cookie count")?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.trim()
-        .parse()
-        .with_context(|| format!("Unexpected cookie count: {:?}", text.trim()))
 }
 
 /// A cookie row with the scope columns the scoped reader judges by.
@@ -416,40 +332,6 @@ pub(super) fn parse_cookie_rows(stdout: &str) -> Vec<CookieRow> {
     rows
 }
 
-/// Parse tab-separated rich-query output into [`RichCookieRow`] structs.
-///
-/// Expects nine tab-separated columns in the order emitted by
-/// [`query_cookie_db_rich`]: `name, value, hex(encrypted_value), host_key, path,
-/// expires_utc, is_httponly, is_secure, samesite`. The first three use
-/// `splitn(3,…)` semantics historically, but here every field after the hex blob
-/// is a fixed integer/short string, so a positional `splitn(9, …)` is unambiguous.
-pub(super) fn parse_rich_cookie_rows(stdout: &str) -> Vec<RichCookieRow> {
-    let mut rows = Vec::new();
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.splitn(9, '\t').collect();
-        if parts.len() < 9 {
-            continue;
-        }
-        let encrypted_bytes = if parts[2].is_empty() {
-            Vec::new()
-        } else {
-            hex::decode(parts[2]).unwrap_or_default()
-        };
-        rows.push(RichCookieRow {
-            name: parts[0].to_string(),
-            value: parts[1].to_string(),
-            encrypted_bytes,
-            host_key: parts[3].to_string(),
-            path: parts[4].to_string(),
-            expires_utc: parts[5].parse().unwrap_or(0),
-            is_httponly: parts[6] == "1",
-            is_secure: parts[7] == "1",
-            samesite: parts[8].trim().parse().unwrap_or(-1),
-        });
-    }
-    rows
-}
-
 // ─── Decryption orchestration ────────────────────────────────────────────────
 
 /// What the one decrypt policy made of a row's stored value.
@@ -535,48 +417,6 @@ fn warn_keyless_rows(skipped: usize) {
              Keychain item is unavailable or was not approved)"
         );
     }
-}
-
-/// Decrypt rich cookie rows into faithful Playwright cookies.
-///
-/// Mirrors [`decrypt_rows`] (plaintext as-is, encrypted requires `key`, domain
-/// tag stripped when present) but preserves per-row metadata and never collapses
-/// by name — so two same-named cookies on different hosts both survive.
-pub(super) fn decrypt_rich_rows(
-    rows: Vec<RichCookieRow>,
-    key: Option<&[u8]>,
-    has_domain_tag: bool,
-) -> Vec<crate::auth::cookies::storage_state::PlaywrightCookie> {
-    use crate::auth::cookies::storage_state::{
-        PlaywrightCookie, chromium_expiry_to_unix, chromium_samesite_to_playwright,
-    };
-
-    let mut cookies = Vec::with_capacity(rows.len());
-    let mut keyless = 0_usize;
-    for row in rows {
-        let Opened::Value(value) = open_value(
-            &row.value,
-            &row.encrypted_bytes,
-            key,
-            has_domain_tag,
-            &mut keyless,
-        ) else {
-            continue;
-        };
-
-        cookies.push(PlaywrightCookie {
-            name: row.name,
-            value,
-            domain: row.host_key,
-            path: row.path,
-            expires: chromium_expiry_to_unix(row.expires_utc),
-            http_only: row.is_httponly,
-            secure: row.is_secure,
-            same_site: chromium_samesite_to_playwright(row.samesite),
-        });
-    }
-    warn_keyless_rows(keyless);
-    cookies
 }
 
 /// Decrypt scoped rows into cookies, never collapsing by name. A row that
@@ -707,101 +547,31 @@ mod tests {
     }
 
     #[test]
-    fn parse_rich_rows_reads_all_metadata_columns_positionally() {
-        // GIVEN tab-separated rich-query output with two rows (one plaintext,
-        // one with an encrypted hex blob) covering distinct samesite values.
-        // WHEN parsed
-        // THEN every metadata column is read into the right field.
-        let stdout = "sess\tplain\t\t.github.com\t/\t13437022686718487\t1\t1\t2\n\
-                      tok\t\t763130\tapi.github.com\t/v3\t0\t0\t0\t-1\n";
-        let rows = parse_rich_cookie_rows(stdout);
-        assert_eq!(rows.len(), 2);
-
-        let a = &rows[0];
-        assert_eq!(a.name, "sess");
-        assert_eq!(a.value, "plain");
-        assert_eq!(a.encrypted_bytes, [] as [u8; 0]);
-        assert_eq!(a.host_key, ".github.com");
-        assert_eq!(a.path, "/");
-        assert_eq!(a.expires_utc, 13_437_022_686_718_487);
-        assert!(a.is_httponly);
-        assert!(a.is_secure);
-        assert_eq!(a.samesite, 2);
-
-        let b = &rows[1];
-        assert_eq!(b.name, "tok");
-        assert_eq!(b.value, "");
-        assert_eq!(b.encrypted_bytes, hex::decode("763130").unwrap());
-        assert_eq!(b.host_key, "api.github.com");
-        assert_eq!(b.path, "/v3");
-        assert_eq!(b.expires_utc, 0);
-        assert!(!b.is_httponly);
-        assert!(!b.is_secure);
-        assert_eq!(b.samesite, -1);
-    }
-
-    #[test]
-    fn parse_rich_rows_skips_short_lines() {
-        // Fewer than nine columns → not a valid cookie row, skipped.
-        let rows = parse_rich_cookie_rows("only\ttwo\tcols\n");
-        assert!(rows.is_empty());
-    }
-
-    #[test]
-    fn decrypt_rich_rows_preserves_same_name_on_different_hosts() {
-        // GIVEN two plaintext cookies sharing a name on different host keys
-        // WHEN decrypted
-        // THEN both survive as distinct entries (no name-collapse), proving the
-        // storage_state path keeps every credential.
-        let rows = vec![
-            RichCookieRow {
-                name: "s".into(),
-                value: "1".into(),
-                encrypted_bytes: Vec::new(),
-                host_key: ".github.com".into(),
-                path: "/".into(),
-                expires_utc: 0,
-                is_httponly: true,
-                is_secure: true,
-                samesite: 1,
-            },
-            RichCookieRow {
-                name: "s".into(),
-                value: "2".into(),
-                encrypted_bytes: Vec::new(),
-                host_key: "api.github.com".into(),
-                path: "/".into(),
-                expires_utc: 0,
-                is_httponly: false,
-                is_secure: false,
-                samesite: 0,
-            },
-        ];
-        let out = decrypt_rich_rows(rows, None, false);
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].domain, ".github.com");
-        assert_eq!(out[1].domain, "api.github.com");
-        assert_eq!(out[1].value, "2");
-    }
-
-    #[test]
-    fn decrypt_rich_rows_skips_encrypted_without_key() {
-        // An encrypted row with no key available is dropped, not surfaced empty.
-        let rows = vec![RichCookieRow {
-            name: "enc".into(),
-            value: String::new(),
-            encrypted_bytes: vec![1, 2, 3],
-            host_key: ".x.com".into(),
+    fn scoped_decrypt_keeps_same_name_cookies_on_different_hosts() {
+        // Two plaintext cookies sharing a name on different host keys both
+        // survive: the export keeps every credential, nothing collapses by name.
+        let row = |host_key: &str, value: &str| ScopedRow {
+            name: "s".into(),
+            value: value.into(),
+            encrypted_bytes: Vec::new(),
+            host_key: host_key.into(),
             path: "/".into(),
             expires_utc: 0,
-            is_httponly: false,
             is_secure: true,
-            samesite: 1,
-        }];
-        assert_eq!(
-            decrypt_rich_rows(rows, None, false),
-            [] as [crate::auth::cookies::storage_state::PlaywrightCookie; 0]
+            creation_utc: 1,
+            is_httponly: false,
+            samesite: -1,
+        };
+        let (out, sealed) = decrypt_scoped_rows(
+            vec![row(".github.com", "1"), row("api.github.com", "2")],
+            None,
+            false,
         );
+        assert!(sealed.is_empty());
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].host_key, ".github.com");
+        assert_eq!(out[1].host_key, "api.github.com");
+        assert_eq!(out[1].value, "2");
     }
 
     /// Collects the level and message of every event a closure logs.
@@ -867,16 +637,17 @@ mod tests {
         }
     }
 
-    fn rich_encrypted(name: &str) -> RichCookieRow {
-        RichCookieRow {
+    fn scoped_encrypted(name: &str) -> ScopedRow {
+        ScopedRow {
             name: name.into(),
             value: String::new(),
             encrypted_bytes: vec![1, 2, 3],
             host_key: ".x.com".into(),
             path: "/".into(),
             expires_utc: 0,
-            is_httponly: false,
             is_secure: true,
+            creation_utc: 1,
+            is_httponly: false,
             samesite: 1,
         }
     }
@@ -897,13 +668,15 @@ mod tests {
     }
 
     #[test]
-    fn rich_encrypted_rows_without_a_key_give_one_warning_with_the_count() {
-        let rows = vec![rich_encrypted("session_tok"), rich_encrypted("auth_tok")];
-        let (cookies, warnings) = warnings_during(|| decrypt_rich_rows(rows, None, false));
-        assert_eq!(
-            cookies,
-            [] as [crate::auth::cookies::storage_state::PlaywrightCookie; 0]
-        );
+    fn scoped_encrypted_rows_without_a_key_give_one_warning_with_the_count() {
+        let rows = vec![
+            scoped_encrypted("session_tok"),
+            scoped_encrypted("auth_tok"),
+        ];
+        let ((cookies, sealed), warnings) =
+            warnings_during(|| decrypt_scoped_rows(rows, None, false));
+        assert!(cookies.is_empty());
+        assert_eq!(sealed.len(), 2, "both come back as scope-only records");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0].contains("2 encrypted cookies skipped"),
@@ -931,7 +704,8 @@ mod tests {
         // No key: the per-row skip line.
         events.extend(events_during(|| decrypt_rows(vec![encrypted("plain_tok")], None, false)).1);
         events.extend(
-            events_during(|| decrypt_rich_rows(vec![rich_encrypted("rich_tok")], None, false)).1,
+            events_during(|| decrypt_scoped_rows(vec![scoped_encrypted("rich_tok")], None, false))
+                .1,
         );
         // A key that cannot decrypt these bytes: the failure line.
         let failed =
@@ -939,7 +713,11 @@ mod tests {
         events.extend(failed.clone());
         events.extend(
             events_during(|| {
-                decrypt_rich_rows(vec![rich_encrypted("failing_rich_tok")], Some(&key), false)
+                decrypt_scoped_rows(
+                    vec![scoped_encrypted("failing_rich_tok")],
+                    Some(&key),
+                    false,
+                )
             })
             .1,
         );

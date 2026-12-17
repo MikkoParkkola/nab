@@ -13,7 +13,6 @@ use super::{
     cookie_rows_need_key, crypto::*, db::*, keychain_interaction_from_env_os_value,
     keychain_interaction_from_env_value, load_cookie_domain_tag_if_needed, load_cookie_key_cached,
     load_cookie_key_if_needed, load_first_usable_cookie_store, resolve_cookie_lookup,
-    rich_cookie_rows_need_key,
 };
 
 // ─── Test helpers ─────────────────────────────────────────────────────────────
@@ -543,22 +542,6 @@ fn noninteractive_schema_failure_is_preserved() {
     })
     .expect_err("non-interactive extraction must fail closed on unknown schema");
     assert!(err.to_string().contains("schema query failed"));
-}
-
-#[test]
-fn rich_encrypted_rows_require_a_key() {
-    let rows = vec![RichCookieRow {
-        name: "session".into(),
-        value: String::new(),
-        encrypted_bytes: vec![1, 2, 3],
-        host_key: ".example.com".into(),
-        path: "/".into(),
-        expires_utc: 0,
-        is_httponly: true,
-        is_secure: true,
-        samesite: 1,
-    }];
-    assert!(rich_cookie_rows_need_key(&rows));
 }
 
 #[test]
@@ -1104,12 +1087,12 @@ fn scoped_decrypt_counts_the_rows_it_could_not_decrypt() {
     assert_eq!(sealed[0].host_key, ".example.com");
 }
 
-/// GUARD (SCOPE.7): the flat, rich and scoped readers share one decrypt policy.
+/// GUARD (SCOPE.7): the flat and scoped readers share one decrypt policy.
 /// The same four stored values, with a key and without one, reach the same
-/// cookies in all three; the scoped reader also reports the rows it could not
-/// open, and they are exactly the ones the other two dropped.
+/// cookies in both; the scoped reader also reports the rows it could not
+/// open, and they are exactly the ones the flat reader dropped.
 #[test]
-fn the_three_readers_share_one_decrypt_policy() {
+fn the_readers_share_one_decrypt_policy() {
     let key = derive_cookie_key(b"one-policy").unwrap();
     // (name, plaintext column, blob)
     let stored: [(&str, &str, Vec<u8>); 4] = [
@@ -1126,24 +1109,6 @@ fn the_three_readers_share_one_decrypt_policy() {
                     name: (*n).into(),
                     value: (*v).into(),
                     encrypted_bytes: b.clone(),
-                })
-                .collect(),
-            key,
-            false,
-        );
-        let rich = decrypt_rich_rows(
-            stored
-                .iter()
-                .map(|(n, v, b)| RichCookieRow {
-                    name: (*n).into(),
-                    value: (*v).into(),
-                    encrypted_bytes: b.clone(),
-                    host_key: ".example.com".into(),
-                    path: "/".into(),
-                    expires_utc: 0,
-                    is_httponly: false,
-                    is_secure: false,
-                    samesite: -1,
                 })
                 .collect(),
             key,
@@ -1169,13 +1134,10 @@ fn the_three_readers_share_one_decrypt_policy() {
             false,
         );
         let mut flat: Vec<(String, String)> = flat.into_iter().collect();
-        let mut rich: Vec<(String, String)> = rich.into_iter().map(|c| (c.name, c.value)).collect();
         let mut scoped: Vec<(String, String)> =
             scoped.into_iter().map(|c| (c.name, c.value)).collect();
         flat.sort();
-        rich.sort();
         scoped.sort();
-        assert_eq!(flat, rich, "flat and rich differ (key: {})", key.is_some());
         assert_eq!(
             flat,
             scoped,
@@ -1191,20 +1153,4 @@ fn the_three_readers_share_one_decrypt_policy() {
         };
         assert_eq!(sealed, expected, "key: {}", key.is_some());
     }
-}
-
-/// An export falls back to the flat, partition-blind read only when the native
-/// read found no row at all. A store whose rows are partitioned, or which no
-/// key opens, must not be re-read that way.
-#[test]
-fn an_export_falls_back_only_when_the_native_read_saw_no_rows() {
-    use super::export_fallback_allowed;
-    for interaction in [KeychainInteraction::Allow, KeychainInteraction::Never] {
-        assert!(
-            !export_fallback_allowed(true, interaction),
-            "rows were seen: no fallback ({interaction:?})"
-        );
-    }
-    assert!(export_fallback_allowed(false, KeychainInteraction::Allow));
-    assert!(!export_fallback_allowed(false, KeychainInteraction::Never));
 }

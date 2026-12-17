@@ -189,11 +189,6 @@ fn cookie_rows_need_key(rows: &[db::CookieRow]) -> bool {
         .any(|row| row.value.is_empty() && !row.encrypted_bytes.is_empty())
 }
 
-fn rich_cookie_rows_need_key(rows: &[db::RichCookieRow]) -> bool {
-    rows.iter()
-        .any(|row| row.value.is_empty() && !row.encrypted_bytes.is_empty())
-}
-
 fn load_cookie_key_if_needed<F>(
     needed: bool,
     interaction: KeychainInteraction,
