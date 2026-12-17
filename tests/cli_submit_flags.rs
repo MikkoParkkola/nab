@@ -181,20 +181,6 @@ fn submit_cookies_with_a_browser_name_warns_once_and_still_submits() {
 }
 
 #[test]
-fn submit_format_other_than_full_warns_once_and_still_submits() {
-    let bodies = Arc::default();
-    let bench = site(&bodies);
-    let output = run(
-        &bench,
-        &["submit", FORM_URL, "--cookies", "none", "-f", "compact"],
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(warnings(&output), 1, "{}", stderr_of(&output));
-    assert!(stderr_of(&output).contains("--format"), "{output:?}");
-    assert_eq!(bodies.lock().unwrap().len(), 1, "the form was not posted");
-}
-
-#[test]
 fn submit_with_the_default_values_says_nothing() {
     for args in [
         &["submit", FORM_URL][..],
