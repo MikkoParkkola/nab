@@ -1380,6 +1380,97 @@ mod tests {
         assert!(!text.contains("hunter2"), "{text}");
     }
 
+    /// A login of a named session whose host is a name that looks up to a
+    /// private address, the lookup held at `gate`'s host. The hop is refused
+    /// by the policy once the lookup answers.
+    async fn login_hop_to_held_name(host: &str) -> anyhow::Error {
+        let login = format!("http://{host}/session");
+        let entry = crate::session::build_transient_entry(None, Some(&login)).unwrap();
+        let client = AcceleratedClient::from_test_session_denying_private(&entry).unwrap();
+        let mut target = SecretTarget {
+            login_url: &login,
+            action_url: login.clone(),
+            content_type: "application/x-www-form-urlencoded",
+            transport: SecretTransport::of(&login),
+        };
+        post_secret(&client, &mut target, &[], "password=hunter2")
+            .await
+            .expect_err("a private answer is refused")
+    }
+
+    #[tokio::test]
+    async fn a_login_hop_name_lookup_does_not_stall_the_runtime() {
+        // MIK-11424: a slow resolver must not block the thread that runs other
+        // tasks. A probe task on this single-threaded runtime can only run
+        // while the lookup is awaited. It waits until the resolver is inside
+        // its gate, shows it still runs there, then lets the resolver go. A
+        // lookup that blocked the thread would end at the gate's own timeout
+        // before the probe ran, and the flag would stay false.
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let host = "held-a.mik11424.test";
+        let gate =
+            crate::ssrf::test_lookup::register_gated(host, vec!["10.0.0.7".parse().unwrap()]);
+        let ran_during_lookup = Arc::new(AtomicBool::new(false));
+        let probe = tokio::spawn({
+            let gate = gate.clone();
+            let ran = Arc::clone(&ran_during_lookup);
+            async move {
+                for _ in 0..5000 {
+                    if gate.started() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                ran.store(gate.started() && !gate.finished(), Ordering::SeqCst);
+                gate.release();
+            }
+        });
+
+        let error = login_hop_to_held_name(host).await;
+        probe.await.unwrap();
+
+        let text = format!("{error:#}");
+        assert!(text.contains("denied"), "{text}");
+        assert!(
+            ran_during_lookup.load(Ordering::SeqCst),
+            "the runtime was blocked by the lookup"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_hop_whose_resolver_never_answers_is_refused_at_the_deadline() {
+        // The clock is paused, so the deadline passes as soon as nothing else
+        // can run; the held lookup is still waiting at its gate then.
+        let host = "held-b.mik11424.test";
+        let gate =
+            crate::ssrf::test_lookup::register_gated(host, vec!["10.0.0.7".parse().unwrap()]);
+
+        let error = login_hop_to_held_name(host).await;
+
+        // The hop failed because the lookup missed its deadline, not for an
+        // unrelated early reason: the resolver was entered (the clock may pass
+        // the deadline first, so wait for its thread, bounded) and the refusal
+        // names the timeout.
+        let text = format!("{error:#}");
+        assert!(text.contains("timed out"), "{text}");
+        for _ in 0..2000 {
+            if gate.started() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(gate.started(), "the resolver was never entered");
+        assert!(
+            !gate.finished(),
+            "the hop waited for the resolver to answer"
+        );
+        gate.release();
+    }
+
     #[tokio::test]
     async fn the_otp_is_posted_into_its_field_and_a_repeat_challenge_fails() {
         let otp_page = r#"<form method="post" action="mfa">

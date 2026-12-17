@@ -182,7 +182,10 @@ async fn readme_get(
         Some(token) => match url::Url::parse(url).ok().filter(may_carry) {
             // A refusal (the SSRF policy) is an error, never a reason to try
             // the same URL on another route.
-            Some(parsed) => client.credential_client(&parsed)?.map(|http| (token, http)),
+            Some(parsed) => client
+                .credential_client(&parsed)
+                .await?
+                .map(|http| (token, http)),
             None => None,
         },
         None => None,
@@ -496,16 +499,16 @@ mod tests {
         assert_eq!(auth.map(|v| v.to_str().unwrap()), Some("Bearer t0k"));
     }
 
-    #[test]
-    fn only_a_client_nab_built_can_carry_the_token() {
+    #[tokio::test]
+    async fn only_a_client_nab_built_can_carry_the_token() {
         let parsed = url::Url::parse("https://api.github.com/x").unwrap();
         let built = AcceleratedClient::new().unwrap();
-        assert!(built.credential_client(&parsed).unwrap().is_some());
+        assert!(built.credential_client(&parsed).await.unwrap().is_some());
         let callers = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
             .build()
             .unwrap();
         let opaque = AcceleratedClient::from_client(callers).unwrap();
-        assert!(opaque.credential_client(&parsed).unwrap().is_none());
+        assert!(opaque.credential_client(&parsed).await.unwrap().is_none());
     }
 
     #[test]

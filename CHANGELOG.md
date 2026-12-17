@@ -181,6 +181,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it stays readable as a refusal. The hops that nab's redirect path logs name
   the origin without the query string, which can hold a signature. The GitHub
   README reader follows a renamed repository's redirect (MIK-11411).
+- A resolver that answers slowly or never no longer freezes the process during
+  `nab login` or a site rule with credentials. The name lookup now runs away
+  from the async runtime and gives up after 10 seconds, as a fetch does
+  (MIK-11424).
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
   when a changed part of the new page has more paragraphs than the stored page
   has left (a page that grew, or was replaced by a longer one) (MIK-11442).
