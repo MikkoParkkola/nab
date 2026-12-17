@@ -976,9 +976,14 @@ impl CredentialRetriever {
             return Ok(None);
         }
 
-        let temp_dir = std::env::temp_dir().join(format!("nab_logins_{}", std::process::id()));
-        std::fs::create_dir_all(&temp_dir)?;
-        let temp_db = temp_dir.join("Login Data");
+        // A new private directory (random name, owner only); the guard removes
+        // it on every path out of here, and the copy is dropped right after the
+        // query.
+        let copy_dir = tempfile::Builder::new()
+            .prefix("nab_logins_")
+            .tempdir()
+            .context("Failed to create a private directory for the saved-logins copy")?;
+        let temp_db = copy_dir.path().join("Login Data");
         std::fs::copy(&login_data_path, &temp_db)?;
 
         // Every row is read and matched here rather than filtered in SQL, so
@@ -991,7 +996,7 @@ impl CredentialRetriever {
             .args(["-json", temp_db_str, query])
             .output();
 
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        drop(copy_dir);
 
         if let Ok(output) = output
             && output.status.success()
