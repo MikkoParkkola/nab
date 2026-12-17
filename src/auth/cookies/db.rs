@@ -119,16 +119,27 @@ pub(super) fn query_cookie_db(temp_db: &std::path::Path, domain: &str) -> Result
 /// for a faithful Playwright `storage_state` export.
 ///
 /// Returns one [`RichCookieRow`] per database row (never collapsed by name).
+///
+/// Rows set in a third-party partition (`top_frame_site_key`) are left out, as
+/// in the request path; the second element counts every row the domain held,
+/// partitioned or not, so a caller can tell "no cookies" from "only partitioned".
 pub(super) fn query_cookie_db_rich(
     temp_db: &std::path::Path,
     domain: &str,
-) -> Result<Vec<RichCookieRow>> {
+) -> Result<(Vec<RichCookieRow>, usize)> {
     let conditions = build_domain_conditions(domain);
     let where_clause = conditions.join(" OR ");
+    let unpartitioned = if has_partition_column(temp_db)? {
+        "COALESCE(top_frame_site_key, '') = ''"
+    } else {
+        "1"
+    };
+    let seen = count_rows(temp_db, &where_clause)?;
     // Order matters: parse_rich_cookie_rows reads columns positionally.
     let query = format!(
         "SELECT name, value, hex(encrypted_value), host_key, path, expires_utc, \
-         is_httponly, is_secure, samesite FROM cookies WHERE {where_clause}"
+         is_httponly, is_secure, samesite FROM cookies \
+         WHERE ({where_clause}) AND {unpartitioned}"
     );
     debug!(
         "Rich cookie SQL query for '{}': WHERE {}",
@@ -146,7 +157,24 @@ pub(super) fn query_cookie_db_rich(
     ensure_sqlite_query_succeeded(output.status.success(), &output.stderr, "rich cookie")?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_rich_cookie_rows(&stdout))
+    Ok((parse_rich_cookie_rows(&stdout), seen))
+}
+
+/// How many rows match `where_clause`; any answer but a number is an error.
+fn count_rows(temp_db: &std::path::Path, where_clause: &str) -> Result<usize> {
+    let db_str = temp_db
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Invalid temp database path"))?;
+    let output = Command::new("sqlite3")
+        .args(["-batch", "-noheader", "-list", db_str])
+        .arg(format!("SELECT count(*) FROM cookies WHERE {where_clause}"))
+        .output()
+        .context("Failed to count cookie rows")?;
+    ensure_sqlite_query_succeeded(output.status.success(), &output.stderr, "cookie count")?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.trim()
+        .parse()
+        .with_context(|| format!("Unexpected cookie count: {:?}", text.trim()))
 }
 
 /// A cookie row with the scope columns the scoped reader judges by.

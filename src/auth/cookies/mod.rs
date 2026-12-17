@@ -727,11 +727,14 @@ impl CookieSource {
         let interaction = configured_keychain_interaction();
 
         match self.get_cookies_rich_native(domain, interaction) {
-            Ok(cookies) if !cookies.is_empty() => {
+            Ok((cookies, _)) if !cookies.is_empty() => {
                 info!("Native rich extraction: {} cookies", cookies.len());
                 return Ok(cookies);
             }
-            Ok(cookies) if interaction == KeychainInteraction::Never => return Ok(cookies),
+            // The domain held rows and every one was partitioned: the flat
+            // reader would bring them back, so nothing falls back.
+            Ok((cookies, only_partitioned)) if only_partitioned > 0 => return Ok(cookies),
+            Ok((cookies, _)) if interaction == KeychainInteraction::Never => return Ok(cookies),
             Ok(_) => debug!("Native rich extraction empty, falling back to name/value"),
             Err(e) if interaction == KeychainInteraction::Never => return Err(e),
             Err(e) => debug!("Native rich extraction failed: {e}, falling back to name/value"),
@@ -751,7 +754,7 @@ impl CookieSource {
         self,
         domain: &str,
         interaction: KeychainInteraction,
-    ) -> Result<Vec<PlaywrightCookie>> {
+    ) -> Result<(Vec<PlaywrightCookie>, usize)> {
         let cookie_paths = self.cookie_paths();
         let existing_paths = cookie_paths
             .iter()
@@ -763,13 +766,13 @@ impl CookieSource {
                 "Cookie database not found in candidates: {:?}",
                 cookie_paths
             );
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
 
         load_first_usable_cookie_store(
             &existing_paths,
             |cookie_path| self.get_cookies_rich_native_from_path(domain, interaction, cookie_path),
-            Vec::is_empty,
+            |(cookies, seen)| cookies.is_empty() && *seen == 0,
         )
     }
 
@@ -778,30 +781,32 @@ impl CookieSource {
         domain: &str,
         interaction: KeychainInteraction,
         cookie_path: &std::path::Path,
-    ) -> Result<Vec<PlaywrightCookie>> {
+    ) -> Result<(Vec<PlaywrightCookie>, usize)> {
         let temp_db = copy_db_to_temp(cookie_path)?;
         let extraction = (|| {
-            let rows = query_cookie_db_rich(&temp_db, domain)?;
+            let (rows, seen) = query_cookie_db_rich(&temp_db, domain)?;
             let needs_key = rich_cookie_rows_need_key(&rows);
             let domain_tag = load_cookie_domain_tag_if_needed(needs_key, interaction, || {
                 has_domain_tag(&temp_db)
             })?;
-            Ok::<_, anyhow::Error>((domain_tag, rows))
+            Ok::<_, anyhow::Error>((domain_tag, rows, seen))
         })();
         if let Some(parent) = temp_db.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
-        let (domain_tag, rows) = extraction?;
+        let (domain_tag, rows, seen) = extraction?;
 
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), seen));
         }
 
         let key = load_cookie_key_if_needed(domain_tag.is_some(), interaction, || {
             self.get_keychain_key_with_interaction(interaction)
         })?;
         let cookies = decrypt_rich_rows(rows, key.as_deref(), domain_tag.unwrap_or(false));
-        Ok(cookies)
+        // The count is nonzero only when every row was partitioned (above):
+        // rows no key opens still fall back to Python.
+        Ok((cookies, 0))
     }
 }
 
