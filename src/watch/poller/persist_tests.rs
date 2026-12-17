@@ -476,16 +476,23 @@ async fn a_cycle_runs_exactly_the_poll_concurrency_of_polls_at_once() {
         .map(|n| watch(&format!("conc{n:04}")))
         .collect();
     let total = due.len();
+    // Each wave of polls waits here until MAX_CONCURRENT_POLLS of them have
+    // started, so the peak is set by the limit and not by timing.
+    let gate = Arc::new(tokio::sync::Barrier::new(MAX_CONCURRENT_POLLS));
     let stream = pending_results_with(due, move |_| {
-        let (live, highest) = (Arc::clone(&live), Arc::clone(&highest));
+        let (live, highest, gate) = (Arc::clone(&live), Arc::clone(&highest), Arc::clone(&gate));
         async move {
             let now = live.fetch_add(1, Ordering::SeqCst) + 1;
             highest.fetch_max(now, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            gate.wait().await;
             live.fetch_sub(1, Ordering::SeqCst);
         }
     });
-    assert_eq!(stream.count().await, total);
+    // A limit below the barrier size would never fill it: fail, not hang.
+    let finished = tokio::time::timeout(Duration::from_secs(10), stream.count())
+        .await
+        .expect("the polls were held by a limit below the poll concurrency");
+    assert_eq!(finished, total);
     assert_eq!(peak.load(Ordering::SeqCst), MAX_CONCURRENT_POLLS);
 }
 
@@ -509,7 +516,10 @@ async fn the_manager_applies_each_result_before_asking_for_the_next() {
         (0_usize, items, events),
         move |(asked, mut items, mut events)| async move {
             if asked == 1 {
-                noted.set(Some(events.try_recv().is_ok()));
+                let event = events.try_recv();
+                noted.set(Some(
+                    matches!(&event, Ok(WatchEvent::Checked { id, .. }) if id == "apply0001"),
+                ));
             }
             if items.is_empty() {
                 None
