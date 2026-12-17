@@ -215,7 +215,7 @@ impl ContentRouter {
     fn route(&self, bytes: &[u8], mime: &str) -> Route {
         // A PDF is a PDF whatever the server called it (octet-stream and even
         // text/html are common), so the magic bytes decide before the header.
-        if pdf_light::is_pdf(bytes)
+        if pdf_light::is_pdf(bytes) && bytes.len() <= 50 * 1024 * 1024
             && let Some(index) = self
                 .handlers
                 .iter()
