@@ -894,6 +894,24 @@ mod tests {
     use tempfile::TempDir;
     use time::OffsetDateTime;
 
+    // MIK-11450.UPB.7 (PR 569): a poll's requests are paced through the
+    // process-wide pacer, so two requests to one domain are an interval apart
+    // (200 ms, `SHARED_PACE` in src/rate_limit.rs; the bound here is lower to
+    // leave room for the clock). Fails when `paced` stops pacing (one-line
+    // revert: its body becomes `Box::pin(async {})`).
+    #[tokio::test]
+    async fn a_polls_requests_to_one_domain_are_paced() {
+        let hop = url::Url::parse("https://poller-pacing.test/robots.txt").expect("a URL");
+        paced(&hop).await;
+        let started = std::time::Instant::now();
+        paced(&hop).await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(150),
+            "the second request to one domain was not delayed: {:?}",
+            started.elapsed()
+        );
+    }
+
     // The handlers return what a poll owes (see `Polled`) and take no
     // directory; these settle a saved poll, as the manager does, so the older
     // tests see the committed result and marker.
