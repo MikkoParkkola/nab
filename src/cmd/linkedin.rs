@@ -309,12 +309,20 @@ where
             ArchiveStatus::Ready { download_url } => return Ok(download_url),
             ArchiveStatus::Pending { message } => {
                 let delay = next_poll_delay(attempt, cfg.poll_base_secs, cfg.poll_max_secs);
-                let remaining = total_cap.saturating_sub(started.elapsed());
+                // One reading of the clock for the time left and the time
+                // printed, taken after the poll.
+                let after = started.elapsed();
+                let remaining = total_cap.saturating_sub(after);
                 diag!(
                     "{}",
-                    pending_line(message.as_deref(), delay, remaining, elapsed)
+                    pending_line(message.as_deref(), delay, remaining, after)
                 );
-                tokio::time::sleep(delay).await;
+                // Never sleep past the cap: the line above took time too, so
+                // the time left is read again right before the sleep. With
+                // nothing left the sleep is zero and the next turn ends the
+                // wait with the usual error (MIK-11462).
+                let left = total_cap.saturating_sub(started.elapsed());
+                tokio::time::sleep(delay.min(left)).await;
                 attempt = attempt.saturating_add(1);
             }
         }
@@ -322,18 +330,21 @@ where
 }
 
 /// The status line of a pending archive: the message, and when the next poll
-/// is. `remaining` is the time left before the wait's own cap.
+/// is. The next poll is announced only when `delay` fits before the cap
+/// (`remaining` is the time left): a delay equal to what is left, or longer,
+/// ends the wait at the cap and no poll follows.
 #[cfg(feature = "impersonate")]
 fn pending_line(
     message: Option<&str>,
     delay: Duration,
-    _remaining: Duration,
+    remaining: Duration,
     elapsed: Duration,
 ) -> String {
+    let next = (delay < remaining).then(|| format!(" | next poll in {}s", delay.as_secs()));
     format!(
-        "⏳ {} | next poll in {}s ({} elapsed)",
+        "⏳ {}{} ({} elapsed)",
         message.unwrap_or("archive pending"),
-        delay.as_secs(),
+        next.unwrap_or_default(),
         fmt_elapsed(elapsed)
     )
 }
