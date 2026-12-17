@@ -268,6 +268,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it stays readable as a refusal. The hops that nab's redirect path logs name
   the origin without the query string, which can hold a signature. The GitHub
   README reader follows a renamed repository's redirect (MIK-11411).
+- Fetching a GitHub repository page no longer shows a README that was cut
+  short. An answer larger than 10 MiB, or a partial (206) answer that does not
+  prove it holds the whole file, is refused with the same "incomplete answer"
+  message a redirected README already gave, naming the origin; it was returned
+  as the README when no token was set. A README is read as UTF-8 on every
+  route (MIK-11461).
 - A resolver that answers slowly or never no longer freezes the process during
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does
@@ -280,6 +286,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   printed the page with no baseline and no diff. Each of these routes keeps its
   own baseline for a URL, so a transcript is never compared with a plain fetch
   of the same page (MIK-11440).
+- `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer need
+  memory in proportion to the old page's paragraphs times the new page's: a
+  page of 10,000 paragraphs took about 400 MB to compare and now stays under
+  64 MiB (a test holds it there). A page changed in one place compares quickly.
+  When two pages, after their shared start and end are set aside, have more
+  than 400 million pairs of paragraphs between them, the changed middle is
+  compared approximately: it is shown as removed and added, and the diff's
+  summary line does not yet say so. For two pages of 100,000 paragraphs with
+  one paragraph in a hundred edited, that means 199,802 sections reported for a
+  page that changed by 1 % (MIK-11445).
 - `nab submit` of a form that uses GET no longer prints the request URL, with
   the form's fields in it, hidden values included, when the request fails. The
   error now names the form's action only (MIK-11437).
