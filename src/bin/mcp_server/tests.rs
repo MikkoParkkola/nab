@@ -1197,3 +1197,12 @@ async fn a_refused_tor_client_never_falls_back_to_a_direct_request() {
         "{error}"
     );
 }
+
+/// clap's own check of the whole command definition: a conflict panics in a
+/// debug build when the command line is first built.
+#[test]
+fn the_whole_command_definition_passes_clap_self_check() {
+    use clap::CommandFactory as _;
+
+    crate::Cli::command().debug_assert();
+}

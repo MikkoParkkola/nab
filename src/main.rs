@@ -1628,3 +1628,18 @@ mod settle_tests {
         assert!(settle(Err(own()), Some(disk_full())).is_err());
     }
 }
+
+/// clap's own check of the whole command definition. A conflict (two options
+/// with one short name, a bad default) panics in a debug build the first time
+/// the command line is built, so it must fail here, not in a user's shell.
+#[cfg(test)]
+mod definition_tests {
+    use clap::CommandFactory as _;
+
+    use super::Cli;
+
+    #[test]
+    fn the_whole_command_definition_passes_clap_self_check() {
+        Cli::command().debug_assert();
+    }
+}
