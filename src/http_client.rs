@@ -136,7 +136,10 @@ impl HopGuard {
             }
             // Every other route approves on a prepared answer or a lookup made
             // here; a new variant must decide, not inherit this arm.
-            NameCheck::Resolver | NameCheck::ResolveHere | NameCheck::Environment(_) => {
+            NameCheck::Resolver
+            | NameCheck::ResolveHere
+            | NameCheck::ResolveHerePinned
+            | NameCheck::Environment(_) => {
                 Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
                     session_approval(url, &policy, lookup)
                 })
@@ -216,9 +219,13 @@ pub enum Route {
     /// rest. A name a proxy carries is checked by resolving it locally; any
     /// other is vetted by the client's resolver.
     Environment,
-    /// Through this proxy, which resolves names itself: a name is checked
-    /// here, by resolving it locally, and fails closed when it does not
-    /// resolve.
+    /// Through this proxy. The name is checked here, by resolving it locally,
+    /// and fails closed when it does not resolve. What happens next depends
+    /// on the proxy's scheme: a `socks4://` or `socks5://` proxy leaves
+    /// resolution to the client, so the request goes to the address that
+    /// check approved (one lookup, pinned); any other proxy (`socks5h://`,
+    /// `http://`, `https://`) resolves the name itself, and nab cannot see
+    /// the address it dials.
     Proxy(String),
     /// Through Tor ([`TOR_PROXY_URL`]), which resolves names remotely by
     /// design: only a URL's scheme and an IP-literal host can be checked.
@@ -296,6 +303,11 @@ enum NameCheck {
     Resolver,
     /// A proxy resolves every name: it is resolved here instead.
     ResolveHere,
+    /// A SOCKS proxy that leaves name resolution to the client (`socks4`,
+    /// `socks5`): the name is resolved here for the check, and the connection
+    /// is pinned to that answer, so the connector asks the proxy for the
+    /// address nab approved and looks nothing up again (MIK-11415).
+    ResolveHerePinned,
     /// Tor resolves names remotely: only literals and schemes are checked.
     LiteralsOnly,
     /// The environment's proxy carries the URLs this matcher says (`NO_PROXY`
@@ -309,7 +321,7 @@ impl NameCheck {
     fn resolves_here(&self, url: &Url) -> bool {
         match self {
             Self::Resolver | Self::LiteralsOnly => false,
-            Self::ResolveHere => true,
+            Self::ResolveHere | Self::ResolveHerePinned => true,
             Self::Environment(matcher) => url
                 .as_str()
                 .parse::<http::Uri>()
@@ -328,13 +340,24 @@ impl NameCheck {
     /// direct: a pin is the stricter answer.
     fn pins(&self, url: &Url) -> bool {
         match self {
-            Self::Resolver => true,
+            Self::Resolver | Self::ResolveHerePinned => true,
             Self::ResolveHere | Self::LiteralsOnly => false,
             Self::Environment(matcher) => !url
                 .as_str()
                 .parse::<http::Uri>()
                 .is_ok_and(|uri| matcher.intercept(&uri).is_some()),
         }
+    }
+}
+
+/// How an explicit proxy's URL says names are resolved: `socks4` and `socks5`
+/// leave it to the client (reqwest resolves the destination and sends the
+/// address), so the answer nab approved can be pinned; every other scheme, and
+/// a URL that does not parse, has the proxy resolve (fail closed).
+fn proxy_names(proxy_url: &str) -> NameCheck {
+    match Url::parse(proxy_url).as_ref().map(Url::scheme) {
+        Ok("socks4" | "socks5") => NameCheck::ResolveHerePinned,
+        _ => NameCheck::ResolveHere,
     }
 }
 
@@ -410,7 +433,7 @@ impl SsrfGuard {
                 )),
                 environment_proxy_hosts(),
             ),
-            Route::Proxy(_) => (NameCheck::ResolveHere, Vec::new()),
+            Route::Proxy(url) => (proxy_names(url), Vec::new()),
             Route::Tor => (NameCheck::LiteralsOnly, Vec::new()),
         };
         let resolver = Arc::new(SsrfResolver {
@@ -991,6 +1014,21 @@ impl AcceleratedClient {
             .parse()
             .map_err(|e| anyhow::anyhow!("Invalid URL '{url}': {e}"))?;
         guard.check_hop(&url)?;
+        Ok(())
+    }
+
+    /// The scheme and literal-address part of [`Self::check_url`]: no name is
+    /// looked up here, so it is safe on a runtime thread. Always passes on a
+    /// client built without a guard.
+    fn check_literal_url(&self, url: &Url) -> Result<()> {
+        let Some(guard) = self
+            .safe_client_config
+            .as_ref()
+            .and_then(|spec| spec.guard.as_ref())
+        else {
+            return Ok(());
+        };
+        check_redirect_hop(url, &guard.policy, false)?;
         Ok(())
     }
 
@@ -1897,8 +1935,10 @@ impl AcceleratedClient {
         let SecretTwin::Built(post) = &self.secret_twin else {
             return Ok(None);
         };
-        // The guard of a guarded client, on the first URL as on any hop.
-        self.check_url(url.as_str())?;
+        // The guard of a guarded client, on the first URL as on any hop: the
+        // scheme and a literal address here, the name on the awaited lookup
+        // below (a lookup here would block the runtime thread).
+        self.check_literal_url(url)?;
         let lookup = PreLookup::default();
         if post.looks_names_up() {
             lookup.prepare(url).await;
@@ -6295,7 +6335,7 @@ mod tests {
         ] {
             let guard = SsrfGuard::new(SsrfPolicy::deny_all(), &Route::Proxy(proxy.to_owned()));
             assert_eq!(guard.names.pins(&url), pins, "{proxy}: pins");
-            assert_eq!(guard.names.resolves_here(&url), !pins, "{proxy}: here");
+            assert!(guard.names.resolves_here(&url), "{proxy}: checked here");
         }
     }
 
