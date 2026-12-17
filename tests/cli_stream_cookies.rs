@@ -15,7 +15,7 @@ mod common;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command as StdCommand, Output};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -224,11 +224,10 @@ fn playlist_site(segments: &[&str]) -> Site {
     let playlist = media_playlist(segments);
     Site::new(move |_, target| {
         // The path before any query: the manifest is answered whatever its query.
-        if target
-            .split('?')
-            .next()
-            .unwrap_or(target)
-            .ends_with(".m3u8")
+        let path = target.split('?').next().unwrap_or(target);
+        if Path::new(path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("m3u8"))
         {
             ok("application/vnd.apple.mpegurl", &playlist)
         } else if target == "/v/to-same.ts" {
