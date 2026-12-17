@@ -95,7 +95,7 @@ impl LoginFlow {
         // any request, so nothing is fetched or sent on an unknown path.
         self.client.ensure_can_submit_credentials()?;
 
-        info!("Starting login flow for {}", url);
+        info!("Starting login flow for {}", bare_url(url));
         self.join_supplied_cookies(url);
 
         // Step 1: Fetch the login page on the checked transport. Once any hop
@@ -246,7 +246,11 @@ impl LoginFlow {
             warn!("💡 CAPTCHA may block login. Try: nab fetch <url> --cookies brave");
         }
 
-        info!("Found login form: {} {}", form.method, form.action);
+        info!(
+            "Found login form: {} {}",
+            form.method,
+            bare_url(&form.action)
+        );
 
         // Step 3: Get credentials
         if self.login.is_none() && self.one_password.is_none() {
@@ -263,7 +267,7 @@ impl LoginFlow {
 
         // Step 5: Resolve the action against the page that served the form, and submit
         let mut target = SecretTarget::for_form(url, &page_url, &form, transport)?;
-        debug!("Submitting form to: {}", target.action_url);
+        debug!("Submitting form to: {}", bare_url(&target.action_url));
 
         let form_data = form.encode_urlencoded();
 
@@ -437,7 +441,7 @@ impl LoginFlow {
         filled.fields.insert(key, otp()?);
 
         let form_data = filled.encode_urlencoded();
-        debug!("Submitting MFA form to: {}", target.action_url);
+        debug!("Submitting MFA form to: {}", bare_url(&target.action_url));
         let response = post_secret(&self.client, &mut target, &[], &form_data).await?;
 
         let final_url = response.url().to_string();
@@ -984,6 +988,23 @@ fn ensure_same_host(login_url: &str, action_url: &str, transport: SecretTranspor
         anyhow::bail!("Refusing to submit credentials over plain HTTP to {action_host}");
     }
     Ok(())
+}
+
+/// `url` as scheme, host and path: the query, fragment and user info a site
+/// puts in a form action or a redirect can hold a session token, and a log
+/// line must not carry it.
+fn bare_url(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(mut parsed) => {
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.to_string()
+        }
+        // A relative action: only its path.
+        Err(_) => url.split(['?', '#']).next().unwrap_or_default().to_owned(),
+    }
 }
 
 /// Extract origin (scheme + host) from URL for CSRF protection

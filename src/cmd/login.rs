@@ -21,33 +21,53 @@ pub struct LoginConfig {
 /// a site's redirect target can carry a session token in its query, and the
 /// HTTP client puts the whole URL in its error text.
 pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
-    login(cfg).await.map_err(|error| {
-        let mut layers: Vec<String> = error.chain().map(|e| plain_urls(&e.to_string())).collect();
-        let mut plain = anyhow::anyhow!("{}", layers.pop().unwrap_or_default());
-        while let Some(layer) = layers.pop() {
-            plain = plain.context(layer);
-        }
-        plain
-    })
+    login(cfg).await.map_err(plain_error)
+}
+
+/// `error` with the URLs in each layer's text cut to [`plain_urls`]. A closed
+/// pipe is returned as it is: `main` recognises it by its type, and its text
+/// holds no URL.
+fn plain_error(error: anyhow::Error) -> anyhow::Error {
+    let broken_pipe = error.chain().any(|layer| {
+        layer
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+    });
+    if broken_pipe {
+        return error;
+    }
+    let mut layers: Vec<String> = error.chain().map(|e| plain_urls(&e.to_string())).collect();
+    let mut plain = anyhow::anyhow!("{}", layers.pop().unwrap_or_default());
+    while let Some(layer) = layers.pop() {
+        plain = plain.context(layer);
+    }
+    plain
 }
 
 /// `url` without its userinfo, query and fragment.
 fn plain_url(url: &str) -> String {
-    match url::Url::parse(url) {
-        Ok(mut parsed) => {
-            parsed.set_query(None);
-            parsed.set_fragment(None);
-            let _ = parsed.set_username("");
-            let _ = parsed.set_password(None);
-            parsed.to_string()
-        }
-        Err(_) => url.split(['?', '#']).next().unwrap_or_default().to_owned(),
+    if let Ok(mut parsed) = url::Url::parse(url) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.to_string();
     }
+    // Not a URL the parser takes: cut it by hand, user info included.
+    let bare = url.split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = bare.split_once("://") else {
+        return bare.to_owned();
+    };
+    let end = rest.find('/').unwrap_or(rest.len());
+    let host = rest[..end].rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}{}", &rest[end..])
 }
 
-/// `text` with each `http(s)://` URL in it cut to [`plain_url`]: a URL ends at
-/// white space or one of `) " ' < >`.
+/// `text` with each `http(s)://` URL in it cut to [`plain_url`]. A URL runs to
+/// white space or one of `" < >`; the closing marks that a message wraps
+/// around it (`)`, `]`, `}`, `'`, and the stops `. , ; : ! ?`) are not part of it.
 fn plain_urls(text: &str) -> String {
+    const WRAP: &[char] = &[')', ']', '}', '\'', '.', ',', ';', ':', '!', '?'];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = ["http://", "https://"]
@@ -58,10 +78,11 @@ fn plain_urls(text: &str) -> String {
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
         let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '<' | '>'))
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>'))
             .unwrap_or(tail.len());
-        out.push_str(&plain_url(&tail[..end]));
-        rest = &tail[end..];
+        let url = tail[..end].trim_end_matches(WRAP);
+        out.push_str(&plain_url(url));
+        rest = &tail[url.len()..];
     }
     out.push_str(rest);
     out
@@ -235,5 +256,38 @@ mod tests {
              and https://i.example/q too"
         );
         assert_eq!(plain_urls("no url in this text"), "no url in this text");
+        // A mark in the path or the query is part of the URL; the marks a
+        // message wraps around it are not. Nothing of the query stays but the
+        // marks that end it.
+        assert_eq!(
+            plain_urls("failed for (http://h.example/a(b)/c?token=x&n=(1))."),
+            "failed for (http://h.example/a(b)/c))."
+        );
+        assert_eq!(
+            plain_urls("failed for 'http://h.example/it's?token=x'"),
+            "failed for 'http://h.example/it's'"
+        );
+        // A URL the parser does not take loses its user info and query too.
+        assert_eq!(plain_url("http://u:p@[bad/x?token=y"), "http://[bad/x");
+    }
+
+    /// `main` quiets a closed pipe by its type, so the error rebuilt for
+    /// printing must keep it; any other error loses the query of its URLs.
+    #[test]
+    fn a_closed_pipe_survives_the_cut_and_other_errors_lose_their_queries() {
+        let pipe = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        let kept = plain_error(pipe.context("writing the page"));
+        assert!(kept.chain().any(|layer| {
+            layer
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+        }));
+        let other = anyhow::anyhow!("error for url (http://h.example/p?token=x)")
+            .context("login failed at http://h.example/q?token=y");
+        let plain = plain_error(other);
+        assert_eq!(
+            format!("{plain:#}"),
+            "login failed at http://h.example/q: error for url (http://h.example/p)"
+        );
     }
 }

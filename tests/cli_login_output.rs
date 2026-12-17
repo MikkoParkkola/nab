@@ -3,6 +3,9 @@
 //! `nab login` runs against a local proxy that stands in for the site (an IP
 //! literal, so no DNS and no network) and a stand-in `op` (through
 //! `NAB_OP_BIN`) that holds one login for that host, so no real vault is read.
+//! The stand-in `op` is a shell script, so the file is built on Unix only.
+
+#![cfg(unix)]
 
 mod common;
 
@@ -33,7 +36,12 @@ fn site(after: &'static str) -> Bench {
         if line.starts_with("GET http://93.184.216.34/login ") {
             http_bytes_response("200 OK", Some("text/html"), LOGIN_PAGE.as_bytes())
         } else if line.starts_with("POST http://93.184.216.34/session ") {
-            redirect(after)
+            // Only the stand-in login's password opens the way on.
+            if request.contains(PASSWORD) {
+                redirect(after)
+            } else {
+                http_bytes_response("403 Forbidden", None, b"")
+            }
         } else if line.starts_with("GET http://93.184.216.34/home") {
             http_bytes_response("200 OK", Some("text/html"), HOME_PAGE.as_bytes())
         } else if line.starts_with("GET http://93.184.216.34/broken") {
@@ -157,4 +165,6 @@ fn a_failed_redirect_hop_error_has_no_query_token() {
         !stdout.contains(TOKEN) && !stderr.contains(TOKEN),
         "stdout {stdout} stderr {stderr}"
     );
+    // The error still says where it failed: the host and path, no query.
+    assert!(stderr.contains("http://93.184.216.34/broken"), "{stderr}");
 }
