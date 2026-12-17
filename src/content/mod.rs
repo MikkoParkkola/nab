@@ -340,23 +340,27 @@ mod tests {
     fn a_body_over_the_pdf_limit_is_routed_by_its_type_not_refused_for_its_size() {
         let router = ContentRouter::new();
         let over_the_pdf_limit = 50 * 1024 * 1024 + 1;
-        let big = vec![0u8; over_the_pdf_limit];
-        assert_eq!(router.route(&big, "text/html"), Route::Html);
-        assert_eq!(router.route(&big, "application/xhtml+xml"), Route::Html);
+        let mut body = vec![0u8; over_the_pdf_limit];
+        assert_eq!(router.route(&body, "text/html"), Route::Html);
+        assert_eq!(router.route(&body, "application/xhtml+xml"), Route::Html);
 
-        let handles_pdf = |route: Route| match route {
-            Route::Pdf(index) | Route::Handler(index) => router.handlers[index]
+        let advertises_pdf = |index: usize| {
+            router.handlers[index]
                 .supported_types()
-                .contains(&"application/pdf"),
-            _ => false,
+                .contains(&"application/pdf")
         };
-        // A body served as a PDF, or with PDF magic bytes under another type
-        // (HTML included), is the PDF handler's, whatever its size.
-        assert!(handles_pdf(router.route(&big, "application/pdf")));
-        let mut magic = vec![0u8; over_the_pdf_limit];
-        magic[..5].copy_from_slice(b"%PDF-");
-        assert!(matches!(router.route(&magic, "text/html"), Route::Pdf(_)));
-        assert!(handles_pdf(router.route(&magic, "text/html")));
+        // Served as a PDF: the PDF handler, chosen by its media type.
+        match router.route(&body, "application/pdf") {
+            Route::Handler(index) => assert!(advertises_pdf(index)),
+            other => panic!("served as a PDF, got {other:?}"),
+        }
+        // PDF magic bytes under another type (HTML included): the PDF handler,
+        // chosen by the bytes, whatever the size.
+        body[..5].copy_from_slice(b"%PDF-");
+        match router.route(&body, "text/html") {
+            Route::Pdf(index) => assert!(advertises_pdf(index)),
+            other => panic!("PDF magic bytes under text/html, got {other:?}"),
+        }
     }
 
     #[test]
