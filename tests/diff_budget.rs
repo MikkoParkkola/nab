@@ -9,6 +9,7 @@
 
 mod common;
 
+use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,9 +24,9 @@ fn page(tail: &str, filler: &str) -> String {
     let mut html = String::from("<html><head><title>Long page</title></head><body><article>");
     html.push_str("<h1>Long page</h1>");
     for i in 0..60 {
-        html.push_str(&format!("<p>Paragraph {i}: {}</p>", filler.repeat(6)));
+        let _ = write!(html, "<p>Paragraph {i}: {}</p>", filler.repeat(6));
     }
-    html.push_str(&format!("<p>{tail}</p></article></body></html>"));
+    let _ = write!(html, "<p>{tail}</p></article></body></html>");
     html
 }
 

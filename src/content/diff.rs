@@ -295,11 +295,13 @@ fn emit_gap_sections(
 
 /// Collect up to one preceding unchanged paragraph as context.
 fn context_lines(old: &[String], new: &[String], oi: usize, ni: usize) -> Vec<String> {
+    // `oi` and `ni` run past the shorter side when one gap is longer than the
+    // other, so the lookups are checked.
     let mut ctx = Vec::new();
-    if oi > 0 {
-        ctx.push(old[oi - 1].clone());
-    } else if ni > 0 {
-        ctx.push(new[ni - 1].clone());
+    if let Some(paragraph) = oi.checked_sub(1).and_then(|i| old.get(i)) {
+        ctx.push(paragraph.clone());
+    } else if let Some(paragraph) = ni.checked_sub(1).and_then(|i| new.get(i)) {
+        ctx.push(paragraph.clone());
     }
     ctx
 }
@@ -392,6 +394,19 @@ mod tests {
     }
 
     // ── screened baseline (MIK-8749) ────────────────────────────────────────
+
+    /// MIK-11434: a page replaced by one with more paragraphs, none of them
+    /// shared, indexed past the end of the old page's paragraphs and panicked.
+    #[test]
+    fn a_longer_replacement_page_is_diffed_without_panicking() {
+        let old = snap("https://example.com/", "Only paragraph.");
+        let new = snap(
+            "https://example.com/",
+            "First.\n\nSecond.\n\nThird.\n\nFourth.",
+        );
+        let diff = compute_diff(&old, &new);
+        assert_eq!(diff.sections.len(), 4, "{diff:?}");
+    }
 
     #[test]
     fn a_stored_baseline_is_screened_and_keeps_its_url_and_time() {

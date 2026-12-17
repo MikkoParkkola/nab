@@ -894,9 +894,10 @@ fn an_unchanged_page_reports_no_changes_without_screening_the_baseline() {
 
 /// A page of 120 paragraphs, about 6,000 bytes, the last one `tail`.
 fn long_page(tail: &str) -> String {
+    use std::fmt::Write;
     let mut page = String::new();
     for i in 0..119 {
-        page.push_str(&format!("Paragraph {i} of the long page.\n\n"));
+        let _ = write!(page, "Paragraph {i} of the long page.\n\n");
     }
     page.push_str(tail);
     page
