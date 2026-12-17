@@ -86,13 +86,11 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
     let action_url = form.resolve_action(&cfg.url)?;
     // The form's action comes from the page: refuse it here, before any POST.
     client.check_url(&action_url)?;
-    say(
-        cfg.format,
-        &format!(
-            "Submitting to: {}",
-            nab::security::guard_server_url(&action_url, "cli_submit_destination")?
-        ),
-    );
+    // The action as the page gave it, screened: what every output may name. A
+    // GET form's fields go into the request URL, hidden ones included, so no
+    // output names that URL.
+    let shown_action = nab::security::guard_server_url(&action_url, "cli_submit_destination")?;
+    say(cfg.format, &format!("Submitting to: {shown_action}"));
 
     let form_data = form.encode_urlencoded();
     let request = match form.method.as_str() {
@@ -111,12 +109,23 @@ pub async fn cmd_submit(cfg: &SubmitConfig) -> Result<()> {
             .header("Content-Type", form.content_type())
             .body(form_data),
     };
-    let response = request
-        .send()
-        .await
-        .map_err(|e| anyhow::anyhow!("{:#}", anyhow::Error::from(e)))?;
+    // The error names the action, not the request URL: a GET form's fields,
+    // hidden values included, are in that URL, and reqwest's error would print it.
+    let response = request.send().await.map_err(|e| {
+        anyhow::anyhow!(
+            "submitting to {shown_action} failed: {:#}",
+            anyhow::Error::from(e.without_url())
+        )
+    })?;
 
-    output_response(response, cfg.show_headers, cfg.format, started).await?;
+    output_response(
+        response,
+        &shown_action,
+        cfg.show_headers,
+        cfg.format,
+        started,
+    )
+    .await?;
 
     Ok(())
 }

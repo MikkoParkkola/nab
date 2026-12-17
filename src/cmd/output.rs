@@ -200,19 +200,21 @@ fn side_line(format: OutputFormat, line: &str) -> Result<()> {
 }
 
 /// Print the response of a form submission in `format`, `started` being the
-/// start of the command. `full` prints the headers (when asked) and the
-/// markdown body; `compact` the status line and then the body; `json` one
-/// object. The server chose every header and the body, so each passes the
-/// content screen first (a refusing policy ends the command). The size is the
-/// downloaded byte count, as in `nab fetch`; the page is decoded by the
-/// charset the server names, as before.
+/// start of the command and `url` the form's action as screened (never the
+/// request URL: a GET form's fields, hidden values included, are in that).
+/// `full` prints the headers (when asked) and the markdown body; `compact` the
+/// status line and then the body; `json` one object. The server chose every
+/// header and the body, so each passes the content screen first (a refusing
+/// policy ends the command). The size is the body's size as `nab fetch`
+/// counts it, after the client undid any content encoding (gzip, brotli); the
+/// page is decoded by the charset the server names, as before.
 pub async fn output_response(
     response: reqwest::Response,
+    url: &str,
     show_headers: bool,
     format: OutputFormat,
     started: Instant,
 ) -> Result<()> {
-    let final_url = response.url().to_string();
     let status = response.status().as_u16();
     let content_type = response
         .headers()
@@ -246,7 +248,7 @@ pub async fn output_response(
     let router = nab::content::ContentRouter::new();
     let markdown = router.convert(body_text.as_bytes(), "text/html")?.markdown;
     let (markdown, notice) =
-        nab::security::guard_fetch_output_with_notice(&markdown, "cli_submit", &final_url)?;
+        nab::security::guard_fetch_output_with_notice(&markdown, "cli_submit", url)?;
     if let Some(notice) = notice {
         diag!("{notice}");
     }
@@ -257,9 +259,8 @@ pub async fn output_response(
             output_body(&markdown, None, false, 0)?;
         }
         OutputFormat::Json => {
-            let url = nab::security::guard_server_url(&final_url, "cli_submit_destination")?;
             let content_type = nab::security::guard_server_url(&content_type, "cli_submit_header")?;
-            let document = json_document(&url, status, &content_type, &markdown, elapsed);
+            let document = json_document(url, status, &content_type, &markdown, elapsed);
             write_stdout_line(&serde_json::to_string(&document)?)?;
         }
     }
