@@ -28,7 +28,7 @@ pub fn decode_body<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
     if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
         return encoding.decode_without_bom_handling(&bytes[bom_len..]).0;
     }
-    match header_encoding(content_type) {
+    match header_encoding("") {
         Some(encoding) => encoding.decode_without_bom_handling(bytes).0,
         None => String::from_utf8_lossy(bytes),
     }
