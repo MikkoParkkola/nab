@@ -44,6 +44,9 @@ struct FetchDiagnosticMetadata {
     thin_content_detected: bool,
     /// Headings extraction kept with their whole section dropped (MIK-9504).
     emptied_sections: Vec<String>,
+    /// Notes the conversion made about the page (links written to look like a
+    /// well-known domain); shown with the screen's notices.
+    page_notices: Vec<String>,
     /// Warning text when the download cap discarded part of the response body.
     download_note: Option<String>,
 }
@@ -79,7 +82,7 @@ Focus mode (focus: query):
 - Diff markers are always preserved regardless of relevance
 
 Token budget (max_tokens: N):
-- Triggers readability preference for HTML when raw markdown exceeds the budget
+- Triggers readability preference for HTML when raw markdown exceeds the budget (not with diff: true, which converts the page the same way whatever the budget)
 - Structure-aware truncation preserving headings, code, and tables
 - Caps returned markdown at 80% of the requested budget for response headroom
 - Priority: title > code/tables > headings (30% cap) > body > blockquotes
@@ -379,7 +382,7 @@ impl FetchTool {
             let conversion = convert_body_async_with_options(
                 &body_bytes,
                 &content_type,
-                &self.url,
+                &final_url,
                 self.html_options(),
             )
             .await?;
@@ -392,6 +395,7 @@ impl FetchTool {
                 conversion.quality.as_ref(),
             );
             diagnostics.emptied_sections = conversion.emptied_sections;
+            diagnostics.page_notices = conversion.notices;
             diagnostics.download_note = download_note;
 
             if let Some(pages) = conversion.page_count {
@@ -487,7 +491,7 @@ impl FetchTool {
             let conversion = convert_body_async_with_options(
                 &body_bytes,
                 &content_type,
-                &self.url,
+                &final_url,
                 self.html_options(),
             )
             .await?;
@@ -509,6 +513,7 @@ impl FetchTool {
                 .as_ref()
                 .is_some_and(|q| q.confidence < 0.5);
             let mut emptied_sections = conversion.emptied_sections;
+            let page_notices = conversion.notices;
             let final_markdown = if content_type.contains("html")
                 && (conversion.markdown.len() < 800 || quality_is_low)
                 && body_bytes.len() > 5_000
@@ -540,6 +545,7 @@ impl FetchTool {
                 conversion.quality.as_ref(),
             );
             diagnostics.emptied_sections = emptied_sections;
+            diagnostics.page_notices = page_notices;
             diagnostics.download_note = download_note;
 
             (
@@ -576,6 +582,9 @@ impl FetchTool {
         let (markdown, mut screen_notices) = screen_fetch_markdown(markdown, &self.url)?;
         // The server chose its Content-Type too: screened like any header value.
         let content_type = screen_content_type(content_type, &mut screen_notices)?;
+        // What the conversion noticed about the page (lookalike links) goes
+        // after the screen's own notices, for the response that is returned.
+        screen_notices.extend(diagnostics.page_notices.iter().cloned());
         let content_type = content_type.as_str();
         let (emptied_sections, changed) = screen_headings_counted(&diagnostics.emptied_sections);
         // Compared heading by heading: a heading the screen shortened,
@@ -614,16 +623,15 @@ impl FetchTool {
         let budget_result = truncate_to_budget(&processed_markdown, max_tok);
 
         let has_diff = if self.diff {
-            // The stored baseline is the whole page, so a later comparison
-            // sees every block, and it carries the cap note, so a later diff
-            // knows this snapshot came from an incomplete download.
-            let snapshot_text = nab::http_client::prefix_truncation_note(
-                markdown.clone(),
+            add_diff_section(
+                &mut output,
+                &SnapshotStore::new(),
+                &self.url,
+                &markdown,
                 diagnostics.download_note.as_deref(),
-            );
-            let (diff_output, had_diff) = apply_diff(&self.url, &snapshot_text);
-            push_budgeted_diff(&mut output, &diff_output, max_tok);
-            had_diff
+                &budget_result.markdown,
+                max_tok,
+            )
         } else {
             if self.body {
                 let truncated = truncate_markdown(&budget_result.markdown, 4000);
@@ -663,9 +671,14 @@ impl FetchTool {
             allow_spa_extraction: true,
             allow_jina_fallback: false,
             force_readability: self.readability,
-            max_output_tokens: self
-                .max_tokens
-                .map(|tokens| usize::try_from(tokens).unwrap_or(usize::MAX)),
+            // The page a diff stores is the same whatever the budget: the
+            // budget applies only when the result is built.
+            max_output_tokens: if self.diff {
+                None
+            } else {
+                self.max_tokens
+                    .map(|tokens| usize::try_from(tokens).unwrap_or(usize::MAX))
+            },
         }
     }
 }
@@ -739,13 +752,82 @@ fn push_budgeted_diff(output: &mut String, diff_output: &str, max_tokens: Option
     output.push_str(&shown.markdown);
 }
 
-/// Load previous snapshot, compute diff, save new snapshot.
-///
-/// Returns `(formatted_output, has_diff)` where `has_diff` is `true` when
-/// content changed since the last snapshot.  Always saves a fresh snapshot
-/// regardless of whether content changed.
-fn apply_diff(url: &str, markdown: &str) -> (String, bool) {
-    apply_diff_with_store(&SnapshotStore::new(), url, markdown)
+/// The text a first `diff: true` fetch returns while no baseline exists. With
+/// a budget it is the page after the budget's cut; without one, a 4,000-byte
+/// prefix.
+fn pick_first_fetch_preview(markdown: &str, budgeted: &str, max_tokens: Option<usize>) -> String {
+    if max_tokens.is_some() {
+        budgeted.to_owned()
+    } else {
+        truncate_markdown(markdown, 4000)
+    }
+}
+
+/// Add what `--diff` printed to the text block. A diff of changes goes through
+/// the token budget; every other text is short or was budgeted already (the
+/// first-fetch preview), so it is added as it is.
+fn push_diff_section(
+    output: &mut String,
+    diff_output: &str,
+    had_diff: bool,
+    max_tokens: Option<usize>,
+) {
+    if had_diff {
+        push_budgeted_diff(output, diff_output, max_tokens);
+    } else {
+        output.push('\n');
+        output.push_str(diff_output);
+    }
+}
+
+/// The diff part of a `diff: true` result, against `store`: stores the whole
+/// page, then adds either the diff or, on a first fetch, a preview of the
+/// page. `budgeted` is the page after the token budget. Returns whether a diff
+/// of changes was added.
+fn add_diff_section(
+    output: &mut String,
+    store: &SnapshotStore,
+    url: &str,
+    markdown: &str,
+    download_note: Option<&str>,
+    budgeted: &str,
+    max_tokens: Option<usize>,
+) -> bool {
+    let preview = pick_first_fetch_preview(markdown, budgeted, max_tokens);
+    // The stored baseline is the whole page, so a later comparison sees every
+    // block, and it carries the cap note, so a later diff knows this snapshot
+    // came from an incomplete download.
+    let stored = nab::http_client::prefix_truncation_note(markdown.to_owned(), download_note);
+    let (diff_output, had_diff) =
+        apply_diff_with_screen(store, url, &stored, &preview, max_tokens, |old| {
+            old.screened("mcp_diff_baseline")
+        });
+    push_diff_section(output, &diff_output, had_diff, max_tokens);
+    had_diff
+}
+
+/// The text for a changed page under the token budget. In a diff the change is
+/// the payload, so when the whole diff does not fit it is rendered again
+/// without its context lines, and says so in its first line; a diff that still
+/// does not fit is left to the cut that follows.
+fn changed_diff_text(diff: &nab::content::diff::ContentDiff, max_tokens: Option<usize>) -> String {
+    const HEAD: &str = "Changed since last fetch";
+    let fits = |text: &str| !truncate_to_budget(text, max_tokens).truncated;
+    let whole = format!("{HEAD}:\n\n{}", format_diff_markdown(diff));
+    if fits(&whole) {
+        return whole;
+    }
+    let mut bare = diff.clone();
+    for section in &mut bare.sections {
+        section.context.clear();
+    }
+    let body = format_diff_markdown(&bare);
+    let without_context = format!("{HEAD} (context left out to fit the budget):\n\n{body}");
+    if fits(&without_context) {
+        without_context
+    } else {
+        format!("{HEAD}:\n\n{body}")
+    }
 }
 
 fn trace_fetch_classification(
@@ -796,25 +878,36 @@ fn trace_fetch_classification(
             || classification.has_class(ResponseClass::ThinContent),
         emptied_sections: Vec::new(),
         download_note: None,
+        page_notices: Vec::new(),
     }
 }
 
 /// Testable variant: same logic as [`apply_diff`] but uses an explicit store.
+#[cfg(test)]
 pub(crate) fn apply_diff_with_store(
     store: &SnapshotStore,
     url: &str,
     markdown: &str,
 ) -> (String, bool) {
-    apply_diff_with_screen(store, url, markdown, |old| {
-        old.screened("mcp_diff_baseline")
-    })
+    apply_diff_with_screen(
+        store,
+        url,
+        markdown,
+        &truncate_markdown(markdown, 4000),
+        None,
+        |old| old.screened("mcp_diff_baseline"),
+    )
 }
 
 /// The same with the baseline screen passed in; `None` from it means refused.
+/// `preview` is what a first fetch (no baseline) shows of the page;
+/// `max_tokens` is the budget the diff will be printed under.
 pub(crate) fn apply_diff_with_screen(
     store: &SnapshotStore,
     url: &str,
     markdown: &str,
+    preview: &str,
+    max_tokens: Option<usize>,
     screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
 ) -> (String, bool) {
     let new_snap = ContentSnapshot::new(url, markdown, std::time::SystemTime::now());
@@ -833,10 +926,7 @@ pub(crate) fn apply_diff_with_screen(
         Some(Some(old_snap)) => {
             let _ = store.save_snapshot(url, &new_snap);
             let diff = compute_diff(&old_snap, &new_snap);
-            format!(
-                "Changed since last fetch:\n\n{}",
-                format_diff_markdown(&diff)
-            )
+            changed_diff_text(&diff, max_tokens)
         }
         Some(None) => {
             // The screen refused the baseline: report it, diff nothing.
@@ -845,10 +935,7 @@ pub(crate) fn apply_diff_with_screen(
         }
         None => {
             let _ = store.save_snapshot(url, &new_snap);
-            format!(
-                "First fetch (cached for future diff):\n\n{}",
-                truncate_markdown(markdown, 4000)
-            )
+            format!("First fetch (cached for future diff):\n\n{preview}")
         }
     };
 
@@ -884,6 +971,109 @@ mod tests {
         let mut whole = String::new();
         push_budgeted_diff(&mut whole, "No changes since last fetch", Some(40));
         assert_eq!(whole, "\nNo changes since last fetch");
+    }
+
+    /// MIK-11434: a first-fetch preview was budgeted once already; adding its
+    /// status line must not budget it a second time and drop a code block that
+    /// fit the first time.
+    #[test]
+    fn a_first_fetch_preview_that_fits_is_not_budgeted_twice() {
+        let code = format!("```\n{}\n```", "x".repeat(110));
+        // 30 tokens are 120 bytes: the block (118 bytes) fits alone, but not
+        // behind the status line.
+        let first = format!("First fetch (cached for future diff):\n\n{code}");
+        let mut output = String::new();
+        push_diff_section(&mut output, &first, false, Some(30));
+        assert!(output.contains(&code), "{output}");
+    }
+
+    /// MIK-11434: the first response follows the budget and not the 4,000-byte
+    /// prefix; the prefix is only for a fetch with no budget.
+    #[test]
+    fn the_first_fetch_preview_is_the_budgeted_page_only_when_there_is_a_budget() {
+        let page = format!(
+            "{}\n\nTHE-LAST-PARAGRAPH",
+            "filler words go here. ".repeat(300)
+        );
+        assert!(page.len() > 4_000);
+        let with_budget = pick_first_fetch_preview(&page, &page, Some(5_000));
+        assert!(with_budget.contains("THE-LAST-PARAGRAPH"), "{with_budget}");
+        let without = pick_first_fetch_preview(&page, &page, None);
+        assert!(!without.contains("THE-LAST-PARAGRAPH"), "{without}");
+    }
+
+    /// MIK-11434: the page a diff stores must not depend on the budget, so the
+    /// converter is not given one in diff mode.
+    #[test]
+    fn a_diff_converts_the_page_without_the_budget() {
+        let diffing = tool(serde_json::json!({ "diff": true, "max_tokens": 100 }));
+        assert_eq!(diffing.html_options().max_output_tokens, None);
+        let plain = tool(serde_json::json!({ "max_tokens": 100 }));
+        assert_eq!(plain.html_options().max_output_tokens, Some(100));
+    }
+
+    /// MIK-11434: the diff section wires the pieces together. A first response
+    /// under a budget shows the budgeted page past 4,000 bytes, the whole page
+    /// is stored, and a later change outside a small budget's excerpt is
+    /// reported.
+    #[test]
+    fn the_diff_section_stores_the_whole_page_and_reports_a_change_outside_the_excerpt() {
+        let dir = tempfile::tempdir().expect("a store directory");
+        let store = SnapshotStore::with_root(dir.path());
+        let url = "https://example.com/section";
+        let page = |tail: &str| {
+            let body: Vec<String> = (0..150)
+                .map(|i| format!("Paragraph {i} of the long page."))
+                .collect();
+            format!("{}\n\n{tail}", body.join("\n\n"))
+        };
+
+        let first_page = page("closing remark first edition");
+        assert!(first_page.len() > 4_000);
+        let mut first = String::new();
+        let had_diff = add_diff_section(
+            &mut first,
+            &store,
+            url,
+            &first_page,
+            None,
+            &first_page,
+            Some(5_000),
+        );
+        assert!(!had_diff);
+        assert!(first.contains("closing remark first edition"), "{first}");
+
+        let second_page = page("closing remark second edition");
+        let excerpt = truncate_to_budget(&second_page, Some(120)).markdown;
+        let mut second = String::new();
+        let had_diff = add_diff_section(
+            &mut second,
+            &store,
+            url,
+            &second_page,
+            None,
+            &excerpt,
+            Some(120),
+        );
+        assert!(had_diff, "{second}");
+        assert!(second.contains("closing remark second edition"), "{second}");
+        let stored = store.load_latest_snapshot(url).expect("a stored page");
+        assert_eq!(stored.text, second_page);
+    }
+
+    /// MIK-11434: a diff too big even without its context is cut by the budget
+    /// and says so; it does not claim only the context was left out.
+    #[test]
+    fn a_diff_too_big_even_without_context_is_cut_and_says_so() {
+        let epoch = std::time::SystemTime::UNIX_EPOCH;
+        let old = ContentSnapshot::new("https://example.com/", "Intro.\n\nOld change.", epoch);
+        let new_text = format!("Intro.\n\n{}", "A much longer replacement. ".repeat(100));
+        let new = ContentSnapshot::new("https://example.com/", &new_text, epoch);
+        let text = changed_diff_text(&compute_diff(&old, &new), Some(40));
+        assert!(!text.contains("context left out"), "{text}");
+        let mut output = String::new();
+        push_diff_section(&mut output, &text, true, Some(40));
+        assert!(output.contains("[diff truncated: shown"), "{output}");
     }
 
     fn tool(extra: serde_json::Value) -> FetchTool {
@@ -952,6 +1142,31 @@ mod tests {
         );
     }
 
+    /// MIK-11376.BUD.3: a page whose blocks are separated by single newlines
+    /// (what the HTML converter writes) is cut to the budget in the MCP result,
+    /// and the counts say so.
+    #[test]
+    fn a_single_newline_page_is_cut_to_the_budget_in_the_mcp_result() {
+        let mut page = String::from("# Title\nFirst paragraph of the page.\n");
+        for i in 0..8 {
+            let _ = write!(
+                page,
+                "## Section {i}\n{}\n",
+                "alpha beta gamma. ".repeat(40)
+            );
+        }
+
+        let structured = finished(serde_json::json!({ "max_tokens": 100 }), &page);
+
+        let content = structured["content"].as_str().expect("content");
+        // 100 tokens, 80 after the output headroom, four bytes a token.
+        assert!(content.len() <= 100 * 4, "{} bytes", content.len());
+        assert!(content.starts_with("# Title"), "{content}");
+        let full = structured["full_tokens"].as_u64().expect("full_tokens");
+        let shown = structured["shown_tokens"].as_u64().expect("shown_tokens");
+        assert!(shown < full, "{shown} is not below {full}");
+    }
+
     /// MIK-8749: through the real result builder, the notice reaches the
     /// structured content, also when the markdown is cut to a tiny budget.
     #[test]
@@ -996,6 +1211,77 @@ mod tests {
             "Plain page.",
         );
         assert!(!plain.contains_key("screen_notices"), "{plain:?}");
+    }
+
+    /// MIK-8749 AC1, link list: the conversion's notice about lookalike links
+    /// reaches `screen_notices`, next to what the screen says.
+    #[test]
+    fn a_conversion_notice_is_reported_in_the_screen_notices() {
+        let diagnostics = FetchDiagnosticMetadata {
+            page_notices: vec!["These links look like apple.com".to_owned()],
+            ..FetchDiagnosticMetadata::default()
+        };
+        let structured = tool(serde_json::json!({}))
+            .finish_fetch(
+                String::new(),
+                "Plain page.",
+                200,
+                "text/html",
+                1.0,
+                &diagnostics,
+            )
+            .expect("a result")
+            .structured_content
+            .expect("structured content");
+        let notices = structured["screen_notices"]
+            .as_array()
+            .expect("screen_notices");
+        assert_eq!(notices.len(), 1, "{structured:?}");
+        assert_eq!(notices[0], "These links look like apple.com");
+    }
+
+    /// MIK-8749 AC1, through the real conversion: a page with an anchor to a
+    /// lookalike host gives a conversion notice that reaches `screen_notices`
+    /// naming the domain. (A loopback server cannot serve it: the SSRF guard
+    /// keeps loopback blocked even with the private-address opt-out.)
+    #[tokio::test]
+    async fn a_fetched_page_with_a_lookalike_link_reports_it() {
+        let body = r#"<html><body><p>Hello there, reader.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#;
+        let fetch = tool(serde_json::json!({ "url": "https://docs.invalid/" }));
+        let conversion = convert_body_async_with_options(
+            &bytes::Bytes::from_static(body.as_bytes()),
+            "text/html",
+            "https://docs.invalid/",
+            fetch.html_options(),
+        )
+        .await
+        .expect("the page converts");
+        let diagnostics = FetchDiagnosticMetadata {
+            page_notices: conversion.notices,
+            ..FetchDiagnosticMetadata::default()
+        };
+        let structured = fetch
+            .finish_fetch(
+                String::new(),
+                &conversion.markdown,
+                200,
+                "text/html",
+                1.0,
+                &diagnostics,
+            )
+            .expect("a result")
+            .structured_content
+            .expect("structured content");
+        let notices = structured["screen_notices"]
+            .as_array()
+            .expect("screen_notices");
+        let text = notices
+            .iter()
+            .filter_map(|n| n.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("apple.com"), "{structured:?}");
+        assert!(!text.contains("xn--"), "{text}");
     }
 
     /// MIK-8749 round 7: a heading the screen shortens is counted as changed,

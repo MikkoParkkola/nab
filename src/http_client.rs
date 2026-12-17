@@ -153,16 +153,23 @@ impl SecretPost {
         (self.build)(pinned)
     }
 
-    /// Approve `url` under the SSRF policy, if this client has one. The
-    /// address to pin the request to is returned unless a proxy carries it.
-    pub(crate) fn approve(
+    /// Whether this client approves its hops, so their names are looked up.
+    pub(crate) fn is_guarded(&self) -> bool {
+        self.guard.is_some()
+    }
+
+    /// Approve `url` under the SSRF policy, if this client has one, on the
+    /// answer `lookup` prepared for the name. The address to pin the request
+    /// to is returned unless a proxy carries it.
+    pub(crate) fn approve_with(
         &self,
         url: &Url,
+        lookup: Option<&PreLookup>,
     ) -> std::result::Result<Option<SocketAddr>, crate::error::NabError> {
         let Some(guard) = &self.guard else {
             return Ok(None);
         };
-        let addr = (guard.approve)(url, None)?;
+        let addr = (guard.approve)(url, lookup)?;
         Ok((!guard.proxy_carries(url)).then_some(addr))
     }
 }
@@ -732,6 +739,21 @@ impl AcceleratedClient {
                 if ip == Some(allowed.ip()) && url.port_or_known_default() == Some(allowed.port()) {
                     return Ok(allowed);
                 }
+                session_approval(url, &policy, lookup)
+            }),
+        )
+    }
+
+    /// Test support: a named session's client whose credential approval uses
+    /// the deny-all SSRF policy whatever the runner's environment says.
+    #[cfg(test)]
+    pub(crate) fn from_test_session_denying_private(
+        entry: &crate::session::SessionEntry,
+    ) -> Result<Self> {
+        let policy = SsrfPolicy::deny_all();
+        Self::from_session_approved_by(
+            entry,
+            Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
                 session_approval(url, &policy, lookup)
             }),
         )
@@ -1796,13 +1818,17 @@ impl AcceleratedClient {
     ///
     /// Fails when the SSRF policy refuses `url`; the caller must not send
     /// the request on another route.
-    pub(crate) fn credential_client(&self, url: &Url) -> Result<Option<Client>> {
+    pub(crate) async fn credential_client(&self, url: &Url) -> Result<Option<Client>> {
         let SecretTwin::Built(post) = &self.secret_twin else {
             return Ok(None);
         };
         // The guard of a guarded client, on the first URL as on any hop.
         self.check_url(url.as_str())?;
-        match post.approve(url)? {
+        let lookup = PreLookup::default();
+        if post.is_guarded() {
+            lookup.prepare(url).await;
+        }
+        match post.approve_with(url, Some(&lookup))? {
             Some(addr) => {
                 let host = url
                     .host_str()
@@ -1929,13 +1955,17 @@ impl AcceleratedClient {
     /// # Errors
     ///
     /// Fails when the SSRF policy refuses `url`.
-    pub(crate) fn negotiating_credential_client(&self, url: &Url) -> Result<Option<Client>> {
+    pub(crate) async fn negotiating_credential_client(&self, url: &Url) -> Result<Option<Client>> {
         let Some(spec) = self.safe_client_config.as_ref() else {
-            return self.credential_client(url);
+            return self.credential_client(url).await;
         };
         self.check_url(url.as_str())?;
         if let SecretTwin::Built(post) = &self.secret_twin {
-            post.approve(url)?;
+            let lookup = PreLookup::default();
+            if post.is_guarded() {
+                lookup.prepare(url).await;
+            }
+            post.approve_with(url, Some(&lookup))?;
         }
         let mut builder = Self::negotiating_builder(spec)?;
         if let Some(guard) = spec.guard.as_ref() {
@@ -2212,7 +2242,7 @@ const LOOKUP_DEADLINE: Duration = ssrf::LOOKUP_DEADLINE;
 /// What a hop's lookup found: the name and port asked, and the answer.
 type Prepared = (String, u16, std::io::Result<Vec<SocketAddr>>);
 
-struct PreLookup {
+pub(crate) struct PreLookup {
     pool: Arc<tokio::sync::Semaphore>,
     slot: std::sync::Mutex<Option<Prepared>>,
 }
@@ -2232,7 +2262,9 @@ impl PreLookup {
         }
     }
 
-    async fn prepare(&self, url: &Url) {
+    /// Looks the name of `url` up, off the runtime thread and under the
+    /// lookup deadline, and holds the answer for the check that follows.
+    pub(crate) async fn prepare(&self, url: &Url) {
         self.prepare_within(url, LOOKUP_DEADLINE).await;
     }
 
@@ -3124,7 +3156,7 @@ mod tests {
         for (routing, url, pinned) in cases {
             let post = session_post(routing);
             let url = Url::parse(url).unwrap();
-            let approved = post.approve(&url).unwrap();
+            let approved = post.approve_with(&url, None).unwrap();
             assert_eq!(approved.is_some(), pinned, "{url}");
         }
     }
