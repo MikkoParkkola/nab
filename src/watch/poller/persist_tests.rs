@@ -460,3 +460,68 @@ fn a_failed_collection_does_not_fail_the_poll() {
         "the new body was not saved"
     );
 }
+
+/// MIK-11450 UPB.11 (PR 574): a cycle runs at most the poll concurrency of
+/// polls at once, and with more watches due than that it does reach it.
+#[tokio::test]
+async fn a_cycle_runs_exactly_the_poll_concurrency_of_polls_at_once() {
+    use futures::StreamExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let running = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let (live, highest) = (Arc::clone(&running), Arc::clone(&peak));
+    let due: Vec<Watch> = (0..4 * MAX_CONCURRENT_POLLS)
+        .map(|n| watch(&format!("conc{n:04}")))
+        .collect();
+    let total = due.len();
+    let stream = pending_results_with(due, move |_| {
+        let (live, highest) = (Arc::clone(&live), Arc::clone(&highest));
+        async move {
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            highest.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            live.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+    assert_eq!(stream.count().await, total);
+    assert_eq!(peak.load(Ordering::SeqCst), MAX_CONCURRENT_POLLS);
+}
+
+/// MIK-11450 UPB.11 (PR 574): the manager applies each result as the stream
+/// yields it, before asking for the next one. The stream notes, when asked for
+/// the second result, whether the first one has already been applied.
+#[tokio::test]
+async fn the_manager_applies_each_result_before_asking_for_the_next() {
+    let (mgr, _dir) = manager();
+    let mut started = std::collections::HashMap::new();
+    let mut items = Vec::new();
+    for id in ["apply0001", "apply0002"] {
+        let w = watch(id);
+        started.insert(w.id.clone(), register(&mgr, &w).await);
+        items.push(handle_not_modified(w));
+    }
+    let events = mgr.subscribe();
+    let first_was_applied = std::cell::Cell::new(None);
+    let noted = &first_was_applied;
+    let stream = futures::stream::unfold(
+        (0_usize, items, events),
+        move |(asked, mut items, mut events)| async move {
+            if asked == 1 {
+                noted.set(Some(events.try_recv().is_ok()));
+            }
+            if items.is_empty() {
+                None
+            } else {
+                Some((items.remove(0), (asked + 1, items, events)))
+            }
+        },
+    );
+    mgr.apply_pending(stream, &started).await;
+    assert_eq!(
+        first_was_applied.get(),
+        Some(true),
+        "the first result was not applied before the second was asked for"
+    );
+}
