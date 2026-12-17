@@ -14,6 +14,7 @@
 mod common;
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Output};
@@ -58,12 +59,14 @@ fn seed_chrome(home: &Path, cookies: &[Cookie]) {
            is_secure INTEGER, is_httponly INTEGER, samesite INTEGER DEFAULT -1);",
     );
     for (n, (name, value, host_key, path)) in cookies.iter().enumerate() {
-        sql.push_str(&format!(
+        write!(
+            sql,
             "INSERT INTO cookies (creation_utc, host_key, name, value, path, \
              expires_utc, is_secure, is_httponly) \
              VALUES ({}, '{host_key}', '{name}', '{value}', '{path}', 0, 0, 0);",
             n + 1
-        ));
+        )
+        .unwrap();
     }
     let status = StdCommand::new("sqlite3")
         .arg(&db)
