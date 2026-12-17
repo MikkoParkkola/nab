@@ -250,16 +250,26 @@ fn diff_paragraphs_with(old: &[String], new: &[String], bound: usize) -> Vec<Dif
     let new_fp: Vec<u64> = new.iter().map(|p| fingerprint(p)).collect();
 
     let alignment = align(&old_fp, &new_fp, bound);
-    build_sections(old, new, &alignment.pairs)
+    build_sections(old, new, &alignment)
 }
 
-/// Build diff sections from the LCS alignment.
-fn build_sections(old: &[String], new: &[String], lcs: &[(usize, usize)]) -> Vec<DiffSection> {
+/// Build diff sections from the alignment.
+fn build_sections(old: &[String], new: &[String], alignment: &Alignment) -> Vec<DiffSection> {
     let mut sections = Vec::new();
     let mut oi = 0usize;
     let mut ni = 0usize;
+    let mut unaligned = alignment.unaligned.as_ref();
 
-    for &(lo, ln) in lcs {
+    for &(lo, ln) in &alignment.pairs {
+        // The unaligned middle sits between the matched start and the matched
+        // end, so by the first match past it, everything before it is done.
+        if let Some((old_range, new_range)) = unaligned
+            && lo >= old_range.end
+        {
+            emit_unaligned(old, new, old_range, new_range, &mut sections);
+            (oi, ni) = (old_range.end, new_range.end);
+            unaligned = None;
+        }
         let old_gap = &old[oi..lo];
         let new_gap = &new[ni..ln];
 
@@ -269,12 +279,31 @@ fn build_sections(old: &[String], new: &[String], lcs: &[(usize, usize)]) -> Vec
         ni = ln + 1;
     }
 
+    if let Some((old_range, new_range)) = unaligned {
+        emit_unaligned(old, new, old_range, new_range, &mut sections);
+        (oi, ni) = (old_range.end, new_range.end);
+    }
+
     // Tail after last LCS match
     let old_tail = &old[oi..];
     let new_tail = &new[ni..];
     emit_gap_sections(old_tail, new_tail, old, new, oi, ni, &mut sections);
 
     sections
+}
+
+/// The paragraphs of an unaligned middle: every old one removed, then every
+/// new one added, with no pairing by position.
+fn emit_unaligned(
+    old: &[String],
+    new: &[String],
+    old_range: &std::ops::Range<usize>,
+    new_range: &std::ops::Range<usize>,
+    sections: &mut Vec<DiffSection>,
+) {
+    let (oi, ni) = (old_range.start, new_range.start);
+    emit_gap_sections(&old[old_range.clone()], &[], old, new, oi, ni, sections);
+    emit_gap_sections(&[], &new[new_range.clone()], old, new, oi, ni, sections);
 }
 
 /// Emit sections for a non-LCS gap between `old_gap` and `new_gap`.
@@ -330,62 +359,106 @@ struct Alignment {
 }
 
 /// How many paragraphs both sequences share at the start, then at the end of
-/// what is left.
-fn common_ends(_a: &[u64], _b: &[u64]) -> (usize, usize) {
-    (0, 0)
+/// what is left (the two never overlap).
+fn common_ends(a: &[u64], b: &[u64]) -> (usize, usize) {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    (prefix, suffix)
 }
 
-/// Align `a` with `b`.
-fn align(a: &[u64], b: &[u64], _bound: usize) -> Alignment {
-    let _ = common_ends(a, b);
-    Alignment {
-        pairs: lcs_indices(a, b),
-        unaligned: None,
+/// Align `a` with `b`: the common start and end are matched at once, a longest
+/// common subsequence is found for the middle in memory linear in its length,
+/// and a middle whose old x new cells pass `bound` is left unaligned.
+fn align(a: &[u64], b: &[u64], bound: usize) -> Alignment {
+    let (prefix, suffix) = common_ends(a, b);
+    let (a_end, b_end) = (a.len() - suffix, b.len() - suffix);
+    let (middle_a, middle_b) = (&a[prefix..a_end], &b[prefix..b_end]);
+
+    let mut pairs: Vec<(usize, usize)> = (0..prefix).map(|i| (i, i)).collect();
+    let mut unaligned = None;
+    if middle_a.len().saturating_mul(middle_b.len()) > bound {
+        tracing::warn!(
+            old = middle_a.len(),
+            new = middle_b.len(),
+            "page too large for an exact comparison: its changed middle is shown as removed and added"
+        );
+        unaligned = Some((prefix..a_end, prefix..b_end));
+    } else {
+        pairs.extend(lcs_pairs(middle_a, middle_b, prefix));
     }
+    pairs.extend((0..suffix).map(|k| (a_end + k, b_end + k)));
+    Alignment { pairs, unaligned }
 }
 
-/// Return index pairs `(i, j)` for LCS of `a` and `b` using fingerprints.
-fn lcs_indices(a: &[u64], b: &[u64]) -> Vec<(usize, usize)> {
-    let m = a.len();
-    let n = b.len();
-    // DP table: lengths only, then backtrace
-    let mut dp = vec![vec![0u32; n + 1]; m + 1];
+/// A longest common subsequence of `a` and `b` as index pairs, each offset by
+/// `shift`. The shorter sequence is the row of the working table.
+fn lcs_pairs(a: &[u64], b: &[u64], shift: usize) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
+    if a.len() >= b.len() {
+        hirschberg(a, b, (shift, shift), &mut found);
+    } else {
+        hirschberg(b, a, (shift, shift), &mut found);
+        for pair in &mut found {
+            *pair = (pair.1, pair.0);
+        }
+    }
+    found
+}
 
-    for i in 1..=m {
+/// Hirschberg's divide and conquer: split `a` in half, find where `b` is best
+/// cut by comparing the lengths from both ends, and recurse on the two halves.
+/// Memory is two rows of `b.len() + 1`; time about twice a full table.
+fn hirschberg(a: &[u64], b: &[u64], offset: (usize, usize), found: &mut Vec<(usize, usize)>) {
+    if a.is_empty() || b.is_empty() {
+        return;
+    }
+    if a.len() == 1 {
+        if let Some(j) = b.iter().position(|&y| y == a[0]) {
+            found.push((offset.0, offset.1 + j));
+        }
+        return;
+    }
+    let half = a.len() / 2;
+    let cut = {
+        let front = last_row(a[..half].iter().copied(), b, false);
+        let back = last_row(a[half..].iter().rev().copied(), b, true);
+        (0..=b.len())
+            .max_by_key(|&j| front[j] + back[b.len() - j])
+            .unwrap_or(0)
+    };
+    hirschberg(&a[..half], &b[..cut], offset, found);
+    hirschberg(
+        &a[half..],
+        &b[cut..],
+        (offset.0 + half, offset.1 + cut),
+        found,
+    );
+}
+
+/// The lengths of the longest common subsequences of all of `a` and each
+/// prefix of `b` (or each suffix, with `reversed`, which reads `b` from the
+/// end: pass `a` reversed too).
+fn last_row(a: impl Iterator<Item = u64>, b: &[u64], reversed: bool) -> Vec<u32> {
+    let n = b.len();
+    let mut prev = vec![0u32; n + 1];
+    let mut cur = vec![0u32; n + 1];
+    for x in a {
         for j in 1..=n {
-            dp[i][j] = if a[i - 1] == b[j - 1] {
-                dp[i - 1][j - 1] + 1
+            let y = if reversed { b[n - j] } else { b[j - 1] };
+            cur[j] = if x == y {
+                prev[j - 1] + 1
             } else {
-                dp[i - 1][j].max(dp[i][j - 1])
+                prev[j].max(cur[j - 1])
             };
         }
+        std::mem::swap(&mut prev, &mut cur);
     }
-
-    backtrace_lcs(&dp, a, b, m, n)
-}
-
-/// Backtrace DP table to recover matched index pairs.
-fn backtrace_lcs(
-    dp: &[Vec<u32>],
-    a: &[u64],
-    b: &[u64],
-    mut i: usize,
-    mut j: usize,
-) -> Vec<(usize, usize)> {
-    let mut result = Vec::new();
-    while i > 0 && j > 0 {
-        if a[i - 1] == b[j - 1] {
-            result.push((i - 1, j - 1));
-            i -= 1;
-            j -= 1;
-        } else if dp[i - 1][j] >= dp[i][j - 1] {
-            i -= 1;
-        } else {
-            j -= 1;
-        }
-    }
-    result.reverse();
-    result
+    prev
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
