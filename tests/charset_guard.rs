@@ -29,13 +29,14 @@ fn no_body_reader_decodes_bytes_on_its_own() {
         let hits: Vec<usize> = text
             .lines()
             .enumerate()
-            .filter(|(_, line)| line.contains("from_utf8_lossy"))
+            .filter(|(_, line)| line.contains("from_utf8_lossy") || line.contains(".text().await"))
             .map(|(number, _)| number + 1)
             .collect();
         assert!(
             hits.is_empty(),
-            "{file} decodes bytes with from_utf8_lossy at lines {hits:?}: use \
-             nab::content::charset::decode_body"
+            "{file} reads a response body as text on its own at lines {hits:?}: use \
+             nab::content::charset::decode_body (the Jina Reader reply in html.rs and \
+             the submit POST reply, MIK-11453 part C, are the known exceptions)"
         );
     }
 }

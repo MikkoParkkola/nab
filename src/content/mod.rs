@@ -222,7 +222,7 @@ impl ContentRouter {
         if bytes.starts_with(b"<!") || bytes.starts_with(b"<html") || bytes.starts_with(b"<HTML") {
             return html::HtmlHandler.to_markdown_with_url_and_options(
                 bytes,
-                "text/html",
+                &charset::html_type_keeping_charset(content_type),
                 url,
                 self.html_options,
             );
@@ -340,6 +340,20 @@ mod tests {
         let html = b"<html><body>Charset test</body></html>";
         let result = router.convert(html, "text/html; charset=utf-8").unwrap();
         assert!(result.markdown.contains("Charset test"));
+    }
+
+    #[test]
+    fn router_decodes_html_found_by_its_bytes_by_the_declared_charset() {
+        let router = ContentRouter::new();
+        let html = b"<!doctype html><html><body><p>caf\xE9 \x93quoted\x94 words</p></body></html>";
+        let result = router
+            .convert(html, "application/octet-stream; charset=windows-1252")
+            .unwrap();
+        assert!(
+            result.markdown.contains("café \u{201c}quoted\u{201d}"),
+            "{}",
+            result.markdown
+        );
     }
 
     #[test]

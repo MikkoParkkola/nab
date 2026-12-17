@@ -5,20 +5,21 @@
 //! One function, [`decode_body`], is the only place a response body becomes
 //! text. The order of signals is the WHATWG one: a byte-order mark, then the
 //! `charset` parameter of the `Content-Type` header, then UTF-8. An unknown
-//! label is no signal. A body that resolves to UTF-8 without a byte-order mark
-//! comes back borrowed and unchanged, with an invalid byte replaced by U+FFFD
-//! exactly as before.
+//! label is no signal. A body that is valid UTF-8 and resolves to UTF-8 comes
+//! back borrowed and unchanged; an invalid byte is replaced by U+FFFD exactly
+//! as before.
 //!
 //! Not yet read: a charset declared inside the page (a `meta` element) or in an
 //! XML declaration; XML stays on the byte-order mark, the header, then UTF-8.
 //! A partial (206) body that does not start at byte 0 is decoded like any
-//! other: a byte-order-mark look-alike at its start is stripped, which only
-//! costs a fragment its first character and the fragment already carries the
-//! partial-content note.
+//! other (only a user-supplied `Range` header can ask for one): a fragment that
+//! happens to begin with a UTF-8 byte-order mark loses it, and one that begins
+//! with a UTF-16 mark is read as UTF-16 as a whole. The fragment already
+//! carries the partial-content note.
 
 use std::borrow::Cow;
 
-use encoding_rs::{Encoding, REPLACEMENT};
+use encoding_rs::{Encoding, REPLACEMENT, UTF_8};
 
 /// The text of `bytes`, decoded by the byte-order mark, else the charset in
 /// `content_type` (the raw header value, parameters included; empty when the
@@ -26,7 +27,12 @@ use encoding_rs::{Encoding, REPLACEMENT};
 #[must_use]
 pub fn decode_body<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
     if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
-        return encoding.decode_without_bom_handling(&bytes[bom_len..]).0;
+        let rest = &bytes[bom_len..];
+        return if encoding == UTF_8 {
+            String::from_utf8_lossy(rest)
+        } else {
+            encoding.decode_without_bom_handling(rest).0
+        };
     }
     match header_encoding(content_type) {
         Some(encoding) => encoding.decode_without_bom_handling(bytes).0,
@@ -34,19 +40,56 @@ pub fn decode_body<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
     }
 }
 
+/// The `Content-Type` of an HTML page found by looking at its bytes, with the
+/// charset of the original header kept: a page served under an unknown media
+/// type still decodes by the charset the server named.
+pub(crate) fn html_type_keeping_charset(content_type: &str) -> String {
+    match charset_parameter(content_type) {
+        Some(label) => format!("text/html; charset={label}"),
+        None => "text/html".to_owned(),
+    }
+}
+
+/// The value of the `charset` parameter, outside quotes: a semicolon inside a
+/// quoted value of another parameter does not start a new parameter.
+fn charset_parameter(content_type: &str) -> Option<String> {
+    let mut parameters = Vec::new();
+    let (mut current, mut quoted, mut escaped) = (String::new(), false, false);
+    for character in content_type.chars() {
+        match character {
+            _ if escaped => {
+                escaped = false;
+                current.push(character);
+            }
+            '\\' if quoted => {
+                escaped = true;
+                current.push(character);
+            }
+            '"' => {
+                quoted = !quoted;
+                current.push(character);
+            }
+            ';' if !quoted => parameters.push(std::mem::take(&mut current)),
+            _ => current.push(character),
+        }
+    }
+    parameters.push(current);
+    parameters
+        .iter()
+        .skip(1)
+        .filter_map(|parameter| parameter.split_once('='))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
+        .map(|(_, value)| value.trim().trim_matches(['"', '\'']).trim().to_owned())
+}
+
 /// The encoding the `charset` parameter of `content_type` names, if it names
 /// one nab can decode. UTF-8 is `None` (the default path), and so is the
 /// WHATWG "replacement" encoding some legacy labels map to: it would turn the
 /// whole page into one replacement character.
 fn header_encoding(content_type: &str) -> Option<&'static Encoding> {
-    let value = content_type
-        .split(';')
-        .skip(1)
-        .filter_map(|parameter| parameter.split_once('='))
-        .find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
-        .map(|(_, value)| value.trim().trim_matches(['"', '\'']).trim())?;
+    let value = charset_parameter(content_type)?;
     Encoding::for_label(value.as_bytes())
-        .filter(|encoding| *encoding != encoding_rs::UTF_8 && *encoding != REPLACEMENT)
+        .filter(|encoding| *encoding != UTF_8 && *encoding != REPLACEMENT)
 }
 
 #[cfg(test)]
@@ -114,6 +157,33 @@ mod tests {
         assert_eq!(
             decode_body("café".as_bytes(), "text/html; charset=hz-gb-2312"),
             "café"
+        );
+    }
+
+    #[test]
+    fn a_semicolon_inside_a_quoted_parameter_hides_nothing() {
+        let bytes = b"caf\xE9";
+        // The charset after a quoted value that holds a semicolon still counts.
+        assert_eq!(
+            decode_body(bytes, "text/html; title=\"a;b\"; charset=windows-1252"),
+            "café"
+        );
+        // A charset written inside another parameter's quoted value is not one.
+        assert_eq!(
+            decode_body("café".as_bytes(), "text/html; title=\"x; charset=latin1\""),
+            "café"
+        );
+    }
+
+    #[test]
+    fn a_sniffed_html_page_keeps_the_declared_charset() {
+        assert_eq!(
+            html_type_keeping_charset("application/octet-stream; charset=\"Shift_JIS\""),
+            "text/html; charset=Shift_JIS"
+        );
+        assert_eq!(
+            html_type_keeping_charset("application/octet-stream"),
+            "text/html"
         );
     }
 

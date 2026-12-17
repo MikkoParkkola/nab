@@ -90,6 +90,24 @@ fn raw_html_prints_decoded_text_and_a_saved_file_keeps_the_wire_bytes() {
     assert_eq!(std::fs::read(&file).expect("the saved file"), page());
 }
 
+/// Every string held under a key named `title`, anywhere in `value`.
+fn collect_titles(value: &serde_json::Value, found: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, inner) in map {
+                match (key.as_str(), inner) {
+                    ("title", serde_json::Value::String(text)) => found.push(text.clone()),
+                    _ => collect_titles(inner, found),
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            items.iter().for_each(|item| collect_titles(item, found))
+        }
+        _ => {}
+    }
+}
+
 /// `--batch` reads the page by the header charset too: its title and content.
 #[test]
 fn a_batch_fetch_decodes_the_page_and_its_title() {
@@ -109,6 +127,35 @@ fn a_batch_fetch_decodes_the_page_and_its_title() {
     readable(&output, "--batch");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Café \u{201c}menu\u{201d}"), "{stdout}");
+
+    // In JSON the title is its own field, apart from the page text.
+    let json = nab()
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--format",
+            "json",
+            "--proxy",
+        ])
+        .arg(bench.url())
+        .arg("--batch")
+        .arg(&list)
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("nab runs");
+    let stdout = String::from_utf8_lossy(&json.stdout);
+    let mut titles = Vec::new();
+    for value in serde_json::Deserializer::from_str(&stdout).into_iter::<serde_json::Value>() {
+        collect_titles(&value.expect("JSON output"), &mut titles);
+    }
+    assert!(
+        titles
+            .iter()
+            .any(|title| title == "Café \u{201c}menu\u{201d}"),
+        "titles {titles:?} in {stdout}"
+    );
 
     let raw = nab()
         .args([
