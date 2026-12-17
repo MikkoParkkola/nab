@@ -2589,13 +2589,12 @@ fn emit_diff(
     let new_snap = ContentSnapshot::new(url, current_text, SystemTime::now());
 
     if let Some(old_snap) = store.load_latest_snapshot(url) {
-        let output = baseline_diff(&old_snap, &new_snap, |old| {
+        let output = match baseline_compare(&old_snap, &new_snap, |old| {
             old.screened("cli_diff_baseline")
-        })
-        .unwrap_or_else(|| BASELINE_WITHHELD.to_owned());
-        let budgeted = super::apply_token_budget(&output, max_output_tokens);
-        super::report_cut(&budgeted, Some("diff"));
-        let output = budgeted.markdown;
+        }) {
+            Some(diff) => diff_within_budget(&diff, max_output_tokens),
+            None => BASELINE_WITHHELD.to_owned(),
+        };
         match format {
             OutputFormat::Full | OutputFormat::Compact => write_stdout(&output)?,
             // The diff is requested output, kept off stdout so JSON stays clean:
@@ -2662,24 +2661,57 @@ fn screened_headings(headings: &[String]) -> Vec<String> {
 const BASELINE_WITHHELD: &str =
     "(the stored baseline was withheld by the content screen; no diff this time)\n";
 
-/// The terminal diff of `old` (after `screen`) against `new`; `None` when the
-/// screen refuses the baseline, so nothing is compared against an empty one.
+/// The diff of `old` (after `screen`) against `new`; `None` when the screen
+/// refuses the baseline, so nothing is compared against an empty one.
+fn baseline_compare(
+    old: &ContentSnapshot,
+    new: &ContentSnapshot,
+    screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
+) -> Option<nab::content::diff::ContentDiff> {
+    // Identical text needs no screen, and a re-screen could add a warning line
+    // the fresh text does not have.
+    if old.content_unchanged(new) {
+        return Some(nab::content::diff::compute_diff(old, new));
+    }
+    let old = screen(old)?;
+    Some(nab::content::diff::compute_diff(&old, new))
+}
+
+/// The terminal diff of `old` (after `screen`) against `new`.
+#[cfg(test)]
 fn baseline_diff(
     old: &ContentSnapshot,
     new: &ContentSnapshot,
     screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
 ) -> Option<String> {
-    // Identical text needs no screen, and a re-screen could add a warning line
-    // the fresh text does not have.
-    if old.content_unchanged(new) {
-        return Some(format_diff_terminal(&nab::content::diff::compute_diff(
-            old, new,
-        )));
+    baseline_compare(old, new, screen).map(|diff| format_diff_terminal(&diff))
+}
+
+/// The diff as it is printed under the token budget. In a diff the change is
+/// the payload, so when the whole diff does not fit it is rendered again
+/// without its context lines, and only a diff that still does not fit is cut.
+/// Each step says so once on stderr.
+fn diff_within_budget(
+    diff: &nab::content::diff::ContentDiff,
+    max_output_tokens: Option<usize>,
+) -> String {
+    let whole = format_diff_terminal(diff);
+    if !super::apply_token_budget(&whole, max_output_tokens).truncated {
+        return whole;
     }
-    let old = screen(old)?;
-    Some(format_diff_terminal(&nab::content::diff::compute_diff(
-        &old, new,
-    )))
+    let mut bare = diff.clone();
+    for section in &mut bare.sections {
+        section.context.clear();
+    }
+    let bare = format_diff_terminal(&bare);
+    let budgeted = super::apply_token_budget(&bare, max_output_tokens);
+    if budgeted.truncated {
+        super::report_cut(&budgeted, Some("diff"));
+        budgeted.markdown
+    } else {
+        diag!("[diff context left out to fit the budget]");
+        bare
+    }
 }
 
 /// One stderr line when a browser was selected for cookies but none loaded

@@ -47,7 +47,12 @@ fn bench(second_filler: &'static str) -> Bench {
     }))
 }
 
-fn fetch_with_diff(profile: &TempDir, proxy: &str, format: &str) -> std::process::Output {
+fn fetch_with_diff(
+    profile: &TempDir,
+    proxy: &str,
+    format: &str,
+    budget: &str,
+) -> std::process::Output {
     common::nab_in(profile)
         .args([
             "fetch",
@@ -58,10 +63,7 @@ fn fetch_with_diff(profile: &TempDir, proxy: &str, format: &str) -> std::process
             "--format",
             format,
             "--max-output-tokens",
-            // 320 tokens after the output headroom: about 1,300 bytes, a
-            // small part of the 17,000-byte page, and room for one changed
-            // paragraph with its header and context.
-            "400",
+            budget,
             "--proxy",
             proxy,
             "http://93.184.216.34/long",
@@ -88,16 +90,22 @@ fn snapshot_texts(dir: &Path) -> Vec<String> {
     texts
 }
 
+/// The budget of the reproduction: 100 tokens, 80 after the output headroom,
+/// about 320 bytes of a 17,000-byte page. It cannot hold the diff's context
+/// paragraph and the change together, only the change.
+const BUDGET: &str = "100";
+
 /// MIK-11434.DIFF.1: a change outside the first budget's worth of text is
-/// reported, and the saved snapshot is the whole page.
+/// reported, and the saved snapshot is the whole page. The budget keeps the
+/// change, not the context around it, and says so.
 #[test]
 fn a_change_outside_the_budget_is_reported_and_the_whole_page_is_stored() {
     let profile = TempDir::new().expect("profile directory");
     let bench = bench(FILLER);
 
-    let first = fetch_with_diff(&profile, &bench.url(), "full");
+    let first = fetch_with_diff(&profile, &bench.url(), "full", BUDGET);
     assert!(first.status.success(), "{first:?}");
-    let second = fetch_with_diff(&profile, &bench.url(), "full");
+    let second = fetch_with_diff(&profile, &bench.url(), "full", BUDGET);
     assert!(second.status.success(), "{second:?}");
 
     let out = String::from_utf8_lossy(&second.stdout);
@@ -105,6 +113,19 @@ fn a_change_outside_the_budget_is_reported_and_the_whole_page_is_stored() {
         out.contains(TAIL_NEW),
         "the changed last paragraph is not in the diff:\n{out}"
     );
+    assert!(
+        !out.contains("Paragraph 59"),
+        "the context line was kept over the change:\n{out}"
+    );
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(
+        stderr
+            .matches("[diff context left out to fit the budget]")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("[truncated: diff:"), "{stderr}");
 
     let stored = snapshot_texts(&profile.path().join(".nab").join("snapshots"));
     // Snapshot files are named by the second, so two quick runs may share one.
@@ -127,9 +148,9 @@ fn a_large_diff_is_cut_to_the_budget_and_says_so() {
         let profile = TempDir::new().expect("profile directory");
         let bench = bench(FILLER_NEW);
 
-        let first = fetch_with_diff(&profile, &bench.url(), format);
+        let first = fetch_with_diff(&profile, &bench.url(), format, BUDGET);
         assert!(first.status.success(), "{format}: {first:?}");
-        let second = fetch_with_diff(&profile, &bench.url(), format);
+        let second = fetch_with_diff(&profile, &bench.url(), format, BUDGET);
         assert!(second.status.success(), "{format}: {second:?}");
 
         let stderr = String::from_utf8_lossy(&second.stderr);
@@ -138,7 +159,11 @@ fn a_large_diff_is_cut_to_the_budget_and_says_so() {
             1,
             "{format}: the diff cut is reported once:\n{stderr}"
         );
-        // 320 tokens of four bytes each for the page excerpt and again for the
+        assert!(
+            !stderr.contains("context left out"),
+            "{format}: dropping context cannot make this diff fit:\n{stderr}"
+        );
+        // 80 tokens of four bytes each for the page excerpt and again for the
         // diff, against a diff of about 40,000 bytes uncut.
         let shown = if format == "json" {
             String::from_utf8_lossy(&second.stderr).into_owned()
@@ -155,4 +180,21 @@ fn a_large_diff_is_cut_to_the_budget_and_says_so() {
                 .expect("stdout stays valid JSON");
         }
     }
+}
+
+/// MIK-11434.DIFF.1: a budget too small even for the change alone cuts the
+/// diff and says so; it does not claim to have left only the context out.
+#[test]
+fn a_budget_too_small_for_the_change_reports_the_cut() {
+    let profile = TempDir::new().expect("profile directory");
+    let bench = bench(FILLER);
+
+    let first = fetch_with_diff(&profile, &bench.url(), "full", "20");
+    assert!(first.status.success(), "{first:?}");
+    let second = fetch_with_diff(&profile, &bench.url(), "full", "20");
+    assert!(second.status.success(), "{second:?}");
+
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert_eq!(stderr.matches("[truncated: diff:").count(), 1, "{stderr}");
+    assert!(!stderr.contains("context left out"), "{stderr}");
 }

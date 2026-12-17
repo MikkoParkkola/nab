@@ -550,7 +550,7 @@ impl FetchTool {
                 diagnostics.download_note.as_deref(),
             );
             let (diff_output, had_diff) =
-                apply_diff(&self.url, &snapshot_text, &first_fetch_preview);
+                apply_diff(&self.url, &snapshot_text, &first_fetch_preview, max_tok);
             push_diff_section(&mut output, &diff_output, had_diff, max_tok);
             had_diff
         } else {
@@ -689,10 +689,44 @@ fn push_diff_section(
 /// Returns `(formatted_output, has_diff)` where `has_diff` is `true` when
 /// content changed since the last snapshot.  Always saves a fresh snapshot
 /// regardless of whether content changed.
-fn apply_diff(url: &str, markdown: &str, preview: &str) -> (String, bool) {
-    apply_diff_with_screen(&SnapshotStore::new(), url, markdown, preview, |old| {
-        old.screened("mcp_diff_baseline")
-    })
+fn apply_diff(
+    url: &str,
+    markdown: &str,
+    preview: &str,
+    max_tokens: Option<usize>,
+) -> (String, bool) {
+    apply_diff_with_screen(
+        &SnapshotStore::new(),
+        url,
+        markdown,
+        preview,
+        max_tokens,
+        |old| old.screened("mcp_diff_baseline"),
+    )
+}
+
+/// The text for a changed page under the token budget. In a diff the change is
+/// the payload, so when the whole diff does not fit it is rendered again
+/// without its context lines, and says so in its first line; a diff that still
+/// does not fit is left to the cut that follows.
+fn changed_diff_text(diff: &nab::content::diff::ContentDiff, max_tokens: Option<usize>) -> String {
+    const HEAD: &str = "Changed since last fetch";
+    let fits = |text: &str| !truncate_to_budget(text, max_tokens).truncated;
+    let whole = format!("{HEAD}:\n\n{}", format_diff_markdown(diff));
+    if fits(&whole) {
+        return whole;
+    }
+    let mut bare = diff.clone();
+    for section in &mut bare.sections {
+        section.context.clear();
+    }
+    let body = format_diff_markdown(&bare);
+    let without_context = format!("{HEAD} (context left out to fit the budget):\n\n{body}");
+    if fits(&without_context) {
+        without_context
+    } else {
+        format!("{HEAD}:\n\n{body}")
+    }
 }
 
 fn trace_fetch_classification(
@@ -758,17 +792,20 @@ pub(crate) fn apply_diff_with_store(
         url,
         markdown,
         &truncate_markdown(markdown, 4000),
+        None,
         |old| old.screened("mcp_diff_baseline"),
     )
 }
 
 /// The same with the baseline screen passed in; `None` from it means refused.
-/// `preview` is what a first fetch (no baseline) shows of the page.
+/// `preview` is what a first fetch (no baseline) shows of the page;
+/// `max_tokens` is the budget the diff will be printed under.
 pub(crate) fn apply_diff_with_screen(
     store: &SnapshotStore,
     url: &str,
     markdown: &str,
     preview: &str,
+    max_tokens: Option<usize>,
     screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
 ) -> (String, bool) {
     let new_snap = ContentSnapshot::new(url, markdown, std::time::SystemTime::now());
@@ -787,10 +824,7 @@ pub(crate) fn apply_diff_with_screen(
         Some(Some(old_snap)) => {
             let _ = store.save_snapshot(url, &new_snap);
             let diff = compute_diff(&old_snap, &new_snap);
-            format!(
-                "Changed since last fetch:\n\n{}",
-                format_diff_markdown(&diff)
-            )
+            changed_diff_text(&diff, max_tokens)
         }
         Some(None) => {
             // The screen refused the baseline: report it, diff nothing.
