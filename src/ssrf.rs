@@ -645,7 +645,7 @@ const LOOKUP_PERMITS: usize = 8;
 
 /// How long one name lookup may take, permit wait included: past it the name
 /// is refused.
-pub(crate) const LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The permits of the process-wide lookup pool.
 pub(crate) fn lookup_pool() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
