@@ -17,6 +17,8 @@ const LOGIN_PAGE: &str = r#"<html><body><form method="post" action="/session">
 </form></body></html>"#;
 const HOME_PAGE: &str = "<html><body><p>welcome-home</p></body></html>";
 const PASSWORD: &str = "pw-hunter2-11437";
+/// A value a site puts in a redirect target: a session token.
+const TOKEN: &str = "tok-sekrit-11437";
 
 /// A redirect reply to `location`.
 fn redirect(location: &str) -> Vec<u8> {
@@ -108,4 +110,51 @@ fn a_login_reaches_the_page_behind_the_form() {
         bench.requests()
     );
     assert!(!stdout.contains(PASSWORD) && !stderr.contains(PASSWORD));
+}
+
+/// The page a login ends on may be reached through a redirect that carries a
+/// session token in its query: the "Final URL" line names the page, not the token.
+#[test]
+fn the_final_url_line_has_no_query_token() {
+    let bench = site("/home?token=tok-sekrit-11437");
+    let output = login(&bench, &[]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "stdout {stdout} stderr {stderr}");
+    assert!(
+        bench
+            .requests()
+            .iter()
+            .any(|line| line.contains("/home?token=") && line.contains(TOKEN)),
+        "the redirect was not followed: {:?}",
+        bench.requests()
+    );
+    assert!(
+        !stdout.contains(TOKEN) && !stderr.contains(TOKEN),
+        "stdout {stdout} stderr {stderr}"
+    );
+    assert!(
+        stdout.contains("Final URL: http://93.184.216.34/home\n"),
+        "{stdout}"
+    );
+}
+
+/// A hop of the login that fails names its host and path, not its token.
+#[test]
+fn a_failed_redirect_hop_error_has_no_query_token() {
+    let bench = site("/broken?token=tok-sekrit-11437");
+    let output = login(&bench, &[]);
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(!output.status.success(), "stdout {stdout} stderr {stderr}");
+    assert!(
+        bench
+            .requests()
+            .iter()
+            .any(|line| line.contains("/broken?token=") && line.contains(TOKEN)),
+        "the hop was not requested: {:?}",
+        bench.requests()
+    );
+    assert!(
+        !stdout.contains(TOKEN) && !stderr.contains(TOKEN),
+        "stdout {stdout} stderr {stderr}"
+    );
 }
