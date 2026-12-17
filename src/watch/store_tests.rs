@@ -233,6 +233,37 @@ fn a_callers_stale_copy_does_not_take_the_newer_version() {
 }
 
 #[test]
+fn a_stored_watch_round_trips_through_the_readers() {
+    let (store, dir) = store();
+    let w = watch("gggg0001", &[]);
+    store.put(&w);
+    let loaded = super::super::storage::load_watch(dir.path(), &w.id).expect("loads");
+    assert_eq!((loaded.id, loaded.url), (w.id.clone(), w.url.clone()));
+    store.remove(&w.id);
+    assert!(super::super::storage::load_watch(dir.path(), &w.id).is_none());
+}
+
+#[test]
+fn the_base_loader_reads_every_stored_watch() {
+    let (store, dir) = store();
+    for i in 0..3 {
+        store.put(&watch(&format!("gggg{i:04}"), &[]));
+    }
+    let all = super::super::storage::load_all_watches(dir.path());
+    assert_eq!(all.len(), 3);
+}
+
+#[test]
+fn the_same_body_written_twice_is_one_file() {
+    let (store, _dir) = store();
+    let body: &[u8] = b"identical content";
+    store.put_body(&hash(body), body);
+    store.put_body(&hash(body), body);
+    let files = std::fs::read_dir(store.snapshot_dir()).unwrap().count();
+    assert_eq!(files, 1);
+}
+
+#[test]
 fn a_second_writer_waits_then_fails_busy_after_the_budget() {
     let (store, dir) = store();
     let held = store.begin(&mut budget()).unwrap();

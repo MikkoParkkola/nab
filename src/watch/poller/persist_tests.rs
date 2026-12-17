@@ -91,7 +91,7 @@ async fn the_manager_saves_the_result_of_a_registered_watch() {
     let mut polled = handle_not_modified(w.clone());
     polled.version = register(&mgr, &w).await;
     mgr.apply_results(vec![polled]).await;
-    let saved = storage::load_watch(&mgr.storage_dir, &w.id);
+    let saved = storage::load_watch(mgr.store.dir(), &w.id);
     assert!(
         saved.is_some_and(|saved| saved.last_check_at.is_some()),
         "the manager did not save the checked watch"
@@ -103,12 +103,12 @@ async fn the_manager_saves_the_result_of_a_registered_watch() {
 async fn the_manager_saves_the_body_with_the_watch() {
     let (mgr, _dir) = manager();
     let w = watch("saved002");
-    let mut polled = changed(w.clone(), &mgr.snapshot_dir);
+    let mut polled = changed(w.clone(), &mgr.store.snapshot_dir());
     polled.version = register(&mgr, &w).await;
     let hash = polled.body.as_ref().map(|(hash, _)| hash.clone()).unwrap();
     mgr.apply_results(vec![polled]).await;
-    assert!(storage::load_snapshot_body(&mgr.snapshot_dir, &hash).is_some());
-    let saved = storage::load_watch(&mgr.storage_dir, &w.id).expect("a saved watch");
+    assert!(storage::load_snapshot_body(&mgr.store.snapshot_dir(), &hash).is_some());
+    let saved = storage::load_watch(mgr.store.dir(), &w.id).expect("a saved watch");
     assert_eq!(
         saved.snapshots.first().map(|s| s.sha256.clone()),
         Some(hash)
@@ -121,11 +121,11 @@ async fn a_removed_watchs_result_leaves_nothing_on_disk() {
     let (mgr, _dir) = manager();
     let w = watch("gone0002");
     // Not in the table: it was removed while the poll ran.
-    let polled = changed(w.clone(), &mgr.snapshot_dir);
+    let polled = changed(w.clone(), &mgr.store.snapshot_dir());
     mgr.apply_results(vec![polled]).await;
     let table_len = mgr.list().await.len();
-    let file_left = storage::load_watch(&mgr.storage_dir, &w.id).is_some();
-    let snapshots_left = snapshot_files(&mgr.snapshot_dir);
+    let file_left = storage::load_watch(mgr.store.dir(), &w.id).is_some();
+    let snapshots_left = snapshot_files(&mgr.store.snapshot_dir());
     assert_eq!(
         (table_len, file_left, snapshots_left),
         (0, false, 0),

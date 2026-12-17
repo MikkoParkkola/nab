@@ -8,13 +8,12 @@
 
 use std::collections::HashSet;
 use std::fs::{File, TryLockError};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
-use sha2::{Digest, Sha256};
 
+use super::storage::{atomic_write, watch_path};
 use super::types::Watch;
 
 /// Longest a batch waits for the store lock, in total.
@@ -77,7 +76,7 @@ impl Store {
         entries
             .flatten()
             .map(|entry| entry.path())
-            .filter(|path| is_watch_file(path))
+            .filter(|path| is_watch_path(path))
             .filter_map(|path| read_watch(&path).ok().flatten())
             .collect()
     }
@@ -87,7 +86,7 @@ impl Store {
     /// Read without the lock: a caller that starts a poll notes the token, and
     /// the commit later compares it under the lock.
     pub(super) fn version_for(&self, watch: &Watch) -> Result<String> {
-        let path = watch_file(&self.dir, &watch.id);
+        let path = watch_path(&self.dir, &watch.id);
         let Some((stored, version)) = read_watch(&path)? else {
             bail!("watch '{}' is not in the store (removed?)", watch.id);
         };
@@ -177,7 +176,7 @@ impl Txn<'_> {
         // A real collision is rare (4 random bytes); the cap only guards a
         // broken id source from looping for ever.
         for _ in 0..1000 {
-            if !in_table(&id) && !watch_file(&self.store.dir, &id).exists() {
+            if !in_table(&id) && !watch_path(&self.store.dir, &id).exists() {
                 break;
             }
             id = draw();
@@ -188,7 +187,7 @@ impl Txn<'_> {
     /// Write a new watch (and its first body); fails if `<id>.json` exists.
     /// Returns the version token the file now carries.
     pub(super) fn create(&mut self, watch: &Watch, body: Option<(&str, &[u8])>) -> Result<String> {
-        let path = watch_file(&self.store.dir, &watch.id);
+        let path = watch_path(&self.store.dir, &watch.id);
         if path.exists() {
             bail!(
                 "watch id '{}' already exists; refusing to replace it",
@@ -211,7 +210,7 @@ impl Txn<'_> {
             watch,
         })
         .context("serialize watch")?;
-        write_atomic(&watch_file(&self.store.dir, &watch.id), &bytes)?;
+        atomic_write(&watch_path(&self.store.dir, &watch.id), &bytes)?;
         Ok(version)
     }
 
@@ -222,7 +221,7 @@ impl Txn<'_> {
         watch: &Watch,
         body: Option<(&str, &[u8])>,
     ) -> Result<Commit> {
-        let Some((_, stored)) = read_watch(&watch_file(&self.store.dir, &watch.id))? else {
+        let Some((_, stored)) = read_watch(&watch_path(&self.store.dir, &watch.id))? else {
             return Ok(Commit::Dropped);
         };
         if stored != start_version {
@@ -237,7 +236,7 @@ impl Txn<'_> {
 
     /// Delete a watch file.
     pub(super) fn delete(&mut self, id: &str) -> Result<()> {
-        let path = watch_file(&self.store.dir, id);
+        let path = watch_path(&self.store.dir, id);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -285,7 +284,7 @@ impl Txn<'_> {
         if matches!(read_body(&path), Body::Found(_)) {
             return Ok(());
         }
-        write_atomic(&path, bytes)
+        atomic_write(&path, bytes)
     }
 }
 
@@ -333,7 +332,7 @@ pub(super) fn new_version() -> String {
 
 /// A watch file is `<id>.json`, the extension in any case (as the base loader
 /// reads it).
-fn is_watch_file(path: &Path) -> bool {
+fn is_watch_path(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
@@ -359,7 +358,7 @@ fn read_body(path: &Path) -> Body {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    if hex::encode(Sha256::digest(&bytes)) == name {
+    if super::diff::sha256_hex(&bytes) == name {
         Body::Found(bytes)
     } else {
         Body::Corrupt
@@ -399,19 +398,37 @@ fn list_watches(dir: &Path) -> Result<Vec<Versioned>> {
     Ok(out)
 }
 
-/// Write a file whole: temp file in the same folder, sync, rename over.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("{}.tmp", new_version()));
-    let mut file = File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
-}
+/// Test-only ways to put files in the folder through the store, so tests
+/// need no second writer.
+#[cfg(test)]
+impl Store {
+    /// The watch folder.
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
+    }
 
-pub(super) fn watch_file(dir: &Path, id: &str) -> PathBuf {
-    dir.join(format!("{id}.json"))
+    /// Write `watch` (replacing any file of that id); returns its token.
+    pub(super) fn put(&self, watch: &Watch) -> String {
+        let mut budget = Budget::new(Duration::from_secs(5));
+        let mut txn = self.begin(&mut budget).unwrap();
+        txn.delete(&watch.id).unwrap();
+        txn.create(watch, None).unwrap()
+    }
+
+    /// Write a body under `hash` as given.
+    pub(super) fn put_body(&self, hash: &str, bytes: &[u8]) {
+        let mut budget = Budget::new(Duration::from_secs(5));
+        self.begin(&mut budget)
+            .unwrap()
+            .write_body(hash, bytes)
+            .unwrap();
+    }
+
+    /// Delete a watch file.
+    pub(super) fn remove(&self, id: &str) {
+        let mut budget = Budget::new(Duration::from_secs(5));
+        self.begin(&mut budget).unwrap().delete(id).unwrap();
+    }
 }
 
 #[cfg(test)]

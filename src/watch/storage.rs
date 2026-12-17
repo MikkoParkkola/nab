@@ -3,7 +3,6 @@
 //! Each watch is stored as `<storage_dir>/<id>.json`.
 //! Snapshot body bytes are stored content-addressed at `<snapshot_dir>/<sha256>`.
 
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -11,27 +10,15 @@ use anyhow::{Context, Result};
 
 use super::types::{Watch, WatchId, WatchSnapshot};
 
-// ─── Watch persistence ────────────────────────────────────────────────────────
-
-/// Persist a watch's metadata to `<dir>/<id>.json`.
-pub fn save_watch(dir: &Path, watch: &Watch) -> Result<()> {
-    fs::create_dir_all(dir)
-        .with_context(|| format!("create watch storage dir {}", dir.display()))?;
-    let path = watch_path(dir, &watch.id);
-    let bytes = serde_json::to_vec_pretty(watch).context("serialize watch")?;
-    atomic_write(&path, &bytes)
-}
+// ─── Watch persistence (read side) ────────────────────────────────────────────
+//
+// Every write goes through the locked store (`super::store`): one writer, one
+// lock. What is left here reads, and the two helpers the store writes with.
 
 /// Load a watch from `<dir>/<id>.json`, returning `None` if it does not exist.
 pub fn load_watch(dir: &Path, id: &WatchId) -> Option<Watch> {
     let bytes = fs::read(watch_path(dir, id)).ok()?;
     serde_json::from_slice(&bytes).ok()
-}
-
-/// Delete a watch file from `<dir>/<id>.json`.
-pub fn delete_watch(dir: &Path, id: &WatchId) -> Result<()> {
-    let path = watch_path(dir, id);
-    fs::remove_file(&path).with_context(|| format!("remove watch file {}", path.display()))
 }
 
 /// Load all watches from `dir`, silently skipping corrupt files.
@@ -53,46 +40,16 @@ pub fn load_all_watches(dir: &Path) -> Vec<Watch> {
         .collect()
 }
 
-fn watch_path(dir: &Path, id: &WatchId) -> PathBuf {
+/// The file a watch is stored in.
+pub(super) fn watch_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.json"))
 }
 
-// ─── Snapshot body storage ────────────────────────────────────────────────────
-
-/// Save body bytes to `<snapshot_dir>/<sha256>` (content-addressed, idempotent).
-pub fn save_snapshot_body(snapshot_dir: &Path, sha256: &str, body: &[u8]) -> Result<()> {
-    fs::create_dir_all(snapshot_dir)
-        .with_context(|| format!("create snapshot dir {}", snapshot_dir.display()))?;
-    let path = snapshot_dir.join(sha256);
-    if path.exists() {
-        // Deduplicated — identical content already stored.
-        return Ok(());
-    }
-    atomic_write(&path, body)
-}
+// ─── Snapshot body storage (read side) ────────────────────────────────────────
 
 /// Load snapshot body bytes from content-addressed storage.
 pub fn load_snapshot_body(snapshot_dir: &Path, sha256: &str) -> Option<Vec<u8>> {
     fs::read(snapshot_dir.join(sha256)).ok()
-}
-
-/// Garbage-collect snapshot files that are no longer referenced by any watch.
-///
-/// Called after a watch is removed or its snapshot list is pruned.
-pub fn gc_snapshots<S: std::hash::BuildHasher>(
-    snapshot_dir: &Path,
-    referenced: &HashSet<String, S>,
-) {
-    let Ok(entries) = fs::read_dir(snapshot_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if let Some(name) = entry.file_name().to_str()
-            && !referenced.contains(name)
-        {
-            let _ = fs::remove_file(entry.path()); // best-effort
-        }
-    }
 }
 
 /// Prune snapshot metadata on a watch to at most `max` entries (newest retained).
@@ -109,9 +66,15 @@ pub fn prune_snapshots(snapshots: &mut Vec<WatchSnapshot>, max: usize) -> Vec<St
 
 // ─── Atomic write ─────────────────────────────────────────────────────────────
 
-fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data).with_context(|| format!("write tmp file {}", tmp.display()))?;
+/// Write a file whole: a uniquely named temp file in the same folder, synced,
+/// then renamed over `path`. The store's only way of writing.
+pub(super) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let tmp = path.with_extension(format!("{}.tmp", super::store::new_version()));
+    let mut file = fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    file.write_all(data)
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
 }
@@ -119,86 +82,9 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::watch::types::WatchOptions;
-    use tempfile::TempDir;
     use time::OffsetDateTime;
 
-    fn tmp() -> TempDir {
-        tempfile::tempdir().expect("tmp dir")
-    }
-
-    fn make_watch(id: &str, url: &str) -> Watch {
-        Watch {
-            id: id.into(),
-            url: url.into(),
-            selector: None,
-            interval_secs: 3600,
-            created_at: OffsetDateTime::now_utc(),
-            last_check_at: None,
-            last_change_at: None,
-            last_etag: None,
-            last_last_modified: None,
-            snapshots: vec![],
-            consecutive_errors: 0,
-            options: WatchOptions::default(),
-        }
-    }
-
-    #[test]
-    fn save_and_load_roundtrips() {
-        // GIVEN
-        let dir = tmp();
-        let w = make_watch("abc12345", "https://example.com");
-        // WHEN
-        save_watch(dir.path(), &w).unwrap();
-        let loaded = load_watch(dir.path(), &w.id).unwrap();
-        // THEN
-        assert_eq!(loaded.url, w.url);
-        assert_eq!(loaded.id, w.id);
-    }
-
-    #[test]
-    fn delete_removes_file() {
-        // GIVEN
-        let dir = tmp();
-        let w = make_watch("del00001", "https://del.com");
-        save_watch(dir.path(), &w).unwrap();
-        // WHEN
-        delete_watch(dir.path(), &w.id).unwrap();
-        // THEN
-        assert!(load_watch(dir.path(), &w.id).is_none());
-    }
-
-    #[test]
-    fn load_all_watches_finds_saved() {
-        // GIVEN
-        let dir = tmp();
-        for i in 0..3usize {
-            save_watch(
-                dir.path(),
-                &make_watch(&format!("watch{i:05}"), &format!("https://{i}.com")),
-            )
-            .unwrap();
-        }
-        // WHEN
-        let watches = load_all_watches(dir.path());
-        // THEN
-        assert_eq!(watches.len(), 3);
-    }
-
-    #[test]
-    fn snapshot_body_dedup_shares_file() {
-        // GIVEN
-        let dir = tmp();
-        let body = b"identical content";
-        let sha = "deadbeef";
-        save_snapshot_body(dir.path(), sha, body).unwrap();
-        // WHEN: save same hash again
-        save_snapshot_body(dir.path(), sha, body).unwrap();
-        // THEN: only one file exists
-        let count = fs::read_dir(dir.path()).unwrap().count();
-        assert_eq!(count, 1);
-    }
+    // The write side lives in `store` and is tested in `store_tests`.
 
     #[test]
     fn prune_snapshots_keeps_newest() {

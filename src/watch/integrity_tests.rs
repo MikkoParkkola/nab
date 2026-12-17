@@ -1,7 +1,7 @@
 //! MIK-11423: integrity of the watch store with several managers or processes
-//! on one folder. These tests use only what main already has (the storage
-//! functions, `Polled::write`, `WatchManager::remove`), so each one fails on
-//! main for the reason it names.
+//! on one folder. The first version of these tests (commit f5f0f97) used only
+//! what main had and failed there for the reason each names; they now go
+//! through the store, as the product does.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,7 +79,7 @@ fn a_stale_poll_does_not_recreate_a_watch_another_manager_removed() {
     let version = create(dir.path(), &w);
     // The poll started while the watch existed; another manager then removed it.
     let mut poll = poll_of(&w, "h1", &version);
-    storage::delete_watch(dir.path(), &w.id).unwrap();
+    Store::new(dir.path().to_owned()).remove(&w.id);
 
     let _ = poll.write(&Store::new(dir.path().to_owned()));
 
@@ -96,7 +96,7 @@ fn a_poll_of_a_replaced_watch_does_not_overwrite_the_new_one() {
     let version = create(dir.path(), &old);
     let mut poll = poll_of(&old, "h2", &version);
     // Deleted, then a new watch took the same id before the old poll finished.
-    storage::delete_watch(dir.path(), &old.id).unwrap();
+    Store::new(dir.path().to_owned()).remove(&old.id);
     let new = watch("same0001", "https://x.test/new");
     create(dir.path(), &new);
 
@@ -137,22 +137,38 @@ async fn a_failed_file_delete_leaves_the_watch_registered() {
 async fn a_remove_keeps_the_bodies_another_manager_still_names() {
     let dir = tempfile::tempdir().unwrap();
     let snaps = dir.path().join("snapshots");
+    let store = Store::new(dir.path().to_owned());
+    let hash_of = |bytes: &[u8]| crate::watch::diff::sha256_hex(bytes);
+    let (first_hash, second_hash, orphan_hash) = (
+        hash_of(b"page one"),
+        hash_of(b"page two"),
+        hash_of(b"orphan"),
+    );
     let mut first = watch("first001", "https://x.test/1");
-    first.snapshots = vec![snapshot("hfirst")];
-    storage::save_watch(dir.path(), &first).unwrap();
-    storage::save_snapshot_body(&snaps, "hfirst", b"page").unwrap();
+    first.snapshots = vec![snapshot(&first_hash)];
+    store.put(&first);
+    store.put_body(&first_hash, b"page one");
+    store.put_body(&orphan_hash, b"orphan");
     let a = manager(&dir);
 
     // Another manager (or process) registers a watch after `a` loaded its table.
     let mut second = watch("secnd001", "https://x.test/2");
-    second.snapshots = vec![snapshot("hsecond")];
-    storage::save_watch(dir.path(), &second).unwrap();
-    storage::save_snapshot_body(&snaps, "hsecond", b"page").unwrap();
+    second.snapshots = vec![snapshot(&second_hash)];
+    store.put(&second);
+    store.put_body(&second_hash, b"page two");
 
     a.remove(&first.id).await.unwrap();
 
     assert!(
-        storage::load_snapshot_body(&snaps, "hsecond").is_some(),
+        storage::load_snapshot_body(&snaps, &second_hash).is_some(),
         "the remove deleted a body the other watch still names"
+    );
+    assert!(
+        storage::load_snapshot_body(&snaps, &first_hash).is_none(),
+        "the removed watch's own body stays"
+    );
+    assert!(
+        storage::load_snapshot_body(&snaps, &orphan_hash).is_none(),
+        "an orphan body stays"
     );
 }

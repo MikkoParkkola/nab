@@ -78,11 +78,8 @@ struct Tracked {
 ///
 /// Thread-safe; wrap in `Arc` to share across tasks.
 pub struct WatchManager {
-    /// Directory where `<id>.json` watch files are stored.
-    storage_dir: PathBuf,
-    /// Content-addressed snapshot body directory.
-    snapshot_dir: PathBuf,
-    /// The one writer of the watch files and snapshot bodies.
+    /// The one writer of the watch files and snapshot bodies, and the owner of
+    /// both folders' locations.
     store: store::Store,
     /// In-memory watch table (mirrors disk state), each watch with the version
     /// token of the file read or written with it: they are only ever set and
@@ -110,13 +107,10 @@ impl WatchManager {
 
     /// Create a `WatchManager` with an explicit storage directory (useful for tests).
     pub fn with_storage_dir(storage_dir: PathBuf) -> Result<Self> {
-        let snapshot_dir = storage_dir.join("snapshots");
         let (event_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
 
         let manager = Self {
-            store: store::Store::new(storage_dir.clone()),
-            storage_dir,
-            snapshot_dir,
+            store: store::Store::new(storage_dir),
             watches: Arc::new(RwLock::new(HashMap::new())),
             event_tx,
             poll_cycle: tokio::sync::Mutex::new(()),
@@ -393,7 +387,8 @@ impl WatchManager {
 
         // Each result is applied as it completes, so no more than the poll
         // concurrency of changed bodies is held at a time.
-        let mut results = std::pin::pin!(poller::pending_results(due, &self.snapshot_dir));
+        let snapshots = self.store.snapshot_dir();
+        let mut results = std::pin::pin!(poller::pending_results(due, &snapshots));
         while let Some(mut polled) = results.next().await {
             polled.version = started.get(&polled.result.id).cloned().unwrap_or_default();
             self.apply_results(vec![polled]).await;
@@ -534,11 +529,11 @@ mod tests {
         mgr.apply_results(vec![result]).await;
         assert!(mgr.list().await.is_empty(), "the watch came back");
         assert!(
-            storage::load_watch(&mgr.storage_dir, &watch.id).is_none(),
+            storage::load_watch(mgr.store.dir(), &watch.id).is_none(),
             "its file came back"
         );
         assert!(
-            storage::load_snapshot_body(&mgr.snapshot_dir, "abc123").is_none(),
+            storage::load_snapshot_body(&mgr.store.snapshot_dir(), "abc123").is_none(),
             "its snapshot came back"
         );
     }
@@ -591,7 +586,7 @@ mod tests {
                 },
             );
         }
-        storage::save_watch(&mgr.storage_dir, &watch).unwrap();
+        mgr.store.put(&watch);
 
         // WHEN
         let list = mgr.list().await;
@@ -627,7 +622,7 @@ mod tests {
                 },
             );
         }
-        storage::save_watch(&mgr.storage_dir, &watch).unwrap();
+        mgr.store.put(&watch);
 
         // WHEN: removed
         mgr.remove(&watch.id).await.unwrap();
@@ -645,11 +640,11 @@ mod tests {
         let sha = diff::sha256_hex(body);
 
         // WHEN: save same body twice
-        storage::save_snapshot_body(&mgr.snapshot_dir, &sha, body).unwrap();
-        storage::save_snapshot_body(&mgr.snapshot_dir, &sha, body).unwrap();
+        mgr.store.put_body(&sha, body);
+        mgr.store.put_body(&sha, body);
 
         // THEN: only one file
-        let count = std::fs::read_dir(&mgr.snapshot_dir).unwrap().count();
+        let count = std::fs::read_dir(mgr.store.snapshot_dir()).unwrap().count();
         assert_eq!(count, 1);
     }
 
