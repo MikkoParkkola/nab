@@ -189,6 +189,7 @@ fn fetch_structured_has_all_required_fields() {
         total_sections: 0,
         truncated: false,
         full_tokens: 0,
+        shown_tokens: 0,
         response_class: None,
         response_confidence: None,
         response_reason: None,
@@ -218,6 +219,7 @@ fn fetch_output_schema_advertises_optional_metadata_fields() {
         "total_sections",
         "truncated",
         "full_tokens",
+        "shown_tokens",
         "response_class",
         "response_confidence",
         "response_reason",
@@ -320,6 +322,7 @@ fn fetch_structured_preserves_content_verbatim() {
         total_sections: 0,
         truncated: false,
         full_tokens: 0,
+        shown_tokens: 0,
         response_class: None,
         response_confidence: None,
         response_reason: None,
@@ -348,6 +351,7 @@ fn fetch_structured_includes_truncation_metadata_when_flagged() {
         total_sections: 0,
         truncated: true,
         full_tokens: 8000,
+        shown_tokens: 6400,
         response_class: None,
         response_confidence: None,
         response_reason: None,
@@ -359,6 +363,7 @@ fn fetch_structured_includes_truncation_metadata_when_flagged() {
     // THEN truncation metadata fields are present
     assert_eq!(map["truncated"], serde_json::Value::Bool(true));
     assert_eq!(map["full_tokens"], serde_json::Value::Number(8000.into()));
+    assert_eq!(map["shown_tokens"], serde_json::Value::Number(6400.into()));
 }
 
 #[test]
@@ -375,6 +380,7 @@ fn fetch_structured_carries_download_note_only_when_set() {
             total_sections: 0,
             truncated: false,
             full_tokens: 0,
+            shown_tokens: 0,
             response_class: None,
             response_confidence: None,
             response_reason: None,
@@ -406,6 +412,7 @@ fn fetch_structured_carries_screen_notices_only_when_the_screen_found_something(
             total_sections: 0,
             truncated: true,
             full_tokens: 9000,
+            shown_tokens: 7200,
             response_class: None,
             response_confidence: None,
             response_reason: None,
@@ -472,6 +479,7 @@ fn fetch_structured_includes_response_diagnostics_when_present() {
         total_sections: 0,
         truncated: false,
         full_tokens: 0,
+        shown_tokens: 0,
         response_class: Some("bot_challenge"),
         response_confidence: Some(0.97),
         response_reason: Some("browser-challenge or CAPTCHA markers detected"),
@@ -983,6 +991,7 @@ fn fetch_structured_lists_emptied_sections_only_when_present() {
         total_sections: 0,
         truncated: false,
         full_tokens: 0,
+        shown_tokens: 0,
         response_class: None,
         response_confidence: None,
         response_reason: None,
@@ -1080,9 +1089,12 @@ async fn a_tor_fetch_with_a_session_is_an_error_and_connects_to_nothing() {
         "allow_private_ips": true,
     }))
     .expect("fetch arguments");
-    let result = tokio::time::timeout(std::time::Duration::from_secs(20), tool.run())
-        .await
-        .expect("the fetch ends");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        tool.run(crate::tools::fetch::ArticleAccess::Remote),
+    )
+    .await
+    .expect("the fetch ends");
     server.abort();
     assert_eq!(
         connections.load(Ordering::SeqCst),
@@ -1166,7 +1178,7 @@ async fn a_tor_fetch_gets_its_client_from_the_tor_maker_once() {
     let asked = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&asked);
     let result = tor_fetch_tool("http://selection-test.invalid/")
-        .run_with(move |_policy| {
+        .run_with(crate::tools::fetch::ArticleAccess::Remote, move |_policy| {
             counted.fetch_add(1, Ordering::SeqCst);
             Err(anyhow::anyhow!("the Tor maker was asked"))
         })
@@ -1184,7 +1196,9 @@ async fn a_refused_tor_client_never_falls_back_to_a_direct_request() {
 
     let (addr, hits, origin) = counting_origin().await;
     let result = tor_fetch_tool(&format!("http://{addr}/"))
-        .run_with(|_policy| Err(anyhow::anyhow!("socks connection refused")))
+        .run_with(crate::tools::fetch::ArticleAccess::Remote, |_policy| {
+            Err(anyhow::anyhow!("socks connection refused"))
+        })
         .await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     origin.abort();
@@ -1196,4 +1210,13 @@ async fn a_refused_tor_client_never_falls_back_to_a_direct_request() {
         error.contains("socks connection refused") && error.contains("no direct connection"),
         "{error}"
     );
+}
+
+/// clap's own check of the whole command definition: a conflict panics in a
+/// debug build when the command line is first built.
+#[test]
+fn the_whole_command_definition_passes_clap_self_check() {
+    use clap::CommandFactory as _;
+
+    crate::Cli::command().debug_assert();
 }

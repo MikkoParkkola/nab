@@ -363,19 +363,61 @@ impl BrowserLogin {
             .await
     }
 
+    /// The rendered DOM itself, from the same render as
+    /// [`Self::render_with_cookies`], for a caller that must inspect the page
+    /// before it is converted.
+    pub(crate) async fn render_html_with_cookies(
+        &self,
+        url: &str,
+        cookies: &[Cookie],
+    ) -> Result<String> {
+        self.render_html(
+            url,
+            cookies,
+            COOKIE_RENDER_SETTLE,
+            crate::render_session::RenderCookies::Caller,
+        )
+        .await
+    }
+
     /// Renders `url` through [`crate::render_session`], the routine `nab
     /// browser` uses: its own CDP connection to this browser, a fresh
-    /// proxied context that goes away with that connection, and the caller's
-    /// `cookies` set in that context only. Then converts the DOM.
+    /// proxied context that goes away with that connection, and the cookies
+    /// `cookie_source` makes of the caller's `cookies`, set in that context
+    /// only. Returns the rendered DOM.
+    async fn render_html(
+        &self,
+        url: &str,
+        cookies: &[Cookie],
+        settle: Duration,
+        cookie_source: fn(Vec<serde_json::Value>) -> crate::render_session::RenderCookies,
+    ) -> Result<String> {
+        let options = render_options(
+            self.browser.websocket_address(),
+            url,
+            cookies,
+            settle,
+            cookie_source,
+        );
+        Ok(crate::render_session::render(options).await?.html)
+    }
+
+    /// The same render, with the DOM converted and screened.
     async fn render_proxied(
         &self,
         url: &str,
         cookies: &[Cookie],
         settle: Duration,
     ) -> Result<String> {
-        let options = render_options(self.browser.websocket_address(), url, cookies, settle);
-        let rendered = crate::render_session::render(options).await?;
-        Self::dom_to_markdown(&rendered.html, url)
+        let html = self
+            .render_html(
+                url,
+                cookies,
+                settle,
+                crate::render_session::RenderCookies::BrowserDefault,
+            )
+            .await?;
+        crate::render_session::dom_to_markdown(&html, url, "task_browser")
     }
 
     /// Open `about:blank` with the SSRF Fetch guard armed, so no later
@@ -393,19 +435,6 @@ impl BrowserLogin {
                 Err(err)
             }
         }
-    }
-
-    /// Convert rendered DOM `html` to screened markdown.
-    ///
-    /// Shared tail for [`Self::render_markdown`] and
-    /// [`Self::render_with_cookies`]: reuses nab's existing HTML→markdown
-    /// converter under `src/content/` and the fetch-time YARA screen, so neither
-    /// render path duplicates the conversion / screening logic.
-    fn dom_to_markdown(html: &str, url: &str) -> Result<String> {
-        let markdown = crate::content::html::html_to_markdown_with_url(html, Some(url));
-        let screened = crate::security::guard_fetch_output(&markdown, "task_browser", url)
-            .context("YARA screen rejected the rendered page")?;
-        Ok(screened)
     }
 }
 
@@ -625,6 +654,7 @@ fn render_options(
     url: &str,
     cookies: &[Cookie],
     settle: Duration,
+    cookie_source: fn(Vec<serde_json::Value>) -> crate::render_session::RenderCookies,
 ) -> crate::render_session::BrowserRenderOptions {
     let cookies = cookies
         .iter()
@@ -642,13 +672,13 @@ fn render_options(
         .collect();
     crate::render_session::BrowserRenderOptions {
         url: url.to_string(),
+        cookie_source: cookie_source(cookies),
         cdp_url: cdp_url.to_string(),
         headers: Vec::new(),
         wait_ms: u64::try_from(settle.as_millis()).unwrap_or(u64::MAX),
         policy: crate::ssrf::SsrfPolicy::from_env(),
         page_load_timeout: crate::render_session::PAGE_LOAD_TIMEOUT,
         render_timeout: crate::render_session::RENDER_TIMEOUT,
-        cookies,
         basic_auth: None,
     }
 }
@@ -717,6 +747,32 @@ pub fn cookies_for_host<S: std::hash::BuildHasher>(
             path: "/".to_string(),
             secure: true,
             http_only: false,
+        })
+        .collect()
+}
+
+/// The cookies of a browser's own store whose domain applies to the host of
+/// `target_url`, as injectable cookies. Each keeps what the browser stored it
+/// with: its domain and path, `HttpOnly` and Secure. Selection is by domain only;
+/// a cookie's own path is kept and left for Chrome to enforce. A cookie for
+/// another site is not taken.
+#[cfg(feature = "browser")]
+#[must_use]
+pub(crate) fn cookies_from_store(
+    target_url: &str,
+    stored: &[crate::auth::cookies::storage_state::PlaywrightCookie],
+) -> Vec<Cookie> {
+    let host = crate::util::extract_domain(target_url);
+    stored
+        .iter()
+        .filter(|cookie| crate::render_proxy::cookie_applies(&host, &cookie.domain))
+        .map(|cookie| Cookie {
+            name: cookie.name.clone(),
+            value: cookie.value.clone(),
+            domain: cookie.domain.clone(),
+            path: cookie.path.clone(),
+            secure: cookie.secure,
+            http_only: cookie.http_only,
         })
         .collect()
 }
@@ -847,7 +903,13 @@ mod tests {
         };
         let settle = Duration::from_millis(2_500);
         let cdp = "ws://localhost:9222/devtools/browser/x";
-        let options = render_options(cdp, "https://a.test/p", &[cookie], settle);
+        let options = render_options(
+            cdp,
+            "https://a.test/p",
+            &[cookie],
+            settle,
+            crate::render_session::RenderCookies::BrowserDefault,
+        );
         assert_eq!(options.cdp_url, cdp);
         assert_eq!(options.wait_ms, 2_500);
         assert_eq!(options.render_timeout, Duration::from_secs(90));
@@ -856,7 +918,11 @@ mod tests {
             "name": "auth", "value": "v", "url": "https://a.test/p", "domain": ".a.test",
             "path": "/", "secure": true, "httpOnly": false,
         }]);
-        assert_eq!(serde_json::Value::from(options.cookies), expected);
+        let crate::render_session::RenderCookies::BrowserDefault(cookies) = options.cookie_source
+        else {
+            panic!("the browser-default source was lost");
+        };
+        assert_eq!(serde_json::Value::from(cookies), expected);
     }
 
     /// The login page's wait is cut off at its bound, and a navigation that
@@ -904,7 +970,13 @@ mod tests {
             http_only: true,
         };
         let url = "http://1.1.1.1/page";
-        let mut options = render_options(&cdp_url, url, &[cookie], Duration::from_millis(50));
+        let mut options = render_options(
+            &cdp_url,
+            url,
+            &[cookie],
+            Duration::from_millis(50),
+            crate::render_session::RenderCookies::BrowserDefault,
+        );
         // Never the caller's environment: a test opt-out must not leak in.
         options.policy = crate::ssrf::SsrfPolicy::deny_all();
         let rendered = crate::render_session::render(options).await;
@@ -950,6 +1022,42 @@ mod tests {
         assert_eq!(c.domain, ".x.com");
         assert_eq!(c.path, "/");
         assert!(c.secure);
+    }
+
+    /// MIK-5688: a cookie read from the browser's own store keeps the attributes
+    /// the browser stored it with (`HttpOnly`, Secure, domain, path), and a cookie
+    /// for another site is not taken at all.
+    #[cfg(feature = "browser")]
+    #[test]
+    fn cookies_from_store_keep_each_cookies_own_attributes() {
+        use crate::auth::cookies::storage_state::{PlaywrightCookie, SameSite};
+        let stored = |name: &str, domain: &str, path: &str, http_only: bool, secure: bool| {
+            PlaywrightCookie {
+                name: name.to_owned(),
+                value: "v".to_owned(),
+                domain: domain.to_owned(),
+                path: path.to_owned(),
+                expires: -1.0,
+                http_only,
+                secure,
+                same_site: SameSite::Lax,
+            }
+        };
+        let cookies = cookies_from_store(
+            "https://x.com/i/article/1",
+            &[
+                stored("auth_token", ".x.com", "/", true, true),
+                stored("lang", "x.com", "/i", false, false),
+                stored("other", ".example.com", "/", true, true),
+            ],
+        );
+        assert_eq!(cookies.len(), 2, "{cookies:?}");
+        let auth = cookies.iter().find(|c| c.name == "auth_token").unwrap();
+        assert!(auth.http_only && auth.secure, "{auth:?}");
+        assert_eq!((auth.domain.as_str(), auth.path.as_str()), (".x.com", "/"));
+        let lang = cookies.iter().find(|c| c.name == "lang").unwrap();
+        assert!(!lang.http_only && !lang.secure, "{lang:?}");
+        assert_eq!((lang.domain.as_str(), lang.path.as_str()), ("x.com", "/i"));
     }
 
     #[test]

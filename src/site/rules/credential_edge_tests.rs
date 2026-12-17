@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+//! MIK-11411 edge cases of the credential redirect handling: a terminal 304,
+//! a redirect loop, a host change, the SSRF check on the continuation, a
+//! client that follows no redirect, the URL kept out of errors, and the
+//! sensitive flag on configured values. The matrix itself is in
+//! `credential_matrix_tests`.
+
+use super::credential_matrix_tests::{KEY, Kind, Source, heads, rule, rule_with, serve};
+use super::*;
+
+const SIGNED: &str = "secret-sig-11411";
+const COOKIE: &str = "sid=cookie-sentinel-11411";
+
+fn url_of(port: u16, path: &str) -> String {
+    format!("http://127.0.0.1:{port}/{path}")
+}
+
+#[tokio::test]
+async fn a_304_is_the_final_answer_and_nothing_is_followed() {
+    let (port, seen) = serve(304, "/final".to_string());
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+    let _ = rule(Kind::Primary, Source::Literal)
+        .extract_with(&url_of(port, "start"), &client, None, None, None, |_| true)
+        .await;
+    let sent = heads(&seen);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains(KEY), "{sent:?}");
+}
+
+#[tokio::test]
+async fn a_redirect_loop_ends_and_only_the_first_request_has_the_credential() {
+    let (port, seen) = serve(302, "/start".to_string());
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+    let err = rule(Kind::Primary, Source::Literal)
+        .extract_with(&url_of(port, "start"), &client, None, None, None, |_| true)
+        .await
+        .expect_err("a loop is an error");
+    let sent = heads(&seen);
+    assert!(sent.len() > 1 && sent.len() < 20, "{} requests", sent.len());
+    assert!(sent[0].contains(KEY), "{sent:?}");
+    assert!(sent[1..].iter().all(|h| !h.contains(KEY)), "{sent:?}");
+    assert!(!format!("{err:#}").contains(KEY));
+}
+
+/// A redirect to another host name (127.0.0.1 to localhost): the explicit
+/// cookie is not carried, with or without a credential on the request.
+#[tokio::test]
+async fn an_explicit_cookie_does_not_cross_a_host_change() {
+    for source in [Source::Auth, Source::Literal] {
+        let (other_port, other_seen) = serve(200, String::new());
+        let (port, seen) = serve(302, format!("http://localhost:{other_port}/final"));
+        let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+        let _ = rule(Kind::Primary, source)
+            .extract_with(
+                &url_of(port, "start"),
+                &client,
+                Some(COOKIE),
+                None,
+                None,
+                |_| true,
+            )
+            .await;
+        let sent = heads(&seen);
+        let first = sent.iter().find(|h| h.starts_with("GET /start "));
+        assert!(first.is_some_and(|h| h.contains(COOKIE)), "{sent:?}");
+        let reached = heads(&other_seen);
+        assert!(
+            !reached.is_empty(),
+            "{source:?}: the redirect was not followed"
+        );
+        assert!(
+            reached
+                .iter()
+                .all(|h| !h.contains(COOKIE) && !h.contains(KEY)),
+            "{source:?}: {reached:?}"
+        );
+    }
+}
+
+/// The destination check applies to the hand-made hop: a named session that
+/// approves only the first server must refuse the redirect to another one,
+/// and the other server sees no connection.
+#[tokio::test]
+async fn a_refused_continuation_destination_receives_no_connection() {
+    let (other_port, other_seen) = serve(200, String::new());
+    let target = url_of(other_port, "final");
+    let (port, seen) = serve(302, target);
+    let first = url_of(port, "start");
+    let entry = crate::session::build_transient_entry(None, Some(&first)).unwrap();
+    let allowed = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let client = AcceleratedClient::from_test_session(&entry, allowed).unwrap();
+    let err = rule(Kind::Primary, Source::Literal)
+        .extract_with(&first, &client, None, None, None, |_| true)
+        .await
+        .expect_err("the continuation destination is refused");
+    let text = format!("{err:#}");
+    assert!(text.contains("SSRF blocked"), "{text}");
+    assert!(!text.contains(KEY), "{text}");
+    assert!(!heads(&seen).is_empty(), "the first request was not sent");
+    let reached = heads(&other_seen);
+    assert!(
+        reached.is_empty(),
+        "the refused host was reached: {reached:?}"
+    );
+}
+
+/// A client built to follow no redirect keeps that choice: the redirect
+/// answer is returned and nothing is continued.
+#[tokio::test]
+async fn a_client_that_follows_no_redirect_is_not_made_to_follow_one() {
+    let (port, seen) = serve(302, "/final".to_string());
+    let client = AcceleratedClient::new_no_redirect().unwrap();
+    let _ = rule(Kind::Primary, Source::Literal)
+        .extract_with(&url_of(port, "start"), &client, None, None, None, |_| true)
+        .await;
+    let sent = heads(&seen);
+    assert_eq!(sent.len(), 1, "the redirect was followed: {sent:?}");
+}
+
+/// A signed redirect target is not echoed into an error.
+#[tokio::test]
+async fn the_redirect_target_query_is_not_in_the_error() {
+    let target = format!("/boom?sig={SIGNED}");
+    let (port, _seen) = serve(302, target);
+    let client = AcceleratedClient::new().unwrap().admitting_fixture_hops();
+    let err = rule(Kind::Primary, Source::Literal)
+        .extract_with(&url_of(port, "start"), &client, None, None, None, |_| true)
+        .await
+        .expect_err("the follow-up answers 500");
+    let text = format!("{err:#}");
+    assert!(text.contains("500"), "{text}");
+    assert!(
+        !text.contains(SIGNED),
+        "the signed query is in the error: {text}"
+    );
+}
+
+/// The origin test behind "carry the explicit cookie into the follow-up":
+/// a change of scheme alone (same host, same explicit port) is another origin,
+/// as is a change of host or of port. The HTTP client's own drop of the
+/// `Cookie` header on such a change is reqwest `redirect.rs:239-252`.
+#[test]
+fn a_scheme_only_change_is_another_origin() {
+    assert!(!same_origin(
+        "https://example.test:8443/a",
+        "http://example.test:8443/a"
+    ));
+    assert!(!same_origin(
+        "http://example.test:8080/a",
+        "https://example.test:8080/a"
+    ));
+    assert!(!same_origin("http://a.test/x", "http://b.test/x"));
+    assert!(!same_origin("http://a.test:1/x", "http://a.test:2/x"));
+    assert!(same_origin("http://a.test:1/x", "http://a.test:1/y?q=1"));
+}
+
+/// A configured credential value is marked sensitive, as a resolved one is.
+#[test]
+fn a_configured_credential_value_is_marked_sensitive() {
+    let http = crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .build()
+        .unwrap();
+    let url = "http://127.0.0.1:1/start";
+    let request = rule_with(Kind::Primary, Source::Literal, "")
+        .request_on(&http, url, url, None, None, Credentials::Send)
+        .build()
+        .unwrap();
+    let header = request
+        .headers()
+        .get("x-api-key")
+        .expect("the configured header is on the request");
+    assert!(
+        header.is_sensitive(),
+        "the configured value is not sensitive"
+    );
+    assert!(!format!("{:?}", request.headers()).contains(KEY));
+}
