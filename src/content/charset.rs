@@ -50,7 +50,7 @@ pub fn decode_body<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
 /// by its standard name, so what the decoder reads from this value is the very
 /// encoding it found in the original header.
 pub(crate) fn html_type_keeping_charset(content_type: &str) -> String {
-    let named = charset_parameter(content_type)
+    let named = charset_label(content_type)
         .and_then(|label| Encoding::for_label(label.as_bytes()))
         .filter(|encoding| *encoding != REPLACEMENT);
     match named {
@@ -59,56 +59,14 @@ pub(crate) fn html_type_keeping_charset(content_type: &str) -> String {
     }
 }
 
-/// The value of the `charset` parameter, outside quotes: a semicolon inside a
-/// quoted value of another parameter does not start a new parameter. A quoted
-/// value loses its quotes and the backslash of each quoted pair.
-fn charset_parameter(content_type: &str) -> Option<String> {
-    let mut parameters = Vec::new();
-    let (mut current, mut quoted, mut escaped) = (String::new(), false, false);
-    for character in content_type.chars() {
-        match character {
-            _ if escaped => {
-                escaped = false;
-                current.push(character);
-            }
-            '\\' if quoted => {
-                escaped = true;
-                current.push(character);
-            }
-            '"' => {
-                quoted = !quoted;
-                current.push(character);
-            }
-            ';' if !quoted => parameters.push(std::mem::take(&mut current)),
-            _ => current.push(character),
-        }
-    }
-    parameters.push(current);
-    parameters
-        .iter()
-        .skip(1)
-        .filter_map(|parameter| parameter.split_once('='))
-        .find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
-        .and_then(|(_, value)| unquote(value.trim()))
-}
-
-/// `value` without its surrounding quotes; in double quotes, each quoted pair
-/// is its second character. A quoted string that is never closed (the last
-/// quote is escaped, or there is none) is no value at all.
-fn unquote(value: &str) -> Option<String> {
-    let Some(inner) = value.strip_prefix('"') else {
-        return Some(value.trim_matches('\'').trim().to_owned());
-    };
-    let mut out = String::new();
-    let mut characters = inner.chars();
-    loop {
-        match characters.next()? {
-            '"' => break,
-            '\\' => out.push(characters.next()?),
-            other => out.push(other),
-        }
-    }
-    Some(out.trim().to_owned())
+/// The `charset` parameter of `content_type`, read as the `mime` crate reads a
+/// media type (the reading `reqwest` applies on the routes not converted yet).
+/// A header that does not parse names no charset. A label in single quotes
+/// loses them (they are ordinary characters to the parser).
+fn charset_label(content_type: &str) -> Option<String> {
+    let media_type: mime::Mime = content_type.parse().ok()?;
+    let label = media_type.get_param(mime::CHARSET)?;
+    Some(label.as_str().trim_matches('\'').trim().to_owned())
 }
 
 /// The encoding the `charset` parameter of `content_type` names, if it names
@@ -116,7 +74,7 @@ fn unquote(value: &str) -> Option<String> {
 /// WHATWG "replacement" encoding some legacy labels map to: it would turn the
 /// whole page into one replacement character.
 fn header_encoding(content_type: &str) -> Option<&'static Encoding> {
-    let value = charset_parameter(content_type)?;
+    let value = charset_label(content_type)?;
     Encoding::for_label(value.as_bytes())
         .filter(|encoding| *encoding != UTF_8 && *encoding != REPLACEMENT)
 }
@@ -134,7 +92,7 @@ mod tests {
             "text/html; charset=windows-1252",
             "text/html; charset=ISO-8859-1",
             "text/html;CHARSET=\"windows-1252\"",
-            "text/html; charset = 'latin1'",
+            "text/html; charset='latin1'",
         ] {
             let text = decode_body(bytes, label);
             assert!(text.starts_with("café "), "{label}: {text}");
@@ -223,34 +181,64 @@ mod tests {
     }
 
     #[test]
-    fn quoted_pairs_and_unfinished_quotes_are_read_as_written() {
-        let bytes = b"caf\xE9";
-        // A quoted pair inside the quotes: the backslash drops out of the label.
+    fn quoted_values_and_unfinished_quotes_are_read_as_the_mime_parser_reads_them() {
+        let latin = b"caf\xE9";
+        let utf8 = "café".as_bytes();
+        // There is no quoted-pair in the parser: the backslash is part of the
+        // label, which is then no label, so the body is read as UTF-8.
         assert_eq!(
-            decode_body(bytes, "text/html; charset=\"windows\\-1252\""),
-            "café"
+            decode_body(latin, "text/html; charset=\"windows\\-1252\""),
+            "caf\u{fffd}"
         );
-        // An escaped quote inside another parameter's value does not end it.
+        // An escaped quote ends the quoted value, and what follows is no
+        // parameter: the header names no charset.
         assert_eq!(
-            decode_body(bytes, "text/html; t=\"a\\\";b\"; charset=windows-1252"),
-            "café"
+            decode_body(latin, "text/html; t=\"a\\\";b\"; charset=windows-1252"),
+            "caf\u{fffd}"
         );
         // An unfinished quote takes the rest as its value: no charset follows.
         assert_eq!(
-            decode_body("café".as_bytes(), "text/html; t=\"open; charset=latin1"),
+            decode_body(utf8, "text/html; t=\"open; charset=latin1"),
             "café"
         );
         // A quoted value whose closing quote is escaped, or that ends in a
-        // backslash, is never closed: it names no charset.
+        // backslash, or is never closed, names no charset.
         for value in ["\"windows-1252\\\"", "\"windows-1252\\", "\"windows-1252"] {
             let header = format!("text/html; charset={value}");
-            assert_eq!(decode_body("café".as_bytes(), &header), "café", "{header}");
+            assert_eq!(decode_body(utf8, &header), "café", "{header}");
         }
         // An explicit UTF-8 label survives on the sniffed-HTML route.
         assert_eq!(
             html_type_keeping_charset("application/octet-stream; charset=utf-8"),
             "text/html; charset=UTF-8"
         );
+    }
+
+    #[test]
+    fn a_header_the_mime_parser_rejects_names_no_charset() {
+        let utf8 = "café".as_bytes();
+        for header in [
+            // Spaces around the equals sign.
+            "text/html; charset = latin1",
+            // A space before the semicolon.
+            "text/html ; charset=latin1",
+            // An empty parameter.
+            "text/html;; charset=latin1",
+            // No media type.
+            "charset=latin1",
+            "; charset=latin1",
+        ] {
+            assert_eq!(decode_body(utf8, header), "café", "{header}");
+        }
+        // A trailing semicolon and no space after the first one are fine.
+        let latin = b"caf\xE9";
+        for header in [
+            "text/html; charset=windows-1252;",
+            "text/html;charset=windows-1252",
+            "TEXT/HTML; CHARSET=Windows-1252",
+        ] {
+            assert_eq!(decode_body(latin, header), "café", "{header}");
+        }
     }
 
     #[test]
