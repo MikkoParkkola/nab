@@ -61,6 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `nab submit --1password` (alias `--op`) now fails with "not supported by
+  this command yet" before any request, where it used to be ignored.
+  `nab submit --cookies <browser>`, `nab submit --format compact` or `json`,
+  `nab login --headers` and `nab login --format compact` or `json` print one
+  warning on stderr that they have no effect yet, and the command runs as
+  before; their help text says so (MIK-11437).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -145,6 +151,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab submit --field` no longer has the short name `-f`. In `nab submit`, `-f`
+  is `--format`; the two clashed in the command definition. Use `--field` for
+  form fields. `nab context` no longer declares its own `-v/--verbose`: it takes
+  the global flag, so `nab context -v` shows the log lines that its default
+  hides and still prints the page (MIK-11436).
+- A site rule's configured credential headers (for example an `X-Api-Key`) and
+  its `auth` value are no longer sent again after a redirect. The redirect is
+  followed to its `Location` through nab's checked redirect path, without the
+  credentials. Every hop is checked under the SSRF policy, a named session's
+  own approval included, and a guarded client refuses a credentialed first
+  request to a refused address before anything is sent. `User-Agent`, `Accept`
+  and `X-GitHub-Api-Version` still go along. An explicit cookie, and a cookie
+  the credentialed response sets, follow a redirect to the same origin only.
+  A client you built from your own `reqwest` clients is refused for the rule
+  before anything is sent, and the error names the rule. An error from a
+  followed redirect names the target's origin only, and a 401, 403 or 429 from
+  it stays readable as a refusal. The hops that nab's redirect path logs name
+  the origin without the query string, which can hold a signature. The GitHub
+  README reader follows a renamed repository's redirect (MIK-11411).
 - A resolver that answers slowly or never no longer freezes the process during
   `nab login` or a site rule with credentials. The name lookup now runs away
   from the async runtime and gives up after 10 seconds, as a fetch does
