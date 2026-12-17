@@ -11,10 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use reqwest::Method;
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 
-use crate::http_client::AcceleratedClient;
+use crate::http_client::{AcceleratedClient, SafeRequestOptions};
+use crate::ssrf::SsrfPolicy;
 
 /// Prefetch manager for connection warming.
 ///
@@ -66,15 +68,23 @@ impl PrefetchManager {
             format!("https://{host}")
         };
 
-        // Use a lightweight request that most servers will handle quickly
-        let response = self
-            .client
-            .inner()
-            .head(&url)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .with_context(|| format!("Preconnect HEAD request failed for {host}"))?;
+        // Use a lightweight request that most servers will handle quickly.
+        // It goes through the checked request path: the first URL and every
+        // redirect hop are checked under the SSRF policy before anything is
+        // sent, with an awaited lookup, and pinned to the approved address.
+        let options = SafeRequestOptions {
+            method: Method::HEAD,
+            ssrf_policy: SsrfPolicy::from_env(),
+            ..SafeRequestOptions::default()
+        };
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.client.request_safe(&url, options),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out after 5 s"))
+        .and_then(|sent| sent)
+        .with_context(|| format!("Preconnect HEAD request failed for {host}"))?;
 
         let elapsed = start.elapsed();
 
@@ -86,9 +96,7 @@ impl PrefetchManager {
 
         info!(
             "Preconnected to {} in {:?} (status: {})",
-            host,
-            elapsed,
-            response.status()
+            host, elapsed, response.status
         );
 
         Ok(elapsed)
