@@ -223,10 +223,12 @@ pub enum Route {
     /// and fails closed when it does not resolve. What happens next depends
     /// on the proxy's scheme: a `socks4://` or `socks5://` proxy leaves
     /// resolution to the client, so a `request_safe` hop or a credential
-    /// request goes to the address that check approved (one lookup, pinned);
-    /// other requests through the client are checked but not pinned. Any
-    /// other proxy (`socks5h://`, `http://`, `https://`) resolves the name
-    /// itself, and nab cannot see the address it dials.
+    /// request goes to the address that check approved (one lookup, pinned).
+    /// Other requests through the client are not pinned, and only their
+    /// redirect hops are checked: the first URL needs
+    /// [`AcceleratedClient::check_url`] from the caller. Any other proxy
+    /// (`socks5h://`, `http://`, `https://`) resolves the name itself, and
+    /// nab cannot see the address it dials.
     Proxy(String),
     /// Through Tor ([`TOR_PROXY_URL`]), which resolves names remotely by
     /// design: only a URL's scheme and an IP-literal host can be checked.
