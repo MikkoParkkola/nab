@@ -145,6 +145,37 @@ fn variant_page(path: &str, to: &str) -> Option<String> {
             "document.getElementById('a-go').before(Object.assign(\
              document.createElement('button'), { id: 'a-early', type: 'submit' }))",
         ),
+        // A form with no submit control; the typed username appends a plain one
+        // whose submission is the form's own.
+        "/login-appears-same" => PAGE
+            .replace(
+                "<fieldset disabled><button id=\"a-dead\">Disabled</button></fieldset>",
+                "",
+            )
+            .replace("<button id=\"a-go\">Sign in</button>", "")
+            .replace(
+                "</body>",
+                &on_username_input(
+                    "const b = document.createElement('button'); b.id = 'a-new'; \
+                     b.type = 'submit'; document.getElementById('a').appendChild(b);",
+                ),
+            ),
+        // Whenever a username or password field is emptied (the fill's cleanup),
+        // the page puts a value back.
+        "/login-refill" => PAGE
+            .replace(
+                "<button id=\"a-go\">Sign in</button>",
+                "<button id=\"a-go\" formaction=\"/session-a\">Sign in</button>",
+            )
+            .replace(
+                "</body>",
+                "<script>\
+             document.getElementById('a-pass').addEventListener('input', (e) => \
+               { if (e.target.value === '') { e.target.value = 'refilled'; } });\
+             document.getElementById('a-user').addEventListener('input', () => \
+               { document.getElementById('a-go').setAttribute('formaction', '/session-other'); });\
+             </script></body>",
+            ),
         // The form has no submit control at all; the typed username adds one whose
         // own formaction goes to another path.
         "/login-appears" => PAGE
@@ -532,6 +563,7 @@ const OWNER_CHANGED: &str = "left the form it was found in";
 const SUBMISSION_CHANGED: &str = "submission changed during the fill";
 const SUBMITTER_DISABLED: &str = "submit control is disabled";
 const SUBMITTER_GONE: &str = "submit control is gone";
+const NOT_KNOWN_CLEARED: &str = "fields cleared: unknown";
 const CLEARED: &str = "fields cleared: yes";
 
 /// The fill on a page that changes under it, one case per page variant, on one
@@ -576,6 +608,7 @@ async fn real_chrome_fill_cases() {
     // asserted once at the end.
     let mut problems = submit_control_cases(&site, &login).await;
     problems.extend(held_control_cases(&site, &login).await);
+    problems.extend(report_cases(&site, &login).await);
     if !problems.is_empty() {
         eprintln!("failing cases so far:\n{}", problems.join("\n"));
     }
@@ -759,6 +792,43 @@ where
         posts_in(&requests).is_empty(),
         "/login-action: {requests:#?}"
     );
+}
+
+/// Two guards on what the fill reports. A page that puts a value back when the
+/// cleanup empties a field makes the read-back non-empty: the refusal says the
+/// fields are NOT known to be cleared (the cleanup cannot beat a page that
+/// refills; it must not claim it did). A form with no submit control at the
+/// start that gains a plain one (the form's own submission) is filled and
+/// nothing is clicked, as for any form without a submit control.
+async fn report_cases<F, Fut>(site: &TwoFormSite, login: &F) -> Vec<String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<crate::browser::Cookie>, String>>,
+{
+    let mut problems = Vec::new();
+    let outcome = login("/login-refill".to_owned()).await;
+    let requests = site.take_requests();
+    match outcome {
+        Err(error) if error.contains(SUBMISSION_CHANGED) && error.contains(NOT_KNOWN_CLEARED) => {}
+        other => problems.push(format!(
+            "/login-refill: expected a refusal with \"{NOT_KNOWN_CLEARED}\": {other:?}"
+        )),
+    }
+    if !posts_in(&requests).is_empty() || !ids_of_kind(&requests, "click").is_empty() {
+        problems.push(format!("/login-refill: a POST or a click: {requests:#?}"));
+    }
+
+    let outcome = login("/login-appears-same".to_owned()).await;
+    let requests = site.take_requests();
+    if let Err(error) = outcome {
+        problems.push(format!("/login-appears-same: refused: {error}"));
+    }
+    if !posts_in(&requests).is_empty() || !ids_of_kind(&requests, "click").is_empty() {
+        problems.push(format!(
+            "/login-appears-same: a POST or a click: {requests:#?}"
+        ));
+    }
+    problems
 }
 
 /// The submit control chosen at the start is held BY REFERENCE: a look-alike
