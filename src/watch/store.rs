@@ -459,7 +459,7 @@ fn list_watches(dir: &Path) -> Result<Vec<Versioned>> {
         let path = entry
             .with_context(|| format!("list {}", dir.display()))?
             .path();
-        if !is_watch_file(&path) {
+        if !is_watch_path(&path) {
             continue;
         }
         // Under the lock nothing else writes, so a listed entry that is not

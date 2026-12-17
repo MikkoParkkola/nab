@@ -339,8 +339,8 @@ fn only_one_of_two_overlapping_robots_outcomes_reports() {
 
     let first = handle_robots_skip(w.clone(), url, Reason::Disallowed);
     let second = handle_robots_skip(w.clone(), url, Reason::Disallowed);
-    let (first, _) = first.settle(Ok(()));
-    let (second, _) = second.settle(Ok(()));
+    let (first, _) = first.settle(Ok(Written::Saved));
+    let (second, _) = second.settle(Ok(Written::Saved));
     forget_watch(&w.id);
 
     assert!(matches!(first.event, WatchEvent::Error { .. }));

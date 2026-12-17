@@ -875,20 +875,26 @@ mod tests {
         _dir: &std::path::Path,
     ) -> PollResult {
         super::handle_robots_skip(watch, url, reason)
-            .settle(Ok(()))
+            .settle(Ok(Written::Saved))
             .0
     }
 
     fn handle_fetch_error(watch: Watch, error: String, _dir: &std::path::Path) -> PollResult {
-        super::handle_fetch_error(watch, error).settle(Ok(())).0
+        super::handle_fetch_error(watch, error)
+            .settle(Ok(Written::Saved))
+            .0
     }
 
     fn handle_backoff(watch: Watch, status: u16, _dir: &std::path::Path) -> PollResult {
-        super::handle_backoff(watch, status).settle(Ok(())).0
+        super::handle_backoff(watch, status)
+            .settle(Ok(Written::Saved))
+            .0
     }
 
     fn handle_not_modified(watch: Watch, _dir: &std::path::Path) -> PollResult {
-        super::handle_not_modified(watch).settle(Ok(())).0
+        super::handle_not_modified(watch)
+            .settle(Ok(Written::Saved))
+            .0
     }
 
     #[test]
