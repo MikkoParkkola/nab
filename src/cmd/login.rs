@@ -58,7 +58,7 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
     let lines = login_report(
         &result,
         cfg.save_session
-            .then(|| || login_flow.save_session(&cfg.url, cfg.save_session)),
+            .then_some(|| login_flow.save_session(&cfg.url, cfg.save_session)),
     )?;
     for line in lines {
         outln!("{line}");
