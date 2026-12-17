@@ -20,6 +20,12 @@ const PAGE: &str = "<html><head><title>Fixture</title></head><body><h1>Hello fix
 <p>A paragraph the context command converts.</p></body></html>";
 /// What the form's POST answers: a page whose text the output must carry.
 const SUBMITTED: &str = "<html><body><p>submitted-ok</p></body></html>";
+/// A form whose POST is answered in ISO-8859-1: one byte, 0xE9, is "é".
+const LATIN_FORM_URL: &str = "http://93.184.216.34/form-latin";
+const LATIN_FORM: &str = r#"<html><body><form method="post" action="/latin">
+<input name="email">
+</form></body></html>"#;
+const LATIN_PAGE: &[u8] = b"<html><body><p>caf\xe9</p></body></html>";
 
 /// A proxy that serves the form and the page, and records each POST body.
 fn site(bodies: &Arc<Mutex<Vec<String>>>) -> Bench {
@@ -28,6 +34,10 @@ fn site(bodies: &Arc<Mutex<Vec<String>>>) -> Bench {
         let line = request.lines().next().unwrap_or_default();
         if line.starts_with("GET http://93.184.216.34/form ") {
             http_bytes_response("200 OK", Some("text/html"), FORM.as_bytes())
+        } else if line.starts_with("GET http://93.184.216.34/form-latin ") {
+            http_bytes_response("200 OK", Some("text/html"), LATIN_FORM.as_bytes())
+        } else if line.starts_with("POST http://93.184.216.34/latin ") {
+            http_bytes_response("200 OK", Some("text/html; charset=ISO-8859-1"), LATIN_PAGE)
         } else if line.starts_with("GET http://93.184.216.34/page ") {
             http_bytes_response("200 OK", Some("text/html"), PAGE.as_bytes())
         } else if line.starts_with("POST http://93.184.216.34/post ") {
@@ -367,4 +377,43 @@ fn submit_headers_go_to_stderr_in_compact_and_json_and_stay_on_stdout_in_full() 
             "{format}: {stdout}"
         );
     }
+}
+
+/// A page the server declares as ISO-8859-1 is decoded by that charset in the
+/// default format (it was before `--format` was honoured, and must stay so).
+#[test]
+fn submit_decodes_the_page_by_the_charset_the_server_names() {
+    let bench = site(&Arc::default());
+    let output = run(&bench, &["submit", LATIN_FORM_URL, "--cookies", "none"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = stdout_of(&output);
+    assert!(stdout.contains("café"), "{stdout}");
+    assert!(!stdout.contains('\u{fffd}'), "{stdout}");
+}
+
+/// The size in the compact line is the downloaded bytes (37 for this page),
+/// not the length of the decoded text (38).
+#[test]
+fn submit_format_compact_counts_the_downloaded_bytes_of_a_latin_page() {
+    let bench = site(&Arc::default());
+    let output = run(
+        &bench,
+        &[
+            "submit",
+            LATIN_FORM_URL,
+            "--cookies",
+            "none",
+            "--format",
+            "compact",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = stdout_of(&output);
+    let first = stdout.lines().next().unwrap_or_default();
+    assert_eq!(
+        first.split_whitespace().nth(1),
+        Some(format!("{}B", LATIN_PAGE.len()).as_str()),
+        "{first}"
+    );
+    assert!(stdout.contains("café"), "{stdout}");
 }

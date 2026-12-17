@@ -204,8 +204,8 @@ fn side_line(format: OutputFormat, line: &str) -> Result<()> {
 /// markdown body; `compact` the status line and then the body; `json` one
 /// object. The server chose every header and the body, so each passes the
 /// content screen first (a refusing policy ends the command). The size is the
-/// downloaded byte count, as in `nab fetch`, and the body is decoded the way
-/// `nab fetch` decodes it, from those bytes.
+/// downloaded byte count, as in `nab fetch`; the page is decoded by the
+/// charset the server names, as before.
 pub async fn output_response(
     response: reqwest::Response,
     show_headers: bool,
@@ -231,10 +231,20 @@ pub async fn output_response(
         }
     }
 
+    // The byte count is the downloaded one, as in `nab fetch`; the text is
+    // decoded by the Content-Type charset, as `Response::text` always did, from
+    // a response rebuilt from those bytes and the saved status and headers.
+    let status_code = response.status();
+    let headers = response.headers().clone();
     let body = response.bytes().await?;
+    let body_len = body.len();
+    let mut rebuilt = http::Response::new(body);
+    *rebuilt.status_mut() = status_code;
+    *rebuilt.headers_mut() = headers;
+    let body_text = reqwest::Response::from(rebuilt).text().await?;
     let elapsed = started.elapsed();
     let router = nab::content::ContentRouter::new();
-    let markdown = router.convert(&body, "text/html")?.markdown;
+    let markdown = router.convert(body_text.as_bytes(), "text/html")?.markdown;
     let (markdown, notice) =
         nab::security::guard_fetch_output_with_notice(&markdown, "cli_submit", &final_url)?;
     if let Some(notice) = notice {
@@ -243,7 +253,7 @@ pub async fn output_response(
     match format {
         OutputFormat::Full => output_body(&markdown, None, false, 0)?,
         OutputFormat::Compact => {
-            write_stdout_line(&compact_line(status, body.len(), elapsed))?;
+            write_stdout_line(&compact_line(status, body_len, elapsed))?;
             output_body(&markdown, None, false, 0)?;
         }
         OutputFormat::Json => {
