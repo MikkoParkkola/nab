@@ -342,9 +342,8 @@ fn environment_proxy_hosts() -> Vec<String> {
 }
 
 /// Whether a redirect hop leaves https for http.
-// RED stub (MIK-11441 1b-3): the real check lands with the fix.
-pub(crate) fn is_https_to_http(_previous: &Url, _next: &Url) -> bool {
-    false
+pub(crate) fn is_https_to_http(previous: &Url, next: &Url) -> bool {
+    previous.scheme() == "https" && next.scheme() == "http"
 }
 
 /// The SSRF guard a client is built with: the resolver that vets every
@@ -412,6 +411,37 @@ impl SsrfGuard {
         max: usize,
     ) -> reqwest::ClientBuilder {
         self.apply(builder).redirect(self.redirect(max))
+    }
+
+    /// As [`Self::guarded`], and a hop from https to http is refused after the
+    /// hop check passes. For a client whose requests carry a browser cookie:
+    /// the HTTP client drops `Cookie` only when the host or port changes, so
+    /// a same-host, same-port downgrade would send it in cleartext.
+    pub(crate) fn guarded_refusing_downgrade(
+        &self,
+        builder: reqwest::ClientBuilder,
+        max: usize,
+    ) -> reqwest::ClientBuilder {
+        let guard = self.clone();
+        self.apply(builder)
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= max {
+                    return attempt.error("too many redirects");
+                }
+                if let Err(error) = guard.check_hop(attempt.url()) {
+                    return attempt.error(error);
+                }
+                if attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|previous| is_https_to_http(previous, attempt.url()))
+                {
+                    return attempt.error(
+                        "refused a redirect from https to http: the login cookie would be sent unencrypted",
+                    );
+                }
+                attempt.follow()
+            }))
     }
 
     /// Checks the first URL a request is about to go to, for a clear early

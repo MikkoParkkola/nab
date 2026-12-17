@@ -24,6 +24,9 @@ use super::super::backend::{
 /// Native HLS streaming backend
 pub struct NativeHlsBackend {
     client: Client,
+    /// Same guard, and it refuses an https to http redirect hop: used for a
+    /// stream that carries a browser cookie.
+    cookie_client: Client,
     /// Maximum concurrent segment downloads
     max_concurrent: usize,
     /// Retry count for failed segments
@@ -51,9 +54,8 @@ impl<'a> ScopedHeaders<'a> {
 
     /// Whether any request of this stream can carry a cookie: a manifest that
     /// parses and a `Cookie` entry in any case.
-    // RED stub (MIK-11441 1b-3): the real check lands with the fix.
     fn carries_cookie(&self) -> bool {
-        false
+        self.manifest.is_some() && self.headers.keys().any(|k| is_cookie_header(k))
     }
 
     fn apply(&self, mut req: RequestBuilder, url: &str) -> RequestBuilder {
@@ -85,22 +87,35 @@ impl NativeHlsBackend {
             crate::ssrf::SsrfPolicy::from_env(),
             &crate::http_client::Route::Environment,
         );
-        let client = guard
-            .guarded(
-                crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
-                    .timeout(Duration::from_secs(30))
-                    .pool_max_idle_per_host(16) // Keep more connections alive for speed
-                    .pool_idle_timeout(Duration::from_mins(1))
-                    .tcp_nodelay(true), // Reduce latency
-                10,
-            )
-            .build()?;
+        let builder = || {
+            crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+                .timeout(Duration::from_secs(30))
+                .pool_max_idle_per_host(16) // Keep more connections alive for speed
+                .pool_idle_timeout(Duration::from_mins(1))
+                .tcp_nodelay(true) // Reduce latency
+        };
+        let client = guard.guarded(builder(), 10).build()?;
+        // For a stream that carries a browser cookie: the same checks, and a
+        // hop from https to http is refused (MIK-11441).
+        let cookie_client = guard.guarded_refusing_downgrade(builder(), 10).build()?;
 
         Ok(Self {
             client,
+            cookie_client,
             max_concurrent: 8, // Higher concurrency for faster VOD downloads
             max_retries: 3,
         })
+    }
+
+    /// A GET for `url` with the stream's headers, on the client whose redirect
+    /// policy fits whether a cookie can go out.
+    fn get(&self, url: &str, headers: &ScopedHeaders<'_>) -> RequestBuilder {
+        let client = if headers.carries_cookie() {
+            &self.cookie_client
+        } else {
+            &self.client
+        };
+        headers.apply(client.get(url), url)
     }
 
     #[must_use]
@@ -204,7 +219,7 @@ impl NativeHlsBackend {
     }
 
     async fn fetch_playlist(&self, url: &str, headers: &ScopedHeaders<'_>) -> Result<String> {
-        let req = headers.apply(self.client.get(url), url);
+        let req = self.get(url, headers);
 
         let resp = req
             .send()
@@ -227,7 +242,7 @@ impl NativeHlsBackend {
         let mut last_error = None;
 
         for attempt in 0..self.max_retries {
-            let req = headers.apply(self.client.get(url), url);
+            let req = self.get(url, headers);
 
             match req.send().await {
                 Ok(resp) if resp.status().is_success() => {

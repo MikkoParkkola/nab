@@ -185,7 +185,7 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
         stream_info.manifest_url.clone()
     };
     let manifest_url = &manifest_url;
-    let is_dash = manifest_url.contains(".mpd");
+    let is_dash = is_dash_manifest(manifest_url);
     let is_encrypted = false;
 
     let use_ffmpeg = cfg.force_ffmpeg || is_dash || is_encrypted || cfg.ffmpeg_opts.is_some();
@@ -197,17 +197,19 @@ pub async fn cmd_stream(cfg: &StreamCmdConfig) -> Result<()> {
     // host into a request. Native HLS then sends it to the manifest origin only.
     if let Some(browser) = resolve_browser_name(&cfg.cookies) {
         let named = provider_names_manifest_host(manifest_url);
-        let cookie = named
-            .then(|| manifest_cookie_header(manifest_url, &browser))
-            .flatten();
-        if let Some(cookie) = cookie {
-            if use_ffmpeg && !use_native {
-                diag!("   ⚠️  {}", external_backend_cookie_notice(is_dash));
-            } else {
-                headers.insert("Cookie".to_string(), cookie);
+        match (named, use_ffmpeg && !use_native) {
+            (false, _) => {
+                if kind == Source::Yle {
+                    diag!("   ⚠️  {OTHER_HOST_NOTICE}");
+                }
             }
-        } else if !named && kind == Source::Yle {
-            diag!("   ⚠️  {OTHER_HOST_NOTICE}");
+            // ffmpeg never gets a cookie, so the profile is not read for it.
+            (true, true) => diag!("   ⚠️  {}", external_backend_cookie_notice(is_dash)),
+            (true, false) => {
+                if let Some(cookie) = manifest_cookie_header(manifest_url, &browser) {
+                    headers.insert("Cookie".to_string(), cookie);
+                }
+            }
         }
     }
 
@@ -484,6 +486,15 @@ fn select_source(source: &str, id: &str) -> Result<Option<Source>> {
     } else {
         None
     })
+}
+
+/// Whether `url` names a DASH manifest by the path before any query or
+/// fragment (a `.mpd` elsewhere in an HLS URL does not make it DASH).
+fn is_dash_manifest(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mpd"))
 }
 
 /// Whether `url` names a stream manifest (`.m3u8` or `.mpd`) by the path
