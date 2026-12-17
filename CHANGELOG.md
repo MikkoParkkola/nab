@@ -41,6 +41,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text (MIK-7508). Library callers: `nab::content::media::MediaFetchResult`
   has a new public field, `diarization_note`, which is set when speaker
   separation was asked for but could not run.
+- `nab fetch --focus "query"` keeps only the sections of the page that match
+  the query (a page of three sections or fewer is returned whole). Pages
+  with underlined (setext) `h1` and `h2` headings split into sections too
+  (MIK-9960).
+- A page that is a JavaScript shell is now rendered through the configured
+  CDP browser instead of printed as an empty page. With no CDP endpoint nab
+  prints the page as before plus one line naming `NAB_BROWSER_CDP_WS`; a
+  bare 401, 403 or 429 answer is not rendered (MIK-6331). Library:
+  `nab::render_session::BrowserRenderResult` has a new public field,
+  `status: u16`, the HTTP status of the rendered main document (0 when
+  unknown).
+- nab's MCP server declares the Skills extension and serves nab's skill over
+  it. `nab mcp install --client claude-code` installs the skill file
+  `~/.claude/skills/nab/SKILL.md`; a different existing file is left alone
+  and the step fails, and `--force` replaces it (MIK-11110).
+- nab warns when a fetched host is written to look like a well-known domain,
+  naming the real domain (MIK-8749).
 
 ### Changed
 
@@ -113,6 +130,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the page, fills the form's own fields, can complete an MFA step, and
   reports a login the site rejects (the login form shown again, an error
   status) as an error.
+- New public item `nab::rate_limit::shared_domain_pacer`: one process-wide
+  `DomainRateLimiter`, for callers that had none (MIK-11407).
+- When the security scan of a fetched page runs out of time, the error now
+  says how long the scan was given (`scan timed out (limit N s)`); nothing
+  from the page is returned (MIK-11399).
 
 ### Deprecated
 
@@ -132,6 +154,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while it is being filled (a script moves the password field into another
   form, or changes where the form submits), the fill stops, clears both fields
   and the error says whether they were cleared (MIK-11224).
+- `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
+  when a changed part of the new page has more paragraphs than the stored page
+  has left (a page that grew, or was replaced by a longer one) (MIK-11442).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`
@@ -375,6 +400,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer treats fields such as `referral_code` or `postcode` as an MFA
   challenge. Once a 307/308 redirect of the password submission reached
   HTTPS, the OTP is never sent over HTTP.
+- An X Article link (`x.com/i/article/ID`, also on `twitter.com`) no longer
+  comes back as the empty logged-out page from MCP `fetch`, `fetch_batch` or
+  `nab context`. On the local stdio server MCP `fetch` renders the Article
+  with your browser's session cookies (experimental); the HTTP server, a
+  `fetch_batch` entry and `nab context` stop with a message that says how to
+  get the Article yourself (MIK-5688).
+- `nab fetch --focus` no longer slows down on pages with very many unmatched
+  `[`, and no longer reads an indented code line above a rule as a heading
+  (MIK-11386).
+- MCP `fetch` over Tor with a named session is an error and connects to
+  nothing, and site-specific readers are skipped over Tor (MIK-11380).
+- `nab fetch` no longer refuses on a Content-Type that the chosen output
+  never prints (MIK-11410).
+- `nab fetch --render` now refuses when a proxy flag, `--tor` or a proxy
+  environment variable is set, and `--interactive` and `nab browser` refuse
+  a proxy environment variable, instead of connecting to the site directly
+  (MIK-11393).
+- `NAB_BROWSER_CDP_PORT` sets the Chrome debugging port for
+  `fetch --render-dom` (default 9222); a value that is not a port number is
+  an error naming the variable (MIK-11393).
+- Registering a watch makes one request and fails when its first snapshot
+  cannot be saved; the result of a poll for a watch that was removed in the
+  meantime is no longer written to disk; two poll cycles no longer overlap
+  (MIK-11381).
+- Cookies set by a redirect now reach the next hop of the same redirect chain
+  (MIK-11408).
+- `nab login` exits non-zero with the login's message when the login failed.
+  A cookie replay is judged: a status that is not 2xx, a chain that leaves
+  the login's origin, or a body that cannot be read to the end is a failed
+  login. The browser login replays its cookies only to an https URL
+  (MIK-11414).
+- A code block whose placeholder was damaged during conversion is still
+  restored, once, at the end of the text (MIK-11406).
+- Documentation pages converted to Markdown keep the lines and indentation of
+  their code, keep the page title as a heading, and keep the space after bold
+  and italic text (MIK-11333).
+- A code sample that shows a script tag as text no longer comes out of the
+  HTML clean-up passes as live markup, and attribute values with quotes,
+  ampersands or angle brackets survive them unchanged (MIK-11329).
+- Medium pages convert without their read-time, sign-in, listen and share
+  controls and their topic tag links, and keep title, author, date and body;
+  a page whose JSON-LD names the story gets one author and date line
+  (MIK-11319). On any page, a link split over several lines with no text
+  between its brackets is dropped (MIK-11319).
+- The 2FA prompt of an interactive login names the site, the instruction and
+  the timeout, and a prompt that cannot be written is an error, not a panic
+  (MIK-11325).
+- A site reader whose first request already returns every field its template
+  needs no longer makes the fallback request (MIK-11313).
+- On a 200 response, a page whose scripts mention login phrases is no longer
+  taken for a login page, and login phrases without a password input do not
+  make one (MIK-11318).
+- Hacker News item pages show their top comments again, entities in them are
+  decoded once, and dropped comment slots no longer leave runs of blank lines
+  (MIK-11309, MIK-11323).
+- The main HTTP client now offers `h2` and `http/1.1` in ALPN, where it
+  offered `h2` alone (MIK-11308).
+- The Markdown of a layout table (one that holds a nested table or block
+  content) no longer grows without bound: it stays within three times the
+  size of the page (MIK-11317).
+- A site-rule template no longer expands template syntax that sits inside a
+  field value; a value that names its own placeholder renders as written and
+  keeps its line (MIK-11320).
+- Image OCR on macOS asks Apple Vision for its Fast level with language
+  correction and remembers the result per URL for 24 hours, so a repeated
+  fetch of the same image page skips the download and the OCR
+  (MIK-11285).
+- Name lookups of an HTTP request no longer stall the other tasks of the
+  process, and the address that was checked is the one connected to
+  (MIK-11381).
+- A Cloudflare challenge on a Substack post is a named error instead of a
+  short page of text; a long post that only quotes the challenge wording is
+  still read (MIK-11335).
 
 ### Changed
 
@@ -569,6 +667,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sets a task that cannot finish. The instruction and its label must sit in
   one sentence. The factual notes in the test corpus, which give the agent
   no instruction, still pass.
+- A redirect to another origin (a different scheme, host or port) now drops
+  every request header you set, for example one given with `-H`, not only the
+  cookie and credential headers. A notice of one line names the dropped
+  headers and the two origins (no path, no query, no values) (MIK-11372).
+- The GitHub README and issue readers send `GITHUB_TOKEN` to `api.github.com`
+  only, never follow a redirect with it, and repeat a redirected request
+  without it.
+- `nab spa` screens the JSON, the preview and the diagnostics it prints, and
+  withholds text that spells an instruction in an encoded form (MIK-11395).
 
 ### Fixed
 
