@@ -34,6 +34,9 @@ use crate::ssrf::{self, DEFAULT_MAX_BODY_SIZE, DEFAULT_MAX_REDIRECTS, SsrfPolicy
 #[cfg(test)]
 mod lookup_tests;
 
+#[cfg(test)]
+mod capped_read_tests;
+
 /// `SOCKS5h` proxy URL for the Tor anonymity network.
 ///
 /// The `socks5h` scheme routes DNS through the proxy, preventing leaks to the
@@ -2902,6 +2905,43 @@ pub async fn read_body_capped(response: Response, max_size: usize) -> Result<(By
     }
 
     Ok((Bytes::from(body), truncated))
+}
+
+/// A body larger than [`DEFAULT_MAX_BODY_SIZE`]: the typed refusal of
+/// [`read_bytes_capped`] and [`read_text_capped`]. A caller that must tell a
+/// size refusal from another failure downcasts to this, never matches the
+/// message (MIK-11469). Its text is the one cap note users already see.
+#[derive(Debug)]
+pub(crate) struct BodyTooLarge {
+    pub(crate) cap: usize,
+}
+
+impl std::fmt::Display for BodyTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&truncation_note(self.cap))
+    }
+}
+
+impl std::error::Error for BodyTooLarge {}
+
+/// The body of `response` under the size cap; a longer body is refused with
+/// [`BodyTooLarge`]. A read error carries no URL, which may hold a form's
+/// fields or a token.
+// MIK-11469 enabling step: reads the whole body, as before, until the fix.
+#[allow(dead_code)]
+pub(crate) async fn read_bytes_capped(response: Response) -> Result<Bytes> {
+    Ok(response
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)?)
+}
+
+/// [`read_bytes_capped`] decoded as `Response::text` decoded it: by the
+/// charset of the `Content-Type`, UTF-8 when it names none.
+// MIK-11469 enabling step: reads the whole body, as before, until the fix.
+#[allow(dead_code)]
+pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
+    Ok(response.text().await.map_err(reqwest::Error::without_url)?)
 }
 
 impl Default for AcceleratedClient {

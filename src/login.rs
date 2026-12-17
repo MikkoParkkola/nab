@@ -3221,4 +3221,56 @@ mod tests {
         "#;
         assert!(LoginFlow::detect_spa(react_html));
     }
+
+    // MIK-11469: the pages and replies of a login are read under the size cap.
+
+    /// A page (200, `text/html`) of `len` bytes: `LOGIN_FORM` then padding.
+    fn page_of(len: usize) -> String {
+        let mut html = String::from(LOGIN_FORM);
+        html.push_str(&"x".repeat(len - html.len()));
+        page(&html)
+    }
+
+    fn is_too_large(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause
+                .downcast_ref::<crate::http_client::BodyTooLarge>()
+                .is_some()
+        })
+    }
+
+    /// A login page over the cap is refused, not read whole and parsed.
+    #[tokio::test]
+    async fn a_login_page_over_the_cap_is_refused() {
+        let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+        let routes = vec![("/login", page_of(cap + 1))];
+        let (port, server) = serve(routes).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+
+        let error = flow_for(&url)
+            .login(&url)
+            .await
+            .expect_err("a page over the cap is not a login page");
+        assert!(is_too_large(&error), "not the typed refusal: {error:#}");
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login"], "the flow went on past the page");
+    }
+
+    /// The reply to the password POST over the cap is refused too, and the
+    /// error is the size refusal, not a login verdict.
+    #[tokio::test]
+    async fn a_login_reply_over_the_cap_is_refused() {
+        let cap = crate::ssrf::DEFAULT_MAX_BODY_SIZE;
+        let routes = vec![("/login", page(LOGIN_FORM)), ("/session", page_of(cap + 1))];
+        let (port, server) = serve(routes).await;
+        let url = format!("http://127.0.0.1:{port}/login");
+
+        let error = flow_for(&url)
+            .login(&url)
+            .await
+            .expect_err("a reply over the cap is not a login result");
+        assert!(is_too_large(&error), "not the typed refusal: {error:#}");
+        let (seen, _) = server.await.unwrap();
+        assert_eq!(seen, ["GET /login", "POST /session"]);
+    }
 }

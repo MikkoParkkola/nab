@@ -557,7 +557,7 @@ mod tests {
 
     const SENTINEL: &str = "sentinel-gh-token-7f3a";
 
-    type Heads = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+    type Heads = crate::test_loopback::Heads;
 
     /// A local server on a background thread. `/readme` is answered with a
     /// redirect to `location`; every other path gets a short 200 page. The
@@ -856,48 +856,9 @@ mod tests {
     }
 
     // MIK-11461: the size cap and the partial-answer refusal on every README
-    // route, not only on the redirect continuation.
-
-    /// A whole HTTP response with an honest `Content-Length`.
-    fn http_reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
-        let mut reply = format!(
-            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        )
-        .into_bytes();
-        reply.extend_from_slice(body);
-        reply
-    }
-
-    /// A local server that answers every request with `reply` (a whole HTTP
-    /// response). Returns the port and the raw head of each request.
-    fn serve_reply(reply: Vec<u8>) -> (u16, Heads) {
-        use std::io::{Read, Write};
-
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let seen = Heads::default();
-        let record = Heads::clone(&seen);
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut raw = Vec::new();
-                let mut chunk = [0u8; 512];
-                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => raw.extend_from_slice(&chunk[..n]),
-                    }
-                }
-                record
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&raw).into_owned());
-                let _ = stream.write_all(&reply);
-            }
-        });
-        (port, seen)
-    }
+    // route, not only on the redirect continuation. The loopback servers are
+    // the shared ones (MIK-11469).
+    use crate::test_loopback::{http_reply, serve_reply};
 
     /// `readme_get` on a loopback server, with a deadline so a regression
     /// fails instead of waiting for the client timeout.

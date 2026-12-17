@@ -1,0 +1,138 @@
+//! MIK-11469: reading a body under the size cap. `read_bytes_capped` and
+//! `read_text_capped` refuse a body over `DEFAULT_MAX_BODY_SIZE` with the typed
+//! `BodyTooLarge`, count as they read (a body with no `Content-Length` that
+//! never ends is refused at the cap, not waited for), and decode as
+//! `Response::text` did.
+
+use std::time::Duration;
+
+use super::*;
+use crate::test_loopback::{http_reply, serve_reply, serve_stalling};
+
+const CAP: usize = DEFAULT_MAX_BODY_SIZE;
+
+async fn get(port: u16) -> Response {
+    reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .expect("the loopback server answers")
+}
+
+fn is_too_large(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<BodyTooLarge>().is_some())
+}
+
+/// A body of exactly the cap is whole; one byte more is refused, and the
+/// refusal is the typed error, whose text is the cap note users already see.
+#[tokio::test]
+async fn the_cap_is_exact() {
+    let (port, _) = serve_reply(http_reply("200 OK", "", &vec![b'x'; CAP]));
+    let bytes = read_bytes_capped(get(port).await)
+        .await
+        .expect("a body of exactly the cap is whole");
+    assert_eq!(bytes.len(), CAP);
+
+    let (port, _) = serve_reply(http_reply("200 OK", "", &vec![b'x'; CAP + 1]));
+    let error = read_bytes_capped(get(port).await)
+        .await
+        .expect_err("a body one byte over the cap is refused");
+    assert!(is_too_large(&error), "not the typed refusal: {error:#}");
+    assert!(
+        format!("{error:#}").contains("TRUNCATED"),
+        "not the cap note: {error:#}"
+    );
+
+    let (port, _) = serve_reply(http_reply("200 OK", "", &vec![b'x'; CAP + 1]));
+    let error = read_text_capped(get(port).await)
+        .await
+        .expect_err("the text read refuses it too");
+    assert!(is_too_large(&error), "not the typed refusal: {error:#}");
+}
+
+/// The text read decodes as `Response::text` did: by the charset of the
+/// `Content-Type`, and as UTF-8 when it names none.
+#[tokio::test]
+async fn the_text_read_decodes_by_the_charset_as_before() {
+    let latin1 = "Content-Type: text/html; charset=iso-8859-1\r\n";
+    let (port, _) = serve_reply(http_reply("200 OK", latin1, b"caf\xE9"));
+    assert_eq!(
+        read_text_capped(get(port).await).await.unwrap(),
+        "caf\u{e9}"
+    );
+
+    let (port, _) = serve_reply(http_reply("200 OK", "", "caf\u{e9}".as_bytes()));
+    assert_eq!(
+        read_text_capped(get(port).await).await.unwrap(),
+        "caf\u{e9}"
+    );
+}
+
+/// A body with no `Content-Length` that sends one byte past the cap and then
+/// never ends is refused at the cap: the reader counts as it reads. A reader
+/// that waits for the end of the body (or reads it all before counting) waits
+/// for the deadline instead and fails here.
+#[tokio::test]
+async fn a_body_that_never_ends_is_refused_at_the_cap() {
+    let port = serve_stalling(CAP + 1);
+    let read = tokio::time::timeout(Duration::from_secs(20), read_bytes_capped(get(port).await))
+        .await
+        .expect("the cap ended the read; waiting for the end of the body did not");
+    let error = read.expect_err("the body passed the cap");
+    assert!(is_too_large(&error), "not the typed refusal: {error:#}");
+}
+
+/// The first site on the helpers (MIK-11469 increment 1): `fetch_text`, and
+/// with it every caller, refuses a body over the cap instead of reading it
+/// whole; a body of exactly the cap is still returned.
+#[tokio::test]
+async fn fetch_text_refuses_a_body_over_the_cap() {
+    let client = AcceleratedClient::new().unwrap();
+
+    let (port, _) = serve_reply(http_reply("200 OK", "", &vec![b'x'; CAP]));
+    let text = client
+        .fetch_text(&format!("http://127.0.0.1:{port}/"))
+        .await
+        .expect("a body of exactly the cap is whole");
+    assert_eq!(text.len(), CAP);
+
+    let (port, _) = serve_reply(http_reply("200 OK", "", &vec![b'x'; CAP + 1]));
+    let error = client
+        .fetch_text(&format!("http://127.0.0.1:{port}/"))
+        .await
+        .expect_err("a body over the cap is refused");
+    assert!(is_too_large(&error), "not the typed refusal: {error:#}");
+}
+
+/// The boundary, one outcome: a body that stalls after exactly the cap bytes
+/// is not known to be over the cap. The read waits for what comes next and
+/// ends in the client's timeout, and the failure is that timeout, not
+/// `BodyTooLarge`.
+#[tokio::test]
+async fn a_stall_after_exactly_the_cap_is_a_timeout_not_a_cut() {
+    let port = serve_stalling(CAP);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/"))
+        .send()
+        .await
+        .expect("the head arrives");
+    let error = read_bytes_capped(response)
+        .await
+        .expect_err("the body never ends");
+    assert!(
+        !is_too_large(&error),
+        "an exact-cap stall was reported as a cut: {error:#}"
+    );
+    let timed_out = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+    });
+    assert!(timed_out, "not the client's timeout: {error:#}");
+}
