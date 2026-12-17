@@ -1093,7 +1093,8 @@ const EFFECTIVE_JS: &str = r"const effective = (el) => {
 /// page-wide); the submitter is the submit control the owner owns that is
 /// best placed to be clicked: an enabled one, else one disabled by its own
 /// attribute (a page may enable it as the fields fill), else one disabled only
-/// through an ancestor fieldset; the first of that rank in tree order. It may
+/// through an ancestor fieldset (a control disabled both ways ranks as the
+/// own-attribute kind); the first of that rank in tree order. It may
 /// still be disabled: the fill refuses to click a disabled control (with no
 /// owner: the first match of `sel.submits`). A
 /// selector the page rejects reads as no match; any other exception is
@@ -1117,14 +1118,14 @@ const CAPTURE_JS: &str = r"const matches = (control, selector) => {
   const ownedBy = (form) => Array.from(
     Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements').get.call(form)
   ).filter((control) => control.form === form);
+  const isSubmit = (control) => (control.tagName === 'BUTTON' || control.tagName === 'INPUT')
+    && control.type === 'submit';
   const capture = (sel) => {
     const all = Array.from(document.querySelectorAll('input, button'));
     const password = first(all, sel.passwords, () => true);
     const owner = password ? password.form : null;
     const pool = owner ? ownedBy(owner) : all;
     const username = first(pool, sel.usernames, (control) => control !== password);
-    const isSubmit = (control) => (control.tagName === 'BUTTON' || control.tagName === 'INPUT')
-      && control.type === 'submit';
     // Which submit control the fill means: an enabled one first; else one
     // disabled by its own attribute (a page that enables it once the fields
     // are filled); else one disabled only through an ancestor fieldset. The
@@ -1174,10 +1175,19 @@ const FILL_BODY: &str = r"const win = window;
     if (c0.password && c0.password.form !== c0.owner) { return 'OwnerChanged'; }
     if (c0.username && c0.owner && c0.username.form !== c0.owner) { return 'OwnerChanged'; }
     if (hadSubmitter) {
-      if (!now.submitter || now.submitter !== c0.submitter) { return 'SubmitterMissing'; }
-      if (atClick && now.submitter.matches(':disabled')) { return 'SubmitterDisabled'; }
+      // The submit control chosen at the start, held BY REFERENCE (a node the
+      // page swapped in for it is a different object, whatever its id or
+      // selector): it must still be in the document, still a submit control,
+      // and still owned by the same form. The ranking is NOT repeated here: it
+      // reads the controls' enabled state, which a field handler may change.
+      const chosen = c0.submitter;
+      if (!chosen.isConnected || !isSubmit(chosen)) { return 'SubmitterMissing'; }
+      if (c0.owner ? chosen.form !== c0.owner : now.submitter !== chosen) {
+        return 'SubmitterMissing';
+      }
+      if (atClick && matches(chosen, ':disabled')) { return 'SubmitterDisabled'; }
     }
-    if (!same(effective(now.submitter || now.password || now.username), expected)) {
+    if (!same(effective(c0.submitter || now.password || now.username), expected)) {
       return 'SubmissionChanged';
     }
     return null;
@@ -1208,7 +1218,7 @@ const FILL_BODY: &str = r"const win = window;
   const last = problem(true);
   if (last) { return refuse(last); }
   if (!hadSubmitter) { return JSON.stringify({ outcome: 'filled' }); }
-  capture(sel).submitter.click();
+  c0.submitter.click();
   return JSON.stringify({ outcome: 'clicked' });";
 
 /// The fill as one function: see [`FILL_BODY`].
@@ -1221,6 +1231,10 @@ fn fill_js() -> String {
 /// as JSON text, which were found and the effective submission of the submit
 /// control that would be clicked, even if it is disabled right now (an input
 /// handler may enable it); of the password field's form when there is none.
+/// The fill later chooses its own submit control the same way and compares the
+/// effective SUBMISSION with this answer, not the control's identity: a control
+/// whose state changed between the two calls may be replaced by another with the
+/// same submission, which goes to the same place.
 /// Argument: the selector lists `{passwords, usernames, submits}`.
 #[cfg(feature = "browser")]
 fn plan_js() -> String {
