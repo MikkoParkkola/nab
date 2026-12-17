@@ -5682,6 +5682,21 @@ mod link_notice_tests {
         assert_eq!(found.len(), 1, "{found:?}");
     }
 
+    /// The `--links` list does not print a fragment link, however it is written,
+    /// so no notice names it. Against a lookalike `<base>` a fragment resolves to
+    /// the lookalike host, so a fragment hidden behind a control character (which
+    /// a URL reader drops and a plain `trim` does not) must make no notice.
+    #[test]
+    fn a_fragment_behind_a_control_character_makes_no_notice_against_a_lookalike_base() {
+        let base = format!("<base href=\"https://{APPLE_LOOKALIKE}/\">");
+        for href in ["#top", "&#1;#top", "&#31;#top", "&#9;&#1;#top"] {
+            let html =
+                format!("<html><head>{base}</head><body><a href=\"{href}\">x</a></body></html>");
+            let found = notices(&html, Some("https://docs.invalid/page"));
+            assert!(found.is_empty(), "{href}: {found:?}");
+        }
+    }
+
     #[test]
     fn a_base_that_is_not_http_is_ignored() {
         for base in [
