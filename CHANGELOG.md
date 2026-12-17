@@ -123,6 +123,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A browser login without saved credentials that is cancelled or times out
+  while it waits for the page now closes the tab it opened. Before, the tab
+  stayed open with its request interception on and nothing to release it, so
+  every request on that tab hung (MIK-11432).
+- The experimental browser login with saved credentials now fills the form in
+  one step on the page: if the form, the fields or the submit control change
+  while it is being filled (a script moves the password field into another
+  form, or changes where the form submits), the fill stops, clears both fields
+  and the error says whether they were cleared (MIK-11224).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`

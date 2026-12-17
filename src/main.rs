@@ -590,7 +590,7 @@ enum Commands {
         url: String,
 
         /// Form fields as "name=value" pairs (can be repeated)
-        #[arg(short, long = "field", action = clap::ArgAction::Append)]
+        #[arg(long = "field", action = clap::ArgAction::Append)]
         fields: Vec<String>,
 
         /// Extract CSRF token from specific selector (e.g., "input[name=_token]")
@@ -657,10 +657,6 @@ enum Commands {
         /// Use cookies from browser (auto, brave, chrome, firefox, safari, edge). Use 'none' to disable.
         #[arg(short, long, default_value = "auto")]
         cookies: String,
-
-        /// Enable verbose debug logging
-        #[arg(short, long)]
-        verbose: bool,
 
         /// Approximate token budget for the combined output (default: 8000)
         #[arg(long, default_value = "8000")]
@@ -1053,9 +1049,10 @@ async fn run_cli() -> Result<()> {
     let _heartbeat = nab::telemetry::maybe_send();
 
     // Initialize logging. `nab context` defaults to ERROR-only for clean
-    // stdout piping; other commands use INFO (or DEBUG with --verbose).
-    let is_quiet_context = matches!(&cli.command, Commands::Context { verbose: false, .. });
-    let log_level = cli_log_level(cli.verbose, is_quiet_context);
+    // stdout piping; other commands use INFO. `--verbose` (the global flag,
+    // which `nab context` shares) turns on DEBUG for every command.
+    let is_context = matches!(&cli.command, Commands::Context { .. });
+    let log_level = cli_log_level(cli.verbose, is_context);
 
     FmtSubscriber::builder()
         .with_max_level(log_level)
@@ -1664,5 +1661,20 @@ mod settle_tests {
         assert!(settle(Err(own()), None).is_ok());
         assert!(settle(Err(own()), Some(broken_pipe())).is_ok());
         assert!(settle(Err(own()), Some(disk_full())).is_err());
+    }
+}
+
+/// clap's own check of the whole command definition. A conflict (two options
+/// with one short name, a bad default) panics in a debug build the first time
+/// the command line is built, so it must fail here, not in a user's shell.
+#[cfg(test)]
+mod definition_tests {
+    use clap::CommandFactory as _;
+
+    use super::Cli;
+
+    #[test]
+    fn the_whole_command_definition_passes_clap_self_check() {
+        Cli::command().debug_assert();
     }
 }

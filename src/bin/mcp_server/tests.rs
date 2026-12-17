@@ -202,6 +202,7 @@ fn fetch_structured_has_all_required_fields() {
         total_sections: 0,
         truncated: false,
         full_tokens: 0,
+        shown_tokens: 0,
         response_class: None,
         response_confidence: None,
         response_reason: None,
@@ -231,6 +232,7 @@ fn fetch_output_schema_advertises_optional_metadata_fields() {
         "total_sections",
         "truncated",
         "full_tokens",
+        "shown_tokens",
         "response_class",
         "response_confidence",
         "response_reason",
@@ -333,6 +335,7 @@ fn fetch_structured_preserves_content_verbatim() {
         total_sections: 0,
         truncated: false,
         full_tokens: 0,
+        shown_tokens: 0,
         response_class: None,
         response_confidence: None,
         response_reason: None,
@@ -361,6 +364,7 @@ fn fetch_structured_includes_truncation_metadata_when_flagged() {
         total_sections: 0,
         truncated: true,
         full_tokens: 8000,
+        shown_tokens: 6400,
         response_class: None,
         response_confidence: None,
         response_reason: None,
@@ -372,6 +376,7 @@ fn fetch_structured_includes_truncation_metadata_when_flagged() {
     // THEN truncation metadata fields are present
     assert_eq!(map["truncated"], serde_json::Value::Bool(true));
     assert_eq!(map["full_tokens"], serde_json::Value::Number(8000.into()));
+    assert_eq!(map["shown_tokens"], serde_json::Value::Number(6400.into()));
 }
 
 #[test]
@@ -388,6 +393,7 @@ fn fetch_structured_carries_download_note_only_when_set() {
             total_sections: 0,
             truncated: false,
             full_tokens: 0,
+            shown_tokens: 0,
             response_class: None,
             response_confidence: None,
             response_reason: None,
@@ -419,6 +425,7 @@ fn fetch_structured_carries_screen_notices_only_when_the_screen_found_something(
             total_sections: 0,
             truncated: true,
             full_tokens: 9000,
+            shown_tokens: 7200,
             response_class: None,
             response_confidence: None,
             response_reason: None,
@@ -485,6 +492,7 @@ fn fetch_structured_includes_response_diagnostics_when_present() {
         total_sections: 0,
         truncated: false,
         full_tokens: 0,
+        shown_tokens: 0,
         response_class: Some("bot_challenge"),
         response_confidence: Some(0.97),
         response_reason: Some("browser-challenge or CAPTCHA markers detected"),
@@ -996,6 +1004,7 @@ fn fetch_structured_lists_emptied_sections_only_when_present() {
         total_sections: 0,
         truncated: false,
         full_tokens: 0,
+        shown_tokens: 0,
         response_class: None,
         response_confidence: None,
         response_reason: None,
@@ -1214,4 +1223,13 @@ async fn a_refused_tor_client_never_falls_back_to_a_direct_request() {
         error.contains("socks connection refused") && error.contains("no direct connection"),
         "{error}"
     );
+}
+
+/// clap's own check of the whole command definition: a conflict panics in a
+/// debug build when the command line is first built.
+#[test]
+fn the_whole_command_definition_passes_clap_self_check() {
+    use clap::CommandFactory as _;
+
+    crate::Cli::command().debug_assert();
 }
