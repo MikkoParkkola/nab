@@ -104,7 +104,7 @@ impl LoginFlow {
         let page = fetch_checked(&self.client, url, RedirectScope::AnyOrigin).await?;
         let (response, transport) = (page.response, page.transport);
         let page_url = response.url().to_string();
-        let page_html = response.text().await?;
+        let page_html = response.text().await.map_err(reqwest::Error::without_url)?;
 
         // Step 2: Detect CAPTCHA / SPA before form detection
         let captcha = Self::detect_captcha(&page_html);
@@ -276,7 +276,7 @@ impl LoginFlow {
 
         let mut final_url = response.url().to_string();
         let status = response.status();
-        let mut body = response.text().await?;
+        let mut body = response.text().await.map_err(reqwest::Error::without_url)?;
         ensure_accepted(status, &body)?;
 
         // Step 6: An MFA challenge comes first; whatever the URL says, a page
@@ -442,7 +442,7 @@ impl LoginFlow {
 
         let final_url = response.url().to_string();
         let status = response.status();
-        let body = response.text().await?;
+        let body = response.text().await.map_err(reqwest::Error::without_url)?;
         check_mfa_reply(status, &body)?;
         Ok((final_url, body))
     }

@@ -17,7 +17,57 @@ pub struct LoginConfig {
     pub use_browser: bool,
 }
 
+/// Run the login. An error names the URLs it met as scheme, host and path only:
+/// a site's redirect target can carry a session token in its query, and the
+/// HTTP client puts the whole URL in its error text.
 pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
+    login(cfg).await.map_err(|error| {
+        let mut layers: Vec<String> = error.chain().map(|e| plain_urls(&e.to_string())).collect();
+        let mut plain = anyhow::anyhow!("{}", layers.pop().unwrap_or_default());
+        while let Some(layer) = layers.pop() {
+            plain = plain.context(layer);
+        }
+        plain
+    })
+}
+
+/// `url` without its userinfo, query and fragment.
+fn plain_url(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(mut parsed) => {
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.to_string()
+        }
+        Err(_) => url.split(['?', '#']).next().unwrap_or_default().to_owned(),
+    }
+}
+
+/// `text` with each `http(s)://` URL in it cut to [`plain_url`]: a URL ends at
+/// white space or one of `) " ' < >`.
+fn plain_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = ["http://", "https://"]
+        .iter()
+        .filter_map(|scheme| rest.find(scheme))
+        .min()
+    {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '<' | '>'))
+            .unwrap_or(tail.len());
+        out.push_str(&plain_url(&tail[..end]));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+async fn login(cfg: &LoginConfig) -> Result<()> {
     // The browser login drives the caller's own Chrome, which a proxy variable
     // does not route.
     #[cfg(feature = "browser")]
@@ -62,7 +112,7 @@ pub async fn cmd_login(cfg: &LoginConfig) -> Result<()> {
     }
 
     outln!("\n✅ Login successful!");
-    outln!("   Final URL: {}", result.final_url);
+    outln!("   Final URL: {}", plain_url(&result.final_url));
 
     if matches!(cfg.format, OutputFormat::Full) {
         outln!("\n📄 Final page content:");
@@ -167,5 +217,23 @@ mod tests {
             .expect_err("a rejected login must fail");
         assert!(error.to_string().contains("answered 403"), "{error}");
         assert!(ensure_login_succeeded(&result(true, "Authenticated")).is_ok());
+    }
+
+    /// MIK-11437 S4.1a: a URL in the output is scheme, host and path only.
+    #[test]
+    fn urls_in_text_are_cut_to_scheme_host_and_path() {
+        assert_eq!(
+            plain_url("https://u:p@h.example/a/b?token=x#frag"),
+            "https://h.example/a/b"
+        );
+        assert_eq!(
+            plain_urls(
+                "error sending request for url (http://h.example/p?token=x): refused, \
+                 and https://i.example/q?a=1 too"
+            ),
+            "error sending request for url (http://h.example/p): refused, \
+             and https://i.example/q too"
+        );
+        assert_eq!(plain_urls("no url in this text"), "no url in this text");
     }
 }
