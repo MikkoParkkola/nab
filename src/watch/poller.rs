@@ -74,10 +74,16 @@ pub async fn poll_batch(
     bounded_in_order(due, MAX_CONCURRENT_POLLS, |watch| {
         poll_noting_version(watch, storage_dir, snapshot_dir)
     })
-    .then(|polled| {
+    .then(|pending| {
         let budget = std::sync::Arc::clone(&budget);
-        let (storage_dir, snapshot_dir) = (storage_dir.to_path_buf(), snapshot_dir.to_path_buf());
-        persist_blocking(polled, storage_dir, snapshot_dir, budget)
+        let storage_dir = storage_dir.to_path_buf();
+        async move {
+            match pending {
+                Ok(polled) => persist_blocking(polled, storage_dir, budget).await,
+                // Refused before the fetch: nothing to persist.
+                Err(refused) => refused,
+            }
+        }
     })
     .collect()
     .await
@@ -87,7 +93,6 @@ pub async fn poll_batch(
 async fn persist_blocking(
     polled: Polled,
     storage_dir: std::path::PathBuf,
-    snapshot_dir: std::path::PathBuf,
     budget: std::sync::Arc<std::sync::Mutex<super::store::Budget>>,
 ) -> PollResult {
     super::store::blocking(move || {
@@ -97,7 +102,7 @@ async fn persist_blocking(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
         let mut left = *lock();
-        let result = polled.persist(&storage_dir, &snapshot_dir, &mut left);
+        let result = polled.persist(&storage_dir, &mut left);
         *lock() = left;
         result
     })
@@ -246,17 +251,15 @@ impl Polled {
         }
     }
 
-    /// Writes and settles in one step, as the public helpers do.
+    /// Writes and settles in one step, as the public helpers do. The snapshot
+    /// folder is the store's own (`<storage_dir>/snapshots`); the helpers refuse
+    /// any other before they poll.
     fn persist(
         mut self,
         storage_dir: &std::path::Path,
-        snapshot_dir: &std::path::Path,
         budget: &mut super::store::Budget,
     ) -> PollResult {
-        let store = super::store::Store::with_snapshots(
-            storage_dir.to_path_buf(),
-            snapshot_dir.to_path_buf(),
-        );
+        let store = super::store::Store::new(storage_dir.to_path_buf());
         let saved = self.write(&store, budget);
         self.settle(saved).0
     }
@@ -318,35 +321,55 @@ pub async fn poll_one(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> PollResult {
-    let polled = poll_noting_version(watch, storage_dir, snapshot_dir).await;
-    let budget = std::sync::Arc::new(std::sync::Mutex::new(super::store::Budget::new(
-        super::store::LOCK_BUDGET,
-    )));
-    persist_blocking(
-        polled,
-        storage_dir.to_path_buf(),
-        snapshot_dir.to_path_buf(),
-        budget,
-    )
-    .await
+    match poll_noting_version(watch, storage_dir, snapshot_dir).await {
+        Ok(polled) => {
+            let budget = std::sync::Arc::new(std::sync::Mutex::new(super::store::Budget::new(
+                super::store::LOCK_BUDGET,
+            )));
+            persist_blocking(polled, storage_dir.to_path_buf(), budget).await
+        }
+        Err(refused) => refused,
+    }
+}
+
+/// A poll the helpers refuse before the fetch: the watch as given and an error
+/// event, nothing polled and nothing written.
+fn refused(watch: Watch, reason: &str) -> PollResult {
+    PollResult {
+        id: watch.id.clone(),
+        event: WatchEvent::Error {
+            id: watch.id.clone(),
+            error: reason.to_owned(),
+        },
+        updated_watch: watch,
+    }
 }
 
 /// [`poll_pending`] for a caller that has no table: notes the version of the
-/// watch's file before the fetch, so the commit can tell a stale poll.
+/// watch's file before the fetch, so the commit can tell a stale poll. A
+/// snapshot folder other than the store's, or a copy of the watch that is not
+/// what the file holds, is refused here.
 async fn poll_noting_version(
     watch: Watch,
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
-) -> Polled {
+) -> Result<Polled, PollResult> {
     let store = super::store::Store::new(storage_dir.to_path_buf());
+    if store.snapshot_dir() != snapshot_dir {
+        return Err(refused(
+            watch,
+            "the snapshot folder must be <storage_dir>/snapshots: one snapshot folder per \
+             watch folder; nothing was polled",
+        ));
+    }
     let (read, asked) = (store, watch.clone());
     let version = match super::store::blocking(move || read.version_for(&asked)).await {
         Ok(version) => version,
-        Err(error) => return handle_fetch_error(watch, format!("{error:#}")),
+        Err(error) => return Err(refused(watch, &format!("{error:#}; nothing was polled"))),
     };
     let mut polled = poll_pending(watch, snapshot_dir).await;
     polled.version = version;
-    polled
+    Ok(polled)
 }
 
 /// The watch as the request sees it. A missing or damaged latest body needs
@@ -373,7 +396,9 @@ fn request_view(watch: &Watch, snapshot_dir: &std::path::Path) -> Watch {
 /// [`poll_one`] without the writes. Only `snapshot_dir` is read, for the
 /// previous snapshot's body.
 pub(super) async fn poll_pending(watch: Watch, snapshot_dir: &std::path::Path) -> Polled {
-    let request_view = request_view(&watch, snapshot_dir);
+    // Body reads and hashing run on blocking workers, never on an async one.
+    let (asked, dir) = (watch.clone(), snapshot_dir.to_path_buf());
+    let request_view = super::store::blocking(move || request_view(&asked, &dir)).await;
     let result = match watch_client() {
         Ok(client) => fetch_with_conditional_get(&client, &request_view).await,
         Err(e) => Err(e),
@@ -389,7 +414,11 @@ pub(super) async fn poll_pending(watch: Watch, snapshot_dir: &std::path::Path) -
             body,
             etag,
             last_modified,
-        }) => handle_body(watch, &body, etag, last_modified, snapshot_dir),
+        }) => {
+            let dir = snapshot_dir.to_path_buf();
+            super::store::blocking(move || handle_body(watch, &body, etag, last_modified, &dir))
+                .await
+        }
     }
 }
 

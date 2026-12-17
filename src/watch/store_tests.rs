@@ -320,22 +320,13 @@ fn collection_stops_when_a_watch_entry_cannot_be_read() {
 }
 
 #[test]
-fn a_store_with_its_own_snapshot_folder_keeps_bodies_there() {
-    let dir = tempfile::tempdir().unwrap();
-    let elsewhere = tempfile::tempdir().unwrap();
-    let store = Store::with_snapshots(dir.path().to_path_buf(), elsewhere.path().to_path_buf());
-    let body: &[u8] = b"kept elsewhere";
+fn a_store_keeps_its_bodies_in_the_one_snapshot_folder_of_its_watch_folder() {
+    let (store, dir) = store();
+    let body: &[u8] = b"kept in the one folder";
     store.put_body(&hash(body), body);
 
-    assert!(
-        elsewhere.path().join(hash(body)).is_file(),
-        "not in its folder"
-    );
-    assert!(
-        !dir.path().join("snapshots").exists(),
-        "the default folder was used"
-    );
-    assert_eq!(store.snapshot_dir(), elsewhere.path());
+    assert_eq!(store.snapshot_dir(), dir.path().join("snapshots"));
+    assert!(dir.path().join("snapshots").join(hash(body)).is_file());
 }
 
 #[test]

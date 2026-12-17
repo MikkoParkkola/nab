@@ -63,27 +63,20 @@ pub(super) enum Commit {
     Dropped,
 }
 
-/// The store folder and where its snapshot bodies live.
+/// The store folder; its snapshot bodies live in `<dir>/snapshots`, the one
+/// snapshot folder of a watch folder.
 #[derive(Clone)]
 pub(super) struct Store {
     dir: PathBuf,
-    snapshots: PathBuf,
 }
 
 impl Store {
-    /// A store with its bodies in `<dir>/snapshots`, the one default.
     pub(super) fn new(dir: PathBuf) -> Self {
-        let snapshots = dir.join("snapshots");
-        Self { dir, snapshots }
+        Self { dir }
     }
 
     pub(super) fn snapshot_dir(&self) -> PathBuf {
-        self.snapshots.clone()
-    }
-
-    /// A store whose bodies live in `snapshots` instead of `<dir>/snapshots`.
-    pub(super) fn with_snapshots(dir: PathBuf, snapshots: PathBuf) -> Self {
-        Self { dir, snapshots }
+        self.dir.join("snapshots")
     }
 
     /// Every readable watch file with its token, for a manager's start. A

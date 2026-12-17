@@ -163,21 +163,17 @@ async fn a_removed_watchs_result_leaves_nothing_on_disk() {
 #[test]
 fn a_failed_snapshot_write_stops_persist_with_an_error_event() {
     let storage_dir = tempfile::tempdir().unwrap();
-    let blocked = tempfile::tempdir().unwrap();
-    // A file where the snapshot directory must be: no body can be saved there.
-    let snapshots = blocked.path().join("snapshots");
+    // A file where the store's snapshot directory must be: no body can be
+    // saved there.
+    let snapshots = storage_dir.path().join("snapshots");
     std::fs::write(&snapshots, b"in the way").unwrap();
     let w = watch("persist01");
-    let store = crate::watch::store::Store::with_snapshots(
-        storage_dir.path().to_path_buf(),
-        snapshots.clone(),
-    );
+    let store = crate::watch::store::Store::new(storage_dir.path().to_path_buf());
     let mut polled = changed(w.clone(), &snapshots);
     polled.version = store.put(&w);
 
     let result = polled.persist(
         storage_dir.path(),
-        &snapshots,
         &mut crate::watch::store::Budget::new(crate::watch::store::LOCK_BUDGET),
     );
 
@@ -288,19 +284,22 @@ async fn bounded_in_order_keeps_the_input_order() {
     assert_eq!(out, (0..12_u64).collect::<Vec<_>>());
 }
 
-/// RED: fails on the code it follows (a failed persist still hands back the
-/// watch with the snapshot that was never saved, and the new validators).
+/// A failed persist hands back the watch it was given, not the snapshot that
+/// was never saved or the new validators. The watch is on disk at the poll's
+/// version and the store's snapshot folder is blocked, so the failure is the
+/// body write.
 #[test]
 fn a_failed_persist_returns_the_watch_it_was_given() {
     let storage_dir = tempfile::tempdir().unwrap();
-    let blocked = tempfile::tempdir().unwrap();
-    let snapshots = blocked.path().join("snapshots");
+    let snapshots = storage_dir.path().join("snapshots");
     std::fs::write(&snapshots, b"in the way").unwrap();
     let given = watch("persist02");
+    let store = crate::watch::store::Store::new(storage_dir.path().to_path_buf());
+    let mut polled = changed(given.clone(), &snapshots);
+    polled.version = store.put(&given);
 
-    let result = changed(given.clone(), &snapshots).persist(
+    let result = polled.persist(
         storage_dir.path(),
-        &snapshots,
         &mut crate::watch::store::Budget::new(crate::watch::store::LOCK_BUDGET),
     );
 
