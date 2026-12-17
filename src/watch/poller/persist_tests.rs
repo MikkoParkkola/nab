@@ -63,14 +63,29 @@ fn no_handler_writes_to_disk() {
     assert!(owed.iter().all(Option::is_none), "a body is owed: {owed:?}");
 }
 
+/// Register `w` as the manager would: its file through the store, its entry in
+/// the table. Returns the version a poll of it starts from.
+async fn register(mgr: &WatchManager, w: &Watch) -> String {
+    let mut budget = crate::watch::store::Budget::new(std::time::Duration::from_secs(1));
+    let version = mgr
+        .store
+        .begin(&mut budget)
+        .unwrap()
+        .create(w, None)
+        .unwrap();
+    mgr.watches.write().await.insert(w.id.clone(), w.clone());
+    mgr.versions().insert(w.id.clone(), version.clone());
+    version
+}
+
 /// The manager saves a registered watch's result.
 #[tokio::test]
 async fn the_manager_saves_the_result_of_a_registered_watch() {
     let (mgr, _dir) = manager();
     let w = watch("saved001");
-    mgr.watches.write().await.insert(w.id.clone(), w.clone());
-    mgr.apply_results(vec![handle_not_modified(w.clone())])
-        .await;
+    let mut polled = handle_not_modified(w.clone());
+    polled.version = register(&mgr, &w).await;
+    mgr.apply_results(vec![polled]).await;
     let saved = storage::load_watch(&mgr.storage_dir, &w.id);
     assert!(
         saved.is_some_and(|saved| saved.last_check_at.is_some()),
@@ -83,8 +98,8 @@ async fn the_manager_saves_the_result_of_a_registered_watch() {
 async fn the_manager_saves_the_body_with_the_watch() {
     let (mgr, _dir) = manager();
     let w = watch("saved002");
-    mgr.watches.write().await.insert(w.id.clone(), w.clone());
-    let polled = changed(w.clone(), &mgr.snapshot_dir);
+    let mut polled = changed(w.clone(), &mgr.snapshot_dir);
+    polled.version = register(&mgr, &w).await;
     let hash = polled.body.as_ref().map(|(hash, _)| hash.clone()).unwrap();
     mgr.apply_results(vec![polled]).await;
     assert!(storage::load_snapshot_body(&mgr.snapshot_dir, &hash).is_some());
