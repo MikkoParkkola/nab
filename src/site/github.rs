@@ -191,7 +191,7 @@ async fn readme_get(
         None => None,
     };
     let Some((token, http)) = credentialed else {
-        return readme_reply(
+        return readme_answer(
             readme_builder(client.inner(), url, None)
                 .send()
                 .await
@@ -209,12 +209,12 @@ async fn readme_get(
         .and_then(|value| value.to_str().ok());
     let Some(next) = crate::ssrf::redirect_location(url, response.status().as_u16(), location)
     else {
-        return readme_reply(response).await;
+        return readme_answer(response).await;
     };
     // A client built to follow no redirect keeps that choice: the redirect
     // answer is the answer.
     if !client.follows_redirects() {
-        return readme_reply(response).await;
+        return readme_answer(response).await;
     }
     // Errors name the target's origin only: its query may hold a signature.
     let target = url::Url::parse(&next)
@@ -243,14 +243,28 @@ async fn readme_get(
     Ok((reply.status.as_u16(), reply.text_lossy()))
 }
 
-/// The status and body of a README answer.
-async fn readme_reply(response: reqwest::Response) -> Result<(u16, String)> {
-    let status = response.status().as_u16();
-    let body = response
-        .text()
-        .await
-        .context("Failed to read README response body")?;
-    Ok((status, body))
+/// The status and body of a README answer, read under the size cap like every
+/// guarded answer. A body cut at the cap or a partial (206) answer that does
+/// not prove it holds the whole file is not a README: it is refused with the
+/// cap note, naming the origin the answer came from (its path and query stay
+/// out of the message). An error status is decided by its status, and its body
+/// is not read.
+async fn readme_answer(response: reqwest::Response) -> Result<(u16, String)> {
+    let url = response.url().clone();
+    let origin = crate::http_client::origin_label(&url);
+    let reply = crate::http_client::safe_response_from(
+        response,
+        url,
+        0,
+        crate::ssrf::DEFAULT_MAX_BODY_SIZE,
+        crate::http_client::READ_UNLESS_ERROR_STATUS,
+    )
+    .await
+    .context("Failed to read README response body")?;
+    if let Some(note) = reply.cap_note() {
+        bail!("the README answer from {origin} gave an incomplete answer: {note}");
+    }
+    Ok((reply.status.as_u16(), reply.text_lossy()))
 }
 
 /// The README API request on `http`, with a bearer token when one is given
