@@ -137,7 +137,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when two polls start from the same watch version, only one saves. `remove`
   keeps the watch registered when its file cannot be deleted, and deletes only
   snapshot bodies no watch file names; `add` never takes an id that exists on
-  disk (MIK-11423).
+  disk. A poll that drops old snapshots from a watch now also deletes their
+  bodies once no watch names them, instead of waiting for a removal
+  (MIK-11423).
 - `nab watch`: when a poll succeeds but the latest stored snapshot body is
   missing or fails its hash check, the fault is logged and the body is written
   back. While that body is unavailable, the poll omits the stored validators
