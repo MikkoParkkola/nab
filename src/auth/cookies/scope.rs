@@ -21,6 +21,11 @@ pub(super) struct ScopedCookie {
     pub(super) expires_utc: i64,
     pub(super) is_secure: bool,
     pub(super) creation_utc: i64,
+    /// Not a scope attribute: an export writes it (`#HttpOnly_` in Netscape).
+    pub(super) is_httponly: bool,
+    /// Chromium `samesite`: `-1` unspecified, `0` None, `1` Lax, `2` Strict.
+    /// Not a scope attribute: the Playwright export writes it.
+    pub(super) samesite: i64,
 }
 
 /// The current time as a Chromium `expires_utc` value.
@@ -116,6 +121,8 @@ mod tests {
             expires_utc: 0,
             is_secure: false,
             creation_utc: 1,
+            is_httponly: false,
+            samesite: -1,
         }
     }
 

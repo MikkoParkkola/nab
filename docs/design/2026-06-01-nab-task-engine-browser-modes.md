@@ -81,13 +81,15 @@ callers.
 Chromium-family browsers (Brave/Chrome/Edge): real `domain`, `path`, `expires`,
 `httpOnly`, `secure`, and `sameSite` are read from the `SQLite` cookie database.
 
-For Firefox/Safari/Python-fallback extraction, only `name`/`value` are currently
-available. The exported storage_state for these sources synthesizes safe defaults
-(`domain` = queried domain, `path = "/"`, session expiry, `secure=true`,
-`sameSite="Lax"`). The storage_state is schema-valid and will authenticate on
-the queried domain, but may miss cookies on sub-domains not covered by the
-synthesized domain. Users on Firefox/Safari should prefer `--cookies brave` or
-`--cookies chrome` when exporting for rung-3 seeding.
+For Firefox and Safari (and Chromium stores nab cannot decrypt) the values come
+from `browser_cookie3`, which reports each cookie's `domain`, `path`, expiry,
+`secure` and `HttpOnly`; the export carries them as reported. It reports no
+`sameSite` (written as `Lax`) and no partition key, so a cookie a Python-only
+read returns has no partition evidence. For a Chromium store the native rows
+give the scope and Python only the value, merged fail closed; partitioned rows
+are never exported. Firefox and Safari fidelity is not tested in CI. Users who
+need the strongest guarantees should prefer `--cookies brave` or `--cookies
+chrome` when exporting for rung-3 seeding.
 
 This limitation is Phase-1 only. Phase 2 will extend `browser_cookie3`-backed
 extraction to emit full metadata.
