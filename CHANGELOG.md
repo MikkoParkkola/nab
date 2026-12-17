@@ -58,6 +58,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the step fails, and `--force` replaces it (MIK-11110).
 - nab warns when a fetched host is written to look like a well-known domain,
   naming the real domain (MIK-8749).
+- `nab fetch --links` warns on stderr about a link to a host written to look
+  like a well-known domain, naming the real domain, and the MCP `fetch` tool
+  reports it in `screen_notices` (MIK-8749). A link is resolved as a browser
+  does: trimmed, a backslash read as a slash. Library:
+  `ConversionResult` has a new public field, `notices`; code that builds a
+  `ConversionResult` literal must set it.
 
 ### Changed
 
@@ -154,6 +160,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ignored in batch mode (it was only there because the command line required
   one); it still works and now prints `a URL with --batch is ignored; drop it`
   on stderr. The next major release refuses the combination (MIK-11366).
+- **Library:** `nab::watch::storage::{save_watch, delete_watch,
+  save_snapshot_body, gc_snapshots}`. `save_watch` and `delete_watch` now take
+  the store lock; the other two do not. Callers sharing a watch folder should
+  use `WatchManager` (`add`, `remove`) or `poll_one` / `poll_batch`. Removal is
+  proposed for the next breaking release (MIK-11423).
 
 ### Fixed
 
@@ -235,6 +246,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   format, when the browser you selected gave it none. The refusal text after an
   HTTP 401/403 no longer reads as new advice to someone who already passed
   `--cookies`.
+- Browser cookies are now sent only where their own attributes allow, for
+  Chromium-family browsers whose cookie rows nab reads itself (macOS with
+  Keychain access, and plaintext rows): a Secure cookie goes over https only, a
+  host-only cookie to its own host, a path cookie under its path, an expired
+  cookie nowhere, and a cookie set in a third-party partition is left out. Before,
+  every cookie of the host went to every request. Chrome-family stores nab cannot
+  decrypt itself, Firefox and Safari follow in the next entry (MIK-11441).
+- The Python cookie route (Firefox, Safari, and stores nab cannot decrypt) now
+  reports each cookie's domain, path, Secure flag and expiry, and nab applies
+  them. When native rows give a cookie's scope and Python its value, the value is
+  taken only for exactly one matching row on a single profile; partitioned,
+  ambiguous and unmatched cookies are dropped, and a drop count by reason is
+  printed on stderr (never a value). `nab cookies export` leaves partitioned rows
+  out, and the Netscape file now carries each row's real domain flag, path,
+  Secure, expiry and `#HttpOnly_` prefix; two cookies of one name on different
+  paths both stay. Firefox and Safari fidelity is not tested in CI (MIK-11441).
+- Reading browser cookies no longer returns stale or mixed-up values. The copy of
+  a Chromium cookie database now brings along its write-ahead log files
+  (`Cookies-wal` and `Cookies-shm`, which the old copy named wrongly), so a
+  cookie the browser has not yet checkpointed is seen. Two reads at the same
+  moment in one process, as in the MCP server or a batch fetch, each work on
+  their own copy and can no longer overwrite each other's database. The copy is
+  made in a new private directory (owner only, random name, so another local
+  user on a shared `/tmp` cannot plant or read it) and is always removed, also
+  when a read fails midway. The Python
+  route now keeps the `HttpOnly` flag on cookies written by `browser_cookie3`
+  (MIK-11441).
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
   content" or a "vendor not implemented" line. With a CDP endpoint configured
@@ -450,6 +488,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot be saved; the result of a poll for a watch that was removed in the
   meantime is no longer written to disk; two poll cycles no longer overlap
   (MIK-11381).
+- Several `nab watch` managers or processes on one watch folder no longer lose
+  or resurrect a watch, or delete each other's snapshots. `add`, `remove`, a
+  poll's save and snapshot cleanup each take one lock on the folder
+  (`.store.lock`, released by the system if its holder dies). A poll saves only
+  if its watch is still the one it started from, so a poll cannot bring back a
+  watch another manager removed or overwrite a new watch that reused its id;
+  when two polls start from the same watch version, only one saves. `remove`
+  keeps the watch registered when its file cannot be deleted, and deletes only
+  snapshot bodies no watch file names; `add` never takes an id that exists on
+  disk. A poll that drops old snapshots from a watch now also deletes their
+  bodies once no watch names them, instead of waiting for a removal
+  (MIK-11423).
+- `nab watch`: when a poll succeeds but the latest stored snapshot body is
+  missing or fails its hash check, the fault is logged and the body is written
+  back. While that body is unavailable, the poll omits the stored validators
+  (MIK-11423).
+- Library: `poll_one` and `poll_batch` refuse a watch that is not what the file
+  holds, and a snapshot folder other than `<storage_dir>/snapshots`, before they
+  write anything (MIK-11423).
 - Cookies set by a redirect now reach the next hop of the same redirect chain
   (MIK-11408).
 - `nab login` exits non-zero with the login's message when the login failed.
@@ -674,6 +731,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without it.
 - `nab spa` screens the JSON, the preview and the diagnostics it prints, and
   withholds text that spells an instruction in an encoded form (MIK-11395).
+- `nab submit` withholds an encoded instruction carried by the response's
+  headers or body, does not print a form action that spells one, and no
+  longer prints a preview of the CSRF token it extracted (MIK-11395).
+- `nab fetch --links` screens each link line as it is printed, so a label
+  that the page splits over several text nodes and only the list joins is
+  withheld when it spells an instruction (MIK-11395).
+- Under the refuse policy, a page whose `<title>` spells an instruction in
+  an encoded form ends the fetch with the screen's refusal (MIK-11395).
 
 ### Fixed
 
