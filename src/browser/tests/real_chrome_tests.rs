@@ -125,6 +125,29 @@ fn variant_page(path: &str, to: &str) -> Option<String> {
         "/login-dead" => PAGE.replace("<button id=\"a-go\">", "<button id=\"a-go\" disabled>"),
         // The only submit control of the form is disabled through a fieldset.
         "/login-dead-fieldset" => PAGE.replace("<button id=\"a-go\">Sign in</button>", ""),
+        // The form has no submit control at all; the typed username adds one whose
+        // own formaction goes to another path.
+        "/login-appears" => PAGE
+            .replace(
+                "<fieldset disabled><button id=\"a-dead\">Disabled</button></fieldset>",
+                "",
+            )
+            .replace("<button id=\"a-go\">Sign in</button>", "")
+            .replace(
+                "</body>",
+                &on_username_input(
+                    "const b = document.createElement('button'); b.id = 'a-new'; \
+                     b.type = 'submit'; b.setAttribute('formaction', '/session-other'); \
+                     document.getElementById('a').appendChild(b);",
+                ),
+            ),
+        // The chosen submit control's formaction becomes a URL that does not parse.
+        "/login-badaction" => PAGE.replace(
+            "</body>",
+            &on_username_input(
+                "document.getElementById('a-go').setAttribute('formaction', 'http://[');",
+            ),
+        ),
         // Staged validation with a second, always enabled, submit control: the
         // typed username disables "Sign in", the typed password enables it
         // again. The control to click is the one chosen at the start.
@@ -550,6 +573,26 @@ where
         let requests = site.take_requests();
         assert!(
             error.contains(SUBMITTER_DISABLED) && error.contains(CLEARED),
+            "{path}: {error}"
+        );
+        assert!(posts_in(&requests).is_empty(), "{path}: {requests:#?}");
+        assert!(
+            ids_of_kind(&requests, "click").is_empty(),
+            "{path}: {requests:#?}"
+        );
+    }
+
+    // D. A submit control that appears during the fill and submits somewhere
+    // else, and a chosen control whose formaction stops parsing: both are a
+    // changed submission, so the fill stops and clears the fields (the second
+    // used to leave the page function by an exception, fields still filled).
+    for path in ["/login-appears", "/login-badaction"] {
+        let error = login(path.to_owned())
+            .await
+            .expect_err("a changed submission must be refused");
+        let requests = site.take_requests();
+        assert!(
+            error.contains(SUBMISSION_CHANGED) && error.contains(CLEARED),
             "{path}: {error}"
         );
         assert!(posts_in(&requests).is_empty(), "{path}: {requests:#?}");
