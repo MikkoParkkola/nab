@@ -44,6 +44,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A browser login (`BrowserLogin::login`, the `browser` feature) now refuses to
+  run while TRACE logging is enabled for `chromiumoxide::conn`, with an error
+  naming the target and how to lower it (`chromiumoxide::conn=debug`). The
+  browser library writes every command it sends at that level, parameters
+  included, so the username, the password and the session cookies would have
+  been written to the log. `nab` and `nab-mcp` never log at TRACE (the command
+  line stops at DEBUG, the MCP server at WARN), so this changes behaviour only
+  for a program that embeds nab and turns TRACE on (MIK-11431).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
