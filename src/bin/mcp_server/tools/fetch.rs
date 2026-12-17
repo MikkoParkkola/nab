@@ -534,6 +534,8 @@ impl FetchTool {
         let budget_result = truncate_to_budget(&processed_markdown, max_tok);
 
         let has_diff = if self.diff {
+            // What the first response shows when there is no baseline yet.
+            let first_fetch_preview = truncate_markdown(&markdown, 4000);
             // The stored baseline is the whole page, so a later comparison
             // sees every block, and it carries the cap note, so a later diff
             // knows this snapshot came from an incomplete download.
@@ -541,8 +543,9 @@ impl FetchTool {
                 markdown.clone(),
                 diagnostics.download_note.as_deref(),
             );
-            let (diff_output, had_diff) = apply_diff(&self.url, &snapshot_text);
-            push_budgeted_diff(&mut output, &diff_output, max_tok);
+            let (diff_output, had_diff) =
+                apply_diff(&self.url, &snapshot_text, &first_fetch_preview);
+            push_diff_section(&mut output, &diff_output, had_diff, max_tok);
             had_diff
         } else {
             if self.body {
@@ -658,13 +661,25 @@ fn push_budgeted_diff(output: &mut String, diff_output: &str, max_tokens: Option
     output.push_str(&shown.markdown);
 }
 
+/// Add what `--diff` printed to the text block.
+fn push_diff_section(
+    output: &mut String,
+    diff_output: &str,
+    _had_diff: bool,
+    max_tokens: Option<usize>,
+) {
+    push_budgeted_diff(output, diff_output, max_tokens);
+}
+
 /// Load previous snapshot, compute diff, save new snapshot.
 ///
 /// Returns `(formatted_output, has_diff)` where `has_diff` is `true` when
 /// content changed since the last snapshot.  Always saves a fresh snapshot
 /// regardless of whether content changed.
-fn apply_diff(url: &str, markdown: &str) -> (String, bool) {
-    apply_diff_with_store(&SnapshotStore::new(), url, markdown)
+fn apply_diff(url: &str, markdown: &str, preview: &str) -> (String, bool) {
+    apply_diff_with_screen(&SnapshotStore::new(), url, markdown, preview, |old| {
+        old.screened("mcp_diff_baseline")
+    })
 }
 
 fn trace_fetch_classification(
@@ -724,18 +739,25 @@ pub(crate) fn apply_diff_with_store(
     url: &str,
     markdown: &str,
 ) -> (String, bool) {
-    apply_diff_with_screen(store, url, markdown, |old| {
-        old.screened("mcp_diff_baseline")
-    })
+    apply_diff_with_screen(
+        store,
+        url,
+        markdown,
+        &truncate_markdown(markdown, 4000),
+        |old| old.screened("mcp_diff_baseline"),
+    )
 }
 
 /// The same with the baseline screen passed in; `None` from it means refused.
+/// `preview` is what a first fetch (no baseline) shows of the page.
 pub(crate) fn apply_diff_with_screen(
     store: &SnapshotStore,
     url: &str,
     markdown: &str,
+    preview: &str,
     screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
 ) -> (String, bool) {
+    let _ = preview; // MIK-11434 RED: the first fetch still cuts the page itself
     let new_snap = ContentSnapshot::new(url, markdown, std::time::SystemTime::now());
 
     let loaded = store.load_latest_snapshot(url);
@@ -803,6 +825,20 @@ mod tests {
         let mut whole = String::new();
         push_budgeted_diff(&mut whole, "No changes since last fetch", Some(40));
         assert_eq!(whole, "\nNo changes since last fetch");
+    }
+
+    /// MIK-11434: a first-fetch preview was budgeted once already; adding its
+    /// status line must not budget it a second time and drop a code block that
+    /// fit the first time.
+    #[test]
+    fn a_first_fetch_preview_that_fits_is_not_budgeted_twice() {
+        let code = format!("```\n{}\n```", "x".repeat(110));
+        // 30 tokens are 120 bytes: the block (118 bytes) fits alone, but not
+        // behind the status line.
+        let first = format!("First fetch (cached for future diff):\n\n{code}");
+        let mut output = String::new();
+        push_diff_section(&mut output, &first, false, Some(30));
+        assert!(output.contains(&code), "{output}");
     }
 
     fn tool(extra: serde_json::Value) -> FetchTool {

@@ -1483,6 +1483,31 @@ mod tests {
         assert!(estimate_tokens(&result.markdown) <= 40);
     }
 
+    /// MIK-11434 (seat finding 3a of PR 580): a fence left open at the end of
+    /// the document is kept as the last block; the definitions its page
+    /// needs must not be appended inside it, where they would read as code.
+    #[test]
+    fn definitions_go_before_a_kept_unterminated_fence() {
+        let filler = "unrelated words that fill the document out. ".repeat(40);
+        let doc =
+            format!("# T\n\nSee [the docs][id].\n\n{filler}\n\n[id]: /target\n\n```\ncode line\n");
+
+        let result = truncate_to_budget(&doc, Some(40));
+
+        assert!(result.truncated);
+        let definition = result
+            .markdown
+            .find("[id]: /target")
+            .expect("definition kept");
+        let fence = result.markdown.find("```").expect("fence kept");
+        assert!(
+            definition < fence,
+            "the definition sits inside the open fence: {:?}",
+            result.markdown
+        );
+        assert!(estimate_tokens(&result.markdown) <= 40);
+    }
+
     #[test]
     fn a_block_whose_definition_cannot_fit_is_skipped() {
         let long_target = "a".repeat(100);

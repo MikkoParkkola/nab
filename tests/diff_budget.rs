@@ -1,0 +1,153 @@
+//! MIK-11434: `nab fetch --diff` with a token budget stores and compares the
+//! whole page; the budget only limits what is printed.
+//!
+//! The ticket's fail-fast reproduction, through the real binary: a long page
+//! fetched twice with a small `--max-output-tokens`, changing only its last
+//! paragraph between the two fetches.
+
+#![cfg(unix)]
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use common::bench::{Bench, http_bytes_response};
+use tempfile::TempDir;
+
+const TAIL_OLD: &str = "closing remark first edition";
+const TAIL_NEW: &str = "closing remark second edition";
+
+fn page(tail: &str, filler: &str) -> String {
+    let mut html = String::from("<html><head><title>Long page</title></head><body><article>");
+    html.push_str("<h1>Long page</h1>");
+    for i in 0..60 {
+        html.push_str(&format!("<p>Paragraph {i}: {}</p>", filler.repeat(6)));
+    }
+    html.push_str(&format!("<p>{tail}</p></article></body></html>"));
+    html
+}
+
+const FILLER: &str = "steady unchanging filler words repeat here. ";
+const FILLER_NEW: &str = "every single paragraph was rewritten today. ";
+
+/// A proxy that serves the old page on the first request and the new one
+/// after. `second_filler` is the body text of the second page's paragraphs.
+fn bench(second_filler: &'static str) -> Bench {
+    let served = Arc::new(AtomicUsize::new(0));
+    Bench::with_handler(Arc::new(move |_request: &str| {
+        let body = if served.fetch_add(1, Ordering::SeqCst) == 0 {
+            page(TAIL_OLD, FILLER)
+        } else {
+            page(TAIL_NEW, second_filler)
+        };
+        http_bytes_response("200 OK", Some("text/html; charset=utf-8"), body.as_bytes())
+    }))
+}
+
+fn fetch_with_diff(profile: &TempDir, proxy: &str, format: &str) -> std::process::Output {
+    common::nab_in(profile)
+        .args([
+            "fetch",
+            "--cookies",
+            "none",
+            "--no-save",
+            "--diff",
+            "--format",
+            format,
+            "--max-output-tokens",
+            "100",
+            "--proxy",
+            proxy,
+            "http://93.184.216.34/long",
+        ])
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .expect("run nab fetch")
+}
+
+/// Every snapshot file under `dir`, read as text.
+fn snapshot_texts(dir: &Path) -> Vec<String> {
+    let mut texts = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return texts;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            texts.extend(snapshot_texts(&path));
+        } else if path.extension().is_some_and(|ext| ext == "json") {
+            texts.push(std::fs::read_to_string(&path).expect("read a snapshot"));
+        }
+    }
+    texts
+}
+
+/// MIK-11434.DIFF.1: a change outside the first budget's worth of text is
+/// reported, and the saved snapshot is the whole page.
+#[test]
+fn a_change_outside_the_budget_is_reported_and_the_whole_page_is_stored() {
+    let profile = TempDir::new().expect("profile directory");
+    let bench = bench(FILLER);
+
+    let first = fetch_with_diff(&profile, &bench.url(), "full");
+    assert!(first.status.success(), "{first:?}");
+    let second = fetch_with_diff(&profile, &bench.url(), "full");
+    assert!(second.status.success(), "{second:?}");
+
+    let out = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        out.contains(TAIL_NEW),
+        "the changed last paragraph is not in the diff:\n{out}"
+    );
+
+    let stored = snapshot_texts(&profile.path().join(".nab").join("snapshots"));
+    // Snapshot files are named by the second, so two quick runs may share one.
+    assert!(!stored.is_empty(), "no snapshot was stored");
+    assert!(
+        stored.iter().all(|text| text.contains("Paragraph 59")),
+        "a stored snapshot is a cut excerpt, not the whole page"
+    );
+    assert!(
+        stored.iter().any(|text| text.contains(TAIL_NEW)),
+        "the new tail was never stored"
+    );
+}
+
+/// MIK-11434.DIFF.1: the diff is output like any other, so the budget cuts it
+/// and says so once on stderr. With `--format json` stdout stays valid JSON.
+#[test]
+fn a_large_diff_is_cut_to_the_budget_and_says_so() {
+    for format in ["full", "json"] {
+        let profile = TempDir::new().expect("profile directory");
+        let bench = bench(FILLER_NEW);
+
+        let first = fetch_with_diff(&profile, &bench.url(), format);
+        assert!(first.status.success(), "{format}: {first:?}");
+        let second = fetch_with_diff(&profile, &bench.url(), format);
+        assert!(second.status.success(), "{format}: {second:?}");
+
+        let stderr = String::from_utf8_lossy(&second.stderr);
+        assert_eq!(
+            stderr.matches("[truncated: diff:").count(),
+            1,
+            "{format}: the diff cut is reported once:\n{stderr}"
+        );
+        // 100 tokens, 80% headroom, four bytes a token, plus the page excerpt.
+        let shown = if format == "json" {
+            String::from_utf8_lossy(&second.stderr).into_owned()
+        } else {
+            String::from_utf8_lossy(&second.stdout).into_owned()
+        };
+        assert!(
+            shown.len() < 6_000,
+            "{format}: the diff was not cut ({} bytes)",
+            shown.len()
+        );
+        if format == "json" {
+            serde_json::from_slice::<serde_json::Value>(&second.stdout)
+                .expect("stdout stays valid JSON");
+        }
+    }
+}

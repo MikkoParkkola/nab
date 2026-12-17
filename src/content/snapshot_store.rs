@@ -368,4 +368,40 @@ mod tests {
         assert_eq!(a.text, "A content");
         assert_eq!(b.text, "B content");
     }
+
+    // ── baselines an older nab cut with a token budget (MIK-11434) ───────────
+
+    const OLD_FOOTER: &str =
+        "[Truncated: showing 20 of 900 tokens \u{2014} use max_tokens to adjust]";
+
+    fn load_after_saving(text: &str) -> Option<ContentSnapshot> {
+        let (_dir, store) = tmp_store();
+        let url = "https://example.com";
+        store
+            .save_snapshot(url, &make_snap(url, text, 1_000))
+            .unwrap();
+        store.load_latest_snapshot(url)
+    }
+
+    #[test]
+    fn a_baseline_an_older_nab_cut_is_treated_as_no_baseline() {
+        let cut = format!("Intro.\n\nSome kept text.\n\n{OLD_FOOTER}");
+        assert!(load_after_saving(&cut).is_none());
+        // Trailing whitespace after the footer does not hide it.
+        assert!(load_after_saving(&format!("{cut}\n\n")).is_none());
+    }
+
+    #[test]
+    fn a_whole_page_is_still_a_baseline_when_it_only_looks_like_a_cut_one() {
+        // The footer quoted mid-text, a footer whose counts do not say "cut"
+        // (shown >= total), and plain prose that says "Truncated".
+        for text in [
+            format!("Intro.\n\n{OLD_FOOTER}\n\nMore text after it."),
+            "Intro.\n\n[Truncated: showing 900 of 900 tokens \u{2014} use max_tokens to adjust]"
+                .to_owned(),
+            "Intro.\n\nThe response was Truncated: showing nothing of note.".to_owned(),
+        ] {
+            assert!(load_after_saving(&text).is_some(), "{text}");
+        }
+    }
 }

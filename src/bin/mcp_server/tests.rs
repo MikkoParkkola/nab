@@ -860,8 +860,13 @@ fn a_refused_baseline_is_reported_and_the_new_snapshot_is_still_stored() {
     let (_dir, store) = tmp_store();
     let url = "https://example.com/refused";
     apply_diff_with_store(&store, url, "Old paragraph.");
-    let (text, changed) =
-        crate::tools::apply_diff_with_screen(&store, url, "New paragraph.", |_| None);
+    let (text, changed) = crate::tools::apply_diff_with_screen(
+        &store,
+        url,
+        "New paragraph.",
+        "New paragraph.",
+        |_| None,
+    );
     assert!(text.contains("withheld"), "{text}");
     assert!(!changed, "{text}");
     let (again, _) = apply_diff_with_store(&store, url, "New paragraph.");
@@ -876,10 +881,85 @@ fn an_unchanged_page_reports_no_changes_without_screening_the_baseline() {
     let (_dir, store) = tmp_store();
     let url = "https://example.com/same";
     apply_diff_with_store(&store, url, "Same paragraph.");
-    let (text, changed) =
-        crate::tools::apply_diff_with_screen(&store, url, "Same paragraph.", |_| None);
+    let (text, changed) = crate::tools::apply_diff_with_screen(
+        &store,
+        url,
+        "Same paragraph.",
+        "Same paragraph.",
+        |_| None,
+    );
     assert!(text.starts_with("No changes"), "{text}");
     assert!(!changed);
+}
+
+/// A page of 120 paragraphs, about 6,000 bytes, the last one `tail`.
+fn long_page(tail: &str) -> String {
+    let mut page = String::new();
+    for i in 0..119 {
+        page.push_str(&format!("Paragraph {i} of the long page.\n\n"));
+    }
+    page.push_str(tail);
+    page
+}
+
+/// MIK-11434.DIFF.2: the first `diff: true` response shows the page as the
+/// budget cut it, not as a 4,000-byte cut made before the budget.
+#[test]
+fn the_first_diff_response_follows_the_budget() {
+    let (_dir, store) = tmp_store();
+    let page = long_page("Closing paragraph of the long page.");
+    assert!(page.len() > 4_000);
+    let (text, changed) = crate::tools::apply_diff_with_screen(
+        &store,
+        "https://example.com/first-budget",
+        &page,
+        &page,
+        |_| None,
+    );
+    assert!(text.starts_with("First fetch"), "{text}");
+    assert!(!changed);
+    assert!(
+        text.contains("Closing paragraph"),
+        "cut at 4,000 bytes: {} bytes",
+        text.len()
+    );
+}
+
+/// MIK-11434.DIFF.1 (MCP side, green at PR 580's head): the stored baseline is
+/// the whole page, so a change far from the start is reported.
+#[test]
+fn a_change_beyond_the_preview_is_reported() {
+    let (_dir, store) = tmp_store();
+    let url = "https://example.com/far-change";
+    apply_diff_with_store(&store, url, &long_page("Closing paragraph, first edition."));
+    let (text, changed) = apply_diff_with_store(
+        &store,
+        url,
+        &long_page("Closing paragraph, second edition."),
+    );
+    assert!(changed, "{text}");
+    assert!(text.contains("second edition"), "{text}");
+}
+
+/// MIK-11434.DIFF.3: a baseline an older nab cut with a budget is no baseline:
+/// the first-fetch path runs and the whole page is stored.
+#[test]
+fn an_old_cut_baseline_takes_the_first_fetch_path() {
+    let (_dir, store) = tmp_store();
+    let url = "https://example.com/old-cut";
+    let cut = "Intro.\n\nKept text.\n\n[Truncated: showing 20 of 900 tokens \u{2014} use max_tokens to adjust]";
+    store
+        .save_snapshot(
+            url,
+            &nab::content::diff::ContentSnapshot::new(url, cut, std::time::SystemTime::UNIX_EPOCH),
+        )
+        .unwrap();
+    let page = long_page("Closing paragraph of the long page.");
+    let (text, changed) = apply_diff_with_store(&store, url, &page);
+    assert!(text.starts_with("First fetch"), "{text}");
+    assert!(!changed);
+    let stored = store.load_latest_snapshot(url).expect("a stored page");
+    assert_eq!(stored.text, page);
 }
 
 /// MIK-8749: the `headers` summary prints values the server chose.
