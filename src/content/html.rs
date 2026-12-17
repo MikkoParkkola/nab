@@ -147,10 +147,13 @@ impl HtmlHandler {
 /// The notices of a page's links: one sentence naming the well-known domains
 /// the page's links are written to imitate, or none.
 ///
-/// Which anchors count is the rule of the `--links` list (`extract_links` in
-/// the CLI's `cmd/output.rs`, a separate crate, so the rule is repeated
-/// here): an href that starts with `#` or `javascript:` and a repeated href
-/// are left out, so no notice names a link the list would not print.
+/// Which anchors count follows the rule of the `--links` list
+/// (`listed_destination` in the CLI's `cmd/output.rs`, a separate crate, so the
+/// rule is repeated here): an href that starts with `#` or `javascript:`
+/// (after a browser's reading of the URL) and a repeated href are left out. It
+/// checks the whole page, so it can name a link the CLI list leaves out for
+/// holding a control or bidirectional character: a plain fetch has always
+/// warned about such a link, and the list cannot print it.
 ///
 /// The base is the document URL, or the first `<base href>` joined to it once
 /// (a relative or scheme-relative base works) when the result is http or

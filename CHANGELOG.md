@@ -148,8 +148,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in any letter case and `java<TAB>script:` are left out (only the lower-case
   spelling was). A label is one clean line (no line break, control,
   line-separator or bidirectional character), and a link whose destination
-  still has such a character is not listed, for HTML pages as well as Markdown
-  (the page warning about a lookalike host is still given for it) (MIK-11429).
+  still has such a character is not listed, for HTML pages as well as Markdown.
+  For an HTML page the lookalike-host warning, which reads the whole page, is
+  still given for such a link; for a Markdown body it names only the links
+  that were printed (MIK-11429).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
   origin, on every redirect hop. A client built with no base URL, or one that
