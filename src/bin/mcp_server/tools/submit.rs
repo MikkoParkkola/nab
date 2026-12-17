@@ -155,18 +155,19 @@ impl SubmitTool {
 }
 
 /// The tool's result for a form reply: the page as text after what is already
-/// in `output`, and the structured result (`url`, `status`, `content`).
-/// `notices` are the conversion's notes about the page.
+/// in `output`, and the structured result (`url`, `status`, `content`, and
+/// `screen_notices` when the conversion made notes about the page). The notes
+/// are never part of the text or of `content`.
 fn submit_result(
     mut output: String,
     status: u16,
     url: &str,
     markdown: &str,
-    _notices: &[String],
+    notices: &[String],
 ) -> CallToolResult {
     output.push_str(&truncate_markdown(markdown, TOOL_TRUNCATION_LIMIT));
 
-    let structured = crate::structured::build_structured([
+    let mut structured = crate::structured::build_structured([
         ("url", serde_json::Value::String(url.to_owned())),
         ("status", serde_json::json!(status)),
         (
@@ -174,6 +175,7 @@ fn submit_result(
             serde_json::Value::String(truncate_markdown(markdown, TOOL_TRUNCATION_LIMIT)),
         ),
     ]);
+    crate::structured::insert_screen_notices(&mut structured, notices);
     let mut result = CallToolResult::text_content(vec![TextContent::from(output)]);
     result.structured_content = Some(structured);
     result

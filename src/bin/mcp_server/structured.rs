@@ -157,14 +157,39 @@ pub(crate) fn build_fetch_structured_v2(
 
 /// Add the `screen_notices` entry to a structured result: one line each, and
 /// only when there is something to say. Every tool that reports notices about
-/// a page uses this one rule (MIK-11459).
+/// a page uses this one rule (MIK-11459). A notice is shown as one clean line:
+/// whatever a producer wrote, no line break, control character or
+/// bidirectional override reaches the client.
 pub(crate) fn insert_screen_notices(
     map: &mut serde_json::Map<String, serde_json::Value>,
     notices: &[String],
 ) {
-    if !notices.is_empty() {
-        map.insert("screen_notices".to_string(), serde_json::json!(notices));
+    let lines: Vec<String> = notices
+        .iter()
+        .map(|notice| clean_notice(notice))
+        .filter(|line| !line.is_empty())
+        .collect();
+    if !lines.is_empty() {
+        map.insert("screen_notices".to_string(), serde_json::json!(lines));
     }
+}
+
+/// A notice as one printable line: whitespace runs (line breaks included)
+/// become one space; control characters and bidirectional controls are dropped.
+pub(crate) fn clean_notice(notice: &str) -> String {
+    let kept: String = notice
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                )
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // ─── Server icon ─────────────────────────────────────────────────────────────

@@ -100,12 +100,34 @@ pub(crate) fn report_cut(result: &nab::content::budget::BudgetResult, label: Opt
 /// The stderr lines for a page's notices (the notes its conversion made about
 /// it, such as the lookalike-link warning): one `⚠️  <notice>` line each, as
 /// `nab fetch` prints them. Notices never go into the page text (MIK-11459).
+/// A notice is shown as one clean line whatever a producer wrote: whitespace
+/// runs (line breaks included) become one space, control characters and
+/// bidirectional controls are dropped, and a notice left empty is not shown.
 #[cfg(feature = "task")]
 pub(crate) fn notice_lines(notices: &[String]) -> Vec<String> {
     notices
         .iter()
-        .map(|notice| format!("⚠️  {notice}"))
+        .map(|notice| one_clean_line(notice))
+        .filter(|line| !line.is_empty())
+        .map(|line| format!("⚠️  {line}"))
         .collect()
+}
+
+#[cfg(feature = "task")]
+fn one_clean_line(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+                )
+                && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Extract the host/domain from a URL, returning an empty string on failure.

@@ -2091,7 +2091,7 @@ fn content_from_conversion(
     Ok(FetchedContent {
         markdown,
         raw_html: raw,
-        notices: Vec::new(),
+        notices: converted.map_or_else(Vec::new, |body| body.notices.clone()),
     })
 }
 
