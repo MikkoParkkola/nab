@@ -306,3 +306,33 @@ impl TaskTool {
 fn task_result(text: String, _notices: &[String]) -> CallToolResult {
     CallToolResult::text_content(vec![TextContent::from(text)])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::task_result;
+
+    /// MIK-11459: the seed page's notices reach the client in the structured
+    /// result, and the text, the JSON of the outcome, is as it was.
+    #[test]
+    fn the_task_result_carries_the_seed_notices_beside_the_text() {
+        let notices = ["These links are written to look like a well-known domain".to_owned()];
+        let result = task_result("seed text".to_owned(), &notices);
+        let structured = result.structured_content.as_ref().expect("structured");
+        assert_eq!(
+            structured["screen_notices"][0], notices[0],
+            "{structured:?}"
+        );
+        let shown = serde_json::to_value(&result).expect("result as json")["content"][0]["text"]
+            .as_str()
+            .expect("text block")
+            .to_owned();
+        assert_eq!(shown, "seed text");
+    }
+
+    /// No notices, no structured result: the tool answers as before (a guard).
+    #[test]
+    fn the_task_result_has_no_structured_content_without_notices() {
+        let result = task_result("seed text".to_owned(), &[]);
+        assert!(result.structured_content.is_none());
+    }
+}

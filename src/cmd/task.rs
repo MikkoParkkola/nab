@@ -171,4 +171,32 @@ mod tests {
         // raw_html so an API/JSON body is returned screened-but-unmangled.
         assert!(cfg.raw_html);
     }
+
+    fn seed(notices: &[&str]) -> FetchedContent {
+        FetchedContent {
+            markdown: "page text".to_owned(),
+            raw_html: String::new(),
+            notices: notices.iter().map(|notice| (*notice).to_owned()).collect(),
+        }
+    }
+
+    /// MIK-11459.NDC.2: the seed's notices are printed one `⚠️  ` line each.
+    #[test]
+    fn task_seed_notices_are_one_warning_line_each() {
+        assert_eq!(
+            seed_notice_lines(&seed(&["first note", "second note"])),
+            ["⚠️  first note", "⚠️  second note"]
+        );
+        assert!(seed_notice_lines(&seed(&[])).is_empty());
+    }
+
+    /// A notice is one clean line whatever a producer wrote: no line break, no
+    /// control character, no bidirectional override.
+    #[test]
+    fn task_seed_notices_are_clean_lines() {
+        assert_eq!(
+            seed_notice_lines(&seed(&["one\ntwo\u{1b}[31m \u{202E}three"])),
+            ["⚠️  one two[31m three"]
+        );
+    }
 }

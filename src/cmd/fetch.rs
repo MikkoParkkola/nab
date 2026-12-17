@@ -4663,6 +4663,53 @@ mod tests {
         assert_eq!(refusal.to_string(), nab::url_class::X_ARTICLE_REMEDY);
     }
 
+    /// MIK-11459.NDC.2: the seed's conversion notices travel beside its text:
+    /// a page with a link to a lookalike host gives the warning in `notices`,
+    /// and the text stays the page's. The real router, no network.
+    #[cfg(feature = "task")]
+    #[tokio::test]
+    async fn task_seed_carries_the_conversion_notices_beside_the_text() {
+        let url = "https://docs.invalid/page";
+        let page = br#"<html><body><p>Some ordinary words for the extractor.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#;
+        let converted = super::convert_body_to_markdown(
+            &bytes::Bytes::from_static(page),
+            "text/html",
+            url,
+            OutputFormat::Compact,
+            nab::content::html::HtmlConversionOptions::default(),
+        )
+        .await
+        .expect("the page converts");
+        let fetched = super::content_from_conversion(Some(&converted), String::new(), None, url)
+            .expect("the seed content");
+        assert_eq!(fetched.notices.len(), 1, "{:?}", fetched.notices);
+        assert!(
+            fetched.notices[0].contains("apple.com"),
+            "{:?}",
+            fetched.notices
+        );
+        assert!(
+            !fetched.markdown.contains("written to look like"),
+            "{}",
+            fetched.markdown
+        );
+    }
+
+    /// A raw body is not converted: it has no notices (a guard).
+    #[cfg(feature = "task")]
+    #[test]
+    fn task_seed_of_a_raw_body_has_no_notices() {
+        let fetched = super::content_from_conversion(
+            None,
+            "{\"a\":1}".to_owned(),
+            None,
+            "https://api.invalid/x",
+        )
+        .expect("the seed content");
+        assert!(fetched.notices.is_empty());
+        assert_eq!(fetched.raw_html, "{\"a\":1}");
+    }
+
     #[test]
     fn an_article_read_also_names_the_waf_options_and_compact_output() {
         let mut cfg = base_cfg();
