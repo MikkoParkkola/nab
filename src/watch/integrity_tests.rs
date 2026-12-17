@@ -200,6 +200,53 @@ async fn a_busy_store_does_not_stall_the_runtime() {
     );
 }
 
+/// A watch file written before the token existed carries no token. A caller's
+/// stale copy of it must be refused up front, never polled and committed
+/// against the empty token it happens to share.
+#[tokio::test]
+async fn a_stale_copy_of_a_legacy_watch_is_refused_and_the_file_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let snaps = dir.path().join("snapshots");
+    let stored = watch("legacy01", "http://127.0.0.1:1/legacy");
+    std::fs::write(
+        dir.path().join("legacy01.json"),
+        serde_json::to_vec(&stored).unwrap(),
+    )
+    .unwrap();
+    let mut stale = stored.clone();
+    stale.consecutive_errors = 3;
+
+    let result = crate::watch::poller::poll_one(stale, dir.path(), &snaps).await;
+
+    assert!(
+        matches!(result.event, WatchEvent::Error { .. }),
+        "{:?}",
+        result.event
+    );
+    let on_disk = storage::load_watch(dir.path(), &"legacy01".to_owned()).unwrap();
+    assert_eq!(on_disk.consecutive_errors, 0, "the stale copy overwrote it");
+}
+
+/// One snapshot folder per metadata folder: a helper given another folder is
+/// refused before it fetches or writes anything.
+#[tokio::test]
+async fn a_poll_with_a_foreign_snapshot_folder_is_refused_before_any_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let w = watch("foreign01", "http://127.0.0.1:1/foreign");
+    Store::new(dir.path().to_owned()).put(&w);
+
+    let result = crate::watch::poller::poll_one(w.clone(), dir.path(), elsewhere.path()).await;
+
+    let WatchEvent::Error { error, .. } = &result.event else {
+        panic!("expected a refusal, got {:?}", result.event);
+    };
+    assert!(error.contains("snapshot"), "{error}");
+    let on_disk = storage::load_watch(dir.path(), &w.id).unwrap();
+    assert_eq!(on_disk.consecutive_errors, 0, "the refused poll wrote");
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+}
+
 #[tokio::test]
 async fn a_failed_file_delete_leaves_the_watch_registered() {
     let dir = tempfile::tempdir().unwrap();
