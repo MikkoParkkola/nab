@@ -27,7 +27,7 @@ impl ContentHandler for PlainHandler {
 
     fn to_markdown(&self, bytes: &[u8], content_type: &str) -> Result<ConversionResult> {
         let start = std::time::Instant::now();
-        let text = super::charset::decode_body(bytes, content_type).into_owned();
+        let text = String::from_utf8_lossy(bytes).to_string();
 
         Ok(ConversionResult {
             markdown: text,
