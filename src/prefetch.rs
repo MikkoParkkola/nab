@@ -16,14 +16,16 @@ use tracing::{debug, info};
 
 use crate::http_client::{AcceleratedClient, SafeFetchConfig, SafeRequestOptions};
 
-/// Prefetch manager: checks that a host answers and remembers that it did.
+/// Prefetch manager: sends a checked HEAD to a host and remembers that an
+/// HTTP response came back.
 ///
 /// A preconnect sends one HEAD request through the checked request path and
 /// keeps no connection for later requests (every checked request builds its
 /// own client), so it does not warm a connection pool; the operating system
-/// may cache the host's name lookup.
+/// may cache the host's name lookup. A response means one was received on the
+/// configured route: through an HTTP proxy the proxy may have supplied it.
 pub struct PrefetchManager {
-    /// Hosts that answered a preconnect.
+    /// Hosts for which a preconnect received an HTTP response.
     warmed: Arc<RwLock<HashSet<String>>>,
     /// HTTP client the checked HEAD requests go through.
     client: AcceleratedClient,
@@ -42,7 +44,8 @@ impl PrefetchManager {
         })
     }
 
-    /// Check that `host` answers a HEAD request, and remember it.
+    /// Send a checked HEAD request to `host` and remember that an HTTP
+    /// response was received on the configured route.
     ///
     /// The first URL is checked under the client's SSRF policy before anything
     /// is sent; a host the policy denies is refused with an error and is not
@@ -68,15 +71,13 @@ impl PrefetchManager {
             format!("https://{host}")
         };
 
-        // A lightweight HEAD that most servers answer quickly. It goes through
-        // the checked request path under the client's own SSRF policy: the
-        // first URL is checked before anything is sent, with an awaited
-        // lookup. Where nab resolves the name (a direct route, a client-
-        // resolved socks4 or socks5 proxy) the connection is pinned to the
-        // approved address; through a proxy that resolves names itself
-        // (http, https, socks5h) or Tor, nab checks the name but cannot see the
-        // address the proxy dials. No redirect is followed: the first answer
-        // is the answer.
+        // One light HEAD, sent through the checked path under the client's own
+        // SSRF policy, so the first URL is vetted before any byte leaves, on an
+        // awaited lookup. Pinning to the approved address holds only where nab
+        // does the name resolution (a direct route, socks4 and socks5
+        // proxies). An http, https or socks5h proxy resolves the name on its
+        // own side, and for Tor only the scheme and a literal IP are vetted.
+        // Redirects are not followed.
         let options = SafeRequestOptions {
             method: Method::HEAD,
             config: SafeFetchConfig {
@@ -98,7 +99,7 @@ impl PrefetchManager {
 
         let elapsed = start.elapsed();
 
-        // Remember that the host answered
+        // Remember that an HTTP response was received
         {
             let mut warmed = self.warmed.write().await;
             warmed.insert(host.to_string());
@@ -126,13 +127,14 @@ impl PrefetchManager {
         futures::future::join_all(futures).await
     }
 
-    /// Whether a preconnect to `host` answered (not that a connection is
-    /// ready: none is kept).
+    /// Whether a preconnect to `host` received an HTTP response on the
+    /// configured route (a connection is not kept ready, and through an HTTP
+    /// proxy the response may come from the proxy).
     pub async fn is_warmed(&self, host: &str) -> bool {
         self.warmed.read().await.contains(host)
     }
 
-    /// Forget which hosts answered a preconnect
+    /// Forget which hosts received a response
     pub async fn clear(&self) {
         self.warmed.write().await.clear();
     }
@@ -629,6 +631,27 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let lines = lines.lock().unwrap().clone();
         assert_eq!(lines.len(), 1, "followed the redirect: {lines:?}");
+    }
+
+    /// The policy is the client's own, not the environment's. A client built
+    /// to allow private addresses sends a preconnect to one (the environment
+    /// default denies it). Not RED on this head: it fails on 1f068f6f and
+    /// 36c66c17, where preconnect read the environment's policy directly.
+    #[tokio::test]
+    async fn preconnect_follows_the_clients_policy_not_the_environments() {
+        let (proxy, seen) = counting_proxy().await;
+        let manager = PrefetchManager {
+            warmed: Arc::new(RwLock::new(HashSet::new())),
+            client: AcceleratedClient::new_guarded(
+                crate::ssrf::SsrfPolicy::deny_all().with_allow_private(true),
+                crate::http_client::Redirects::Follow,
+                &crate::http_client::Route::Proxy(format!("http://{proxy}")),
+            )
+            .expect("guarded client"),
+        };
+        let _ = manager.preconnect("http://10.0.0.1/").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// GUARD (green before and after): a first URL the policy allows still

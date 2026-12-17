@@ -1982,9 +1982,10 @@ impl AcceleratedClient {
         Ok(post.approve_with(url, Some(&lookup))?)
     }
 
-    /// The SSRF policy a request of this client is checked under: the policy
-    /// the client was built with (a guarded client), else the environment's.
-    /// One rule for every request this client sends through the checked path.
+    /// The SSRF policy for a caller that wants to inherit this client's guard:
+    /// the policy the client was built with (a guarded client), else the
+    /// environment's. A request through the checked path takes its policy from
+    /// the options the caller passes, so a caller chooses this explicitly.
     pub(crate) fn ssrf_policy_or_env(&self) -> SsrfPolicy {
         self.safe_client_config
             .as_ref()

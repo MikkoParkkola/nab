@@ -104,11 +104,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a proxy (before, only redirect hops were checked there). Where nab resolves
   the name (a direct route, a `socks4://` or `socks5://` proxy) the request is
   pinned to the approved address; through a proxy that resolves names itself
-  (`http://`, `https://`, `socks5h://`) or Tor, nab checks the name but cannot
-  see the address the proxy dials. The request is one HEAD with no redirect
-  followed, and, as before, no connection is kept for later requests: the
-  documentation no longer says it warms a connection pool, and `is_warmed`
-  means the host answered (MIK-11415).
+  (`http://`, `https://`, `socks5h://`) nab checks the name but cannot see the
+  address the proxy dials. Through Tor, nab checks only the URL's scheme and an
+  IP-literal host; Tor resolves names and nab does not check them. The request
+  is one HEAD with no redirect followed, and, as before, no connection is kept
+  for later requests: the documentation no longer says it warms a connection
+  pool, and `is_warmed` means an HTTP response was received on the configured
+  route (through an HTTP proxy the proxy may have supplied it) (MIK-11415).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
