@@ -69,10 +69,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `nab submit --1password` (alias `--op`) now fails with "not supported by
   this command yet" before any request, where it used to be ignored.
-  `nab submit --cookies <browser>`, `nab submit --format compact` or `json`,
-  `nab login --headers` and `nab login --format compact` or `json` print one
-  warning on stderr that they have no effect yet, and the command runs as
-  before; their help text says so (MIK-11437).
+  `nab submit --cookies <browser>`, `nab login --headers` and
+  `nab login --format compact` or `json` print one warning on stderr that they
+  have no effect yet, and the command runs as before; their help text says so
+  (MIK-11437).
+- `nab submit --format` now works as `nab fetch --format` does. `compact`
+  prints the status line (`200 1234B 57ms`) and then the page; `json` prints
+  one object with `url`, `status`, `content_type`, `markdown` and `elapsed_ms`
+  and nothing else. In both, the progress lines and the response headers asked
+  for with `-H` go to stderr, so stdout holds only the result. `full` is
+  unchanged (MIK-11437).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
   for an AWS WAF challenge declared in the response header
   (`x-amzn-waf-action: challenge` or `captcha`) whose page has no replay
@@ -204,6 +210,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
   when a changed part of the new page has more paragraphs than the stored page
   has left (a page that grew, or was replaced by a longer one) (MIK-11442).
+- `nab submit` of a form that uses GET no longer prints the request URL, with
+  the form's fields in it, hidden values included, when the request fails. The
+  error now names the form's action only (MIK-11437).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`

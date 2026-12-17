@@ -4,9 +4,12 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use scraper::{Html, Selector};
+
+use crate::OutputFormat;
 
 static LINK_SELECTOR: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("a[href]").expect("static link selector"));
@@ -185,31 +188,121 @@ pub fn truncate_text(text: &str, max: usize) -> String {
     }
 }
 
-/// Print response headers and markdown body for form-submission results. The
-/// server chose every header and the body, so each passes the content screen
-/// first (a refusing policy ends the command).
-pub async fn output_response(response: reqwest::Response, show_headers: bool) -> Result<()> {
-    let final_url = response.url().to_string();
+/// The first line of `--format compact`: status, response bytes and elapsed
+/// milliseconds (`200 1234B 57ms`). `nab fetch`, `nab browser` and `nab submit`
+/// all print it through this one function.
+pub(super) fn compact_line(status: u16, body_len: usize, elapsed: Duration) -> String {
+    format!(
+        "{status} {body_len}B {:.0}ms",
+        elapsed.as_secs_f64() * 1000.0
+    )
+}
+
+/// The document `--format json` prints: the keys `nab fetch --format json`
+/// uses for a response, without its page metadata.
+pub(super) fn json_document(
+    url: &str,
+    status: u16,
+    content_type: &str,
+    markdown: &str,
+    elapsed: Duration,
+) -> serde_json::Value {
+    serde_json::json!({
+        "url": url,
+        "status": status,
+        "content_type": content_type,
+        "markdown": markdown,
+        "elapsed_ms": (elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
+    })
+}
+
+/// A line of requested output that is not the result (response headers):
+/// stdout in `full`, stderr in `compact` and `json`, so stdout carries only
+/// the result.
+fn side_line(format: OutputFormat, line: &str) -> Result<()> {
+    if matches!(format, OutputFormat::Full) {
+        write_stdout_line(line)
+    } else {
+        write_stderr(&format!("{line}\n"))
+    }
+}
+
+/// Print the response of a form submission in `format`, `started` being the
+/// start of the command and `url` the form's action as screened (never the
+/// request URL: a GET form's fields, hidden values included, are in that).
+/// `full` prints the headers (when asked) and the markdown body; `compact` the
+/// status line and then the body; `json` one object. The server chose every
+/// header and the body, so each passes the content screen first (a refusing
+/// policy ends the command). The size is the body's size as `nab fetch`
+/// counts it, after the client undid any content encoding (gzip, brotli); the
+/// page is decoded by the charset the server names, as before.
+pub async fn output_response(
+    response: reqwest::Response,
+    url: &str,
+    show_headers: bool,
+    format: OutputFormat,
+    started: Instant,
+) -> Result<()> {
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
     if show_headers {
-        write_stdout_line("\nResponse Headers:")?;
+        side_line(format, "\nResponse Headers:")?;
         for (key, value) in response.headers() {
             let line = format!("  {}: {}", key, value.to_str().unwrap_or("<binary>"));
-            write_stdout_line(&nab::security::guard_server_url(
-                &line,
-                "cli_submit_header",
-            )?)?;
+            side_line(
+                format,
+                &nab::security::guard_server_url(&line, "cli_submit_header")?,
+            )?;
         }
     }
 
-    let body_text = response.text().await?;
+    // The byte count is the downloaded one, as in `nab fetch`; the text is
+    // decoded by the Content-Type charset, as `Response::text` always did, from
+    // a response rebuilt from those bytes and the saved status and headers.
+    let status_code = response.status();
+    let headers = response.headers().clone();
+    // A reqwest error carries the request URL, which for a GET form holds its
+    // fields; both reads name the screened `url` instead.
+    let read_failed = |e: reqwest::Error| {
+        anyhow::anyhow!(
+            "reading the response from {url} failed: {:#}",
+            e.without_url()
+        )
+    };
+    let body = response.bytes().await.map_err(read_failed)?;
+    let body_len = body.len();
+    let mut rebuilt = http::Response::new(body);
+    *rebuilt.status_mut() = status_code;
+    *rebuilt.headers_mut() = headers;
+    let body_text = reqwest::Response::from(rebuilt)
+        .text()
+        .await
+        .map_err(read_failed)?;
+    let elapsed = started.elapsed();
     let router = nab::content::ContentRouter::new();
     let markdown = router.convert(body_text.as_bytes(), "text/html")?.markdown;
     let (markdown, notice) =
-        nab::security::guard_fetch_output_with_notice(&markdown, "cli_submit", &final_url)?;
+        nab::security::guard_fetch_output_with_notice(&markdown, "cli_submit", url)?;
     if let Some(notice) = notice {
         diag!("{notice}");
     }
-    output_body(&markdown, None, false, 0, None)?;
+    match format {
+        OutputFormat::Full => output_body(&markdown, None, false, 0, None)?,
+        OutputFormat::Compact => {
+            write_stdout_line(&compact_line(status, body_len, elapsed))?;
+            output_body(&markdown, None, false, 0, None)?;
+        }
+        OutputFormat::Json => {
+            let content_type = nab::security::guard_server_url(&content_type, "cli_submit_header")?;
+            let document = json_document(url, status, &content_type, &markdown, elapsed);
+            write_stdout_line(&serde_json::to_string(&document)?)?;
+        }
+    }
 
     Ok(())
 }
@@ -475,5 +568,46 @@ mod file_output_tests {
             BodyClass::Text
         );
         assert_eq!(body_class("", b"\x00\xff\xfe"), BodyClass::Binary);
+    }
+}
+
+#[cfg(test)]
+mod submit_format_tests {
+    use std::time::Duration;
+
+    use super::{compact_line, json_document};
+
+    /// The text the compact line has always had (`nab fetch` printed it before
+    /// the three commands shared this function).
+    #[test]
+    fn the_compact_line_is_the_text_fetch_always_printed() {
+        assert_eq!(
+            compact_line(200, 1234, Duration::from_millis(57)),
+            "200 1234B 57ms"
+        );
+        assert_eq!(
+            compact_line(404, 0, Duration::from_micros(1_400)),
+            "404 0B 1ms"
+        );
+    }
+
+    #[test]
+    fn the_json_document_has_the_five_keys_and_rounds_the_time_to_a_tenth() {
+        let document = json_document(
+            "http://a.test/post",
+            200,
+            "text/html",
+            "page",
+            Duration::from_micros(12_345),
+        );
+        let object = document.as_object().expect("an object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["content_type", "elapsed_ms", "markdown", "status", "url"]
+        );
+        assert_eq!(document["elapsed_ms"], 12.3);
+        assert_eq!(document["status"], 200);
     }
 }
