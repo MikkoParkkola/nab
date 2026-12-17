@@ -153,16 +153,32 @@ impl SecretPost {
         (self.build)(pinned)
     }
 
-    /// Approve `url` under the SSRF policy, if this client has one. The
-    /// address to pin the request to is returned unless a proxy carries it.
+    /// Approve `url` under the SSRF policy, if this client has one, on a
+    /// lookup made here (a caller that cannot await uses this one).
     pub(crate) fn approve(
         &self,
         url: &Url,
     ) -> std::result::Result<Option<SocketAddr>, crate::error::NabError> {
+        self.approve_with(url, None)
+    }
+
+    /// Whether this client approves its hops, so their names are looked up.
+    pub(crate) fn is_guarded(&self) -> bool {
+        self.guard.is_some()
+    }
+
+    /// Approve `url` under the SSRF policy, if this client has one, on the
+    /// answer `lookup` prepared for the name. The address to pin the request
+    /// to is returned unless a proxy carries it.
+    pub(crate) fn approve_with(
+        &self,
+        url: &Url,
+        lookup: Option<&PreLookup>,
+    ) -> std::result::Result<Option<SocketAddr>, crate::error::NabError> {
         let Some(guard) = &self.guard else {
             return Ok(None);
         };
-        let addr = (guard.approve)(url, None)?;
+        let addr = (guard.approve)(url, lookup)?;
         Ok((!guard.proxy_carries(url)).then_some(addr))
     }
 }
@@ -2197,7 +2213,7 @@ const LOOKUP_DEADLINE: Duration = ssrf::LOOKUP_DEADLINE;
 /// What a hop's lookup found: the name and port asked, and the answer.
 type Prepared = (String, u16, std::io::Result<Vec<SocketAddr>>);
 
-struct PreLookup {
+pub(crate) struct PreLookup {
     pool: Arc<tokio::sync::Semaphore>,
     slot: std::sync::Mutex<Option<Prepared>>,
 }
@@ -2217,7 +2233,9 @@ impl PreLookup {
         }
     }
 
-    async fn prepare(&self, url: &Url) {
+    /// Looks the name of `url` up, off the runtime thread and under the
+    /// lookup deadline, and holds the answer for the check that follows.
+    pub(crate) async fn prepare(&self, url: &Url) {
         self.prepare_within(url, LOOKUP_DEADLINE).await;
     }
 
