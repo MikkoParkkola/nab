@@ -428,8 +428,8 @@ mod tests {
         };
         let request_url = "https://www.linkedin.com/mysettings-api/request";
         let form_url = "https://www.linkedin.com/mypreferences/d/download-my-data";
-        let request = destination_credentials(None, request_url, &browser).unwrap();
-        let form = destination_credentials(None, form_url, &browser).unwrap();
+        let request = destination_credentials(None, request_url, browser).unwrap();
+        let form = destination_credentials(None, form_url, browser).unwrap();
         assert_eq!(request.1, "ajax:req");
         assert_eq!(form.1, "ajax:form");
         assert!(request.0.contains("ajax:req") && form.0.contains("ajax:form"));
