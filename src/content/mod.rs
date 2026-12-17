@@ -226,7 +226,7 @@ impl ContentRouter {
 
         // HTML goes through the URL-aware path, and is not subject to the PDF
         // size limit: that check lives in the PDF handler only.
-        if mime == "text/html" || mime == "application/xhtml+xml" {
+        if (mime == "text/html" || mime == "application/xhtml+xml") && bytes.len() <= 50 * 1024 * 1024 {
             return Route::Html;
         }
 
