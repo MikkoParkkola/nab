@@ -69,10 +69,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `nab submit --1password` (alias `--op`) now fails with "not supported by
   this command yet" before any request, where it used to be ignored.
-  `nab submit --cookies <browser>`, `nab submit --format compact` or `json`,
-  `nab login --headers` and `nab login --format compact` or `json` print one
-  warning on stderr that they have no effect yet, and the command runs as
-  before; their help text says so (MIK-11437).
+  `nab submit --cookies <browser>`, `nab login --headers` and
+  `nab login --format compact` or `json` print one warning on stderr that they
+  have no effect yet, and the command runs as before; their help text says so
+  (MIK-11437).
+- `nab submit --format` now works as `nab fetch --format` does. `compact`
+  prints the status line (`200 1234B 57ms`) and then the page; `json` prints
+  one object with `url`, `status`, `content_type`, `markdown` and `elapsed_ms`
+  and nothing else. In both, the progress lines and the response headers asked
+  for with `-H` go to stderr, so stdout holds only the result. `full` is
+  unchanged (MIK-11437).
 - `nab login` checks each step of a login against the same address rules as
   `nab fetch`: the form page, the credential POST and every redirect after it.
   A site on a private address now needs the same opt-in a fetch needs
@@ -106,6 +112,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   page that gives such orders in the second person without naming the agent is
   not matched. The tests `dfir_strings` and `ordinary_pages` cover the strings
   and the repository's own pages.
+- `--diff` (the CLI, and the MCP `fetch` tool with `diff: true`) keeps the full
+  page as its baseline when a token budget is set, so a change anywhere on the
+  page is reported; the budget now trims only the printed output. Under a tight
+  budget a diff loses its context lines before any of its changes are cut, and
+  the first MCP reply honours the budget (it used to be a 4,000-byte slice).
+  While diffing, the page is converted identically for every budget. Baselines
+  that an older nab saved from a cut page are skipped once and replaced, so that
+  one fetch shows no diff (MIK-11434).
+- The token budget (`--max-output-tokens`, the MCP `max_tokens`) no longer puts
+  its truncation notice inside the page text. The CLI prints
+  `[truncated: shown N of M tokens]` on stderr, `--format json` adds
+  `shown_tokens` and `full_tokens`, and the MCP result adds `shown_tokens`. A
+  cut `diff: true` result starts with `[diff truncated: shown N of M tokens]`.
+  The first heading is kept only when it fits the budget; a title that does not
+  fit is shown as plain text or dropped, so the output never exceeds the budget
+  (MIK-11379).
 - **Breaking (MCP):** the `login` tool no longer returns the signed-in page or
   a `content` field. Its result is the status (`success` or `failed`), the
   final URL (without its query or fragment, and empty when the login ended on
@@ -121,6 +143,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nab context` and the MCP `fetch` tool report a refused site reader instead
   of falling back to a page that says the content was not found. Other reader
   failures still return `Ok(None)` and fall back as before.
+- `nab spa` and `nab context` now read a page through the same checked path as
+  `nab fetch`: a page larger than 10 MiB is cut there (a `TRUNCATED` note goes
+  to stderr, never into the output) and a chain of more than five redirects fails. Before,
+  both read any size and followed any number of hops (MIK-11441).
+- **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
+  `nab spa`) now sends its cookie header only to requests on its base URL's
+  origin, on every redirect hop. A client built with no base URL, or one that
+  does not parse, sends no cookie at all; before, it sent the header to every
+  destination (MIK-11441).
 - **Breaking (library), deliberate:** the fields of `session::SessionEntry`
   are private. Get an entry from `SessionStore::get_or_create` and read its
   client, browser fingerprint and cookie store with `client()`, `profile()`
@@ -194,6 +225,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
   when a changed part of the new page has more paragraphs than the stored page
   has left (a page that grew, or was replaced by a longer one) (MIK-11442).
+- `nab submit` of a form that uses GET no longer prints the request URL, with
+  the form's fields in it, hidden values included, when the request fails. The
+  error now names the form's action only (MIK-11437).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`
@@ -272,6 +306,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   user on a shared `/tmp` cannot plant or read it) and is always removed, also
   when a read fails midway. The Python
   route now keeps the `HttpOnly` flag on cookies written by `browser_cookie3`
+  (MIK-11441).
+- A browser cookie is now looked up only for the address you asked for, and for
+  the exact URL of each request. `nab spa` and `nab context` no longer send the
+  page's cookie to an API endpoint the page names on another origin, and an
+  endpoint on the same origin gets only the cookies whose path covers it; the
+  JavaScript fetch bridge sends the page's cookie to the page's origin only, on
+  every redirect hop. `nab linkedin export` takes the cookie and the CSRF token
+  for each request it makes from that request's own URL, refuses a download URL
+  that is not https or that the SSRF policy refuses, and sends no cookie to a
+  download URL on another origin than the status page. Its errors, and those of
+  the LinkedIn feed reader, report the status and the size of a failed response
+  and never its text, and the download URL appears only as scheme and host
   (MIK-11441).
 - In the default `--waf-mode auto`, a Cloudflare, DataDome or AWS WAF
   challenge page that holds next to no content no longer ends in "near-zero
@@ -430,6 +476,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --format json -o FILE` writes the truncation note at the top of
   the Markdown file when the download was cut, and `--diff` and the saved
   hebb copy carry it too.
+- `--max-output-tokens` and the MCP `max_tokens` now cut a page converted from
+  HTML at block boundaries and keep the result within the budget. Before, a
+  converted page came back whole, because the converter dropped the blank lines
+  between blocks. A kept reference link keeps its definition, and a cut
+  paragraph does not end inside a link (when nothing else fits, the output is a
+  plain prefix of the first paragraph, which can) (MIK-11376, MIK-11379).
 - The text-cap warning for PDFs now fires only when more text was left over,
   not when the text exactly filled the cap, and says text beyond that point
   may be missing. A PDF whose compressed streams hit the 8 MiB decode limit

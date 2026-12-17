@@ -5,12 +5,14 @@
 //! retrieval. See `src/site/linkedin/export.rs` for the protocol details.
 //!
 //! Workflow:
-//! 1. Resolve cookies for `www.linkedin.com`, where LinkedIn stores
-//!    auth-critical cookies such as `li_at` and `JSESSIONID`.
-//! 2. Extract csrf-token from JSESSIONID.
-//! 3. POST the archive request (FAST or FULL).
-//! 4. If `--wait` is set: poll the settings page on exponential backoff
-//!    until the archive is ready, then download. Otherwise: print the
+//! 1. For each request it makes (the archive POST, every status poll) resolve
+//!    the cookies for that request's own URL, and read the csrf-token from
+//!    that header (JSESSIONID).
+//! 2. POST the archive request (FAST or FULL).
+//! 3. If `--wait` is set: poll the settings page on exponential backoff
+//!    until the archive is ready, then download. The download URL is chosen by
+//!    the server: it must be https and pass the SSRF policy, and it gets a
+//!    cookie only on the status page's origin. Otherwise: print the
 //!    request-id-shaped status and exit.
 
 use std::path::PathBuf;
@@ -111,19 +113,6 @@ pub async fn cmd_linkedin_export(_cfg: LinkedinExportConfig) -> Result<()> {
 #[cfg(feature = "impersonate")]
 pub async fn cmd_linkedin_export(cfg: LinkedinExportConfig) -> Result<()> {
     let browser = super::resolve_browser_name(&cfg.cookies);
-    let cookies =
-        nab::util::resolve_cookie_header_for_url("https://www.linkedin.com/", browser.as_deref());
-
-    if cookies.trim().is_empty() {
-        bail!(
-            "no cookies for www.linkedin.com — log into LinkedIn in {} first, \
-             then re-run with --cookies {}",
-            browser.as_deref().unwrap_or("your browser"),
-            browser.as_deref().unwrap_or("auto")
-        );
-    }
-
-    let csrf = csrf_from_cookies(&cookies)?;
     let form_url = cfg
         .form_url
         .as_deref()
@@ -143,6 +132,13 @@ pub async fn cmd_linkedin_export(cfg: LinkedinExportConfig) -> Result<()> {
                 ArchiveKindArg::Full => "FULL, ~24 h",
             }
         );
+        // The cookie and the CSRF token of the request being made: looked up
+        // for this URL, not for the site's root.
+        let (cookies, csrf) = destination_credentials(
+            browser.as_deref(),
+            &request_url,
+            nab::util::resolve_cookie_header_for_url,
+        )?;
         request_archive(
             &cookies,
             &csrf,
@@ -163,26 +159,93 @@ pub async fn cmd_linkedin_export(cfg: LinkedinExportConfig) -> Result<()> {
         return Ok(());
     }
 
-    let download_url = wait_for_ready(&cookies, &csrf, &form_url, &cfg).await?;
+    let download_url = wait_for_ready(browser.as_deref(), &form_url, &cfg).await?;
+    // The server chose this URL: it must be https and pass the SSRF policy
+    // before anything is sent, and it gets a cookie only when it is on the
+    // origin of the status page the user asked for.
+    check_download_url(&download_url, &nab::SsrfPolicy::from_env())?;
+    let download_cookies =
+        super::cookie_header_for_destination(&cfg.cookies, &download_url, &form_url);
     let dest = resolve_output_path(cfg.output.as_deref())?;
 
     diag!("⬇️  Downloading archive → {}", dest.display());
-    download_to_file(&download_url, &cookies, &dest).await?;
+    download_to_file(&download_url, &download_cookies, &dest).await?;
     diag!("✅ Saved {}", dest.display());
 
     Ok(())
 }
 
+/// The cookie header and CSRF token for a request to `url`: `resolve` looks the
+/// cookies up for that URL (a parameter so a test can see which URL it is
+/// asked for), and the token is read from that header, so each destination
+/// carries its own.
+///
+/// # Errors
+/// Fails when the browser holds no cookie for the URL, or none that carries a
+/// CSRF token.
+#[cfg(feature = "impersonate")]
+fn destination_credentials(
+    browser: Option<&str>,
+    url: &str,
+    resolve: impl Fn(&str, Option<&str>) -> String,
+) -> Result<(String, String)> {
+    let cookies = resolve(url, browser);
+    if cookies.trim().is_empty() {
+        bail!(
+            "no cookies for {url} — log into LinkedIn in {} first, \
+             then re-run with --cookies {}",
+            browser.unwrap_or("your browser"),
+            browser.unwrap_or("auto")
+        );
+    }
+    let csrf = csrf_from_cookies(&cookies)?;
+    Ok((cookies, csrf))
+}
+
+/// The archive's download URL is chosen by the server, and its query string
+/// can hold a signed token: no message here prints more than scheme and host.
+#[cfg(feature = "impersonate")]
+fn download_label(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .host_str()
+                .map(|host| format!("{}://{host}", parsed.scheme()))
+        })
+        .unwrap_or_else(|| "the download URL".to_owned())
+}
+
+/// The archive's download URL is chosen by the server: refuse one that is not
+/// https, or that the SSRF policy refuses, before a request is built.
+///
+/// # Errors
+/// Fails with a fixed sentence naming which of the two checks refused it, and
+/// the scheme and host of the URL, never the whole of it: no upstream error
+/// text is passed on, as it can quote the URL in another form.
+#[cfg(feature = "impersonate")]
+fn check_download_url(url: &str, policy: &nab::SsrfPolicy) -> Result<()> {
+    let label = download_label(url);
+    let parsed = url::Url::parse(url).map_err(|_| anyhow::anyhow!("invalid download URL"))?;
+    if parsed.scheme() != "https" {
+        bail!("the download URL is not https: {label}");
+    }
+    if nab::ssrf::validate_url_with_policy(&parsed, policy).is_err() {
+        bail!("the download URL is refused by the SSRF policy: {label}");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "impersonate")]
 async fn wait_for_ready(
-    cookies: &str,
-    csrf: &str,
+    browser: Option<&str>,
     form_url: &str,
     cfg: &LinkedinExportConfig,
 ) -> Result<String> {
     let started = Instant::now();
     let total_cap = Duration::from_secs(cfg.max_wait_secs);
     let mut attempt: u32 = 0;
+    let mut credentials: Option<(String, String)> = None;
 
     loop {
         let elapsed = started.elapsed();
@@ -194,6 +257,18 @@ async fn wait_for_ready(
             );
         }
 
+        // Each poll takes the browser's current cookie and CSRF token: a wait
+        // of hours outlives a rotated session. A lookup that comes back empty
+        // later (the browser is closed, the store is locked) does not end a
+        // wait that was running: the last good pair is used.
+        match destination_credentials(browser, form_url, nab::util::resolve_cookie_header_for_url) {
+            Ok(fresh) => credentials = Some(fresh),
+            Err(error) if credentials.is_none() => return Err(error),
+            Err(_) => diag!("ℹ️  No fresh cookie for this poll; using the last one."),
+        }
+        let Some((cookies, csrf)) = credentials.as_ref() else {
+            bail!("no cookie for the status page");
+        };
         let (status, _resp) = poll_archive_status(cookies, csrf, form_url).await?;
         match status {
             ArchiveStatus::Ready { download_url } => return Ok(download_url),
@@ -214,15 +289,23 @@ async fn wait_for_ready(
 
 #[cfg(feature = "impersonate")]
 async fn download_to_file(url: &str, cookies: &str, dest: &std::path::Path) -> Result<()> {
-    let resp = request_impersonated(ImpersonatedMethod::Get, url, Some(cookies), None, None)
-        .await
-        .with_context(|| format!("download GET failed for {url}"))?;
+    let resp = request_impersonated(
+        ImpersonatedMethod::Get,
+        url,
+        super::non_empty(cookies),
+        None,
+        None,
+    )
+    .await
+    // The error's own text can quote the URL (in this form or another): only
+    // the stage and the scheme and host are reported.
+    .map_err(|_| anyhow::anyhow!("download GET failed for {}", download_label(url)))?;
 
     if !resp.status.is_success() {
         bail!(
             "download GET returned HTTP {} for {}",
             resp.status.as_u16(),
-            url
+            download_label(url)
         );
     }
 
@@ -324,5 +407,82 @@ mod tests {
         let name = resolved.file_name().unwrap().to_string_lossy();
         assert!(name.starts_with("linkedin-export-"));
         assert!(name.ends_with(".zip"));
+    }
+
+    // Written with the code, not RED: the LinkedIn flow cannot run against a
+    // local listener (the impersonating client takes LinkedIn's https hosts only).
+
+    #[test]
+    fn each_request_asks_for_the_cookie_of_its_own_url_and_takes_its_csrf_from_it() {
+        // The resolver stands in for the browser: it answers per URL and
+        // records the URL it was asked for, so a lookup for the site root, or
+        // for the wrong URL, shows.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let browser = |url: &str, _: Option<&str>| {
+            asked.borrow_mut().push(url.to_owned());
+            if url.contains("mysettings-api") {
+                "JSESSIONID=\"ajax:req\"; li_at=a".to_owned()
+            } else {
+                "JSESSIONID=\"ajax:form\"; li_at=a".to_owned()
+            }
+        };
+        let request_url = "https://www.linkedin.com/mysettings-api/request";
+        let form_url = "https://www.linkedin.com/mypreferences/d/download-my-data";
+        let request = destination_credentials(None, request_url, browser).unwrap();
+        let form = destination_credentials(None, form_url, browser).unwrap();
+        assert_eq!(request.1, "ajax:req");
+        assert_eq!(form.1, "ajax:form");
+        assert!(request.0.contains("ajax:req") && form.0.contains("ajax:form"));
+        assert_eq!(*asked.borrow(), [request_url, form_url]);
+    }
+
+    #[test]
+    fn a_destination_with_no_cookie_is_refused_naming_the_url() {
+        let error = destination_credentials(
+            Some("chrome"),
+            "https://www.linkedin.com/x",
+            |_: &str, _: Option<&str>| "  ".to_owned(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("https://www.linkedin.com/x"), "{error}");
+    }
+
+    #[test]
+    fn the_download_url_must_be_https_and_pass_the_policy_each_on_its_own() {
+        let policy = nab::SsrfPolicy::deny_all();
+        // A public address over http: the policy admits it, https refuses it.
+        let plain = check_download_url("http://93.184.216.34/archive.zip", &policy)
+            .unwrap_err()
+            .to_string();
+        assert!(plain.contains("not https"), "{plain}");
+        // A private address over https: https admits it, the policy refuses it.
+        let private = check_download_url("https://10.0.0.5/archive.zip", &policy)
+            .unwrap_err()
+            .to_string();
+        assert!(!private.contains("not https"), "{private}");
+        assert!(private.contains("refused by the SSRF policy"), "{private}");
+        // A public https address passes both.
+        assert!(check_download_url("https://93.184.216.34/archive.zip", &policy).is_ok());
+    }
+
+    #[test]
+    fn no_message_about_the_download_url_carries_its_query_string() {
+        // Non-canonical spellings of a signed URL: the URL crate normalises
+        // the host, the default port and the path, so a message built from a
+        // string match on the raw text would miss them.
+        let policy = nab::SsrfPolicy::deny_all();
+        for url in [
+            "http://93.184.216.34/a%2Fb.zip?sig=SECRET%20TOKEN-11441",
+            "HTTP://93.184.216.34:80/A%2fB.zip?SIG=SECRET%20TOKEN-11441",
+            "https://10.0.0.5:443/a%2Fb.zip?sig=SECRET%20TOKEN-11441",
+            "HTTPS://10.0.0.5/a/../b.zip?sig=SECRET+TOKEN-11441",
+        ] {
+            let message = format!("{:#}", check_download_url(url, &policy).unwrap_err());
+            let lower = message.to_ascii_lowercase();
+            for leaked in ["secret", "token-11441", "sig=", "b.zip", "%2f"] {
+                assert!(!lower.contains(leaked), "{url}: {message}");
+            }
+        }
     }
 }
