@@ -111,6 +111,8 @@ fn variant_page(path: &str, to: &str) -> Option<String> {
                 "</body>",
                 &on_username_input("document.getElementById('a-go').disabled = false;"),
             ),
+        // The submit button is disabled and nothing ever enables it.
+        "/login-dead" => PAGE.replace("<button id=\"a-go\">", "<button id=\"a-go\" disabled>"),
         // The submit button's own `formaction` changes to another path of the
         // same origin once the username has been typed.
         "/login-action" => PAGE.replace(
@@ -449,6 +451,7 @@ fn posts_in(requests: &[Seen]) -> Vec<String> {
 /// The refusal texts of the fill (fixed text, no host and no value).
 const OWNER_CHANGED: &str = "left the form it was found in";
 const SUBMISSION_CHANGED: &str = "submission changed during the fill";
+const SUBMITTER_DISABLED: &str = "submit control is disabled";
 const CLEARED: &str = "fields cleared: yes";
 
 /// The fill on a page that changes under it, one case per page variant, on one
@@ -559,6 +562,23 @@ where
         "/login-enable"
     );
     assert_eq!(ids_of_kind(&requests, "click"), ["a-go"], "/login-enable");
+
+    // 3b. A submit control that stays disabled: the refusal stands, the fields
+    // are cleared, nothing is posted (the choice of submit control must not
+    // turn a genuinely disabled control into a click).
+    let error = login("/login-dead".to_owned())
+        .await
+        .expect_err("/login-dead must be refused");
+    let requests = site.take_requests();
+    assert!(
+        error.contains(SUBMITTER_DISABLED) && error.contains(CLEARED),
+        "/login-dead: {error}"
+    );
+    assert!(posts_in(&requests).is_empty(), "/login-dead: {requests:#?}");
+    assert!(
+        ids_of_kind(&requests, "click").is_empty(),
+        "/login-dead: {requests:#?}"
+    );
 
     // 4. The submit button's own formaction changes (same origin, another
     // path) once the username is typed: refused, cleared, nothing posted.
