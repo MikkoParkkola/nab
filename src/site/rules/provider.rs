@@ -736,9 +736,9 @@ impl ApiRuleProvider {
         // same URL on another route. A `standard` rule gets the negotiated
         // transport it asks for, not the parent client's.
         let twin = if matches!(self.config.request.client, ClientKind::Standard) {
-            client.negotiating_credential_client(&parsed)?
+            client.negotiating_credential_client(&parsed).await?
         } else {
-            client.credential_client(&parsed)?
+            client.credential_client(&parsed).await?
         };
         let Some(twin) = twin else {
             if configured || auth.is_some_and(|auth| !auth.github_token) {

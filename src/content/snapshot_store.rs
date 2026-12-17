@@ -97,10 +97,20 @@ impl SnapshotStore {
     }
 
     /// Load the most recent snapshot for `url`, or `None` if none exist.
+    ///
+    /// A snapshot an older nab saved after cutting the page to a token budget
+    /// is not a baseline: diffing a whole page against it would report
+    /// everything past the cut as new. It counts as none, so the caller takes
+    /// its first-fetch path and saves the whole page.
     pub fn load_latest_snapshot(&self, url: &str) -> Option<ContentSnapshot> {
         let mut metas = self.list_snapshots(url);
         metas.sort_by_key(|m| std::cmp::Reverse(m.timestamp));
-        metas.first().and_then(|m| Self::load_from_path(&m.path))
+        let latest = metas.first().and_then(|m| Self::load_from_path(&m.path))?;
+        if ends_with_old_budget_footer(&latest.text) {
+            tracing::warn!("ignoring a stored baseline an older nab cut to a token budget");
+            return None;
+        }
+        Some(latest)
     }
 
     /// Load the snapshot closest to `timestamp` for `url`.
@@ -148,6 +158,26 @@ impl Default for SnapshotStore {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+/// Whether `text` ends with the line an older nab put after a page it cut to a
+/// token budget: `[Truncated: showing N of M tokens — use max_tokens to adjust]`
+/// with `N < M`. Trailing whitespace is ignored.
+fn ends_with_old_budget_footer(text: &str) -> bool {
+    let last = text.trim_end().rsplit('\n').next().unwrap_or_default();
+    let Some(counts) = last
+        .strip_prefix("[Truncated: showing ")
+        .and_then(|rest| rest.strip_suffix(" tokens \u{2014} use max_tokens to adjust]"))
+    else {
+        return false;
+    };
+    let Some((shown, total)) = counts.split_once(" of ") else {
+        return false;
+    };
+    matches!(
+        (shown.parse::<usize>(), total.parse::<usize>()),
+        (Ok(shown), Ok(total)) if shown < total
+    )
+}
 
 /// Default storage root: `~/.nab/snapshots/`
 fn default_root() -> PathBuf {
@@ -367,5 +397,41 @@ mod tests {
         // THEN: contents differ
         assert_eq!(a.text, "A content");
         assert_eq!(b.text, "B content");
+    }
+
+    // ── baselines an older nab cut with a token budget (MIK-11434) ───────────
+
+    const OLD_FOOTER: &str =
+        "[Truncated: showing 20 of 900 tokens \u{2014} use max_tokens to adjust]";
+
+    fn load_after_saving(text: &str) -> Option<ContentSnapshot> {
+        let (_dir, store) = tmp_store();
+        let url = "https://example.com";
+        store
+            .save_snapshot(url, &make_snap(url, text, 1_000))
+            .unwrap();
+        store.load_latest_snapshot(url)
+    }
+
+    #[test]
+    fn a_baseline_an_older_nab_cut_is_treated_as_no_baseline() {
+        let cut = format!("Intro.\n\nSome kept text.\n\n{OLD_FOOTER}");
+        assert!(load_after_saving(&cut).is_none());
+        // Trailing whitespace after the footer does not hide it.
+        assert!(load_after_saving(&format!("{cut}\n\n")).is_none());
+    }
+
+    #[test]
+    fn a_whole_page_is_still_a_baseline_when_it_only_looks_like_a_cut_one() {
+        // The footer quoted mid-text, a footer whose counts do not say "cut"
+        // (shown >= total), and plain prose that says "Truncated".
+        for text in [
+            format!("Intro.\n\n{OLD_FOOTER}\n\nMore text after it."),
+            "Intro.\n\n[Truncated: showing 900 of 900 tokens \u{2014} use max_tokens to adjust]"
+                .to_owned(),
+            "Intro.\n\nThe response was Truncated: showing nothing of note.".to_owned(),
+        ] {
+            assert!(load_after_saving(&text).is_some(), "{text}");
+        }
     }
 }

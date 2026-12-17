@@ -68,11 +68,16 @@ pub(crate) fn write_stdout_line(content: &str) -> Result<()> {
     Ok(())
 }
 
+/// Print a converted body, save it, or (with `links`) list its links.
+///
+/// `page_url` is the address the body came from, when the caller has it: with
+/// `links` it is the base for the lookalike check of the page's links.
 pub fn output_body(
     body: &str,
     output_file: Option<&Path>,
     links: bool,
     max_body: usize,
+    page_url: Option<&str>,
 ) -> Result<()> {
     // Save to file if requested (always full, no truncation)
     if let Some(path) = output_file {
@@ -91,6 +96,22 @@ pub fn output_body(
     // anchors (a label joins the text nodes inside the link), so each line is
     // screened as it will be printed, not only as the page wrote it.
     if links {
+        // A link the page writes to imitate a well-known domain is said so.
+        // The library's HTML conversion (local: the default options never
+        // reach the remote reader) names it in its notices; its markdown is
+        // not used. A failure here leaves the list as it is.
+        if let Ok(converted) = nab::content::html::HtmlHandler.to_markdown_with_url_and_options(
+            body.as_bytes(),
+            "text/html",
+            page_url,
+            nab::content::html::HtmlConversionOptions::default(),
+        ) {
+            for notice in &converted.notices {
+                diag!("⚠️  {notice}");
+            }
+        } else {
+            diag!("note: the check for look-alike links could not read this page");
+        }
         let extracted = extract_links(body);
         for (text, href) in &extracted {
             let line = if text.is_empty() {
@@ -120,6 +141,13 @@ pub fn output_body(
     Ok(())
 }
 
+/// The page's links for the `--links` list: label and destination, each
+/// destination once, leaving out `#...` and `javascript:` hrefs. The lookalike
+/// check of the same links (`lookalike_link_notices` in src/content/html.rs,
+/// another crate) repeats this selection, kept in step by the test
+/// `the_warning_names_only_what_the_list_prints`; the notice describes these
+/// anchors before the per-link screen in `output_body`, which can still
+/// withhold a line.
 pub fn extract_links(html: &str) -> Vec<(String, String)> {
     let document = Html::parse_document(html);
 
@@ -181,7 +209,7 @@ pub async fn output_response(response: reqwest::Response, show_headers: bool) ->
     if let Some(notice) = notice {
         diag!("{notice}");
     }
-    output_body(&markdown, None, false, 0)?;
+    output_body(&markdown, None, false, 0, None)?;
 
     Ok(())
 }
