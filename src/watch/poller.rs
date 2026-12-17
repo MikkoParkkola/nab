@@ -66,13 +66,41 @@ pub async fn poll_batch(
 ) -> Vec<PollResult> {
     // In the order of `due`, whatever order the polls end in: a caller that
     // pairs a result with its watch by position gets the right one. One lock
-    // allowance covers the whole batch's writes.
-    let mut budget = super::store::Budget::new(super::store::LOCK_BUDGET);
+    // allowance covers the whole batch's writes, and each write runs on a
+    // blocking worker.
+    let budget = std::sync::Arc::new(std::sync::Mutex::new(super::store::Budget::new(
+        super::store::LOCK_BUDGET,
+    )));
     bounded_in_order(due, MAX_CONCURRENT_POLLS, |watch| {
         poll_noting_version(watch, storage_dir, snapshot_dir)
     })
-    .map(|polled| polled.persist(storage_dir, snapshot_dir, &mut budget))
+    .then(|polled| {
+        let budget = std::sync::Arc::clone(&budget);
+        let (storage_dir, snapshot_dir) = (storage_dir.to_path_buf(), snapshot_dir.to_path_buf());
+        persist_blocking(polled, storage_dir, snapshot_dir, budget)
+    })
     .collect()
+    .await
+}
+
+/// [`Polled::persist`] on a blocking worker, spending the shared allowance.
+async fn persist_blocking(
+    polled: Polled,
+    storage_dir: std::path::PathBuf,
+    snapshot_dir: std::path::PathBuf,
+    budget: std::sync::Arc<std::sync::Mutex<super::store::Budget>>,
+) -> PollResult {
+    super::store::blocking(move || {
+        let lock = || {
+            budget
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let mut left = *lock();
+        let result = polled.persist(&storage_dir, &snapshot_dir, &mut left);
+        *lock() = left;
+        result
+    })
     .await
 }
 
@@ -290,13 +318,17 @@ pub async fn poll_one(
     storage_dir: &std::path::Path,
     snapshot_dir: &std::path::Path,
 ) -> PollResult {
-    poll_noting_version(watch, storage_dir, snapshot_dir)
-        .await
-        .persist(
-            storage_dir,
-            snapshot_dir,
-            &mut super::store::Budget::new(super::store::LOCK_BUDGET),
-        )
+    let polled = poll_noting_version(watch, storage_dir, snapshot_dir).await;
+    let budget = std::sync::Arc::new(std::sync::Mutex::new(super::store::Budget::new(
+        super::store::LOCK_BUDGET,
+    )));
+    persist_blocking(
+        polled,
+        storage_dir.to_path_buf(),
+        snapshot_dir.to_path_buf(),
+        budget,
+    )
+    .await
 }
 
 /// [`poll_pending`] for a caller that has no table: notes the version of the
@@ -307,7 +339,8 @@ async fn poll_noting_version(
     snapshot_dir: &std::path::Path,
 ) -> Polled {
     let store = super::store::Store::new(storage_dir.to_path_buf());
-    let version = match store.version_for(&watch) {
+    let (read, asked) = (store, watch.clone());
+    let version = match super::store::blocking(move || read.version_for(&asked)).await {
         Ok(version) => version,
         Err(error) => return handle_fetch_error(watch, format!("{error:#}")),
     };

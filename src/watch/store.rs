@@ -24,6 +24,7 @@ const LOCK_POLL: Duration = Duration::from_millis(10);
 
 /// How much waiting for the store lock a batch may still spend. Only time spent
 /// waiting is charged, never fetch time.
+#[derive(Clone, Copy)]
 pub(super) struct Budget {
     left: Duration,
 }
@@ -31,6 +32,16 @@ pub(super) struct Budget {
 impl Budget {
     pub(super) fn new(limit: Duration) -> Self {
         Self { left: limit }
+    }
+}
+
+/// Run a store job on a blocking worker, so lock retries and disk I/O never
+/// occupy an async worker thread. The one way the async code calls the store.
+pub(super) async fn blocking<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(job).await {
+        Ok(value) => value,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(error) => panic!("a store job was cancelled: {error}"),
     }
 }
 
@@ -53,6 +64,7 @@ pub(super) enum Commit {
 }
 
 /// The store folder and where its snapshot bodies live.
+#[derive(Clone)]
 pub(super) struct Store {
     dir: PathBuf,
     snapshots: PathBuf,

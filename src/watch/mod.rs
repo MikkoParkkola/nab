@@ -74,6 +74,14 @@ struct Tracked {
     version: String,
 }
 
+/// What a remove found in the store.
+enum Removal {
+    /// No such watch file.
+    Absent,
+    /// The file was deleted; the outcome of the collection that followed.
+    Deleted(Result<usize>),
+}
+
 /// Central manager for all URL watches.
 ///
 /// Thread-safe; wrap in `Arc` to share across tasks.
@@ -166,37 +174,40 @@ impl WatchManager {
         // The table stays held from the id draw to the insert, and the store
         // transaction covers the body and the file, so no collection sees a body
         // nothing names yet. A failed save ends the registration.
-        // ponytail: the lock wait (<= 5 s) blocks this task's thread; spawn_blocking if it matters.
         let mut table = self.watches.write().await;
-        let mut txn = self
-            .store
-            .begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
-        let id = txn.fresh_id(
-            || generate_id(url, opts.selector.as_deref()),
-            |candidate| table.contains_key(candidate),
-        )?;
-
-        let now = OffsetDateTime::now_utc();
-        let watch = Watch {
-            id: id.clone(),
-            url: url.to_owned(),
-            selector: opts.selector.clone(),
-            interval_secs: opts.interval_secs,
-            created_at: now,
-            last_check_at: Some(now),
-            last_change_at: Some(now),
-            last_etag: etag,
-            last_last_modified: last_modified,
-            snapshots: vec![snapshot],
-            consecutive_errors: 0,
-            options: opts.options,
-        };
-
-        let sha = watch.snapshots[0].sha256.clone();
-        let version = txn
-            .create(&watch, Some((&sha, content.as_bytes())))
-            .context("persist new watch")?;
-        drop(txn);
+        let taken: std::collections::HashSet<String> = table.keys().cloned().collect();
+        let store = self.store.clone();
+        let (url_owned, selector) = (url.to_owned(), opts.selector.clone());
+        let (interval_secs, options) = (opts.interval_secs, opts.options);
+        let (watch, version) = store::blocking(move || -> Result<(Watch, String)> {
+            let mut txn = store.begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
+            let id = txn.fresh_id(
+                || generate_id(&url_owned, selector.as_deref()),
+                |candidate| taken.contains(candidate),
+            )?;
+            let now = OffsetDateTime::now_utc();
+            let watch = Watch {
+                id,
+                url: url_owned,
+                selector,
+                interval_secs,
+                created_at: now,
+                last_check_at: Some(now),
+                last_change_at: Some(now),
+                last_etag: etag,
+                last_last_modified: last_modified,
+                snapshots: vec![snapshot],
+                consecutive_errors: 0,
+                options,
+            };
+            let sha = watch.snapshots[0].sha256.clone();
+            let version = txn
+                .create(&watch, Some((&sha, content.as_bytes())))
+                .context("persist new watch")?;
+            Ok((watch, version))
+        })
+        .await?;
+        let id = watch.id.clone();
 
         info!(%id, "Watch added");
         table.insert(id.clone(), Tracked { watch, version });
@@ -217,24 +228,26 @@ impl WatchManager {
         // the store lock decides whether the watch exists, not this process's
         // table, which another process may have outdated either way.
         let mut table = self.watches.write().await;
-        let mut txn = self
-            .store
-            .begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
-        if !txn.contains(id) {
+        let (store, job_id) = (self.store.clone(), id.clone());
+        let removal = store::blocking(move || -> Result<Removal> {
+            let mut txn = store.begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
+            if !txn.contains(&job_id) {
+                return Ok(Removal::Absent);
+            }
+            // The file goes first: a failed delete leaves the watch registered.
+            txn.delete(&job_id).context("delete watch file")?;
+            // Snapshot files no watch names any more go; a collection that
+            // could not run is reported to the caller after the removal.
+            Ok(Removal::Deleted(txn.collect()))
+        })
+        .await?;
+        let Removal::Deleted(collected) = removal else {
             table.remove(id);
             anyhow::bail!("watch '{id}' not found");
-        }
-        // The file goes first: a failed delete leaves the watch registered.
-        txn.delete(id).context("delete watch file")?;
+        };
         let url = table.remove(id).map(|tracked| tracked.watch.url);
         // A deleted watch leaves no "already reported" marker behind.
         poller::forget_watch(id);
-
-        // Snapshot files no watch names any more go. The watch is gone either
-        // way; a collection that could not run is returned after the removal
-        // is announced, so the caller knows bodies may be left behind.
-        let collected = txn.collect();
-        drop(txn);
         drop(table);
 
         let _ = self.event_tx.send(WatchEvent::Removed(id.clone()));
@@ -249,10 +262,13 @@ impl WatchManager {
     /// watch. A scan that fails leaves the table as it was.
     async fn refresh(&self) {
         let mut table = self.watches.write().await;
-        let disk = match self
-            .store
-            .begin_shared(&mut store::Budget::new(store::LOCK_BUDGET))
-            .and_then(|txn| txn.watches())
+        let store = self.store.clone();
+        let disk = match store::blocking(move || {
+            store
+                .begin_shared(&mut store::Budget::new(store::LOCK_BUDGET))
+                .and_then(|txn| txn.watches())
+        })
+        .await
         {
             Ok(disk) => disk,
             Err(error) => {
@@ -313,14 +329,17 @@ impl WatchManager {
         let snap = watch.snapshots.first()?;
         // A shared transaction, so no collection runs between the read and the
         // hash check; a missing or corrupt body renders nothing.
-        let txn = self
-            .store
-            .begin_shared(&mut store::Budget::new(store::LOCK_BUDGET))
-            .ok()?;
-        let store::Body::Found(body) = txn.body(&snap.sha256) else {
-            return None;
-        };
-        drop(txn);
+        let (store, hash) = (self.store.clone(), snap.sha256.clone());
+        let body = store::blocking(move || {
+            let txn = store
+                .begin_shared(&mut store::Budget::new(store::LOCK_BUDGET))
+                .ok()?;
+            match txn.body(&hash) {
+                store::Body::Found(body) => Some(body),
+                _ => None,
+            }
+        })
+        .await?;
         let text = String::from_utf8_lossy(&body).into_owned();
 
         Some(format!(
@@ -424,7 +443,18 @@ impl WatchManager {
         // The one write and settle the public helpers use too: a poll that
         // is not saved is not recorded (the next poll sees the page as
         // changed again) and its robots warning is reported again.
-        let saved = polled.write(&self.store, budget);
+        let saved = {
+            let store = self.store.clone();
+            let mut left = *budget;
+            let (polled_back, saved, left) = store::blocking(move || {
+                let saved = polled.write(&store, &mut left);
+                (polled, saved, left)
+            })
+            .await;
+            *budget = left;
+            polled = polled_back;
+            saved
+        };
         let version = polled.version.clone();
         let (result, settled) = polled.settle(saved);
         match settled {
