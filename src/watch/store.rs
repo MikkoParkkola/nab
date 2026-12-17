@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 
-use super::storage::{atomic_write, watch_path};
+use super::storage::{atomic_write, is_watch_file, watch_path};
 use super::types::Watch;
 
 /// Longest a batch waits for the store lock, in total.
@@ -89,7 +89,7 @@ impl Store {
         entries
             .flatten()
             .map(|entry| entry.path())
-            .filter(|path| is_watch_path(path))
+            .filter(|path| is_watch_file(path))
             .filter_map(|path| read_watch(&path).ok().flatten())
             .collect()
     }
@@ -99,15 +99,18 @@ impl Store {
     /// Read without the lock: a caller that starts a poll notes the token, and
     /// the commit later compares it under the lock.
     pub(super) fn version_for(&self, watch: &Watch) -> Result<String> {
-        let path = watch_path(&self.dir, &watch.id);
-        let Some((stored, version)) = read_watch(&path)? else {
+        let stored = match watch_file_of(&self.dir, &watch.id)? {
+            Some(path) => read_watch(&path)?,
+            None => None,
+        };
+        let Some(stored) = stored else {
             bail!("watch '{}' is not in the store (removed?)", watch.id);
         };
-        let same = serde_json::to_value(&stored)? == serde_json::to_value(watch)?;
+        let same = serde_json::to_value(&stored.watch)? == serde_json::to_value(watch)?;
         if !same {
             bail!("watch '{}' changed since it was read", watch.id);
         }
-        Ok(version)
+        Ok(stored.version)
     }
 
     /// Take the lock, waiting at most what `budget` has left. Once the budget is
@@ -191,18 +194,18 @@ impl Txn<'_> {
         // broken id source from looping for ever.
         for _ in 0..1000 {
             let id = draw();
-            if !in_table(&id) && !watch_path(&self.store.dir, &id).exists() {
+            if !in_table(&id) && watch_file_of(&self.store.dir, &id)?.is_none() {
                 return Ok(id);
             }
         }
         bail!("could not draw a free watch id")
     }
 
-    /// Write a new watch (and its first body); fails if `<id>.json` exists.
-    /// Returns the version token the file now carries.
+    /// Write a new watch (and its first body); fails if a file for the id
+    /// exists in any case of the extension. Returns the version token the file
+    /// now carries.
     pub(super) fn create(&mut self, watch: &Watch, body: Option<(&str, &[u8])>) -> Result<String> {
-        let path = watch_path(&self.store.dir, &watch.id);
-        if path.exists() {
+        if watch_file_of(&self.store.dir, &watch.id)?.is_some() {
             bail!(
                 "watch id '{}' already exists; refusing to replace it",
                 watch.id
@@ -212,59 +215,69 @@ impl Txn<'_> {
             self.write_body(hash, bytes)
                 .context("save the first snapshot")?;
         }
-        self.save(watch)
+        self.save(&watch_path(&self.store.dir, &watch.id), watch)
     }
 
     /// Write `watch` whatever is there (the deprecated `storage::save_watch`
-    /// keeps its replace-anything meaning); the file gets a fresh token.
+    /// keeps its replace-anything meaning), into the file the folder holds for
+    /// it; the file gets a fresh token.
     pub(super) fn replace(&mut self, watch: &Watch) -> Result<()> {
-        self.save(watch).map(|_| ())
+        let path = match watch_file_of(&self.store.dir, &watch.id)? {
+            Some(path) => path,
+            None => watch_path(&self.store.dir, &watch.id),
+        };
+        self.save(&path, watch).map(|_| ())
     }
 
-    /// Write a watch file under a fresh version: serialize, then temp file,
-    /// sync, rename. Returns the version.
-    fn save(&self, watch: &Watch) -> Result<String> {
+    /// Write a watch file under a fresh version: serialize, then staging file,
+    /// sync, rename over `path`. Returns the version.
+    fn save(&self, path: &Path, watch: &Watch) -> Result<String> {
         let version = new_version();
         let bytes = serde_json::to_vec_pretty(&StoredRef {
             version: &version,
             watch,
         })
         .context("serialize watch")?;
-        atomic_write(&watch_path(&self.store.dir, &watch.id), &bytes)?;
+        atomic_write(path, &bytes)?;
         Ok(version)
     }
 
-    /// Commit a poll that started from `start_version`.
+    /// Commit a poll that started from `start_version`, into the file the
+    /// folder holds for the watch.
     pub(super) fn commit(
         &mut self,
         start_version: &str,
         watch: &Watch,
         body: Option<(&str, &[u8])>,
     ) -> Result<Commit> {
-        let Some((_, stored)) = read_watch(&watch_path(&self.store.dir, &watch.id))? else {
+        let Some(path) = watch_file_of(&self.store.dir, &watch.id)? else {
             return Ok(Commit::Dropped);
         };
-        if stored != start_version {
+        let Some(stored) = read_watch(&path)? else {
+            return Ok(Commit::Dropped);
+        };
+        if stored.version != start_version {
             return Ok(Commit::Dropped);
         }
         if let Some((hash, bytes)) = body {
             self.write_body(hash, bytes)
                 .context("save the snapshot body")?;
         }
-        Ok(Commit::Saved(self.save(watch).context("save the watch")?))
+        Ok(Commit::Saved(
+            self.save(&path, watch).context("save the watch")?,
+        ))
     }
 
-    /// Whether a watch file (or anything named like one) exists for `id`.
-    pub(super) fn contains(&self, id: &str) -> bool {
-        std::fs::symlink_metadata(watch_path(&self.store.dir, id)).is_ok()
-    }
-
-    /// Delete a watch file.
-    pub(super) fn delete(&mut self, id: &str) -> Result<()> {
-        let path = watch_path(&self.store.dir, id);
+    /// Delete a watch file, whatever the case of its extension. `true` when
+    /// the file was there; only NotFound means it was not, any other failure is
+    /// an error.
+    pub(super) fn delete(&mut self, id: &str) -> Result<bool> {
+        let Some(path) = watch_file_of(&self.store.dir, id)? else {
+            return Ok(false);
+        };
         match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e).with_context(|| format!("delete {}", path.display())),
         }
     }
@@ -283,7 +296,7 @@ impl Txn<'_> {
         let named: HashSet<String> = self
             .watches()?
             .into_iter()
-            .flat_map(|(w, _)| w.snapshots.into_iter().map(|s| s.sha256))
+            .flat_map(|v| v.watch.snapshots.into_iter().map(|s| s.sha256))
             .collect();
         let snapshots = self.store.snapshot_dir();
         let mut removed = remove_files(&snapshots, Duration::ZERO, |name| {
@@ -324,8 +337,13 @@ impl ReadTxn<'_> {
     }
 }
 
-/// A watch with the version token its file carries.
-pub(super) type Versioned = (Watch, String);
+/// A watch with the version token of the file it was read from or written to:
+/// the two are only ever set and replaced together.
+#[derive(Clone)]
+pub(super) struct Versioned {
+    pub(super) watch: Watch,
+    pub(super) version: String,
+}
 
 /// The on-disk form: the watch's own fields plus the token. Files written
 /// without a token load with an empty one; `Watch` itself is unchanged.
@@ -349,22 +367,14 @@ pub(super) fn new_version() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// A watch file is `<id>.json`, the extension in any case (as the base loader
-/// reads it).
-fn is_watch_path(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-}
-
-/// How old a temp file must be before collection removes it: far longer than
-/// any write, so a writer's live temp file is never touched.
+/// How old a staging file must be before collection removes it: far longer
+/// than any write, so a writer's live staging file is never touched.
 const TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
-/// A temp file of [`atomic_write`]: `<name>.<32 hex>.tmp`.
+/// A staging file of [`atomic_write`], by its reserved name (see
+/// `storage::staging_name`): the collector removes nothing else.
 fn is_temp_name(name: &str) -> bool {
-    name.strip_suffix(".tmp")
-        .and_then(|rest| rest.rsplit('.').next())
-        .is_some_and(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+    super::storage::is_staging_name(name)
 }
 
 /// Delete the files in `dir` that `wanted` accepts and that are at least
@@ -437,24 +447,56 @@ fn read_watch(path: &Path) -> Result<Option<Versioned>> {
     };
     let stored: StoredWatch =
         serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
-    Ok(Some((stored.watch, stored.version)))
+    Ok(Some(Versioned {
+        watch: stored.watch,
+        version: stored.version,
+    }))
 }
 
-/// Every `<id>.json` in `dir`, strictly.
-fn list_watches(dir: &Path) -> Result<Vec<Versioned>> {
+/// The watch files of `dir` with their paths, in any order. Two files with
+/// the same stem (they differ only by the case of the extension) are an error
+/// naming the watch: which one is the watch is not decided by guessing.
+fn watch_paths(dir: &Path) -> Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("list {}", dir.display())),
     };
-    let mut out = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
         let path = entry
             .with_context(|| format!("list {}", dir.display()))?
             .path();
-        if !is_watch_path(&path) {
+        if !is_watch_file(&path) {
             continue;
         }
+        if let Some(twin) = paths
+            .iter()
+            .find(|have| have.file_stem() == path.file_stem())
+        {
+            bail!(
+                "two files for watch '{}' differ only by extension case: {} and {}",
+                path.file_stem().unwrap_or_default().to_string_lossy(),
+                twin.display(),
+                path.display()
+            );
+        }
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+/// The file of watch `id`, whatever the case of its extension, or `None`.
+fn watch_file_of(dir: &Path, id: &str) -> Result<Option<PathBuf>> {
+    Ok(watch_paths(dir)?
+        .into_iter()
+        .find(|path| path.file_stem().is_some_and(|stem| stem == id)))
+}
+
+/// Every watch file in `dir`, strictly.
+fn list_watches(dir: &Path) -> Result<Vec<Versioned>> {
+    let mut out = Vec::new();
+    for path in watch_paths(dir)? {
         // Under the lock nothing else writes, so a listed entry that is not
         // there to read (a link to nowhere) is a fault, not an absent watch.
         let found = read_watch(&path)?

@@ -54,6 +54,7 @@ use tokio::sync::{RwLock, broadcast};
 use tracing::{debug, info, warn};
 
 use crate::http_client::SafeFetchResponse;
+use store::Versioned;
 pub use types::{
     AddOptions, DiffKind, NotifyOn, Watch, WatchEvent, WatchId, WatchOptions, WatchSnapshot,
 };
@@ -70,13 +71,6 @@ const BROADCAST_CAPACITY: usize = 64;
 const POLL_LOOP_INTERVAL: Duration = Duration::from_mins(1);
 
 // ─── WatchManager ─────────────────────────────────────────────────────────────
-
-/// A watch and the version token of the file it was read from or written to.
-#[derive(Clone)]
-struct Tracked {
-    watch: Watch,
-    version: String,
-}
 
 /// What a remove found in the store.
 enum Removal {
@@ -96,7 +90,7 @@ pub struct WatchManager {
     /// In-memory watch table (mirrors disk state), each watch with the version
     /// token of the file read or written with it: they are only ever set and
     /// replaced together.
-    watches: Arc<RwLock<HashMap<WatchId, Tracked>>>,
+    watches: Arc<RwLock<HashMap<WatchId, Versioned>>>,
     /// Broadcast channel for watch events.
     event_tx: broadcast::Sender<WatchEvent>,
     /// Held across one poll cycle, so two callers of `poll_due` cannot poll
@@ -137,8 +131,8 @@ impl WatchManager {
     /// is skipped here (as before); the strict scan names it when it matters.
     fn load_from_disk(&self) {
         let mut table = self.watches.try_write().expect("no contention at init");
-        for (watch, version) in self.store.load_readable() {
-            table.insert(watch.id.clone(), Tracked { watch, version });
+        for loaded in self.store.load_readable() {
+            table.insert(loaded.watch.id.clone(), loaded);
         }
         info!("Loaded {} watches from disk", table.len());
     }
@@ -214,7 +208,7 @@ impl WatchManager {
         let id = watch.id.clone();
 
         info!(%id, "Watch added");
-        table.insert(id.clone(), Tracked { watch, version });
+        table.insert(id.clone(), Versioned { watch, version });
         drop(table);
 
         let _ = self.event_tx.send(WatchEvent::Added(id.clone()));
@@ -235,11 +229,11 @@ impl WatchManager {
         let (store, job_id) = (self.store.clone(), id.clone());
         let removal = store::blocking(move || -> Result<Removal> {
             let mut txn = store.begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
-            if !txn.contains(&job_id) {
+            // The file goes first: a failed delete leaves the watch registered.
+            // Only a NotFound from the delete itself means there was no watch.
+            if !txn.delete(&job_id).context("delete watch file")? {
                 return Ok(Removal::Absent);
             }
-            // The file goes first: a failed delete leaves the watch registered.
-            txn.delete(&job_id).context("delete watch file")?;
             // Snapshot files no watch names any more go; a collection that
             // could not run is reported to the caller after the removal.
             Ok(Removal::Deleted(txn.collect()))
@@ -284,18 +278,18 @@ impl WatchManager {
             }
         };
         let ids: std::collections::HashSet<&str> =
-            disk.iter().map(|(w, _)| w.id.as_str()).collect();
+            disk.iter().map(|v| v.watch.id.as_str()).collect();
         table.retain(|id, _| ids.contains(id.as_str()));
-        for (watch, version) in disk {
+        for fresh in disk {
             // The version is a random token: a different one means another
             // writer has been here since the table's copy was read.
             if table
-                .get(&watch.id)
-                .is_some_and(|have| have.version == version)
+                .get(&fresh.watch.id)
+                .is_some_and(|have| have.version == fresh.version)
             {
                 continue;
             }
-            table.insert(watch.id.clone(), Tracked { watch, version });
+            table.insert(fresh.watch.id.clone(), fresh);
         }
     }
 
@@ -397,7 +391,7 @@ impl WatchManager {
         // removed since.
         let (due, started): (Vec<Watch>, HashMap<WatchId, String>) = {
             let table = self.watches.read().await;
-            let due: Vec<&Tracked> = table.values().filter(|t| t.watch.is_due()).collect();
+            let due: Vec<&Versioned> = table.values().filter(|t| t.watch.is_due()).collect();
             let started = due
                 .iter()
                 .map(|t| (t.watch.id.clone(), t.version.clone()))
@@ -465,7 +459,7 @@ impl WatchManager {
             poller::Settled::Saved => {
                 table.insert(
                     id,
-                    Tracked {
+                    Versioned {
                         watch: result.updated_watch,
                         version,
                     },
@@ -638,7 +632,7 @@ mod tests {
             let mut table = mgr.watches.write().await;
             table.insert(
                 watch.id.clone(),
-                Tracked {
+                Versioned {
                     watch: watch.clone(),
                     version: String::new(),
                 },
@@ -674,7 +668,7 @@ mod tests {
             let mut table = mgr.watches.write().await;
             table.insert(
                 watch.id.clone(),
-                Tracked {
+                Versioned {
                     watch: watch.clone(),
                     version: String::new(),
                 },

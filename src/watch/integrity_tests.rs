@@ -162,7 +162,8 @@ fn a_batch_of_writes_behind_a_stuck_holder_pays_one_wait() {
 }
 
 /// A manager call that waits for a busy store must not stall the runtime: on a
-/// single-threaded runtime a timer task keeps ticking while `list` waits.
+/// single-threaded runtime a timer task keeps ticking while `list` waits. The
+/// lock is held until the test releases it, not for a fixed time.
 #[tokio::test]
 async fn a_busy_store_does_not_stall_the_runtime() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -170,16 +171,17 @@ async fn a_busy_store_does_not_stall_the_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let a = manager(&dir);
     let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let path = dir.path().to_owned();
     let holder = std::thread::spawn(move || {
         let store = Store::new(path);
         let _txn = store
-            .begin(&mut Budget::new(Duration::from_secs(1)))
+            .begin(&mut Budget::new(Duration::from_secs(5)))
             .unwrap();
         held_tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(400));
+        let _ = release_rx.recv_timeout(Duration::from_secs(20));
     });
-    held_rx.recv().unwrap();
+    held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let ticks = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&ticks);
     let ticker = tokio::spawn(async move {
@@ -188,16 +190,26 @@ async fn a_busy_store_does_not_stall_the_runtime() {
             counter.fetch_add(1, Ordering::SeqCst);
         }
     });
+    let waiting = Arc::clone(&a);
+    let list = tokio::spawn(async move { waiting.list().await });
 
-    let _ = a.list().await;
+    // The timer keeps ticking while `list` waits for the lock.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ticks.load(Ordering::SeqCst) < 10 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the runtime stood still while the store was busy");
+    assert!(!list.is_finished(), "list did not wait for the lock");
 
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), list)
+        .await
+        .expect("list never finished after the release")
+        .unwrap();
     ticker.abort();
     holder.join().unwrap();
-    assert!(
-        ticks.load(Ordering::SeqCst) >= 10,
-        "the runtime stood still while the store was busy: {} ticks",
-        ticks.load(Ordering::SeqCst)
-    );
 }
 
 /// A watch file written before the token existed carries no token. A caller's
@@ -254,7 +266,7 @@ async fn a_failed_file_delete_leaves_the_watch_registered() {
     let w = watch("stuck001", "https://x.test/s");
     mgr.watches.write().await.insert(
         w.id.clone(),
-        super::Tracked {
+        super::store::Versioned {
             watch: w.clone(),
             version: String::new(),
         },

@@ -75,7 +75,7 @@ async fn register(mgr: &WatchManager, w: &Watch) -> String {
         .unwrap();
     mgr.watches.write().await.insert(
         w.id.clone(),
-        crate::watch::Tracked {
+        crate::watch::store::Versioned {
             watch: w.clone(),
             version: version.clone(),
         },
@@ -201,7 +201,7 @@ async fn a_save_that_cannot_open_the_store_lets_the_robots_warning_be_reported_a
     let w = watch("robots99");
     mgr.watches.write().await.insert(
         w.id.clone(),
-        crate::watch::Tracked {
+        crate::watch::store::Versioned {
             watch: w.clone(),
             version: String::new(),
         },

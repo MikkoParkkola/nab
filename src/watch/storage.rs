@@ -37,13 +37,13 @@ pub fn delete_watch(dir: &Path, id: &WatchId) -> Result<()> {
     let store = super::store::Store::new(dir.to_path_buf());
     let mut budget = super::store::Budget::new(super::store::LOCK_BUDGET);
     let mut txn = store.begin(&mut budget)?;
-    if !txn.contains(id) {
+    if !txn.delete(id)? {
         anyhow::bail!(
             "remove watch file {}: not found",
             watch_path(dir, id).display()
         );
     }
-    txn.delete(id)
+    Ok(())
 }
 
 /// Load a watch from `<dir>/<id>.json`, returning `None` if it does not exist.
@@ -59,16 +59,19 @@ pub fn load_all_watches(dir: &Path) -> Vec<Watch> {
     };
     entries
         .flatten()
-        .filter(|e| {
-            e.path()
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        })
+        .filter(|e| is_watch_file(&e.path()))
         .filter_map(|e| {
             let bytes = fs::read(e.path()).ok()?;
             serde_json::from_slice(&bytes).ok()
         })
         .collect()
+}
+
+/// Whether `path` names a watch file: `<id>.json`, the extension in any case.
+/// The one rule of the base loader and the store's scan.
+pub(super) fn is_watch_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
 }
 
 /// The file a watch is stored in.
@@ -142,13 +145,29 @@ pub fn prune_snapshots(snapshots: &mut Vec<WatchSnapshot>, max: usize) -> Vec<St
 /// then renamed over `path`. The store's only way of writing.
 pub(super) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write as _;
-    let tmp = path.with_extension(format!("{}.tmp", super::store::new_version()));
+    let tmp = path.with_file_name(staging_name());
     let mut file = fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
     file.write_all(data)
         .and_then(|()| file.sync_all())
         .with_context(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
+}
+
+/// Prefix of the store's staging files, reserved for them.
+const STAGING_PREFIX: &str = ".nab-store-stage-";
+
+/// A fresh staging file name: reserved prefix, random token, `.tmp`.
+fn staging_name() -> String {
+    format!("{STAGING_PREFIX}{}.tmp", super::store::new_version())
+}
+
+/// Whether `name` is a staging file of [`atomic_write`]; collection removes
+/// no other name.
+pub(super) fn is_staging_name(name: &str) -> bool {
+    name.strip_prefix(STAGING_PREFIX)
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[cfg(test)]
@@ -160,7 +179,7 @@ mod tests {
 
     use crate::watch::store::{Budget, Store};
     use crate::watch::types::WatchOptions;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn make_watch(id: &str) -> Watch {
         Watch {
@@ -179,37 +198,48 @@ mod tests {
         }
     }
 
-    /// Hold the store lock of `dir` on another thread for `hold`; returns
-    /// once it is held.
-    fn hold_lock(dir: &Path, hold: Duration) -> std::thread::JoinHandle<()> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let dir = dir.to_path_buf();
-        let handle = std::thread::spawn(move || {
-            let store = Store::new(dir);
+    /// Run `op` while another thread holds the store lock of `dir`, which it
+    /// keeps until told to let go (no fixed hold time). `op` must not finish
+    /// while the lock is held and must finish once it is released.
+    fn must_wait_for_the_lock(dir: &Path, op: impl FnOnce() + Send + 'static) {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder_dir = dir.to_path_buf();
+        let holder = std::thread::spawn(move || {
+            let store = Store::new(holder_dir);
             let _txn = store
-                .begin(&mut Budget::new(Duration::from_secs(1)))
+                .begin(&mut Budget::new(Duration::from_secs(5)))
                 .unwrap();
-            tx.send(()).unwrap();
-            std::thread::sleep(hold);
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(20));
         });
-        rx.recv().unwrap();
-        handle
+        held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            op();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "it finished while the lock was held"
+        );
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("it never finished after the lock was released");
+        worker.join().unwrap();
+        holder.join().unwrap();
     }
 
     #[test]
     #[allow(deprecated)]
     fn the_deprecated_save_watch_waits_for_the_store_lock() {
         let dir = tempfile::tempdir().unwrap();
-        let holder = hold_lock(dir.path(), Duration::from_millis(300));
-        let started = Instant::now();
-
-        save_watch(dir.path(), &make_watch("wrap0001")).unwrap();
-
-        assert!(
-            started.elapsed() >= Duration::from_millis(200),
-            "it did not wait"
-        );
-        holder.join().unwrap();
+        let path = dir.path().to_path_buf();
+        must_wait_for_the_lock(dir.path(), move || {
+            save_watch(&path, &make_watch("wrap0001")).unwrap();
+        });
         assert!(load_watch(dir.path(), &"wrap0001".to_owned()).is_some());
     }
 
@@ -218,16 +248,10 @@ mod tests {
     fn the_deprecated_delete_watch_waits_for_the_store_lock() {
         let dir = tempfile::tempdir().unwrap();
         Store::new(dir.path().to_path_buf()).put(&make_watch("wrap0002"));
-        let holder = hold_lock(dir.path(), Duration::from_millis(300));
-        let started = Instant::now();
-
-        delete_watch(dir.path(), &"wrap0002".to_owned()).unwrap();
-
-        assert!(
-            started.elapsed() >= Duration::from_millis(200),
-            "it did not wait"
-        );
-        holder.join().unwrap();
+        let path = dir.path().to_path_buf();
+        must_wait_for_the_lock(dir.path(), move || {
+            delete_watch(&path, &"wrap0002".to_owned()).unwrap();
+        });
         assert!(load_watch(dir.path(), &"wrap0002".to_owned()).is_none());
         // A missing file is still an error, as before.
         assert!(delete_watch(dir.path(), &"wrap0002".to_owned()).is_err());

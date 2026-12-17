@@ -70,9 +70,9 @@ fn a_commit_from_the_current_version_saves_and_changes_the_version() {
     let Commit::Saved(saved) = txn.commit(&made, &next, None).unwrap() else {
         panic!("expected a save");
     };
-    assert_eq!(txn.watches().unwrap()[0].0.consecutive_errors, 3);
+    assert_eq!(txn.watches().unwrap()[0].watch.consecutive_errors, 3);
     assert_ne!(saved, made, "every commit draws a new token");
-    assert_eq!(txn.watches().unwrap()[0].1, saved);
+    assert_eq!(txn.watches().unwrap()[0].version, saved);
 }
 
 #[test]
@@ -217,14 +217,14 @@ fn a_file_written_before_the_token_existed_loads_with_an_empty_version() {
         serde_json::to_vec(&old).unwrap(),
     )
     .unwrap();
-    let (loaded, version) = store
+    let loaded = store
         .begin_shared(&mut budget())
         .unwrap()
         .watches()
         .unwrap()
         .remove(0);
-    assert_eq!(loaded.url, old.url);
-    assert_eq!(version, "", "no token yet");
+    assert_eq!(loaded.watch.url, old.url);
+    assert_eq!(loaded.version, "", "no token yet");
 }
 
 #[test]
@@ -334,16 +334,20 @@ fn collection_removes_old_temp_files_and_keeps_fresh_ones() {
     let (store, dir) = store();
     std::fs::create_dir_all(store.snapshot_dir()).unwrap();
     let token = "0123456789abcdef0123456789abcdef";
-    let old_watch = dir.path().join(format!("jjjj0001.{token}.tmp"));
+    let old_watch = dir.path().join(format!(".nab-store-stage-{token}.tmp"));
     let old_body = store
         .snapshot_dir()
-        .join(format!("{}.{token}.tmp", hash(b"x")));
-    let fresh = dir.path().join(format!("jjjj0002.{token}.tmp"));
-    for path in [&old_watch, &old_body, &fresh] {
+        .join(format!(".nab-store-stage-{token}.tmp"));
+    let fresh = dir
+        .path()
+        .join(".nab-store-stage-fedcba9876543210fedcba9876543210.tmp");
+    // Files that merely look like temp files are not the store's to remove.
+    let foreign = dir.path().join(format!("notes.{token}.tmp"));
+    for path in [&old_watch, &old_body, &fresh, &foreign] {
         std::fs::write(path, b"half a write").unwrap();
     }
     let long_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
-    for path in [&old_watch, &old_body] {
+    for path in [&old_watch, &old_body, &foreign] {
         let file = std::fs::File::options().write(true).open(path).unwrap();
         file.set_modified(long_ago).unwrap();
     }
@@ -354,9 +358,13 @@ fn collection_removes_old_temp_files_and_keeps_fresh_ones() {
 
     assert!(
         !old_watch.exists() && !old_body.exists(),
-        "old temp files stay"
+        "old staging files stay"
     );
-    assert!(fresh.exists(), "a recent temp file may be a live write");
+    assert!(fresh.exists(), "a recent staging file may be a live write");
+    assert!(
+        foreign.exists(),
+        "a file that is not the store's was removed"
+    );
 }
 
 #[test]
@@ -403,14 +411,14 @@ fn writes_and_deletes_act_on_the_file_the_folder_holds() {
         ["kkkk0001.JSON"],
         "a second file appeared"
     );
-    assert_eq!(txn.watches().unwrap()[0].0.consecutive_errors, 4);
+    assert_eq!(txn.watches().unwrap()[0].watch.consecutive_errors, 4);
 
-    assert!(txn.contains("kkkk0001"));
-    txn.delete("kkkk0001").unwrap();
+    assert!(txn.delete("kkkk0001").unwrap(), "the file was there");
     assert!(
         names(dir.path()).is_empty(),
         "the .JSON file was not deleted"
     );
+    assert!(!txn.delete("kkkk0001").unwrap(), "only NotFound is absence");
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]

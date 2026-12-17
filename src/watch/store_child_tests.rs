@@ -272,7 +272,7 @@ fn two_pollers_from_one_version_finishing_in_reverse_order_save_only_one() {
     );
     let store = Store::new(dir.path().to_path_buf());
     let txn = store.begin(&mut budget()).unwrap();
-    assert_eq!(txn.watches().unwrap()[0].0.consecutive_errors, 7);
+    assert_eq!(txn.watches().unwrap()[0].watch.consecutive_errors, 7);
 }
 
 #[test]
