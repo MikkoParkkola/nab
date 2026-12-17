@@ -307,7 +307,7 @@ where
     F: FnMut(Watch) -> Fut,
     Fut: std::future::Future,
 {
-    bounded(due, MAX_CONCURRENT_POLLS, poll)
+    bounded(due, MAX_CONCURRENT_POLLS + 1, poll)
 }
 
 /// `work` on every item, at most `limit` at a time, each output yielded as it
