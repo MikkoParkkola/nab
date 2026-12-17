@@ -145,6 +145,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `nab annotate` no longer keeps its audio, transcript and subtitle work files
+  in a fixed, shared `nab_annotate` directory inside the temp directory, where
+  another local user on a shared Linux machine could read them or redirect them
+  with a planted directory or link. Each run now works in its own owner-only
+  directory with a random name inside the temp directory and removes it when it
+  ends, also when it fails or is cancelled. In the library,
+  `annotate::PipelineConfig::temp_dir` now names the parent of those per-run
+  directories (default: the temp directory itself); a directory you set is used
+  as given and never removed. Work files used to sit directly in `temp_dir` and
+  stayed behind after a failure (MIK-11452).
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
   when a changed part of the new page has more paragraphs than the stored page
   has left (a page that grew, or was replaced by a longer one) (MIK-11442).

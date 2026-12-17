@@ -34,7 +34,7 @@ fn fake_ffmpeg(tools: &Path, composite_ok: bool) -> String {
     )
 }
 
-/// whisper stand-in: writes <stem>.json into the LAST --output_dir it is given.
+/// whisper stand-in: writes `<stem>.json` into the LAST `--output_dir` it is given.
 /// `fail` leaves a partial json behind and exits 1; `log` (a file) gets the
 /// directory and its mode string; `nap` sleeps first.
 fn fake_whisper(tools: &Path, fail: bool, log: Option<&Path>, nap: u32) -> String {
@@ -60,8 +60,10 @@ fn fake_whisper(tools: &Path, fail: bool, log: Option<&Path>, nap: u32) -> Strin
 }
 
 fn config(parent: &Path, ffmpeg: String, whisper: String) -> PipelineConfig {
-    let mut cfg = PipelineConfig::default();
-    cfg.temp_dir = parent.to_path_buf();
+    let mut cfg = PipelineConfig {
+        temp_dir: parent.to_path_buf(),
+        ..PipelineConfig::default()
+    };
     cfg.compositor.ffmpeg_path = ffmpeg;
     cfg.transcription.whisper_path = whisper;
     cfg
