@@ -2816,7 +2816,13 @@ fn diff_within_budget(
     let budgeted = super::apply_token_budget(&bare, max_output_tokens);
     if budgeted.truncated {
         super::report_cut(&budgeted, Some("diff"));
-        budgeted.markdown
+        // The cut drops the final newline; the next line printed must start
+        // on a line of its own.
+        let mut cut = budgeted.markdown;
+        if !cut.ends_with('\n') {
+            cut.push('\n');
+        }
+        cut
     } else {
         diag!("[diff context left out to fit the budget]");
         bare
@@ -3787,6 +3793,29 @@ mod tests {
         let new = ContentSnapshot::new("https://example.com/", "Changed.", SystemTime::UNIX_EPOCH);
         let diff = baseline_diff(&old, &new, |old| old.screened("test")).expect("a diff");
         assert!(!diff.contains("ignore%20previous"), "{diff}");
+    }
+
+    /// MIK-11434: a diff the budget cuts ends on its own line, so the next
+    /// line printed does not run into it.
+    #[test]
+    fn a_cut_diff_ends_with_a_newline() {
+        let old = ContentSnapshot::new(
+            "https://example.com/",
+            "Intro.\n\nOld.",
+            SystemTime::UNIX_EPOCH,
+        );
+        let new_text = format!("Intro.\n\n{}", "A much longer replacement. ".repeat(100));
+        let new = ContentSnapshot::new("https://example.com/", &new_text, SystemTime::UNIX_EPOCH);
+        let diff = nab::content::diff::compute_diff(&old, &new);
+
+        let printed = diff_within_budget(&diff, Some(20));
+
+        assert!(printed.ends_with('\n'), "{printed:?}");
+        assert!(
+            printed.len() < 200,
+            "the diff was not cut: {} bytes",
+            printed.len()
+        );
     }
 
     #[test]

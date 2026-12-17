@@ -79,7 +79,7 @@ Focus mode (focus: query):
 - Diff markers are always preserved regardless of relevance
 
 Token budget (max_tokens: N):
-- Triggers readability preference for HTML when raw markdown exceeds the budget
+- Triggers readability preference for HTML when raw markdown exceeds the budget (not with diff: true, which converts the page the same way whatever the budget)
 - Structure-aware truncation preserving headings, code, and tables
 - Caps returned markdown at 80% of the requested budget for response headroom
 - Priority: title > code/tables > headings (30% cap) > body > blockquotes
@@ -614,22 +614,15 @@ impl FetchTool {
         let budget_result = truncate_to_budget(&processed_markdown, max_tok);
 
         let has_diff = if self.diff {
-            // What the first response shows when there is no baseline yet: the
-            // page as the budget cut it, or, with no budget, its first 4,000
-            // bytes.
-            let first_fetch_preview =
-                pick_first_fetch_preview(&markdown, &budget_result.markdown, max_tok);
-            // The stored baseline is the whole page, so a later comparison
-            // sees every block, and it carries the cap note, so a later diff
-            // knows this snapshot came from an incomplete download.
-            let snapshot_text = nab::http_client::prefix_truncation_note(
-                markdown.clone(),
+            add_diff_section(
+                &mut output,
+                &SnapshotStore::new(),
+                &self.url,
+                &markdown,
                 diagnostics.download_note.as_deref(),
-            );
-            let (diff_output, had_diff) =
-                apply_diff(&self.url, &snapshot_text, &first_fetch_preview, max_tok);
-            push_diff_section(&mut output, &diff_output, had_diff, max_tok);
-            had_diff
+                &budget_result.markdown,
+                max_tok,
+            )
         } else {
             if self.body {
                 let truncated = truncate_markdown(&budget_result.markdown, 4000);
@@ -777,25 +770,30 @@ fn push_diff_section(
     }
 }
 
-/// Load previous snapshot, compute diff, save new snapshot.
-///
-/// Returns `(formatted_output, has_diff)` where `has_diff` is `true` when
-/// content changed since the last snapshot.  Always saves a fresh snapshot
-/// regardless of whether content changed.
-fn apply_diff(
+/// The diff part of a `diff: true` result, against `store`: stores the whole
+/// page, then adds either the diff or, on a first fetch, a preview of the
+/// page. `budgeted` is the page after the token budget. Returns whether a diff
+/// of changes was added.
+fn add_diff_section(
+    output: &mut String,
+    store: &SnapshotStore,
     url: &str,
     markdown: &str,
-    preview: &str,
+    download_note: Option<&str>,
+    budgeted: &str,
     max_tokens: Option<usize>,
-) -> (String, bool) {
-    apply_diff_with_screen(
-        &SnapshotStore::new(),
-        url,
-        markdown,
-        preview,
-        max_tokens,
-        |old| old.screened("mcp_diff_baseline"),
-    )
+) -> bool {
+    let preview = pick_first_fetch_preview(markdown, budgeted, max_tokens);
+    // The stored baseline is the whole page, so a later comparison sees every
+    // block, and it carries the cap note, so a later diff knows this snapshot
+    // came from an incomplete download.
+    let stored = nab::http_client::prefix_truncation_note(markdown.to_owned(), download_note);
+    let (diff_output, had_diff) =
+        apply_diff_with_screen(store, url, &stored, &preview, max_tokens, |old| {
+            old.screened("mcp_diff_baseline")
+        });
+    push_diff_section(output, &diff_output, had_diff, max_tokens);
+    had_diff
 }
 
 /// The text for a changed page under the token budget. In a diff the change is
@@ -1001,6 +999,55 @@ mod tests {
         assert_eq!(diffing.html_options().max_output_tokens, None);
         let plain = tool(serde_json::json!({ "max_tokens": 100 }));
         assert_eq!(plain.html_options().max_output_tokens, Some(100));
+    }
+
+    /// MIK-11434: the diff section wires the pieces together. A first response
+    /// under a budget shows the budgeted page past 4,000 bytes, the whole page
+    /// is stored, and a later change outside a small budget's excerpt is
+    /// reported.
+    #[test]
+    fn the_diff_section_stores_the_whole_page_and_reports_a_change_outside_the_excerpt() {
+        let dir = tempfile::tempdir().expect("a store directory");
+        let store = SnapshotStore::with_root(dir.path());
+        let url = "https://example.com/section";
+        let page = |tail: &str| {
+            let body: Vec<String> = (0..150)
+                .map(|i| format!("Paragraph {i} of the long page."))
+                .collect();
+            format!("{}\n\n{tail}", body.join("\n\n"))
+        };
+
+        let first_page = page("closing remark first edition");
+        assert!(first_page.len() > 4_000);
+        let mut first = String::new();
+        let had_diff = add_diff_section(
+            &mut first,
+            &store,
+            url,
+            &first_page,
+            None,
+            &first_page,
+            Some(5_000),
+        );
+        assert!(!had_diff);
+        assert!(first.contains("closing remark first edition"), "{first}");
+
+        let second_page = page("closing remark second edition");
+        let excerpt = truncate_to_budget(&second_page, Some(120)).markdown;
+        let mut second = String::new();
+        let had_diff = add_diff_section(
+            &mut second,
+            &store,
+            url,
+            &second_page,
+            None,
+            &excerpt,
+            Some(120),
+        );
+        assert!(had_diff, "{second}");
+        assert!(second.contains("closing remark second edition"), "{second}");
+        let stored = store.load_latest_snapshot(url).expect("a stored page");
+        assert_eq!(stored.text, second_page);
     }
 
     /// MIK-11434: a diff too big even without its context is cut by the budget

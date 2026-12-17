@@ -134,8 +134,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--max-output-tokens` and the MCP `max_tokens` now cut a page converted from
   HTML at block boundaries and keep the result within the budget. Before, a
   converted page came back whole, because the converter dropped the blank lines
-  between blocks. A kept reference link keeps its definition, and a cut never
-  lands inside a link (MIK-11376, MIK-11379).
+  between blocks. A kept reference link keeps its definition, and a cut
+  paragraph does not end inside a link (when nothing else fits, the output is a
+  plain prefix of the first paragraph, which can) (MIK-11376, MIK-11379).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`
