@@ -1010,7 +1010,7 @@ const SUBMIT_SELECTORS: [&str; 2] = ["button[type='submit']", "input[type='submi
 /// How a form would submit itself natively, as the browser would read it from
 /// the selected control: the effective action, method and target.
 #[cfg(any(feature = "browser", test))]
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Submission {
     action: String,
     method: String,
