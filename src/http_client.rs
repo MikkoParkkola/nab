@@ -585,7 +585,7 @@ fn accelerated_builder(
         .cookie_store(true);
 
     builder = match transport {
-        TransportMode::Http2Adaptive => builder.http2_adaptive_window(true),
+        TransportMode::Http2Adaptive => builder.http2_adaptive_window(true).http2_prior_knowledge(),
         TransportMode::Http1Only => builder.http1_only(),
     };
 
