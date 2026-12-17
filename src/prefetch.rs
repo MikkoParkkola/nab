@@ -541,7 +541,8 @@ mod tests {
             let manager = manager_through(proxy);
             let result = manager.preconnect(host).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(result.is_err(), "{host}: refused");
+            let error = format!("{:#}", result.expect_err("refused"));
+            assert!(error.contains("SSRF blocked"), "{host}: {error}");
             assert_eq!(
                 seen.load(std::sync::atomic::Ordering::SeqCst),
                 0,
@@ -549,6 +550,74 @@ mod tests {
             );
             assert!(!manager.is_warmed(host).await, "{host}: not marked warmed");
         }
+    }
+
+    /// A proxy standing in for a server: it answers every request with `reply`
+    /// and records each request line. Returns its address and the lines.
+    async fn answering_proxy(
+        reply: &'static str,
+    ) -> (std::net::SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy address");
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let record = Arc::clone(&lines);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let record = Arc::clone(&record);
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut chunk = [0_u8; 512];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&head);
+                    record
+                        .lock()
+                        .unwrap()
+                        .push(text.lines().next().unwrap_or_default().to_owned());
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (addr, lines)
+    }
+
+    /// GUARD (green before and after): an allowed first URL is sent as a HEAD,
+    /// a 200 is the answer, and the host is marked as answered.
+    #[tokio::test]
+    async fn preconnect_answers_an_allowed_host_with_one_head() {
+        let (proxy, lines) =
+            answering_proxy("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        let manager = manager_through(proxy);
+        let host = "http://93.184.216.34/";
+        manager.preconnect(host).await.expect("answered");
+        assert!(manager.is_warmed(host).await);
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("HEAD "), "{lines:?}");
+    }
+
+    /// A warming HEAD does not follow a redirect: the first answer is the
+    /// answer. RED before: the client follows it and sends a second request.
+    #[tokio::test]
+    async fn preconnect_does_not_follow_a_redirect() {
+        let (proxy, lines) = answering_proxy(
+            "HTTP/1.1 302 Found\r\nLocation: http://93.184.216.35/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let manager = manager_through(proxy);
+        let host = "http://93.184.216.34/";
+        manager.preconnect(host).await.expect("answered");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "followed the redirect: {lines:?}");
     }
 
     /// GUARD (green before and after): a first URL the policy allows still
