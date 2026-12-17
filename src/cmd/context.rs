@@ -167,7 +167,11 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
     let response = super::get_checked(&client, url, &cookie_header).await?;
     // A link that only redirects to an X Article is the empty shell too.
     super::refuse_article_landing(url, response.url.as_str())?;
-    let cap_note = response.cap_note();
+    // The note is for the person at the terminal: stderr, never the markdown
+    // that goes on to a model or a file.
+    if let Some(note) = response.cap_note() {
+        diag!("⚠️  {url}: {note}");
+    }
     let content_type = if response.content_type.is_empty() {
         "text/html".to_owned()
     } else {
@@ -185,10 +189,9 @@ async fn fetch_one_inner(url: &str, cookies: &str) -> Result<(String, String)> {
     })
     .await??;
 
-    let markdown = nab::http_client::prefix_truncation_note(result.markdown, cap_note.as_deref());
-    let title = extract_title_from_markdown(&markdown).unwrap_or_else(|| url.to_owned());
+    let title = extract_title_from_markdown(&result.markdown).unwrap_or_else(|| url.to_owned());
 
-    Ok((title, markdown))
+    Ok((title, result.markdown))
 }
 
 /// Truncate markdown at the character budget, keeping whole lines.

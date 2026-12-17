@@ -135,12 +135,35 @@ pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
     let html = response.text_lossy();
     let elapsed = start.elapsed();
 
+    // The page is what the request landed on. When a redirect took it to another
+    // origin than the one the user asked for, nothing it names (an endpoint,
+    // a script's fetch) gets a cookie of the asked origin; relative endpoints
+    // and the script's base are the landing's own.
+    let landed_elsewhere = match url::Url::parse(&cfg.url) {
+        Ok(asked) => asked.origin() != response.url.origin(),
+        Err(_) => true,
+    };
+    let page_cfg = SpaConfig {
+        url: response.url.to_string(),
+        cookies: if landed_elsewhere {
+            "none".to_owned()
+        } else {
+            cfg.cookies.clone()
+        },
+        ..cfg.clone()
+    };
+    let page_cookie_header = if landed_elsewhere {
+        String::new()
+    } else {
+        cookie_header
+    };
+
     diag!("🕸️  Extracting SPA data from: {}", cfg.url);
 
     let mut found_data = false;
 
     // STEP 0: Try static API discovery first (fastest path ~50ms)
-    try_api_discovery(&client, &html, elapsed, &mut found_data, cfg).await?;
+    try_api_discovery(&client, &html, elapsed, &mut found_data, &page_cfg).await?;
 
     // STEP 1: Try embedded JSON extraction (fast path ~100ms)
     if !found_data {
@@ -153,7 +176,7 @@ pub async fn cmd_spa(cfg: &SpaConfig) -> Result<()> {
 
     // STEP 2: Fall back to full JavaScript execution
     if !found_data {
-        try_javascript_extraction(&html, &cookie_header, elapsed, cfg).await?;
+        try_javascript_extraction(&html, &page_cookie_header, elapsed, &page_cfg).await?;
     }
 
     Ok(())
@@ -255,6 +278,10 @@ async fn fetch_json_endpoint(
 ) -> Result<serde_json::Value> {
     let cookie_header = super::cookie_header_for_destination(&cfg.cookies, url, &cfg.url);
     let resp = super::get_checked(client, url, &cookie_header).await?;
+    // A body cut at the cap is not JSON: say why, not only that it failed to parse.
+    if let Some(note) = resp.cap_note() {
+        diag!("⚠️  {note}");
+    }
 
     let text = resp.text_lossy();
     let data = serde_json::from_str::<serde_json::Value>(&text)?;

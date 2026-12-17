@@ -314,16 +314,20 @@ fn spa_sends_a_path_scoped_cookie_only_to_endpoints_under_its_path() {
     }
 }
 
-/// A script on the page builds a URL of another origin and fetches it through
-/// the JavaScript bridge. That request carries no cookie of the asked origin.
+/// A script on the page builds URLs and fetches them through the JavaScript
+/// bridge: one on the asked origin (the cookie goes, a positive control) and
+/// one on another origin (no cookie).
 /// RED on the 1b-1 head: the bridge sends the page's header to every host.
 #[test]
 fn spa_js_bridge_sends_no_cookie_to_another_origin() {
     let page = format!(
-        r#"<html><body><script>var u = ["http://", "{FOREIGN_HOST}", "/api/x"].join(""); fetch(u);</script></body></html>"#
+        r#"<html><body><script>
+        var same = ["http://", "{ORIGIN_HOST}", "/api/same"].join(""); fetch(same);
+        var other = ["http://", "{FOREIGN_HOST}", "/api/x"].join(""); fetch(other);
+        </script></body></html>"#
     );
-    let site = Site::new(move |host, _| {
-        if host == FOREIGN_HOST {
+    let site = Site::new(move |_, target| {
+        if target.starts_with("/api/") {
             json(r#"{"ok":true}"#)
         } else {
             html(&page)
@@ -338,11 +342,27 @@ fn spa_js_bridge_sends_no_cookie_to_another_origin() {
     );
     assert!(output.status.success(), "{}", stderr(&output));
 
+    let same: Vec<Seen> = site
+        .at(ORIGIN_HOST)
+        .into_iter()
+        .filter(|seen| seen.target == "/api/same")
+        .collect();
+    assert_eq!(same.len(), 1, "the same-origin bridge fetch: {same:?}");
+    assert!(
+        same[0].cookie.contains("sid=asked-secret-11441"),
+        "the asked origin gets the cookie through the bridge: {:?}",
+        same[0]
+    );
     let foreign = site.at(FOREIGN_HOST);
-    assert!(!foreign.is_empty(), "the bridge fetch did not arrive");
-    for request in &foreign {
-        assert_eq!(request.cookie, "", "the foreign request carried a cookie");
-    }
+    assert_eq!(
+        foreign.len(),
+        1,
+        "the other-origin bridge fetch: {foreign:?}"
+    );
+    assert_eq!(
+        foreign[0].cookie, "",
+        "the foreign request carried a cookie"
+    );
     assert!(
         !log.queries().contains(FOREIGN_HOST),
         "the foreign origin was looked up"
@@ -502,18 +522,26 @@ fn a_redirect_to_a_private_address_is_refused_and_never_requested() {
         } else {
             &[]
         };
-        let (_output, _log) = run(
+        let (output, _log) = run(
             command,
             &[ASKED_SID],
             &site,
             extra,
             &format!("http://{ORIGIN_HOST}/start"),
         );
-        assert_eq!(
-            site.at(ORIGIN_HOST).len(),
-            1,
-            "{command}: the first request"
+        // The refusal is the policy's, naming the target, not an unrelated
+        // failure; the only request was the first one.
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            stderr(&output)
         );
+        assert!(
+            said.contains("10.0.0.5") && said.contains("denied"),
+            "{command}: no policy refusal: {said}"
+        );
+        let targets: Vec<String> = site.at(ORIGIN_HOST).into_iter().map(|s| s.target).collect();
+        assert_eq!(targets, ["/start"], "{command}: the requests");
         assert!(
             site.at("10.0.0.5").is_empty(),
             "{command}: the private target was requested"
@@ -557,16 +585,26 @@ fn spa_and_context_cap_a_page_at_10_mib_with_a_note() {
                 extra,
                 &format!("http://{ORIGIN_HOST}/big"),
             );
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+            let case = format!("{command}, {len} bytes");
+            // The cookie-sending route ran (a positive control), and the run
+            // did not fail: a failed fetch would prove nothing about the cap.
+            let seen = site.at(ORIGIN_HOST);
+            assert_eq!(seen.len(), 1, "{case}: {seen:?}");
+            assert!(seen[0].cookie.contains("sid=asked-secret-11441"), "{case}");
+            assert!(output.status.success(), "{case}: {}", stderr(&output));
+            assert!(
+                !String::from_utf8_lossy(&output.stdout).contains("Error fetching"),
+                "{case}: the fetch failed"
+            );
+            // The note is for the terminal, never the output.
+            assert!(
+                !String::from_utf8_lossy(&output.stdout).contains(NOTE),
+                "{case}: the note is in the output"
             );
             assert_eq!(
-                text.contains(NOTE),
+                stderr(&output).contains(NOTE),
                 expect_note,
-                "{command}, {len} bytes: note present = {}",
-                text.contains(NOTE)
+                "{case}: note on stderr"
             );
         }
     }
@@ -596,18 +634,35 @@ fn spa_and_context_follow_five_redirects_and_refuse_the_sixth() {
             } else {
                 &[]
             };
-            let (_output, _log) = run(
+            let (output, _log) = run(
                 command,
                 &[ASKED_SID],
                 &site,
                 extra,
                 &format!("http://{ORIGIN_HOST}/r0"),
             );
-            let landed = site
+            // Exactly the requests up to the refused hop, in order.
+            let targets: Vec<String> = site
                 .at(ORIGIN_HOST)
-                .iter()
-                .any(|seen| seen.target == "/landing");
-            assert_eq!(landed, expect_landing, "{command}, {hops} redirects");
+                .into_iter()
+                .map(|seen| seen.target)
+                .collect();
+            let mut expected: Vec<String> = (0..hops).map(|n| format!("/r{n}")).collect();
+            if expect_landing {
+                expected.push("/landing".to_owned());
+            }
+            assert_eq!(targets, expected, "{command}, {hops} redirects");
+            if !expect_landing {
+                let said = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    stderr(&output)
+                );
+                assert!(
+                    said.to_ascii_lowercase().contains("redirect"),
+                    "{command}, {hops} redirects: no refusal: {said}"
+                );
+            }
         }
     }
 }

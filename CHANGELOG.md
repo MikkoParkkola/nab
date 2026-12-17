@@ -110,8 +110,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of falling back to a page that says the content was not found. Other reader
   failures still return `Ok(None)` and fall back as before.
 - `nab spa` and `nab context` now read a page through the same checked path as
-  `nab fetch`: a page larger than 10 MiB is cut there (the output says so, with
-  the `TRUNCATED` note) and a chain of more than five redirects fails. Before,
+  `nab fetch`: a page larger than 10 MiB is cut there (a `TRUNCATED` note goes
+  to stderr, never into the output) and a chain of more than five redirects fails. Before,
   both read any size and followed any number of hops (MIK-11441).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
