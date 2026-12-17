@@ -41,7 +41,7 @@ try:
         records.append({
             "name": c.name, "value": c.value, "domain": c.domain, "path": c.path,
             "secure": bool(c.secure),
-            "http_only": bool(c.has_nonstandard_attr("HttpOnly")),
+            "http_only": any(str(k).lower() == "httponly" for k in getattr(c, "_rest", {})),
             "expires": c.expires,
             "domain_specified": bool(c.domain_specified),
             "domain_initial_dot": bool(c.domain_initial_dot),

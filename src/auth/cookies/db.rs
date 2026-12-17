@@ -14,18 +14,28 @@ use super::crypto::{SCHEMA_VERSION_WITH_DOMAIN_TAG, decrypt_cookie_value};
 
 // ─── DB interaction ───────────────────────────────────────────────────────────
 
-/// Copy the browser cookie database to a temp directory (avoids locking issues).
+/// Copy the browser cookie database to a private temp directory (avoids
+/// locking issues). Each call gets its own directory, so two extractions in one
+/// process cannot replace each other's copy; the caller removes the directory.
 pub(super) fn copy_db_to_temp(cookie_path: &std::path::Path) -> Result<std::path::PathBuf> {
-    let temp_dir = std::env::temp_dir().join(format!("nab_cookies_{}", std::process::id()));
+    static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_dir =
+        std::env::temp_dir().join(format!("nab_cookies_{}_{serial}", std::process::id()));
     std::fs::create_dir_all(&temp_dir)?;
     let temp_db = temp_dir.join("Cookies");
     std::fs::copy(cookie_path, &temp_db)?;
 
-    // Copy WAL/SHM files so SQLite can read a consistent snapshot.
+    // Copy the WAL and shared-memory files next to it (`Cookies-wal`,
+    // `Cookies-shm`) so SQLite sees the committed state, not the last checkpoint.
     for suffix in ["-wal", "-shm"] {
-        let wal = cookie_path.with_extension(format!("Cookies{suffix}"));
-        if wal.exists() {
-            let _ = std::fs::copy(&wal, temp_db.with_extension(format!("Cookies{suffix}")));
+        let mut sidecar = cookie_path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let sidecar = std::path::PathBuf::from(sidecar);
+        if sidecar.exists() {
+            let mut target = temp_db.as_os_str().to_owned();
+            target.push(suffix);
+            let _ = std::fs::copy(&sidecar, std::path::PathBuf::from(target));
         }
     }
 
@@ -105,7 +115,7 @@ fn parse_partition_probe(stdout: &str) -> Result<bool> {
     }
 }
 
-/// Like [`query_cookie_db`] but selects the scope columns. Also returns how many
+/// Selects the scope columns of the cookie rows for `domain`. Also returns how many
 /// rows the database held for the domain, so a caller can tell "no cookies" from
 /// "cookies that may not be sent". Cookies set in a third-party partition
 /// (`top_frame_site_key`, Chromium 100 and later) are left out: there is no

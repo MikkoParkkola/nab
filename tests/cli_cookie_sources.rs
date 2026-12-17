@@ -509,9 +509,9 @@ fn netscape_export_carries_the_rows_real_attributes() {
 const STUB_BROWSER_COOKIE3: &str = r#"
 import http.cookiejar as cj
 
-def _cookie(name, value, path, secure=False, expires=None):
+def _cookie(name, value, path, secure=False, expires=None, rest=None):
     return cj.Cookie(0, name, value, None, False, "93.184.216.34", False, False,
-                     path, True, secure, expires, expires is None, None, None, {})
+                     path, True, secure, expires, expires is None, None, None, rest or {})
 
 def firefox():
     jar = cj.CookieJar()
@@ -522,6 +522,8 @@ def firefox():
         _cookie("gone", "vg1-9f3a", "/", expires=1),
         _cookie("dup", "vroot-9f3a", "/"),
         _cookie("dup", "vdeeper-9f3a", "/a"),
+        # browser_cookie3 spells the attribute "HTTPOnly".
+        _cookie("httponly", "vh1-9f3a", "/", rest={"HTTPOnly": ""}),
     ]:
         jar.set_cookie(c)
     return jar
@@ -551,6 +553,28 @@ fn the_real_script_serialises_cookiejar_attributes() {
     let shims = Shims::new().with_env("PYTHONPATH", stub_dir.path().into());
     let profile = TempDir::new().unwrap();
     check_scope_cases(&profile, &shims);
+
+    // The module marks HttpOnly as "HTTPOnly": the Netscape export keeps it.
+    let out = profile.path().join("export.txt");
+    let mut command = nab_in(&profile);
+    for (key, value) in &shims.env {
+        command.env(key, value);
+    }
+    let output = command
+        .args(["cookies", "export", ORIGIN_HOST, "--cookies", "firefox"])
+        .args(["--format", "netscape"])
+        .arg("--output")
+        .arg(&out)
+        .timeout(Duration::from_secs(150))
+        .output()
+        .expect("run nab");
+    assert!(output.status.success(), "nab failed: {output:?}");
+    let text = std::fs::read_to_string(&out).unwrap_or_default();
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("#HttpOnly_") && line.contains("\thttponly\t")),
+        "the HttpOnly cookie keeps its prefix: {text}"
+    );
 }
 
 // ─── A8: the merge with the native rows (platforms without a key) ────────────
