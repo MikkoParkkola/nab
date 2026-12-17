@@ -1115,8 +1115,12 @@ const EFFECTIVE_JS: &str = r"const effective = (el) => {
 /// `sel.usernames` that the owner owns (its `.form` is the owner, which covers
 /// a control outside the form's element that names it in a `form` attribute and
 /// excludes one inside the element that names another form; with no owner,
-/// page-wide); the submitter is the first submit control the owner owns,
-/// disabled or not (with no owner: the first match of `sel.submits`). A
+/// page-wide); the submitter is the submit control the owner owns that is
+/// best placed to be clicked: an enabled one, else one disabled by its own
+/// attribute (a page may enable it as the fields fill), else one disabled only
+/// through an ancestor fieldset; the first of that rank in tree order. It may
+/// still be disabled: the fill refuses to click a disabled control (with no
+/// owner: the first match of `sel.submits`). A
 /// selector the page rejects reads as no match; any other exception is
 /// rethrown. `same(a, b)` compares two effective submissions.
 #[cfg(feature = "browser")]
@@ -1146,8 +1150,17 @@ const CAPTURE_JS: &str = r"const matches = (control, selector) => {
     const username = first(pool, sel.usernames, (control) => control !== password);
     const isSubmit = (control) => (control.tagName === 'BUTTON' || control.tagName === 'INPUT')
       && control.type === 'submit';
+    // Which submit control the fill means: an enabled one first; else one
+    // disabled by its own attribute (a page that enables it once the fields
+    // are filled); else one disabled only through an ancestor fieldset. The
+    // first of the best rank in tree order wins.
+    const rank = (control) => !matches(control, ':disabled') ? 0
+      : (Element.prototype.hasAttribute.call(control, 'disabled') ? 1 : 2);
+    const best = (list) => list.reduce(
+      (chosen, control) => (chosen === null || rank(control) < rank(chosen)) ? control : chosen,
+      null);
     const submitter = owner
-      ? (pool.find(isSubmit) || null)
+      ? best(pool.filter(isSubmit))
       : first(all, sel.submits, () => true);
     return { password, owner, username, submitter };
   };
