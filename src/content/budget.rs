@@ -479,7 +479,9 @@ fn select_blocks<'a>(blocks: &'a [Block], source: &'a str, budget: usize) -> Vec
 }
 
 /// The reference definitions the kept blocks use, in document order. They are
-/// emitted as one block after the kept blocks, so a kept link still resolves.
+/// emitted as one block after the kept blocks, so a kept link still resolves;
+/// when the last kept block is code, the block goes just before it, so a fence
+/// left open at the end of the page cannot swallow the definitions.
 struct Definitions<'a> {
     source: &'a str,
     /// Start of the definition in the source, and its range.

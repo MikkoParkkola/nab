@@ -107,10 +107,7 @@ impl SnapshotStore {
         metas.sort_by_key(|m| std::cmp::Reverse(m.timestamp));
         let latest = metas.first().and_then(|m| Self::load_from_path(&m.path))?;
         if ends_with_old_budget_footer(&latest.text) {
-            tracing::warn!(
-                url,
-                "ignoring a stored baseline an older nab cut to a token budget"
-            );
+            tracing::warn!("ignoring a stored baseline an older nab cut to a token budget");
             return None;
         }
         Some(latest)
