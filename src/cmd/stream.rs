@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use nab::stream::StreamProvider;
 use nab::stream::providers::{DrProvider, NrkProvider, SvtProvider, YleProvider};
 
-use super::{resolve_browser_name, resolve_cookie_source};
+use super::resolve_browser_name;
 
 /// Configuration for the `nab stream` command.
 #[allow(clippy::struct_excessive_bools)] // 1:1 map of CLI boolean flags

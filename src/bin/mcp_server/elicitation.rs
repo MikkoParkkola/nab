@@ -21,7 +21,6 @@ use rust_mcp_sdk::schema::{
 use zeroize::Zeroizing;
 
 use crate::password_page::PasswordPage;
-use nab::CookieSource;
 
 // ─── Elicitation helpers ──────────────────────────────────────────────────────
 
