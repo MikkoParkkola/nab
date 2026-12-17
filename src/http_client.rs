@@ -2931,7 +2931,7 @@ pub(crate) async fn read_bytes_capped(response: Response) -> Result<Bytes> {
     let (body, truncated) = read_body_capped(response, DEFAULT_MAX_BODY_SIZE)
         .await
         .map_err(without_url)?;
-    if truncated {
+    if truncated && body.is_empty() {
         return Err(BodyTooLarge {
             cap: DEFAULT_MAX_BODY_SIZE,
         }
