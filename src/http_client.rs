@@ -153,15 +153,6 @@ impl SecretPost {
         (self.build)(pinned)
     }
 
-    /// Approve `url` under the SSRF policy, if this client has one, on a
-    /// lookup made here (a caller that cannot await uses this one).
-    pub(crate) fn approve(
-        &self,
-        url: &Url,
-    ) -> std::result::Result<Option<SocketAddr>, crate::error::NabError> {
-        self.approve_with(url, None)
-    }
-
     /// Whether this client approves its hops, so their names are looked up.
     pub(crate) fn is_guarded(&self) -> bool {
         self.guard.is_some()
@@ -3135,7 +3126,7 @@ mod tests {
         for (routing, url, pinned) in cases {
             let post = session_post(routing);
             let url = Url::parse(url).unwrap();
-            let approved = post.approve(&url).unwrap();
+            let approved = post.approve_with(&url, None).unwrap();
             assert_eq!(approved.is_some(), pinned, "{url}");
         }
     }
