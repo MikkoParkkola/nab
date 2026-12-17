@@ -137,7 +137,10 @@ fn a_reply_cut_short_does_not_name_a_get_forms_fields() {
         // carrying the field value in its query. Any other request gets a
         // distinct answer, so the test cannot pass on a request that left the
         // value out or went elsewhere.
-        if !(first_line.starts_with("GET /result?") && first_line.contains(secret)) {
+        // The request reaches the bench through its proxy, so the request line
+        // carries an absolute URL: match the path and the query inside it.
+        if !(first_line.starts_with("GET ") && first_line.contains(&format!("/result?q={secret} ")))
+        {
             return http_bytes_response("404 Not Found", Some("text/plain"), b"wrong request");
         }
         // Five thousand bytes promised, six sent, then the connection closes.
