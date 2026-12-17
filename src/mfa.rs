@@ -334,7 +334,7 @@ impl MfaHandler {
     fn terminal_prompt(&self, domain: &str, instruction: &str) -> Result<Option<String>> {
         // A prompt that cannot be shown is not fatal: the code is still read below.
         let _ = write_prompt(
-            &mut io::stderr().lock(),
+            &mut io::stdout().lock(),
             domain,
             instruction,
             self.config.timeout.as_secs(),
