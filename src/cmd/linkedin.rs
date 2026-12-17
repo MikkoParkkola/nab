@@ -17,7 +17,12 @@
 
 use std::path::PathBuf;
 #[cfg(feature = "impersonate")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// The wait loop reads this clock for its cap, so a test with a paused tokio
+// clock (start_paused) controls it; in production it is the same monotonic
+// clock as std's (MIK-11462).
+#[cfg(feature = "impersonate")]
+use tokio::time::Instant;
 
 #[cfg(feature = "impersonate")]
 use anyhow::Context;
@@ -304,17 +309,33 @@ where
             ArchiveStatus::Ready { download_url } => return Ok(download_url),
             ArchiveStatus::Pending { message } => {
                 let delay = next_poll_delay(attempt, cfg.poll_base_secs, cfg.poll_max_secs);
+                let remaining = total_cap.saturating_sub(started.elapsed());
                 diag!(
-                    "⏳ {} | next poll in {}s ({} elapsed)",
-                    message.as_deref().unwrap_or("archive pending"),
-                    delay.as_secs(),
-                    fmt_elapsed(elapsed)
+                    "{}",
+                    pending_line(message.as_deref(), delay, remaining, elapsed)
                 );
                 tokio::time::sleep(delay).await;
                 attempt = attempt.saturating_add(1);
             }
         }
     }
+}
+
+/// The status line of a pending archive: the message, and when the next poll
+/// is. `remaining` is the time left before the wait's own cap.
+#[cfg(feature = "impersonate")]
+fn pending_line(
+    message: Option<&str>,
+    delay: Duration,
+    _remaining: Duration,
+    elapsed: Duration,
+) -> String {
+    format!(
+        "⏳ {} | next poll in {}s ({} elapsed)",
+        message.unwrap_or("archive pending"),
+        delay.as_secs(),
+        fmt_elapsed(elapsed)
+    )
 }
 
 #[cfg(feature = "impersonate")]
