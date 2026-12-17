@@ -44,6 +44,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `--diff` (the CLI, and the MCP `fetch` tool with `diff: true`) keeps the full
+  page as its baseline when a token budget is set, so a change anywhere on the
+  page is reported; the budget now trims only the printed output. Under a tight
+  budget a diff loses its context lines before any of its changes are cut, and
+  the first MCP reply honours the budget (it used to be a 4,000-byte slice).
+  While diffing, the page is converted identically for every budget. Baselines
+  that an older nab saved from a cut page are skipped once and replaced, so that
+  one fetch shows no diff (MIK-11434).
 - The token budget (`--max-output-tokens`, the MCP `max_tokens`) no longer puts
   its truncation notice inside the page text. The CLI prints
   `[truncated: shown N of M tokens]` on stderr, `--format json` adds
