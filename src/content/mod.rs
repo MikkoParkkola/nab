@@ -354,6 +354,10 @@ mod tests {
             "{}",
             result.markdown
         );
+        // Converted as HTML (extraction quality is scored), not passed through
+        // as plain text.
+        assert!(result.quality.is_some());
+        assert_eq!(result.content_type, "text/html; charset=windows-1252");
     }
 
     #[test]

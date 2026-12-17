@@ -97,24 +97,6 @@ fn raw_html_prints_and_saves_the_decoded_text() {
     assert!(!written.contains('\u{fffd}'), "{written}");
 }
 
-/// Every string held under a key named `title`, anywhere in `value`.
-fn collect_titles(value: &serde_json::Value, found: &mut Vec<String>) {
-    match value {
-        serde_json::Value::Object(map) => {
-            for (key, inner) in map {
-                match (key.as_str(), inner) {
-                    ("title", serde_json::Value::String(text)) => found.push(text.clone()),
-                    _ => collect_titles(inner, found),
-                }
-            }
-        }
-        serde_json::Value::Array(items) => {
-            items.iter().for_each(|item| collect_titles(item, found))
-        }
-        _ => {}
-    }
-}
-
 /// `--batch` reads the page by the header charset too: its title and content.
 #[test]
 fn a_batch_fetch_decodes_the_page_and_its_title() {
@@ -125,63 +107,31 @@ fn a_batch_fetch_decodes_the_page_and_its_title() {
     let dir = tempfile::tempdir().expect("a directory");
     let list = dir.path().join("urls.txt");
     std::fs::write(&list, format!("{ORIGIN_URL}/page\n")).expect("the list");
-    let output = nab()
-        .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
-        .arg(bench.url())
-        .arg("--batch")
-        .arg(&list)
-        .timeout(Duration::from_secs(60))
-        .output()
-        .expect("nab runs");
-    readable(&output, "--batch");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Café \u{201c}menu\u{201d}"), "{stdout}");
+    let batch = |extra: &[&str]| {
+        nab()
+            .args(["fetch", "--cookies", "none", "--no-save", "--proxy"])
+            .arg(bench.url())
+            .args(extra)
+            .arg("--batch")
+            .arg(&list)
+            .timeout(Duration::from_secs(60))
+            .output()
+            .expect("nab runs")
+    };
+    // The page text is printed only with --body.
+    readable(&batch(&["--body"]), "--batch");
 
     // In JSON the title is its own field, apart from the page text.
-    let json = nab()
-        .args([
-            "fetch",
-            "--cookies",
-            "none",
-            "--no-save",
-            "--format",
-            "json",
-            "--proxy",
-        ])
-        .arg(bench.url())
-        .arg("--batch")
-        .arg(&list)
-        .timeout(Duration::from_secs(60))
-        .output()
-        .expect("nab runs");
+    let json = batch(&["--format", "json"]);
     let stdout = String::from_utf8_lossy(&json.stdout);
-    let mut titles = Vec::new();
-    for value in serde_json::Deserializer::from_str(&stdout).into_iter::<serde_json::Value>() {
-        collect_titles(&value.expect("JSON output"), &mut titles);
-    }
-    assert!(
-        titles
-            .iter()
-            .any(|title| title == "Café \u{201c}menu\u{201d}"),
-        "titles {titles:?} in {stdout}"
+    let entries: serde_json::Value =
+        serde_json::from_str(&stdout[stdout.find('[').expect("a JSON array")..]).expect("JSON");
+    assert_eq!(
+        entries[0]["metadata"]["title"], "Café \u{201c}menu\u{201d}",
+        "{stdout}"
     );
 
-    let raw = nab()
-        .args([
-            "fetch",
-            "--cookies",
-            "none",
-            "--no-save",
-            "--raw-html",
-            "--proxy",
-        ])
-        .arg(bench.url())
-        .arg("--batch")
-        .arg(&list)
-        .timeout(Duration::from_secs(60))
-        .output()
-        .expect("nab runs");
-    readable(&raw, "--batch --raw-html");
+    readable(&batch(&["--body", "--raw-html"]), "--batch --raw-html");
 }
 
 /// A UTF-8 page is unchanged: the same words in UTF-8 print as before.

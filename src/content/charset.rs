@@ -2,12 +2,16 @@
 
 //! Page bytes to text, by the charset the page says it uses (MIK-11453).
 //!
-//! One function, [`decode_body`], is the only place a response body becomes
+//! One function, [`decode_body`], is where a fetched response body becomes
 //! text. The order of signals is the WHATWG one: a byte-order mark, then the
 //! `charset` parameter of the `Content-Type` header, then UTF-8. An unknown
 //! label is no signal. A body that is valid UTF-8 and resolves to UTF-8 comes
-//! back borrowed and unchanged; an invalid byte is replaced by U+FFFD exactly
-//! as before.
+//! back borrowed and unchanged, apart from a UTF-8 byte-order mark, which is
+//! removed; an invalid byte is replaced by U+FFFD exactly as before.
+//!
+//! Outside it, on purpose: the Jina Reader reply of the HTML fallback (a
+//! service's own UTF-8 text, read through reqwest) and, until MIK-11453 part C,
+//! the reply to a submit POST.
 //!
 //! Not yet read: a charset declared inside the page (a `meta` element) or in an
 //! XML declaration; XML stays on the byte-order mark, the header, then UTF-8.
@@ -42,16 +46,19 @@ pub fn decode_body<'a>(bytes: &'a [u8], content_type: &str) -> Cow<'a, str> {
 
 /// The `Content-Type` of an HTML page found by looking at its bytes, with the
 /// charset of the original header kept: a page served under an unknown media
-/// type still decodes by the charset the server named.
+/// type still decodes by the charset the server named. The charset is written
+/// by its standard name, so what the decoder reads from this value is the very
+/// encoding it found in the original header.
 pub(crate) fn html_type_keeping_charset(content_type: &str) -> String {
-    match charset_parameter(content_type) {
-        Some(label) => format!("text/html; charset={label}"),
+    match header_encoding(content_type) {
+        Some(encoding) => format!("text/html; charset={}", encoding.name()),
         None => "text/html".to_owned(),
     }
 }
 
 /// The value of the `charset` parameter, outside quotes: a semicolon inside a
-/// quoted value of another parameter does not start a new parameter.
+/// quoted value of another parameter does not start a new parameter. A quoted
+/// value loses its quotes and the backslash of each quoted pair.
 fn charset_parameter(content_type: &str) -> Option<String> {
     let mut parameters = Vec::new();
     let (mut current, mut quoted, mut escaped) = (String::new(), false, false);
@@ -79,7 +86,28 @@ fn charset_parameter(content_type: &str) -> Option<String> {
         .skip(1)
         .filter_map(|parameter| parameter.split_once('='))
         .find(|(name, _)| name.trim().eq_ignore_ascii_case("charset"))
-        .map(|(_, value)| value.trim().trim_matches(['"', '\'']).trim().to_owned())
+        .map(|(_, value)| unquote(value.trim()))
+}
+
+/// `value` without its surrounding quotes; in double quotes, each quoted pair
+/// is its second character.
+fn unquote(value: &str) -> String {
+    if let Some(inner) = value
+        .strip_prefix('"')
+        .map(|rest| rest.strip_suffix('"').unwrap_or(rest))
+    {
+        let mut out = String::new();
+        let mut characters = inner.chars();
+        while let Some(character) = characters.next() {
+            match character {
+                '\\' => out.extend(characters.next()),
+                other => out.push(other),
+            }
+        }
+        out.trim().to_owned()
+    } else {
+        value.trim_matches('\'').trim().to_owned()
+    }
 }
 
 /// The encoding the `charset` parameter of `content_type` names, if it names
@@ -184,6 +212,32 @@ mod tests {
         assert_eq!(
             html_type_keeping_charset("application/octet-stream"),
             "text/html"
+        );
+        // A quoted label that is no label stays none after the round trip: it
+        // is not cut at its semicolon into the label before it.
+        assert_eq!(
+            html_type_keeping_charset("application/octet-stream; charset=\"latin1;x\""),
+            "text/html"
+        );
+    }
+
+    #[test]
+    fn quoted_pairs_and_unfinished_quotes_are_read_as_written() {
+        let bytes = b"caf\xE9";
+        // A quoted pair inside the quotes: the backslash drops out of the label.
+        assert_eq!(
+            decode_body(bytes, "text/html; charset=\"windows\\-1252\""),
+            "café"
+        );
+        // An escaped quote inside another parameter's value does not end it.
+        assert_eq!(
+            decode_body(bytes, "text/html; t=\"a\\\";b\"; charset=windows-1252"),
+            "café"
+        );
+        // An unfinished quote takes the rest as its value: no charset follows.
+        assert_eq!(
+            decode_body("café".as_bytes(), "text/html; t=\"open; charset=latin1"),
+            "café"
         );
     }
 

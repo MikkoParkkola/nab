@@ -223,7 +223,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now read a page in the charset the server names (`Content-Type` charset, or
   a byte-order mark) instead of treating every page as UTF-8, so an ISO-8859-1,
   windows-1252, Shift_JIS or GBK page no longer prints with its non-ASCII text
-  replaced by U+FFFD. A page without a charset is read as UTF-8 as before. The
+  replaced by U+FFFD. A page whose charset neither a byte-order mark nor the
+  `Content-Type` header names is read as UTF-8 as before. The
   saved `--diff` snapshot and the content screen see the decoded text, so after
   the upgrade a non-UTF-8 page shows one false change against its old snapshot.
   A charset declared inside the page (`<meta charset>`) is not read yet
