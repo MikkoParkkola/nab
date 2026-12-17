@@ -83,6 +83,29 @@ async fn register(mgr: &WatchManager, w: &Watch) -> String {
     version
 }
 
+/// Losing a poll to another writer is normal with several managers: it is not
+/// sent to subscribers as an error, and the manager's table is left alone.
+#[tokio::test]
+async fn a_poll_that_lost_to_another_writer_is_not_reported_as_an_error() {
+    let (mgr, _dir) = manager();
+    let w = watch("stale0001");
+    let mut polled = handle_not_modified(w.clone());
+    polled.version = register(&mgr, &w).await;
+    // Another writer saved the watch after the poll started: a new token.
+    mgr.store.put(&w);
+    let mut events = mgr.subscribe();
+
+    mgr.apply_results(vec![polled]).await;
+
+    assert!(
+        matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "a lost poll was broadcast"
+    );
+}
+
 /// The manager saves a registered watch's result.
 #[tokio::test]
 async fn the_manager_saves_the_result_of_a_registered_watch() {
@@ -152,7 +175,11 @@ fn a_failed_snapshot_write_stops_persist_with_an_error_event() {
     let mut polled = changed(w.clone(), &snapshots);
     polled.version = store.put(&w);
 
-    let result = polled.persist(storage_dir.path(), &snapshots);
+    let result = polled.persist(
+        storage_dir.path(),
+        &snapshots,
+        &mut crate::watch::store::Budget::new(crate::watch::store::LOCK_BUDGET),
+    );
 
     let WatchEvent::Error { error, .. } = &result.event else {
         panic!("expected an error event, got {:?}", result.event);
@@ -271,7 +298,11 @@ fn a_failed_persist_returns_the_watch_it_was_given() {
     std::fs::write(&snapshots, b"in the way").unwrap();
     let given = watch("persist02");
 
-    let result = changed(given.clone(), &snapshots).persist(storage_dir.path(), &snapshots);
+    let result = changed(given.clone(), &snapshots).persist(
+        storage_dir.path(),
+        &snapshots,
+        &mut crate::watch::store::Budget::new(crate::watch::store::LOCK_BUDGET),
+    );
 
     assert!(
         result.updated_watch.snapshots.is_empty(),

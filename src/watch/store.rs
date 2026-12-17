@@ -242,6 +242,11 @@ impl Txn<'_> {
         Ok(Commit::Saved(self.save(watch).context("save the watch")?))
     }
 
+    /// Whether a watch file (or anything named like one) exists for `id`.
+    pub(super) fn contains(&self, id: &str) -> bool {
+        std::fs::symlink_metadata(watch_path(&self.store.dir, id)).is_ok()
+    }
+
     /// Delete a watch file.
     pub(super) fn delete(&mut self, id: &str) -> Result<()> {
         let path = watch_path(&self.store.dir, id);

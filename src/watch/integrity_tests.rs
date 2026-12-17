@@ -81,7 +81,10 @@ fn a_stale_poll_does_not_recreate_a_watch_another_manager_removed() {
     let mut poll = poll_of(&w, "h1", &version);
     Store::new(dir.path().to_owned()).remove(&w.id);
 
-    let _ = poll.write(&Store::new(dir.path().to_owned()));
+    let _ = poll.write(
+        &Store::new(dir.path().to_owned()),
+        &mut Budget::new(Duration::from_secs(1)),
+    );
 
     assert!(
         storage::load_watch(dir.path(), &w.id).is_none(),
@@ -100,12 +103,61 @@ fn a_poll_of_a_replaced_watch_does_not_overwrite_the_new_one() {
     let new = watch("same0001", "https://x.test/new");
     create(dir.path(), &new);
 
-    let _ = poll.write(&Store::new(dir.path().to_owned()));
+    let _ = poll.write(
+        &Store::new(dir.path().to_owned()),
+        &mut Budget::new(Duration::from_secs(1)),
+    );
 
     let stored = storage::load_watch(dir.path(), &new.id).expect("the new watch");
     assert_eq!(
         stored.url, "https://x.test/new",
         "the old poll overwrote it"
+    );
+}
+
+/// The file under the store lock decides, not the table: a watch another
+/// process added is removable even when an unrelated file is damaged (the
+/// refresh cannot read the folder), and the caller is told the collection
+/// could not run.
+#[tokio::test]
+async fn a_watch_another_process_added_can_be_removed_past_a_damaged_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = manager(&dir);
+    let store = Store::new(dir.path().to_owned());
+    store.put(&watch("added001", "https://x.test/added"));
+    std::fs::write(dir.path().join("damaged1.json"), b"{ not json").unwrap();
+
+    let result = a.remove(&"added001".to_owned()).await;
+
+    let error = result.expect_err("the collection cannot run past a damaged file");
+    assert!(format!("{error:#}").contains("was removed"), "{error:#}");
+    assert!(
+        storage::load_watch(dir.path(), &"added001".to_owned()).is_none(),
+        "the watch is still stored"
+    );
+}
+
+#[test]
+fn a_batch_of_writes_behind_a_stuck_holder_pays_one_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let w = watch("batch001", "https://x.test/b");
+    let version = create(dir.path(), &w);
+    let holder = Store::new(dir.path().to_owned());
+    let _held = holder
+        .begin(&mut Budget::new(Duration::from_secs(1)))
+        .unwrap();
+    let store = Store::new(dir.path().to_owned());
+    let mut shared = Budget::new(Duration::from_millis(200));
+    let started = std::time::Instant::now();
+
+    for _ in 0..4 {
+        let mut poll = poll_of(&w, "hb", &version);
+        assert!(poll.write(&store, &mut shared).is_err(), "the lock is held");
+    }
+
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "four writes behind one holder cost about one allowance, not four"
     );
 }
 

@@ -65,13 +65,32 @@ pub async fn poll_batch(
     snapshot_dir: &std::path::Path,
 ) -> Vec<PollResult> {
     // In the order of `due`, whatever order the polls end in: a caller that
-    // pairs a result with its watch by position gets the right one.
+    // pairs a result with its watch by position gets the right one. One lock
+    // allowance covers the whole batch's writes.
+    let mut budget = super::store::Budget::new(super::store::LOCK_BUDGET);
     bounded_in_order(due, MAX_CONCURRENT_POLLS, |watch| {
         poll_noting_version(watch, storage_dir, snapshot_dir)
     })
-    .map(|polled| polled.persist(storage_dir, snapshot_dir))
+    .map(|polled| polled.persist(storage_dir, snapshot_dir, &mut budget))
     .collect()
     .await
+}
+
+/// What a poll's write did.
+pub(super) enum Written {
+    Saved,
+    /// The stored watch is no longer the one the poll started from.
+    Stale,
+}
+
+/// What a settled poll came to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Settled {
+    Saved,
+    /// Lost to another writer: normal with several managers.
+    Stale,
+    /// The write failed.
+    Failed,
 }
 
 /// What a committed poll does to the "already reported" robots marker.
@@ -127,10 +146,14 @@ impl Polled {
 
     /// Writes the snapshot body, then the watch, in one store transaction, and
     /// only when the stored watch still has the version the poll started from.
-    /// The one write routine of the manager and the public helpers.
-    pub(super) fn write(&mut self, store: &super::store::Store) -> anyhow::Result<()> {
-        let mut budget = super::store::Budget::new(super::store::LOCK_BUDGET);
-        let mut txn = store.begin(&mut budget)?;
+    /// The one write routine of the manager and the public helpers. `budget`
+    /// is the lock-wait allowance of the whole batch, spent across its writes.
+    pub(super) fn write(
+        &mut self,
+        store: &super::store::Store,
+        budget: &mut super::store::Budget,
+    ) -> anyhow::Result<Written> {
+        let mut txn = store.begin(budget)?;
         let body = self.body.take();
         let body = body
             .as_ref()
@@ -138,22 +161,22 @@ impl Polled {
         match txn.commit(&self.version, &self.result.updated_watch, body)? {
             super::store::Commit::Saved(version) => {
                 self.version = version;
-                Ok(())
+                Ok(Written::Saved)
             }
-            super::store::Commit::Dropped => {
-                anyhow::bail!("the watch was removed or replaced while it was polled")
-            }
+            super::store::Commit::Dropped => Ok(Written::Stale),
         }
     }
 
     /// The poll after its write. A saved poll moves the robots marker and keeps
-    /// its result. A failed one reports the failure, hands back the watch it
+    /// its result. A failed or stale one reports it, hands back the watch it
     /// was given (never the unsaved snapshot or validators) and leaves the
-    /// marker alone, so a warning it raised is reported again. Also says
-    /// whether the poll was saved.
-    pub(super) fn settle(mut self, saved: anyhow::Result<()>) -> (PollResult, bool) {
+    /// marker alone, so a warning it raised is reported again. A stale poll
+    /// lost to another writer (a removal, a replacement or another poll):
+    /// that is normal with several managers, so the caller decides whether to
+    /// tell anyone.
+    pub(super) fn settle(mut self, saved: anyhow::Result<Written>) -> (PollResult, Settled) {
         match saved {
-            Ok(()) => {
+            Ok(Written::Saved) => {
                 match self.marker {
                     Marker::Set => {
                         // Two overlapping polls of one watch can both have
@@ -172,7 +195,17 @@ impl Polled {
                     }
                     Marker::Clear => forget_watch(&self.result.id),
                 }
-                (self.result, true)
+                (self.result, Settled::Saved)
+            }
+            Ok(Written::Stale) => {
+                self.result.event = WatchEvent::Error {
+                    id: self.result.id.clone(),
+                    error: "the watch was changed, replaced or removed by someone else while it \
+                            was polled; nothing was saved"
+                        .to_owned(),
+                };
+                self.result.updated_watch = self.previous;
+                (self.result, Settled::Stale)
             }
             Err(error) => {
                 self.result.event = WatchEvent::Error {
@@ -180,7 +213,7 @@ impl Polled {
                     error: format!("could not save the poll: {error:#}"),
                 };
                 self.result.updated_watch = self.previous;
-                (self.result, false)
+                (self.result, Settled::Failed)
             }
         }
     }
@@ -190,12 +223,13 @@ impl Polled {
         mut self,
         storage_dir: &std::path::Path,
         snapshot_dir: &std::path::Path,
+        budget: &mut super::store::Budget,
     ) -> PollResult {
         let store = super::store::Store::with_snapshots(
             storage_dir.to_path_buf(),
             snapshot_dir.to_path_buf(),
         );
-        let saved = self.write(&store);
+        let saved = self.write(&store, budget);
         self.settle(saved).0
     }
 }
@@ -258,7 +292,11 @@ pub async fn poll_one(
 ) -> PollResult {
     poll_noting_version(watch, storage_dir, snapshot_dir)
         .await
-        .persist(storage_dir, snapshot_dir)
+        .persist(
+            storage_dir,
+            snapshot_dir,
+            &mut super::store::Budget::new(super::store::LOCK_BUDGET),
+        )
 }
 
 /// [`poll_pending`] for a caller that has no table: notes the version of the

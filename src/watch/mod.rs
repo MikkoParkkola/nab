@@ -47,7 +47,7 @@ use anyhow::{Context as _, Result, bail};
 use futures::StreamExt as _;
 use time::OffsetDateTime;
 use tokio::sync::{RwLock, broadcast};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::http_client::SafeFetchResponse;
 pub use types::{
@@ -213,32 +213,35 @@ impl WatchManager {
     pub async fn remove(&self, id: &WatchId) -> Result<()> {
         // One table lock covers the removal, the file delete and the snapshot
         // collection: no registration or poll can put a body on disk between
-        // counting what is referenced and deleting what is not.
-        self.refresh().await;
+        // counting what is referenced and deleting what is not. The file under
+        // the store lock decides whether the watch exists, not this process's
+        // table, which another process may have outdated either way.
         let mut table = self.watches.write().await;
-        if !table.contains_key(id) {
-            anyhow::bail!("watch '{id}' not found");
-        }
         let mut txn = self
             .store
             .begin(&mut store::Budget::new(store::LOCK_BUDGET))?;
+        if !txn.contains(id) {
+            table.remove(id);
+            anyhow::bail!("watch '{id}' not found");
+        }
         // The file goes first: a failed delete leaves the watch registered.
         txn.delete(id).context("delete watch file")?;
-        let watch = table.remove(id).expect("checked above").watch;
+        let url = table.remove(id).map(|tracked| tracked.watch.url);
         // A deleted watch leaves no "already reported" marker behind.
         poller::forget_watch(id);
 
-        // Snapshot files no watch names any more go; the watch itself is gone
-        // either way, so a blocked collection is logged, not returned.
-        if let Err(error) = txn.collect() {
-            warn!(%id, error = format!("{error:#}"), "snapshot collection after remove failed");
-        }
+        // Snapshot files no watch names any more go. The watch is gone either
+        // way; a collection that could not run is returned after the removal
+        // is announced, so the caller knows bodies may be left behind.
+        let collected = txn.collect();
         drop(txn);
         drop(table);
 
         let _ = self.event_tx.send(WatchEvent::Removed(id.clone()));
-        info!(%id, url = %watch.url, "Watch removed");
-        Ok(())
+        info!(%id, url = url.as_deref().unwrap_or("-"), "Watch removed");
+        collected
+            .map(|_| ())
+            .context("the watch was removed, but collecting its snapshots failed")
     }
 
     /// Bring the table in line with the files, so a watch another process added,
@@ -389,31 +392,43 @@ impl WatchManager {
         // concurrency of changed bodies is held at a time.
         let snapshots = self.store.snapshot_dir();
         let mut results = std::pin::pin!(poller::pending_results(due, &snapshots));
+        // One lock allowance for the whole cycle: a stuck holder costs one
+        // wait, not one per watch.
+        let mut budget = store::Budget::new(store::LOCK_BUDGET);
         while let Some(mut polled) = results.next().await {
             polled.version = started.get(&polled.result.id).cloned().unwrap_or_default();
-            self.apply_results(vec![polled]).await;
+            self.apply_one(polled, &mut budget).await;
         }
     }
 
-    /// Write the results of a poll back to the table and to disk, under the
+    /// Test entry for [`Self::apply_one`]: its own lock allowance per call.
+    #[cfg(test)]
+    async fn apply_results(&self, results: Vec<poller::Polled>) {
+        let mut budget = store::Budget::new(store::LOCK_BUDGET);
+        for polled in results {
+            self.apply_one(polled, &mut budget).await;
+        }
+    }
+
+    /// Write one result of a poll back to the table and to disk, under the
     /// table lock. A result for a watch that is no longer registered writes
     /// nothing (no snapshot, no watch file), so a removed watch cannot come
     /// back, in this process or after a restart.
-    async fn apply_results(&self, results: Vec<poller::Polled>) {
+    async fn apply_one(&self, mut polled: poller::Polled, budget: &mut store::Budget) {
         let mut table = self.watches.write().await;
-        for mut polled in results {
-            let id = polled.result.id.clone();
-            if !table.contains_key(&id) {
-                poller::forget_watch(&id);
-                continue;
-            }
-            // The one write and settle the public helpers use too: a poll that
-            // is not saved is not recorded (the next poll sees the page as
-            // changed again) and its robots warning is reported again.
-            let saved = polled.write(&self.store);
-            let version = polled.version.clone();
-            let (result, saved) = polled.settle(saved);
-            if saved {
+        let id = polled.result.id.clone();
+        if !table.contains_key(&id) {
+            poller::forget_watch(&id);
+            return;
+        }
+        // The one write and settle the public helpers use too: a poll that
+        // is not saved is not recorded (the next poll sees the page as
+        // changed again) and its robots warning is reported again.
+        let saved = polled.write(&self.store, budget);
+        let version = polled.version.clone();
+        let (result, settled) = polled.settle(saved);
+        match settled {
+            poller::Settled::Saved => {
                 table.insert(
                     id,
                     Tracked {
@@ -421,8 +436,17 @@ impl WatchManager {
                         version,
                     },
                 );
+                let _ = self.event_tx.send(result.event);
             }
-            let _ = self.event_tx.send(result.event);
+            poller::Settled::Failed => {
+                let _ = self.event_tx.send(result.event);
+            }
+            // Another writer got there first (a removal, a replacement or
+            // another manager's poll). That is normal with several managers,
+            // so no error is sent; the next refresh shows what is on disk.
+            poller::Settled::Stale => {
+                debug!(%id, "a poll lost to another writer; nothing saved");
+            }
         }
     }
 }
