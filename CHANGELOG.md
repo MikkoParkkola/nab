@@ -123,6 +123,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A resolver that answers slowly or never no longer freezes the process during
+  `nab login` or a site rule with credentials. The name lookup now runs away
+  from the async runtime and gives up after 10 seconds, as a fetch does
+  (MIK-11424).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`
