@@ -18,10 +18,21 @@ use nab::content::snapshot_store::SnapshotStore;
 use nab::{AcceleratedClient, OnePasswordAuth, SafeFetchConfig, SafeRequestOptions};
 
 use super::output::{
-    BodyClass, Destination, body_class, compact_line, destination_for, output_body,
+    BodyClass, BodyKind, Destination, body_class, compact_line, destination_for, output_body,
     write_file_bytes, write_stderr, write_stdout, write_stdout_line,
 };
 use crate::OutputFormat;
+
+/// The `--links` mode of a body this command converted to Markdown itself
+/// (a media transcript, a site provider, a DOM render, an X article): the list
+/// is read from Markdown, never from HTML (MIK-11429).
+const fn markdown_links(links: bool) -> Option<BodyKind> {
+    if links {
+        Some(BodyKind::Markdown)
+    } else {
+        None
+    }
+}
 
 /// All parameters for a `nab fetch` invocation.
 ///
@@ -408,7 +419,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 output_body(
                     &markdown,
                     cfg.output_file.as_deref(),
-                    cfg.links,
+                    markdown_links(cfg.links),
                     cfg.max_body,
                     Some(&cfg.url),
                 )?;
@@ -456,7 +467,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             output_body(
                 &markdown,
                 cfg.output_file.as_deref(),
-                cfg.links,
+                markdown_links(cfg.links),
                 cfg.max_body,
                 Some(&cfg.url),
             )?;
@@ -909,11 +920,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // The thin-content check at the end judges the page, not the token budget,
     // and so do the saved copy and the diff: only what is printed is budgeted.
     let untruncated_text = body_text.clone();
-    let shown = shown_budgeted(cfg, &body_text);
-    let budget_cut = shown
-        .truncated
-        .then_some((shown.shown_tokens, shown.total_tokens));
-    let body_text = shown.markdown;
 
     // The note goes in front of rendered markdown only: the checks above judge
     // the page itself, JSON carries it as a field, and raw HTML or a link list
@@ -927,7 +933,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             text.to_owned()
         }
     };
-    let noted_text = with_note(&body_text);
     let noted_stored = with_note(&untruncated_text);
 
     // The body has passed its screen: the captured cookies may print now.
@@ -939,9 +944,25 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         save_to_hebb(&cfg.url, &noted_stored, page_title.as_deref()).await;
     }
 
-    if cfg.show_diff {
-        emit_diff(&cfg.url, &noted_stored, cfg.format, cfg.max_output_tokens)?;
-    }
+    let diff_tokens = if cfg.show_diff {
+        emit_diff(&cfg.url, &noted_stored, cfg.format, cfg.max_output_tokens)?
+    } else {
+        0
+    };
+
+    // The diff is budgeted first, and the page excerpt gets what is left of the
+    // budget when both go to stdout (not when the excerpt goes to a file).
+    let excerpt_after = if cfg.output_file.is_none() {
+        diff_tokens
+    } else {
+        0
+    };
+    let shown = shown_budgeted_after(cfg, &body_text, excerpt_after);
+    let budget_cut = shown
+        .truncated
+        .then_some((shown.shown_tokens, shown.total_tokens));
+    let body_text = shown.markdown;
+    let noted_text = with_note(&body_text);
 
     let shown_text = if matches!(cfg.format, OutputFormat::Json) {
         body_text.clone()
@@ -1817,6 +1838,24 @@ fn is_html_media_type(content_type: &str) -> bool {
         || media_type.eq_ignore_ascii_case("application/xhtml+xml")
 }
 
+/// Whether a Content-Type names a Markdown document (`text/markdown`, or the
+/// older `text/x-markdown`): the media type itself, in any letter case.
+fn is_markdown_media_type(content_type: &str) -> bool {
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("text/markdown")
+        || media_type.eq_ignore_ascii_case("text/x-markdown")
+}
+
+/// What the raw body of the main path holds, for the `--links` list: Markdown
+/// when the response says so, else read as HTML as before (MIK-11429).
+fn raw_body_kind(content_type: &str) -> BodyKind {
+    if is_markdown_media_type(content_type) {
+        BodyKind::Markdown
+    } else {
+        BodyKind::Html
+    }
+}
+
 /// Authed DOM-render path: inject the user's existing browser session cookies
 /// into a CDP browser context BEFORE navigation, wait for the post-hydration
 /// XHR to paint, convert the rendered DOM to markdown, and print it.
@@ -1858,7 +1897,7 @@ async fn cmd_fetch_render_dom(cfg: &FetchConfig) -> Result<()> {
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
-        cfg.links,
+        markdown_links(cfg.links),
         cfg.max_body,
         Some(&cfg.url),
     )?;
@@ -1956,7 +1995,7 @@ async fn cmd_fetch_x_article(cfg: &FetchConfig) -> Result<()> {
     output_body(
         &markdown,
         cfg.output_file.as_deref(),
-        cfg.links,
+        markdown_links(cfg.links),
         cfg.max_body,
         Some(&cfg.url),
     )?;
@@ -2611,6 +2650,9 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
     // Text always prints: markdown by default, the page itself with
     // --raw-html. Requiring --body for raw HTML printed headers only.
     let prints_body = matches!(resp.file_output, FileOutput::Text);
+    // With `--links` the main path lists the raw body, read as what the
+    // response says it is; compact and full share this one decision.
+    let links = cfg.links.then(|| raw_body_kind(resp.content_type));
 
     match cfg.format {
         OutputFormat::Compact => {
@@ -2625,7 +2667,7 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
                 output_body(
                     resp.body_text,
                     out_path,
-                    cfg.links,
+                    links,
                     cfg.max_body,
                     Some(resp.page_url),
                 )?;
@@ -2677,7 +2719,7 @@ fn print_output(cfg: &FetchConfig, resp: &FetchResponse<'_>) -> Result<()> {
                 output_body(
                     resp.body_text,
                     out_path,
-                    cfg.links,
+                    links,
                     cfg.max_body,
                     Some(resp.page_url),
                 )?;
@@ -2706,9 +2748,20 @@ fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
 
 /// [`shown_markdown`] with the budget's counts, for the JSON output.
 fn shown_budgeted(cfg: &FetchConfig, markdown: &str) -> nab::content::budget::BudgetResult {
-    let result = super::apply_token_budget(
+    shown_budgeted_after(cfg, markdown, 0)
+}
+
+/// [`shown_budgeted`] with `used` tokens of the budget already taken by other
+/// output on the same stream (the diff).
+fn shown_budgeted_after(
+    cfg: &FetchConfig,
+    markdown: &str,
+    used: usize,
+) -> nab::content::budget::BudgetResult {
+    let result = super::apply_remaining_budget(
         &apply_focus(markdown, cfg.focus.as_deref()),
         cfg.max_output_tokens,
+        used,
     );
     super::report_cut(&result, None);
     result
@@ -2726,37 +2779,48 @@ fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
     )
 }
 
-/// Load the previous snapshot, compute diff, print it within the token budget,
-/// then save the new snapshot. Both snapshots are whole pages; the budget only
-/// limits what is printed, and a cut diff says so on stderr.
+/// `--diff`: compare the page with the stored baseline, print the result under
+/// the token budget, and store the page, whole, as the new baseline. A cut diff
+/// says so on stderr. The result is the number of tokens this put on stdout;
+/// the page excerpt takes that off its own allowance.
 fn emit_diff(
     url: &str,
     current_text: &str,
     format: OutputFormat,
     max_output_tokens: Option<usize>,
-) -> Result<()> {
+) -> Result<usize> {
     let store = SnapshotStore::default();
     let new_snap = ContentSnapshot::new(url, current_text, SystemTime::now());
+    let mut on_stdout = 0;
 
     if let Some(old_snap) = store.load_latest_snapshot(url) {
-        let output = match baseline_compare(&old_snap, &new_snap, |old| {
+        let (output, tokens) = match baseline_compare(&old_snap, &new_snap, |old| {
             old.screened("cli_diff_baseline")
         }) {
             Some(diff) => diff_within_budget(&diff, max_output_tokens),
-            None => BASELINE_WITHHELD.to_owned(),
+            None => (
+                BASELINE_WITHHELD.to_owned(),
+                nab::content::budget::estimate_tokens(BASELINE_WITHHELD),
+            ),
         };
         match format {
-            OutputFormat::Full | OutputFormat::Compact => write_stdout(&output)?,
+            OutputFormat::Full | OutputFormat::Compact => {
+                write_stdout(&output)?;
+                on_stdout = tokens;
+            }
             // The diff is requested output, kept off stdout so JSON stays clean:
             // a failed write is an error, and the baseline is saved only after it.
             OutputFormat::Json => write_stderr(&output)?,
         }
     } else if matches!(format, OutputFormat::Full) {
-        write_stdout_line("(no previous snapshot — storing baseline for future --diff runs)")?;
+        const NO_BASELINE: &str =
+            "(no previous snapshot — storing baseline for future --diff runs)\n";
+        write_stdout(NO_BASELINE)?;
+        on_stdout = nab::content::budget::estimate_tokens(NO_BASELINE);
     }
 
     let _ = store.save_snapshot(url, &new_snap);
-    Ok(())
+    Ok(on_stdout)
 }
 
 /// Extract `<title>` from HTML.
@@ -2858,37 +2922,40 @@ fn baseline_diff(
     baseline_compare(old, new, screen).map(|diff| format_diff_terminal(&diff))
 }
 
-/// The diff as it is printed under the token budget. In a diff the change is
-/// the payload, so when the whole diff does not fit it is rendered again
-/// without its context lines, and only a diff that still does not fit is cut.
-/// Each step says so once on stderr.
+/// What `--diff` prints under the token budget, and the tokens that text takes
+/// (counted on the exact string, final newline included). The change is the
+/// payload: a diff that does not fit is rendered again without its context
+/// lines, and only one that still does not fit is cut. A cut leaves one token
+/// for the newline that ends it, so the printed text never exceeds the
+/// allowance. Each step says so once on stderr.
 fn diff_within_budget(
     diff: &nab::content::diff::ContentDiff,
     max_output_tokens: Option<usize>,
-) -> String {
+) -> (String, usize) {
     let whole = format_diff_terminal(diff);
     if !super::apply_token_budget(&whole, max_output_tokens).truncated {
-        return whole;
+        let tokens = nab::content::budget::estimate_tokens(&whole);
+        return (whole, tokens);
     }
     let mut bare = diff.clone();
     for section in &mut bare.sections {
         section.context.clear();
     }
     let bare = format_diff_terminal(&bare);
-    let budgeted = super::apply_token_budget(&bare, max_output_tokens);
-    if budgeted.truncated {
-        super::report_cut(&budgeted, Some("diff"));
-        // The cut drops the final newline; the next line printed must start
-        // on a line of its own.
-        let mut cut = budgeted.markdown;
-        if !cut.ends_with('\n') {
-            cut.push('\n');
-        }
-        cut
-    } else {
+    if !super::apply_token_budget(&bare, max_output_tokens).truncated {
         diag!("[diff context left out to fit the budget]");
-        bare
+        let tokens = nab::content::budget::estimate_tokens(&bare);
+        return (bare, tokens);
     }
+    // Still too big: cut, leaving one token for the newline that ends the text.
+    let cut = super::apply_remaining_budget(&bare, max_output_tokens, 1);
+    super::report_cut(&cut, Some("diff"));
+    let mut text = cut.markdown;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let tokens = nab::content::budget::estimate_tokens(&text);
+    (text, tokens)
 }
 
 /// One stderr line when a browser was selected for cookies but none loaded
@@ -3336,9 +3403,9 @@ mod tests {
     };
 
     use super::{
-        ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput, OutputFormat,
-        PROXY_ENV_VARS, PageFacts, RenderAvailability, TOR_PROXY_URL, WafMode, WafOutcome,
-        apply_focus, article_blocker, baseline_diff, browser_config, build_client,
+        BodyKind, ClassRoute, FetchConfig, FetchOcrEnricher, FetchResponse, FileOutput,
+        OutputFormat, PROXY_ENV_VARS, PageFacts, RenderAvailability, TOR_PROXY_URL, WafMode,
+        WafOutcome, apply_focus, article_blocker, baseline_diff, browser_config, build_client,
         build_fetch_diagnostics, challenge_page_is_empty, class_route, class_route_applies,
         classify_fetch, cookie_load_notice, cookie_report, decide_output_text, diff_within_budget,
         emptied_sections_diagnostic, enrich_with_ocr_using, focus_refusal, gate_page_is_whole,
@@ -3350,6 +3417,7 @@ mod tests {
         screened_headings, session_cookies_sent, set_cookie_lines, shown_markdown,
         still_a_challenge, text_response_refusal, waf_outcome,
     };
+    use super::{markdown_links, raw_body_kind};
     use nab::content::diff::ContentSnapshot;
     use std::time::SystemTime;
 
@@ -3861,6 +3929,34 @@ mod tests {
         assert!(!diff.contains("ignore%20previous"), "{diff}");
     }
 
+    /// MIK-11434 step 2: what the diff prints, final newline included, never
+    /// exceeds the allowance, and the count it reports is that text's own.
+    #[test]
+    fn a_cut_diff_never_exceeds_its_allowance() {
+        let old = ContentSnapshot::new(
+            "https://example.com/",
+            "Intro.\n\nOld.",
+            SystemTime::UNIX_EPOCH,
+        );
+        let new_text = format!("Intro.\n\n{}", "A much longer replacement. ".repeat(200));
+        let new = ContentSnapshot::new("https://example.com/", &new_text, SystemTime::UNIX_EPOCH);
+        let diff = nab::content::diff::compute_diff(&old, &new);
+
+        for budget in 1..=150 {
+            let (text, used) = diff_within_budget(&diff, Some(budget));
+            let allowance = nab::content::budget::max_tokens_with_output_headroom(budget);
+            assert_eq!(
+                used,
+                nab::content::budget::estimate_tokens(&text),
+                "budget {budget}: the reported count is not the text's"
+            );
+            assert!(
+                used <= allowance,
+                "budget {budget}: the diff takes {used} of {allowance} tokens"
+            );
+        }
+    }
+
     /// MIK-11434: a diff the budget cuts ends on its own line, so the next
     /// line printed does not run into it.
     #[test]
@@ -3874,7 +3970,7 @@ mod tests {
         let new = ContentSnapshot::new("https://example.com/", &new_text, SystemTime::UNIX_EPOCH);
         let diff = nab::content::diff::compute_diff(&old, &new);
 
-        let printed = diff_within_budget(&diff, Some(20));
+        let (printed, _) = diff_within_budget(&diff, Some(20));
 
         assert!(printed.ends_with('\n'), "{printed:?}");
         assert!(
@@ -5215,6 +5311,50 @@ mod tests {
         );
     }
 
+    /// MIK-11450 UPB.14 (PR 543): a login wall that is the whole page goes to
+    /// the browser; a content page that merely carries a sign-in form does not.
+    #[test]
+    fn a_login_wall_renders_only_when_it_is_the_whole_page() {
+        let body = "<html><body><h1>Sign in to continue</h1><p>Members only.</p>\
+                    <form><input type=\"password\" name=\"password\"></form></body></html>";
+        let found = classify_page(200, body, "# Sign in to continue");
+        assert!(found.has_class(ResponseClass::LoginRequired), "{found:?}");
+        assert!(gate_page_is_whole("# Sign in to continue"));
+        let route = |whole, render: &RenderAvailability| {
+            class_route(&found, whole, WafMode::Auto, true, render)
+        };
+        assert_eq!(
+            route(true, &RenderAvailability::Ready),
+            ClassRoute::Render,
+            "a login wall is rendered"
+        );
+        assert_eq!(route(true, &RenderAvailability::NoCdp), ClassRoute::Hint);
+        assert_eq!(
+            route(false, &RenderAvailability::Ready),
+            ClassRoute::Continue,
+            "a page with a sign-in form among real content keeps its result"
+        );
+    }
+
+    /// The same for a thin page: it renders whether or not it reads like a gate.
+    #[test]
+    fn a_thin_page_renders_when_the_browser_is_ready() {
+        // About 22 KB of markup with 120 characters of text and no script: thin,
+        // and not a JavaScript shell, so only the thin-page route can send it.
+        let html = format!(
+            "<html><body>{}</body></html>",
+            "<div class=\"c\"></div>".repeat(1000)
+        );
+        let found = classify_page(200, &html, &"word ".repeat(24));
+        assert!(found.has_class(ResponseClass::ThinContent), "{found:?}");
+        assert!(!found.has_class(ResponseClass::JsShell), "{found:?}");
+        let ready = RenderAvailability::Ready;
+        assert_eq!(
+            class_route(&found, false, WafMode::Auto, true, &ready),
+            ClassRoute::Render
+        );
+    }
+
     /// A rendered page for the route tests: nothing printed, timings zero.
     fn rendered_page(markdown: &str, html: &str) -> super::super::browser::RenderedPage {
         super::super::browser::RenderedPage {
@@ -5510,6 +5650,38 @@ mod tests {
             "application/json; profile=\"text/html\""
         ));
         assert!(!is_html_media_type("text/plain; name=page.html"));
+    }
+
+    /// MIK-11429: the main path reads a `--links` body as Markdown only when the
+    /// media type says so, in any letter case and with parameters; a missing or
+    /// other type is read as HTML, as before.
+    #[test]
+    fn the_raw_body_of_the_main_path_is_markdown_by_media_type_only() {
+        for markdown in [
+            "text/markdown",
+            "text/markdown; charset=utf-8",
+            "TEXT/Markdown",
+            "text/x-markdown",
+        ] {
+            assert_eq!(raw_body_kind(markdown), BodyKind::Markdown, "{markdown}");
+        }
+        for html in [
+            "",
+            "text/html",
+            "text/plain; name=notes.md",
+            "application/json; profile=\"text/markdown\"",
+        ] {
+            assert_eq!(raw_body_kind(html), BodyKind::Html, "{html}");
+        }
+    }
+
+    /// MIK-11429: every route that converts a body to Markdown itself (media
+    /// transcript, site provider, DOM render, X article) lists links from
+    /// Markdown, and lists none unless asked.
+    #[test]
+    fn a_converted_route_lists_links_from_markdown_only_when_asked() {
+        assert_eq!(markdown_links(true), Some(BodyKind::Markdown));
+        assert_eq!(markdown_links(false), None);
     }
 
     #[test]

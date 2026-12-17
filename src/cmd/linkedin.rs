@@ -17,7 +17,12 @@
 
 use std::path::PathBuf;
 #[cfg(feature = "impersonate")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// The wait loop reads this clock for its cap, so a test with a paused tokio
+// clock (start_paused) controls it; in production it is the same monotonic
+// clock as std's (MIK-11462).
+#[cfg(feature = "impersonate")]
+use tokio::time::Instant;
 
 #[cfg(feature = "impersonate")]
 use anyhow::Context;
@@ -242,6 +247,36 @@ async fn wait_for_ready(
     form_url: &str,
     cfg: &LinkedinExportConfig,
 ) -> Result<String> {
+    wait_for_ready_with(
+        browser,
+        form_url,
+        cfg,
+        nab::util::resolve_cookie_header_for_url,
+        |cookies, csrf, url| async move {
+            poll_archive_status(&cookies, &csrf, &url)
+                .await
+                .map(|(status, _response)| status)
+        },
+    )
+    .await
+}
+
+/// The wait loop of [`wait_for_ready`], with the cookie lookup (`resolve`) and
+/// one status poll (`poll`, given the cookie header, the CSRF token and the
+/// status URL) passed in, so a test can script both.
+#[cfg(feature = "impersonate")]
+async fn wait_for_ready_with<R, P, F>(
+    browser: Option<&str>,
+    form_url: &str,
+    cfg: &LinkedinExportConfig,
+    resolve: R,
+    mut poll: P,
+) -> Result<String>
+where
+    R: Fn(&str, Option<&str>) -> String,
+    P: FnMut(String, String, String) -> F,
+    F: std::future::Future<Output = Result<ArchiveStatus>>,
+{
     let started = Instant::now();
     let total_cap = Duration::from_secs(cfg.max_wait_secs);
     let mut attempt: u32 = 0;
@@ -261,7 +296,7 @@ async fn wait_for_ready(
         // of hours outlives a rotated session. A lookup that comes back empty
         // later (the browser is closed, the store is locked) does not end a
         // wait that was running: the last good pair is used.
-        match destination_credentials(browser, form_url, nab::util::resolve_cookie_header_for_url) {
+        match destination_credentials(browser, form_url, &resolve) {
             Ok(fresh) => credentials = Some(fresh),
             Err(error) if credentials.is_none() => return Err(error),
             Err(_) => diag!("ℹ️  No fresh cookie for this poll; using the last one."),
@@ -269,22 +304,49 @@ async fn wait_for_ready(
         let Some((cookies, csrf)) = credentials.as_ref() else {
             bail!("no cookie for the status page");
         };
-        let (status, _resp) = poll_archive_status(cookies, csrf, form_url).await?;
+        let status = poll(cookies.clone(), csrf.clone(), form_url.to_owned()).await?;
         match status {
             ArchiveStatus::Ready { download_url } => return Ok(download_url),
             ArchiveStatus::Pending { message } => {
                 let delay = next_poll_delay(attempt, cfg.poll_base_secs, cfg.poll_max_secs);
+                // One reading of the clock for the time left and the time
+                // printed, taken after the poll.
+                let after = started.elapsed();
+                let remaining = total_cap.saturating_sub(after);
                 diag!(
-                    "⏳ {} | next poll in {}s ({} elapsed)",
-                    message.as_deref().unwrap_or("archive pending"),
-                    delay.as_secs(),
-                    fmt_elapsed(elapsed)
+                    "{}",
+                    pending_line(message.as_deref(), delay, remaining, after)
                 );
-                tokio::time::sleep(delay).await;
+                // Never sleep past the cap: the line above took time too, so
+                // the time left is read again right before the sleep. With
+                // nothing left the sleep is zero and the next turn ends the
+                // wait with the usual error (MIK-11462).
+                let left = total_cap.saturating_sub(started.elapsed());
+                tokio::time::sleep(delay.min(left)).await;
                 attempt = attempt.saturating_add(1);
             }
         }
     }
+}
+
+/// The status line of a pending archive: the message, and when the next poll
+/// is. The next poll is announced only when `delay` fits before the cap
+/// (`remaining` is the time left): a delay equal to what is left, or longer,
+/// ends the wait at the cap and no poll follows.
+#[cfg(feature = "impersonate")]
+fn pending_line(
+    message: Option<&str>,
+    delay: Duration,
+    remaining: Duration,
+    elapsed: Duration,
+) -> String {
+    let next = (delay < remaining).then(|| format!(" | next poll in {}s", delay.as_secs()));
+    format!(
+        "⏳ {}{} ({} elapsed)",
+        message.unwrap_or("archive pending"),
+        next.unwrap_or_default(),
+        fmt_elapsed(elapsed)
+    )
 }
 
 #[cfg(feature = "impersonate")]
@@ -483,6 +545,285 @@ mod tests {
             for leaked in ["secret", "token-11441", "sig=", "b.zip", "%2f"] {
                 assert!(!lower.contains(leaked), "{url}: {message}");
             }
+        }
+    }
+
+    // ─── the wait loop (MIK-11450 UPB.21) ───────────────────────────────────
+
+    const STATUS_URL: &str = "https://www.linkedin.com/mypreferences/d/download-my-data";
+    const ARCHIVE_URL: &str = "https://media.licdn.com/dms/archive.zip";
+
+    /// Zero waits between polls, so a test runs at once.
+    fn quick(max_wait_secs: u64) -> LinkedinExportConfig {
+        LinkedinExportConfig {
+            poll_base_secs: 0,
+            poll_max_secs: 0,
+            max_wait_secs,
+            ..LinkedinExportConfig::default()
+        }
+    }
+
+    fn session(token: &str) -> String {
+        format!("JSESSIONID=\"ajax:{token}\"; li_at=a")
+    }
+
+    fn pending() -> ArchiveStatus {
+        ArchiveStatus::Pending { message: None }
+    }
+
+    fn ready() -> ArchiveStatus {
+        ArchiveStatus::Ready {
+            download_url: ARCHIVE_URL.to_owned(),
+        }
+    }
+
+    /// What one wait did: its answer, the (cookies, csrf, url) of every poll
+    /// and the (url, browser) of every cookie lookup.
+    struct Waited {
+        answer: Result<String>,
+        polls: Vec<(String, String, String)>,
+        lookups: Vec<(String, Option<String>)>,
+    }
+
+    /// Runs the wait with the browser answering `lookups` in turn (then
+    /// nothing) and the status page answering `script` in turn.
+    async fn wait(cap: u64, lookups: &[String], script: Vec<Result<ArchiveStatus>>) -> Waited {
+        wait_taking(cap, lookups, script, Duration::ZERO).await
+    }
+
+    /// [`wait`] with every poll taking `poll_takes` before it answers.
+    async fn wait_taking(
+        cap: u64,
+        lookups: &[String],
+        script: Vec<Result<ArchiveStatus>>,
+        poll_takes: Duration,
+    ) -> Waited {
+        wait_with(quick(cap), lookups, script, poll_takes).await
+    }
+
+    /// [`wait_taking`] with the whole polling configuration given.
+    async fn wait_with(
+        cfg: LinkedinExportConfig,
+        lookups: &[String],
+        script: Vec<Result<ArchiveStatus>>,
+        poll_takes: Duration,
+    ) -> Waited {
+        let answers = std::cell::RefCell::new(std::collections::VecDeque::from(lookups.to_vec()));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let polls = std::cell::RefCell::new(Vec::new());
+        let mut script = std::collections::VecDeque::from(script);
+        let answer = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_for_ready_with(
+                Some("chrome"),
+                STATUS_URL,
+                &cfg,
+                |url: &str, browser: Option<&str>| {
+                    asked
+                        .borrow_mut()
+                        .push((url.to_owned(), browser.map(str::to_owned)));
+                    answers.borrow_mut().pop_front().unwrap_or_default()
+                },
+                |cookies, csrf, url| {
+                    polls.borrow_mut().push((cookies, csrf, url));
+                    let next = script.pop_front().expect("a poll the test scripted");
+                    async move {
+                        tokio::time::sleep(poll_takes).await;
+                        next
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("the wait ended");
+        Waited {
+            answer,
+            polls: polls.into_inner(),
+            lookups: asked.into_inner(),
+        }
+    }
+
+    #[tokio::test]
+    async fn every_poll_takes_the_browsers_current_cookie_and_token() {
+        let lookups = [session("one"), session("two")];
+        let waited = wait(60, &lookups, vec![Ok(pending()), Ok(ready())]).await;
+        assert_eq!(waited.answer.expect("ready"), ARCHIVE_URL);
+        assert_eq!(waited.polls.len(), 2);
+        assert!(waited.polls[0].0.contains("ajax:one") && waited.polls[0].1 == "ajax:one");
+        assert!(waited.polls[1].0.contains("ajax:two") && waited.polls[1].1 == "ajax:two");
+        assert!(waited.polls.iter().all(|poll| poll.2 == STATUS_URL));
+        // Each lookup is for the status page, in the browser the user named.
+        let want = (STATUS_URL.to_owned(), Some("chrome".to_owned()));
+        assert_eq!(waited.lookups, [want.clone(), want]);
+    }
+
+    #[tokio::test]
+    async fn a_later_empty_lookup_keeps_the_last_good_pair() {
+        let lookups = [session("one"), String::new(), "  ".to_owned()];
+        let script = vec![Ok(pending()), Ok(pending()), Ok(ready())];
+        let waited = wait(60, &lookups, script).await;
+        assert_eq!(waited.answer.expect("ready"), ARCHIVE_URL);
+        assert_eq!(waited.polls.len(), 3);
+        // Every poll carries the cookie header and the token of the good lookup.
+        assert!(
+            waited
+                .polls
+                .iter()
+                .all(|poll| poll.0 == session("one") && poll.1 == "ajax:one")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_first_lookup_ends_the_wait_with_no_poll() {
+        let waited = wait(60, &[String::new()], Vec::new()).await;
+        let error = waited
+            .answer
+            .expect_err("no cookie at the start")
+            .to_string();
+        assert!(error.contains(STATUS_URL), "{error}");
+        assert!(waited.polls.is_empty(), "{:?}", waited.polls);
+    }
+
+    #[tokio::test]
+    async fn the_wait_goes_on_while_the_archive_is_pending() {
+        let lookups = [session("a"), session("b"), session("c")];
+        let script = vec![Ok(pending()), Ok(pending()), Ok(ready())];
+        let waited = wait(60, &lookups, script).await;
+        assert_eq!(waited.answer.expect("ready"), ARCHIVE_URL);
+        assert_eq!(waited.polls.len(), 3, "one poll per scripted answer");
+    }
+
+    #[tokio::test]
+    async fn a_failed_poll_ends_the_wait_after_that_poll() {
+        let lookups = [session("a"), session("b")];
+        let script = vec![
+            Err(anyhow::anyhow!("status returned HTTP 500")),
+            Ok(ready()),
+        ];
+        let waited = wait(60, &lookups, script).await;
+        let error = waited.answer.expect_err("the poll failed").to_string();
+        assert!(error.contains("HTTP 500"), "{error}");
+        assert_eq!(waited.polls.len(), 1, "no retry after a failed poll");
+    }
+
+    #[tokio::test]
+    async fn the_total_cap_ends_the_wait() {
+        let lookups = [session("a")];
+        let waited = wait(0, &lookups, vec![Ok(pending())]).await;
+        let error = waited.answer.expect_err("the cap passed").to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(waited.polls.is_empty(), "{:?}", waited.polls);
+    }
+
+    /// The cap is checked again before every poll, not once at the start: a
+    /// poll that runs past it ends the wait.
+    #[tokio::test]
+    async fn the_cap_is_rechecked_after_a_poll_that_runs_past_it() {
+        let lookups = [session("a"), session("b")];
+        let script = vec![Ok(pending()), Ok(ready())];
+        let takes = Duration::from_millis(1200);
+        let waited = wait_taking(1, &lookups, script, takes).await;
+        let error = waited.answer.expect_err("the cap passed").to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert_eq!(waited.polls.len(), 1, "one poll, then the cap");
+    }
+
+    // ─── the sleep never passes the cap (MIK-11462) ──────────────────────────
+    //
+    // These run on a paused tokio clock (start_paused): a sleep advances it by
+    // exactly its length, so each test reads the exact time the wait took.
+
+    /// A polling configuration: `cap` seconds in all, `delay` seconds between
+    /// polls (the backoff base and its maximum).
+    fn paced(cap: u64, delay: u64) -> LinkedinExportConfig {
+        LinkedinExportConfig {
+            poll_base_secs: delay,
+            poll_max_secs: delay,
+            max_wait_secs: cap,
+            ..LinkedinExportConfig::default()
+        }
+    }
+
+    /// Runs a wait on the paused clock and says how long it took.
+    async fn timed(
+        cfg: LinkedinExportConfig,
+        script: Vec<Result<ArchiveStatus>>,
+        poll_takes: Duration,
+    ) -> (Waited, Duration) {
+        let lookups = [session("a"), session("b"), session("c")];
+        let start = tokio::time::Instant::now();
+        let waited = wait_with(cfg, &lookups, script, poll_takes).await;
+        (waited, start.elapsed())
+    }
+
+    fn timed_out(waited: &Waited) -> bool {
+        waited
+            .answer
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains("timed out"))
+    }
+
+    /// A delay longer than the time left is cut to it: with a cap of 1 s and
+    /// delays of 5 s the wait ends at 1 s, after the one poll, not at 5 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_delay_longer_than_the_cap_is_cut_to_the_cap() {
+        let (waited, took) = timed(paced(1, 5), vec![Ok(pending())], Duration::ZERO).await;
+        assert!(timed_out(&waited), "{:?}", waited.answer);
+        assert_eq!(waited.polls.len(), 1);
+        assert_eq!(took, Duration::from_secs(1));
+    }
+
+    /// The cut uses the time left after the poll, not the time left before
+    /// it: a 0.5 s poll leaves 1.5 s of a 2 s cap, so the wait ends at 2 s.
+    #[tokio::test(start_paused = true)]
+    async fn the_cut_counts_the_time_the_poll_took() {
+        let (waited, took) =
+            timed(paced(2, 5), vec![Ok(pending())], Duration::from_millis(500)).await;
+        assert!(timed_out(&waited), "{:?}", waited.answer);
+        assert_eq!(waited.polls.len(), 1, "no poll after the cap");
+        assert_eq!(took, Duration::from_secs(2));
+    }
+
+    /// A delay that fits is slept whole: the cut is not a blanket zero.
+    #[tokio::test(start_paused = true)]
+    async fn a_delay_that_fits_is_slept_whole() {
+        let script = vec![Ok(pending()), Ok(ready())];
+        let (waited, took) = timed(paced(60, 1), script, Duration::ZERO).await;
+        assert_eq!(waited.answer.expect("ready"), ARCHIVE_URL);
+        assert_eq!(waited.polls.len(), 2);
+        assert_eq!(took, Duration::from_secs(1));
+    }
+
+    /// A poll that ends exactly at the cap, or past it, leaves nothing to
+    /// sleep: the wait ends where the poll did, with no further poll.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_that_uses_the_whole_cap_leaves_no_sleep() {
+        for takes in [Duration::from_millis(1000), Duration::from_millis(1500)] {
+            let (waited, took) = timed(paced(1, 5), vec![Ok(pending())], takes).await;
+            assert!(timed_out(&waited), "{takes:?}: {:?}", waited.answer);
+            assert_eq!(waited.polls.len(), 1, "{takes:?}");
+            assert_eq!(took, takes, "{takes:?}");
+        }
+    }
+
+    /// The status line promises a next poll only when the delay fits before
+    /// the cap: a delay equal to the time left, or longer, ends the wait.
+    #[test]
+    fn the_status_line_promises_a_poll_only_when_one_will_happen() {
+        let line = |delay: u64, remaining: u64| {
+            pending_line(
+                None,
+                Duration::from_secs(delay),
+                Duration::from_secs(remaining),
+                Duration::from_secs(7),
+            )
+        };
+        assert!(line(1, 5).contains("next poll in 1s"), "{}", line(1, 5));
+        for (delay, remaining) in [(5, 5), (5, 1), (5, 0)] {
+            let text = line(delay, remaining);
+            assert!(!text.contains("next poll in"), "{text}");
+            assert!(text.contains("archive pending"), "{text}");
         }
     }
 }
