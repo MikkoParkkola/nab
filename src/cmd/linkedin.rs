@@ -340,7 +340,7 @@ fn pending_line(
     remaining: Duration,
     elapsed: Duration,
 ) -> String {
-    let next = (delay < remaining).then(|| format!(" | next poll in {}s", delay.as_secs()));
+    let next = (delay <= remaining.max(delay)).then(|| format!(" | next poll in {}s", delay.as_secs()));
     format!(
         "⏳ {}{} ({} elapsed)",
         message.unwrap_or("archive pending"),
