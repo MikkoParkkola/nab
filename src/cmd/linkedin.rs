@@ -17,7 +17,12 @@
 
 use std::path::PathBuf;
 #[cfg(feature = "impersonate")]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+// The wait loop reads this clock for its cap, so a test with a paused tokio
+// clock (start_paused) controls it; in production it is the same monotonic
+// clock as std's (MIK-11462).
+#[cfg(feature = "impersonate")]
+use tokio::time::Instant;
 
 #[cfg(feature = "impersonate")]
 use anyhow::Context;
@@ -304,17 +309,44 @@ where
             ArchiveStatus::Ready { download_url } => return Ok(download_url),
             ArchiveStatus::Pending { message } => {
                 let delay = next_poll_delay(attempt, cfg.poll_base_secs, cfg.poll_max_secs);
+                // One reading of the clock for the time left and the time
+                // printed, taken after the poll.
+                let after = started.elapsed();
+                let remaining = total_cap.saturating_sub(after);
                 diag!(
-                    "⏳ {} | next poll in {}s ({} elapsed)",
-                    message.as_deref().unwrap_or("archive pending"),
-                    delay.as_secs(),
-                    fmt_elapsed(elapsed)
+                    "{}",
+                    pending_line(message.as_deref(), delay, remaining, after)
                 );
-                tokio::time::sleep(delay).await;
+                // Never sleep past the cap: the line above took time too, so
+                // the time left is read again right before the sleep. With
+                // nothing left the sleep is zero and the next turn ends the
+                // wait with the usual error (MIK-11462).
+                let left = total_cap.saturating_sub(started.elapsed());
+                tokio::time::sleep(delay.min(left)).await;
                 attempt = attempt.saturating_add(1);
             }
         }
     }
+}
+
+/// The status line of a pending archive: the message, and when the next poll
+/// is. The next poll is announced only when `delay` fits before the cap
+/// (`remaining` is the time left): a delay equal to what is left, or longer,
+/// ends the wait at the cap and no poll follows.
+#[cfg(feature = "impersonate")]
+fn pending_line(
+    message: Option<&str>,
+    delay: Duration,
+    remaining: Duration,
+    elapsed: Duration,
+) -> String {
+    let next = (delay < remaining).then(|| format!(" | next poll in {}s", delay.as_secs()));
+    format!(
+        "⏳ {}{} ({} elapsed)",
+        message.unwrap_or("archive pending"),
+        next.unwrap_or_default(),
+        fmt_elapsed(elapsed)
+    )
 }
 
 #[cfg(feature = "impersonate")]
@@ -566,6 +598,16 @@ mod tests {
         script: Vec<Result<ArchiveStatus>>,
         poll_takes: Duration,
     ) -> Waited {
+        wait_with(quick(cap), lookups, script, poll_takes).await
+    }
+
+    /// [`wait_taking`] with the whole polling configuration given.
+    async fn wait_with(
+        cfg: LinkedinExportConfig,
+        lookups: &[String],
+        script: Vec<Result<ArchiveStatus>>,
+        poll_takes: Duration,
+    ) -> Waited {
         let answers = std::cell::RefCell::new(std::collections::VecDeque::from(lookups.to_vec()));
         let asked = std::cell::RefCell::new(Vec::new());
         let polls = std::cell::RefCell::new(Vec::new());
@@ -575,7 +617,7 @@ mod tests {
             wait_for_ready_with(
                 Some("chrome"),
                 STATUS_URL,
-                &quick(cap),
+                &cfg,
                 |url: &str, browser: Option<&str>| {
                     asked
                         .borrow_mut()
@@ -684,5 +726,104 @@ mod tests {
         let error = waited.answer.expect_err("the cap passed").to_string();
         assert!(error.contains("timed out"), "{error}");
         assert_eq!(waited.polls.len(), 1, "one poll, then the cap");
+    }
+
+    // ─── the sleep never passes the cap (MIK-11462) ──────────────────────────
+    //
+    // These run on a paused tokio clock (start_paused): a sleep advances it by
+    // exactly its length, so each test reads the exact time the wait took.
+
+    /// A polling configuration: `cap` seconds in all, `delay` seconds between
+    /// polls (the backoff base and its maximum).
+    fn paced(cap: u64, delay: u64) -> LinkedinExportConfig {
+        LinkedinExportConfig {
+            poll_base_secs: delay,
+            poll_max_secs: delay,
+            max_wait_secs: cap,
+            ..LinkedinExportConfig::default()
+        }
+    }
+
+    /// Runs a wait on the paused clock and says how long it took.
+    async fn timed(
+        cfg: LinkedinExportConfig,
+        script: Vec<Result<ArchiveStatus>>,
+        poll_takes: Duration,
+    ) -> (Waited, Duration) {
+        let lookups = [session("a"), session("b"), session("c")];
+        let start = tokio::time::Instant::now();
+        let waited = wait_with(cfg, &lookups, script, poll_takes).await;
+        (waited, start.elapsed())
+    }
+
+    fn timed_out(waited: &Waited) -> bool {
+        waited
+            .answer
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.to_string().contains("timed out"))
+    }
+
+    /// A delay longer than the time left is cut to it: with a cap of 1 s and
+    /// delays of 5 s the wait ends at 1 s, after the one poll, not at 5 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_delay_longer_than_the_cap_is_cut_to_the_cap() {
+        let (waited, took) = timed(paced(1, 5), vec![Ok(pending())], Duration::ZERO).await;
+        assert!(timed_out(&waited), "{:?}", waited.answer);
+        assert_eq!(waited.polls.len(), 1);
+        assert_eq!(took, Duration::from_secs(1));
+    }
+
+    /// The cut uses the time left after the poll, not the time left before
+    /// it: a 0.5 s poll leaves 1.5 s of a 2 s cap, so the wait ends at 2 s.
+    #[tokio::test(start_paused = true)]
+    async fn the_cut_counts_the_time_the_poll_took() {
+        let (waited, took) =
+            timed(paced(2, 5), vec![Ok(pending())], Duration::from_millis(500)).await;
+        assert!(timed_out(&waited), "{:?}", waited.answer);
+        assert_eq!(waited.polls.len(), 1, "no poll after the cap");
+        assert_eq!(took, Duration::from_secs(2));
+    }
+
+    /// A delay that fits is slept whole: the cut is not a blanket zero.
+    #[tokio::test(start_paused = true)]
+    async fn a_delay_that_fits_is_slept_whole() {
+        let script = vec![Ok(pending()), Ok(ready())];
+        let (waited, took) = timed(paced(60, 1), script, Duration::ZERO).await;
+        assert_eq!(waited.answer.expect("ready"), ARCHIVE_URL);
+        assert_eq!(waited.polls.len(), 2);
+        assert_eq!(took, Duration::from_secs(1));
+    }
+
+    /// A poll that ends exactly at the cap, or past it, leaves nothing to
+    /// sleep: the wait ends where the poll did, with no further poll.
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_that_uses_the_whole_cap_leaves_no_sleep() {
+        for takes in [Duration::from_millis(1000), Duration::from_millis(1500)] {
+            let (waited, took) = timed(paced(1, 5), vec![Ok(pending())], takes).await;
+            assert!(timed_out(&waited), "{takes:?}: {:?}", waited.answer);
+            assert_eq!(waited.polls.len(), 1, "{takes:?}");
+            assert_eq!(took, takes, "{takes:?}");
+        }
+    }
+
+    /// The status line promises a next poll only when the delay fits before
+    /// the cap: a delay equal to the time left, or longer, ends the wait.
+    #[test]
+    fn the_status_line_promises_a_poll_only_when_one_will_happen() {
+        let line = |delay: u64, remaining: u64| {
+            pending_line(
+                None,
+                Duration::from_secs(delay),
+                Duration::from_secs(remaining),
+                Duration::from_secs(7),
+            )
+        };
+        assert!(line(1, 5).contains("next poll in 1s"), "{}", line(1, 5));
+        for (delay, remaining) in [(5, 5), (5, 1), (5, 0)] {
+            let text = line(delay, remaining);
+            assert!(!text.contains("next poll in"), "{text}");
+            assert!(text.contains("archive pending"), "{text}");
+        }
     }
 }
