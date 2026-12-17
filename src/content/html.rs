@@ -196,20 +196,16 @@ fn lookalike_link_notices(html: &str, document_url: Option<&str>) -> Vec<String>
         // The rule of the `--links` list (`listed_destination` in
         // src/cmd/output.rs): the destination is read in the form a browser
         // follows (ASCII tab, LF and CR dropped anywhere, leading and trailing
-        // controls and spaces trimmed); one that still holds a control or
-        // bidirectional-override character, `javascript:` in any letter case,
-        // `#...` and a repeat are left out.
+        // controls and spaces trimmed); `javascript:` in any letter case,
+        // `#...` and a repeat are left out. The list also leaves out a
+        // destination that still holds a control or bidirectional character
+        // (it cannot print one safely); this warning does not, so a link the
+        // list cannot print still gets the warning a plain fetch always gave.
         let url: String = href
             .chars()
             .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
             .collect();
         let url = url.trim_matches(|c: char| c <= ' ');
-        if url.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-        }) {
-            continue;
-        }
         let script = url
             .as_bytes()
             .get(.."javascript:".len())

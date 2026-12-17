@@ -58,10 +58,17 @@ fn followed_form(href: &str) -> String {
 }
 
 /// A character a list row must not carry: a control character (line breaks and
-/// terminal escapes included) or a bidirectional override or isolate.
+/// terminal escapes included), a Unicode line or paragraph separator, or a
+/// bidirectional control (the Unicode `Bidi_Control` set: the Arabic letter
+/// mark, the left-to-right and right-to-left marks, the embeddings, overrides
+/// and isolates).
 fn is_unprintable(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}' | '\u{2029}'
+        )
+        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// The first failed write to stdout, kept for `run_cli` to report. Later output
@@ -251,7 +258,9 @@ fn collect_anchors(document: &Html, seen: &mut HashSet<String>, links: &mut Vec<
 /// `<url>` links (the parser resolves reference definitions), and the raw HTML
 /// anchors the body carries, as the HTML list always found them. A link written
 /// inside an image description is not clickable and is left out; a link that
-/// wraps a whole image is listed with the image's alt text as its label.
+/// wraps a whole image is listed with the image's alt text as its label. A link
+/// is listed, and its destination counted as seen, when it closes, so a raw
+/// anchor inside a Markdown link comes before that link.
 fn markdown_links(markdown: &str) -> Vec<(String, String)> {
     use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 
@@ -356,7 +365,7 @@ fn inline_anchor(
     }
     let is_anchor_start = tag.len() > 2
         && tag.as_bytes()[..2].eq_ignore_ascii_case(b"<a")
-        && tag.as_bytes()[2].is_ascii_whitespace();
+        && (tag.as_bytes()[2].is_ascii_whitespace() || matches!(tag.as_bytes()[2], b'>' | b'/'));
     if is_anchor_start {
         finish_raw_anchor(raw, seen, links);
         let fragment = format!("{tag}</a>");

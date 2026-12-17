@@ -146,10 +146,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trailing control characters and spaces are trimmed, so a link hidden by
   whitespace is listed and gets the lookalike-host warning, and `JavaScript:`
   in any letter case and `java<TAB>script:` are left out (only the lower-case
-  spelling was). A label is one clean line (no line break, control or
-  bidirectional-override character), and a link whose destination still has
-  such a character is not listed, for HTML pages as well as Markdown
-  (MIK-11429).
+  spelling was). A label is one clean line (no line break, control,
+  line-separator or bidirectional character), and a link whose destination
+  still has such a character is not listed, for HTML pages as well as Markdown
+  (the page warning about a lookalike host is still given for it) (MIK-11429).
 - **Library:** `nab::fetch_bridge::FetchClient` (the JavaScript `fetch()` of
   `nab spa`) now sends its cookie header only to requests on its base URL's
   origin, on every redirect hop. A client built with no base URL, or one that
