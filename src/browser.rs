@@ -307,6 +307,50 @@ impl Drop for TaskGuard {
     }
 }
 
+/// A tab the login opened and may have to give up.
+#[cfg(feature = "browser")]
+trait TabClose: Send + 'static {
+    fn close_tab(self) -> impl std::future::Future<Output = ()> + Send;
+}
+
+#[cfg(feature = "browser")]
+impl TabClose for chromiumoxide::Page {
+    async fn close_tab(self) {
+        // Best effort: the tab may already be gone with its browser.
+        let _ = self.close().await;
+    }
+}
+
+/// Closes the tab a login opened when the login future is dropped (a
+/// cancelled call, a timeout) while the tab's Fetch interception is armed:
+/// the listener that settles its paused requests dies with the future, so
+/// the tab would hang every request. Closing the tab ends the interception.
+/// The finished and failed paths settle the tab themselves and disarm it.
+/// Drop cannot await, so the close is spawned; with no runtime to spawn on
+/// (shutdown) it is skipped.
+#[cfg(feature = "browser")]
+struct TabGuard<T: TabClose>(Option<T>);
+
+#[cfg(feature = "browser")]
+impl<T: TabClose> TabGuard<T> {
+    fn new(tab: T) -> Self {
+        Self(Some(tab))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(feature = "browser")]
+impl<T: TabClose> Drop for TabGuard<T> {
+    fn drop(&mut self) {
+        if let (Some(tab), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            runtime.spawn(tab.close_tab());
+        }
+    }
+}
+
 /// Whether a refused request fails the login. A document navigation, a request
 /// with a body and any non-GET/HEAD request do; a bodyless subresource GET
 /// (an image, a script) is only blocked, so a stray beacon does not end it.
@@ -657,7 +701,17 @@ impl BrowserLogin {
             // the login origin and returns is refused at its first hop.
             guard.arm_credentials(url);
         }
+        // A tab in the user's own browser: if this future is dropped from here
+        // on, the tab is closed (a confined login's context is disposed with
+        // its connection instead).
+        let mut tab = confined.is_none().then(|| TabGuard::new(page.clone()));
+        let settle_tab = |tab: &mut Option<TabGuard<chromiumoxide::Page>>| {
+            if let Some(tab) = tab {
+                tab.disarm();
+            }
+        };
         if let Err(err) = goto_guarded(&page, &guard, url).await {
+            settle_tab(&mut tab);
             let _ = page.close().await;
             return Err(err);
         }
@@ -667,6 +721,7 @@ impl BrowserLogin {
         // with the person at this headed browser. On failure the tab is
         // closed, which also ends the Fetch guard's listener.
         if let Err(err) = bounded_navigation(page.wait_for_navigation(), PAGE_LOAD_TIMEOUT).await {
+            settle_tab(&mut tab);
             let _ = page.close().await;
             return Err(err.context("Failed to navigate to login page"));
         }
@@ -683,6 +738,8 @@ impl BrowserLogin {
                 .map(|()| cookies),
             Err(err) => Err(err),
         };
+        // Settled below: kept open (success) or closed (error).
+        settle_tab(&mut tab);
         match finished {
             Ok(cookies) => Ok(cookies),
             Err(err) => {
