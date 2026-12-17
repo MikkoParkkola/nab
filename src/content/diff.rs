@@ -295,11 +295,13 @@ fn emit_gap_sections(
 
 /// Collect up to one preceding unchanged paragraph as context.
 fn context_lines(old: &[String], new: &[String], oi: usize, ni: usize) -> Vec<String> {
+    // `oi` and `ni` run past the shorter side when one gap is longer than the
+    // other, so the lookups are checked.
     let mut ctx = Vec::new();
-    if oi > 0 {
-        ctx.push(old[oi - 1].clone());
-    } else if ni > 0 {
-        ctx.push(new[ni - 1].clone());
+    if let Some(paragraph) = oi.checked_sub(1).and_then(|i| old.get(i)) {
+        ctx.push(paragraph.clone());
+    } else if let Some(paragraph) = ni.checked_sub(1).and_then(|i| new.get(i)) {
+        ctx.push(paragraph.clone());
     }
     ctx
 }
