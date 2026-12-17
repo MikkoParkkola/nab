@@ -88,8 +88,11 @@ document.addEventListener('submit', (e) => note('submit', e.target.id), true);
 // What was typed where, recorded before any navigation replaces the page:
 // every write into a username or a password field reports the field's id.
 document.addEventListener('input', (e) => {
-  if (e.target.type === 'password') { note('password-input', e.target.id); }
-  else if (e.target.name === 'username') { note('username-input', e.target.id); }
+  // A write reports `-input`; the fill's cleanup, which empties a field, reports
+  // `-cleared` (it empties both fields, written or not).
+  const what = e.target.type === 'password' ? 'password'
+    : e.target.name === 'username' ? 'username' : null;
+  if (what) { note(what + (e.target.value === '' ? '-cleared' : '-input'), e.target.id); }
 }, true);
 </script>
 </body></html>"#;
@@ -181,8 +184,11 @@ document.addEventListener('click', (e) => {
   if (button) { note('click', button.id); }
 }, true);
 document.addEventListener('input', (e) => {
-  if (e.target.type === 'password') { note('password-input', e.target.id); }
-  else if (e.target.name === 'username') { note('username-input', e.target.id); }
+  // A write reports `-input`; the fill's cleanup, which empties a field, reports
+  // `-cleared` (it empties both fields, written or not).
+  const what = e.target.type === 'password' ? 'password'
+    : e.target.name === 'username' ? 'username' : null;
+  if (what) { note(what + (e.target.value === '' ? '-cleared' : '-input'), e.target.id); }
 }, true);
 document.getElementById('a-user').addEventListener('input', () =>
   document.getElementById('a-pass').setAttribute('form', 'other'));
@@ -615,16 +621,22 @@ where
         posts_in(&requests).is_empty(),
         "/login-shift: {requests:#?}"
     );
-    // Two input events on the username, both of the fill: the write (the
-    // trigger of the page's handler) and the cleanup that empties it again.
+    // The username was written once (the trigger of the page's handler) and
+    // emptied once by the cleanup; the password was never written (the cleanup
+    // empties it too, which the page reports as a clearing, not a write).
     assert_eq!(
         ids_of_kind(&requests, "username-input"),
-        ["a-user", "a-user"],
-        "the write and the clearing: /login-shift"
+        ["a-user"],
+        "the trigger: /login-shift"
+    );
+    assert_eq!(
+        ids_of_kind(&requests, "username-cleared"),
+        ["a-user"],
+        "the cleanup: /login-shift"
     );
     assert!(
         ids_of_kind(&requests, "password-input").is_empty(),
-        "/login-shift"
+        "/login-shift: {requests:#?}"
     );
 
     // 3. The submit button is enabled only by the username input: a login.
