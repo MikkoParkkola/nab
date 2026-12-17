@@ -109,8 +109,9 @@ async fn attempt(
     Ok((flow, result))
 }
 
-/// What a finished login says, in order. A rejected login fails here first:
-/// `save` is not run and no success line is produced for it.
+/// Runs the save step, then says what a finished login says, in order. A
+/// rejected login fails first: `save` is not run and no success line is
+/// produced for it.
 fn login_report(
     result: &nab::LoginResult,
     save: Option<impl FnOnce() -> Result<()>>,
@@ -202,12 +203,21 @@ mod tests {
 
         let lines = login_report(&result(true, "Authenticated"), Some(save)).expect("accepted");
         assert!(saved.get());
-        assert_eq!(lines[0], "✅ Session saved");
-        assert!(lines.iter().any(|l| l.contains("Login successful!")));
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("https://site.example/home"))
-        );
+        let success = [
+            "\n✅ Login successful!",
+            "   Final URL: https://site.example/home",
+        ];
+        assert_eq!(lines, ["✅ Session saved", success[0], success[1]]);
+
+        // Without --save-session nothing is saved and no saved line appears.
+        let none: Option<fn() -> Result<()>> = None;
+        let lines = login_report(&result(true, "Authenticated"), none).expect("accepted");
+        assert_eq!(lines, success);
+
+        // A save that fails fails the command: no success report follows it.
+        let failing = || -> Result<()> { anyhow::bail!("disk full") };
+        let error = login_report(&result(true, "Authenticated"), Some(failing))
+            .expect_err("a failed save must fail");
+        assert!(error.to_string().contains("disk full"), "{error}");
     }
 }
