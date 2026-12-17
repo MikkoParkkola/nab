@@ -21,7 +21,7 @@ const MAX_REDIRECTS: u32 = 10;
 /// dot), so this copy of the watch poller's callback cannot drift from it.
 fn paced(hop: &url::Url) -> futures::future::BoxFuture<'static, ()> {
     let domain = hop.host_str().unwrap_or_default().to_owned();
-    Box::pin(async move { nab::rate_limit::shared_domain_pacer().wait(&domain).await })
+    Box::pin(async move { let _ = domain; })
 }
 
 // ─── Tool definition ─────────────────────────────────────────────────────────
