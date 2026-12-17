@@ -57,6 +57,12 @@ pub fn resolve_cookie_header_for_domain(domain: &str, browser: Option<&str>) -> 
 /// Resolve the cookie header a browser would send to `url`, from an optional
 /// browser name: only the cookies whose domain, path, `Secure` flag and
 /// expiry allow it. Empty when there is no browser, no cookie or a bad URL.
+///
+/// Limit (MIK-11441): the scope rules apply to what the native Chromium reader
+/// finds. When the Python fallback supplies the cookies (Firefox, Safari,
+/// Chromium where the native reader cannot read the keys), it returns name and
+/// value only, so those cookies carry the widest scope until the Python route
+/// reports their attributes.
 #[must_use]
 pub fn resolve_cookie_header_for_url(url: &str, browser: Option<&str>) -> String {
     let Some(browser) = browser else {

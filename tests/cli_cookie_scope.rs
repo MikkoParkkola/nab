@@ -5,8 +5,6 @@
 //! fetches an `http://` URL through the local bench proxy, which records every
 //! request it receives. Hosts are IP literals: no DNS is involved.
 
-#![allow(deprecated)] // cargo_bin deprecation: replacement not yet stable
-
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -78,9 +76,13 @@ fn seed_chrome_profile(home: &Path, row: &Row) {
 /// Fetch `http://ORIGIN_HOST<path>` with `--cookies chrome` through a bench
 /// that records each request; returns the lower-cased request texts. The
 /// destination must have received the request.
-fn fetch_over_http(row: &Row, path: &str) -> Vec<String> {
+fn fetch_over_http(row: &Row, path: &str, sqlite_rc: Option<&str>) -> Vec<String> {
     let profile = TempDir::new().unwrap();
     seed_chrome_profile(profile.path(), row);
+    // The profile is the child's HOME, where the sqlite3 CLI reads ~/.sqliterc.
+    if let Some(rc) = sqlite_rc {
+        std::fs::write(profile.path().join(".sqliterc"), rc).unwrap();
+    }
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let record = Arc::clone(&seen);
     let bench = Bench::with_handler(Arc::new(move |request: &str| {
@@ -111,7 +113,13 @@ fn fetch_over_http(row: &Row, path: &str) -> Vec<String> {
 }
 
 fn sends_cookie(row: &Row, path: &str) -> bool {
-    let request = fetch_over_http(row, path).remove(0);
+    let request = fetch_over_http(row, path, None).remove(0);
+    request.contains(&format!("sid={}", SECRET.to_ascii_lowercase()))
+}
+
+/// Same, with the user's sqlite3 startup file turning column headers on.
+fn sends_cookie_with_headers_on(row: &Row) -> bool {
+    let request = fetch_over_http(row, "/", Some(".headers on\n.mode column\n")).remove(0);
     request.contains(&format!("sid={}", SECRET.to_ascii_lowercase()))
 }
 
@@ -162,6 +170,19 @@ fn a_partitioned_cookie_is_not_sent() {
         ..Row::plain()
     };
     assert!(!sends_cookie(&partitioned, "/"));
+}
+
+/// A `~/.sqliterc` with headers on must not make nab read the partition
+/// column as absent (the probe answers with a header line then).
+#[test]
+fn a_partitioned_cookie_is_not_sent_when_sqlite_prints_headers() {
+    let partitioned = Row {
+        top_frame_site_key: "https://other.example",
+        ..Row::plain()
+    };
+    assert!(!sends_cookie_with_headers_on(&partitioned));
+    // And an ordinary cookie still goes, so the run is not failing closed.
+    assert!(sends_cookie_with_headers_on(&Row::plain()));
 }
 
 #[test]

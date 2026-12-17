@@ -578,45 +578,49 @@ except Exception as e:
     }
 
     /// The source's cookies for `url`'s host, before the scope rules apply.
-    /// The fallback rules are those of [`Self::get_cookies`].
+    /// Whether the Python read may stand in for the native one is decided by
+    /// [`python_may_stand_in`].
     fn scoped_cookies(
         self,
         url: &url::Url,
         interaction: KeychainInteraction,
     ) -> Result<Vec<ScopedCookie>> {
         let host = url.host_str().unwrap_or_default();
-        let native = self.scoped_native(host, interaction);
+        let native = self.scoped_native(url, interaction);
+        let rows = match &native {
+            Ok(read) => NativeRows::Read {
+                usable: read.usable,
+                seen: read.seen,
+                undecryptable: read.undecryptable,
+            },
+            Err(_) => NativeRows::Failed,
+        };
         let fallback_allowed = !self.native_cookie_result_is_authoritative()
             && interaction != KeychainInteraction::Never;
-        match native {
-            // The database held cookies for the host: whatever the scope rules
-            // leave of them is the answer, never a second, unscoped read.
-            Ok((cookies, seen)) if seen > 0 || !cookies.is_empty() => Ok(cookies),
-            Ok(_) if !fallback_allowed => Ok(Vec::new()),
-            Err(error) if !fallback_allowed => Err(error),
-            Ok(_) | Err(_) => Ok(self
-                .get_cookies_via_python(host)?
-                .into_iter()
-                .map(|(name, value)| ScopedCookie {
-                    name,
-                    value,
-                    host_key: host.to_owned(),
-                    path: "/".to_owned(),
-                    expires_utc: 0,
-                    is_secure: false,
-                    creation_utc: 0,
-                })
-                .collect()),
+        if !python_may_stand_in(rows, fallback_allowed) {
+            return native.map(|read| read.cookies);
         }
+        Ok(self
+            .get_cookies_via_python(host)?
+            .into_iter()
+            .map(|(name, value)| ScopedCookie {
+                name,
+                value,
+                host_key: host.to_owned(),
+                path: "/".to_owned(),
+                expires_utc: 0,
+                is_secure: false,
+                creation_utc: 0,
+            })
+            .collect())
     }
 
-    /// Native extraction with each cookie's scope, and how many rows the
-    /// database held for the host.
-    fn scoped_native(
-        self,
-        domain: &str,
-        interaction: KeychainInteraction,
-    ) -> Result<(Vec<ScopedCookie>, usize)> {
+    /// Native extraction with each cookie's scope, over the browser's profiles
+    /// in order, until one holds a cookie that may be sent to `url`. The rows
+    /// seen and the rows that could not be decrypted add up over the profiles
+    /// read.
+    fn scoped_native(self, url: &url::Url, interaction: KeychainInteraction) -> Result<ScopedRead> {
+        let domain = url.host_str().unwrap_or_default();
         let cookie_paths = self.cookie_paths();
         let existing_paths = cookie_paths
             .iter()
@@ -628,13 +632,31 @@ except Exception as e:
                 "Cookie database not found in candidates: {:?}",
                 cookie_paths
             );
-            return Ok((Vec::new(), 0));
+            return Ok(ScopedRead::default());
         }
-        load_first_usable_cookie_store(
-            &existing_paths,
-            |cookie_path| self.scoped_native_from_path(domain, interaction, cookie_path),
-            |(_, seen): &(Vec<ScopedCookie>, usize)| *seen == 0,
-        )
+        let now = scope::now_utc();
+        let mut total = ScopedRead::default();
+        let mut first_error = None;
+        for cookie_path in &existing_paths {
+            match self.scoped_native_from_path(domain, interaction, cookie_path) {
+                Ok(read) => {
+                    total.seen += read.seen;
+                    total.undecryptable += read.undecryptable;
+                    if !scope::eligible(&read.cookies, url, now).is_empty() {
+                        total.cookies = read.cookies;
+                        total.usable = true;
+                        return Ok(total);
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) if total.seen == 0 => Err(error),
+            _ => Ok(total),
+        }
     }
 
     fn scoped_native_from_path(
@@ -642,7 +664,7 @@ except Exception as e:
         domain: &str,
         interaction: KeychainInteraction,
         cookie_path: &std::path::Path,
-    ) -> Result<(Vec<ScopedCookie>, usize)> {
+    ) -> Result<ScopedRead> {
         let temp_db = copy_db_to_temp(cookie_path)?;
         let extraction = (|| {
             let (rows, seen) = query_cookie_db_scoped(&temp_db, domain)?;
@@ -659,13 +681,22 @@ except Exception as e:
         }
         let (domain_tag, rows, seen) = extraction?;
         if rows.is_empty() {
-            return Ok((Vec::new(), seen));
+            return Ok(ScopedRead {
+                seen,
+                ..ScopedRead::default()
+            });
         }
         let key = load_cookie_key_if_needed(domain_tag.is_some(), interaction, || {
             self.get_keychain_key_with_interaction(interaction)
         })?;
-        let cookies = decrypt_scoped_rows(rows, key.as_deref(), domain_tag.unwrap_or(false));
-        Ok((cookies, seen))
+        let (cookies, undecryptable) =
+            decrypt_scoped_rows(rows, key.as_deref(), domain_tag.unwrap_or(false));
+        Ok(ScopedRead {
+            cookies,
+            seen,
+            undecryptable,
+            usable: false,
+        })
     }
 
     /// Extract cookies for a domain as faithful Playwright `storage_state`
@@ -765,6 +796,51 @@ except Exception as e:
         })?;
         let cookies = decrypt_rich_rows(rows, key.as_deref(), domain_tag.unwrap_or(false));
         Ok(cookies)
+    }
+}
+
+/// What the native Chromium read found for one URL.
+#[derive(Default)]
+struct ScopedRead {
+    cookies: Vec<ScopedCookie>,
+    /// Rows the databases held for the host, before any rule dropped one.
+    seen: usize,
+    /// Rows that could not be decrypted (no key, a failed decrypt).
+    undecryptable: usize,
+    /// Whether `cookies` holds one that may be sent to the URL.
+    usable: bool,
+}
+
+/// The native read, as the fallback rule sees it.
+#[derive(Clone, Copy)]
+enum NativeRows {
+    Failed,
+    Read {
+        usable: bool,
+        seen: usize,
+        undecryptable: usize,
+    },
+}
+
+/// Whether the unscoped Python read may stand in for the native one.
+///
+/// Never when the native read found a cookie to send, nor when no fallback is
+/// allowed. A failed native read falls back. When the native read worked but
+/// found nothing to send, the Python read stands in only if there was nothing
+/// to read (no row for the host) or some row could not be decrypted (no key on
+/// this platform): never when the scope and partition rules dropped every row,
+/// which a second, unscoped read would undo.
+fn python_may_stand_in(native: NativeRows, fallback_allowed: bool) -> bool {
+    if !fallback_allowed {
+        return false;
+    }
+    match native {
+        NativeRows::Failed => true,
+        NativeRows::Read {
+            usable,
+            seen,
+            undecryptable,
+        } => !usable && (seen == 0 || undecryptable > 0),
     }
 }
 

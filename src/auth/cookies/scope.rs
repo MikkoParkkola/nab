@@ -56,19 +56,16 @@ fn host_matches(host_key: &str, host: &str, is_ip: bool) -> bool {
     }
 }
 
+/// A path as the rules read it: an empty path is the root.
+fn normalized_path(path: &str) -> &str {
+    if path.is_empty() { "/" } else { path }
+}
+
 /// RFC 6265 section 5.1.4: the request path is the cookie path, or lies under
 /// it at a `/` boundary.
 fn path_matches(cookie_path: &str, request_path: &str) -> bool {
-    let cookie_path = if cookie_path.is_empty() {
-        "/"
-    } else {
-        cookie_path
-    };
-    let request_path = if request_path.is_empty() {
-        "/"
-    } else {
-        request_path
-    };
+    let cookie_path = normalized_path(cookie_path);
+    let request_path = normalized_path(request_path);
     request_path == cookie_path
         || (request_path.starts_with(cookie_path)
             && (cookie_path.ends_with('/') || request_path[cookie_path.len()..].starts_with('/')))
@@ -86,9 +83,9 @@ pub(super) fn eligible<'a>(
         .filter(|cookie| cookie.matches(url, now))
         .collect();
     matching.sort_by(|a, b| {
-        b.path
+        normalized_path(&b.path)
             .len()
-            .cmp(&a.path.len())
+            .cmp(&normalized_path(&a.path).len())
             .then(a.creation_utc.cmp(&b.creation_utc))
     });
     matching
@@ -222,6 +219,17 @@ mod tests {
             NOW,
         );
         assert_eq!(header, "sid=v");
+    }
+
+    #[test]
+    fn an_empty_path_orders_as_the_root() {
+        let mut empty = cookie("example.com", "");
+        empty.value = "first".into();
+        let mut root = cookie("example.com", "/");
+        root.value = "second".into();
+        root.creation_utc = 2;
+        let header = header_for(&[root, empty], &"http://example.com/".parse().unwrap(), NOW);
+        assert_eq!(header, "sid=first; sid=second");
     }
 
     #[test]

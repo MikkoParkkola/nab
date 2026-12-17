@@ -104,8 +104,10 @@ pub fn non_empty(s: &str) -> Option<&str> {
 ///
 /// Convenience wrapper combining [`resolve_browser_name`] and
 /// `resolve_cookie_header_for_url`. The header holds only the cookies a
-/// browser would send to that URL. Returns an empty string when cookies are
-/// disabled or unavailable.
+/// browser would send to that URL (cookies from the Python fallback, used for
+/// Firefox and Safari, carry the widest scope: see
+/// `nab::util::resolve_cookie_header_for_url`). Returns an empty string when
+/// cookies are disabled or unavailable.
 pub fn resolve_cookie_header(cookies: &str, url: &str) -> String {
     let browser = resolve_browser_name(cookies);
     nab::util::resolve_cookie_header_for_url(url, browser.as_deref())

@@ -162,20 +162,36 @@ pub(super) struct ScopedRow {
 }
 
 /// Whether the `cookies` table has the partition column (`top_frame_site_key`,
-/// Chromium 100 and later): older schemas have none.
+/// Chromium 100 and later): older schemas have none. The `sqlite3` CLI runs
+/// with its startup file's output settings overridden (`-noheader -list`), and
+/// any answer but exactly "1" or nothing is an error, never "column absent":
+/// a misread here would send partitioned cookies.
 fn has_partition_column(temp_db: &std::path::Path) -> Result<bool> {
     let db_str = temp_db
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Invalid temp database path"))?;
     let output = Command::new("sqlite3")
         .args([
+            "-batch",
+            "-noheader",
+            "-list",
             db_str,
             "SELECT 1 FROM pragma_table_info('cookies') WHERE name = 'top_frame_site_key';",
         ])
         .output()
         .context("Failed to inspect the cookie table")?;
     ensure_sqlite_query_succeeded(output.status.success(), &output.stderr, "cookie schema")?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim() == "1")
+    parse_partition_probe(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Read the partition probe's answer: "1" when the column exists, nothing when
+/// it does not. Anything else (a header, a changed output mode) is an error.
+fn parse_partition_probe(stdout: &str) -> Result<bool> {
+    match stdout.trim() {
+        "1" => Ok(true),
+        "" => Ok(false),
+        other => anyhow::bail!("Unexpected answer from the cookie schema probe: {other:?}"),
+    }
 }
 
 /// Like [`query_cookie_db`] but selects the scope columns. Also returns how many
@@ -202,7 +218,15 @@ pub(super) fn query_cookie_db_scoped(
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Invalid temp database path"))?;
     let output = Command::new("sqlite3")
-        .args(["-separator", "\t", temp_db_str, &query])
+        .args([
+            "-batch",
+            "-noheader",
+            "-list",
+            "-separator",
+            "\t",
+            temp_db_str,
+            &query,
+        ])
         .output()
         .context("Failed to query cookie database")?;
     ensure_sqlite_query_succeeded(output.status.success(), &output.stderr, "scoped cookie")?;
@@ -478,16 +502,19 @@ pub(super) fn decrypt_rich_rows(
     cookies
 }
 
-/// Decrypt scoped rows into cookies, never collapsing by name. Mirrors
+/// Decrypt scoped rows into cookies, never collapsing by name, and count the
+/// rows that could not be decrypted (no key, a failed decrypt): the caller
+/// decides from that whether another reader may stand in. Mirrors
 /// [`decrypt_rows`] (plaintext as-is, encrypted needs `key`, the domain tag is
 /// stripped when present).
 pub(super) fn decrypt_scoped_rows(
     rows: Vec<ScopedRow>,
     key: Option<&[u8]>,
     has_domain_tag: bool,
-) -> Vec<super::scope::ScopedCookie> {
+) -> (Vec<super::scope::ScopedCookie>, usize) {
     let mut cookies = Vec::with_capacity(rows.len());
     let mut keyless = 0_usize;
+    let mut undecryptable = 0_usize;
     for row in rows {
         let value = if !row.value.is_empty() {
             row.value
@@ -498,6 +525,7 @@ pub(super) fn decrypt_scoped_rows(
                 Ok(plain) => plain,
                 Err(e) => {
                     warn!("A cookie failed to decrypt: {e}");
+                    undecryptable += 1;
                     continue;
                 }
             }
@@ -516,7 +544,7 @@ pub(super) fn decrypt_scoped_rows(
         });
     }
     warn_keyless_rows(keyless);
-    cookies
+    (cookies, undecryptable + keyless)
 }
 
 /// Query the schema version of `temp_db` and return whether domain tags are present.
@@ -565,6 +593,32 @@ mod tests {
             parse_schema_version_output(true, b"24\n", b"").expect("valid schema version"),
             24
         );
+    }
+
+    #[test]
+    fn partition_probe_reads_only_the_two_expected_answers() {
+        assert!(parse_partition_probe("1\n").unwrap());
+        assert!(!parse_partition_probe("").unwrap());
+        // A header line (a startup file turning headers on) is not "absent".
+        assert!(parse_partition_probe("1\n1\n").is_err());
+        assert!(parse_partition_probe("column\n").is_err());
+    }
+
+    #[test]
+    fn scoped_rows_drop_what_cannot_be_sent_and_count_what_was_seen() {
+        let stdout = "ok\tv\t\t.h\t/\t0\t0\t5\t\n\
+                      part\tv\t\t.h\t/\t0\t0\t5\thttps://top.example\n\
+                      flag\tv\t\t.h\t/\t0\t7\t5\t\n\
+                      exp\tv\t\t.h\t/\tx\t0\t5\t\n\
+                      neg\tv\t\t.h\t/\t-1\t0\t5\t\n\
+                      made\tv\t\t.h\t/\t0\t0\tz\t\n\
+                      short\tv\t\t.h\t/\n";
+        let (rows, seen) = parse_scoped_rows(stdout);
+        assert_eq!(seen, 7);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "ok");
+        assert!(!rows[0].is_secure);
+        assert_eq!(rows[0].creation_utc, 5);
     }
 
     #[test]
