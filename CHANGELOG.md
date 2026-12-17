@@ -139,6 +139,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   out, and the Netscape file now carries each row's real domain flag, path,
   Secure, expiry and `#HttpOnly_` prefix; two cookies of one name on different
   paths both stay. Firefox and Safari fidelity is not tested in CI (MIK-11441).
+- Reading browser cookies no longer returns stale or mixed-up values. The copy of
+  a Chromium cookie database now brings along its write-ahead log files
+  (`Cookies-wal` and `Cookies-shm`, which the old copy named wrongly), so a
+  cookie the browser has not yet checkpointed is seen. Two reads at the same
+  moment in one process, as in the MCP server or a batch fetch, each work on
+  their own copy and can no longer overwrite each other's database. The Python
+  route now keeps the `HttpOnly` flag on cookies written by `browser_cookie3`
+  (MIK-11441).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`

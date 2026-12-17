@@ -631,4 +631,39 @@ mod tests {
             "{warnings:?}"
         );
     }
+
+    #[test]
+    fn the_copy_takes_the_wal_and_shm_files_under_their_real_names() {
+        // SQLite names them `Cookies-wal` and `Cookies-shm`, next to `Cookies`.
+        let source = tempfile::tempdir().unwrap();
+        let db = source.path().join("Cookies");
+        std::fs::write(&db, b"db").unwrap();
+        std::fs::write(source.path().join("Cookies-wal"), b"wal bytes").unwrap();
+        std::fs::write(source.path().join("Cookies-shm"), b"shm bytes").unwrap();
+
+        let copy = copy_db_to_temp(&db).unwrap();
+        let dir = copy.parent().unwrap().to_owned();
+        let wal = std::fs::read(dir.join("Cookies-wal")).ok();
+        let shm = std::fs::read(dir.join("Cookies-shm")).ok();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(wal.as_deref(), Some(&b"wal bytes"[..]));
+        assert_eq!(shm.as_deref(), Some(&b"shm bytes"[..]));
+    }
+
+    #[test]
+    fn two_copies_in_one_process_get_different_directories() {
+        let source = tempfile::tempdir().unwrap();
+        let db = source.path().join("Cookies");
+        std::fs::write(&db, b"db").unwrap();
+
+        let first = copy_db_to_temp(&db).unwrap();
+        let second = copy_db_to_temp(&db).unwrap();
+        let (first_dir, second_dir) = (first.parent().unwrap(), second.parent().unwrap());
+        let different = first_dir != second_dir;
+        let _ = std::fs::remove_dir_all(first_dir);
+        let _ = std::fs::remove_dir_all(second_dir);
+
+        assert!(different, "both copies landed in one directory");
+    }
 }
