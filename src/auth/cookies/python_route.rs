@@ -165,8 +165,10 @@ impl Drops {
 /// `readable` are the decrypted native cookies (kept as they are), `sealed` the
 /// scope-only records of the rows no key opened, `partitioned` the identities
 /// of the partitioned rows. Fail closed: a Python cookie is taken only when
-/// exactly one sealed record matches it, the native read used a single profile
-/// and the identity is not a partitioned one.
+/// exactly one sealed record matches it (down to a host-only against a
+/// domain-wide host key: the Python value never takes a broader scope), it is
+/// the only Python candidate for that identity, the native read used a single
+/// profile and the identity is not a partitioned one.
 pub(super) fn merge(
     python: Vec<ScopedCookie>,
     readable: &[ScopedCookie],
@@ -177,6 +179,11 @@ pub(super) fn merge(
     let key = |cookie: &ScopedCookie| merge_key(&cookie.host_key, &cookie.name, &cookie.path);
     let mut merged = readable.to_vec();
     let mut drops = Drops::default();
+    let mut candidates: std::collections::HashMap<MergeKey, usize> =
+        std::collections::HashMap::new();
+    for cookie in &python {
+        *candidates.entry(key(cookie)).or_default() += 1;
+    }
     for cookie in python {
         let identity = key(&cookie);
         if readable.iter().any(|native| key(native) == identity) {
@@ -186,15 +193,19 @@ pub(super) fn merge(
             drops.partitioned += 1;
         } else if !single_profile {
             drops.several_profiles += 1;
+        } else if candidates[&identity] > 1 {
+            drops.ambiguous += 1;
         } else {
             let mut matches = sealed.iter().filter(|native| key(native) == identity);
             match (matches.next(), matches.next()) {
-                (Some(native), None) => merged.push(ScopedCookie {
-                    value: cookie.value,
-                    ..native.clone()
-                }),
+                (Some(native), None) if native.host_key.eq_ignore_ascii_case(&cookie.host_key) => {
+                    merged.push(ScopedCookie {
+                        value: cookie.value,
+                        ..native.clone()
+                    });
+                }
+                (Some(_), None) | (None, _) => drops.no_native_record += 1,
                 (Some(_), Some(_)) => drops.ambiguous += 1,
-                (None, _) => drops.no_native_record += 1,
             }
         }
     }
@@ -275,6 +286,29 @@ mod tests {
             is_secure: false,
             creation_utc: 1,
         }
+    }
+
+    #[test]
+    fn a_python_value_never_takes_a_broader_scope_or_a_second_candidate() {
+        let sealed = [cookie(".h.test", "wide", ""), cookie("h.test", "dup", "")];
+        let python = vec![
+            // Host-only in Python, domain-wide natively: a different cookie.
+            cookie("h.test", "wide", "x"),
+            // Two Python candidates for one sealed row.
+            cookie("h.test", "dup", "a"),
+            cookie("h.test", "dup", "b"),
+        ];
+        let (merged, drops) = merge(python, &[], &sealed, &[], true);
+        assert!(merged.is_empty());
+        assert_eq!(
+            drops,
+            Drops {
+                partitioned: 0,
+                several_profiles: 0,
+                ambiguous: 2,
+                no_native_record: 1
+            }
+        );
     }
 
     #[test]

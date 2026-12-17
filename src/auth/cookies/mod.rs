@@ -554,9 +554,11 @@ impl CookieSource {
     /// The `Cookie` header a browser would send to `url` from this source: only
     /// the cookies whose domain, path, `Secure` flag and expiry allow it.
     ///
-    /// Native Chromium extraction keeps each cookie's scope. The Python
-    /// fallback (Firefox, Safari, Chromium off macOS) returns name and value
-    /// only, so its cookies carry the widest scope until MIK-11441 step 1b.
+    /// Native Chromium extraction keeps each cookie's scope. The Python route
+    /// (Firefox, Safari, Chromium stores nab cannot decrypt) reports each
+    /// cookie's scope too and is applied the same way; for a Chromium store
+    /// the native rows give the scope and Python only the value, merged fail
+    /// closed (see [`python_route::merge`]).
     pub(crate) fn header_for_url(self, url: &url::Url) -> Result<String> {
         let cookies = self.scoped_cookies(url, configured_keychain_interaction())?;
         Ok(scope::header_for(&cookies, url, scope::now_utc()))
@@ -594,12 +596,17 @@ impl CookieSource {
         if !python_may_stand_in(rows, fallback_allowed) {
             return native.map(|read| read.cookies);
         }
-        let python = self.python_cookies(host)?;
+        let python = self.python_cookies(host);
         // A native read that found rows for the host gave the scope: Python
         // supplies values only, merged fail closed. Without rows (or after a
         // failed read) there is nothing to merge with.
         match native {
             Ok(read) if read.seen > 0 => {
+                // Python is optional here: without it the native cookies stand.
+                let python = python.unwrap_or_else(|error| {
+                    debug!("Python cookie recovery failed: {error}");
+                    Vec::new()
+                });
                 let (merged, drops) = python_route::merge(
                     python,
                     &read.cookies,
@@ -610,14 +617,15 @@ impl CookieSource {
                 drops.report();
                 Ok(merged)
             }
-            _ => Ok(python),
+            _ => python,
         }
     }
 
     /// Native extraction with each cookie's scope, over the browser's profiles
     /// in order, until one holds a cookie that may be sent to `url`. The rows
     /// seen and the rows that could not be decrypted add up over the profiles
-    /// read.
+    /// read. `profiles` is the number of cookie databases the browser has, read
+    /// or not: the scan may stop early, and Python reads a store of its own.
     fn scoped_native(self, url: &url::Url, interaction: KeychainInteraction) -> Result<ScopedRead> {
         let domain = url.host_str().unwrap_or_default();
         let cookie_paths = self.cookie_paths();
@@ -634,14 +642,16 @@ impl CookieSource {
             return Ok(ScopedRead::default());
         }
         let now = scope::now_utc();
-        let mut total = ScopedRead::default();
+        let mut total = ScopedRead {
+            profiles: existing_paths.len(),
+            ..ScopedRead::default()
+        };
         let mut first_error = None;
         for cookie_path in &existing_paths {
             match self.scoped_native_from_path(domain, interaction, cookie_path) {
                 Ok(read) => {
                     total.seen += read.seen;
                     total.undecryptable += read.undecryptable;
-                    total.profiles += read.profiles;
                     total.sealed.extend(read.sealed);
                     total.partitioned.extend(read.partitioned);
                     if !scope::eligible(&read.cookies, url, now).is_empty() {
@@ -818,7 +828,7 @@ struct ScopedRead {
     sealed: Vec<ScopedCookie>,
     /// The identities of the partitioned rows the read left out.
     partitioned: Vec<python_route::MergeKey>,
-    /// How many profiles held rows for the host.
+    /// How many cookie databases the browser has (read or not).
     profiles: usize,
     /// Rows the databases held for the host, before any rule dropped one.
     seen: usize,
