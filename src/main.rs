@@ -617,7 +617,7 @@ enum Commands {
         #[arg(short = 'H', long)]
         headers: bool,
 
-        /// Output format: full, compact, json (not supported yet: compact and json are ignored with a warning)
+        /// Output format: full, compact, json
         #[arg(short = 'f', long, default_value = "full")]
         format: OutputFormat,
     },
@@ -1381,14 +1381,12 @@ async fn run_cli() -> Result<()> {
                 if !matches!(cookies.to_ascii_lowercase().as_str(), "auto" | "none") {
                     warn_not_yet("--cookies");
                 }
-                if !matches!(format, OutputFormat::Full) {
-                    warn_not_yet("--format");
-                }
                 cmd::cmd_submit(&cmd::SubmitConfig {
                     url,
                     field_args: fields,
                     csrf_from,
                     show_headers: headers,
+                    format,
                 })
                 .await?;
             }

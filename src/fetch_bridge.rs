@@ -23,14 +23,19 @@ use url::Url;
 
 use crate::ssrf::{self, DEFAULT_MAX_REDIRECTS};
 
+/// `url` resolved against the page's URL as a browser would: an absolute
+/// http(s) URL is kept, anything else (root-relative, path-relative,
+/// scheme-relative) is joined to `base_url`; with no usable base it is left as is.
 fn resolve_fetch_url(url: String, base_url: &str) -> String {
     if url.starts_with("http://") || url.starts_with("https://") {
-        url
-    } else if url.starts_with('/') && !base_url.is_empty() {
-        format!("{base_url}{url}")
-    } else {
-        url
+        return url;
     }
+    if let Ok(base) = Url::parse(base_url)
+        && let Ok(joined) = base.join(&url)
+    {
+        return joined.to_string();
+    }
+    url
 }
 
 /// HTTP client wrapper for fetch bridge
@@ -96,6 +101,19 @@ impl FetchClient {
         self.lock_fetch_log().clone()
     }
 
+    /// Whether the cookie header may go to `url`: it is set, and `url` is on
+    /// the base URL's origin. With no base URL, or one that does not parse,
+    /// there is nothing to compare with and no cookie goes anywhere.
+    fn cookie_goes_to(&self, url: &Url) -> bool {
+        if self.cookie_header.is_empty() {
+            return false;
+        }
+        match Url::parse(&self.base_url) {
+            Ok(base) => base.origin() == url.origin(),
+            Err(_) => false,
+        }
+    }
+
     /// Fetch a URL and return the response body as text
     /// This is a blocking call that executes the HTTP request synchronously
     ///
@@ -128,8 +146,10 @@ impl FetchClient {
         loop {
             let mut request = self.client.get(current_url.as_str());
 
-            // Add cookies
-            if !self.cookie_header.is_empty() {
+            // The cookie header was resolved for the page's origin: it goes to
+            // that origin only, on every hop, never to an origin a script or a
+            // redirect names; with no usable base URL it goes nowhere.
+            if self.cookie_goes_to(&current_url) {
                 request = request.header("Cookie", &self.cookie_header);
             }
 
@@ -359,6 +379,27 @@ mod tests {
     }
 
     #[test]
+    fn the_cookie_goes_to_the_base_origin_only() {
+        let url = |text: &str| Url::parse(text).unwrap();
+        let client = FetchClient::new(
+            Some("sid=1".to_string()),
+            Some("https://example.com".to_string()),
+        );
+        assert!(client.cookie_goes_to(&url("https://example.com/api")));
+        assert!(!client.cookie_goes_to(&url("https://other.example/api")));
+        assert!(!client.cookie_goes_to(&url("https://example.com:8443/api")));
+        assert!(!client.cookie_goes_to(&url("http://example.com/api")));
+        // No cookie, no send; no base URL, or one that does not parse, means
+        // nothing to compare with, so no cookie goes anywhere.
+        let none = FetchClient::new(None, Some("https://example.com".to_string()));
+        assert!(!none.cookie_goes_to(&url("https://example.com/api")));
+        let unbased = FetchClient::new(Some("sid=1".to_string()), None);
+        assert!(!unbased.cookie_goes_to(&url("https://other.example/api")));
+        let broken = FetchClient::new(Some("sid=1".to_string()), Some("not a url".to_string()));
+        assert!(!broken.cookie_goes_to(&url("https://example.com/api")));
+    }
+
+    #[test]
     fn test_fetch_log_empty_initially() {
         let client = FetchClient::new(None, None);
         let log = client.get_fetch_log();
@@ -473,6 +514,20 @@ mod tests {
             resolve_fetch_url("/api/data".to_owned(), &client.base_url),
             "https://example.com/api/data"
         );
+    }
+
+    #[test]
+    fn relative_urls_join_to_the_whole_page_url() {
+        let base = "https://a.example/app/page?x=1";
+        for (url, expected) in [
+            ("/api/x", "https://a.example/api/x"),
+            ("api/x", "https://a.example/app/api/x"),
+            ("//b.example/api/x", "https://b.example/api/x"),
+        ] {
+            assert_eq!(resolve_fetch_url(url.to_owned(), base), expected, "{url}");
+        }
+        // No usable base: left as it is.
+        assert_eq!(resolve_fetch_url("/api/x".to_owned(), ""), "/api/x");
     }
 
     #[test]
