@@ -334,28 +334,43 @@ impl NameCheck {
     }
 }
 
+/// The environment variables a proxy is read from, in the order they apply.
+const PROXY_ENV_VARS: [&str; 6] = [
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+];
+
+/// The first proxy environment variable that is set to something.
+///
+/// A copy of `proxy_env_var` in `src/cmd/fetch.rs`: the CLI and the library are
+/// separate crates and no public item carries it across. Edit both together.
+#[cfg(feature = "browser")]
+pub(crate) fn proxy_env_var() -> Option<&'static str> {
+    PROXY_ENV_VARS
+        .iter()
+        .copied()
+        .find(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+}
+
 /// The hosts of the proxies the environment names.
 fn environment_proxy_hosts() -> Vec<String> {
-    [
-        "HTTPS_PROXY",
-        "HTTP_PROXY",
-        "ALL_PROXY",
-        "https_proxy",
-        "http_proxy",
-        "all_proxy",
-    ]
-    .iter()
-    .filter_map(|name| std::env::var(name).ok())
-    .filter_map(|value| {
-        let value = value.trim();
-        let url = if value.contains("://") {
-            value.to_owned()
-        } else {
-            format!("http://{value}")
-        };
-        Url::parse(&url).ok()?.host_str().map(str::to_owned)
-    })
-    .collect()
+    PROXY_ENV_VARS
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .filter_map(|value| {
+            let value = value.trim();
+            let url = if value.contains("://") {
+                value.to_owned()
+            } else {
+                format!("http://{value}")
+            };
+            Url::parse(&url).ok()?.host_str().map(str::to_owned)
+        })
+        .collect()
 }
 
 /// The SSRF guard a client is built with: the resolver that vets every

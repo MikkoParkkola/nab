@@ -128,13 +128,13 @@ pub async fn render_page(cfg: &BrowserConfig) -> Result<RenderedPage> {
     // is never dropped half-settled and cleanup always runs).
     let rendered = render(BrowserRenderOptions {
         url: cfg.url.clone(),
+        cookie_source: nab::render_session::RenderCookies::BrowserDefault(Vec::new()),
         cdp_url,
         headers,
         wait_ms: cfg.wait_ms,
         policy: cfg.ssrf_policy.clone(),
         page_load_timeout: PAGE_LOAD_TIMEOUT,
         render_timeout: RENDER_TIMEOUT,
-        cookies: Vec::new(),
         basic_auth: if allows_one_password(cfg) {
             Some(std::sync::Arc::new(one_password_basic_auth))
         } else {
