@@ -27,7 +27,7 @@ impl ContentHandler for PlainHandler {
 
     fn to_markdown(&self, bytes: &[u8], content_type: &str) -> Result<ConversionResult> {
         let start = std::time::Instant::now();
-        let text = String::from_utf8_lossy(bytes).to_string();
+        let text = super::charset::decode_body(bytes, content_type).into_owned();
 
         Ok(ConversionResult {
             markdown: text,
@@ -52,6 +52,15 @@ mod tests {
         let result = handler.to_markdown(text, "text/plain").unwrap();
         assert_eq!(result.markdown, "Hello, world!");
         assert!(result.page_count.is_none());
+    }
+
+    /// MIK-11453 CHS.1: plain text in another charset is decoded by the header.
+    #[test]
+    fn plain_text_follows_the_header_charset() {
+        let result = PlainHandler
+            .to_markdown(b"caf\xE9 \x93x\x94", "text/plain; charset=windows-1252")
+            .unwrap();
+        assert_eq!(result.markdown, "café \u{201c}x\u{201d}");
     }
 
     #[test]

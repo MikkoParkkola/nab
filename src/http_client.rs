@@ -1232,8 +1232,14 @@ impl AcceleratedClient {
     /// Fetch and return body as string
     pub async fn fetch_text(&self, url: &str) -> Result<String> {
         let response = self.fetch(url).await?;
-        let text = response.text().await?;
-        Ok(text)
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = response.bytes().await?;
+        Ok(crate::content::charset::decode_body(&bytes, &content_type).into_owned())
     }
 
     /// Get current browser profile
@@ -2519,9 +2525,11 @@ pub struct SafeFetchResponse {
 }
 
 impl SafeFetchResponse {
-    /// Returns the body as a UTF-8 string, using lossy conversion for non-UTF-8 bytes.
+    /// Returns the body as text, decoded by the byte-order mark or the charset
+    /// of the `Content-Type` header (UTF-8 when neither says otherwise); a
+    /// byte that does not decode becomes U+FFFD.
     pub fn text_lossy(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
+        crate::content::charset::decode_body(&self.body, &self.content_type).into_owned()
     }
 
     /// Returns `true` if the Content-Type indicates markdown
@@ -3894,12 +3902,28 @@ mod tests {
             url: Url::parse("https://example.com").unwrap(),
             content_type: "text/html".to_string(),
             headers: vec![],
-            body: Bytes::from_static(&[0xff, 0xfe, b'H', b'i']),
+            body: Bytes::from_static(&[0xff, b'H', b'i']),
             truncated: false,
             redirect_count: 0,
         };
         let text = resp.text_lossy();
         assert!(text.contains("Hi"));
+    }
+
+    /// MIK-11453 CHS.1: the client helper decodes by the header's charset.
+    #[test]
+    fn safe_fetch_response_text_follows_the_header_charset() {
+        let resp = SafeFetchResponse {
+            status: StatusCode::OK,
+            version: reqwest::Version::HTTP_11,
+            url: Url::parse("https://example.com").unwrap(),
+            content_type: "text/html; charset=windows-1252".to_string(),
+            headers: vec![],
+            body: Bytes::from_static(b"caf\xE9 \x93x\x94"),
+            truncated: false,
+            redirect_count: 0,
+        };
+        assert_eq!(resp.text_lossy(), "café \u{201c}x\u{201d}");
     }
 
     #[test]

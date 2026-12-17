@@ -308,7 +308,7 @@ fn response_entry(
     let truncated = response.truncated;
     let body_bytes = response.body;
     let body_len = body_bytes.len();
-    let raw_text = String::from_utf8_lossy(&body_bytes).to_string();
+    let raw_text = nab::content::charset::decode_body(&body_bytes, &content_type).into_owned();
 
     let markdown = if params.raw_html {
         raw_text
@@ -316,10 +316,7 @@ fn response_entry(
         let router = ContentRouter::with_html_options(params.html_options);
         router
             .convert_with_url(&body_bytes, &content_type, Some(url))
-            .map_or_else(
-                |_| String::from_utf8_lossy(&body_bytes).to_string(),
-                |r| r.markdown,
-            )
+            .map_or_else(|_| raw_text, |r| r.markdown)
     };
     let markdown = match nab::security::guard_fetch_output(&markdown, "cli_fetch_batch", url) {
         Ok(markdown) => markdown,
@@ -332,7 +329,7 @@ fn response_entry(
         .then_some((budgeted.shown_tokens, budgeted.total_tokens));
     let markdown = budgeted.markdown;
 
-    let title = extract_title_from_bytes(&body_bytes);
+    let title = extract_title_from_bytes(&body_bytes, &content_type);
     let metadata = serde_json::json!({
         "title": title,
         "content_length": body_len,
@@ -387,8 +384,8 @@ fn article_refusal(params: &BatchRequestParams, requested: &str, landed: &str) -
 }
 
 /// Extract `<title>` from raw HTML bytes.
-fn extract_title_from_bytes(bytes: &bytes::Bytes) -> Option<String> {
-    let html = String::from_utf8_lossy(bytes);
+fn extract_title_from_bytes(bytes: &bytes::Bytes, content_type: &str) -> Option<String> {
+    let html = nab::content::charset::decode_body(bytes, content_type);
     let doc = scraper::Html::parse_document(&html);
     let sel = scraper::Selector::parse("title").ok()?;
     doc.select(&sel)

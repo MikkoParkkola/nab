@@ -24,6 +24,7 @@
 //! ```
 
 pub mod budget;
+pub mod charset;
 pub mod diff;
 pub mod diff_format;
 pub mod focus;

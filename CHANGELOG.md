@@ -204,6 +204,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer crash
   when a changed part of the new page has more paragraphs than the stored page
   has left (a page that grew, or was replaced by a longer one) (MIK-11442).
+- `nab fetch`, `nab fetch --batch`, the MCP `fetch` and `fetch_batch` tools and
+  `nab submit` now read a page in the charset the server names (`Content-Type`
+  charset, or a byte-order mark) instead of treating every page as UTF-8, so
+  an ISO-8859-1, windows-1252, Shift_JIS or GBK page no longer prints with its
+  non-ASCII text replaced by U+FFFD. A page without a charset is read as UTF-8
+  as before. The saved `--diff` snapshot and the content screen see the decoded
+  text, so after the upgrade a non-UTF-8 page shows one false change against
+  its old snapshot. A charset declared inside the page (`<meta charset>`) is
+  not read yet (MIK-11453).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`

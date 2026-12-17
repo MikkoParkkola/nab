@@ -144,7 +144,7 @@ fn render(
             let _ = writeln!(
                 text,
                 "Status: {status} | {elapsed_ms:.0}ms | {} bytes\n{preview}\n",
-                body.len()
+                response.body.len()
             );
             if let Some(note) = &note {
                 let _ = writeln!(text, "{note}\n");
