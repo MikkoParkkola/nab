@@ -222,10 +222,11 @@ pub enum Route {
     /// Through this proxy. The name is checked here, by resolving it locally,
     /// and fails closed when it does not resolve. What happens next depends
     /// on the proxy's scheme: a `socks4://` or `socks5://` proxy leaves
-    /// resolution to the client, so the request goes to the address that
-    /// check approved (one lookup, pinned); any other proxy (`socks5h://`,
-    /// `http://`, `https://`) resolves the name itself, and nab cannot see
-    /// the address it dials.
+    /// resolution to the client, so a `request_safe` hop or a credential
+    /// request goes to the address that check approved (one lookup, pinned);
+    /// other requests through the client are checked but not pinned. Any
+    /// other proxy (`socks5h://`, `http://`, `https://`) resolves the name
+    /// itself, and nab cannot see the address it dials.
     Proxy(String),
     /// Through Tor ([`TOR_PROXY_URL`]), which resolves names remotely by
     /// design: only a URL's scheme and an IP-literal host can be checked.
@@ -1935,15 +1936,7 @@ impl AcceleratedClient {
         let SecretTwin::Built(post) = &self.secret_twin else {
             return Ok(None);
         };
-        // The guard of a guarded client, on the first URL as on any hop: the
-        // scheme and a literal address here, the name on the awaited lookup
-        // below (a lookup here would block the runtime thread).
-        self.check_literal_url(url)?;
-        let lookup = PreLookup::default();
-        if post.looks_names_up() {
-            lookup.prepare(url).await;
-        }
-        match post.approve_with(url, Some(&lookup))? {
+        match self.approve_credential(url).await? {
             Some(addr) => {
                 let host = url
                     .host_str()
@@ -1952,6 +1945,25 @@ impl AcceleratedClient {
             }
             None => post.client(None).map(Some),
         }
+    }
+
+    /// The one approval of a credential request's first URL, shared by every
+    /// builder of a credential client ([`Self::credential_client`],
+    /// [`Self::negotiating_credential_client`]): the guard's scheme and
+    /// literal-address check (no name is looked up on the runtime thread),
+    /// then the name on an awaited lookup under a deadline. Returns the
+    /// address the connection must be pinned to, or `None` when a proxy
+    /// resolves the name or the client has no guard of its own.
+    async fn approve_credential(&self, url: &Url) -> Result<Option<SocketAddr>> {
+        self.check_literal_url(url)?;
+        let SecretTwin::Built(post) = &self.secret_twin else {
+            return Ok(None);
+        };
+        let lookup = PreLookup::default();
+        if post.looks_names_up() {
+            lookup.prepare(url).await;
+        }
+        Ok(post.approve_with(url, Some(&lookup))?)
     }
 
     /// Carry on a redirect that answered a credentialed request to `from`:
@@ -2074,17 +2086,16 @@ impl AcceleratedClient {
         let Some(spec) = self.safe_client_config.as_ref() else {
             return self.credential_client(url).await;
         };
-        self.check_url(url.as_str())?;
-        if let SecretTwin::Built(post) = &self.secret_twin {
-            let lookup = PreLookup::default();
-            if post.looks_names_up() {
-                lookup.prepare(url).await;
-            }
-            post.approve_with(url, Some(&lookup))?;
-        }
+        let pinned = self.approve_credential(url).await?;
         let mut builder = Self::negotiating_builder(spec)?;
         if let Some(guard) = spec.guard.as_ref() {
             builder = guard.apply(builder);
+        }
+        if let Some(addr) = pinned {
+            let host = url
+                .host_str()
+                .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
+            builder = builder.resolve(host, addr);
         }
         let client = builder
             .redirect(reqwest::redirect::Policy::none())

@@ -88,8 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Through a `socks4://` or `socks5://` proxy (the client resolves the name and
   sends the address), a login request now goes to the address nab approved: the
   name is looked up once and the proxy is asked for that address, where before
-  the connection looked the name up a second time. The first request of a login
-  through a proxy no longer blocks the runtime while its name is looked up.
+  the connection looked the name up a second time. The same holds for a rule
+  that asks for HTTP version negotiation (`request.client = "standard"`). The
+  first request of a login through a proxy no longer blocks the runtime while
+  its name is looked up.
   `socks5h://` and HTTP proxies resolve names themselves and are unchanged
   (MIK-11415).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
