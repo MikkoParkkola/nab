@@ -909,11 +909,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     // The thin-content check at the end judges the page, not the token budget,
     // and so do the saved copy and the diff: only what is printed is budgeted.
     let untruncated_text = body_text.clone();
-    let shown = shown_budgeted(cfg, &body_text);
-    let budget_cut = shown
-        .truncated
-        .then_some((shown.shown_tokens, shown.total_tokens));
-    let body_text = shown.markdown;
 
     // The note goes in front of rendered markdown only: the checks above judge
     // the page itself, JSON carries it as a field, and raw HTML or a link list
@@ -927,7 +922,6 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
             text.to_owned()
         }
     };
-    let noted_text = with_note(&body_text);
     let noted_stored = with_note(&untruncated_text);
 
     // The body has passed its screen: the captured cookies may print now.
@@ -939,9 +933,25 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         save_to_hebb(&cfg.url, &noted_stored, page_title.as_deref()).await;
     }
 
-    if cfg.show_diff {
-        emit_diff(&cfg.url, &noted_stored, cfg.format, cfg.max_output_tokens)?;
-    }
+    let diff_tokens = if cfg.show_diff {
+        emit_diff(&cfg.url, &noted_stored, cfg.format, cfg.max_output_tokens)?
+    } else {
+        0
+    };
+
+    // The diff is budgeted first, and the page excerpt gets what is left of the
+    // budget when both go to stdout (not when the excerpt goes to a file).
+    let excerpt_after = if cfg.output_file.is_none() {
+        diff_tokens
+    } else {
+        0
+    };
+    let shown = shown_budgeted_after(cfg, &body_text, excerpt_after);
+    let budget_cut = shown
+        .truncated
+        .then_some((shown.shown_tokens, shown.total_tokens));
+    let body_text = shown.markdown;
+    let noted_text = with_note(&body_text);
 
     let shown_text = if matches!(cfg.format, OutputFormat::Json) {
         body_text.clone()
@@ -2707,9 +2717,20 @@ fn shown_markdown(cfg: &FetchConfig, markdown: &str) -> String {
 
 /// [`shown_markdown`] with the budget's counts, for the JSON output.
 fn shown_budgeted(cfg: &FetchConfig, markdown: &str) -> nab::content::budget::BudgetResult {
-    let result = super::apply_token_budget(
+    shown_budgeted_after(cfg, markdown, 0)
+}
+
+/// [`shown_budgeted`] with `used` tokens of the budget already taken by other
+/// output on the same stream (the diff).
+fn shown_budgeted_after(
+    cfg: &FetchConfig,
+    markdown: &str,
+    used: usize,
+) -> nab::content::budget::BudgetResult {
+    let result = super::apply_remaining_budget(
         &apply_focus(markdown, cfg.focus.as_deref()),
         cfg.max_output_tokens,
+        used,
     );
     super::report_cut(&result, None);
     result
@@ -2727,37 +2748,48 @@ fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
     )
 }
 
-/// Load the previous snapshot, compute diff, print it within the token budget,
-/// then save the new snapshot. Both snapshots are whole pages; the budget only
-/// limits what is printed, and a cut diff says so on stderr.
+/// `--diff`: compare the page with the stored baseline, print the result under
+/// the token budget, and store the page, whole, as the new baseline. A cut diff
+/// says so on stderr. The result is the number of tokens this put on stdout;
+/// the page excerpt takes that off its own allowance.
 fn emit_diff(
     url: &str,
     current_text: &str,
     format: OutputFormat,
     max_output_tokens: Option<usize>,
-) -> Result<()> {
+) -> Result<usize> {
     let store = SnapshotStore::default();
     let new_snap = ContentSnapshot::new(url, current_text, SystemTime::now());
+    let mut on_stdout = 0;
 
     if let Some(old_snap) = store.load_latest_snapshot(url) {
-        let output = match baseline_compare(&old_snap, &new_snap, |old| {
+        let (output, tokens) = match baseline_compare(&old_snap, &new_snap, |old| {
             old.screened("cli_diff_baseline")
         }) {
-            Some(diff) => diff_within_budget(&diff, max_output_tokens).0,
-            None => BASELINE_WITHHELD.to_owned(),
+            Some(diff) => diff_within_budget(&diff, max_output_tokens),
+            None => (
+                BASELINE_WITHHELD.to_owned(),
+                nab::content::budget::estimate_tokens(BASELINE_WITHHELD),
+            ),
         };
         match format {
-            OutputFormat::Full | OutputFormat::Compact => write_stdout(&output)?,
+            OutputFormat::Full | OutputFormat::Compact => {
+                write_stdout(&output)?;
+                on_stdout = tokens;
+            }
             // The diff is requested output, kept off stdout so JSON stays clean:
             // a failed write is an error, and the baseline is saved only after it.
             OutputFormat::Json => write_stderr(&output)?,
         }
     } else if matches!(format, OutputFormat::Full) {
-        write_stdout_line("(no previous snapshot — storing baseline for future --diff runs)")?;
+        const NO_BASELINE: &str =
+            "(no previous snapshot — storing baseline for future --diff runs)\n";
+        write_stdout(NO_BASELINE)?;
+        on_stdout = nab::content::budget::estimate_tokens(NO_BASELINE);
     }
 
     let _ = store.save_snapshot(url, &new_snap);
-    Ok(())
+    Ok(on_stdout)
 }
 
 /// Extract `<title>` from HTML.
@@ -2859,49 +2891,40 @@ fn baseline_diff(
     baseline_compare(old, new, screen).map(|diff| format_diff_terminal(&diff))
 }
 
-/// The diff as it is printed under the token budget, with the tokens it takes.
-/// MIK-11434 step 2 RED scaffolding: the count is the estimator's, and nothing
-/// uses it yet.
+/// What `--diff` prints under the token budget, and the tokens that text takes
+/// (counted on the exact string, final newline included). The change is the
+/// payload: a diff that does not fit is rendered again without its context
+/// lines, and only one that still does not fit is cut. A cut leaves one token
+/// for the newline that ends it, so the printed text never exceeds the
+/// allowance. Each step says so once on stderr.
 fn diff_within_budget(
     diff: &nab::content::diff::ContentDiff,
     max_output_tokens: Option<usize>,
 ) -> (String, usize) {
-    let text = render_diff_within_budget(diff, max_output_tokens);
-    let used = nab::content::budget::estimate_tokens(&text);
-    (text, used)
-}
-
-/// The diff as it is printed under the token budget. In a diff the change is
-/// the payload, so when the whole diff does not fit it is rendered again
-/// without its context lines, and only a diff that still does not fit is cut.
-/// Each step says so once on stderr.
-fn render_diff_within_budget(
-    diff: &nab::content::diff::ContentDiff,
-    max_output_tokens: Option<usize>,
-) -> String {
     let whole = format_diff_terminal(diff);
     if !super::apply_token_budget(&whole, max_output_tokens).truncated {
-        return whole;
+        let tokens = nab::content::budget::estimate_tokens(&whole);
+        return (whole, tokens);
     }
     let mut bare = diff.clone();
     for section in &mut bare.sections {
         section.context.clear();
     }
     let bare = format_diff_terminal(&bare);
-    let budgeted = super::apply_token_budget(&bare, max_output_tokens);
-    if budgeted.truncated {
-        super::report_cut(&budgeted, Some("diff"));
-        // The cut drops the final newline; the next line printed must start
-        // on a line of its own.
-        let mut cut = budgeted.markdown;
-        if !cut.ends_with('\n') {
-            cut.push('\n');
-        }
-        cut
-    } else {
+    if !super::apply_token_budget(&bare, max_output_tokens).truncated {
         diag!("[diff context left out to fit the budget]");
-        bare
+        let tokens = nab::content::budget::estimate_tokens(&bare);
+        return (bare, tokens);
     }
+    // Still too big: cut, leaving one token for the newline that ends the text.
+    let cut = super::apply_remaining_budget(&bare, max_output_tokens, 1);
+    super::report_cut(&cut, Some("diff"));
+    let mut text = cut.markdown;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let tokens = nab::content::budget::estimate_tokens(&text);
+    (text, tokens)
 }
 
 /// One stderr line when a browser was selected for cookies but none loaded

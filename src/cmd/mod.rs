@@ -66,21 +66,20 @@ pub(crate) fn apply_token_budget(
     markdown: &str,
     max_output_tokens: Option<usize>,
 ) -> nab::content::budget::BudgetResult {
-    let budget = max_output_tokens.map(nab::content::budget::max_tokens_with_output_headroom);
-    nab::content::budget::truncate_to_budget(markdown, budget)
+    apply_remaining_budget(markdown, max_output_tokens, 0)
 }
 
-/// The page under what is left of the budget once `used` tokens are taken by
-/// other output on the same stream. MIK-11434 step 2 RED scaffolding: it does
-/// not subtract `used` yet.
-#[cfg(test)]
+/// The same under what is left of the budget once `used` tokens are taken by
+/// other output on the same stream (the diff next to the page excerpt). The
+/// output headroom comes off first, then `used`; nothing is left below zero.
 pub(crate) fn apply_remaining_budget(
     markdown: &str,
     max_output_tokens: Option<usize>,
     used: usize,
 ) -> nab::content::budget::BudgetResult {
-    let _ = used;
-    apply_token_budget(markdown, max_output_tokens)
+    let budget = max_output_tokens
+        .map(|max| nab::content::budget::max_tokens_with_output_headroom(max).saturating_sub(used));
+    nab::content::budget::truncate_to_budget(markdown, budget)
 }
 
 /// Say on stderr that the output was cut: the one line every command prints,
