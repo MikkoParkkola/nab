@@ -393,6 +393,19 @@ mod tests {
 
     // ── screened baseline (MIK-8749) ────────────────────────────────────────
 
+    /// MIK-11442: a page replaced by one with more paragraphs, none of them
+    /// shared, indexed past the end of the old page's paragraphs and panicked.
+    #[test]
+    fn a_longer_replacement_page_is_diffed_without_panicking() {
+        let old = snap("https://example.com/", "Only paragraph.");
+        let new = snap(
+            "https://example.com/",
+            "First.\n\nSecond.\n\nThird.\n\nFourth.",
+        );
+        let diff = compute_diff(&old, &new);
+        assert_eq!(diff.sections.len(), 4, "{diff:?}");
+    }
+
     #[test]
     fn a_stored_baseline_is_screened_and_keeps_its_url_and_time() {
         use crate::security::yara_engine::{FetchGuardAction, FetchGuardConfig};
