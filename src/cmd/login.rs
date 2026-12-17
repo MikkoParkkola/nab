@@ -116,12 +116,12 @@ fn login_report(
     result: &nab::LoginResult,
     save: Option<impl FnOnce() -> Result<()>>,
 ) -> Result<Vec<String>> {
-    ensure_login_succeeded(result)?;
     let mut lines = Vec::new();
     if let Some(save) = save {
         save()?;
         lines.push("✅ Session saved".to_owned());
     }
+    ensure_login_succeeded(result)?;
     lines.push("\n✅ Login successful!".to_owned());
     lines.push(format!("   Final URL: {}", result.final_url));
     Ok(lines)
