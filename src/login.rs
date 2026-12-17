@@ -1437,10 +1437,10 @@ mod tests {
 
         let text = format!("{error:#}");
         assert!(text.contains("denied"), "{text}");
-        let ticked = ticks.load(Ordering::SeqCst);
+        let seen = ticks.load(Ordering::SeqCst);
         assert!(
-            ticked >= 10,
-            "the runtime was blocked by the lookup: {ticked} ticks"
+            seen >= 10,
+            "the runtime was blocked by the lookup: {seen} ticks"
         );
     }
 
