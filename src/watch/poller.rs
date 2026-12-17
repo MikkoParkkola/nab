@@ -294,9 +294,20 @@ pub(super) fn pending_results(
     due: Vec<Watch>,
     snapshot_dir: &std::path::Path,
 ) -> impl futures::Stream<Item = Polled> + '_ {
-    bounded(due, MAX_CONCURRENT_POLLS, move |watch| {
-        poll_pending(watch, snapshot_dir)
-    })
+    pending_results_with(due, move |watch| poll_pending(watch, snapshot_dir))
+}
+
+/// [`pending_results`] with the poll of one watch passed in, so a test can
+/// count how many polls run at once without a network.
+fn pending_results_with<F, Fut>(
+    due: Vec<Watch>,
+    poll: F,
+) -> impl futures::Stream<Item = Fut::Output>
+where
+    F: FnMut(Watch) -> Fut,
+    Fut: std::future::Future,
+{
+    bounded(due, MAX_CONCURRENT_POLLS, poll)
 }
 
 /// `work` on every item, at most `limit` at a time, each output yielded as it
