@@ -36,6 +36,13 @@ use crate::tools::client::get_client;
 /// CLI's `CmdFetcher` but on lib primitives (the binary boundary, design §12.2).
 struct McpFetcher;
 
+/// The server-log line for one page notice of the rung-1 fetcher, or `None`
+/// when the notice is empty once cleaned (MIK-11459).
+fn page_notice_log_line(url: &str, notice: &str) -> Option<String> {
+    let clean = crate::structured::clean_notice(notice);
+    (!clean.is_empty()).then(|| format!("page notice for {url}: {clean}"))
+}
+
 impl TaskFetcher for McpFetcher {
     async fn fetch(&self, req: FetchRequest) -> anyhow::Result<String> {
         let client: &AcceleratedClient = get_client().await;
@@ -80,9 +87,8 @@ impl TaskFetcher for McpFetcher {
         let screened =
             nab::security::guard_fetch_output(&conversion.markdown, "mcp_task_api", &req.url)?;
         for notice in &conversion.notices {
-            let clean = crate::structured::clean_notice(notice);
-            if !clean.is_empty() {
-                tracing::warn!("page notice for {}: {clean}", req.url);
+            if let Some(line) = page_notice_log_line(&req.url, notice) {
+                tracing::warn!("{line}");
             }
         }
         Ok(nab::http_client::prefix_truncation_note(
@@ -326,7 +332,31 @@ fn task_result(text: String, notices: &[String]) -> CallToolResult {
 
 #[cfg(test)]
 mod tests {
-    use super::task_result;
+    use super::{page_notice_log_line, task_result};
+
+    /// MIK-11459 review: a URL's userinfo, query and fragment can carry a
+    /// credential or a signed token; the log line names the host only.
+    #[test]
+    fn the_page_notice_log_line_names_the_host_and_no_credential() {
+        let line = page_notice_log_line(
+            "https://user:pw@example.com:8443/path?token=SECRET#frag",
+            "looks like a well-known domain",
+        )
+        .expect("a notice with text");
+        assert!(line.contains("example.com"), "{line}");
+        for leaked in ["user", "pw", "SECRET", "token", "frag", "/path", "8443"] {
+            assert!(!line.contains(leaked), "{leaked} in {line}");
+        }
+        assert!(line.contains("looks like a well-known domain"), "{line}");
+    }
+
+    #[test]
+    fn a_notice_that_cleans_to_nothing_has_no_log_line() {
+        assert_eq!(
+            page_notice_log_line("https://example.com/", " \u{0007}\u{202E} "),
+            None
+        );
+    }
 
     /// MIK-11459: the seed page's notices reach the client in the structured
     /// result, and the text, the JSON of the outcome, is as it was.
