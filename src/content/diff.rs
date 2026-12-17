@@ -395,7 +395,7 @@ mod tests {
 
     // ── screened baseline (MIK-8749) ────────────────────────────────────────
 
-    /// MIK-11434: a page replaced by one with more paragraphs, none of them
+    /// MIK-11442: a page replaced by one with more paragraphs, none of them
     /// shared, indexed past the end of the old page's paragraphs and panicked.
     #[test]
     fn a_longer_replacement_page_is_diffed_without_panicking() {
