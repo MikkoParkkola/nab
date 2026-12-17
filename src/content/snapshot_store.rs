@@ -97,10 +97,23 @@ impl SnapshotStore {
     }
 
     /// Load the most recent snapshot for `url`, or `None` if none exist.
+    ///
+    /// A snapshot an older nab saved after cutting the page to a token budget
+    /// is not a baseline: diffing a whole page against it would report
+    /// everything past the cut as new. It counts as none, so the caller takes
+    /// its first-fetch path and saves the whole page.
     pub fn load_latest_snapshot(&self, url: &str) -> Option<ContentSnapshot> {
         let mut metas = self.list_snapshots(url);
         metas.sort_by_key(|m| std::cmp::Reverse(m.timestamp));
-        metas.first().and_then(|m| Self::load_from_path(&m.path))
+        let latest = metas.first().and_then(|m| Self::load_from_path(&m.path))?;
+        if ends_with_old_budget_footer(&latest.text) {
+            tracing::warn!(
+                url,
+                "ignoring a stored baseline an older nab cut to a token budget"
+            );
+            return None;
+        }
+        Some(latest)
     }
 
     /// Load the snapshot closest to `timestamp` for `url`.
@@ -148,6 +161,26 @@ impl Default for SnapshotStore {
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+/// Whether `text` ends with the line an older nab put after a page it cut to a
+/// token budget: `[Truncated: showing N of M tokens — use max_tokens to adjust]`
+/// with `N < M`. Trailing whitespace is ignored.
+fn ends_with_old_budget_footer(text: &str) -> bool {
+    let last = text.trim_end().rsplit('\n').next().unwrap_or_default();
+    let Some(counts) = last
+        .strip_prefix("[Truncated: showing ")
+        .and_then(|rest| rest.strip_suffix(" tokens \u{2014} use max_tokens to adjust]"))
+    else {
+        return false;
+    };
+    let Some((shown, total)) = counts.split_once(" of ") else {
+        return false;
+    };
+    matches!(
+        (shown.parse::<usize>(), total.parse::<usize>()),
+        (Ok(shown), Ok(total)) if shown < total
+    )
+}
 
 /// Default storage root: `~/.nab/snapshots/`
 fn default_root() -> PathBuf {

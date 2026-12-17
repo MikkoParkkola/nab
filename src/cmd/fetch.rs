@@ -393,9 +393,8 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
                 if let Some(notice) = screen_notice {
                     diag!("{notice}");
                 }
-                let stored = stored_markdown(cfg, &markdown);
                 if !cfg.no_save {
-                    save_to_hebb(&cfg.url, &stored, "").await;
+                    save_to_hebb(&cfg.url, &markdown, "").await;
                 }
                 let markdown = shown_markdown(cfg, &markdown);
                 output_body(
@@ -869,9 +868,9 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         None => (raw_text, body_text, quality, cap_note),
     };
 
-    // The thin-content check at the end judges the page, not the token budget.
+    // The thin-content check at the end judges the page, not the token budget,
+    // and so do the saved copy and the diff: only what is printed is budgeted.
     let untruncated_text = body_text.clone();
-    let stored_text = stored_markdown(cfg, &body_text);
     let shown = shown_budgeted(cfg, &body_text);
     let budget_cut = shown
         .truncated
@@ -891,7 +890,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
         }
     };
     let noted_text = with_note(&body_text);
-    let noted_stored = with_note(&stored_text);
+    let noted_stored = with_note(&untruncated_text);
 
     // The body has passed its screen: the captured cookies may print now.
     print_cookie_lines(&cookie_lines)?;
@@ -903,7 +902,7 @@ pub async fn cmd_fetch(cfg: &FetchConfig) -> Result<()> {
     }
 
     if cfg.show_diff {
-        emit_diff(&cfg.url, &noted_stored, cfg.format)?;
+        emit_diff(&cfg.url, &noted_stored, cfg.format, cfg.max_output_tokens)?;
     }
 
     let shown_text = if matches!(cfg.format, OutputFormat::Json) {
@@ -2548,12 +2547,6 @@ pub(super) fn apply_focus(markdown: &str, focus: Option<&str>) -> String {
     }
 }
 
-/// The page as stored (Hebb) and diffed: within the budget, never focused, so
-/// a focused run cannot overwrite the saved page or break a diff.
-fn stored_markdown(cfg: &FetchConfig, markdown: &str) -> String {
-    apply_output_token_budget(markdown, cfg.max_output_tokens)
-}
-
 /// The page as shown: focused first, then budgeted. The one place `--focus`
 /// is applied to text on its way to the screen or a file. Says on stderr when
 /// the budget cut it.
@@ -2583,13 +2576,15 @@ fn focus_refusal(cfg: &FetchConfig, byte_file: bool) -> Option<&'static str> {
     )
 }
 
-/// The page under the budget, silently: stored text, which reports nothing.
-fn apply_output_token_budget(markdown: &str, max_output_tokens: Option<usize>) -> String {
-    super::apply_token_budget(markdown, max_output_tokens).markdown
-}
-
-/// Load the previous snapshot, compute diff, print it, then save new snapshot.
-fn emit_diff(url: &str, current_text: &str, format: OutputFormat) -> Result<()> {
+/// Load the previous snapshot, compute diff, print it within the token budget,
+/// then save the new snapshot. Both snapshots are whole pages; the budget only
+/// limits what is printed, and a cut diff says so on stderr.
+fn emit_diff(
+    url: &str,
+    current_text: &str,
+    format: OutputFormat,
+    max_output_tokens: Option<usize>,
+) -> Result<()> {
     let store = SnapshotStore::default();
     let new_snap = ContentSnapshot::new(url, current_text, SystemTime::now());
 
@@ -2598,6 +2593,9 @@ fn emit_diff(url: &str, current_text: &str, format: OutputFormat) -> Result<()> 
             old.screened("cli_diff_baseline")
         })
         .unwrap_or_else(|| BASELINE_WITHHELD.to_owned());
+        let budgeted = super::apply_token_budget(&output, max_output_tokens);
+        super::report_cut(&budgeted, Some("diff"));
+        let output = budgeted.markdown;
         match format {
             OutputFormat::Full | OutputFormat::Compact => write_stdout(&output)?,
             // The diff is requested output, kept off stdout so JSON stays clean:
@@ -3140,7 +3138,7 @@ mod tests {
         render_availability, render_blocker, render_recovered, rendered_challenge_message,
         resolve_waf, route_class_render, run_class_render, screen_header_value, screen_title,
         screened_headings, session_cookies_sent, set_cookie_lines, shown_markdown,
-        still_a_challenge, stored_markdown, text_response_refusal, waf_outcome,
+        still_a_challenge, text_response_refusal, waf_outcome,
     };
     use nab::content::diff::ContentSnapshot;
     use std::time::SystemTime;
@@ -4343,14 +4341,6 @@ mod tests {
         let out = apply_focus(&page, Some("refund window"));
         assert!(out.contains("refund window is thirty days"), "{out}");
         assert!(out.len() < page.len(), "{} !< {}", out.len(), page.len());
-    }
-
-    #[test]
-    fn what_is_stored_and_diffed_is_never_focused() {
-        let page = focus_fixture();
-        let mut cfg = base_cfg();
-        cfg.focus = Some("refund window".to_owned());
-        assert_eq!(stored_markdown(&cfg, &page), page);
     }
 
     #[test]

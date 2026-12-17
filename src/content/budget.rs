@@ -452,21 +452,30 @@ fn select_blocks<'a>(blocks: &'a [Block], source: &'a str, budget: usize) -> Vec
         defs.add(uses);
     }
 
-    // Return in document order, the definitions last.
-    let mut out: Vec<Cow<'a, str>> = blocks
+    // Return in document order, the definitions last, unless the last block is
+    // code: a fence left open at the end of the document would swallow them.
+    let mut out: Vec<(usize, Cow<'a, str>)> = blocks
         .iter()
         .enumerate()
         .filter_map(|(i, b)| match (&partial, &title) {
-            (Some((pi, text, _)), _) if *pi == i => Some(Cow::Owned(text.clone())),
-            (_, Some((ti, text))) if *ti == i => Some(Cow::Owned(text.clone())),
-            _ if included[i] => Some(Cow::Borrowed(b.text.as_str())),
+            (Some((pi, text, _)), _) if *pi == i => Some((i, Cow::Owned(text.clone()))),
+            (_, Some((ti, text))) if *ti == i => Some((i, Cow::Owned(text.clone()))),
+            _ if included[i] => Some((i, Cow::Borrowed(b.text.as_str()))),
             _ => None,
         })
         .collect();
     if let Some(text) = defs.text() {
-        out.push(Cow::Owned(text));
+        let last_is_code = out
+            .last()
+            .is_some_and(|(i, _)| blocks[*i].kind == BlockKind::CodeBlock);
+        let at = if last_is_code {
+            out.len() - 1
+        } else {
+            out.len()
+        };
+        out.insert(at, (usize::MAX, Cow::Owned(text)));
     }
-    out
+    out.into_iter().map(|(_, text)| text).collect()
 }
 
 /// The reference definitions the kept blocks use, in document order. They are

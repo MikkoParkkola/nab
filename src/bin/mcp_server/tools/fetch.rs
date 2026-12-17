@@ -534,8 +534,14 @@ impl FetchTool {
         let budget_result = truncate_to_budget(&processed_markdown, max_tok);
 
         let has_diff = if self.diff {
-            // What the first response shows when there is no baseline yet.
-            let first_fetch_preview = truncate_markdown(&markdown, 4000);
+            // What the first response shows when there is no baseline yet: the
+            // page as the budget cut it, or, with no budget, its first 4,000
+            // bytes.
+            let first_fetch_preview = if max_tok.is_some() {
+                budget_result.markdown.clone()
+            } else {
+                truncate_markdown(&markdown, 4000)
+            };
             // The stored baseline is the whole page, so a later comparison
             // sees every block, and it carries the cap note, so a later diff
             // knows this snapshot came from an incomplete download.
@@ -661,14 +667,21 @@ fn push_budgeted_diff(output: &mut String, diff_output: &str, max_tokens: Option
     output.push_str(&shown.markdown);
 }
 
-/// Add what `--diff` printed to the text block.
+/// Add what `--diff` printed to the text block. A diff of changes goes through
+/// the token budget; every other text is short or was budgeted already (the
+/// first-fetch preview), so it is added as it is.
 fn push_diff_section(
     output: &mut String,
     diff_output: &str,
-    _had_diff: bool,
+    had_diff: bool,
     max_tokens: Option<usize>,
 ) {
-    push_budgeted_diff(output, diff_output, max_tokens);
+    if had_diff {
+        push_budgeted_diff(output, diff_output, max_tokens);
+    } else {
+        output.push('\n');
+        output.push_str(diff_output);
+    }
 }
 
 /// Load previous snapshot, compute diff, save new snapshot.
@@ -757,7 +770,6 @@ pub(crate) fn apply_diff_with_screen(
     preview: &str,
     screen: impl FnOnce(&ContentSnapshot) -> Option<ContentSnapshot>,
 ) -> (String, bool) {
-    let _ = preview; // MIK-11434 RED: the first fetch still cuts the page itself
     let new_snap = ContentSnapshot::new(url, markdown, std::time::SystemTime::now());
 
     let loaded = store.load_latest_snapshot(url);
@@ -786,10 +798,7 @@ pub(crate) fn apply_diff_with_screen(
         }
         None => {
             let _ = store.save_snapshot(url, &new_snap);
-            format!(
-                "First fetch (cached for future diff):\n\n{}",
-                truncate_markdown(markdown, 4000)
-            )
+            format!("First fetch (cached for future diff):\n\n{preview}")
         }
     };
 
