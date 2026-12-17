@@ -1092,9 +1092,12 @@ fn scoped_decrypt_counts_the_rows_it_could_not_decrypt() {
         creation_utc: 1,
     };
     let rows = vec![row("plain", "v", &[]), row("sealed", "", b"v10abc")];
-    // No key: the plaintext row stays, the encrypted row is counted.
-    let (cookies, undecryptable) = decrypt_scoped_rows(rows, None, false);
+    // No key: the plaintext row stays, the encrypted row comes back scope-only.
+    let (cookies, sealed) = decrypt_scoped_rows(rows, None, false);
     assert_eq!(cookies.len(), 1);
     assert_eq!(cookies[0].name, "plain");
-    assert_eq!(undecryptable, 1);
+    assert_eq!(sealed.len(), 1);
+    assert_eq!(sealed[0].name, "sealed");
+    assert!(sealed[0].value.is_empty());
+    assert_eq!(sealed[0].host_key, ".example.com");
 }

@@ -198,11 +198,12 @@ fn parse_partition_probe(stdout: &str) -> Result<bool> {
 /// rows the database held for the domain, so a caller can tell "no cookies" from
 /// "cookies that may not be sent". Cookies set in a third-party partition
 /// (`top_frame_site_key`, Chromium 100 and later) are left out: there is no
-/// verified top-level site to send them under.
+/// verified top-level site to send them under; their merge keys come back as the
+/// third element.
 pub(super) fn query_cookie_db_scoped(
     temp_db: &std::path::Path,
     domain: &str,
-) -> Result<(Vec<ScopedRow>, usize)> {
+) -> Result<(Vec<ScopedRow>, usize, Vec<super::python_route::MergeKey>)> {
     let conditions = build_domain_conditions(domain).join(" OR ");
     let partition = if has_partition_column(temp_db)? {
         "COALESCE(top_frame_site_key, '')"
@@ -230,7 +231,9 @@ pub(super) fn query_cookie_db_scoped(
         .output()
         .context("Failed to query cookie database")?;
     ensure_sqlite_query_succeeded(output.status.success(), &output.stderr, "scoped cookie")?;
-    Ok(parse_scoped_rows(&String::from_utf8_lossy(&output.stdout)))
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (rows, seen) = parse_scoped_rows(&stdout);
+    Ok((rows, seen, parse_partitioned_keys(&stdout)))
 }
 
 /// Parse the scoped query's tab-separated output into the rows that may be
@@ -281,6 +284,22 @@ pub(super) fn parse_scoped_rows(stdout: &str) -> (Vec<ScopedRow>, usize) {
         })
         .collect();
     (rows, seen)
+}
+
+/// The merge keys of the rows the scoped query returned from a third-party
+/// partition: the Python route may not hand a cookie of that identity back.
+pub(super) fn parse_partitioned_keys(stdout: &str) -> Vec<super::python_route::MergeKey> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.splitn(9, '\t').collect();
+            let [name, _, _, host_key, path, _, _, _, partition] = parts[..] else {
+                return None;
+            };
+            (!partition.trim().is_empty())
+                .then(|| super::python_route::merge_key(host_key, name, path))
+        })
+        .collect()
 }
 
 fn ensure_sqlite_query_succeeded(success: bool, stderr: &[u8], query_kind: &str) -> Result<()> {
@@ -502,49 +521,60 @@ pub(super) fn decrypt_rich_rows(
     cookies
 }
 
-/// Decrypt scoped rows into cookies, never collapsing by name, and count the
-/// rows that could not be decrypted (no key, a failed decrypt): the caller
-/// decides from that whether another reader may stand in. Mirrors
+/// Decrypt scoped rows into cookies, never collapsing by name. A row that
+/// cannot be decrypted (no key, a failed decrypt) comes back second, as a
+/// scope-only record with an empty value: the Python merge may recover its
+/// value. Mirrors
 /// [`decrypt_rows`] (plaintext as-is, encrypted needs `key`, the domain tag is
 /// stripped when present).
 pub(super) fn decrypt_scoped_rows(
     rows: Vec<ScopedRow>,
     key: Option<&[u8]>,
     has_domain_tag: bool,
-) -> (Vec<super::scope::ScopedCookie>, usize) {
+) -> (
+    Vec<super::scope::ScopedCookie>,
+    Vec<super::scope::ScopedCookie>,
+) {
     let mut cookies = Vec::with_capacity(rows.len());
+    let mut sealed = Vec::new();
     let mut keyless = 0_usize;
-    let mut undecryptable = 0_usize;
     for row in rows {
         let value = if !row.value.is_empty() {
-            row.value
+            Some(row.value.clone())
         } else if row.encrypted_bytes.is_empty() {
             continue;
         } else if let Some(k) = key {
             match decrypt_cookie_value(&row.encrypted_bytes, k, has_domain_tag) {
-                Ok(plain) => plain,
+                Ok(plain) => Some(plain),
                 Err(e) => {
                     warn!("A cookie failed to decrypt: {e}");
-                    undecryptable += 1;
-                    continue;
+                    None
                 }
             }
         } else {
             keyless += 1;
-            continue;
+            None
         };
-        cookies.push(super::scope::ScopedCookie {
-            name: row.name,
-            value,
-            host_key: row.host_key,
-            path: row.path,
-            expires_utc: row.expires_utc,
-            is_secure: row.is_secure,
-            creation_utc: row.creation_utc,
-        });
+        match value {
+            Some(value) => cookies.push(scoped_cookie(row, value)),
+            // Its scope is known, its value is not: the merge may recover it.
+            None => sealed.push(scoped_cookie(row, String::new())),
+        }
     }
     warn_keyless_rows(keyless);
-    (cookies, undecryptable + keyless)
+    (cookies, sealed)
+}
+
+fn scoped_cookie(row: ScopedRow, value: String) -> super::scope::ScopedCookie {
+    super::scope::ScopedCookie {
+        name: row.name,
+        value,
+        host_key: row.host_key,
+        path: row.path,
+        expires_utc: row.expires_utc,
+        is_secure: row.is_secure,
+        creation_utc: row.creation_utc,
+    }
 }
 
 /// Query the schema version of `temp_db` and return whether domain tags are present.

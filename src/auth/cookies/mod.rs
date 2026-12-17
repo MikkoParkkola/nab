@@ -594,7 +594,24 @@ impl CookieSource {
         if !python_may_stand_in(rows, fallback_allowed) {
             return native.map(|read| read.cookies);
         }
-        self.python_cookies(host)
+        let python = self.python_cookies(host)?;
+        // A native read that found rows for the host gave the scope: Python
+        // supplies values only, merged fail closed. Without rows (or after a
+        // failed read) there is nothing to merge with.
+        match native {
+            Ok(read) if read.seen > 0 => {
+                let (merged, drops) = python_route::merge(
+                    python,
+                    &read.cookies,
+                    &read.sealed,
+                    &read.partitioned,
+                    read.profiles <= 1,
+                );
+                drops.report();
+                Ok(merged)
+            }
+            _ => Ok(python),
+        }
     }
 
     /// Native extraction with each cookie's scope, over the browser's profiles
@@ -624,10 +641,14 @@ impl CookieSource {
                 Ok(read) => {
                     total.seen += read.seen;
                     total.undecryptable += read.undecryptable;
+                    total.profiles += read.profiles;
+                    total.sealed.extend(read.sealed);
+                    total.partitioned.extend(read.partitioned);
                     if !scope::eligible(&read.cookies, url, now).is_empty() {
                         total.cookies = read.cookies;
                         return Ok(total);
                     }
+                    total.cookies.extend(read.cookies);
                 }
                 Err(error) => {
                     first_error.get_or_insert(error);
@@ -648,34 +669,39 @@ impl CookieSource {
     ) -> Result<ScopedRead> {
         let temp_db = copy_db_to_temp(cookie_path)?;
         let extraction = (|| {
-            let (rows, seen) = query_cookie_db_scoped(&temp_db, domain)?;
+            let (rows, seen, partitioned) = query_cookie_db_scoped(&temp_db, domain)?;
             let needs_key = rows
                 .iter()
                 .any(|row| row.value.is_empty() && !row.encrypted_bytes.is_empty());
             let domain_tag = load_cookie_domain_tag_if_needed(needs_key, interaction, || {
                 has_domain_tag(&temp_db)
             })?;
-            Ok::<_, anyhow::Error>((domain_tag, rows, seen))
+            Ok::<_, anyhow::Error>((domain_tag, rows, seen, partitioned))
         })();
         if let Some(parent) = temp_db.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
-        let (domain_tag, rows, seen) = extraction?;
+        let (domain_tag, rows, seen, partitioned) = extraction?;
         if rows.is_empty() {
             return Ok(ScopedRead {
                 seen,
+                partitioned,
+                profiles: usize::from(seen > 0),
                 ..ScopedRead::default()
             });
         }
         let key = load_cookie_key_if_needed(domain_tag.is_some(), interaction, || {
             self.get_keychain_key_with_interaction(interaction)
         })?;
-        let (cookies, undecryptable) =
+        let (cookies, sealed) =
             decrypt_scoped_rows(rows, key.as_deref(), domain_tag.unwrap_or(false));
         Ok(ScopedRead {
+            undecryptable: sealed.len(),
             cookies,
+            sealed,
+            partitioned,
+            profiles: 1,
             seen,
-            undecryptable,
         })
     }
 
@@ -783,6 +809,12 @@ impl CookieSource {
 #[derive(Default)]
 struct ScopedRead {
     cookies: Vec<ScopedCookie>,
+    /// The rows no key opened, as scope-only records (empty value).
+    sealed: Vec<ScopedCookie>,
+    /// The identities of the partitioned rows the read left out.
+    partitioned: Vec<python_route::MergeKey>,
+    /// How many profiles held rows for the host.
+    profiles: usize,
     /// Rows the databases held for the host, before any rule dropped one.
     seen: usize,
     /// Rows that could not be decrypted (no key, a failed decrypt).

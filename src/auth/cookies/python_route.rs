@@ -121,6 +121,86 @@ fn expiry_to_chromium(expires: Option<f64>) -> Option<i64> {
     })
 }
 
+/// The identity two readers agree on: host key without its leading dot
+/// (lower-cased), name, path.
+pub(super) type MergeKey = (String, String, String);
+
+pub(super) fn merge_key(host_key: &str, name: &str, path: &str) -> MergeKey {
+    (
+        host_key.trim_start_matches('.').to_ascii_lowercase(),
+        name.to_owned(),
+        path.to_owned(),
+    )
+}
+
+/// What the merge left out, by reason.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Drops {
+    pub(super) partitioned: usize,
+    pub(super) several_profiles: usize,
+    pub(super) ambiguous: usize,
+    pub(super) no_native_record: usize,
+}
+
+impl Drops {
+    /// One line per reason that dropped something, on stderr: counts only,
+    /// never a name, a domain or a value.
+    pub(super) fn report(&self) {
+        use std::io::Write as _;
+        for (reason, count) in [
+            ("partitioned", self.partitioned),
+            ("several profiles", self.several_profiles),
+            ("ambiguous", self.ambiguous),
+            ("no native record", self.no_native_record),
+        ] {
+            if count > 0 {
+                let _ = writeln!(std::io::stderr(), "cookies dropped ({reason}): {count}");
+            }
+        }
+    }
+}
+
+/// Merge the Python cookies into a Chromium store the native reader could not
+/// fully decrypt: the native rows supply the scope, Python only the value.
+/// `readable` are the decrypted native cookies (kept as they are), `sealed` the
+/// scope-only records of the rows no key opened, `partitioned` the identities
+/// of the partitioned rows. Fail closed: a Python cookie is taken only when
+/// exactly one sealed record matches it, the native read used a single profile
+/// and the identity is not a partitioned one.
+pub(super) fn merge(
+    python: Vec<ScopedCookie>,
+    readable: &[ScopedCookie],
+    sealed: &[ScopedCookie],
+    partitioned: &[MergeKey],
+    single_profile: bool,
+) -> (Vec<ScopedCookie>, Drops) {
+    let key = |cookie: &ScopedCookie| merge_key(&cookie.host_key, &cookie.name, &cookie.path);
+    let mut merged = readable.to_vec();
+    let mut drops = Drops::default();
+    for cookie in python {
+        let identity = key(&cookie);
+        if readable.iter().any(|native| key(native) == identity) {
+            continue; // the native value stands
+        }
+        if partitioned.contains(&identity) {
+            drops.partitioned += 1;
+        } else if !single_profile {
+            drops.several_profiles += 1;
+        } else {
+            let mut matches = sealed.iter().filter(|native| key(native) == identity);
+            match (matches.next(), matches.next()) {
+                (Some(native), None) => merged.push(ScopedCookie {
+                    value: cookie.value,
+                    ..native.clone()
+                }),
+                (Some(_), Some(_)) => drops.ambiguous += 1,
+                (None, _) => drops.no_native_record += 1,
+            }
+        }
+    }
+    (merged, drops)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +263,60 @@ mod tests {
     fn an_error_object_or_text_is_no_cookies() {
         assert!(parse_records(r#"{"__error__":"no module"}"#).is_empty());
         assert!(parse_records("not json").is_empty());
+    }
+
+    fn cookie(host_key: &str, name: &str, value: &str) -> ScopedCookie {
+        ScopedCookie {
+            name: name.into(),
+            value: value.into(),
+            host_key: host_key.into(),
+            path: "/".into(),
+            expires_utc: 0,
+            is_secure: false,
+            creation_utc: 1,
+        }
+    }
+
+    #[test]
+    fn the_merge_is_fail_closed() {
+        let sealed = [
+            cookie("h.test", "ctl", ""),
+            cookie("h.test", "amb", ""),
+            cookie(".h.test", "amb", ""),
+            cookie("h.test", "part", ""),
+        ];
+        let readable = [cookie("h.test", "plain", "native")];
+        let partitioned = [merge_key("h.test", "part", "/")];
+        let python = vec![
+            cookie("h.test", "ctl", "ctlval"),
+            cookie("h.test", "amb", "x"),
+            cookie("h.test", "ghost", "x"),
+            cookie("h.test", "part", "x"),
+            cookie("h.test", "plain", "python"),
+        ];
+        let (merged, drops) = merge(python.clone(), &readable, &sealed, &partitioned, true);
+        let names: Vec<&str> = merged.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["plain", "ctl"]);
+        assert_eq!(
+            merged[0].value, "native",
+            "a native value is never replaced"
+        );
+        assert_eq!(
+            merged[1].value, "ctlval",
+            "the unique match takes the Python value"
+        );
+        assert_eq!(
+            drops,
+            Drops {
+                partitioned: 1,
+                several_profiles: 0,
+                ambiguous: 1,
+                no_native_record: 1
+            }
+        );
+        // Two profiles: nothing is recovered.
+        let (merged, drops) = merge(python, &readable, &sealed, &partitioned, false);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(drops.several_profiles, 3);
     }
 }
