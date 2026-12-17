@@ -921,11 +921,14 @@ mod tests {
         }
     }
 
+    /// Two fingerprint sequences and the shared start and end expected of them.
+    type EndsCase<'a> = (&'a [u64], &'a [u64], (usize, usize));
+
     /// MIK-11445: the common start, then the common end of what is left, are
     /// matched without any comparison, and never overlap.
     #[test]
     fn the_common_ends_are_trimmed_without_overlap() {
-        let cases: [(&[u64], &[u64], (usize, usize)); 6] = [
+        let cases: [EndsCase; 6] = [
             (&[1, 2, 3], &[1, 2, 3], (3, 0)),
             (&[1, 2], &[1, 2, 3], (2, 0)),
             (&[9, 1, 2], &[1, 2], (0, 2)),
