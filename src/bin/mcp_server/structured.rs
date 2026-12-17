@@ -241,3 +241,39 @@ pub(crate) fn server_icons() -> Vec<rust_mcp_sdk::schema::Icon> {
         },
     ]
 }
+
+#[cfg(test)]
+mod notice_tests {
+    use super::insert_screen_notices;
+
+    fn inserted(notices: &[&str]) -> serde_json::Map<String, serde_json::Value> {
+        let owned: Vec<String> = notices.iter().map(|n| (*n).to_string()).collect();
+        let mut map = serde_json::Map::new();
+        insert_screen_notices(&mut map, &owned);
+        map
+    }
+
+    #[test]
+    fn notices_that_clean_to_nothing_leave_no_entry() {
+        let map = inserted(&["", "  \n\t ", "\u{202E}\u{0007}"]);
+        assert!(!map.contains_key("screen_notices"));
+    }
+
+    #[test]
+    fn notices_keep_their_order_and_drop_only_the_empty_ones() {
+        let map = inserted(&["first", "\u{0007}", "second\nline"]);
+        assert_eq!(
+            map["screen_notices"],
+            serde_json::json!(["first", "second line"])
+        );
+    }
+
+    #[test]
+    fn an_ordinary_fetch_notice_passes_through_unchanged() {
+        let map = inserted(&["Content screen: 1 link rewritten"]);
+        assert_eq!(
+            map["screen_notices"],
+            serde_json::json!(["Content screen: 1 link rewritten"])
+        );
+    }
+}
