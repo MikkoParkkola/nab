@@ -2472,7 +2472,7 @@ async fn maybe_fallback_cookie_profiles(
                 cfg,
                 profile,
                 &cookie_header,
-                Some(cookie_source_name(source)),
+                retry_browser(source),
             )
             .await
             {
@@ -2527,6 +2527,36 @@ fn cookie_source_name(source: nab::CookieSource) -> &'static str {
         nab::CookieSource::Chrome => "chrome",
         nab::CookieSource::Firefox => "firefox",
         nab::CookieSource::Safari => "safari",
+    }
+}
+
+/// The browser the automatic retry hands to the request for `source`: its own
+/// profile, so the retry's cookies go through the per-hop chain like the main
+/// request's (a header route would send them as one fixed string).
+fn retry_browser(source: nab::CookieSource) -> Option<&'static str> {
+    Some(cookie_source_name(source))
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::{cookie_source_name, retry_browser};
+
+    /// The retry's request carries its own profile's name, so its cookies go
+    /// through the per-hop chain like the main request's (MIK-11441 step 2).
+    #[test]
+    fn the_automatic_retry_judges_its_profiles_cookies_at_every_hop() {
+        for source in [
+            nab::CookieSource::Brave,
+            nab::CookieSource::Chrome,
+            nab::CookieSource::Firefox,
+            nab::CookieSource::Safari,
+        ] {
+            assert_eq!(
+                retry_browser(source),
+                Some(cookie_source_name(source)),
+                "{source:?}"
+            );
+        }
     }
 }
 
