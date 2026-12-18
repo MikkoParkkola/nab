@@ -489,6 +489,12 @@ fn submit_output_schema_declares_the_optional_download_note() {
     let properties = submit.properties.expect("submit schema properties");
     assert_eq!(properties["download_note"]["type"], "string");
     assert!(!submit.required.iter().any(|r| r == "download_note"));
+    let fetch = crate::fetch_output_schema();
+    let fetch_properties = fetch.properties.expect("fetch schema properties");
+    assert_eq!(
+        properties["download_note"],
+        fetch_properties["download_note"]
+    );
 }
 
 #[test]
