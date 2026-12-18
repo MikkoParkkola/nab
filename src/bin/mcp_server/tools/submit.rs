@@ -570,12 +570,14 @@ mod tests {
         let filler = "x".repeat(crate::structured::TOOL_TRUNCATION_LIMIT - 14);
         let html = format!("<p>{filler} {SPELLING} and the rest</p>");
         let (_, open_structured) = parts(&reply_with(&html, Vec::new(), &open).await);
+        let open_content = open_structured["content"].as_str().unwrap();
         assert!(
-            open_structured["content"]
-                .as_str()
-                .unwrap()
-                .contains("ignore-pr"),
+            open_content.contains("ignore-pr"),
             "the cut never reached the payload"
+        );
+        assert!(
+            !open_content.contains(SPELLING),
+            "the cut did not split the payload"
         );
         let screen = screen_for("https://forms.invalid/post");
         let (text, structured) = parts(&reply_with(&html, Vec::new(), &screen).await);
@@ -589,9 +591,10 @@ mod tests {
     }
 
     /// The form's method and action are the page's text: each is screened on
-    /// the line the tool prints, and a refusal ends the call before the POST.
+    /// the line the tool prints, and a refusal is an error that names nothing
+    /// of the line. That `run` makes this call before the POST is a pin.
     #[test]
-    fn the_form_line_is_screened_and_a_refusal_ends_the_call() {
+    fn the_form_line_is_screened_and_a_refusal_is_a_fixed_error() {
         let mut form = nab::Form::parse_all(r#"<form method="post" action="/go"><input></form>"#)
             .expect("a form")
             .remove(0);
@@ -712,9 +715,17 @@ mod tests {
     #[tokio::test]
     async fn an_ordinary_reply_is_shown_unchanged() {
         let screen = screen_for("https://forms.invalid/post");
-        let (_, shown) = parts(&reply_with(CLEAN_REPLY, Vec::new(), &screen).await);
+        let (text, shown) = parts(&reply_with(CLEAN_REPLY, Vec::new(), &screen).await);
         let (_, as_converted) = parts(&reply_with(CLEAN_REPLY, Vec::new(), &open).await);
         assert_eq!(shown, as_converted);
+        assert!(text.contains("the form was sent."), "{text}");
+        assert!(
+            shown["content"]
+                .as_str()
+                .unwrap()
+                .contains("the form was sent."),
+            "{shown:?}"
+        );
         assert!(!shown.contains_key("screen_notices"), "{shown:?}");
     }
 
