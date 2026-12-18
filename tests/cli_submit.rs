@@ -164,3 +164,41 @@ fn a_reply_cut_short_does_not_name_a_get_forms_fields() {
     );
     assert!(!said.contains(secret), "a field value was printed: {said}");
 }
+
+/// MIK-11469: a reply over the download cap (10 MiB) is read only up to the
+/// cap, as `nab fetch` reads a page: what was read prints, and the note that
+/// the page is incomplete goes to stderr, never into the printed page.
+#[test]
+fn a_reply_over_the_cap_prints_what_was_read_and_says_so_on_stderr() {
+    let form = plain_form();
+    let bench = Bench::with_handler(Arc::new(move |request: &str| {
+        let line = request.lines().next().unwrap_or_default();
+        if line.contains("/form ") {
+            return http_bytes_response("200 OK", Some("text/html"), form.as_bytes());
+        }
+        // The padding is an unterminated HTML comment: the cut lands inside it.
+        // It adds no elements or text, so the HTML conversion that `submit` always
+        // runs (the reply is converted as text/html whatever it declares) has
+        // nothing to process beyond the tokenizer's pass over the bytes.
+        let mut body = b"<html><body><p>Alpha line.</p><!--".to_vec();
+        body.resize(10 * 1024 * 1024 + 4096, b'x');
+        // Past the cap, after the comment ends: a read without a cap would show it.
+        body.extend_from_slice(b"--><p>Beyond the cap.</p></body></html>");
+        http_bytes_response("200 OK", Some("text/html"), &body)
+    }));
+    let (stdout, stderr) = submit(&bench, &[]);
+    assert!(
+        stdout.contains("Alpha line"),
+        "the part that was read is missing: {}\n{stderr}",
+        &stdout[..stdout.len().min(300)]
+    );
+    assert!(
+        stderr.contains("TRUNCATED") && stderr.contains("incomplete"),
+        "no incomplete-page note on stderr: {stderr}"
+    );
+    assert!(!stdout.contains("TRUNCATED"), "the note is in the page");
+    assert!(
+        !stdout.contains("Beyond the cap"),
+        "the reply was read past the cap"
+    );
+}
