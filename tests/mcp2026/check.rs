@@ -549,9 +549,12 @@ pub fn validate_output(list: &Value, tool: &str, structured: Option<&Value>) -> 
         .map_err(|error| format!("structuredContent {tool}: {error}"))
 }
 
-const PIN_FILE: &str = "/tmp/mcp-2026-schema-pinned.json";
+/// The MCP 2026-07-28 schema, vendored (MIK-11477): the test run makes no
+/// request for it. Commit 271ecc9accafdd9b83a3c869fa67c22953b2af80 of
+/// modelcontextprotocol/modelcontextprotocol, `schema/2026-07-28/schema.json`;
+/// licence and source in the folder's LICENSE and README.
+const PIN_TEXT: &str = include_str!("../fixtures/mcp-spec-2026-07-28/schema.json");
 const PIN_SHA: &str = "ef70b61f99b6d2e5e3b46863822eab08dff6a45bedc7a08914e0e5b133f40203";
-const PIN_URL: &str = "https://raw.githubusercontent.com/modelcontextprotocol/modelcontextprotocol/271ecc9accafdd9b83a3c869fa67c22953b2af80/schema/2026-07-28/schema.json";
 
 pub(crate) fn hex_sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
@@ -767,36 +770,11 @@ pub fn count_method(messages: &[Value], method: &str) -> usize {
 }
 
 fn pinned_text() -> Result<String, String> {
-    if let Ok(text) = std::fs::read_to_string(PIN_FILE)
-        && hex_sha256(text.as_bytes()) == PIN_SHA
-    {
-        return Ok(text);
-    }
-    let text = fetch_pin()?;
-    if hex_sha256(text.as_bytes()) != PIN_SHA {
+    // The file is checked against its hash, so an edited copy fails closed.
+    if hex_sha256(PIN_TEXT.as_bytes()) != PIN_SHA {
         return Err("harness: pinned schema: sha256 mismatch".into());
     }
-    std::fs::write(PIN_FILE, &text).map_err(|error| format!("harness: pinned schema: {error}"))?;
-    Ok(text)
-}
-
-#[allow(
-    clippy::disallowed_methods,
-    reason = "test harness fetching a pinned public schema; not shipped, and the library's TLS builder is not reachable from integration tests' blocking context"
-)]
-fn fetch_pin() -> Result<String, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|error| format!("harness: pinned schema: {error}"))?;
-    client
-        .get(PIN_URL)
-        .send()
-        .map_err(|error| format!("harness: pinned schema: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("harness: pinned schema: {error}"))?
-        .text()
-        .map_err(|error| format!("harness: pinned schema: {error}"))
+    Ok(PIN_TEXT.to_owned())
 }
 
 fn cache() -> &'static Mutex<HashMap<String, jsonschema::Validator>> {
