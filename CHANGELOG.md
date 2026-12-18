@@ -90,6 +90,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`NAB_SSRF_ALLOW_PRIVATE=1`, or an entry in `NAB_SSRF_ALLOWLIST`). A site on a
   loopback or link-local address is refused with no opt-in, as it is for a
   fetch (MIK-11427).
+- `nab login` (without `--browser`) keeps a password or second-factor
+  submission, and every redirect after it, on the origin the login started on.
+  A redirect after the submission to another port or scheme of the same host
+  (or to plain HTTP once the login used HTTPS) is now refused before any
+  request is sent there, with an error that names both origins; the only
+  other scheme change allowed is the same host from plain HTTP on port 80 to
+  HTTPS on port 443. The cookie fallback of a login (`--cookies`) is refused
+  when the login already went through HTTPS and its URL is plain HTTP, so the
+  cookies are not sent over HTTP after HTTPS. This can break a login whose
+  submission relied on a redirect to another port or to HTTP; use the origin
+  the site finally serves from as the login URL. The login page fetch itself
+  (redirects before the form) is not part of this change (MIK-11427).
 - A login request through a `socks4://` or `socks5://` proxy (the client
   resolves the name and sends the address), whether the proxy is explicit or
   comes from the environment, now goes to the address nab approved: the name is
