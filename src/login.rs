@@ -3331,6 +3331,69 @@ mod tests {
         assert!(message.contains("SSRF blocked"), "{message}");
     }
 
+    /// MIK-11427 HOP.3 (coverage of behaviour HOP.1 already gives): on a
+    /// nab-built guarded client the login page's redirect to a destination the
+    /// policy denies is refused. The fixture's own address is admitted, so the
+    /// first hop IS requested and approved (a `deny_all` client would refuse it
+    /// before any redirect), and the denied listener is never connected.
+    #[tokio::test]
+    async fn a_login_page_redirect_to_a_denied_address_is_refused_on_a_nab_built_client() {
+        let denied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop = format!("http://{}/login", denied.local_addr().unwrap());
+        let (listener, port) = Watched::bind().await;
+        let server = Watched::start(listener, vec![("/login", redirect("302 Found", &hop))]);
+        let url = format!("http://127.0.0.1:{port}/login");
+        let server_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let client = AcceleratedClient::new_guarded(
+            crate::ssrf::SsrfPolicy::deny_all(),
+            crate::http_client::Redirects::Follow,
+            &crate::http_client::Route::Direct,
+        )
+        .unwrap()
+        .admitting_login_address(server_addr);
+
+        let result = flow_using(&url, client, None).login(&url).await;
+
+        let wait = std::time::Duration::from_millis(100);
+        assert!(
+            tokio::time::timeout(wait, denied.accept()).await.is_err(),
+            "the denied hop was requested"
+        );
+        assert_eq!(
+            server.finish().await.0,
+            ["GET /login"],
+            "the first hop must be requested and approved before the redirect"
+        );
+        let message = result.expect_err("the hop is denied").to_string();
+        assert!(message.contains("SSRF blocked"), "{message}");
+    }
+
+    /// MIK-11427 HOP.3: the cookie replay's first request is approved under
+    /// the client's own policy too: a replay to a denied address sends nothing.
+    #[tokio::test]
+    async fn a_cookie_replay_to_a_denied_address_is_refused_on_a_nab_built_client() {
+        let (listener, port) = Watched::bind().await;
+        let server = Watched::start(listener, vec![("/home", page("<p>Home</p>"))]);
+        let url = format!("http://127.0.0.1:{port}/home");
+        let client = AcceleratedClient::new_guarded(
+            crate::ssrf::SsrfPolicy::deny_all(),
+            crate::http_client::Redirects::Follow,
+            &crate::http_client::Route::Direct,
+        )
+        .unwrap();
+
+        let result = flow_using(&url, client, None)
+            .replay_cookies(&url, "sid=abc")
+            .await;
+
+        assert!(
+            server.finish().await.0.is_empty(),
+            "the replay reached a denied address"
+        );
+        let message = result.expect_err("the replay is denied").to_string();
+        assert!(message.contains("SSRF blocked"), "{message}");
+    }
+
     #[tokio::test]
     async fn r2_a_303_then_a_307_never_sends_the_password_again() {
         let (port, server) = serve(vec![
