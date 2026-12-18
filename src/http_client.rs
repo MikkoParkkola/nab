@@ -475,8 +475,9 @@ impl SsrfGuard {
         check_redirect_hop(url, &self.policy, self.names.resolves_here(url))
     }
 
-    /// The redirect policy of a client that follows up to `max` hops: the
-    /// limit `Policy::limited` would apply, with each hop checked first.
+    /// The redirect policy of a client that follows up to `max` hops: `max`
+    /// redirects are followed and the next is refused, as `Policy::limited(max)`
+    /// does, with each hop checked first.
     fn redirect(&self, max: usize) -> reqwest::redirect::Policy {
         self.redirect_with(max, Downgrade::Follow)
     }
@@ -486,7 +487,10 @@ impl SsrfGuard {
     fn redirect_with(&self, max: usize, downgrade: Downgrade) -> reqwest::redirect::Policy {
         let guard = self.clone();
         reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= max {
+            // `previous` holds the initial URL and each redirect target
+            // already followed, so this is redirect number `previous().len()`;
+            // it is refused once that passes `max`, as `Policy::limited` does.
+            if attempt.previous().len() > max {
                 return attempt.error("too many redirects");
             }
             if let Err(error) = guard.check_hop(attempt.url()) {
