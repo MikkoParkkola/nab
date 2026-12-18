@@ -70,6 +70,9 @@ echo "canary ok: only lo, connect exit 7"
 
 total=0
 failed=0
+# One hanging test must not stall the job without a line naming the binary:
+# each executable gets this many seconds (the slowest took well under half).
+limit=1200
 run_as_user() {
   runuser -u "${NAB_NS_USER}" -- env PATH="${NAB_NS_PATH}" HOME="${NAB_NS_HOME}" \
     NAB_NET_TESTS=0 CARGO_MANIFEST_DIR="${NAB_NS_ROOT}" "$@"
@@ -78,10 +81,14 @@ cd "${NAB_NS_ROOT}"
 while IFS= read -r bin; do
   total=$((total + 1))
   set +e
-  run_as_user "${bin}" >"/tmp/ns-$(basename "${bin}").log" 2>&1
+  run_as_user timeout "${limit}" "${bin}" >"/tmp/ns-$(basename "${bin}").log" 2>&1
   rc=$?
   set -e
-  echo "$(basename "${bin}") rc=${rc}"
+  if [ "${rc}" = "124" ]; then
+    echo "$(basename "${bin}") rc=124 (timed out after ${limit}s)"
+  else
+    echo "$(basename "${bin}") rc=${rc}"
+  fi
   if [ "${rc}" != "0" ]; then
     failed=$((failed + 1))
     tail -n 20 "/tmp/ns-$(basename "${bin}").log" | sed 's/^/    /'
@@ -90,10 +97,14 @@ done <"${NAB_NS_LIST}"
 
 total=$((total + 1))
 set +e
-run_as_user cargo test --doc --locked --offline >"/tmp/ns-doctests.log" 2>&1
+run_as_user timeout "${limit}" cargo test --doc --locked --offline >"/tmp/ns-doctests.log" 2>&1
 rc=$?
 set -e
-echo "doctests rc=${rc}"
+if [ "${rc}" = "124" ]; then
+  echo "doctests rc=124 (timed out after ${limit}s)"
+else
+  echo "doctests rc=${rc}"
+fi
 if [ "${rc}" != "0" ]; then
   failed=$((failed + 1))
   tail -n 20 /tmp/ns-doctests.log | sed 's/^/    /'
