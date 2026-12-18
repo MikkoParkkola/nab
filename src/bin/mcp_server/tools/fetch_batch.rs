@@ -576,15 +576,17 @@ mod tests {
             "Anyone who finds a mistake in the table is asked to write to the archive with the \
              volume, the page and the line, so that the original can be checked by hand.",
         ];
+        let mut rest = String::new();
+        for paragraph in &paragraphs[1..] {
+            rest.push_str("<p>");
+            rest.push_str(paragraph);
+            rest.push_str("</p>");
+        }
         let html = format!(
             "<html><head><title>Harbour records</title></head><body>\
-             <div class=\"post\"><p>{} <a href=\"more\">Read more</a></p>{}</div>\
+             <div class=\"post\"><p>{} <a href=\"more\">Read more</a></p>{rest}</div>\
              <article><p>Short teaser only.</p></article></body></html>",
             paragraphs[0],
-            paragraphs[1..]
-                .iter()
-                .map(|p| format!("<p>{p}</p>"))
-                .collect::<String>()
         );
         let mut answered = page("text/html", &html);
         if let Ok(Checked::Fetched(response)) = &mut answered {
