@@ -276,7 +276,7 @@ mod tests {
             proxy.seen()
         );
         let error = result.expect_err("a denied host must not be read");
-        assert!(crate::test_proxy::is_ssrf_refusal(&error), "{error:#}");
+        assert!(crate::http_client::is_ssrf_refusal(&error), "{error:#}");
     }
 
     /// An allowed host still reaches the proxy, as one `CONNECT` for that

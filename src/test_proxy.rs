@@ -107,14 +107,3 @@ fn answer(
 pub(crate) fn bad_gateway() -> Vec<u8> {
     crate::test_loopback::http_reply("502 Bad Gateway", "", b"")
 }
-
-/// Whether `error`, or anything it wraps, is an SSRF refusal: the answer a
-/// denied first URL or redirect hop must give, not any failure at all.
-pub(crate) fn is_ssrf_refusal(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<crate::error::NabError>(),
-            Some(crate::error::NabError::SsrfBlocked(_))
-        )
-    })
-}

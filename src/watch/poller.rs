@@ -328,7 +328,7 @@ where
 }
 
 /// [`bounded`], with the outputs in the order of `items`.
-fn bounded_in_order<T, F, Fut>(
+pub(crate) fn bounded_in_order<T, F, Fut>(
     items: Vec<T>,
     limit: usize,
     work: F,

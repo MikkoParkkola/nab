@@ -513,7 +513,7 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
             proxy.seen()
         );
         let error = result.expect_err("a denied host must not be read");
-        assert!(crate::test_proxy::is_ssrf_refusal(&error), "{error:#}");
+        assert!(crate::http_client::is_ssrf_refusal(&error), "{error:#}");
     }
 
     /// A redirect to a denied address is refused, not followed, and the
@@ -528,7 +528,7 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
         let result = rt.block_on(LessWrongProvider.extract(PAGE, &client, None, None));
         assert_eq!(proxy.seen().len(), 1, "{:?}", proxy.seen());
         let error = result.expect_err("a denied redirect must not be followed");
-        assert!(crate::test_proxy::is_ssrf_refusal(&error), "{error:#}");
+        assert!(crate::http_client::is_ssrf_refusal(&error), "{error:#}");
     }
 
     /// A redirect to a name with a slow lookup leaves the runtime's one worker

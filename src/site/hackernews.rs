@@ -118,25 +118,21 @@ async fn fetch_front_page(
     // Step 2: fetch each story concurrently (capped at FRONT_PAGE_STORY_COUNT).
     let ids: Vec<u64> = all_ids.into_iter().take(FRONT_PAGE_STORY_COUNT).collect();
 
-    // At most MAX_CONCURRENT_POLLS in flight: each request opens a connection,
-    // and the answers keep the order of the IDs.
-    let texts: Vec<Result<String>> = futures::stream::iter(ids.iter().copied())
-        .map(|id| {
+    // At most MAX_CONCURRENT_POLLS in flight: each request opens a connection.
+    // Each answer is parsed as it arrives, in the order of the IDs; a story
+    // that cannot be fetched or read is left out.
+    let stories: Vec<HNFirebaseItem> = crate::watch::poller::bounded_in_order(
+        ids,
+        crate::watch::poller::MAX_CONCURRENT_POLLS,
+        |id| async move {
             let item_url = format!("{HN_FIREBASE_BASE}/item/{id}.json");
-            async move { fetch_json_text(client, &item_url).await }
-        })
-        .buffered(crate::watch::poller::MAX_CONCURRENT_POLLS)
-        .collect()
-        .await;
-    let mut stories: Vec<HNFirebaseItem> = Vec::with_capacity(ids.len());
-    for fetched in texts {
-        let Ok(text) = fetched else {
-            continue;
-        };
-        if let Ok(item) = serde_json::from_str::<HNFirebaseItem>(&text) {
-            stories.push(item);
-        }
-    }
+            let text = fetch_json_text(client, &item_url).await.ok()?;
+            serde_json::from_str::<HNFirebaseItem>(&text).ok()
+        },
+    )
+    .filter_map(std::future::ready)
+    .collect()
+    .await;
 
     let markdown = format_front_page_markdown(list_name, &stories);
     let title = list_heading(list_name);
@@ -417,6 +413,6 @@ mod tests {
             proxy.seen()
         );
         let error = result.expect_err("a denied host must not be read");
-        assert!(crate::test_proxy::is_ssrf_refusal(&error), "{error:#}");
+        assert!(crate::http_client::is_ssrf_refusal(&error), "{error:#}");
     }
 }
