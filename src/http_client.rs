@@ -2710,9 +2710,11 @@ pub struct SafeFetchResponse {
 }
 
 impl SafeFetchResponse {
-    /// Returns the body as a UTF-8 string, using lossy conversion for non-UTF-8 bytes.
+    /// Returns the body as text, decoded by the byte-order mark or the charset
+    /// of the `Content-Type` header (UTF-8 when neither says otherwise); a
+    /// byte that does not decode becomes U+FFFD.
     pub fn text_lossy(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
+        crate::content::charset::decode_body(&self.body, &self.content_type).into_owned()
     }
 
     /// Returns `true` if the Content-Type indicates markdown
@@ -2953,20 +2955,19 @@ pub(crate) async fn read_bytes_capped_to(response: Response, cap: usize) -> Resu
     Ok(body)
 }
 
-/// [`read_bytes_capped`] decoded as `Response::text` decoded it: by the
-/// charset of the `Content-Type`, UTF-8 when it names none. The headers are
-/// taken before the body is consumed: the decode needs them.
+/// [`read_bytes_capped`] decoded by the one page rule
+/// ([`crate::content::charset::decode_body`]): a byte-order mark, else the
+/// charset of the `Content-Type`, else UTF-8. The `Content-Type` is taken
+/// before the body is consumed: the decode needs it.
 pub(crate) async fn read_text_capped(response: Response) -> Result<String> {
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = read_bytes_capped(response).await?;
-    let mut rebuilt = http::Response::new(body);
-    *rebuilt.status_mut() = status;
-    *rebuilt.headers_mut() = headers;
-    Ok(Response::from(rebuilt)
-        .text()
-        .await
-        .map_err(reqwest::Error::without_url)?)
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let bytes = read_bytes_capped(response).await?;
+    Ok(crate::content::charset::decode_body(&bytes, &content_type).into_owned())
 }
 
 /// `error` with the request URL taken out of a `reqwest::Error` that is in its
@@ -4195,12 +4196,28 @@ mod tests {
             url: Url::parse("https://example.com").unwrap(),
             content_type: "text/html".to_string(),
             headers: vec![],
-            body: Bytes::from_static(&[0xff, 0xfe, b'H', b'i']),
+            body: Bytes::from_static(&[0xff, b'H', b'i']),
             truncated: false,
             redirect_count: 0,
         };
         let text = resp.text_lossy();
         assert!(text.contains("Hi"));
+    }
+
+    /// MIK-11453 CHS.1: the client helper decodes by the header's charset.
+    #[test]
+    fn safe_fetch_response_text_follows_the_header_charset() {
+        let resp = SafeFetchResponse {
+            status: StatusCode::OK,
+            version: reqwest::Version::HTTP_11,
+            url: Url::parse("https://example.com").unwrap(),
+            content_type: "text/html; charset=windows-1252".to_string(),
+            headers: vec![],
+            body: Bytes::from_static(b"caf\xE9 \x93x\x94"),
+            truncated: false,
+            redirect_count: 0,
+        };
+        assert_eq!(resp.text_lossy(), "café \u{201c}x\u{201d}");
     }
 
     #[test]
