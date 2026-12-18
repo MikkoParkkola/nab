@@ -32,6 +32,12 @@ is handled); when no login is saved, asks the user for a username, then for the
 password on a page nab opens in their browser (that needs a local stdio session
 and a client that supports URL-mode elicitation).
 
+The login stays on the origin of the URL you give, before and after the form
+(the one exception: the same host from plain HTTP port 80 to HTTPS port 443): a
+redirect to another site, port or scheme stops with an error that names it, so
+a single sign-on that passes through another site needs a login in the user's
+own browser, then `fetch` with their cookies.
+
 Result: a status of success, failed or unverified, the final URL, and whether the
 named `session` was saved. Give an OAuth/SSO URL and the user is asked to sign
 in through their browser; if they accept, the status is `unverified` (nab never
