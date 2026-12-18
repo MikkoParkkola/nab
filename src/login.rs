@@ -1005,37 +1005,37 @@ pub(crate) fn ensure_authorized(
 ) -> Result<()> {
     let login_host = host_of(login_url).context("No host in login URL")?;
     let hop_host = host_of(hop_url).context("No host in form action")?;
-    if login_host != hop_host {
-        anyhow::bail!(
-            "Refusing to submit credentials to {hop_host}: the login started on {login_host}"
-        );
-    }
     let (Ok(login), Ok(hop)) = (url::Url::parse(login_url), url::Url::parse(hop_url)) else {
         anyhow::bail!("Invalid login URL or form action");
     };
+    let (login_origin, hop_origin) = (origin_text(&login), origin_text(&hop));
+    if login_host != hop_host {
+        anyhow::bail!(
+            "Refusing to submit credentials to {hop_host}: the login started on {login_host} \
+             (the login origin is {login_origin}, this hop is {hop_origin})"
+        );
+    }
     if transport.after(login_url) == SecretTransport::HttpsOnly && !is_https(hop_url) {
         anyhow::bail!(
             "Refusing to submit credentials over plain HTTP to {hop_host}: the login already used \
-             HTTPS (it started on {} port {} ({}), this hop is {} port {} ({}))",
-            login.host_str().unwrap_or("?"),
-            login.port_or_known_default().unwrap_or(0),
-            login.scheme(),
-            hop.host_str().unwrap_or("?"),
-            hop.port_or_known_default().unwrap_or(0),
-            hop.scheme(),
+             HTTPS (the login origin is {login_origin}, this hop is {hop_origin})"
         );
     }
     if secret_post::body_may_follow(&login, &hop) {
         return Ok(());
     }
     anyhow::bail!(
-        "Refusing to submit credentials to {} port {} ({}): the login started on {} port {} ({})",
-        hop.host_str().unwrap_or("?"),
-        hop.port_or_known_default().unwrap_or(0),
-        hop.scheme(),
-        login.host_str().unwrap_or("?"),
-        login.port_or_known_default().unwrap_or(0),
-        login.scheme(),
+        "Refusing to submit credentials to {hop_origin}: the login started on {login_origin}"
+    )
+}
+
+/// An origin as the refusals name it: host, effective port and scheme.
+fn origin_text(url: &url::Url) -> String {
+    format!(
+        "{} port {} ({})",
+        url.host_str().unwrap_or("?"),
+        url.port_or_known_default().unwrap_or(0),
+        url.scheme()
     )
 }
 
@@ -1338,6 +1338,25 @@ mod tests {
                 );
             }
         }
+        // Every refusal names both origins, the host case included.
+        let error = ensure_authorized(login_http, "https://www.example.com/next", plain)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Refusing to submit credentials to www.example.com:")
+                && error.contains("example.com port 80 (http)")
+                && error.contains("www.example.com port 443 (https)"),
+            "{error}"
+        );
+        let error = ensure_authorized(login_https, "http://example.com/next", secured)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("Refusing to submit credentials over plain HTTP to example.com")
+                && error.contains("example.com port 443 (https)")
+                && error.contains("example.com port 80 (http)"),
+            "{error}"
+        );
         // Compared with the login URL, not the previous hop: after HTTPS the
         // login's plain-http leg stays refused.
         assert!(ensure_authorized(login_http, "https://example.com/hop", plain).is_ok());
@@ -2053,7 +2072,7 @@ mod tests {
     }
 
     /// [`serve_with`] that keeps accepting until `stop` fires (or is dropped)
-    /// instead of after an idle gap. Only [`HttpsHop`] uses it.
+    /// instead of after an idle gap. [`HttpsHop`] and [`Watched`] use it.
     fn serve_until(
         listener: tokio::net::TcpListener,
         routes: Vec<(&'static str, String)>,
@@ -2161,7 +2180,10 @@ mod tests {
             "the replay was sent over plain http after HTTPS"
         );
         let message = format!("{:#}", result.expect_err("the replay must be refused"));
-        assert!(message.contains("HTTPS"), "{message}");
+        assert!(
+            message.contains("Refusing to replay the session cookies over plain HTTP"),
+            "{message}"
+        );
     }
 
     /// Reads one request from `socket`, records it, and writes the route's reply.

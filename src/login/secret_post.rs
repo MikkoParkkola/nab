@@ -53,9 +53,6 @@ pub(super) async fn post_secret(
 
     for _ in 0..MAX_SECRET_REDIRECTS {
         ensure_authorized(target.login_url, url.as_str(), target.transport)?;
-        if let (Some(_), Some(from)) = (body, &previous) {
-            ensure_body_may_follow(from, &url)?;
-        }
         // Kept in the target, so a later step (the OTP) knows HTTPS was reached.
         target.transport = target.transport.after(url.as_str());
         if let Some(from) = &previous {
@@ -271,7 +268,11 @@ fn header_map(headers: &[(&str, &str)]) -> Result<HeaderMap> {
 /// Whether a request that carries the password may be sent again to `next`
 /// after `from`: the same origin, or the same host upgraded from plain HTTP
 /// on port 80 to HTTPS on port 443, which only moves the secret to a
-/// stronger channel.
+/// stronger channel. `ensure_authorized` applies it between the login URL and
+/// every hop of a credential POST; since each hop is authorized against the
+/// login URL, the one pair of authorized hops this would refuse (the HTTPS
+/// upgrade back to plain HTTP) is already refused there by the sticky HTTPS
+/// state, so the loop has no separate body check.
 pub(super) fn body_may_follow(from: &Url, next: &Url) -> bool {
     same_origin(from, next)
         || (from.scheme() == "http"
@@ -280,15 +281,4 @@ pub(super) fn body_may_follow(from: &Url, next: &Url) -> bool {
                 == next.host_str().map(str::to_ascii_lowercase)
             && from.port_or_known_default() == Some(80)
             && next.port_or_known_default() == Some(443))
-}
-
-fn ensure_body_may_follow(from: &Url, next: &Url) -> Result<()> {
-    if body_may_follow(from, next) {
-        return Ok(());
-    }
-    anyhow::bail!(
-        "Refusing to submit credentials to another origin: {} to {}",
-        from.origin().ascii_serialization(),
-        next.origin().ascii_serialization()
-    )
 }
