@@ -522,12 +522,72 @@ mod tests {
     /// A whole answer: the status line, the extra header lines (each ending in
     /// CRLF), the length of `body`, then `body`.
     fn answer(status: &str, extra_headers: &str, body: &str) -> Vec<u8> {
+        answer_bytes(status, extra_headers, body.as_bytes())
+    }
+
+    /// [`answer`] with a body that is not text.
+    fn answer_bytes(status: &str, extra_headers: &str, body: &[u8]) -> Vec<u8> {
         [
             format!("HTTP/1.1 {status}\r\n{extra_headers}").as_bytes(),
             format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes(),
-            body.as_bytes(),
+            body,
         ]
         .concat()
+    }
+
+    /// A declared charset is honoured, as the raw read honoured it. GUARD.
+    #[tokio::test]
+    async fn a_declared_charset_is_decoded() {
+        let (proxy, _lines) = scripted_proxy(|_| {
+            answer_bytes(
+                "200 OK",
+                "Content-Type: text/html; charset=iso-8859-1\r\n",
+                b"<html><body><p>caf\xe9-marker</p></body></html>",
+            )
+        })
+        .await;
+        let text = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await
+            .expect("a latin-1 page is read");
+        assert!(text.contains("caf\u{e9}-marker"), "{text}");
+    }
+
+    /// An error status still hands its body to the reader, as before. GUARD.
+    #[tokio::test]
+    async fn a_not_found_answer_still_hands_over_its_body() {
+        let (proxy, _lines) = scripted_proxy(|_| {
+            answer(
+                "404 Not Found",
+                "Content-Type: text/html\r\n",
+                "<html><body><p>gone-marker</p></body></html>",
+            )
+        })
+        .await;
+        let text = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await
+            .expect("an error page is still read");
+        assert!(text.contains("gone-marker"), "{text}");
+    }
+
+    /// A partial answer (206) is refused: a page cut short is not the page.
+    /// A deliberate change: the raw read returned it.
+    #[tokio::test]
+    async fn a_partial_answer_is_refused() {
+        let (proxy, _lines) = scripted_proxy(|_| {
+            answer(
+                "206 Partial Content",
+                "Content-Type: text/html\r\nContent-Range: bytes 0-9/100\r\n",
+                "<html>cut",
+            )
+        })
+        .await;
+        let result = fetcher_through(&proxy)
+            .fetch_text("http://93.184.216.34/x")
+            .await;
+        let error = result.expect_err("a partial page must be refused");
+        assert!(error.to_string().contains("incomplete"), "{error}");
     }
 
     /// A URL the policy denies is never sent to the proxy, and the refusal is
