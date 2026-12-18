@@ -300,7 +300,10 @@ mod tests {
         let program = args[1].to_string_lossy().into_owned();
         assert_eq!(args[0], "-c");
         assert!(!program.contains("d.example"), "host sits in the program");
-        assert_eq!(args.last().map(|a| a.as_os_str()), Some(jar.as_os_str()));
+        assert_eq!(
+            args.last().map(std::ffi::OsString::as_os_str),
+            Some(jar.as_os_str())
+        );
 
         let usable = std::process::Command::new("python3")
             .args(["-c", "pass"])
@@ -316,7 +319,7 @@ mod tests {
         let stub = tempfile::tempdir().expect("stub dir");
         std::fs::write(
             stub.path().join("browser_cookie3.py"),
-            r#"import os
+            r"import os
 
 
 class _C:
@@ -336,7 +339,7 @@ def chrome(**kwargs):
     # The cookie database must arrive exactly when one was given, and unchanged.
     assert kwargs.get('cookie_file') == os.environ.get('STUB_FILE')
     return [_C()]
-"#,
+",
         )
         .expect("write stub");
         let run = |args: &[std::ffi::OsString], file: Option<&std::path::Path>| {

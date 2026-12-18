@@ -2,10 +2,10 @@
 //! numbers as arguments after the program text, never inside it. A file name with a
 //! quote, a backslash and a newline must arrive unchanged and must not alter the program.
 //!
-//! ONE test function only. It changes the process-wide environment (PATH, PYTHONPATH,
-//! NAB_REC); a second test in this binary must not be added without first isolating
-//! the environment (for example by running each phase in a child process whose
-//! environment is set through `Command::env`).
+//! ONE test function only. It changes the process-wide environment (`PATH`,
+//! `PYTHONPATH`, `NAB_REC`); a second test in this binary must not be added without
+//! first isolating the environment (for example by running each phase in a child
+//! process whose environment is set through `Command::env`).
 //! Phase A (always): a stand-in `python3` records its argument vector.
 //! Phase B (real python3 and small stub modules): the unchanged programs run end to end.
 //! Phase B fails when `NAB_REQUIRE_PYTHON=1` and python3 is unusable; otherwise it skips.
@@ -33,7 +33,7 @@ fn frame(path: &str, timestamp: f64) -> ExtractedFrame {
 }
 
 /// Phase A stand-in: one record file per call, the whole argument vector
-/// NUL-delimited. The record directory comes from the NAB_REC variable.
+/// NUL-delimited. The record directory comes from the `NAB_REC` variable.
 fn install_recording_python(dir: &Path) {
     let script = dir.join("python3");
     let body = r#"#!/bin/sh
@@ -148,7 +148,7 @@ async fn phase_a(failures: &mut Vec<String>) {
     }
 }
 
-const PYANNOTE_STUB: &str = r#"
+const PYANNOTE_STUB: &str = r"
 class _Turn:
     def __init__(self, start, end):
         self.start = start
@@ -174,18 +174,18 @@ class Pipeline:
             return _Result(path, num_speakers)
 
         return run
-"#;
+";
 
-const CV2_STUB: &str = r#"
+const CV2_STUB: &str = r"
 class _Img:
     shape = (100, 200, 3)
 
 
 def imread(path):
     return _Img()
-"#;
+";
 
-const DEEPFACE_STUB: &str = r#"
+const DEEPFACE_STUB: &str = r"
 class DeepFace:
     @staticmethod
     def analyze(path, actions=None, enforce_detection=True, silent=False):
@@ -195,7 +195,7 @@ class DeepFace:
             'region': {'x': 10, 'y': 20, 'w': 30, 'h': 40},
             'emotion': {path: 90.0, 'sad': 10.0},
         }]
-"#;
+";
 
 fn write_stub(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
