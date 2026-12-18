@@ -320,16 +320,16 @@ impl TaskTool {
     }
 }
 
-/// The tool's result: `text` as the one text block. When the seed page's
-/// conversion made notes about it (`notices`), they ride in `structured_content`
-/// under `screen_notices`, as in the fetch tool; the text is unchanged.
+/// The tool's result: `text` as the one text block. The tool declares an output
+/// schema, so the result always carries `structured_content`: an object that
+/// holds the seed page's notices (the notes its conversion made about it) under
+/// `screen_notices`, as in the fetch tool, and is empty when there are none.
+/// The text is unchanged.
 fn task_result(text: String, notices: &[String]) -> CallToolResult {
     let mut result = CallToolResult::text_content(vec![TextContent::from(text)]);
     let mut structured = serde_json::Map::new();
     crate::structured::insert_screen_notices(&mut structured, notices);
-    if !structured.is_empty() {
-        result.structured_content = Some(structured);
-    }
+    result.structured_content = Some(structured);
     result
 }
 
