@@ -947,6 +947,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   withheld when it spells an instruction (MIK-11395).
 - Under the refuse policy, a page whose `<title>` spells an instruction in
   an encoded form ends the fetch with the screen's refusal (MIK-11395).
+- `nab stream --info` and `--list` screen the titles, descriptions, URLs and
+  episode ids a streaming service sent, and so do the progress title and the
+  `yle-dl` failure line. A value that spells an instruction in an encoded form
+  prints as `[withheld by the content screen]`; under the refuse policy
+  `--info`, `--list` and the progress title end the command with the screen's
+  refusal, with none of the service's text printed. The `yle-dl` failure line
+  is the one exception: a refused message prints as the placeholder and the
+  stream goes on with the preview URL (MIK-11395).
 
 ### Fixed
 
