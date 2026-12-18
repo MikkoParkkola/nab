@@ -107,8 +107,7 @@ impl ChromeLaunch {
     /// past the startup deadline.
     pub(crate) fn poll_interval(&self) -> Duration {
         self.remaining()
-            .min(Duration::from_millis(200))
-            .max(Duration::from_millis(10))
+            .clamp(Duration::from_millis(10), Duration::from_millis(200))
     }
 
     /// One look: the deadline first (so a published port cannot outlive it,

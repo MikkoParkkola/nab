@@ -159,7 +159,7 @@ pub struct Chrome {
 impl Chrome {
     /// Starts the browser named by `NAB_TEST_CHROME` through the shared
     /// launcher (the same one the library and bin tests use) and waits for its
-    /// DevTools address; a failed start panics with the launcher's report.
+    /// `DevTools` address; a failed start panics with the launcher's report.
     pub fn launch() -> Self {
         let binary = std::env::var("NAB_TEST_CHROME")
             .expect("set NAB_TEST_CHROME to a Chrome or Chromium binary");
