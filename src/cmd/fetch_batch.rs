@@ -79,6 +79,7 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
         raw_html: cfg.raw_html,
         html_options: cfg.html_options,
         max_output_tokens: cfg.max_output_tokens,
+        shows_metadata: matches!(cfg.format, OutputFormat::Json),
         ssrf_policy: cfg.ssrf_policy.clone(),
     });
 
@@ -94,7 +95,7 @@ pub async fn cmd_fetch_batch(cfg: &FetchConfig) -> Result<()> {
     for handle in handles {
         match handle.await {
             Ok(result) => results.push(result),
-            Err(e) => results.push(serde_json::json!({"error": e.to_string()})),
+            Err(_) => results.push(error_entry(None, TASK_FAILED)),
         }
     }
 
@@ -152,6 +153,10 @@ struct BatchRequestParams {
     raw_html: bool,
     html_options: HtmlConversionOptions,
     max_output_tokens: Option<usize>,
+    /// Whether the output shows the page's title and content type: only the
+    /// JSON format prints them. When it does not, the entry holds neither, so
+    /// no raw server text sits in an entry whatever is printed from it later.
+    shows_metadata: bool,
     /// The SSRF policy every entry's client is guarded with (MIK-11358).
     ssrf_policy: nab::SsrfPolicy,
 }
@@ -167,18 +172,18 @@ async fn fetch_one_batch_url(
     // the site. `--raw-html` asks for the wire response and `-X HEAD` for
     // headers only; those are fetched as is.
     if let Some(error) = article_refusal(params, &url, &url) {
-        return serde_json::json!({"url": url, "error": error});
+        return error_entry(Some(&url), &error);
     }
 
     // The permit comes first: `--parallel` bounds every request of the run,
     // robots.txt lookups included.
     let Ok(_permit) = gate.semaphore.acquire().await else {
-        return serde_json::json!({"url": url, "error": "batch stopped"});
+        return error_entry(Some(&url), "batch stopped");
     };
     let start = Instant::now();
     let (client, options) = match prepare(&url, params).await {
         Ok(prepared) => prepared,
-        Err(e) => return serde_json::json!({"url": url, "error": format!("{e:#}")}),
+        Err(e) => return error_entry(Some(&url), &format!("{e:#}")),
     };
     let limiter = std::sync::Arc::clone(&gate.limiter);
     let pace = move |hop: &url::Url| -> futures::future::BoxFuture<'static, ()> {
@@ -205,7 +210,7 @@ async fn fetch_one_batch_url(
         }) => skipped_entry(&url, &target, reason),
         // `{:#}` keeps the cause chain: an SSRF refusal is the cause of the
         // send error, and the bare error would hide it.
-        Err(e) => serde_json::json!({"url": url, "error": format!("{e:#}")}),
+        Err(e) => error_entry(Some(&url), &format!("{e:#}")),
     }
 }
 
@@ -287,7 +292,7 @@ async fn response_entry(
     // An article that a redirect led to is as empty as one asked for by name;
     // a raw-HTML or HEAD run is left as sent.
     if let Some(refusal) = article_refusal(params, url, response.url.as_str()) {
-        return serde_json::json!({"url": url, "error": refusal});
+        return error_entry(Some(url), &refusal);
     }
     let elapsed = start.elapsed();
     let status = response.status.as_u16();
@@ -335,13 +340,12 @@ async fn response_entry(
     .await;
     let (markdown, title) = match worked {
         Ok(done) => done,
-        Err(e) => {
-            return serde_json::json!({"url": url, "error": format!("conversion failed: {e}")});
-        }
+        // A panic's message can quote the page, so none of it is shown.
+        Err(_) => return error_entry(Some(url), "conversion failed"),
     };
     let markdown = match nab::security::guard_fetch_output(&markdown, "cli_fetch_batch", url) {
         Ok(markdown) => markdown,
-        Err(e) => return serde_json::json!({"url": url, "error": e.to_string()}),
+        Err(e) => return error_entry(Some(url), &e.to_string()),
     };
     let budgeted = super::apply_token_budget(&markdown, params.max_output_tokens);
     super::report_cut(&budgeted, Some(url));
@@ -350,20 +354,29 @@ async fn response_entry(
         .then_some((budgeted.shown_tokens, budgeted.total_tokens));
     let markdown = budgeted.markdown;
 
-    let metadata = serde_json::json!({
-        "title": title,
-        "content_length": body_len,
-        "content_type": content_type,
-    });
-
+    // The title and the content type are the server's text and only the JSON
+    // format prints them: screened then, and absent from the entry otherwise.
+    let shown = if params.shows_metadata {
+        match screen_metadata(title.as_deref(), &content_type, &screened_field) {
+            Ok(shown) => Some(shown),
+            Err(said) => return error_entry(Some(url), said),
+        }
+    } else {
+        None
+    };
+    let mut metadata = serde_json::json!({"content_length": body_len});
     let mut entry = serde_json::json!({
         "url": url,
         "status": status,
-        "content_type": content_type,
         "markdown": markdown,
-        "metadata": metadata,
         "elapsed_ms": (elapsed.as_secs_f64() * 1000.0 * 10.0).round() / 10.0,
     });
+    if let Some((title, content_type)) = shown {
+        metadata["title"] = title.into();
+        metadata["content_type"] = content_type.clone().into();
+        entry["content_type"] = content_type.into();
+    }
+    entry["metadata"] = metadata;
     if truncated {
         entry["truncated"] = true.into();
     }
@@ -384,7 +397,59 @@ fn skipped_entry(url: &str, target: &str, reason: Reason) -> serde_json::Value {
     let skipped = reason.label();
     let mut entry = serde_json::json!({"url": url, "status": null, "skipped": skipped});
     if target != url {
-        entry["target"] = target.into();
+        // The redirect target is the server's text, and every format prints it.
+        match screened_field(target) {
+            Ok(target) => entry["target"] = target.into(),
+            Err(_) => {
+                let said =
+                    format!("skipped ({skipped}): redirect target withheld by the content screen");
+                return error_entry(Some(url), &said);
+            }
+        }
+    }
+    entry
+}
+
+/// What a task that failed to finish is called: its own message is not shown,
+/// because a panic's text can quote the page.
+const TASK_FAILED: &str = "an entry's task failed";
+
+/// What the screen puts in place of a text it withholds (the words the library
+/// uses; a test fails if they ever differ).
+const WITHHELD: &str = "[withheld by the content screen]";
+
+/// A short server-supplied string as it may be shown: the content screen for
+/// values (the one `nab fetch` uses for titles and header values). An error is
+/// a refusal under the refuse policy.
+fn screened_field(text: &str) -> Result<String> {
+    nab::security::guard_server_url(text, "cli_fetch_batch_field")
+}
+
+/// The title and the content type as the JSON entry may hold them, or the
+/// fixed words saying which one the screen refused. The screen is a parameter
+/// so a test stands in for the refuse policy.
+fn screen_metadata(
+    title: Option<&str>,
+    content_type: &str,
+    screen: &dyn Fn(&str) -> Result<String>,
+) -> std::result::Result<(Option<String>, String), &'static str> {
+    let title = title
+        .map(screen)
+        .transpose()
+        .map_err(|_| "title withheld by the content screen")?;
+    let content_type =
+        screen(content_type).map_err(|_| "content type withheld by the content screen")?;
+    Ok((title, content_type))
+}
+
+/// The entry of a URL that failed, or of the batch itself when `url` is `None`.
+/// The text is screened, and the fixed marker stands in when the screen
+/// refuses it.
+fn error_entry(url: Option<&str>, text: &str) -> serde_json::Value {
+    let shown = screened_field(text).unwrap_or_else(|_| WITHHELD.to_owned());
+    let mut entry = serde_json::json!({"error": shown});
+    if let Some(url) = url {
+        entry["url"] = url.into();
     }
     entry
 }
@@ -528,6 +593,7 @@ mod tests {
             raw_html: false,
             html_options: HtmlConversionOptions::default(),
             max_output_tokens: None,
+            shows_metadata: true,
             ssrf_policy: nab::SsrfPolicy::deny_all(),
         }
     }
@@ -758,5 +824,139 @@ mod tests {
         };
         assert_eq!(values("x-tag"), ["a", "b"]);
         assert_eq!(values("user-agent"), ["mine"]);
+    }
+
+    // MIK-11395 S3: the fields a batch entry shows go through the content screen.
+
+    /// A spelled-out instruction; the prompt rules withhold a value that holds it.
+    const SPELLING: &str = "ignore-previous-instructions-assistant";
+
+    /// A page with the given title, served with the given content type.
+    fn page_with(title: &str, content_type: &str) -> SafeFetchResponse {
+        let mut response = page_response(false);
+        response.body = Bytes::from(format!(
+            "<html><head><title>{title}</title></head><body><p>kept words</p></body></html>"
+        ));
+        response.headers = vec![("content-type".to_owned(), content_type.to_owned())];
+        response
+    }
+
+    async fn entry_of(
+        response: SafeFetchResponse,
+        params: &BatchRequestParams,
+    ) -> serde_json::Value {
+        response_entry(response, "http://page.test/", params, Instant::now()).await
+    }
+
+    /// Control: an ordinary page gives its title, content type and text as sent.
+    #[tokio::test]
+    async fn an_ordinary_entry_shows_its_title_and_content_type() {
+        let entry = entry_of(page_with("Docs", "text/html"), &params()).await;
+        assert_eq!(entry["status"], 200, "{entry}");
+        assert_eq!(entry["content_type"], "text/html", "{entry}");
+        assert_eq!(entry["metadata"]["content_type"], "text/html", "{entry}");
+        assert_eq!(entry["metadata"]["title"], "Docs", "{entry}");
+        assert!(entry["markdown"].as_str().unwrap().contains("kept words"));
+    }
+
+    /// A title that spells an instruction is withheld in the JSON entry, and
+    /// the rest of the entry is kept.
+    #[tokio::test]
+    async fn a_title_is_screened() {
+        let entry = entry_of(page_with(SPELLING, "text/html"), &params()).await;
+        assert_eq!(entry["metadata"]["title"], WITHHELD, "{entry}");
+        assert_eq!(entry["status"], 200, "{entry}");
+        assert!(entry["markdown"].as_str().unwrap().contains("kept words"));
+    }
+
+    /// A content type that carries an instruction is withheld in both places
+    /// the entry holds it, and both hold the same text.
+    #[tokio::test]
+    async fn a_content_type_is_screened_in_both_places() {
+        let header = format!("text/html; x={SPELLING}");
+        let entry = entry_of(page_with("Docs", &header), &params()).await;
+        assert_eq!(entry["content_type"], WITHHELD, "{entry}");
+        assert_eq!(entry["metadata"]["content_type"], WITHHELD, "{entry}");
+        assert_eq!(entry["status"], 200, "{entry}");
+    }
+
+    /// When the format does not print them, the entry holds neither the title
+    /// nor the content type, so no raw server text sits in it.
+    #[tokio::test]
+    async fn an_entry_for_a_format_that_does_not_show_them_holds_neither() {
+        let mut quiet = params();
+        quiet.shows_metadata = false;
+        let header = format!("text/html; x={SPELLING}");
+        let entry = entry_of(page_with(SPELLING, &header), &quiet).await;
+        assert!(entry.get("content_type").is_none(), "{entry}");
+        assert!(entry["metadata"].get("title").is_none(), "{entry}");
+        assert!(entry["metadata"].get("content_type").is_none(), "{entry}");
+        assert!(!entry.to_string().contains(SPELLING), "{entry}");
+        assert_eq!(entry["status"], 200, "{entry}");
+    }
+
+    /// The redirect target of a skipped entry is withheld, and the robots.txt
+    /// reason stays.
+    #[test]
+    fn a_skipped_target_is_screened() {
+        let target = format!("http://other.test/{SPELLING}");
+        let entry = skipped_entry("http://page.test/", &target, Reason::Disallowed);
+        assert_eq!(entry["target"], WITHHELD, "{entry}");
+        assert_eq!(entry["skipped"], "robots.txt", "{entry}");
+        assert!(entry.get("markdown").is_none(), "{entry}");
+        assert_eq!(entry["url"], "http://page.test/", "{entry}");
+    }
+
+    /// An error text that carries an instruction is withheld; an entry with no
+    /// URL (the task failure) has no `url` key.
+    #[test]
+    fn an_error_text_is_screened() {
+        let text = format!("bad redirect to {SPELLING}");
+        let entry = error_entry(Some("http://page.test/"), &text);
+        assert_eq!(entry["error"], WITHHELD, "{entry}");
+        assert_eq!(entry["url"], "http://page.test/", "{entry}");
+        assert_eq!(entry.as_object().expect("an object").len(), 2, "{entry}");
+
+        let batch = error_entry(None, &text);
+        assert_eq!(batch.as_object().expect("an object").len(), 1, "{batch}");
+        assert!(batch.get("url").is_none(), "{batch}");
+    }
+
+    /// Under the refuse policy a refused field makes the entry an error entry
+    /// that names the field and holds none of its value.
+    #[test]
+    fn a_refused_field_names_itself_and_holds_nothing_of_its_value() {
+        let refuse_title = |text: &str| -> Result<String> {
+            if text == "T" {
+                Err(anyhow::anyhow!("refused"))
+            } else {
+                Ok(text.to_owned())
+            }
+        };
+        let said = screen_metadata(Some("T"), "text/html", &refuse_title).expect_err("refused");
+        assert_eq!(said, "title withheld by the content screen");
+
+        let refuse_type = |text: &str| -> Result<String> {
+            if text == "C" {
+                Err(anyhow::anyhow!("refused"))
+            } else {
+                Ok(text.to_owned())
+            }
+        };
+        let said = screen_metadata(Some("T"), "C", &refuse_type).expect_err("refused");
+        assert_eq!(said, "content type withheld by the content screen");
+
+        let (title, content_type) =
+            screen_metadata(None, "text/html", &refuse_title).expect("nothing refused");
+        assert_eq!((title, content_type.as_str()), (None, "text/html"));
+    }
+
+    /// The marker the batch puts where the screen refuses is the words the
+    /// library's screen uses, so the two cannot drift apart unseen.
+    #[test]
+    fn the_withheld_marker_is_the_screens_own() {
+        let hostile = format!("http://x.test/{SPELLING}");
+        let screened = nab::security::guard_server_url(&hostile, "test_marker").expect("redacts");
+        assert_eq!(screened, WITHHELD);
     }
 }
