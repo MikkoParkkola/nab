@@ -816,6 +816,17 @@ pub fn median_ratio(gaps: &[TokenGap]) -> Option<f64> {
 mod tests {
     use super::*;
 
+    /// MIK-11476: the seed is cut for the prompt on a character boundary. A
+    /// one-byte start and two-byte characters put byte 4,000 inside a
+    /// character: on main the slice panics.
+    #[test]
+    fn the_seed_cut_for_the_prompt_lands_on_a_character_boundary() {
+        let seed = format!("a{}", "ä".repeat(2_000));
+        assert_eq!(seed.len(), 4_001);
+        let prompt = build_prompt("find the price", &seed, &[], &[]);
+        assert!(prompt.contains("…(truncated)"), "{prompt}");
+    }
+
     #[test]
     fn task_action_roundtrips_through_json() {
         let actions = vec![
