@@ -3364,8 +3364,14 @@ mod tests {
             ["GET /login"],
             "the first hop must be requested and approved before the redirect"
         );
-        let message = result.expect_err("the hop is denied").to_string();
-        assert!(message.contains("SSRF blocked"), "{message}");
+        let error = result.expect_err("the hop is denied");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::error::NabError>(),
+                Some(crate::error::NabError::SsrfBlocked(_))
+            ),
+            "expected the SSRF policy's refusal, got: {error:#}"
+        );
     }
 
     /// MIK-11427 HOP.3: the cookie replay's first request is approved under
@@ -3390,8 +3396,14 @@ mod tests {
             server.finish().await.0.is_empty(),
             "the replay reached a denied address"
         );
-        let message = result.expect_err("the replay is denied").to_string();
-        assert!(message.contains("SSRF blocked"), "{message}");
+        let error = result.expect_err("the replay is denied");
+        assert!(
+            matches!(
+                error.downcast_ref::<crate::error::NabError>(),
+                Some(crate::error::NabError::SsrfBlocked(_))
+            ),
+            "expected the SSRF policy's refusal, got: {error:#}"
+        );
     }
 
     #[tokio::test]

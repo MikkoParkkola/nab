@@ -101,6 +101,25 @@ type HopApprover = Arc<
         + Sync,
 >;
 
+/// Test support: `other`, except that the exact socket `allowed` (a fixture's
+/// own loopback address, IPv4 or IPv6, matched on the typed IP literal of the
+/// URL and its effective port) is approved and the request goes to it. Every
+/// other destination is decided by `other`.
+#[cfg(test)]
+fn admitting_socket(allowed: SocketAddr, other: HopApprover) -> HopApprover {
+    Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
+        let ip = match url.host() {
+            Some(url::Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
+            _ => None,
+        };
+        if ip == Some(allowed.ip()) && url.port_or_known_default() == Some(allowed.port()) {
+            return Ok(allowed);
+        }
+        other(url, lookup)
+    })
+}
+
 /// A named session's approval of `url` under `policy`: on the prepared
 /// answer when there is one, else on a lookup made here.
 fn session_approval(
@@ -829,23 +848,14 @@ impl AcceleratedClient {
 
     /// Test support: a nab-built guarded client whose LOGIN hops (the credential
     /// twin) also approve `allowed`, a fixture's own loopback socket, and send
-    /// the request to it; every other destination is approved as the client's
-    /// own policy does, so a redirect to anywhere else is still refused by it.
+    /// the request to it. The client's existing policy decides every other
+    /// destination, whether it allows it or not.
     #[cfg(test)]
     pub(crate) fn admitting_login_address(mut self, allowed: SocketAddr) -> Self {
         if let SecretTwin::Built(post) = &mut self.secret_twin
             && let Some(guard) = &mut post.guard
         {
-            let inner = Arc::clone(&guard.approve);
-            guard.approve = Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
-                let ip = url
-                    .host_str()
-                    .and_then(|host| host.parse::<std::net::IpAddr>().ok());
-                if ip == Some(allowed.ip()) && url.port_or_known_default() == Some(allowed.port()) {
-                    return Ok(allowed);
-                }
-                inner(url, lookup)
-            });
+            guard.approve = admitting_socket(allowed, Arc::clone(&guard.approve));
         }
         self
     }
@@ -900,15 +910,12 @@ impl AcceleratedClient {
     ) -> Result<Self> {
         let policy = SsrfPolicy::from_env();
         let mut hop = HopGuard::from_guard(&SsrfGuard::new(policy.clone(), &Route::Environment));
-        hop.approve = Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
-            let ip = url
-                .host_str()
-                .and_then(|host| host.parse::<std::net::IpAddr>().ok());
-            if ip == Some(allowed.ip()) && url.port_or_known_default() == Some(allowed.port()) {
-                return Ok(allowed);
-            }
-            session_approval(url, &policy, lookup)
-        });
+        hop.approve = admitting_socket(
+            allowed,
+            Arc::new(move |url: &Url, lookup: Option<&PreLookup>| {
+                session_approval(url, &policy, lookup)
+            }),
+        );
         Self::from_session_guarded(entry, hop)
     }
 
