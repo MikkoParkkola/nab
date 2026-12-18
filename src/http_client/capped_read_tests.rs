@@ -137,3 +137,57 @@ async fn a_stall_after_exactly_the_cap_is_neither_a_cut_nor_an_end() {
     );
     read.abort();
 }
+
+// A read error carries no URL. The URL of a form's GET holds its fields and a
+// login URL can hold a token, so an error out of the helper must not name them
+// (PR 619 made the login reads sanitise their errors; the helper keeps that).
+
+const SENTINEL: &str = "sentinel-token-5e1c";
+
+/// GETs `/?token=<SENTINEL>` from `port` through a client with a timeout.
+async fn get_with_token(port: u16, timeout: Duration) -> Response {
+    crate::tls::reqwest_builder(crate::tls::Alpn::Http1And2)
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .expect("a client")
+        .get(format!("http://127.0.0.1:{port}/?token={SENTINEL}"))
+        .send()
+        .await
+        .expect("the head arrives")
+}
+
+fn names_no_url(error: &anyhow::Error, port: u16) -> bool {
+    let text = format!("{error:#}");
+    !text.contains(SENTINEL) && !text.contains(&format!("127.0.0.1:{port}"))
+}
+
+/// A timeout during the body is an error that does not name the URL.
+#[tokio::test]
+async fn a_timeout_during_the_body_names_no_url() {
+    let (port, _) = serve_stalling(1000);
+    let response = get_with_token(port, Duration::from_secs(2)).await;
+    let error = read_bytes_capped(response)
+        .await
+        .expect_err("the body never ends");
+    let timed_out = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+    });
+    assert!(timed_out, "not the timeout: {error:#}");
+    assert!(names_no_url(&error, port), "the URL is in: {error:#}");
+}
+
+/// A body the server cuts short (it promises 5000 bytes, sends six, closes)
+/// is an error that does not name the URL.
+#[tokio::test]
+async fn a_body_cut_short_names_no_url() {
+    let promise = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n<html>";
+    let (port, _) = serve_reply(promise.as_bytes().to_vec());
+    let response = get_with_token(port, Duration::from_secs(10)).await;
+    let error = read_text_capped(response)
+        .await
+        .expect_err("the reply ends before its length");
+    assert!(names_no_url(&error, port), "the URL is in: {error:#}");
+}
