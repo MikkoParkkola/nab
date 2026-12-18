@@ -7219,8 +7219,8 @@ mod tests {
     #[tokio::test]
     async fn two_browser_cookies_of_one_name_at_different_paths_both_go_longest_path_first() {
         let rows = BrowserRows::for_test(&[
-            ("n", "root", "jar.test", "/", false),
-            ("n", "deep", "jar.test", "/a", false),
+            ("n", "aaa", "jar.test", "/", false),
+            ("n", "zzz", "jar.test", "/a", false),
         ]);
         let seen = rows_chain(
             &rows,
@@ -7233,7 +7233,7 @@ mod tests {
             seen,
             [(
                 "/a/start".to_owned(),
-                vec!["n=deep".to_owned(), "n=root".to_owned()]
+                vec!["n=zzz".to_owned(), "n=aaa".to_owned()]
             )]
         );
     }
