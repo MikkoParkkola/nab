@@ -447,6 +447,13 @@ fn c8_stdio_2025() -> Check {
 
 #[test]
 fn tp_login_1() {
+    // The login tool resolves the typed name (accounts.google.com) before it
+    // refuses: the SSRF check comes first, by design (MIK-11287). So this case
+    // needs a name resolved and runs in the network job (MIK-11477); the
+    // hermetic run returns before the call, as the other network cases do.
+    if !crate::net_cases::enabled() {
+        return;
+    }
     check::ok(check::join([
         login_refusal(Caps::Empty),
         login_refusal(Caps::Absent),
@@ -495,6 +502,13 @@ fn login_4() -> Check {
 }
 
 fn login_4_oauth() -> Check {
+    // The OAuth half names a real provider host, which the login tool resolves
+    // before it asks anything (the SSRF check comes first, by design,
+    // MIK-11287). It needs a name resolved, so it runs in the network job
+    // (MIK-11477); the half below uses an IP literal and stays hermetic.
+    if !crate::net_cases::enabled() {
+        return Ok(());
+    }
     let mut child = StdioChild::start();
     let init = child.exchange(
         &wire::initialize(wire::V2025, Field::Absent, json!({})),

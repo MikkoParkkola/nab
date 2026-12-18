@@ -139,6 +139,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over, as before. Each request builds its own connection instead of reusing a
   pooled one. A proxy that resolves names itself is still not seen (MIK-11415,
   PROXY.1 stays open).
+- **Library:** `AcceleratedClient::with_tor_proxy()` now builds the guarded Tor
+  client, the one the MCP server already uses. Before, a request on the checked
+  path (`request_safe`, `fetch_safe`) looked the destination name up on this
+  machine before it went through Tor, which sends the name to the local
+  resolver; now no name is looked up here. As on every guarded Tor client, a
+  redirect to a private IP literal is also refused on a plain `fetch`; a
+  request that asks for HTTP version negotiation (a site rule with
+  `client = "standard"`) now goes on a fresh client that sends neither the
+  client's browser headers nor the cookies in its jar, only the request's own
+  headers; a login is checked as on any guarded client; and a checked request
+  keeps cookies within one redirect chain (it kept none before) (MIK-11484).
 - The Wikipedia, LessWrong and Hacker News readers now send their requests
   through the checked path (MIK-11415, PROXY.2). On a proxy route the first URL
   is checked before anything is sent (before, only redirect hops were), and a
@@ -246,6 +257,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discarded, and `SafeFetchResponse` has a new `truncated: bool` field.
   Code that calls `read_body_capped` or builds a `SafeFetchResponse` must
   be updated.
+- **Breaking (library):** a checked request (`request_safe`, `fetch_safe` and
+  the helpers built on them) on a client made by `AcceleratedClient::from_client`
+  now returns an error that names `from_clients`, before any name lookup.
+  Before, the request went out on a separate client of nab's own and left the
+  supplied client's proxy (and its other route settings) unused, which could
+  send a destination, headers and a body outside the proxy the caller required.
+  Raw requests (`fetch`, `inner`) on such a client are unchanged. To check
+  requests on a proxy route, build the client with `from_clients` and a
+  redirect-free hop client on that proxy. This ships with the next breaking
+  version (MIK-11484).
 - **Breaking (library):** `nab::login::submit_secret_form` is removed. Use
   `nab::login::login_with_password(client, url, username, password,
   cookies)`, which runs the whole checked login flow for a typed password:
@@ -307,6 +328,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A guarded client now follows the number of redirects it says it follows. Its
+  main client, the HLS playlist and segment clients and the HTTP/3 probe follow
+  ten (they followed nine); its negotiating client follows five (it followed
+  four). The eleventh (sixth) redirect is still refused (MIK-11485).
 - A browser login without saved credentials that is cancelled or times out
   while it waits for the page now closes the tab it opened. Before, the tab
   stayed open with its request interception on and nothing to release it, so
@@ -437,6 +462,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts however much text the response holds, and `--waf-mode replay`, `js`
   and `browser` end with the same named error instead of a solver error or the
   challenge as output.
+- `nab fetch --render` and the library's browser render work on a Chrome that
+  sends no network id for the page document while its Network domain is off
+  (Chrome for Testing 160 does this): the render now turns that domain on. A
+  Chrome that still sends none gets the usual hook error followed by a note
+  that names the Chrome version when Chrome reports it. The fault was never in
+  a release; the document hook it repairs is new in this version (MIK-11480).
 - The light PDF reader's page count is a heuristic: it now reads the page-tree
   root's `/Count` in two passes over the file and gives no count when anything
   looks off. Crafted files that no longer produce a wrong count: a comment
