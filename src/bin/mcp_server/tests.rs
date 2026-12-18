@@ -530,10 +530,18 @@ fn the_advertised_schema_refuses_a_result_that_breaks_it() {
         conforms_to_advertised_schema("submit", &notices_as_text).is_err(),
         "screen_notices is an array"
     );
-    // `task` declares only that one optional field, so only its type can fail.
-    let task_notices_as_text = object(serde_json::json!({ "screen_notices": "one text" }));
+}
+
+/// The same guard for `task`, which `tools/list` advertises only when the
+/// `task` feature is on. It declares only the one optional field, so only
+/// that field's type can fail.
+#[cfg(feature = "task")]
+#[test]
+fn the_advertised_task_schema_refuses_screen_notices_given_as_text() {
+    let text = serde_json::json!({ "screen_notices": "one text" });
+    let notices_as_text = text.as_object().expect("an object").clone();
     assert!(
-        conforms_to_advertised_schema("task", &task_notices_as_text).is_err(),
+        conforms_to_advertised_schema("task", &notices_as_text).is_err(),
         "task screen_notices is an array too"
     );
 }
