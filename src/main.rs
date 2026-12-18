@@ -1573,10 +1573,13 @@ async fn run_cli() -> Result<()> {
     settle(result, cmd::output::finish_stdout())
 }
 
-/// Combine the command's result with the recorded stdout failure. A closed
-/// reader (`| head`) is a quiet success; any other stdout failure is an error;
-/// the command's own error wins, and a command's own `BrokenPipe` (a socket,
-/// a child) never hides a stdout failure that is not one.
+/// Combine the command's result with the recorded stdout failure. Only a closed
+/// reader of our own output (`| head`, a player that was closed) ends the
+/// command quietly. A recorded stdout failure is judged by its kind; a failure
+/// a command returns is judged by the marker that
+/// `cmd::output::ReaderWriter` sets on a `BrokenPipe` from such a sink. Any
+/// other `BrokenPipe` (a socket) is an ordinary error, and so is any other
+/// stdout failure; the command's own error wins over a stdout failure.
 fn settle(result: Result<()>, stdout_failure: Option<std::io::Error>) -> Result<()> {
     match (result, stdout_failure) {
         (Ok(()), None) => Ok(()),
@@ -1588,17 +1591,9 @@ fn settle(result: Result<()>, stdout_failure: Option<std::io::Error>) -> Result<
             diag!("Failed to write to stdout: {error}");
             Err(err)
         }
-        (Err(err), _) if is_broken_pipe(&err) => Ok(()),
+        (Err(err), _) if cmd::output::is_closed_reader(&err) => Ok(()),
         (Err(err), _) => Err(err),
     }
-}
-
-fn is_broken_pipe(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::BrokenPipe)
-    })
 }
 
 #[cfg(test)]
@@ -1635,14 +1630,48 @@ mod settle_tests {
         assert!(err.to_string().contains("the command failed"));
     }
 
-    /// A command's own `BrokenPipe` (a socket, a child) is a quiet exit 0 only
-    /// while stdout itself is fine.
+    /// A command's own `BrokenPipe` (a socket) is an error with a non-zero
+    /// exit, whether or not stdout also failed; a stdout failure that is not a
+    /// closed reader is still reported beside it.
     #[test]
-    fn a_command_broken_pipe_does_not_hide_a_full_disk() {
+    fn a_socket_broken_pipe_is_an_error() {
         let own = || anyhow::Error::new(broken_pipe()).context("sending the request");
-        assert!(settle(Err(own()), None).is_ok());
-        assert!(settle(Err(own()), Some(broken_pipe())).is_ok());
+        let err = settle(Err(own()), None).expect_err("a socket pipe must fail the command");
+        assert!(err.to_string().contains("sending the request"), "{err:#}");
+        let err = settle(Err(own()), Some(broken_pipe())).expect_err("must fail");
+        assert!(err.to_string().contains("sending the request"), "{err:#}");
         assert!(settle(Err(own()), Some(disk_full())).is_err());
+    }
+
+    /// The marker the writer sets is what makes a closed reader quiet, for the
+    /// blocking and the tokio writer alike.
+    #[tokio::test]
+    async fn a_write_a_closed_reader_refused_is_a_quiet_exit() {
+        use crate::cmd::output::ReaderWriter;
+        use tokio::io::AsyncWriteExt as _;
+
+        struct Closed;
+        impl std::io::Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(broken_pipe())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(broken_pipe())
+            }
+        }
+        let blocking = std::io::Write::write_all(&mut ReaderWriter(Closed), b"x")
+            .expect_err("a closed reader refuses the write");
+        let blocking = anyhow::Error::new(blocking).context("writing the listing");
+        assert!(settle(Err(blocking), None).is_ok());
+
+        let (writer, reader) = tokio::io::duplex(8);
+        drop(reader);
+        let streamed = ReaderWriter(writer)
+            .write_all(b"x")
+            .await
+            .expect_err("a closed reader refuses the write");
+        let streamed = anyhow::Error::new(streamed).context("streaming");
+        assert!(settle(Err(streamed), None).is_ok());
     }
 }
 
