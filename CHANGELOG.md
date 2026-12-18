@@ -332,6 +332,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `submit` tool reports it in `download_note` and in a text item of its own,
   and does not submit a form from a form page that was cut (MIK-11469, second
   part).
+- The MCP `submit` tool now runs the reply through the content screen before
+  it shows it, in the text and in `content`, and the form's method and action
+  line before it shows that in the text. A form line the screen refuses ends
+  the call before anything is sent. A reply it refuses no longer fails the
+  call, since the form is already sent: the result keeps the status, `content`
+  is empty and `screen_notices` says the reply was withheld; a reply that
+  cannot be converted is reported the same way. A session that cannot be saved
+  adds a line to `screen_notices` and to the text and leaves the reply as it
+  was. A failed request now says which request failed and, when the failure
+  has a known kind (refused by the address policy, timed out, could not
+  connect), that kind, and no longer repeats the error text, which could hold
+  a redirect URL (MIK-11395).
 - The MCP `analyze` tool with `active_reading: true` no longer aborts on a long
   transcript in a language with multi-byte characters (Finnish, Swedish,
   Chinese and others): the overlap between two chunks was cut at a byte offset
