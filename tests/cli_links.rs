@@ -498,7 +498,7 @@ fn a_withheld_markdown_lookalike_link_makes_no_warning() {
 }
 
 /// MIK-11450 UPB.26 (PR 618): `--links` screens every row before it writes any
-/// (src/cmd/output.rs, the rows loop above the first write). Under the refuse
+/// (`src/cmd/output.rs`, the rows loop above the first write). Under the refuse
 /// policy a row the screen refuses ends the command with NOTHING printed: not
 /// the clean rows that came before it, and not the count line. A clean link
 /// comes first and the refused one second, so a command that wrote each row
