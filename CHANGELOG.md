@@ -299,6 +299,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A guarded client now follows the number of redirects it says it follows. Its
+  main client, the HLS playlist and segment clients and the HTTP/3 probe follow
+  ten (they followed nine); its negotiating client follows five (it followed
+  four). The eleventh (sixth) redirect is still refused (MIK-11485).
 - A browser login without saved credentials that is cancelled or times out
   while it waits for the page now closes the tab it opened. Before, the tab
   stayed open with its request interception on and nothing to release it, so

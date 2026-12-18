@@ -475,8 +475,9 @@ impl SsrfGuard {
         check_redirect_hop(url, &self.policy, self.names.resolves_here(url))
     }
 
-    /// The redirect policy of a client that follows up to `max` hops: the
-    /// limit `Policy::limited` would apply, with each hop checked first.
+    /// The redirect policy of a client that follows up to `max` hops: `max`
+    /// redirects are followed and the next is refused, as `Policy::limited(max)`
+    /// does, with each hop checked first.
     fn redirect(&self, max: usize) -> reqwest::redirect::Policy {
         self.redirect_with(max, Downgrade::Follow)
     }
@@ -486,7 +487,10 @@ impl SsrfGuard {
     fn redirect_with(&self, max: usize, downgrade: Downgrade) -> reqwest::redirect::Policy {
         let guard = self.clone();
         reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= max {
+            // `previous` holds the initial URL and each redirect target
+            // already followed, so this is redirect number `previous().len()`;
+            // it is refused once that passes `max`, as `Policy::limited` does.
+            if attempt.previous().len() > max {
                 return attempt.error("too many redirects");
             }
             if let Err(error) = guard.check_hop(attempt.url()) {
@@ -3702,6 +3706,115 @@ mod tests {
             .expect("body");
 
         assert_eq!(body, "hello");
+        server.abort();
+    }
+
+    // ─── MIK-11485: a guarded client's redirect limit is the one it states ────
+
+    /// A server whose `/rK` redirects to `/r(K+1)` while K is below
+    /// `redirects`, and answers 200 at `/r{redirects}`. A test aborts the
+    /// server when done, so a run that stops early cannot hang on it.
+    async fn redirect_chain(redirects: usize) -> (SocketAddr, JoinHandle<()>) {
+        let (base, server) = spawn_test_server(redirects + 2, move |request| {
+            let step = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|path| path.strip_prefix("/r"))
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0);
+            if step < redirects {
+                TestResponse::redirect(&format!("/r{}", step + 1))
+            } else {
+                TestResponse::ok("end", "text/plain")
+            }
+        })
+        .await;
+        let addr = base.trim_start_matches("http://").parse().expect("addr");
+        (addr, server)
+    }
+
+    /// A guarded client that follows redirects, with `chain.test` standing
+    /// for the fixture.
+    fn follow_client_for(addr: SocketAddr) -> AcceleratedClient {
+        AcceleratedClient::new_guarded_for_test(
+            SsrfPolicy::deny_all(),
+            Redirects::Follow,
+            lookup_to("chain.test", addr),
+            vec![addr],
+        )
+        .expect("guarded client")
+    }
+
+    /// The main client of a guarded client follows up to ten redirects, as
+    /// `Policy::limited(10)` does. RED before: it refused the tenth.
+    #[tokio::test]
+    async fn a_guarded_client_follows_ten_redirects() {
+        let (addr, server) = redirect_chain(10).await;
+        let client = follow_client_for(addr);
+        let response = client
+            .inner()
+            .get(format!("http://chain.test:{}/r0", addr.port()))
+            .send()
+            .await
+            .expect("ten redirects are within a limit of ten");
+        assert_eq!(response.text().await.expect("body"), "end");
+        server.abort();
+    }
+
+    /// The eleventh redirect is refused. GUARD: before and after the fix.
+    #[tokio::test]
+    async fn a_guarded_client_refuses_an_eleventh_redirect() {
+        let (addr, server) = redirect_chain(11).await;
+        let client = follow_client_for(addr);
+        let error = client
+            .inner()
+            .get(format!("http://chain.test:{}/r0", addr.port()))
+            .send()
+            .await
+            .expect_err("eleven redirects are over a limit of ten");
+        assert!(error.is_redirect(), "{error}");
+        assert!(
+            error_chain(&error).contains("too many redirects"),
+            "not the redirect limit: {}",
+            error_chain(&error)
+        );
+        server.abort();
+    }
+
+    /// The negotiating client of a guarded client follows up to five
+    /// redirects. RED before: it refused the fifth.
+    #[tokio::test]
+    async fn a_negotiating_client_follows_five_redirects() {
+        let (addr, server) = redirect_chain(5).await;
+        let client = follow_client_for(addr);
+        let http = client.negotiating_client().expect("negotiating client");
+        let response = http
+            .get(format!("http://chain.test:{}/r0", addr.port()))
+            .send()
+            .await
+            .expect("five redirects are within a limit of five");
+        assert_eq!(response.text().await.expect("body"), "end");
+        server.abort();
+    }
+
+    /// The sixth redirect is refused. GUARD: before and after the fix.
+    #[tokio::test]
+    async fn a_negotiating_client_refuses_a_sixth_redirect() {
+        let (addr, server) = redirect_chain(6).await;
+        let client = follow_client_for(addr);
+        let http = client.negotiating_client().expect("negotiating client");
+        let error = http
+            .get(format!("http://chain.test:{}/r0", addr.port()))
+            .send()
+            .await
+            .expect_err("six redirects are over a limit of five");
+        assert!(error.is_redirect(), "{error}");
+        assert!(
+            error_chain(&error).contains("too many redirects"),
+            "not the redirect limit: {}",
+            error_chain(&error)
+        );
         server.abort();
     }
 
