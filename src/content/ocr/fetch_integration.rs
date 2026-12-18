@@ -1761,4 +1761,64 @@ mod tests {
         assert_eq!(lines.lock().unwrap().len(), 2);
         assert_eq!(*seen.lock().unwrap(), vec![b"SECONDHOP".to_vec()]);
     }
+
+    fn plain_client_via(proxy: std::net::SocketAddr) -> reqwest::Client {
+        reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{proxy}")).expect("proxy"))
+            .build()
+            .expect("client")
+    }
+
+    /// The deprecated wrapper still works end to end until its removal.
+    #[allow(
+        deprecated,
+        reason = "MIK-11472: the public method stays, and keeps a test, until the breaking release"
+    )]
+    #[tokio::test]
+    async fn the_deprecated_enrich_images_still_recognises_an_image() {
+        let (proxy, lines) = image_proxy(|_| reply_200(b"PNGBYTES")).await;
+        let (enricher, seen, _checked, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let url = "http://93.184.216.34/a.png";
+        let map = enricher
+            .enrich_images(
+                &page(url),
+                "http://unused.invalid/",
+                &plain_client_via(proxy),
+            )
+            .await;
+        assert_eq!(map.get(url).map(String::as_str), Some("image text"));
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        assert_eq!(*seen.lock().unwrap(), vec![b"PNGBYTES".to_vec()]);
+    }
+
+    /// Text cached for an image URL the policy now denies is returned with no
+    /// request: the cache answers before the client's policy is consulted,
+    /// as the method doc says. The cache is primed through the unchecked
+    /// method, the only way to store text for a denied URL.
+    #[allow(
+        deprecated,
+        reason = "MIK-11472: priming the cache for a denied URL needs the unchecked method"
+    )]
+    #[tokio::test]
+    async fn the_checked_enricher_answers_a_denied_url_from_the_cache_without_a_request() {
+        let (proxy, lines) = image_proxy(|_| reply_200(b"PNG")).await;
+        let (enricher, _seen, checked, _cache) =
+            checked_rig(proxy, crate::http_client::Redirects::Follow);
+        let url = "http://10.0.0.1/a.png";
+        let primed = enricher
+            .enrich_images(
+                &page(url),
+                "http://unused.invalid/",
+                &plain_client_via(proxy),
+            )
+            .await;
+        assert_eq!(primed.len(), 1, "the cache was not primed: {primed:?}");
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        let map = enricher
+            .enrich_images_checked(&page(url), "http://unused.invalid/", &checked)
+            .await;
+        assert_eq!(map.get(url).map(String::as_str), Some("image text"));
+        assert_eq!(lines.lock().unwrap().len(), 1, "a second request went out");
+    }
 }
