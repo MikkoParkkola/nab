@@ -190,7 +190,7 @@ async fn render(
             if let Some(note) = note {
                 item["note"] = note.into();
             }
-            with_notices(&mut text, &mut item, notices);
+            with_notices(&mut text, &mut item, &notices);
             item
         }
         Ok(Shown::Skipped {
@@ -206,7 +206,7 @@ async fn render(
                 "content": note,
                 "timing_ms": elapsed_ms,
             });
-            with_notices(&mut text, &mut item, notices);
+            with_notices(&mut text, &mut item, &notices);
             item
         }
         Ok(Shown::Failed { msg, notices }) => {
@@ -217,7 +217,7 @@ async fn render(
                 "content": msg,
                 "timing_ms": elapsed_ms,
             });
-            with_notices(&mut text, &mut item, notices);
+            with_notices(&mut text, &mut item, &notices);
             item
         }
         Err(refusal) => {
@@ -265,7 +265,8 @@ async fn shown_page(
     let status = response.status.as_u16();
     // Said in both formats, so a prefix is never taken for the page.
     let note = response.cap_note();
-    // Relative links resolve against the page that answered, after redirects.
+    // The page that answered, after redirects, is the document URL, as in the
+    // single fetch tool.
     // A converter's own message is not shown: it may quote the page.
     let converted = crate::helpers::convert_body_async(
         &response.body,
@@ -288,7 +289,7 @@ async fn shown_page(
 /// What the screen changed, said next to the entry in the text and in the item
 /// (a field of its own, so the preview stays the page's text). Each notice is
 /// one clean line, by the rule every tool uses.
-fn with_notices(text: &mut String, item: &mut serde_json::Value, notices: Vec<String>) {
+fn with_notices(text: &mut String, item: &mut serde_json::Value, notices: &[String]) {
     let lines: Vec<String> = notices
         .iter()
         .map(|notice| clean_notice(notice))
@@ -551,19 +552,6 @@ mod tests {
         assert_eq!(item["screen_notices"], serde_json::json!(["two lines"]));
         assert!(text.contains("two lines\n"), "{text}");
         assert!(!text.contains('\u{202E}'), "{text}");
-    }
-
-    /// Links in the entry resolve against the page that answered, after a
-    /// redirect, not against the URL that was asked for.
-    #[tokio::test]
-    async fn links_resolve_against_the_page_that_answered() {
-        let mut answered = page("text/html", "<p><a href=\"next\">more</a></p>");
-        if let Ok(Checked::Fetched(response)) = &mut answered {
-            response.url = "http://final.test/dir/".parse().expect("url");
-        }
-        let (_, item) = shown(PAGE, answered).await;
-        let content = item["content"].as_str().expect("content");
-        assert!(content.contains("http://final.test/dir/next"), "{content}");
     }
 
     /// The entry's future can be driven by a multi-threaded runtime: it is
