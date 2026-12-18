@@ -10,23 +10,9 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use common::bench::{Bench, ORIGIN_HOST, PROXY_ENV_VARS, Route};
+use common::offline_profile;
 
 const CAP: usize = 10 * 1024 * 1024;
-
-/// A fresh profile whose browser-version cache is current, so the first use
-/// makes no request around the bench proxy (the same seeding as
-/// tests/bench_hermetic.rs).
-fn offline_profile() -> tempfile::TempDir {
-    let profile = tempfile::tempdir().expect("profile directory");
-    let versions = serde_json::to_string(&nab::fingerprint::autoupdate::BrowserVersions::default())
-        .expect("serialize the default browser versions");
-    for dir in [".config/nab", "Library/Application Support/nab"] {
-        let dir = profile.path().join(dir);
-        std::fs::create_dir_all(&dir).expect("create the config directory");
-        std::fs::write(dir.join("versions.json"), &versions).expect("seed the version cache");
-    }
-    profile
-}
 
 /// Calls the `benchmark` tool on `/page` with one iteration; returns the text
 /// of the answer and the first entry of its structured results.
