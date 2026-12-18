@@ -330,6 +330,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab submit` of a form that uses GET no longer prints the request URL, with
   the form's fields in it, hidden values included, when the request fails. The
   error now names the form's action only (MIK-11437).
+- The MCP `fetch_batch` tool now converts each page to text and runs it
+  through the content screen before it shows anything, so an entry's text and
+  its structured `content` no longer carry the raw HTML or a line the screen
+  would withhold. The same screen covers an entry's error message and the
+  redirect target of a skipped one. An entry the screen refuses becomes an
+  error entry and the other entries are returned as before; what the screen
+  changed is listed in the entry's `screen_notices` (MIK-11395).
 - `nab fetch --batch`, the MCP `fetch_batch` tool and `nab watch` now read a
   site's `robots.txt` before they request a page, and skip a URL it disallows
   for them instead of fetching it. The batch and the MCP tool go by the `nab`
