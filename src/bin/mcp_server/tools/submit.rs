@@ -195,7 +195,7 @@ fn submit_result(
     crate::structured::insert_screen_notices(&mut structured, notices);
     let mut items = vec![TextContent::from(output)];
     if let Some(note) = download_note {
-        structured.insert("download_note".to_owned(), serde_json::json!(note));
+        let _ = &note;
         items.push(TextContent::from(format!("⚠️ {note}")));
     }
     let mut result = CallToolResult::text_content(items);
