@@ -337,15 +337,11 @@ impl CookieSource {
             CookieSource::Firefox => "firefox",
             CookieSource::Safari => "safari",
         };
-        let script = python_route::SCRIPT
-            .replace("{BROWSER}", browser_fn)
-            .replace(
-                "{DOMAINS}",
-                &serde_json::to_string(&domain_candidates(domain))?,
-            );
-        let mut args: Vec<std::ffi::OsString> = vec!["-c".into(), script.into()];
+        let script = python_route::SCRIPT.replace("{BROWSER}", browser_fn);
+        let domains = serde_json::to_string(&domain_candidates(domain))?;
+        // Values travel as arguments after the program text, never inside it.
+        let mut args: Vec<std::ffi::OsString> = vec!["-c".into(), script.into(), domains.into()];
         if let Some(path) = cookie_file {
-            // An argument, never part of the script text.
             args.push(path.into());
         }
         Ok(args)

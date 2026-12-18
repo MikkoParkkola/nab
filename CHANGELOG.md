@@ -400,8 +400,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   frame timestamp) now follows the program text as an argument, so a file name
   holding a quote, a backslash or a newline reaches the program unchanged and
   cannot add code to it; before, such a name broke the script or ran as part of
-  it. No signature changes. Nothing in `nab` or `nab-mcp` calls these types
-  (MIK-11457).
+  it. The Python cookie route (Firefox, Safari and stores nab cannot decrypt)
+  likewise gets the host list as an argument instead of inside its program text
+  (the list was already JSON-escaped, so this closes no hole there; it makes the
+  rule hold everywhere). No signature changes. Nothing in `nab` or `nab-mcp`
+  calls `Diarizer` or `VisionAnalyzer` (MIK-11457).
 - A browser cookie is now looked up only for the address you asked for, and for
   the exact URL of each request. `nab spa` and `nab context` no longer send the
   page's cookie to an API endpoint the page names on another origin, and an
