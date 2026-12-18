@@ -324,15 +324,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   short. An answer larger than 10 MiB, or a partial (206) answer that does not
   prove it holds the whole file, is refused with the same "incomplete answer"
   message a redirected README already gave, naming the origin; it was returned
-  as the README when no token was set. A README is read as UTF-8 on every
-  route (MIK-11461).
+  as the README when no token was set. A README is decoded the same way on
+  every route (MIK-11461).
 - `nab login`, the Next.js script recovery of a page, and the library's
   `fetch_text` (and so the oEmbed, LessWrong, Hacker News and MCP
   active-reading fetches that use it) now stop at the 10 MiB size cap that a
   fetch applies. A login page or reply, or a text answer, larger than that is
   an error that names the cap; the Next.js recovery treats it as a failed
   read. Before, the whole body was read into memory. A body under the cap reads
-  as before, charset included (MIK-11469, first part).
+  as before (MIK-11469, first part); a login page or reply and a Next.js script
+  are decoded by the same page rule as every fetch (byte-order mark, then the
+  charset the server names, else UTF-8).
 - A form reply larger than 10 MiB is no longer read whole. `nab submit` prints
   what it read and says on stderr that the reply is incomplete; the MCP
   `submit` tool reports it in `download_note` and in a text item of its own,
@@ -361,6 +363,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   printed the page with no baseline and no diff. Each of these routes keeps its
   own baseline for a URL, so a transcript is never compared with a plain fetch
   of the same page (MIK-11440).
+- `nab fetch`, `nab fetch --batch` and the MCP `fetch` and `fetch_batch` tools
+  now read a page in the charset the server names (`Content-Type` charset, or
+  a byte-order mark) instead of treating every page as UTF-8, so an ISO-8859-1,
+  windows-1252, Shift_JIS or GBK page no longer prints with its non-ASCII text
+  replaced by U+FFFD. A page whose charset neither a byte-order mark nor the
+  `Content-Type` header names is read as UTF-8 as before. The
+  saved `--diff` snapshot and the content screen see the decoded text, so after
+  the upgrade a non-UTF-8 page shows one false change against its old snapshot.
+  A charset declared inside the page (`<meta charset>`) is not read yet
+  (MIK-11453). A text page saved with `-o` is written as that decoded text
+  in UTF-8.
 - `nab fetch --diff` and the MCP `fetch` tool with `diff: true` no longer need
   memory in proportion to the old page's paragraphs times the new page's: a
   page of 10,000 paragraphs took about 400 MB to compare and now stays under
@@ -728,6 +741,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `nab fetch --batch` now converts each page's body, and reads its title, off
   the async workers, so a large page no longer occupies a worker that other
   entries need (MIK-11458).
+- A command whose network connection breaks with a "broken pipe" now fails
+  (message on stderr, exit 1). Before, a broken pipe that reached the end of
+  the command, from any source, ended it with exit 0 and no message, so a
+  script took the failed request for a success.
+  Only a closed reader of nab's own output still ends quietly with exit 0:
+  `nab ... | head`, `nab upgrade`, `nab stream --output -`, and a player that
+  `nab stream --player` feeds and that was closed (MIK-11464).
 - An X Article link (`x.com/i/article/ID`, also on `twitter.com`) no longer
   comes back as the empty logged-out page from MCP `fetch`, `fetch_batch` or
   `nab context`. On the local stdio server MCP `fetch` renders the Article
