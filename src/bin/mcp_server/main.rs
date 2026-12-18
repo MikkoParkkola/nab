@@ -371,6 +371,7 @@ fn submit_output_schema() -> ToolOutputSchema {
         "content".into(),
         string_prop("Markdown-converted response body"),
     );
+    props.insert("screen_notices".into(), screen_notices_property());
     ToolOutputSchema::new(
         vec!["url".into(), "status".into(), "content".into()],
         Some(props),
@@ -438,6 +439,16 @@ fn validate_output_schema() -> ToolOutputSchema {
         number_prop("Total validation duration in seconds"),
     );
     ToolOutputSchema::new(vec!["duration_s".into()], Some(props), None)
+}
+
+/// Build the `outputSchema` for the `task` tool: the outcome is the text of the
+/// result; the structured result only carries the seed page's notices.
+///
+/// Returns: `{ screen_notices? }`
+fn task_output_schema() -> ToolOutputSchema {
+    let mut props = BTreeMap::new();
+    props.insert("screen_notices".into(), screen_notices_property());
+    ToolOutputSchema::new(Vec::new(), Some(props), None)
 }
 
 /// Build the `outputSchema` for the `benchmark` tool.
@@ -636,7 +647,7 @@ fn integer_prop(description: &str) -> serde_json::Map<String, serde_json::Value>
 fn screen_notices_property() -> serde_json::Map<String, serde_json::Value> {
     let mut screen_notices = schema_prop(
         "array",
-        "What the content screen changed (for example a withheld body line), one line each; present only when it changed something",
+        "Notes about the page (for example links written to look like a well-known domain) and what the content screen changed (for example a withheld body line), one line each; present only when there is something to say",
     );
     screen_notices.insert("items".into(), serde_json::json!({"type": "string"}));
     screen_notices
@@ -1020,6 +1031,7 @@ pub(crate) fn prepared_tools(execution: bool) -> Vec<Tool> {
             "fetch" => Some(fetch_output_schema()),
             "fetch_batch" => Some(fetch_batch_output_schema()),
             "submit" => Some(submit_output_schema()),
+            "task" => Some(task_output_schema()),
             "login" => Some(login_output_schema()),
             "auth_lookup" => Some(auth_lookup_output_schema()),
             "fingerprint" => Some(fingerprint_output_schema()),
