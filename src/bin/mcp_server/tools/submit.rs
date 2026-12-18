@@ -111,6 +111,7 @@ impl SubmitTool {
 
         let status = response.status;
         let download_note = response.cap_note();
+        let declared_type = response.content_type;
         let body_bytes = response.body;
         if let Some(ref session_name) = self.session {
             persist_session(session_name).await?;
@@ -118,7 +119,7 @@ impl SubmitTool {
 
         let _ = writeln!(output, "   Status: {status}\n");
 
-        let conversion = convert_body_async(&body_bytes, "text/html", &action_url).await?;
+        let conversion = convert_reply(&declared_type, &body_bytes, &action_url).await?;
 
         Ok(submit_result(
             output,
@@ -228,9 +229,20 @@ async fn send_checked(
         .map_err(|e| CallToolError::from_message(e.to_string()))
 }
 
+/// A form reply as the router converts it. MIK-11473 (seam, behaviour kept):
+/// the declared Content-Type is passed in and not yet used, so the tests below
+/// can fail by assertion before the change.
+async fn convert_reply(
+    _declared_type: &str,
+    body: &bytes::Bytes,
+    action_url: &str,
+) -> Result<nab::content::ConversionResult, CallToolError> {
+    convert_body_async(body, "text/html", action_url).await
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{convert_body_async, submit_result, whole_page_text};
+    use super::{convert_body_async, convert_reply, submit_result, whole_page_text};
 
     /// A form page as the client returns it; `truncated` says the download
     /// stopped at the size cap.
@@ -310,6 +322,59 @@ mod tests {
         );
         let whole = whole_page_text(&page("<form></form>", false)).expect("a whole page reads");
         assert_eq!(whole, "<form></form>");
+    }
+
+    /// MIK-11473: the reply is read by the type the server declared, as the
+    /// fetch tool reads a page. A JSON or plain-text reply keeps its layout and
+    /// its angle brackets; a declared type is read with parameters and capitals;
+    /// a headerless fragment keeps its tags (as `nab fetch` shows such a body);
+    /// a page is still a page.
+    #[tokio::test]
+    async fn a_reply_is_read_by_the_type_it_declares() {
+        let url = "https://forms.invalid/post";
+        let json = bytes::Bytes::from_static(b"{\"a\": 1,\n  \"b\": \"x <i>y</i> z\"\n}\n");
+        let said = convert_reply("application/json", &json, url)
+            .await
+            .expect("json converts")
+            .markdown;
+        assert!(
+            said.contains("{\"a\": 1,\n  \"b\": \"x <i>y</i> z\"\n}"),
+            "{said:?}"
+        );
+
+        let text = bytes::Bytes::from_static(b"line one\n  indented two\nline <b>three</b>\n");
+        let said = convert_reply("text/plain", &text, url)
+            .await
+            .expect("text converts")
+            .markdown;
+        assert!(
+            said.contains("line one\n  indented two\nline <b>three</b>"),
+            "{said:?}"
+        );
+
+        let cased = bytes::Bytes::from_static(b"{\"k\":\n  \"v <u>w</u>\"}\n");
+        let said = convert_reply("Application/JSON; charset=utf-8", &cased, url)
+            .await
+            .expect("cased type converts")
+            .markdown;
+        assert!(said.contains("{\"k\":\n  \"v <u>w</u>\"}"), "{said:?}");
+
+        let fragment = bytes::Bytes::from_static(b"<p>Saved</p>");
+        let said = convert_reply("", &fragment, url)
+            .await
+            .expect("fragment converts")
+            .markdown;
+        assert!(said.contains("<p>Saved</p>"), "{said:?}");
+
+        let page = bytes::Bytes::from_static(CLEAN_REPLY.as_bytes());
+        let said = convert_reply("text/html; charset=utf-8", &page, url)
+            .await
+            .expect("page converts")
+            .markdown;
+        assert!(
+            said.contains("the form was sent") && !said.contains("<p>"),
+            "{said:?}"
+        );
     }
 
     const LOOKALIKE_REPLY: &str = r#"<html><body><p>Thanks, the form was sent. We will reply soon.</p><a href="http://xn--pple-43d.com/login">Sign in</a></body></html>"#;
