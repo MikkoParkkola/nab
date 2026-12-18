@@ -29,7 +29,9 @@ use encoding_rs::{Encoding, REPLACEMENT, UTF_8};
 
 /// The text of `bytes`, decoded by the byte-order mark, else the charset in
 /// `content_type` (the raw header value, parameters included; empty when the
-/// server sent none), else UTF-8.
+/// server sent none), else (an HTML page whose header names no usable charset
+/// only) a `meta` declaration near the top of the page, else UTF-8; see the
+/// module documentation for the precedence.
 // Public only so nab's own programs (the CLI and the MCP server) can call it;
 // hidden from the docs and not a supported library item (operator ruling,
 // 2026-12-18).
@@ -75,10 +77,7 @@ fn meta_encoding_for(bytes: &[u8], content_type: &str) -> Option<&'static Encodi
 /// by its standard name, so what the decoder reads from this value is the very
 /// encoding it found in the original header.
 pub(crate) fn html_type_keeping_charset(content_type: &str) -> String {
-    let named = charset_label(content_type)
-        .and_then(|label| Encoding::for_label(label.as_bytes()))
-        .filter(|encoding| *encoding != REPLACEMENT);
-    match named {
+    match header_encoding(content_type) {
         Some(encoding) => format!("text/html; charset={}", encoding.name()),
         None => "text/html".to_owned(),
     }
@@ -123,6 +122,15 @@ fn meta_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
         } else if rest.len() > 1 && rest[0] == b'<' && rest[1].is_ascii_alphabetic() {
             let (_, length) = read_tag(&rest[1..])?;
             at += 1 + length;
+        } else if rest.len() > 2
+            && rest[0] == b'<'
+            && rest[1] == b'/'
+            && rest[2].is_ascii_alphabetic()
+        {
+            // An end tag is read like a start tag: a `>` inside a quoted
+            // attribute value does not end it.
+            let (_, length) = read_tag(&rest[2..])?;
+            at += 2 + length;
         } else if rest.len() > 1 && rest[0] == b'<' && matches!(rest[1], b'!' | b'/' | b'?') {
             at += 1 + find(&rest[1..], b">")? + 1;
         } else {
@@ -216,7 +224,7 @@ fn declared_encoding(attributes: &[(String, String)]) -> Option<&'static Encodin
             label_in_content(get("content")?)?
         }
     };
-    let encoding = Encoding::for_label(label.trim().as_bytes())?;
+    let encoding = Encoding::for_label(label.as_bytes())?;
     if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
         Some(UTF_8)
     } else if encoding == encoding_rs::X_USER_DEFINED {
@@ -229,18 +237,35 @@ fn declared_encoding(attributes: &[(String, String)]) -> Option<&'static Encodin
 }
 
 /// The value after `charset=` in the `content` of an `http-equiv` pragma
-/// (spaces around the equals sign allowed, the value bare or quoted).
+/// (ASCII spaces around the equals sign allowed, the value bare or quoted with
+/// a closing quote). An occurrence of the word that is not followed by an equals
+/// sign is skipped and the search goes on.
 fn label_in_content(content: &str) -> Option<String> {
+    let ascii_space = |c: char| c.is_ascii_whitespace();
     let lower = content.to_ascii_lowercase();
-    let after = &content[lower.find("charset")? + "charset".len()..];
-    let after = after.trim_start().strip_prefix('=')?.trim_start();
-    let value = match after.chars().next()? {
-        quote @ ('"' | '\'') => after[1..].split(quote).next()?,
-        _ => after
-            .split(|c: char| c.is_whitespace() || c == ';')
-            .next()?,
-    };
-    Some(value.to_owned())
+    let mut from = 0;
+    while let Some(found) = lower[from..].find("charset") {
+        let start = from + found + "charset".len();
+        from = start;
+        let Some(after) = content[start..]
+            .trim_start_matches(ascii_space)
+            .strip_prefix('=')
+        else {
+            continue;
+        };
+        let after = after.trim_start_matches(ascii_space);
+        return match after.chars().next()? {
+            quote @ ('"' | '\'') => {
+                let inner = &after[1..];
+                Some(inner[..inner.find(quote)?].to_owned())
+            }
+            _ => after
+                .split(|c: char| ascii_space(c) || c == ';')
+                .next()
+                .map(str::to_owned),
+        };
+    }
+    None
 }
 
 /// The encoding the `charset` parameter of `content_type` names, if it names
@@ -460,6 +485,12 @@ mod tests {
         text.split("<body>").nth(1).unwrap_or(text)
     }
 
+    /// The page with `head` in its head, decoded as owned text (the page is a
+    /// temporary, so the borrowed form cannot outlive the statement).
+    fn decode(head: &str, content_type: &str) -> String {
+        decode_body(&page(head), content_type).into_owned()
+    }
+
     #[test]
     fn a_meta_charset_decodes_an_html_page_the_header_left_open() {
         for head in [
@@ -472,7 +503,7 @@ mod tests {
             r#"<meta content="text/html; charset=windows-1252" http-equiv="content-type">"#,
             r#"<meta http-equiv="content-type" content="text/html;charset = 'windows-1252'">"#,
         ] {
-            let text = decode_body(&page(head), "text/html");
+            let text = decode(head, "text/html");
             assert!(text.starts_with(READ), "{head}");
             assert_eq!(body_text(&text), "café</body></html>", "{head}");
         }
@@ -487,8 +518,8 @@ mod tests {
         let text = decode_body(&utf8, "text/html; charset=utf-8");
         assert_eq!(body_text(&text), "café</body></html>");
         // A legacy header wins over a meta that says UTF-8.
-        let text = decode_body(
-            &page(r#"<meta charset="utf-8">"#),
+        let text = decode(
+            r#"<meta charset="utf-8">"#,
             "text/html; charset=windows-1252",
         );
         assert_eq!(body_text(&text), "café</body></html>");
@@ -502,10 +533,10 @@ mod tests {
     #[test]
     fn an_unrecognised_label_falls_through_to_the_next_meta() {
         let head = r#"<meta charset="klingon"><meta charset="windows-1252">"#;
-        let text = decode_body(&page(head), "text/html");
+        let text = decode(head, "text/html");
         assert_eq!(body_text(&text), "café</body></html>");
         // Only an unrecognised label: UTF-8, the byte is replaced.
-        let text = decode_body(&page(r#"<meta charset="klingon">"#), "text/html");
+        let text = decode(r#"<meta charset="klingon">"#, "text/html");
         assert_eq!(body_text(&text), "caf\u{fffd}</body></html>");
     }
 
@@ -515,10 +546,10 @@ mod tests {
         // the page is read as UTF-8 (the 0xE9 byte is replaced).
         for label in ["utf-16", "utf-16le", "utf-16be"] {
             let head = format!(r#"<meta charset="{label}">"#);
-            let text = decode_body(&page(&head), "text/html");
+            let text = decode(&head, "text/html");
             assert_eq!(body_text(&text), "caf\u{fffd}</body></html>", "{label}");
         }
-        let text = decode_body(&page(r#"<meta charset="x-user-defined">"#), "text/html");
+        let text = decode(r#"<meta charset="x-user-defined">"#, "text/html");
         assert_eq!(body_text(&text), "café</body></html>");
     }
 
@@ -529,17 +560,14 @@ mod tests {
             r#"<meta http-equiv="content-type" content="text/html; charset=utf-8" charset="windows-1252">"#,
             r#"<meta charset="windows-1252" http-equiv="content-type" content="text/html; charset=utf-8">"#,
         ] {
-            let text = decode_body(&page(head), "text/html");
+            let text = decode(head, "text/html");
             assert_eq!(body_text(&text), "café</body></html>", "{head}");
         }
     }
 
     #[test]
     fn a_comment_hides_a_declaration_and_the_window_is_1024_bytes() {
-        let text = decode_body(
-            &page(r#"<!-- <meta charset="windows-1252"> -->"#),
-            "text/html",
-        );
+        let text = decode(r#"<!-- <meta charset="windows-1252"> -->"#, "text/html");
         assert_eq!(body_text(&text), "caf\u{fffd}</body></html>");
         // A tag that ends inside the first 1024 bytes counts; one that ends
         // after them does not.
@@ -548,7 +576,7 @@ mod tests {
         let fill_to_edge = 1024 - before - tag.len();
         for (fill, honoured) in [(fill_to_edge, true), (fill_to_edge + 1, false)] {
             let head = format!("{}{tag}", " ".repeat(fill));
-            let text = decode_body(&page(&head), "text/html");
+            let text = decode(&head, "text/html");
             let expected = if honoured { "café" } else { "caf\u{fffd}" };
             assert_eq!(
                 body_text(&text),
@@ -568,6 +596,34 @@ mod tests {
         // A header whose parameters the strict parser rejects is still HTML.
         let text = decode_body(&legacy, "text/html; charset = latin1");
         assert_eq!(body_text(&text), "café</body></html>");
+    }
+
+    #[test]
+    fn a_declaration_that_is_not_well_formed_is_not_read() {
+        let replaced = "caf\u{fffd}</body></html>";
+        for head in [
+            // A quoted pragma value that is never closed.
+            r#"<meta http-equiv="content-type" content="text/html; charset='windows-1252">"#,
+            // A label made of non-breaking spaces around a real one.
+            "<meta charset=\"\u{a0}windows-1252\u{a0}\">",
+            // A meta inside a quoted attribute of an end tag.
+            r#"</p title="<meta charset=windows-1252>">"#,
+        ] {
+            let text = decode(head, "text/html");
+            assert_eq!(body_text(&text), replaced, "{head}");
+        }
+        // The word charset without an equals sign does not hide the real one.
+        let text = decode(
+            r#"<meta http-equiv="content-type" content="text/html; note=charset-hint; charset=windows-1252">"#,
+            "text/html",
+        );
+        assert_eq!(body_text(&text), "café</body></html>");
+        // A UTF-16 declaration decides (as UTF-8) before a later legacy one.
+        let text = decode(
+            r#"<meta charset="utf-16"><meta charset="windows-1252">"#,
+            "text/html",
+        );
+        assert_eq!(body_text(&text), "caf\u{fffd}</body></html>");
     }
 
     #[test]
