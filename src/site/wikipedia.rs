@@ -53,25 +53,34 @@ impl SiteProvider for WikipediaProvider {
             .get_checked(&api_url, headers)
             .await
             .with_context(|| format!("failed to fetch Wikipedia article '{api_url}'"))?;
-        // A login or rate-limit answer gets the named error, as the rule
-        // readers give; other failures fall back to the generic page read.
-        let status = response.status.as_u16();
-        if matches!(status, 401 | 403 | 429) {
-            return Err(anyhow::Error::new(super::ReaderRefused {
-                reader: "wikipedia".to_string(),
-                status,
-                cookies_sent: false,
-            }));
-        }
-        anyhow::ensure!(
-            response.status.is_success(),
-            "HTTP error for Wikipedia article '{api_url}': {status}"
-        );
-        if let Some(note) = response.cap_note() {
-            anyhow::bail!("Wikipedia article '{api_url}' gave an incomplete answer: {note}");
-        }
-        Ok(article_content(&response.text_lossy(), url))
+        article_from_reply(&response, &api_url, url)
     }
+}
+
+/// The article an answer carries, or the error it stands for: a login or
+/// rate-limit status gets the named error, as the rule readers give; any
+/// other non-success status, or a body cut at the size cap, is an error.
+fn article_from_reply(
+    response: &crate::http_client::SafeFetchResponse,
+    api_url: &str,
+    url: &str,
+) -> Result<SiteContent> {
+    let status = response.status.as_u16();
+    if matches!(status, 401 | 403 | 429) {
+        return Err(anyhow::Error::new(super::ReaderRefused {
+            reader: "wikipedia".to_string(),
+            status,
+            cookies_sent: false,
+        }));
+    }
+    anyhow::ensure!(
+        response.status.is_success(),
+        "HTTP error for Wikipedia article '{api_url}': {status}"
+    );
+    if let Some(note) = response.cap_note() {
+        anyhow::bail!("Wikipedia article '{api_url}' gave an incomplete answer: {note}");
+    }
+    Ok(article_content(&response.text_lossy(), url))
 }
 
 /// Edition (`en`, `simple`, `zh-min-nan`) and encoded title of an article
@@ -246,6 +255,59 @@ mod tests {
             c.metadata.title.as_deref(),
             Some("Rust (programming language)")
         );
+    }
+
+    // ---- the answer's outward mapping, on constructed answers ---------------
+
+    fn reply(status: u16, body: &str, truncated: bool) -> crate::http_client::SafeFetchResponse {
+        crate::http_client::SafeFetchResponse {
+            status: reqwest::StatusCode::from_u16(status).expect("status"),
+            version: reqwest::Version::HTTP_11,
+            url: Url::parse("https://en.wikipedia.org/api/rest_v1/page/html/Rust").expect("url"),
+            content_type: "text/html".to_string(),
+            headers: Vec::new(),
+            body: bytes::Bytes::copy_from_slice(body.as_bytes()),
+            truncated,
+            redirect_count: 0,
+        }
+    }
+
+    #[test]
+    fn a_login_or_rate_limit_status_is_the_named_refusal() {
+        for status in [401, 403, 429] {
+            let error = article_from_reply(&reply(status, "", false), "api", URL)
+                .expect_err("a refusal status is an error");
+            let refused = error
+                .downcast_ref::<super::super::ReaderRefused>()
+                .expect("the named refusal");
+            assert_eq!(refused.status, status);
+        }
+    }
+
+    #[test]
+    fn another_non_success_status_is_a_plain_error() {
+        let error =
+            article_from_reply(&reply(404, "", false), "api", URL).expect_err("a 404 is an error");
+        assert!(
+            error
+                .downcast_ref::<super::super::ReaderRefused>()
+                .is_none()
+        );
+        assert!(error.to_string().contains("404"), "{error}");
+    }
+
+    #[test]
+    fn a_body_cut_at_the_cap_is_not_an_article() {
+        let error = article_from_reply(&reply(200, REST_PAGE, true), "api", URL)
+            .expect_err("a cut body is an error");
+        assert!(error.to_string().contains("incomplete"), "{error}");
+    }
+
+    #[test]
+    fn a_complete_success_is_the_article() {
+        let content = article_from_reply(&reply(200, REST_PAGE, false), "api", URL)
+            .expect("a complete answer is an article");
+        assert_eq!(content.metadata.canonical_url, URL);
     }
 
     // ---- the first URL on a proxy route (MIK-11415 PROXY.2, change 1) ------
