@@ -683,6 +683,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status are unchanged. The option's help no longer says "for future
   requests": it says that saving is not supported yet and nothing is saved
   (MIK-11455).
+- `nab fetch --batch` now converts each page's body, and reads its title, off
+  the async workers, so a large page no longer occupies a worker that other
+  entries need (MIK-11458).
 - An X Article link (`x.com/i/article/ID`, also on `twitter.com`) no longer
   comes back as the empty logged-out page from MCP `fetch`, `fetch_batch` or
   `nab context`. On the local stdio server MCP `fetch` renders the Article
