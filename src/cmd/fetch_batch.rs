@@ -689,12 +689,12 @@ mod tests {
             let hold = tokio::task::spawn_blocking(move || {
                 let _ = gate.recv();
             });
-            let counted = Arc::clone(&ticks);
+            let ticks_for_entry = Arc::clone(&ticks);
             let seen = tokio::spawn(async move {
-                let counter = Arc::clone(&counted);
+                let ticks_for_ticker = Arc::clone(&ticks_for_entry);
                 let ticker = tokio::spawn(async move {
                     loop {
-                        counter.fetch_add(1, Ordering::SeqCst);
+                        ticks_for_ticker.fetch_add(1, Ordering::SeqCst);
                         let _ = release.send(());
                         tokio::task::yield_now().await;
                     }
@@ -704,7 +704,7 @@ mod tests {
                 response.body = Bytes::from(format!("<html><body>{page}</body></html>"));
                 let entry =
                     response_entry(response, "http://page.test/", &params(), Instant::now()).await;
-                let seen = counted.load(Ordering::SeqCst);
+                let seen = ticks_for_entry.load(Ordering::SeqCst);
                 ticker.abort();
                 assert_eq!(entry["status"], 200, "{entry}");
                 seen
