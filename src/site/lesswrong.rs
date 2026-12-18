@@ -478,19 +478,25 @@ Late last year a new AI psychosis kicked off. This time it was coding agents.
 
     #[test]
     fn a_denied_first_html_url_is_never_sent_to_the_proxy() {
-        let _one_at_a_time = PAGE_HOST.lock().unwrap_or_else(|e| e.into_inner());
+        let _one_at_a_time = PAGE_HOST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         a_denied_first_url_is_never_sent(&one_worker_runtime());
     }
 
     #[test]
     fn a_redirect_to_a_denied_address_is_not_followed_on_a_proxy_route() {
-        let _one_at_a_time = PAGE_HOST.lock().unwrap_or_else(|e| e.into_inner());
+        let _one_at_a_time = PAGE_HOST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         a_redirect_to_a_denied_address_is_not_followed(&one_worker_runtime());
     }
 
     #[test]
     fn a_slow_redirect_lookup_leaves_the_only_worker_free() {
-        let _one_at_a_time = PAGE_HOST.lock().unwrap_or_else(|e| e.into_inner());
+        let _one_at_a_time = PAGE_HOST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         a_slow_redirect_lookup_leaves_the_worker_free(&one_worker_runtime());
     }
 
