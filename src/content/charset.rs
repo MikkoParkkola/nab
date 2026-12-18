@@ -227,7 +227,7 @@ fn declared_encoding(attributes: &[(String, String)]) -> Option<&'static Encodin
     };
     let encoding = Encoding::for_label(label.as_bytes())?;
     if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
-        Some(UTF_8)
+        Some(encoding)
     } else if encoding == encoding_rs::X_USER_DEFINED {
         Some(encoding_rs::WINDOWS_1252)
     } else if encoding == REPLACEMENT {
