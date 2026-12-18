@@ -262,6 +262,19 @@ mod tests {
         assert!(!structured.contains_key("screen_notices"), "{structured:?}");
     }
 
+    /// The structured result, with and without notices, conforms to the
+    /// output schema `tools/list` advertises for the tool.
+    #[tokio::test]
+    async fn the_structured_result_conforms_to_the_advertised_schema() {
+        for reply in [LOOKALIKE_REPLY, CLEAN_REPLY] {
+            let result = result_for(reply).await;
+            let structured = result.structured_content.as_ref().expect("structured");
+            if let Err(why) = crate::tests::conforms_to_advertised_schema("submit", structured) {
+                panic!("{why}");
+            }
+        }
+    }
+
     /// A notice reaches the client as one clean line, whatever a producer wrote.
     #[test]
     fn a_notice_with_control_characters_is_one_clean_line() {

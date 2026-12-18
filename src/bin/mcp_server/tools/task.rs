@@ -390,4 +390,23 @@ mod tests {
             "{result:?}"
         );
     }
+
+    /// The serialized result, with and without notices, carries structured
+    /// content that conforms to the output schema `tools/list` advertises for
+    /// the tool: what a strict client checks before it accepts the result.
+    #[test]
+    fn the_serialized_task_result_conforms_to_the_advertised_schema() {
+        let with_notice = ["These links are written to look like a well-known domain".to_owned()];
+        let cases: [&[String]; 2] = [&with_notice, &[]];
+        for notices in cases {
+            let result = task_result("seed text".to_owned(), notices);
+            let wire = serde_json::to_value(&result).expect("result as json");
+            let structured = wire["structuredContent"]
+                .as_object()
+                .unwrap_or_else(|| panic!("structuredContent in {wire}"));
+            if let Err(why) = crate::tests::conforms_to_advertised_schema("task", structured) {
+                panic!("{why}");
+            }
+        }
+    }
 }

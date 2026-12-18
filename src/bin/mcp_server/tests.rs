@@ -482,6 +482,56 @@ fn submit_output_schema_declares_the_same_optional_screen_notices() {
     assert_eq!(field, &fetch_properties["screen_notices"]);
 }
 
+/// The output schema `tools/list` advertises for `tool`, as JSON.
+pub(crate) fn advertised_output_schema(tool: &str) -> serde_json::Value {
+    let listed = crate::prepared_tools(false);
+    let tool = listed
+        .iter()
+        .find(|candidate| candidate.name == tool)
+        .unwrap_or_else(|| panic!("{tool} is listed"));
+    let schema = tool
+        .output_schema
+        .as_ref()
+        .unwrap_or_else(|| panic!("{} advertises an output schema", tool.name));
+    serde_json::to_value(schema).expect("schema as json")
+}
+
+/// Whether a structured result conforms to the output schema `tools/list`
+/// advertises for `tool`: what a strict client checks before it accepts a result.
+pub(crate) fn conforms_to_advertised_schema(
+    tool: &str,
+    structured: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let schema = advertised_output_schema(tool);
+    let validator = jsonschema::draft202012::new(&schema)
+        .map_err(|error| format!("{tool} output schema: {error}"))?;
+    validator
+        .validate(&serde_json::Value::Object(structured.clone()))
+        .map_err(|error| format!("{tool} result {structured:?}: {error}"))
+}
+
+/// The contract check can fail: a result that breaks the advertised schema is
+/// refused (a guard on the helper the contract tests of `submit` and `task` use).
+#[test]
+fn the_advertised_schema_refuses_a_result_that_breaks_it() {
+    let object = |value: serde_json::Value| value.as_object().expect("an object").clone();
+    let wrong = object(serde_json::json!({"url": "https://forms.invalid/form"}));
+    assert!(
+        conforms_to_advertised_schema("submit", &wrong).is_err(),
+        "status and content are required"
+    );
+    let notices_as_text = object(serde_json::json!({
+        "url": "https://forms.invalid/form",
+        "status": 200,
+        "content": "page",
+        "screen_notices": "one text",
+    }));
+    assert!(
+        conforms_to_advertised_schema("submit", &notices_as_text).is_err(),
+        "screen_notices is an array"
+    );
+}
+
 #[test]
 fn fetch_structured_includes_response_diagnostics_when_present() {
     let map = build_fetch_structured_v2(&FetchStructuredParams {
