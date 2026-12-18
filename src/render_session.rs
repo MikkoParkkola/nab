@@ -1657,9 +1657,8 @@ pub(crate) mod tests {
         /// Events sent right after the main frame's commit, before the load
         /// event.
         after_commit: Vec<Value>,
-        /// A paused document that lacks its network id omits the field,
-        /// instead of sending a JSON null (as Chrome 160 did).
-        omit_id_key: bool,
+        /// How a paused document that lacks its network id says so.
+        missing_id: MissingId,
         /// Methods answered with a CDP error.
         reject: Vec<&'static str>,
         /// Commands carrying any of these params are answered with an error.
@@ -1962,7 +1961,7 @@ pub(crate) mod tests {
             TopDocument::Missing => {}
             TopDocument::NoNetworkId => {
                 let mut bare = shown("frame-main", "loader-1");
-                lacking_id(&mut bare, script.omit_id_key);
+                lacking_id(&mut bare, script.missing_id);
                 after_navigate.push(bare);
             }
             TopDocument::HopWithoutId | TopDocument::HopWithIdFinalWithout => {
@@ -1975,10 +1974,10 @@ pub(crate) mod tests {
                 );
                 let mut last = shown("frame-main", "loader-1");
                 if script.top_document == TopDocument::HopWithoutId {
-                    lacking_id(&mut hop, script.omit_id_key);
+                    lacking_id(&mut hop, script.missing_id);
                 } else {
                     hop["params"]["networkId"] = json!("loader-1");
-                    lacking_id(&mut last, script.omit_id_key);
+                    lacking_id(&mut last, script.missing_id);
                 }
                 after_navigate.push(hop);
                 after_navigate.push(last);
@@ -1989,7 +1988,7 @@ pub(crate) mod tests {
                 if script.top_document == TopDocument::ErroredResponseOnly {
                     only["params"]["responseErrorReason"] = json!("Failed");
                 }
-                lacking_id(&mut only, script.omit_id_key);
+                lacking_id(&mut only, script.missing_id);
                 after_navigate.push(only);
             }
             TopDocument::HopOnlyNoId => {
@@ -2000,7 +1999,7 @@ pub(crate) mod tests {
                     Some(302),
                     Some(RENDERED_URL),
                 );
-                lacking_id(&mut hop, script.omit_id_key);
+                lacking_id(&mut hop, script.missing_id);
                 after_navigate.push(hop);
             }
             TopDocument::EligibleNoIdThenId | TopDocument::EligibleIdThenNoId => {
@@ -2008,10 +2007,10 @@ pub(crate) mod tests {
                 let mut second = shown("frame-main", "loader-1");
                 second["params"]["requestId"] = json!("doc-b");
                 if script.top_document == TopDocument::EligibleNoIdThenId {
-                    lacking_id(&mut first, script.omit_id_key);
+                    lacking_id(&mut first, script.missing_id);
                 } else {
                     first["params"]["networkId"] = json!("loader-0");
-                    lacking_id(&mut second, script.omit_id_key);
+                    lacking_id(&mut second, script.missing_id);
                 }
                 after_navigate.push(first);
                 after_navigate.push(second);
@@ -2027,14 +2026,28 @@ pub(crate) mod tests {
         after_navigate
     }
 
-    /// Takes the network id off a paused request: a JSON null, which is what
-    /// Chrome 160 sent, or no field at all.
-    fn lacking_id(pause: &mut Value, omit_key: bool) {
-        if omit_key {
-            pause["params"].as_object_mut().unwrap().remove("networkId");
-        } else {
-            pause["params"]["networkId"] = Value::Null;
+    /// Takes the network id off a paused request, the way `how` says.
+    fn lacking_id(pause: &mut Value, how: MissingId) {
+        match how {
+            MissingId::Omitted => {
+                pause["params"].as_object_mut().unwrap().remove("networkId");
+            }
+            MissingId::Null => pause["params"]["networkId"] = Value::Null,
         }
+    }
+
+    /// How a paused request without a network id says so.
+    #[derive(Clone, Copy, Default, Debug)]
+    enum MissingId {
+        /// A JSON null, which is what Chrome 160 sent.
+        #[default]
+        Null,
+        /// No field at all.
+        Omitted,
+    }
+
+    impl MissingId {
+        const BOTH: [Self; 2] = [Self::Null, Self::Omitted];
     }
 
     /// What the peer does on top of the mock reply to DOM read number `reads`
@@ -3096,13 +3109,13 @@ pub(crate) mod tests {
     }
 
     /// The error of a render whose shown document pauses as `top` says, if
-    /// any; `omit` leaves a missing network id out of the event instead of
-    /// sending a JSON null (which is what Chrome 160 did). Every scripted
-    /// pause must have been resumed or failed by the time the render ends.
-    async fn render_error_for(top: TopDocument, omit: bool) -> Option<String> {
+    /// any; `missing` says how a missing network id shows in the event (a JSON
+    /// null is what Chrome 160 sent). Every scripted pause must have been
+    /// resumed or failed by the time the render ends.
+    async fn render_error_for(top: TopDocument, missing: MissingId) -> Option<String> {
         let script = Peer {
             top_document: top,
-            omit_id_key: omit,
+            missing_id: missing,
             ..Peer::default()
         };
         let r = proxied_render("http://1.1.1.1/page", script).await;
@@ -3123,43 +3136,40 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_chrome_that_sends_no_network_id_is_named_with_its_version() {
-        for omit in [false, true] {
+        for omit in MissingId::BOTH {
             let error = render_error_for(TopDocument::NoNetworkId, omit)
                 .await
                 .unwrap_or_default();
-            assert!(error.contains(NO_ID_ERROR), "omit={omit}: {error:?}");
-            assert!(
-                error.contains("Chrome/160.0.test"),
-                "omit={omit}: {error:?}"
-            );
+            assert!(error.contains(NO_ID_ERROR), "{omit:?} / {error:?}");
+            assert!(error.contains("Chrome/160.0.test"), "{omit:?} / {error:?}");
             // The failed commit stays in the message.
-            assert!(error.contains(HOOK_ERROR), "omit={omit}: {error:?}");
+            assert!(error.contains(HOOK_ERROR), "{omit:?} / {error:?}");
         }
     }
 
     #[tokio::test]
     async fn a_hop_with_an_id_does_not_stand_in_for_a_final_response_without_one() {
-        for omit in [false, true] {
+        for omit in MissingId::BOTH {
             let error = render_error_for(TopDocument::HopWithIdFinalWithout, omit)
                 .await
                 .unwrap_or_default();
-            assert!(error.contains(NO_ID_ERROR), "omit={omit}: {error:?}");
+            assert!(error.contains(NO_ID_ERROR), "{omit:?} / {error:?}");
         }
     }
 
     #[tokio::test]
     async fn a_hop_without_an_id_does_not_stop_a_render_whose_final_response_has_one() {
-        for omit in [false, true] {
+        for omit in MissingId::BOTH {
             let outcome = render_error_for(TopDocument::HopWithoutId, omit).await;
-            assert_eq!(outcome, None, "omit={omit}");
+            assert_eq!(outcome, None, "{omit:?}");
         }
     }
 
     #[tokio::test]
     async fn an_identified_final_response_renders_after_an_earlier_one_without_an_id() {
-        for omit in [false, true] {
+        for omit in MissingId::BOTH {
             let outcome = render_error_for(TopDocument::EligibleNoIdThenId, omit).await;
-            assert_eq!(outcome, None, "omit={omit}");
+            assert_eq!(outcome, None, "{omit:?}");
         }
     }
 
@@ -3167,12 +3177,12 @@ pub(crate) mod tests {
     async fn an_identified_response_for_another_document_does_not_blame_chrome() {
         // One eligible response has an id (not the commit's), the commit's own
         // has none: the browser does send ids, so this is the hook error.
-        for omit in [false, true] {
+        for omit in MissingId::BOTH {
             let error = render_error_for(TopDocument::EligibleIdThenNoId, omit)
                 .await
                 .unwrap_or_default();
-            assert!(error.contains(HOOK_ERROR), "omit={omit}: {error:?}");
-            assert!(!error.contains(NO_ID_ERROR), "omit={omit}: {error:?}");
+            assert!(error.contains(HOOK_ERROR), "{omit:?} / {error:?}");
+            assert!(!error.contains(NO_ID_ERROR), "{omit:?} / {error:?}");
         }
     }
 
@@ -3185,10 +3195,10 @@ pub(crate) mod tests {
             TopDocument::HopOnlyNoId,
         ];
         for top in none_eligible {
-            for omit in [false, true] {
+            for omit in MissingId::BOTH {
                 let error = render_error_for(top, omit).await.unwrap_or_default();
-                assert!(error.contains(HOOK_ERROR), "omit={omit}: {error:?}");
-                assert!(!error.contains(NO_ID_ERROR), "omit={omit}: {error:?}");
+                assert!(error.contains(HOOK_ERROR), "{omit:?} / {error:?}");
+                assert!(!error.contains(NO_ID_ERROR), "{omit:?} / {error:?}");
             }
         }
     }
