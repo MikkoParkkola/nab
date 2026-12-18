@@ -9,7 +9,7 @@ use rust_mcp_sdk::macros::{JsonSchema, mcp_tool};
 use rust_mcp_sdk::schema::{CallToolResult, TextContent, schema_utils::CallToolError};
 use serde::{Deserialize, Serialize};
 
-use crate::structured::{BATCH_PREVIEW_LIMIT, build_structured, truncate_markdown};
+use crate::structured::{BATCH_PREVIEW_LIMIT, build_structured, clean_notice, truncate_markdown};
 
 /// The most redirects one URL follows (reqwest's default).
 const MAX_REDIRECTS: u32 = 10;
@@ -130,26 +130,31 @@ async fn render(
     url: &str,
     result: anyhow::Result<Checked>,
     elapsed: Duration,
-    screen: &dyn Fn(&str) -> Screened,
+    screen: &(dyn Fn(&str) -> Screened + Sync),
 ) -> (String, serde_json::Value) {
     let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
     // What the server sent is converted and screened before any of it is
     // shown, in the text block and in the item alike; a refusal makes this
     // entry an error entry and leaves the others alone.
     let shown = match result {
-        Ok(Checked::Fetched(response)) => shown_page(url, response, screen).await,
+        Ok(Checked::Fetched(response)) => shown_page(response, screen).await,
         Ok(Checked::Skipped {
             url: target,
             reason,
         }) => {
             let why = reason.describe();
-            let note = if target == url {
-                format!("skipped: {why}")
+            // Only the server's part is screened, so the reason stays readable
+            // when the screen withholds the target.
+            let target_shown = if target == url {
+                Ok((None, Vec::new()))
             } else {
-                format!("skipped: {why} ({target})")
+                screen(&target).map(|(t, notices)| (Some(t), notices))
             };
-            screen(&note).map(|(note, notices)| Shown::Skipped {
-                note,
+            target_shown.map(|(target, notices)| Shown::Skipped {
+                note: match target {
+                    Some(target) => format!("skipped: {why} ({target})"),
+                    None => format!("skipped: {why}"),
+                },
                 label: reason.label(),
                 notices,
             })
@@ -254,16 +259,21 @@ enum Shown {
 /// screened, and only then cut to the preview, so a payload that crosses the
 /// cut is withheld whole and never half shown.
 async fn shown_page(
-    url: &str,
     response: nab::SafeFetchResponse,
-    screen: &dyn Fn(&str) -> Screened,
+    screen: &(dyn Fn(&str) -> Screened + Sync),
 ) -> anyhow::Result<Shown> {
     let status = response.status.as_u16();
     // Said in both formats, so a prefix is never taken for the page.
     let note = response.cap_note();
-    let converted = crate::helpers::convert_body_async(&response.body, &response.content_type, url)
-        .await
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    // Relative links resolve against the page that answered, after redirects.
+    // A converter's own message is not shown: it may quote the page.
+    let converted = crate::helpers::convert_body_async(
+        &response.body,
+        &response.content_type,
+        response.url.as_str(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the page could not be converted to text"))?;
     let (markdown, notices) = screen(&converted.markdown)?;
     Ok(Shown::Page {
         status,
@@ -276,16 +286,22 @@ async fn shown_page(
 }
 
 /// What the screen changed, said next to the entry in the text and in the item
-/// (a field of its own, so the preview stays the page's text).
+/// (a field of its own, so the preview stays the page's text). Each notice is
+/// one clean line, by the rule every tool uses.
 fn with_notices(text: &mut String, item: &mut serde_json::Value, notices: Vec<String>) {
-    if notices.is_empty() {
+    let lines: Vec<String> = notices
+        .iter()
+        .map(|notice| clean_notice(notice))
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
         return;
     }
-    for notice in &notices {
-        let _ = writeln!(text, "{notice}");
+    for line in &lines {
+        let _ = writeln!(text, "{line}");
     }
     text.push('\n');
-    item["screen_notices"] = notices.into();
+    item["screen_notices"] = lines.into();
 }
 
 /// What the screen answers for one text: the text to show and the notices
@@ -513,5 +529,50 @@ mod tests {
             item["content"].as_str().unwrap().contains("kept words"),
             "{item}"
         );
+    }
+
+    /// Notices are cleaned to one line each by the rule the other tools use,
+    /// and a blank one is dropped.
+    #[tokio::test]
+    async fn a_notice_is_one_clean_line_in_both_formats() {
+        let notes = |text: &str| -> Screened {
+            Ok((
+                text.to_owned(),
+                vec!["two\nlines\u{202E}".to_owned(), " \n ".to_owned()],
+            ))
+        };
+        let (text, item) = render(
+            PAGE,
+            page("text/plain", "kept words"),
+            Duration::ZERO,
+            &notes,
+        )
+        .await;
+        assert_eq!(item["screen_notices"], serde_json::json!(["two lines"]));
+        assert!(text.contains("two lines\n"), "{text}");
+        assert!(!text.contains('\u{202E}'), "{text}");
+    }
+
+    /// Links in the entry resolve against the page that answered, after a
+    /// redirect, not against the URL that was asked for.
+    #[tokio::test]
+    async fn links_resolve_against_the_page_that_answered() {
+        let mut answered = page("text/html", "<p><a href=\"next\">more</a></p>");
+        if let Ok(Checked::Fetched(response)) = &mut answered {
+            response.url = "http://final.test/dir/".parse().expect("url");
+        }
+        let (_, item) = shown(PAGE, answered).await;
+        let content = item["content"].as_str().expect("content");
+        assert!(content.contains("http://final.test/dir/next"), "{content}");
+    }
+
+    /// The entry's future can be driven by a multi-threaded runtime: it is
+    /// `Send`, which the screen callback's type must not break.
+    #[test]
+    fn the_entry_future_is_send() {
+        fn send<T: Send>(_: &T) {}
+        let screen = screen_for(PAGE);
+        let future = render(PAGE, fetched(false), Duration::ZERO, &screen);
+        send(&future);
     }
 }
