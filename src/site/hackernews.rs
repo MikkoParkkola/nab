@@ -31,6 +31,7 @@ use std::fmt::Write as _;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::StreamExt as _;
 use serde::Deserialize;
 
 use super::{SiteContent, SiteMetadata, SiteProvider, format_number_compact};
@@ -117,12 +118,18 @@ async fn fetch_front_page(
     // Step 2: fetch each story concurrently (capped at FRONT_PAGE_STORY_COUNT).
     let ids: Vec<u64> = all_ids.into_iter().take(FRONT_PAGE_STORY_COUNT).collect();
 
-    let fetches = ids.iter().map(|id| {
-        let item_url = format!("{HN_FIREBASE_BASE}/item/{id}.json");
-        async move { fetch_json_text(client, &item_url).await }
-    });
+    // At most MAX_CONCURRENT_POLLS in flight: each request opens a connection,
+    // and the answers keep the order of the IDs.
+    let texts: Vec<Result<String>> = futures::stream::iter(&ids)
+        .map(|id| {
+            let item_url = format!("{HN_FIREBASE_BASE}/item/{id}.json");
+            async move { fetch_json_text(client, &item_url).await }
+        })
+        .buffered(crate::watch::poller::MAX_CONCURRENT_POLLS)
+        .collect()
+        .await;
     let mut stories: Vec<HNFirebaseItem> = Vec::with_capacity(ids.len());
-    for fetched in futures::future::join_all(fetches).await {
+    for fetched in texts {
         let Ok(text) = fetched else {
             continue;
         };

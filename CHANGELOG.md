@@ -136,7 +136,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is checked before anything is sent (before, only redirect hops were), and a
   slow name lookup for a redirect no longer holds a runtime worker. Requests no
   longer reuse a connection, so the Hacker News front page opens one connection
-  for each of its stories; a body over 10 MiB is refused instead of read whole.
+  for each of its stories, at most eight at a time (it asked for all thirty at
+  once before); a body over 10 MiB is refused instead of read whole.
   A proxy that resolves names itself is still not seen (MIK-11415, PROXY.1 stays
   open).
 - **Library:** `nab::waf::ChallengeKind` has a new variant, `AwsWafDeclared`,
